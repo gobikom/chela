@@ -1,0 +1,15 @@
+# Per-crate LOC budgets (design doc §4, R3 APPROVED).
+# Counted: .rs under crates/<name>/src, excluding tests/, benches/, generated, vendor/.
+# A crate dir not listed here fails the gate (allowlist).
+[budgets]
+chela-kernel = 6000
+chela-tools = 4000
+chela-providers = 4000
+chela-context = 3500
+chela-policy = 2500
+chela-transport = 1500
+chela-rpc = 1500
+chela = 500
+
+[total]
+max = 25000

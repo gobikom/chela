@@ -1,0 +1,7 @@
+chela — the lean, learning agent harness
+Copyright (c) 2026 gobikom
+
+This project will incorporate code derived from:
+- claw-code (clean-room Claude Code architecture rewrite), pinned f77886a712461a464bec546c0edf9ef46821d146
+- thClaws (native-Rust agent workspace), pinned d18302216022bb0dbf3af18a8f99d337be0b4f40
+Both MIT OR Apache-2.0. See vendor/MANIFEST.md and PATCHES.md for provenance.
