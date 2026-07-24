@@ -10,7 +10,7 @@ Safety contract (peer-review R2):
 - verify_cmd first token must be in VERIFY_ALLOWLIST.
 - Stall detection: no stdout/stderr from harness for STALL_TIMEOUT s while running.
 """
-import argparse, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, difflib, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 try:
@@ -62,6 +62,28 @@ def load_task(path: Path) -> dict:
         sys.exit(f"task {path}: needs verify_cmd or verify_script")
     return t
 
+DIFF_MAX_BYTES = 512 * 1024
+
+def snap_text(fp: Path) -> str:
+    """Bounded, exception-safe, binary-aware read for edit_diff snapshots.
+    Markers keep diffs meaningful without ever aborting the run record."""
+    try:
+        if not fp.exists() or not fp.is_file():
+            return ""
+        size = fp.stat().st_size
+        if size > DIFF_MAX_BYTES:  # pre-read bound: never materialize huge files
+            h = hashlib.sha256()
+            with fp.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            return f"<too-large:{size}B:{h.hexdigest()[:8]}>\n"
+        raw = fp.read_bytes()
+        if b"\x00" in raw[:8192]:
+            return f"<binary:{hashlib.sha256(raw).hexdigest()[:8]}>\n"
+        return raw.decode("utf-8", errors="replace")
+    except OSError as e:
+        return f"<unreadable:{type(e).__name__}>\n"
+
 def tree_hashes(root: Path) -> dict:
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
@@ -95,6 +117,10 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                 subprocess.run(["git", "-C", str(workdir), "config", "core.hooksPath",
                                 "/dev/null"], capture_output=True)
         pre_hashes = tree_hashes(workdir)
+        watched = list(task.get("allowed_edits") or [])
+        pre_snap = {}
+        for f in watched:
+            pre_snap[f] = snap_text(workdir / f)
         timeout = int(task.get("timeout_secs", 1800))
         cmd = HARNESSES[harness](task["prompt"])
         env = harness_env()
@@ -116,6 +142,17 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             time.sleep(1)
         proc.wait()
         rec["wall_secs"] = round(time.time() - t0, 1)
+        # chela#5: preserve what the agent changed before the workdir is disposed
+        diffs = []
+        for f in watched:
+            post_text = snap_text(workdir / f)
+            if post_text != pre_snap[f]:
+                diffs.append("".join(difflib.unified_diff(
+                    pre_snap[f].splitlines(keepends=True),
+                    post_text.splitlines(keepends=True),
+                    fromfile=f"a/{f}", tofile=f"b/{f}", n=3)))
+        if diffs:
+            rec["edit_diff"] = "".join(diffs)[:20000]  # cap 20KB per record
         rec["timed_out"] = timed_out
         rec["stall_events"] = stalls
         allowed = task.get("allowed_edits")
