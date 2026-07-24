@@ -1,0 +1,324 @@
+# chela — Lean, Learning Agent Harness (Design Doc)
+
+**Author:** PSak (Knowledge Analyst & System Architect)
+**Date:** 2026-07-24
+**Status:** R3 **APPROVED** by devlead-codex (2026-07-24) — pending นุด: Q2 confirm (vendor-pin) + provider ToS posture; then repo scaffold + benchmark draft
+**Decision owner:** นุด
+**Related repos:** `thclaws`, `claw-code`, `soul-orchestra`, `multi-agents`, `tinyagi` (reference), `hermes-agent` (reference)
+
+---
+
+## 1. Vision
+
+Build our own agent harness — **chela** — to replace Claude Code / Codex CLI as the runtime
+for pool agents. Leaner than thclaws (full binary ≤ 25K LOC vs thclaws' 177K LOC / 253 files),
+smarter than Claude Code by moving intelligence that currently lives in CLAUDE.md prose
+(guardrails, checkpointing, verify-before-done, memory recall) into kernel code.
+
+**Name:** `chela` 🦞 — (1) zoology: the pincer claw of a lobster/crab — fits the
+thclaws / claw-code / openclaw family; (2) Sanskrit: "disciple, learner" — fits the
+built-in learning loop. GitHub collision check done 2026-07-24: clean in the
+agent/harness space (carapace and clawkernel rejected due to collisions).
+
+- **Repo:** `gobikom/chela` → `~/repos/agents/chela`
+- **Binary:** `chela`
+- **Tagline:** *chela — the lean, learning agent harness*
+
+## 2. Problem Statement
+
+1. **Vendor dependence:** pool agents run on Claude Code / Codex CLI — closed harnesses
+   we cannot extend, instrument, or fix.
+2. **thclaws is not lean:** 253 files / ~177K LOC single crate, GUI + Media Studio +
+   Telegram + LINE + SSO + multi-tenant built in. dev-thclaws stalls on multi-step tasks
+   (2 stalls observed 2026-07-23, fell back to dev-claude).
+3. **Discipline drift:** ~half of PSak's CLAUDE.md hard rules exist because the harness
+   lacks mechanisms (segment-checkpoint, verify-before-done, never-push-main, budget caps).
+   Prompt rules drift; kernel code does not. 4+ months of retro evidence.
+4. **Cost:** subscription-billing routing (Claude sub / Codex sub / GLM) exists only in
+   thclaws; Claude Code locks to one provider.
+
+## 3. Architecture — 5 Layers
+
+```
+┌─ Channels/Ingress ─── openclaw gateway (existing — DO NOT rebuild)
+├─ Orchestration ────── soul-orchestra + multi-agents pool (existing;
+│                        optional upgrade: tinyagi SQLite queue pattern)
+├─ Harness kernel ───── NEW: chela (this doc)
+├─ Providers ────────── extracted from thclaws (subscription auth = crown jewel)
+└─ Learning loop ────── Oracle/Soul MCP + hermes-style auto-skill-creation
+```
+
+chela replaces exactly one box. Everything above it keeps its existing contract.
+
+## 4. Kernel Design (Rust workspace)
+
+```
+chela/
+├── crates/
+│   ├── kernel/      # agentic loop + task state machine
+│   ├── providers/   # trait + adapters: claude-sub, codex-sub, glm (from thclaws)
+│   ├── tools/       # read/edit/bash/grep/spawn/skill — 6-8 built-ins only
+│   ├── context/     # compaction + session store + prompt-cache discipline
+│   ├── policy/      # permission + guardrail engine (thclaws confine.rs, slimmed)
+│   ├── transport/   # stream-json stdio + line-REPL
+│   └── rpc/         # script-RPC tool server (hermes pattern)
+└── bin/chela        # single static binary
+```
+
+**Lean law (enforceable — codex R2 issue 1):** counted scope = **everything compiled
+into the `chela` binary** (all workspace crates), excluding `tests/`, `benches/`,
+generated code, and vendored snapshots (tracked separately under `vendor/`). A "kernel
+only" budget is gameable by shifting bloat into sibling crates — so the budget is
+per-crate + total, enforced in CI via tokei with an explicit crate allowlist (a new
+crate = a PR that must amend the allowlist, which is itself a review gate):
+
+| Crate | Budget |
+|---|---|
+| kernel | 6K |
+| tools | 4K |
+| providers | 4K |
+| context | 3.5K |
+| policy | 2.5K |
+| transport | 1.5K |
+| rpc | 1.5K |
+| chela (bin) | 0.5K |
+| **binary total** | **≤ 25K LOC** (budgets sum 23.5K → 1.5K headroom) |
+
+**MCP-only list (MUST NOT be in-binary, ever):** memory (Oracle/Soul), code
+intelligence (ck/serena/LSP), channels (Telegram/LINE/Discord), web search/fetch beyond
+a minimal HTTP GET tool, media generation, browser automation, SSO/multi-tenant,
+dashboards. If a PR adds any of these in-binary it is rejected regardless of LOC.
+
+### 4.1 Stack
+
+| Layer | Choice | Why |
+|---|---|---|
+| Kernel | Rust (cargo workspace, small crates) | reuse claw-code + thclaws Rust directly; static binary; low footprint for many agents on one VPS |
+| State/session | SQLite (embedded) | session, task state, cost per agent in one file; no DB server |
+| Transport | stream-json over stdio | same contract as `claude -p --output-format stream-json` — multi-agents engine already parses it |
+| Extensions | MCP (stdio/HTTP) | Oracle, Soul, ck, serena connect as clients; features stay out of the binary |
+| Script-RPC | Python user scripts ↔ Rust RPC server | collapse multi-step pipelines into one turn (hermes pattern) |
+| Skills | Markdown + frontmatter, agentskills.io standard | 33 PRP skills + soul-skills port without a new format |
+
+### 4.2 Smarter — 5 kernel mechanics Claude Code lacks
+
+These are CLAUDE.md prose rules promoted to code. Each one retires a hard rule.
+
+1. **Task state machine first-class.** goal / plan / ACs / verify live as structured
+   kernel state, not transcript. Compaction can be lossy — state survives by design.
+   *Retires: segment-checkpoint / segment-orient rule family.*
+2. **Policy engine intercepts tool calls.** never-push-main, safe-merge-only, budget
+   caps enforced in the tool layer (3-tier classification from multi-agents moves here).
+   *Retires: discipline-drift class of incidents.*
+3. **Verify-before-done in the loop.** kernel refuses "done" until the verify phase
+   (tests / AC checks) passes. *Retires: "declared done without verification" incidents.*
+4. **Memory as a loop phase.** Oracle/Soul auto-connect; recall-before-act is a
+   mechanic, not an instruction. Plus hermes-style closed learning loop: auto skill
+   creation after complex tasks, skills self-improve, FTS5 search over own sessions.
+5. **Model routing per step.** mechanical steps → cheap model (GLM), reasoning steps →
+   strong model; kernel decides, subscription-aware.
+
+Plus kernel-level context discipline: tool-output truncation, file-read dedup
+(RTK logic embedded), append-only stable prefix for prompt-cache hits.
+
+### 4.3 Policy override & audit model (codex R2 issue 6)
+
+Kernel-enforced policies can block legitimate recovery — so every policy has an
+explicit override + audit contract, not silent hard-blocking:
+
+- **Every decision logged:** JSONL audit stream per session — timestamp, policy id,
+  tool call, verdict (allow/block/override), actor, reason. Mirrored to syslog for
+  blocks and overrides (same pattern as safe-merge bypass logging today).
+- **Fail mode declared per policy class:** destructive-action policies
+  (never-push-main, delete, deploy) = **fail-closed**; advisory policies (style,
+  cost warnings) = **fail-open with logged warning**.
+- **Override hierarchy:** (a) agent self-override — never, for fail-closed policies;
+  (b) config-signed override — a committed config entry with `reason=` field
+  (flaky-checks.conf pattern: uncommitted edits rejected); (c) human override —
+  นุด-issued token/flag for one-shot bypass, audited. never-push-main, budget caps,
+  and safe-merge gates are class (c) only.
+- **Recovery path documented per policy:** each fail-closed policy ships with "what
+  the agent should do when blocked" (e.g. budget cap hit → checkpoint state + handoff,
+  not silent death).
+
+## 5. CLI Scope (explicit — per นุด 2026-07-24, "เผื่อลืม")
+
+Three tiers. Tiers 1-2 are core scope; tier 3 is IN SCOPE but deferred — it must not
+be dropped from the roadmap.
+
+| Tier | What | Scope |
+|---|---|---|
+| 1. Headless CLI | `chela -p "task" --output-format stream-json` — one-shot | ✅ v0 — the product itself |
+| 2. Persistent REPL (plain) | long-lived session in tmux, stdin input, streamed output — pool injects via tmux paste-buffer | ✅ v1 — REQUIRED for pool parity |
+| 3. Rich TUI | human-facing interactive terminal (autocomplete, highlight, spinners) | 📌 v4 — committed, deferred. Separate client over the same stream-json transport; reuse thclaws REPL/GUI + claw-code `TUI-ENHANCEMENT-PLAN.md` (14K, exists) |
+
+Rationale for deferring tier 3: first users are pool dev agents (headless + REPL only);
+human interactive sessions stay on Claude Code until the final migration phase, so a TUI
+built early has no users. Because transport is stream-json from day one, the TUI is an
+add-on client, not a kernel change.
+
+## 6. Steal Map (survey 2026-07-24)
+
+| Source | Take | Leave |
+|---|---|---|
+| **claw-code** (instructkr, clean-room Claude Code rewrite) | Rust crates `tools/` + `runtime/conversation.rs` as kernel skeleton; **PARITY.md as the feature checklist** (tool registry surface, StreamingToolExecutor / toolExecution / toolHooks / toolOrchestration split); known gaps (plugins absent, hooks parsed-not-executed) = pre-known backlog | Python stubs (architecture reference only) |
+| **thclaws** | providers + subscription auth (codex_auth, claude-sub, GLM), compaction.rs, confine.rs, hooks.rs — extract as crates | GUI, Media Studio, Telegram/LINE, SSO, multi-tenant, filmscript — 80% of the 177K LOC |
+| **hermes-agent** (219K★, Python) | concepts only: closed learning loop (auto-skill creation, self-improving skills, FTS5 session search), script-RPC tools (zero-context-cost pipelines), terminal-backend abstraction trait (local/Docker/SSH/Modal/Daytona), agentskills.io compatibility | all code (Python) |
+| **tinyagi** (TS) | SQLite message queue pattern: atomic + retry + dead-letter, concurrent-across-agents / sequential-per-agent — note for future pool upgrade | all code; orchestration overlaps soul-orchestra |
+| **openclaw gateway** | nothing to build — it stays as the channel layer; chela never touches channels | — |
+
+## 7. Agent Runtime Interface (pool contract)
+
+One trait so the pool can run `claude | codex | thclaws | chela` per agent via config:
+
+```
+start(agent_id, model, workdir, env) -> session_id     # cwd/env propagated at start
+send(session_id, prompt) -> stream<event>
+interrupt(session_id)                                   # cancel current turn, keep session
+compact(session_id) -> {tokens_before, tokens_after}
+status(session_id) -> {state, context_pct, cost_usd, turns, last_event_ts}
+stop(session_id) -> exit_code
+resume(session_id) -> session                           # reattach from SQLite store
+```
+
+**Lifecycle semantics (codex R2 issue 2):**
+
+- **session_id** is persistent — backed by the SQLite session store; `resume` reattaches
+  after process restart. The tmux persistent REPL (CLI tier 2) is the SAME session
+  object over the stdin transport — one session model, two transports.
+- **State definitions:** `idle` = awaiting input, no turn in flight; `busy` = turn in
+  flight, events streaming; `stuck` = busy AND no event emitted for `stall_timeout`
+  (default 600s) — kernel self-reports stuck via heartbeat, pool doesn't have to infer
+  from pane-scraping.
+- **Event schema (stream-json, one JSON object per line):** `turn_start`, `thinking`,
+  `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
+  `policy_block {policy_id, reason}`, `approval_request {action, tier}`, `message
+  {text}`, `compact {before, after}`, `heartbeat {ts, context_pct}`, `turn_end
+  {stop_reason, cost}`, `error {code, fatal}`. Superset-compatible with `claude -p
+  --output-format stream-json` where fields overlap; chela-specific events are additive
+  so the existing multi-agents parser degrades gracefully.
+- **Exit/error codes:** 0 = clean, 1 = task failed (verify phase red), 2 = policy
+  fail-closed block unresolved, 3 = provider auth failure, 4 = context exhausted after
+  compact, 10 = internal error. Documented in the ARI spec file, versioned.
+- **Cancel/interrupt:** `interrupt` aborts the in-flight provider call + running tools
+  (SIGTERM to tool subprocesses, 5s grace, SIGKILL), emits `turn_end
+  {stop_reason: interrupted}`, session stays alive.
+- **Approval/policy events:** `approval_request` surfaces 3-tier classification
+  (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
+  agent config or escalate to นุด.
+
+## 8. Benchmark Suite (build FIRST — the dev loop)
+
+10-15 real tasks replayed from dev-task history ("fix issue → PR → review" shaped),
+each with mechanical pass/fail (tests green, PR diff matches ACs). Measured per commit
+of chela like TDD. Targets:
+
+- task success rate vs claude-code / codex / thclaws baselines (numbers, not vibes)
+- stall rate (the dev-thclaws killer — 2 stalls 2026-07-23)
+- tokens + cost per task
+- edit-tool failure rate (string-match miss / retry count)
+
+No benchmark numbers → no migration decision. This suite is also the Phase 1 diagnosis
+tool for WHY thclaws stalls (replay + transcript capture).
+
+### 8.1 Measurement protocol (codex R2 issue 4)
+
+- **Denominator:** 15 tasks × 3 repeat runs = **45 runs per harness per suite pass**.
+  Pass rate = passed runs / 45. Repeats catch nondeterminism; single-run rates are
+  not citable.
+- **Timeout:** 30 min wall-clock per run. Timeout = fail. **No retries within a run**
+  (retry-on-fail would mask stalls — the thing we're measuring).
+- **Stall definition:** no ARI event for 600s while `busy` (matches §7 `stall_timeout`).
+  **Unrecovered stall** = stall that does not self-recover within one additional
+  heartbeat interval. Metric: unrecovered stalls per 45 runs.
+- **Same-model control:** all harnesses run the identical model via claude-sub
+  (decision Q3) on the same tasks, same seed repos, same day. Harness is the only
+  variable.
+- **Latency bound:** p95 task wall-clock per suite pass, compared to the claude-code
+  baseline measured on the same day (env drift guard).
+- **Baselines measured FIRST:** claude-code, codex, thclaws each get a full 45-run
+  suite pass before chela v0 exists — exit criteria in §9 reference these numbers,
+  not folklore.
+
+## 9. Roadmap
+
+| Ver | Deliverable | Exit criteria |
+|---|---|---|
+| **v0 — prove the loop** | headless binary, 1 provider (claude sub), 5 tools (read/edit/bash/grep/done), stream-json out | ≥60% run-pass rate over 45 runs (protocol §8.1) |
+| **v1 — smarter core** | task state machine, policy engine, compaction, persistent REPL (CLI tier 2), script-RPC | pass rate ≥ thclaws baseline; 0 unrecovered stalls across 45 runs; p95 task time ≤ 1.5× claude-code baseline |
+| **v2 — ecosystem** | MCP client (Oracle/Soul/ck/serena), hooks (SessionStart/Stop/PreToolUse parity), sub-agent spawn, skills loader (agentskills.io) | PRP skills run; hook parity checklist green |
+| **v3 — fleet** | multi-provider routing (codex sub, GLM), Agent Runtime Interface in pool, migrate dev agents (strangler: dev → vera → devlead → orchestrator) | ≥1 dev agent on chela in production for 2 weeks, success rate ≥ claude-code baseline |
+| **v4 — human surface** | Rich TUI client (CLI tier 3) over stream-json | นุด daily-drives one interactive session |
+
+Migration order rationale: dev agents first (review gates catch failures), orchestrator
+(psak) last (orchestration quality failures hurt most).
+
+## 10. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Edit-tool reliability is the hard 20% (Claude Code's moat is tuned prompts + edit ergonomics) | benchmark-driven dev loop; steal claw-code's Claude-Code-shaped tool specs; measure edit failure rate explicitly |
+| Model quality ≠ harness quality — chela can't fix a weak model | keep provider routing; harness is judged at same-model parity vs Claude Code |
+| Scope creep back to thclaws-style monolith | LOC budget in CI; MCP-first law; PARITY.md gaps triaged, not auto-adopted |
+| Stall root cause unknown (may reproduce in chela) | Phase 1 diagnosis via benchmark replay BEFORE writing kernel code (INVESTIGATE-FIRST) |
+| Prompt-cache economics | append-only prefix discipline in context crate from v0 |
+| **Provider auth extraction = highest unknown** (codex R2 issue 5): claude-sub/codex-sub ToS/legal fragility, credential isolation across agents, rate limits, account lockout, token-refresh failure modes | reuse thclaws' production-proven auth code unchanged (dev-thclaws runs on it today — risk is bounded, not novel); per-agent credential isolation; refresh + backoff telemetry from v0; **exit gate:** if claude-sub auth proves fragile in v0, fall back to API-key billing for benchmarks and escalate cost decision to นุด. ToS posture = นุด decision, flagged before v0 build |
+| Kernel policies block legitimate recovery | override + audit model in §4.3 (fail-mode per class, logged overrides, recovery path per policy) |
+
+## 11. Decisions & Open Questions
+
+**Post-Phase-0 decisions (นุด 2026-07-24 morning):**
+- **ToS posture: (a) subscription auth** for v0 providers — same mechanism as production
+  dev-thclaws today; exposure acknowledged as pre-existing, accepted by นุด.
+- **Window-5 executor: (b) restart deferred** until Plan B (v0 kernel) is approved.
+
+
+| # | Question | Status (นุด 2026-07-24) |
+|---|---|---|
+| 1 | License | ✅ MIT OR Apache-2.0 dual; repo **private first**, open-source later when ready |
+| 2 | claw-code: vendor vs upstream | ✅ **vendor-pin** confirmed by นุด (both sources: claw-code + thclaws, per-crate split) |
+| 3 | v0 provider | ✅ **claude-sub** — enables same-model parity benchmark vs Claude Code |
+| 4 | Benchmark task list | ✅ approved — PSak drafts 15 from dev-task history, นุด approves before build starts |
+
+### 11.1 Q2 explained — vendor vs upstream
+
+Two ways to consume claw-code's Rust crates:
+
+- **Vendor (fork-freeze):** copy the crates into `chela/` at a pinned commit SHA, then
+  evolve them freely as our own code. Upstream changes are cherry-picked manually only
+  when we want them. + Full freedom to slim/diverge (policy engine, state machine are
+  chela-only), no coordination overhead, works with a private repo. − We stop getting
+  upstream fixes automatically.
+- **Depend + contribute upstream:** keep claw-code as a git dependency; improvements we
+  need are sent as PRs to instructkr's repo. + Shared maintenance, community goodwill.
+  − Their goal (Claude Code parity archive) ≠ our goal (lean divergent kernel); every
+  divergence needs upstream buy-in or a patch layer; a private chela repo depending on
+  a fast-moving public repo adds breakage risk.
+
+**PSak recommendation: vendor-pin** — endorsed by devlead-codex R2 with governance
+added (issue 3):
+
+- Vendored snapshot at pinned SHA under `vendor/` with `NOTICE` + `LICENSE` +
+  `PATCHES.md` (every local modification logged: date, file, why).
+- Copied crates are **immediately renamed and owned by chela** (`chela-tools`, not
+  `clawcode-tools`) — no ambiguous half-fork state.
+- **Scheduled upstream review:** monthly diff against upstream HEAD — cherry-pick
+  security/correctness fixes, log the review in `PATCHES.md` even when nothing is
+  taken. Prevents the untracked-fork-with-stale-fixes failure mode.
+- Revisit upstream contribution after open-sourcing (decision 1).
+
+## 12. Non-Goals
+
+- Channel integrations (Telegram/Discord/etc.) — openclaw gateway's job, forever
+- GUI/desktop app — not before v4, and only as a transport client
+- Media generation, SSO, multi-tenant — never in kernel; MCP servers if ever needed
+- Replacing soul-orchestra identity/score system — chela is the runtime under it
+
+---
+
+## 13. Review Log
+
+| Round | Reviewer | Verdict | Notes |
+|---|---|---|---|
+| R2 | devlead-codex | REVISE (6 issues) | 1: lean law gameable → per-crate budgets + counted scope + MCP-only list (§4); 2: ARI too thin → event schema + lifecycle semantics (§7); 3: vendor-pin needs governance → PATCHES.md + rename + monthly upstream review (§11.1); 4: exit criteria unmeasurable → measurement protocol (§8.1); 5: missing auth-extraction risk → added w/ exit gate (§10); 6: missing policy override/audit model → added (§4.3) |
+| R3 | devlead-codex | **APPROVE** | all 6 R2 issues confirmed addressed. Non-blocking note: binary budget moved 20K→25K — acceptable with explicit per-crate budgets, but "leaner than thclaws" stays the governing target and **CI LOC enforcement must land in the first scaffold PR** |
