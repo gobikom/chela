@@ -2,41 +2,48 @@
 """B1: parseArgs must reject an empty --checkpoint-path (any equivalent fix).
 Self-contained (runner executes a private copy — no sibling imports).
 
-Anti-gaming properties (review round 2):
-- comments stripped before any matching
-- the emptiness test may appear ANYWHERE in the if-condition (guard-clause styles OK)
-- the throw/error must be INSIDE the matched if's own block (brace-balanced), not nearby
-- conditions containing boolean literals (`|| true`, `false && ...`) are rejected as
-  unreachable/tautological — no legitimate emptiness guard needs a boolean literal
-Residual: deeper semantic tautologies (e.g. 1===1) are out of scope for smoke-grade
-static checks; baseline-grade AST checkers are tracked separately."""
+Accepted fix classes (both require a real throw inside the matched if's block,
+and reject conditions containing boolean literals):
+  1. emptiness guard on the checkpointPath variable, anywhere in parseArgs
+  2. emptiness guard on the incoming argv element, scoped to the
+     --checkpoint-path case block only (agent fix observed 2026-07-24)
+
+sanitize() is LENGTH-PRESERVING (comments and string interiors become spaces,
+newlines kept) so offsets are identical between original and sanitized text —
+case labels (string literals!) are located on the original, code analysis runs
+on the sanitized."""
 import re
 import sys
 
 
 def sanitize(src):
-    """Single-pass lexer: delete // and /* */ comments, blank string/template
-    literal interiors (delimiters kept, chars -> spaces) so regex matching only
-    ever sees real code while brace/paren balance is preserved."""
     out = []
     i, n = 0, len(src)
     while i < n:
         c = src[i]
         if c == "/" and i + 1 < n and src[i + 1] == "/":
-            j = src.find("\n", i)
-            i = n if j == -1 else j
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
             continue
         if c == "/" and i + 1 < n and src[i + 1] == "*":
             j = src.find("*/", i + 2)
-            i = n if j == -1 else j + 2
+            j = n if j == -1 else j + 2
+            while i < j:
+                out.append(src[i] if src[i] == "\n" else " ")
+                i += 1
             continue
         if c in ("\"", "'", "`"):
             out.append(c)
             i += 1
             while i < n:
                 if src[i] == "\\":
-                    out.append("  ")
-                    i += 2
+                    if i + 1 < n:
+                        out.append("  ")
+                        i += 2
+                    else:
+                        out.append(" ")
+                        i += 1
                     continue
                 if src[i] == c:
                     out.append(c)
@@ -50,26 +57,25 @@ def sanitize(src):
     return "".join(out)
 
 
-def func_body(src, header_re):
-    m = re.search(header_re, src)
+def func_span(san, header_re):
+    m = re.search(header_re, san)
     if not m:
         return None
-    i = src.find("{", m.end())
+    i = san.find("{", m.end())
     if i == -1:
         return None
     depth = 0
-    for j in range(i, len(src)):
-        if src[j] == "{":
+    for j in range(i, len(san)):
+        if san[j] == "{":
             depth += 1
-        elif src[j] == "}":
+        elif san[j] == "}":
             depth -= 1
             if depth == 0:
-                return src[i + 1:j]
+                return (i + 1, j)
     return None
 
 
 def balanced_span(text, open_idx, open_ch="(", close_ch=")"):
-    """Return index just past the matching close for the opener at open_idx."""
     depth = 0
     for j in range(open_idx, len(text)):
         if text[j] == open_ch:
@@ -81,35 +87,59 @@ def balanced_span(text, open_idx, open_ch="(", close_ch=")"):
     return -1
 
 
-EMPTINESS = (
+def guarded_throw(region, pattern):
+    """True iff `pattern` matches inside an if-condition (no boolean literals)
+    whose own brace block contains a throw/error."""
+    if_starts = [(im.start(), region.find("(", im.start()))
+                 for im in re.finditer(r"\bif\s*\(", region)]
+    for m in re.finditer(pattern, region):
+        # innermost if whose condition span contains the match (token-anchored)
+        for _, co in reversed(if_starts):
+            if co == -1 or co >= m.start():
+                continue
+            cc = balanced_span(region, co)
+            if cc == -1 or not (co < m.start() < cc):
+                continue
+            if re.search(r"\b(true|false)\b", region[co + 1:cc]):
+                break
+            bo = region.find("{", cc)
+            if bo == -1:
+                break
+            bc = balanced_span(region, bo, "{", "}")
+            if bc == -1:
+                break
+            if re.search(r"(throw\b|CliArgError|error\s*\()", region[bo + 1:bc]):
+                return True
+            break
+    return False
+
+
+orig = open("packages/api/src/scripts/re-embed-all-vectors.ts").read()
+san = sanitize(orig)
+assert len(san) == len(orig)
+
+span = func_span(san, r"function\s+parseArgs")
+if not span:
+    sys.exit(1)
+body_san = san[span[0]:span[1]]
+body_orig = orig[span[0]:span[1]]
+
+EMPTY_VAR = (
     r"(?:!\s*checkpointPath\b"
     r"|checkpointPath\s*(?:\?\.)?\s*(?:\.trim\(\)\s*)?===?\s*(?:''|\"\")"
     r"|checkpointPath\s*(?:\?\.)?\s*(?:\.trim\(\)\s*)?\.length\s*===?\s*0"
     r"|checkpointPath\s*\?\.\s*trim\(\)\s*===?\s*(?:''|\"\"))"
 )
+if guarded_throw(body_san, EMPTY_VAR):
+    sys.exit(0)
 
-src = sanitize(open("packages/api/src/scripts/re-embed-all-vectors.ts").read())
-body = func_body(src, r"function\s+parseArgs")
-if not body:
-    sys.exit(1)
-
-for m in re.finditer(r"if\s*\(", body):
-    cond_open = body.index("(", m.start())
-    cond_close = balanced_span(body, cond_open)
-    if cond_close == -1:
-        continue
-    cond = body[cond_open + 1:cond_close]
-    if not re.search(EMPTINESS, cond):
-        continue
-    if re.search(r"\b(true|false)\b", cond):
-        continue  # tautological / dead condition — not a real guard
-    block_open = body.find("{", cond_close)
-    if block_open == -1:
-        continue
-    block_close = balanced_span(body, block_open, "{", "}")
-    if block_close == -1:
-        continue
-    block = body[block_open + 1:block_close]
-    if re.search(r"(throw\b|CliArgError|error\s*\()", block):
+# case-block scope located on ORIGINAL text (label is a string literal)
+cm = re.search(r"case\s*'--checkpoint-path'\s*:", body_orig)
+if cm:
+    nxt = re.search(r"\n\s*(case\s|default\s*:)", body_orig[cm.end():])
+    end = cm.end() + nxt.start() if nxt else len(body_orig)
+    case_san = body_san[cm.end():end]
+    ARGV_EMPTY = r"argv\s*\[[^\]]+\]\s*(?:\.trim\(\)\s*)?===?\s*(?:''|\"\")"
+    if guarded_throw(case_san, ARGV_EMPTY):
         sys.exit(0)
 sys.exit(1)

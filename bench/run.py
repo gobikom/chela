@@ -10,7 +10,7 @@ Safety contract (peer-review R2):
 - verify_cmd first token must be in VERIFY_ALLOWLIST.
 - Stall detection: no stdout/stderr from harness for STALL_TIMEOUT s while running.
 """
-import argparse, difflib, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, atexit, difflib, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 try:
@@ -63,11 +63,75 @@ def load_task(path: Path) -> dict:
     return t
 
 DIFF_MAX_BYTES = 512 * 1024
+TREE_HASH_MAX = 64 * 1024 * 1024  # files larger: size+head hashed, never fully read
+
+SANDBOX_AUTH_RW = ["~/.claude/.credentials.json"]  # EXACT files only — never the ~/.claude tree
+SANDBOX_RO_HOME = ["~/.npm-global"]                  # claude CLI install
+
+def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False):
+    """Wrap a command in bwrap: empty tmpfs HOME + minimal binds. Everything
+    outside workdir is invisible or read-only. net=False adds --unshare-net
+    (verify commands run offline). auth=True (harness only) binds EXACTLY the
+    CLI token file RW + a THROWAWAY copy of ~/.claude.json — never settings.json,
+    hooks, CLAUDE.md, commands/ or skills/, so a sandboxed agent cannot poison
+    future host sessions (security review PR#7 High #1)."""
+    home = os.path.expanduser("~")
+    cmd = ["bwrap", "--die-with-parent",
+           "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup"]
+    if not net:
+        cmd += ["--unshare-net"]
+    cmd += ["--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/etc", "/etc",]
+    resolv = os.path.realpath("/etc/resolv.conf")
+    if net and os.path.exists(resolv) and resolv != "/etc/resolv.conf":
+        cmd += ["--ro-bind", resolv, resolv]   # /etc/resolv.conf is a symlink into /run on systemd hosts
+    cmd += [
+            "--proc", "/proc", "--dev", "/dev",
+            "--tmpfs", "/tmp",
+            "--tmpfs", home]
+    for d in ("/lib", "/lib64", "/bin", "/sbin"):
+        if os.path.islink(d):
+            cmd += ["--symlink", os.readlink(d), d]
+        elif os.path.isdir(d):
+            cmd += ["--ro-bind", d, d]
+    cmd += ["--new-session"]  # close TIOCSTI terminal-injection vector
+    for m in SANDBOX_RO_HOME:
+        pth = os.path.expanduser(m)
+        if os.path.exists(pth):
+            cmd += ["--ro-bind", pth, pth]
+    if auth:
+        for m in SANDBOX_AUTH_RW:
+            pth = os.path.expanduser(m)
+            if os.path.exists(pth):
+                cmd += ["--bind", pth, pth]
+        cj = os.path.expanduser("~/.claude.json")
+        if os.path.exists(cj):
+            # throwaway copy: CLI reads real config, writes are discarded with
+            # the copy — MCP-list/trust-flag poisoning cannot reach the host
+            tf = tempfile.NamedTemporaryFile("w", suffix=".claude.json", delete=False)
+            shutil.copyfile(cj, tf.name)
+            _THROWAWAYS.append(tf.name)
+            cmd += ["--bind", tf.name, cj]
+    for pth in extra_ro:
+        cmd += ["--ro-bind", str(pth), str(pth)]
+    cmd += ["--bind", str(workdir), str(workdir), "--chdir", str(workdir)]
+    return cmd + list(inner)
+
+def sandbox_available():
+    return shutil.which("bwrap") is not None
+
+NO_SANDBOX = False
+_THROWAWAYS = []
+atexit.register(lambda: [os.unlink(f) for f in _THROWAWAYS if os.path.exists(f)])
 
 def snap_text(fp: Path) -> str:
     """Bounded, exception-safe, binary-aware read for edit_diff snapshots.
     Markers keep diffs meaningful without ever aborting the run record."""
     try:
+        if fp.is_symlink():
+            # NEVER follow: harness could point the watched file at any host
+            # path and have unsandboxed run.py exfiltrate it into the JSONL
+            return f"<symlink-not-followed:{os.readlink(fp)[:120]}>\n"
         if not fp.exists() or not fp.is_file():
             return ""
         size = fp.stat().st_size
@@ -85,8 +149,27 @@ def snap_text(fp: Path) -> str:
         return f"<unreadable:{type(e).__name__}>\n"
 
 def tree_hashes(root: Path) -> dict:
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+    """Chunked (never whole-file-in-memory), size-bounded; symlinks tracked as
+    entries (target-hash) so agent-created symlinks show up in scope diffs."""
+    out = {}
+    for p in root.rglob("*"):
+        rel = str(p.relative_to(root))
+        if p.is_symlink():
+            out[rel] = "symlink:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()[:16]
+            continue
+        if not p.is_file():
+            continue
+        h = hashlib.sha256()
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            if size > TREE_HASH_MAX:
+                h.update(fh.read(65536))
+                h.update(str(size).encode())
+            else:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+        out[rel] = h.hexdigest()
+    return out
 
 def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
     rec = {"run_id": f"{task['id']}-{harness}-{int(time.time())}", "task_id": task["id"],
@@ -99,6 +182,9 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             src = (root / fixture).resolve()
             if not src.is_relative_to(root):
                 raise ValueError(f"fixture escapes fixture-root: {fixture}")
+            for pth in src.rglob("*"):
+                if pth.is_file() and not pth.is_symlink() and pth.stat().st_nlink > 1:
+                    raise ValueError(f"fixture contains hardlinked file: {pth}")
             shutil.copytree(src, workdir, dirs_exist_ok=True, symlinks=True)
             wroot = workdir.resolve()
             for pth in workdir.rglob("*"):
@@ -124,6 +210,10 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
         timeout = int(task.get("timeout_secs", 1800))
         cmd = HARNESSES[harness](task["prompt"])
         env = harness_env()
+        if harness != "dummy" and not NO_SANDBOX:
+            if not sandbox_available():
+                raise RuntimeError("bwrap not available — real harnesses require the OS sandbox (issue #3)")
+            cmd = sandbox_cmd(cmd, workdir, net=True, auth=True)
         t0 = time.time()
         stalls, timed_out = 0, False
         proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdout=subprocess.PIPE,
@@ -164,6 +254,9 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             changed = {f for f in set(pre_hashes) | set(post)
                        if pre_hashes.get(f) != post.get(f)}
             violations = changed - set(allowed)
+            for f in changed & set(allowed):
+                if (workdir / f).is_symlink():
+                    violations.add(f + " (became symlink)")
             if violations:
                 rec["verify"] = f"SCOPE_VIOLATION: {sorted(violations)[:5]}"
                 rec["passed"] = False
@@ -178,7 +271,10 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
                 tf.write(script.read_text()); private = tf.name
             try:
-                v = subprocess.run(["python3", private], cwd=workdir,
+                vcmd = ["python3", private]
+                if sandbox_available():
+                    vcmd = sandbox_cmd(["python3", private], workdir, net=False, extra_ro=[private])
+                v = subprocess.run(vcmd, cwd=workdir,
                                    env=verify_env(workdir), capture_output=True, timeout=300)
                 rec["verify"] = "exit0" if v.returncode == 0 else f"exit{v.returncode}"
                 rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
@@ -192,6 +288,8 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             rec["verify"] = "REJECTED_CMD"; rec["passed"] = False
         else:
             try:
+                if sandbox_available() and harness != "dummy":
+                    vtok = sandbox_cmd(vtok, workdir, net=False)
                 v = subprocess.run(vtok, cwd=workdir, env=verify_env(workdir),
                                    capture_output=True, timeout=300)
                 rec["verify"] = "exit0" if v.returncode == 0 else f"exit{v.returncode}"
@@ -208,8 +306,12 @@ def main():
     ap.add_argument("--max-runs", type=int, required=True)
     ap.add_argument("--harness", required=True, choices=sorted(HARNESSES))
     ap.add_argument("--out", default="results.jsonl")
+    ap.add_argument("--no-sandbox", action="store_true",
+                    help="operator-only escape hatch; NEVER read from task files")
     ap.add_argument("--fixture-root", default="bench/fixtures")
     a = ap.parse_args()
+    global NO_SANDBOX
+    NO_SANDBOX = a.no_sandbox
     tp = Path(a.tasks)
     tasks = [load_task(p) for p in (sorted(tp.glob("*.yaml")) if tp.is_dir() else [tp])]
     runs = 0
