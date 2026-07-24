@@ -10,7 +10,7 @@ Safety contract (peer-review R2):
 - verify_cmd first token must be in VERIFY_ALLOWLIST.
 - Stall detection: no stdout/stderr from harness for STALL_TIMEOUT s while running.
 """
-import argparse, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 try:
@@ -20,7 +20,7 @@ except ImportError:
 
 STALL_TIMEOUT = 600
 HARNESSES = {
-    "claude-code": lambda prompt: ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose"],
+    "claude-code": lambda prompt: ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
     "codex":       lambda prompt: ["codex", "exec", prompt],
     "thclaws":     lambda prompt: ["thclaws", "-p", prompt],
     "chela":       lambda prompt: ["chela", "-p", prompt],  # stub — not implemented in Phase 0
@@ -55,10 +55,16 @@ def verify_env(workdir):
 
 def load_task(path: Path) -> dict:
     t = yaml.safe_load(path.read_text())
-    for req in ("id", "prompt", "verify_cmd"):
+    for req in ("id", "prompt"):
         if req not in t:
             sys.exit(f"task {path}: missing required field '{req}'")
+    if "verify_cmd" not in t and "verify_script" not in t:
+        sys.exit(f"task {path}: needs verify_cmd or verify_script")
     return t
+
+def tree_hashes(root: Path) -> dict:
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
 
 def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
     rec = {"run_id": f"{task['id']}-{harness}-{int(time.time())}", "task_id": task["id"],
@@ -88,6 +94,7 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                                 "credential.helper"], capture_output=True)
                 subprocess.run(["git", "-C", str(workdir), "config", "core.hooksPath",
                                 "/dev/null"], capture_output=True)
+        pre_hashes = tree_hashes(workdir)
         timeout = int(task.get("timeout_secs", 1800))
         cmd = HARNESSES[harness](task["prompt"])
         env = harness_env()
@@ -111,6 +118,38 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
         rec["wall_secs"] = round(time.time() - t0, 1)
         rec["timed_out"] = timed_out
         rec["stall_events"] = stalls
+        allowed = task.get("allowed_edits")
+        if allowed is not None and harness == "dummy":
+            # dummy harness writes its own marker file; exempt it (dummy-only)
+            allowed = list(allowed) + ["harness-output.txt"]
+        if allowed is not None:
+            post = tree_hashes(workdir)
+            changed = {f for f in set(pre_hashes) | set(post)
+                       if pre_hashes.get(f) != post.get(f)}
+            violations = changed - set(allowed)
+            if violations:
+                rec["verify"] = f"SCOPE_VIOLATION: {sorted(violations)[:5]}"
+                rec["passed"] = False
+                return rec
+        vs = task.get("verify_script")
+        if vs:
+            bench_root = Path(__file__).resolve().parent
+            script = (bench_root / vs).resolve()
+            if not script.is_relative_to(bench_root) or "fixtures" in script.parts:
+                raise ValueError(f"verify_script outside bench root or in fixtures: {vs}")
+            # private copy — never exposed inside workdir, immune to workdir tampering
+            with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+                tf.write(script.read_text()); private = tf.name
+            try:
+                v = subprocess.run(["python3", private], cwd=workdir,
+                                   env=verify_env(workdir), capture_output=True, timeout=300)
+                rec["verify"] = "exit0" if v.returncode == 0 else f"exit{v.returncode}"
+                rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
+            except subprocess.TimeoutExpired:
+                rec["verify"] = "VERIFY_TIMEOUT"; rec["passed"] = False
+            finally:
+                os.unlink(private)
+            return rec
         vtok = shlex.split(task["verify_cmd"])
         if not vtok or os.sep in vtok[0] or vtok[0] not in VERIFY_ALLOWLIST:
             rec["verify"] = "REJECTED_CMD"; rec["passed"] = False
