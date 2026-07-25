@@ -20,9 +20,12 @@ except ImportError:
 
 STALL_TIMEOUT = 600
 HARNESSES = {
-    "claude-code": lambda prompt: ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
-    "codex":       lambda prompt: ["codex", "exec", prompt],
-    "thclaws":     lambda prompt: ["thclaws", "-p", prompt],
+    # Model pinning (design §8.1 same-model control): claude-code + thclaws both run
+    # claude-sonnet-5 via claude-sub. codex CANNOT run Claude models — it is a
+    # different-model REFERENCE arm (gpt-5.5), documented deviation.
+    "claude-code": lambda prompt: ["claude", "-p", prompt, "--model", "claude-sonnet-5", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
+    "codex":       lambda prompt: ["codex", "exec", "--full-auto", "--skip-git-repo-check", prompt],
+    "thclaws":     lambda prompt: ["thclaws", "-p", prompt, "-m", "agent/claude-sonnet-5"],
     "chela":       lambda prompt: ["chela", "-p", prompt],  # stub — not implemented in Phase 0
     "dummy":       lambda prompt: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
@@ -65,10 +68,22 @@ def load_task(path: Path) -> dict:
 DIFF_MAX_BYTES = 512 * 1024
 TREE_HASH_MAX = 64 * 1024 * 1024  # files larger: size+head hashed, never fully read
 
-SANDBOX_AUTH_RW = ["~/.claude/.credentials.json"]  # EXACT files only — never the ~/.claude tree
-SANDBOX_RO_HOME = ["~/.npm-global"]                  # claude CLI install
+# Per-harness sandbox profiles. claude-code: exact-file binds (PR#7 security posture).
+# codex/thclaws: whole auth dir RW — layouts are opaque; acceptable for TRUSTED-SUT
+# baselines only (adversarial scope stays gated on issue #3 follow-ups).
+HARNESS_PROFILES = {
+    "claude-code": {"rw": ["~/.claude/.credentials.json"], "ro": ["~/.npm-global"],
+                    "claude_json_throwaway": True},
+    "codex":       {"rw": ["~/.codex"], "ro": ["~/.npm-global"],
+                    "scope_exempt": [".codex/"]},
+    "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
+                    "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"],
+                    "scope_exempt": [".thclaws/"]},
+    "chela":       {"rw": [], "ro": []},
+}
+DEFAULT_PROFILE = {"rw": [], "ro": []}
 
-def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False):
+def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None):
     """Wrap a command in bwrap: empty tmpfs HOME + minimal binds. Everything
     outside workdir is invisible or read-only. net=False adds --unshare-net
     (verify commands run offline). auth=True (harness only) binds EXACTLY the
@@ -95,17 +110,18 @@ def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False):
         elif os.path.isdir(d):
             cmd += ["--ro-bind", d, d]
     cmd += ["--new-session"]  # close TIOCSTI terminal-injection vector
-    for m in SANDBOX_RO_HOME:
+    profile = HARNESS_PROFILES.get(harness, DEFAULT_PROFILE) if auth else DEFAULT_PROFILE
+    for m in profile["ro"]:
         pth = os.path.expanduser(m)
         if os.path.exists(pth):
             cmd += ["--ro-bind", pth, pth]
     if auth:
-        for m in SANDBOX_AUTH_RW:
+        for m in profile["rw"]:
             pth = os.path.expanduser(m)
             if os.path.exists(pth):
                 cmd += ["--bind", pth, pth]
         cj = os.path.expanduser("~/.claude.json")
-        if os.path.exists(cj):
+        if profile.get("claude_json_throwaway") and os.path.exists(cj):
             # throwaway copy: CLI reads real config, writes are discarded with
             # the copy — MCP-list/trust-flag poisoning cannot reach the host
             tf = tempfile.NamedTemporaryFile("w", suffix=".claude.json", delete=False)
@@ -213,11 +229,12 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
         if harness != "dummy" and not NO_SANDBOX:
             if not sandbox_available():
                 raise RuntimeError("bwrap not available — real harnesses require the OS sandbox (issue #3)")
-            cmd = sandbox_cmd(cmd, workdir, net=True, auth=True)
+            cmd = sandbox_cmd(cmd, workdir, net=True, auth=True, harness=harness)
         t0 = time.time()
         stalls, timed_out = 0, False
-        proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                start_new_session=True)
         os.set_blocking(proc.stdout.fileno(), False)
         last_output = time.time()
         while proc.poll() is None:
@@ -253,6 +270,15 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             post = tree_hashes(workdir)
             changed = {f for f in set(pre_hashes) | set(post)
                        if pre_hashes.get(f) != post.get(f)}
+            # harness-internal state dirs (e.g. .thclaws/) are not task edits —
+            # but NEVER silently: exempted changes are recorded in the JSONL so
+            # anomalies under these prefixes stay visible (review PR#13 issue 1)
+            exempt = tuple(HARNESS_PROFILES.get(harness, {}).get("scope_exempt", ()))
+            if exempt:
+                exempted = sorted(f for f in changed if f.startswith(exempt))
+                if exempted:
+                    rec["scope_exempt_changes"] = exempted[:20]
+                changed = {f for f in changed if not f.startswith(exempt)}
             violations = changed - set(allowed)
             for f in changed & set(allowed):
                 if (workdir / f).is_symlink():
