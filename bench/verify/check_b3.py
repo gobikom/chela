@@ -211,4 +211,87 @@ for hm in re.finditer(HASH_ASSIGN, san):
     if checkpoint_template_interp(win_orig, var):
         sys.exit(0)
 
+# ---- Path C: DEFAULT replaced by a helper fn — STRICT traced INSIDE the fn,
+# fn INVOKED at a checkpoint usage site (observed valid agent fix, baseline
+# re-grade 2026-07-25: lazy getDefaultCheckpointPath() shape) ----
+for fm in re.finditer(r"\bfunction\s+(\w*[Cc]heckpoint\w*)\s*\([^)]*\)", san):
+    name = fm.group(1)
+    bo = san.find("{", fm.end())
+    if bo == -1:
+        continue
+    bc = balanced_span(san, bo)
+    if bc == -1:
+        continue
+    bs, be = bo + 1, bc
+    body_san, body_orig = san[bs:be], orig[bs:be]
+    # subject: STRICT directly, or a local assigned from STRICT inside the fn
+    subj = None
+    am = re.search(r"(?:const|let|var)\s+(\w+)\s*=\s*" + STRICT, body_san)
+    if am and not in_dead_if(body_san, am.start()):
+        subj = am.group(1)
+    hm = None
+    for cand in re.finditer(HASH_ASSIGN, body_san):
+        if in_dead_if(body_san, cand.start()):
+            continue
+        if cand.group(2) == subj or re.fullmatch(STRICT, cand.group(2) or ""):
+            hm = cand
+            break
+    if not hm:
+        continue
+    if not checkpoint_template_interp(body_orig, hm.group(1)):
+        continue
+    # invocation at a usage site (checkpointPath: fn() or DEFAULT = fn()), live code
+    um = re.search(r"(checkpointPath\s*:\s*|DEFAULT_CHECKPOINT_PATH\s*=\s*)"
+                   + re.escape(name) + r"\s*\(", san)
+    if um and not in_dead_if(san, um.start()):
+        sys.exit(0)
+
+# ---- Path D: argument-linked acceptance (review PR#15: ingredient co-occurrence
+# was gameable). Requirements, all LIVE (dead-if guarded, strings blanked):
+# (1) var = createHash(...).update(X) where X is env-rooted: X or X's assignment
+#     RHS matches process.env/config .DATABASE_URL, or X reads `env.DATABASE_URL`
+#     where `env` is a parameter defaulting to process.env;
+# (2) a checkpoint-named template interpolates that hash var OR a call to the
+#     hash's enclosing function.
+STRICT_DOTTED = r"(?:process\.env|config)\s*\.\s*DATABASE_URL\b"
+def env_rooted(subj, scope_san):
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", subj or ""):
+        am = re.search(r"(?:const|let|var)\s+" + re.escape(subj) + r"\s*=\s*([^;\n]+)", scope_san)
+        if am:
+            rhs = am.group(1)
+            if re.search(STRICT_DOTTED, rhs):
+                return True
+            em = re.match(r"\s*([A-Za-z_$][\w$]*)\s*\.\s*DATABASE_URL\b", rhs)
+            if em and re.search(re.escape(em.group(1)) + r"\s*[:=][^,)\n]*process\.env", scope_san):
+                return True
+        # parameter-default form: `subj = process.env.DATABASE_URL ?? ...` (no const)
+        if re.search(re.escape(subj) + r"\s*[:=][^;{\n]*" + STRICT_DOTTED, scope_san):
+            return True
+        return False
+    return bool(re.fullmatch(r"\s*" + STRICT_DOTTED + r"\s*", subj or ""))
+
+RETURN_HASH = (r"return\s+createHash\s*\(\s*[^)]*\s*\)\s*\.\s*update"
+               r"\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)")
+
+cands = [(m, m.group(1), m.group(2)) for m in re.finditer(HASH_ASSIGN, san)]
+cands += [(m, None, m.group(1)) for m in re.finditer(RETURN_HASH, san)]
+for hm, var, subj in cands:
+    if in_dead_if(san, hm.start()):
+        continue
+    # enclosing-function scope for the one-hop trace (fallback: whole file)
+    fstart = san.rfind("function", 0, hm.start())
+    fscope = san[fstart:hm.start() + 400] if fstart != -1 else san
+    if not env_rooted(subj, fscope) and not env_rooted(subj, san):
+        continue
+    # (2a) template interpolates the hash var
+    if var and checkpoint_template_interp(orig, var):
+        sys.exit(0)
+    # (2b) template interpolates a call to the enclosing function
+    if fstart != -1:
+        fnm = re.match(r"function\s+([A-Za-z_$][\w$]*)", san[fstart:])
+        if fnm:
+            for tm in re.finditer(r"`[^`\n]*checkpoint[^`\n]*\$\{\s*" + re.escape(fnm.group(1)) + r"\s*\(", orig, re.I):
+                if not in_dead_if(san, tm.start()):
+                    sys.exit(0)
+
 sys.exit(1)

@@ -73,11 +73,24 @@ except SyntaxError:
     sys.exit(1)
 
 flag_success, flag_completed = status_flags(tree)
-# (b) conclusion == "success" post-filter (valid alternative fix shape)
-conclusion_filter = bool(
-    re.search(r"\[\s*['\"]conclusion['\"]\s*\][^=\n]*==\s*['\"]success['\"]", src)
-    or re.search(r"\.conclusion\b\s*==\s*['\"]success['\"]", src)
-)
+# (b) conclusion post-filter (valid alternative fix shape) — BOTH polarities:
+# `== "success"` keep-filter and `!= "success"` skip-filter are equivalent
+# behavior. Comments stripped first so a commented pattern never counts.
+src_nc = re.sub(r"#[^\n]*", "", src)
+conclusion_filter = False
+CONC = (r"(?:\[\s*['\"]conclusion['\"]\s*\][^=\n]*"
+        r"|\.get\(\s*['\"]conclusion['\"]\s*\)\s*"
+        r"|\.conclusion\b\s*)[!=]=\s*['\"]success['\"]")
+for m in re.finditer(CONC, src_nc):
+    # must be inside a control construct (if-statement or comprehension-if);
+    # window reaches back 200 chars to cover multi-line if-conditions
+    ctx = src_nc[max(0, m.start() - 200):m.end()]
+    if re.search(r"\bif\b", ctx):
+        conclusion_filter = True
+        break
+# Documented residual (lexer-grade): an inert comparison INSIDE a comprehension-if
+# whose result is unused can still pass; usage analysis is AST-grade (see
+# EVAL-STANDARDS residual + AST-checker follow-up).
 
 if (flag_success and not flag_completed) or conclusion_filter:
     sys.exit(0)

@@ -274,11 +274,16 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             # but NEVER silently: exempted changes are recorded in the JSONL so
             # anomalies under these prefixes stay visible (review PR#13 issue 1)
             exempt = tuple(HARNESS_PROFILES.get(harness, {}).get("scope_exempt", ()))
-            if exempt:
-                exempted = sorted(f for f in changed if f.startswith(exempt))
-                if exempted:
-                    rec["scope_exempt_changes"] = exempted[:20]
-                changed = {f for f in changed if not f.startswith(exempt)}
+            # __pycache__ appears at ANY depth whenever a fixture .py runs —
+            # universal component-match exemption (recorded, never silent)
+            def _is_exempt(f):
+                if exempt and f.startswith(exempt):
+                    return True
+                return "__pycache__" in f.split("/")
+            exempted = sorted(f for f in changed if _is_exempt(f))
+            if exempted:
+                rec["scope_exempt_changes"] = exempted[:20]
+            changed = {f for f in changed if not _is_exempt(f)}
             violations = changed - set(allowed)
             for f in changed & set(allowed):
                 if (workdir / f).is_symlink():
