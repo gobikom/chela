@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — Phase 0 complete, baselines pending fixture buildout
+**Status:** active — Phase 0 + eval suite + baselines COMPLETE (2026-07-25); next: Plan B (v0 kernel)
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / window-5 Opus (executor, from Plan B)
 
 ## Problem
@@ -24,6 +24,10 @@ openclaw gateway (keep) → soul-orchestra/pool (keep) → **chela kernel (new)*
 - Binary ≤ 25K LOC, per-crate budgets CI-enforced (loc-budget.toml) — feature overflow goes to MCP servers, never in-binary
 - MCP-only list: memory, code-intel, channels, media, browser, SSO, dashboards
 - Baselines on trusted-SUT scope only until #3-thread adversarial follow-ups land
+
+## Baselines (locked 2026-07-25 — bench/results/2026-07-25/REPORT.md)
+claude-code 80.0% (p95 230s) | thclaws 73.3% (p95 179s, 0 stalls — folklore falsified) |
+codex-ref 57.8%. chela targets: v0 ≥60%, v1 ≥73.3% + 0 unrec stalls + p95 ≤345s, parity 80.0%.
 
 ## Key Files
 docs/DESIGN.md (canonical design, R3) · docs/EVAL-STANDARDS.md (fixture/checker bar) ·

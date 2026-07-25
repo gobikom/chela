@@ -14,8 +14,9 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 | Phase 0 — scaffold, CI LOC gate, vendor governance | ✅ complete (9/9 ACs) |
 | Benchmark harness + OS sandbox (bwrap) | ✅ complete (#3, #5 closed) |
 | Smoke (B1/B2, real claude-code, sandboxed) | ✅ both passed |
-| Baselines (15 tasks × 3 runs × 3 harnesses) | ⏳ needs 13 more fixtures |
-| v0 kernel (Plan B) | ⏳ authored from baseline data |
+| Benchmark suite (15 source-pinned tasks + spoof library) | ✅ complete (#9-#12) |
+| Baseline campaign (135 runs, 3 arms, 0 stalls) | ✅ complete — [results](bench/results/2026-07-25/REPORT.md) |
+| v0 kernel (Plan B) | ⏳ next — targets: v0 ≥60%, v1 ≥73.3% (thclaws bar), parity 80.0% |
 
 ## Layout
 
