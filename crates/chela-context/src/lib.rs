@@ -1,1 +1,25 @@
-//! chela-context — Phase 0 stub. See design doc §4.
+//! chela-context — session store, JSON plumbing, usage accounting, and the
+//! single home for tool-output rendering.
+//!
+//! This is the base layer of the workspace: it depends on no other chela crate.
+//! `session` and `usage` are mutually recursive upstream (a message carries
+//! `TokenUsage`, a tracker is rebuilt from a `Session`) and `session` renders
+//! through `json`, so all three live here together — see PATCHES.md for the
+//! placement deviation from the extraction map (PSak ruling 2026-07-25).
+
+pub mod json;
+pub mod render;
+pub mod session;
+pub mod usage;
+
+pub use json::{JsonError, JsonValue};
+pub use render::{
+    render_tool_output, render_tool_output_with_limit, truncate_output, RenderedOutput,
+    DEFAULT_MAX_OUTPUT_CHARS,
+};
+pub use session::{
+    ContentBlock, ConversationMessage, MessageRole, Session, SessionError, UNASSIGNED_MESSAGE_ID,
+};
+pub use usage::{
+    format_usd, pricing_for_model, ModelPricing, TokenUsage, UsageCostEstimate, UsageTracker,
+};

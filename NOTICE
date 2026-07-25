@@ -1,7 +1,29 @@
 chela — the lean, learning agent harness
 Copyright (c) 2026 gobikom
 
-This project will incorporate code derived from:
-- claw-code (clean-room Claude Code architecture rewrite), pinned f77886a712461a464bec546c0edf9ef46821d146
-- thClaws (native-Rust agent workspace), pinned d18302216022bb0dbf3af18a8f99d337be0b4f40
-Both MIT OR Apache-2.0. See vendor/MANIFEST.md and PATCHES.md for provenance.
+Licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+
+This project incorporates code derived from the following upstreams. Licences were
+verified at the pinned SHAs on 2026-07-25; they are NOT identical, and the difference
+is deliberate rather than an oversight.
+
+- claw-code (clean-room Claude Code architecture rewrite)
+  Pinned: f77886a712461a464bec546c0edf9ef46821d146
+  Licence: MIT
+    Declared as `license = "MIT"` in rust/Cargo.toml [workspace.package]. Upstream ships
+    no LICENSE text file at this SHA, so chela preserves the MIT text on its behalf at
+    vendor/LICENSE-MIT-clawcode, attributed to the claw-code authors. claw-code-derived
+    code is MIT only — not dual-licensed.
+    IN USE: crates/chela-{context,kernel,providers,tools} contain derived code.
+    See vendor/MANIFEST.md for the per-file mapping and PATCHES.md for every change.
+
+- thClaws (native-Rust agent workspace)
+  Pinned: d18302216022bb0dbf3af18a8f99d337be0b4f40
+  Licence: MIT OR Apache-2.0 (upstream ships both LICENSE-MIT and LICENSE-APACHE)
+    NOT IN USE as of v0: no thclaws code is vendored. Recorded here because v1 pins
+    exist in vendor/MANIFEST.md. See the F1 note there for why its claude-sub provider
+    is never vendored.
+
+MIT-only vendored portions are compatible with chela's own MIT OR Apache-2.0 offer;
+recipients choosing Apache-2.0 for chela still receive the claw-code-derived portions
+under MIT.

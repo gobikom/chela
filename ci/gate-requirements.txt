@@ -1,0 +1,31 @@
+# Python dependencies for the CI gates, pinned by version AND hash.
+#
+# Installed upstream of every security gate, so an unpinned install would mean the gates
+# parse the workflows using whatever PyPI served that day (review R4-d).
+#
+# ## Why wheels, not the sdist — correcting an earlier claim in this file
+#
+# This previously pinned the sdist ONLY, on the reasoning that it meant far fewer artifacts
+# to verify. That was wrong, and wrong in the dangerous direction: it ENLARGED the
+# unverified surface it claimed to shrink. (The original wording is deliberately not quoted
+# here — the drift gate bans that phrasing outright, and a grep cannot tell a quotation from
+# a claim.) Installing an sdist triggers a PEP 517 build, and build
+# isolation then fetches setuptools, wheel, Cython and packaging fresh from PyPI —
+# unpinned, unhashed — and EXECUTES them (setup.py, Cython codegen) upstream of every gate.
+# Real count was 1 verified artifact plus 4 unverified code-executing ones, not 1 instead
+# of 40. A reviewer measured it (review R4-3).
+#
+# Wheels are pre-built, so nothing is compiled and no build backend is fetched: pip
+# verifies the hash and unpacks. Only the interpreter-matching wheel is downloaded, so
+# listing several is not 40 downloads — it is one download and N candidate hashes.
+#
+# No sdist is listed on purpose. If no wheel matches the runner interpreter, pip fails
+# loudly rather than silently falling back to a build that re-opens the hole. Fail closed.
+#
+# To update: bump the version and take the manylinux x86_64 wheel hashes for the
+# interpreters in play from https://pypi.org/pypi/PyYAML/<version>/json.
+pyyaml==6.0.2 \
+    --hash=sha256:ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed \
+    --hash=sha256:3ad2a3decf9aaba3d29c8f537ac4b243e36bef957511b4766cb0057d32b0be85 \
+    --hash=sha256:80bab7bfc629882493af4aa31a4cfa43a4c57c83813253626916b8c7ada83476 \
+    --hash=sha256:70b189594dbe54f75ab3a1acec5f1e3faa7e8cf2f1e08d9b561cb41b845f69d5

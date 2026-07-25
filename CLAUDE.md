@@ -15,6 +15,12 @@ A session opened in this repo is the **chela-dev executor** (L1):
   is moving functionality to an MCP server — not raising the budget.
 - Benchmark runs: ONLY via bench/run.py with explicit --max-runs and --harness.
   Never invoke agent CLIs in a loop directly.
+- Destructive probing happens OUTSIDE the repo. Any probe that creates or deletes
+  directories runs in a scratch dir (`mktemp -d`), never inside the tree — not even
+  transiently, and not even in a directory you created. "I will delete only what I
+  made" is not a safety property when `rm -rf` takes a parent: a probe fixture built
+  inside `bench/fixtures/` cost 33 real files in the working tree. Copy what the
+  probe needs into scratch and run it there.
 
 ## Layout
 

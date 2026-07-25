@@ -161,8 +161,19 @@ add-on client, not a kernel change.
 
 | Source | Take | Leave |
 |---|---|---|
-| **claw-code** (instructkr, clean-room Claude Code rewrite) | Rust crates `tools/` + `runtime/conversation.rs` as kernel skeleton; **PARITY.md as the feature checklist** (tool registry surface, StreamingToolExecutor / toolExecution / toolHooks / toolOrchestration split); known gaps (plugins absent, hooks parsed-not-executed) = pre-known backlog | Python stubs (architecture reference only) |
-| **thclaws** | providers + subscription auth (codex_auth, claude-sub, GLM), compaction.rs, confine.rs, hooks.rs — extract as crates | GUI, Media Studio, Telegram/LINE, SSO, multi-tenant, filmscript — 80% of the 177K LOC |
+| **claw-code** (instructkr, clean-room Claude Code rewrite) | Rust crates `tools/` + `runtime/conversation.rs` as kernel skeleton; **plus `runtime/oauth.rs` + `api/client.rs` Bearer path + the OAuth bootstrap block in `rusty-claude-cli/src/main.rs` — this is where v0 claude-sub auth comes from (F1)**; **PARITY.md as the feature checklist** (tool registry surface, StreamingToolExecutor / toolExecution / toolHooks / toolOrchestration split); known gaps (plugins absent, hooks parsed-not-executed) = pre-known backlog | Python stubs (architecture reference only); `runtime/config.rs` (Claude-Code settings hierarchy — rewritten fresh); the 3.9K-LOC CLI `main.rs` beyond the OAuth block |
+| **thclaws** | ~~providers + subscription auth (codex_auth, claude-sub, GLM), compaction.rs, confine.rs, hooks.rs — extract as crates~~ → **CORRECTED per F1: nothing in v0.** v1 pins recorded in vendor/MANIFEST.md: compaction.rs (1111), confine.rs (1068), hooks.rs (740) | GUI, Media Studio, Telegram/LINE, SSO, multi-tenant, filmscript — 80% of the 177K LOC; **and `providers/agent_sdk.rs` — never vendored (F1)** |
+
+**F1 correction (2026-07-25, ratified devlead-codex at plan R1, verified against both
+pinned SHAs).** The row above originally named thclaws as the claude-sub source. That was
+wrong: thclaws' "claude-sub" (`providers/agent_sdk.rs`, 688 LOC) **spawns Claude Code as a
+subprocess** (`claude --output-format stream-json …`). Vendoring it would make chela depend
+on Claude Code and render the same-model parity benchmark circular, so it is never
+vendored. thclaws' `providers/anthropic.rs` (1377 LOC) is API-key SSE — the §10 fallback,
+not the primary path. claw-code ships native claude-sub OAuth (generic PKCE + token store +
+refresh in `runtime/oauth.rs`, `AuthCredentials::BearerToken` in `api/client.rs`, and the
+Anthropic OAuth bootstrap at `rusty-claude-cli/src/main.rs:452`), so v0 takes it from
+there. Net effect: **thclaws contributes nothing to v0.**
 | **hermes-agent** (219K★, Python) | concepts only: closed learning loop (auto-skill creation, self-improving skills, FTS5 session search), script-RPC tools (zero-context-cost pipelines), terminal-backend abstraction trait (local/Docker/SSH/Modal/Daytona), agentskills.io compatibility | all code (Python) |
 | **tinyagi** (TS) | SQLite message queue pattern: atomic + retry + dead-letter, concurrent-across-agents / sequential-per-agent — note for future pool upgrade | all code; orchestration overlaps soul-orchestra |
 | **openclaw gateway** | nothing to build — it stays as the channel layer; chela never touches channels | — |
@@ -262,7 +273,7 @@ Migration order rationale: dev agents first (review gates catch failures), orche
 | Scope creep back to thclaws-style monolith | LOC budget in CI; MCP-first law; PARITY.md gaps triaged, not auto-adopted |
 | Stall root cause unknown (may reproduce in chela) | Phase 1 diagnosis via benchmark replay BEFORE writing kernel code (INVESTIGATE-FIRST) |
 | Prompt-cache economics | append-only prefix discipline in context crate from v0 |
-| **Provider auth extraction = highest unknown** (codex R2 issue 5): claude-sub/codex-sub ToS/legal fragility, credential isolation across agents, rate limits, account lockout, token-refresh failure modes | reuse thclaws' production-proven auth code unchanged (dev-thclaws runs on it today — risk is bounded, not novel); per-agent credential isolation; refresh + backoff telemetry from v0; **exit gate:** if claude-sub auth proves fragile in v0, fall back to API-key billing for benchmarks and escalate cost decision to นุด. ToS posture = นุด decision, flagged before v0 build |
+| **Provider auth extraction = highest unknown** (codex R2 issue 5): claude-sub/codex-sub ToS/legal fragility, credential isolation across agents, rate limits, account lockout, token-refresh failure modes | ~~reuse thclaws' production-proven auth code unchanged (dev-thclaws runs on it today — risk is bounded, not novel)~~ → **CORRECTED per F1: reuse claw-code's native OAuth PKCE machinery (`runtime/oauth.rs`), which is Claude Code's own flow shape. thclaws' claude-sub is a Claude Code subprocess wrapper and is not vendored** — so the "production-proven, bounded" framing no longer applies and the risk is genuinely novel for chela; negative-path coverage is AC4; per-agent credential isolation (one store per `$CHELA_HOME`, 0600) lands in M1; refresh + backoff telemetry from v0; **exit gate:** if claude-sub auth proves fragile in v0, fall back to API-key billing (vendor thclaws `providers/anthropic.rs` at that point only) and escalate the cost decision to นุด. ToS posture = นุด decision, flagged before v0 build |
 | Kernel policies block legitimate recovery | override + audit model in §4.3 (fail-mode per class, logged overrides, recovery path per policy) |
 
 ## 11. Decisions & Open Questions

@@ -1,12 +1,122 @@
 # Vendor Manifest
 
 Governance: design doc §11.1 (vendor-pin, R3 APPROVED; นุด confirmed 2026-07-24).
-No code copied in Phase 0 — pins recorded below; per-file mapping populated in v0.
+Pristine upstream copies live under `vendor/<upstream>-<short-sha>/` and are excluded
+from the LOC gate. Files under `crates/` are chela-owned: renamed, slimmed, and logged
+in PATCHES.md. `scripts/vendor-audit.sh` checks this file against the tree in both
+directions and verifies every pristine copy still matches its pinned blob.
+
+Snapshot integrity is recorded in `vendor/<upstream>-<short-sha>/BLOBS.sha` — the blob
+SHA-1 of every snapshot file as it existed at the pin. The audit enforces that list
+everywhere (so a hosted CI runner with no upstream clone still catches tampering) and,
+when the upstream repo *is* present, re-verifies the list itself against the pin so a
+forged entry is caught too. Regenerate it only when the pin changes.
+
+`BLOBS.sha` alone would still be self-certifying, since it is committed in the same PR it
+validates. `scripts/vendor-blobs-digest.sh` closes that: the expected SHA-256 of
+`BLOBS.sha` is a literal in `.github/workflows/ci.yml`, so laundering an edited vendored
+file requires a reviewed workflow change. **When the vendor pin changes, that literal must
+be updated too** — run `scripts/vendor-blobs-digest.sh` with no arguments to print the new
+value, and record the pin bump in PATCHES.md.
+
+## Upstream pins
 
 | Source | Repo | Pinned SHA | License | Copied files |
 |---|---|---|---|---|
-| claw-code | instructkr claw-code (local: ~/repos/agents/claw-code) | `f77886a712461a464bec546c0edf9ef46821d146` | MIT/Apache-2.0 | none yet (v0: tool loop skeleton) |
-| thclaws | thClaws/thClaws (local: ~/repos/agents/thclaws) | `d18302216022bb0dbf3af18a8f99d337be0b4f40` | MIT OR Apache-2.0 | none yet (v0: providers/auth, compaction, confine, hooks) |
+| claw-code | instructkr claw-code (local: ~/repos/agents/claw-code) | `f77886a712461a464bec546c0edf9ef46821d146` | **MIT** (see licence note below) | 20 mapped files → `crates/`; 25 files snapshotted in `vendor/claw-code-f77886a/` |
+| thclaws | thClaws/thClaws (local: ~/repos/agents/thclaws) | `d18302216022bb0dbf3af18a8f99d337be0b4f40` | MIT OR Apache-2.0 | **v0: none (F1); v1 pins:** `compaction.rs` (1111), `confine.rs` (1068), `hooks.rs` (740) |
 
-Rules: copied crates are renamed `chela-*` immediately; every local modification is
-logged in PATCHES.md; monthly upstream-diff review (logged even when nothing is taken).
+### F1 — why thclaws contributes nothing to v0
+
+thclaws' "claude-sub" provider (`providers/agent_sdk.rs`, 688 LOC) **spawns Claude Code
+as a subprocess** (`claude --output-format stream-json …`). Vendoring it would make chela
+depend on Claude Code and render the same-model parity benchmark circular. It is NOT
+vendored, ever. Its `providers/anthropic.rs` (1377 LOC) is API-key SSE — the design §10
+fallback path, not the primary one, vendored only if the claude-sub auth exit gate fires.
+v0's claude-sub OAuth comes from claw-code instead (`runtime/oauth.rs` +
+`AuthCredentials::BearerToken` in `api/client.rs` + the OAuth bootstrap block in
+`rust/crates/rusty-claude-cli/src/main.rs`). Ratified by devlead-codex at plan review R1 against both
+pinned SHAs.
+
+### Licence note (verified at the pin, 2026-07-25)
+
+claw-code declares `license = "MIT"` in `rust/Cargo.toml` `[workspace.package]` and ships
+**no LICENSE text file anywhere in the tree** at `f77886a`
+(`git ls-tree -r f77886a | grep -iE 'licen|notice|copying'` → empty). So:
+
+- claw-code-derived code is **MIT only**. It is NOT dual MIT/Apache-2.0 — an earlier
+  NOTICE claimed that in error; corrected in this PR.
+- Because MIT requires the licence text to accompany substantial portions and upstream
+  ships none, chela preserves it conservatively: `vendor/LICENSE-MIT-clawcode` holds the
+  standard MIT text attributed to the claw-code upstream.
+- **Upstream compliance gap** (not chela's to fix): claw-code publishes MIT-licensed code
+  with no licence file. Filing an upstream issue is a นุด decision, deliberately not a
+  blocker for M1.
+- thclaws genuinely ships `LICENSE-MIT` + `LICENSE-APACHE`, so its row keeps
+  MIT OR Apache-2.0. chela's own dual-licence posture is unchanged; MIT-only vendored
+  portions are compatible with it.
+
+## Per-file mapping — claw-code @ `f77886a`
+
+`Treatment` is one of COPY (byte-identical), SLIM (copy minus deleted code),
+MODIFIED (copy with behavioural change), PARTIAL (only a named block copied),
+REWRITE (fresh code, upstream not copied), STUB (fresh minimal stand-in),
+DELETE (not brought over at all).
+
+| Source path (upstream) | Blob SHA | Dest (chela) | Treatment | Notes |
+|---|---|---|---|---|
+| rust/crates/runtime/src/json.rs | `d829a1584c19308c2e061c8d9f9b0eb9c2db5c9a` | crates/chela-context/src/json.rs | COPY | byte-identical |
+| rust/crates/runtime/src/session.rs | `beaa435e378227996518280f5b75dee475fb746e` | crates/chela-context/src/session.rs | MODIFIED | stable rowids + plain-text `content` column (FTS5-readiness); `Session::push`/`with_messages` |
+| rust/crates/runtime/src/usage.rs | `04e28dfbb656e7f8e672a55238a66295b193f3e8` | crates/chela-context/src/usage.rs | MODIFIED | code unchanged; one test updated for the new `Session` constructor |
+| rust/crates/runtime/src/conversation.rs | `f7a774103e9655be02095e2cb926d79e685a2a7a` | crates/chela-kernel/src/conversation.rs | SLIM | hooks deleted; compaction re-pointed at the v0 stub; prompter arg dropped |
+| rust/crates/runtime/src/prompt.rs | `6cfda445e444923988aa785ac12cffe9a354a9ac` | crates/chela-kernel/src/prompt.rs | SLIM | output-style + runtime-config sections dropped (headless) |
+| rust/crates/runtime/src/config.rs | `368e7c5793c8f3ecb76975023a72cd3f373ea3d4` | crates/chela-kernel/src/config.rs | REWRITE | 1058 LOC Claude-Code settings hierarchy NOT copied; ~200 LOC chela config written fresh |
+| rust/crates/runtime/src/compact.rs | `e227019c7b3f809f4cff9999fee17df5f3db247d` | crates/chela-kernel/src/compact.rs | STUB | compaction is v1; stub reports exhaustion, never rewrites |
+| rust/crates/runtime/src/permissions.rs | `bed2eab03cd1d710cf0d11ef92f8d33638b7d53b` | crates/chela-kernel/src/permissions.rs | STUB | allow-all in v0 headless; policy engine is v1 (chela-policy) |
+| rust/crates/runtime/src/hooks.rs | `36756a0c25476d53f1c30e344c100cc9644cc8f9` | — | DELETE | hooks are v2; call sites stripped from conversation.rs |
+| rust/crates/runtime/src/lib.rs | `—` | crates/chela-kernel/src/lib.rs | PARTIAL | only `test_env_lock()` copied; the re-export block is chela-specific |
+| rust/crates/runtime/src/lib.rs | `—` | crates/chela-providers/src/lib.rs | PARTIAL | same `test_env_lock()` helper; the re-export block is chela-specific |
+| rust/crates/api/src/client.rs | `7ef7e832b2df0e7782ac12b451043f88d77ab7d7` | crates/chela-providers/src/client.rs | MODIFIED | `runtime::` imports re-pointed to `chela_kernel` / `crate::oauth`; no logic change |
+| rust/crates/api/src/sse.rs | `d7334cd5e4379b254828eec21bc7189c5eac740c` | crates/chela-providers/src/sse.rs | COPY | byte-identical |
+| rust/crates/api/src/types.rs | `45d5c0824e626231e1885b6dbf6ab0fa05a9a251` | crates/chela-providers/src/types.rs | COPY | byte-identical |
+| rust/crates/api/src/error.rs | `2c3169138ef47f6ee0d243edeaeb3d9e68204a13` | crates/chela-providers/src/error.rs | COPY | byte-identical |
+| rust/crates/runtime/src/oauth.rs | `3f30a004a95825b48d572ce47d6f511e171f0083` | crates/chela-providers/src/oauth.rs | MODIFIED | credential store re-homed to `$CHELA_HOME` at 0600; Claude Code store read-only fallback |
+| rust/crates/rusty-claude-cli/src/main.rs | `7cb70decb24f5642c4b6da5f57ed9e156e4fd8f5` | crates/chela-providers/src/anthropic.rs | PARTIAL | only the `default_oauth_config()` block (@:452) + callback port; the other ~3.8K LOC NOT copied |
+| rust/crates/tools/src/lib.rs | `4071c9b9d88f28566f783dd3a22664ced0e2fbfe` | crates/chela-tools/src/lib.rs | SLIM | 4240 → 5-tool surface; 4 specs verbatim, `done` fresh; 15 tools + sub-agent spawner dropped |
+| rust/crates/runtime/src/bash.rs | `a159ec64d55952051df0509982c91bef4f147097` | crates/chela-tools/src/bash.rs | MODIFIED | sandbox profile from `SandboxConfig::default()` instead of `ConfigLoader` (breaks a crate cycle) |
+| rust/crates/runtime/src/file_ops.rs | `a647b852a89581c3fc6be7b05fb827ffd7bfb58e` | crates/chela-tools/src/file_ops.rs | SLIM | `write_file` + `glob_search` deleted (not v0 tools) |
+| rust/crates/runtime/src/sandbox.rs | `3d834eda9bb8734b148de21b80f2132d5df2a28e` | crates/chela-tools/src/sandbox.rs | SLIM | container detection + profile machinery stripped; defaults to off (bench uses external bwrap) |
+
+### Placement deviation from the approved extraction map
+
+The plan's map sent `json.rs` and `usage.rs` to **chela-kernel** and `session.rs` to
+**chela-context**. That split is not expressible in Rust: upstream `session.rs` imports
+`usage::TokenUsage` while `usage.rs` imports `session::Session` (mutual recursion inside
+one upstream crate), and `session.rs` also renders through `json`. Any kernel/context
+split of those three files is a crate-level cycle.
+
+Resolution (PSak ruling, 2026-07-25): all three land in **chela-context** as the base
+layer; chela-kernel depends on it and re-exports `usage`/`session` so the loop's API is
+unchanged. Vendored files stay byte-identical apart from the logged modifications, which
+is what governance optimises for. The original map is preserved in this paragraph for
+traceability.
+
+## Written fresh (no vendor source)
+
+| Dest | Purpose |
+|---|---|
+| crates/chela-context/src/render.rs | tool-output rendering + truncation — the single absorption point for v1 token discipline (plan "v0 non-foreclosure requirements" §2) |
+| crates/chela-context/src/lib.rs | crate root / re-exports |
+| crates/chela-transport/src/lib.rs | stream-json emitter per design §7 — M2 |
+| crates/chela-policy/src/lib.rs | v1 policy engine — placeholder |
+| crates/chela-rpc/src/lib.rs | v1 script-RPC — placeholder |
+| crates/chela/src/main.rs | CLI arg parsing — M2 |
+
+## Rules
+
+- Copied crates are renamed `chela-*` immediately.
+- Every local modification of a vendored file is logged in PATCHES.md with a date.
+- Any transitive dependency discovered during extraction gets an explicit verdict
+  (COPY / REWRITE / STUB / DELETE) recorded in PATCHES.md before the PR merges — no
+  silent additions.
+- Monthly upstream-diff review, logged in PATCHES.md even when nothing is cherry-picked.

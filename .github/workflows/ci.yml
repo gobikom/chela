@@ -5,14 +5,71 @@ on:
     branches: [main]
 permissions:
   contents: read
+
+# SECURITY: never interpolate `${{ ... }}` inside a `run:` block. GitHub substitutes the
+# expression textually before bash sees it, so attacker-controlled values (branch names,
+# PR titles, author names) become CODE. A branch named `$(<x)` was able to bypass the
+# bench-separation gate below by making Rule B read a committed file's contents as the
+# branch name. Pass such values through an `env:` block and reference them as "$VAR",
+# which bash treats as data. `if:` conditions are evaluated by GitHub, not bash, and are
+# safe. Any new `run:` step must follow this rule — see ci/test-bench-separation.sh for
+# the regression test.
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
+      # dependency explicit instead of trusting the runner image to keep shipping it.
+      - name: install gate dependencies
+        run: |
+          if python3 -c 'import yaml' 2>/dev/null; then exit 0; fi
+          # Pinned by version AND hash, wheels only. This step runs upstream of every
+          # security gate. --only-binary is not optional: an sdist would trigger a PEP 517
+          # build whose isolation fetches setuptools/wheel/Cython/packaging unpinned and
+          # EXECUTES them here, which is a larger unverified surface than the one the pin
+          # closes. --no-deps because PyYAML has none and a transitive dep would arrive
+          # unhashed. Dead code on ubuntu-latest (PyYAML is preinstalled) — which is
+          # exactly why it has to be safe on the day it fires.
+          pip install --quiet --require-hashes --only-binary :all: --no-deps \
+            -r ci/gate-requirements.txt
+          python3 -c 'import yaml'
       - name: cargo check
-        run: cargo check --workspace
+        run: cargo check --workspace --all-targets
+      - name: cargo test
+        run: cargo test --workspace
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
         run: ci/test-loc-gate.sh
+      - name: vendor snapshot digest (drift + post-hoc tamper check, see #21)
+        # Expected SHA-256 of vendor/<pin>/BLOBS.sha. Catches accidental drift and
+        # post-hoc tampering. It does NOT stop same-PR laundering: this workflow runs from
+        # the PR head, so a single PR can change the vendored file, BLOBS.sha, and this
+        # literal together — demonstrated end-to-end in review. Real anchor tracked in #21;
+        # human review of this file is the compensating control. Update ONLY on a pin bump.
+        env:
+          EXPECTED_BLOBS_SHA256: 00fbe770aa5b31643351acf6c613cacf0341b8f671b5f5cc5ab6d326b40134e2
+        run: scripts/vendor-blobs-digest.sh "$EXPECTED_BLOBS_SHA256"
+      - name: vendor audit
+        run: scripts/vendor-audit.sh
+      - name: vendor audit self-test
+        run: ci/test-vendor-audit.sh
+
+  # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
+  # that grades it. PR-only — a push to main has no meaningful base to diff against.
+  bench-separation:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: executor/bench separation gate
+        # Refs arrive as env values, never as interpolated code. See the note above.
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: scripts/bench-separation-gate.sh "origin/$BASE_REF" HEAD "$HEAD_REF"
+      - name: bench separation self-test
+        run: ci/test-bench-separation.sh

@@ -6,3 +6,27 @@ members = ["crates/*"]
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+# Pinned to match the vendored claw-code snapshot (vendor/MANIFEST.md) so the
+# extracted code compiles against the dependency versions it was written for.
+[workspace.dependencies]
+chela-context = { path = "crates/chela-context" }
+chela-kernel = { path = "crates/chela-kernel" }
+chela-providers = { path = "crates/chela-providers" }
+chela-tools = { path = "crates/chela-tools" }
+glob = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "time",
+] }
+walkdir = "2"

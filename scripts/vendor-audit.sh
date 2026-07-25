@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Vendor governance audit (AC1/AC2 instrument).
+#
+# Four independent checks:
+#   1. PRISTINE  — every file under vendor/<upstream>-<sha>/ still matches the blob SHA
+#                  recorded in that snapshot's BLOBS.sha, and nothing sits in the snapshot
+#                  unrecorded. Always enforced, upstream repo or not. When the upstream
+#                  repo IS present, BLOBS.sha is itself re-verified against the pin.
+#   2. MAPPED    — every .rs under crates/*/src is accounted for in vendor/MANIFEST.md:
+#                  either it has a per-file mapping row, or it is listed as written fresh.
+#   3. DEST      — every mapping row's destination path exists (no rows for files that
+#                  were moved or deleted without updating the manifest).
+#   4. VERDICTS  — every support module named in the plan's support/stub map has a verdict
+#                  recorded in PATCHES.md, and every modified vendored file has a dated
+#                  PATCHES entry.
+#
+# Exit 1 on any violation.
+#
+# NOTE: pipefail is on, and `grep -q` exits on its first match — so `producer | grep -q`
+# reports the producer's SIGPIPE (141) as a pipeline failure even when the match
+# succeeded. That made this gate flake. Use `grep -q PATTERN <<<"$var"` instead of piping.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+MANIFEST=vendor/MANIFEST.md
+PATCHES=PATCHES.md
+CLAW_SHA=f77886a712461a464bec546c0edf9ef46821d146
+CLAW_REPO="${CLAW_CODE_REPO:-$HOME/repos/agents/claw-code}"
+VENDOR_DIR=vendor/claw-code-f77886a
+FAIL=0
+
+fail() { echo "VENDOR-AUDIT FAIL: $*"; FAIL=1; }
+ok()   { echo "VENDOR-AUDIT ok:   $*"; }
+
+for required in "$MANIFEST" "$PATCHES" NOTICE vendor/LICENSE-MIT-clawcode; do
+  [ -f "$required" ] || fail "missing required governance file: $required"
+done
+
+# ---------------------------------------------------------------- 1. PRISTINE
+# Checked against the recorded blob list, so this works with no upstream repo (CI).
+BLOBS="$VENDOR_DIR/BLOBS.sha"
+if [ ! -f "$BLOBS" ]; then
+  fail "missing $BLOBS — cannot verify vendor snapshot integrity"
+else
+  # C2: this loop enumerates what BLOBS.sha RECORDS. With the snapshot deleted and the file
+  # truncated to its header, it recorded nothing, printed "pristine: 0 vendored files match
+  # their recorded blobs" and exited 0 — the whole vendored-code governance passing on an
+  # empty tree, while the same run printed "BLOBS.sha still enforced". Enumerating what
+  # exists can never detect that everything is absent, so the declared set is checked first.
+  declared_blobs=$(grep -c '^[0-9a-f]' "$BLOBS" || true)
+  if [ "$declared_blobs" -eq 0 ]; then
+    fail "$BLOBS records no blobs — the snapshot cannot be verified against an empty list"
+  fi
+
+  recorded=0
+  while read -r sha rel; do
+    [ -n "$rel" ] || continue
+    if [ ! -f "$VENDOR_DIR/$rel" ]; then
+      fail "BLOBS.sha lists $rel but the file is missing from $VENDOR_DIR"
+      continue
+    fi
+    actual=$(git hash-object "$VENDOR_DIR/$rel")
+    if [ "$actual" != "$sha" ]; then
+      fail "vendor copy modified (must stay pristine): $VENDOR_DIR/$rel"
+    fi
+    recorded=$((recorded + 1))
+  done < <(grep '^[0-9a-f]' "$BLOBS")
+
+  # Nothing may sit in the snapshot without being recorded.
+  while IFS= read -r vendored; do
+    rel=${vendored#"$VENDOR_DIR"/}
+    [ "$rel" = "BLOBS.sha" ] && continue
+    grep -qF "  $rel" "$BLOBS" || fail "vendor file not recorded in BLOBS.sha: $vendored"
+  done < <(find "$VENDOR_DIR" -type f | sort)
+  # An "ok" line on a zero denominator is the L1 shape: it reports success having compared
+  # nothing, and printed one line below a FAIL saying the list is empty it reads as
+  # reassurance. When there is nothing recorded, the failure above is the whole story.
+  if [ "$recorded" -gt 0 ]; then
+    ok "pristine: $recorded vendored files match their recorded blobs"
+  fi
+
+  # When the upstream repo is present, re-verify the recorded list against the pin so a
+  # forged BLOBS.sha entry is caught too. Absent upstream (hosted CI), the list stands.
+  if [ -d "$CLAW_REPO/.git" ] && git -C "$CLAW_REPO" cat-file -e "$CLAW_SHA^{commit}" 2>/dev/null; then
+    upstream_verified=0
+    while read -r sha rel; do
+      [ -n "$rel" ] || continue
+      upstream_blob=$(git -C "$CLAW_REPO" rev-parse "$CLAW_SHA:$rel" 2>/dev/null)
+      if [ -z "$upstream_blob" ]; then
+        fail "BLOBS.sha lists $rel but it does not exist at $CLAW_SHA"
+      elif [ "$upstream_blob" != "$sha" ]; then
+        fail "BLOBS.sha records a blob that is not the pinned one: $rel"
+      else
+        upstream_verified=$((upstream_verified + 1))
+      fi
+    done < <(grep '^[0-9a-f]' "$BLOBS")
+    if [ "$upstream_verified" -gt 0 ]; then
+      ok "upstream: $upstream_verified recorded blobs match claw-code@${CLAW_SHA:0:7}"
+    fi
+  else
+    # Bounded degradation, not a skip-to-green: BLOBS.sha is still fully enforced above.
+    # NOTE: the digest binding in scripts/vendor-blobs-digest.sh does NOT close the
+    # same-PR laundering path — for pull_request events the workflow runs from the PR
+    # head, so its literal is PR-controlled and a single PR can tamper a file, regenerate
+    # BLOBS.sha, and update the digest together. Executed end-to-end by a reviewer. The
+    # binding catches accidental drift and post-hoc tampering only; a real anchor is
+    # tracked in #21, and human review of .github/** is the current compensating control.
+    echo "VENDOR-AUDIT note:  upstream cross-check skipped — claw-code repo not at $CLAW_REPO"
+    # "BLOBS.sha still enforced" is true in the normal case and FALSE in a run where the
+    # list is empty — and it was being printed as reassurance next to the failure proving it
+    # false. Conditional on there being something to enforce.
+    if [ "${declared_blobs:-0}" -gt 0 ]; then
+      echo "                    (BLOBS.sha still enforced; the workflow digest binding does NOT"
+      echo "                     stop same-PR laundering — see #21. Set CLAW_CODE_REPO to"
+      echo "                     additionally re-verify against the upstream pin.)"
+    else
+      echo "                    (BLOBS.sha records nothing, so NOTHING is enforced here — see"
+      echo "                     the failure above. Set CLAW_CODE_REPO to verify against the pin.)"
+    fi
+  fi
+fi
+
+# Declared-vs-present, the other direction: every upstream source path the MANIFEST claims
+# to have vendored must actually appear in the recorded snapshot. This catches a deleted
+# snapshot even if BLOBS.sha were regenerated to match it, because the MANIFEST still
+# declares what should be there.
+mapped_sources=$(awk -F'|' 'NF>=6 && $5 ~ /^ *(COPY|SLIM|MODIFIED|PARTIAL) *$/ {gsub(/ /,"",$2); print $2}' \
+                 "$MANIFEST" | grep -E '^rust/|^rusty-' | sort -u)
+declared_sources=0
+present_sources=0
+for src in $mapped_sources; do
+  declared_sources=$((declared_sources + 1))
+  if grep -qF "  $src" "$BLOBS" 2>/dev/null; then
+    present_sources=$((present_sources + 1))
+  else
+    fail "MANIFEST maps $src but it is not recorded in the snapshot"
+  fi
+done
+if [ "$declared_sources" -eq 0 ]; then
+  fail "MANIFEST declares no vendored source files — the mapping table is empty or unparsed"
+# Count what was FOUND, not what was declared. Reporting the declared total as "present"
+# printed "16 MANIFEST-mapped sources present" in the same run that reported 16 of them
+# missing — an ok line contradicting the failures directly above it.
+elif [ "$present_sources" -eq "$declared_sources" ]; then
+  ok "declared: $present_sources/$declared_sources MANIFEST-mapped sources present in the snapshot"
+fi
+
+# ------------------------------------------------------- 2/3. MANIFEST <-> TREE
+# Mapping rows are 5-column: | <src> | `<sha>` | <dest> | TREATMENT | notes |
+# Read the dest from column 4 specifically — matching `crates/...` anywhere on the line
+# also hits the upstream source path (rust/crates/...), which is a different file.
+mapping_rows=$(awk -F'|' 'NF>=6 && $5 ~ /^ *(COPY|SLIM|MODIFIED|PARTIAL|REWRITE|STUB|DELETE) *$/' "$MANIFEST")
+mapped_dests=$(printf '%s\n' "$mapping_rows" | awk -F'|' '{gsub(/ /,"",$4); print $4}' \
+               | grep -E '^crates/.*\.rs$' | sort -u)
+# Fresh-file rows are 2-column: | <dest> | purpose |
+fresh_dests=$(awk -F'|' 'NF==4 {gsub(/ /,"",$2); print $2}' "$MANIFEST" \
+              | grep -E '^crates/.*\.rs$' | sort -u)
+accounted=$(printf '%s\n%s\n' "$mapped_dests" "$fresh_dests" | grep -v '^$' | sort -u)
+
+tree_files=$(find crates -path '*/src/*' -name '*.rs' | sort)
+
+for f in $tree_files; do
+  if ! grep -qxF "$f" <<<"$accounted"; then
+    fail "crates file has no MANIFEST row (mapped or written-fresh): $f"
+  fi
+done
+mapped_count=$(printf '%s\n' "$tree_files" | grep -c . || true)
+accounted_count=$(printf '%s\n' "$accounted" | grep -c . || true)
+# L1: same shape as C1/C2 — "mapped: 0 ... ok" would report success having compared nothing.
+# Currently backstopped by the DEST check below, but that is luck rather than design.
+if [ "$mapped_count" -eq 0 ]; then
+  fail "found no .rs files under crates/*/src — nothing was checked against the MANIFEST"
+elif [ "$accounted_count" -eq 0 ]; then
+  fail "MANIFEST lists no destinations — every crates file would be unaccounted for"
+else
+  ok "mapped: $mapped_count crates files all accounted for in MANIFEST"
+fi
+
+for d in $mapped_dests; do
+  [ -f "$d" ] || fail "MANIFEST maps to a path that does not exist: $d"
+done
+ok "dest:   $(printf '%s\n' "$mapped_dests" | grep -c .) mapping destinations exist"
+
+# ------------------------------------------------------------- 4. VERDICTS
+# Support modules from the approved plan's support/stub dependency map.
+SUPPORT_MODULES="runtime/config.rs runtime/hooks.rs runtime/compact.rs runtime/permissions.rs
+runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
+
+# A module must appear on a line that ALSO carries one of the recognised verdicts.
+#
+# Matching the module name anywhere in PATCHES.md would accept a passing mention in prose,
+# and the old companion check — "does the word REWRITE appear in the file" — was outright
+# vacuous: the single sentence documenting "COPY / REWRITE / STUB / DELETE" satisfied all
+# four, so every verdict could be deleted and the audit stayed green. Verified by stripping
+# every verdict row and watching it pass. Requiring name AND verdict on the same line is
+# what the check always claimed to be doing.
+VERDICT_RE='(REWRITE|DELETE|STUB|COPY|RE-POINTED)'
+verdict_count=0
+for module in $SUPPORT_MODULES; do
+  module_lines=$(grep -F "$module" "$PATCHES" || true)
+  if [ -z "$module_lines" ]; then
+    fail "support module absent from PATCHES.md: $module"
+  elif ! grep -qE "$VERDICT_RE" <<<"$module_lines"; then
+    fail "support module named in PATCHES.md but with no verdict on that line: $module"
+  else
+    verdict_count=$((verdict_count + 1))
+  fi
+done
+ok "verdicts: $verdict_count support modules each carry a verdict on their own line"
+
+# Every MODIFIED/SLIM/PARTIAL destination needs a dated PATCHES row naming the file.
+modified_dests=$(printf '%s\n' "$mapping_rows" \
+                 | awk -F'|' '$5 ~ /(MODIFIED|SLIM|PARTIAL)/ {gsub(/ /,"",$4); print $4}' \
+                 | grep -E '^crates/.*\.rs$' | sort -u)
+dated_rows=$(grep -E '^\| 20[0-9]{2}-[0-9]{2}-[0-9]{2} \|' "$PATCHES" || true)
+for d in $modified_dests; do
+  if ! grep -qF "$d" <<<"$dated_rows"; then
+    fail "modified vendored file has no dated PATCHES entry: $d"
+  fi
+done
+ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each have a dated entry"
+
+# NOTICE must name both upstreams with their verified licences.
+grep -q 'f77886a712461a464bec546c0edf9ef46821d146' NOTICE || fail "NOTICE missing claw-code pin"
+grep -q 'd18302216022bb0dbf3af18a8f99d337be0b4f40' NOTICE || fail "NOTICE missing thclaws pin"
+grep -q 'MIT OR Apache-2.0' NOTICE || fail "NOTICE missing thclaws licence"
+if grep -qE 'claw-code.*MIT (OR|/) Apache' NOTICE; then
+  fail "NOTICE claims a dual licence for claw-code, which upstream never granted (MIT only)"
+fi
+ok "notice: both pins present, claw-code recorded as MIT only"
+
+if [ "$FAIL" -eq 0 ]; then
+  echo "VENDOR-AUDIT PASS"
+else
+  echo "VENDOR-AUDIT FAILED"
+fi
+exit $FAIL

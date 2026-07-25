@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Self-test for the Goodhart guard 3 gate. Uses throwaway commits in a scratch clone so
+# the working tree is never touched.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+REPO=$(pwd)
+SCRATCH=$(mktemp -d)
+trap 'rm -rf "$SCRATCH"' EXIT
+
+git clone --quiet --no-hardlinks --shared "$REPO" "$SCRATCH/work" 2>/dev/null
+cd "$SCRATCH/work"
+git config user.email selftest@chela.local
+git config user.name "chela self-test"
+# Inherited hook managers (lefthook et al) are not installed in the scratch clone.
+mkdir -p "$SCRATCH/no-hooks"
+git config core.hooksPath "$SCRATCH/no-hooks"
+BASE=$(git rev-parse HEAD)
+
+mkdir -p crates/chela-transport/src bench/verify
+
+commit_on() { # $1 = branch, $2... = files to touch
+  git checkout --quiet -b "$1" "$BASE"
+  shift
+  for f in "$@"; do mkdir -p "$(dirname "$f")"; echo "// self-test" >> "$f"; done
+  git add -A && git commit --quiet --no-verify -m "self-test"
+}
+
+# 1. crates-only on a feature branch: allowed.
+commit_on feat/only-crates crates/chela-transport/src/__sep_a.rs
+if ! "$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD feat/only-crates > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: gate rejected a crates-only feature PR"; exit 1
+fi
+
+# 2. bench-only on a bench/* branch: allowed.
+commit_on bench/only-bench bench/verify/__sep_b.py
+if ! "$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD bench/only-bench > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: gate rejected a bench-only PR on a bench/* branch"; exit 1
+fi
+
+# 3. bench-only from a feature branch: rejected (rule B).
+commit_on feat/sneaky-bench bench/verify/__sep_c.py
+if "$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD feat/sneaky-bench > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: gate allowed bench/ edits from a non-bench branch"; exit 1
+fi
+
+# 4. both trees in one PR: rejected (rule A) even on a bench/* branch.
+commit_on bench/both crates/chela-transport/src/__sep_d.rs bench/verify/__sep_d.py
+if "$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD bench/both > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: gate allowed one PR touching both crates/ and bench/"; exit 1
+fi
+
+# 5. F1 regression — a branch name containing shell metacharacters must be treated as
+#    DATA. `$(<x)` with a committed file `x` containing "bench/x" was the reviewer's
+#    bypass: GHA substituted the branch name into the run: block, bash ran the command
+#    substitution, and Rule B saw a bench/* branch. The gate now receives the name as an
+#    argument from an env value, so it must stay the literal string and be rejected.
+git checkout --quiet -b 'evil-metachar' "$BASE"
+echo 'bench/x' > x
+mkdir -p bench/verify && echo '# sneaky checker edit' > bench/verify/__sep_e.py
+git add -A && git commit --quiet --no-verify -m "self-test"
+for evil in '$(<x)' '`cat x`' '$(cat x)' 'feat/$(echo bench/y)'; do
+  if "$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD "$evil" > /dev/null 2>&1; then
+    echo "SELF-TEST FAIL: gate accepted bench/ edits from branch name '$evil'"; exit 1
+  fi
+done
+
+# 6. And the metacharacter name must not be *executed* — a name that would create a file
+#    if evaluated must leave the filesystem untouched.
+rm -f "$SCRATCH/pwned"
+"$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD "\$(touch $SCRATCH/pwned)" > /dev/null 2>&1 || true
+if [ -e "$SCRATCH/pwned" ]; then
+  echo "SELF-TEST FAIL: branch name was evaluated as code"; exit 1
+fi
+
+echo "SELF-TEST ok: bench-separation gate allows clean cases, blocks both violation classes, and treats branch names as data"

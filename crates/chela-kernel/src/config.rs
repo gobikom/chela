@@ -1,0 +1,694 @@
+//! chela configuration.
+//!
+//! Written fresh — claw-code's `runtime/config.rs` (1058 LOC) models Claude
+//! Code's settings hierarchy (managed/user/project/local scopes, MCP server
+//! collections, permission modes, hook tables, JSON-schema plumbing). v0 needs
+//! none of that: an OAuth endpoint set, a model, and a couple of loop bounds.
+//! See PATCHES.md for the REWRITE verdict.
+//!
+//! Precedence, lowest to highest: built-in defaults → `$CHELA_HOME/config.json`
+//! → environment variables.
+
+use std::fmt::{Display, Formatter};
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+/// Env var overriding chela's config/credential home. Defaults to `~/.chela`.
+pub const CHELA_HOME_ENV: &str = "CHELA_HOME";
+const MODEL_ENV: &str = "CHELA_MODEL";
+const MAX_ITERATIONS_ENV: &str = "CHELA_MAX_ITERATIONS";
+const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
+
+const DEFAULT_MODEL: &str = "claude-sonnet-5";
+const DEFAULT_MAX_ITERATIONS: usize = 50;
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error),
+    Parse { path: PathBuf, message: String },
+    Field { key: &'static str, message: String },
+}
+
+impl Display for ConfigError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Parse { path, message } => {
+                write!(f, "invalid config at {}: {message}", path.display())
+            }
+            Self::Field { key, message } => write!(f, "invalid config value for {key}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<std::io::Error> for ConfigError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// OAuth endpoint set for a subscription (claude-sub) provider.
+///
+/// Field-for-field the shape claw-code's `oauth.rs` consumes, so the vendored
+/// PKCE machinery compiles against it unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthConfig {
+    pub client_id: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub callback_port: Option<u16>,
+    pub manual_redirect_url: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// Bounds on the agentic loop and on provider requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopConfig {
+    /// Hard cap on tool-use round trips in a single turn. Guards against a
+    /// model that never stops calling tools.
+    pub max_iterations: usize,
+    /// `max_tokens` sent on every provider request.
+    pub max_output_tokens: u32,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChelaConfig {
+    home: PathBuf,
+    model: String,
+    loop_config: LoopConfig,
+    oauth: Option<OAuthConfig>,
+}
+
+impl ChelaConfig {
+    /// Defaults rooted at an explicit home. No file read, no env read.
+    #[must_use]
+    pub fn defaults_in(home: impl Into<PathBuf>) -> Self {
+        Self {
+            home: home.into(),
+            model: DEFAULT_MODEL.to_string(),
+            loop_config: LoopConfig::default(),
+            oauth: None,
+        }
+    }
+
+    /// Defaults rooted at [`default_home`].
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Field`] if neither `$CHELA_HOME` nor `$HOME` is set —
+    /// see [`default_home`] for why that is refused rather than guessed.
+    pub fn defaults() -> Result<Self, ConfigError> {
+        Ok(Self::defaults_in(default_home()?))
+    }
+
+    /// Load defaults, then `$CHELA_HOME/config.json`, then env overrides.
+    ///
+    /// A missing config file is not an error; an unreadable or malformed one is
+    /// — a silently ignored config is a config that lies about what ran.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if the home directory cannot be determined, if the
+    /// config file exists but cannot be read or parsed, or if a recognised field
+    /// or env var holds an unusable value.
+    pub fn load() -> Result<Self, ConfigError> {
+        let mut config = Self::defaults()?;
+        let path = config.home.join("config.json");
+        match std::fs::read_to_string(&path) {
+            Ok(contents) if contents.trim().is_empty() => {}
+            Ok(contents) => {
+                let value =
+                    serde_json::from_str::<Value>(&contents).map_err(|error| ConfigError::Parse {
+                        path: path.clone(),
+                        message: error.to_string(),
+                    })?;
+                config.apply_file(&value, &path)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ConfigError::Io(error)),
+        }
+        config.apply_env()?;
+        Ok(config)
+    }
+
+    fn apply_file(&mut self, value: &Value, path: &PathBuf) -> Result<(), ConfigError> {
+        let object = value.as_object().ok_or_else(|| ConfigError::Parse {
+            path: path.clone(),
+            message: "config root must be a JSON object".to_string(),
+        })?;
+
+        if let Some(model) = object.get("model") {
+            self.model = model
+                .as_str()
+                .ok_or_else(|| ConfigError::Field {
+                    key: "model",
+                    message: "expected a string".to_string(),
+                })?
+                .to_string();
+        }
+        if let Some(max_iterations) = object.get("max_iterations") {
+            self.loop_config.max_iterations =
+                positive_usize(json_u64(max_iterations, "max_iterations")?, "max_iterations")?;
+        }
+        if let Some(max_output_tokens) = object.get("max_output_tokens") {
+            self.loop_config.max_output_tokens = positive_u32(
+                json_u64(max_output_tokens, "max_output_tokens")?,
+                "max_output_tokens",
+            )?;
+        }
+        if let Some(oauth) = object.get("oauth") {
+            self.oauth = Some(parse_oauth(oauth)?);
+        }
+        Ok(())
+    }
+
+    fn apply_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(model) = non_empty_env(MODEL_ENV) {
+            self.model = model;
+        }
+        // Both integer env vars go through the SAME validators as the file path
+        // (`positive_usize` / `positive_u32`). The two paths used to validate
+        // independently and drifted: `CHELA_MAX_OUTPUT_TOKENS=0` was accepted while
+        // `"max_output_tokens": 0` was rejected, and a zero reached every provider
+        // request as `max_tokens: 0`. Funnelling both through one check per type makes
+        // that class of drift structurally impossible, not just currently absent.
+        if let Some(raw) = non_empty_env(MAX_ITERATIONS_ENV) {
+            self.loop_config.max_iterations =
+                positive_usize(env_u64(&raw, MAX_ITERATIONS_ENV)?, MAX_ITERATIONS_ENV)?;
+        }
+        if let Some(raw) = non_empty_env(MAX_OUTPUT_TOKENS_ENV) {
+            self.loop_config.max_output_tokens =
+                positive_u32(env_u64(&raw, MAX_OUTPUT_TOKENS_ENV)?, MAX_OUTPUT_TOKENS_ENV)?;
+        }
+        Ok(())
+    }
+
+    /// chela's own config/credential directory. Credentials never go to a
+    /// shared global default — one store per `$CHELA_HOME` (design §"Security &
+    /// credential handling": per-agent credential isolation from v0).
+    #[must_use]
+    pub fn home(&self) -> &PathBuf {
+        &self.home
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn loop_config(&self) -> &LoopConfig {
+        &self.loop_config
+    }
+
+    #[must_use]
+    pub fn oauth(&self) -> Option<&OAuthConfig> {
+        self.oauth.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_oauth(mut self, oauth: OAuthConfig) -> Self {
+        self.oauth = Some(oauth);
+        self
+    }
+}
+
+/// chela's config/credential home: `$CHELA_HOME`, else `~/.chela`.
+///
+/// # Errors
+/// Returns [`ConfigError::Field`] when neither is set. This **fails closed** on
+/// purpose: the earlier fallback to a relative `./.chela` put the credential store
+/// inside whatever directory chela happened to be running in — which for a bench
+/// task is the workspace the model can read and write. Upstream claw-code also
+/// failed closed here (`io::Error` "HOME is not set"); refusing to run beats
+/// quietly writing tokens somewhere the agent can read them.
+pub fn default_home() -> Result<PathBuf, ConfigError> {
+    if let Some(explicit) = std::env::var_os(CHELA_HOME_ENV) {
+        if !explicit.is_empty() {
+            return Ok(PathBuf::from(explicit));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".chela"))
+        .ok_or_else(|| ConfigError::Field {
+            key: CHELA_HOME_ENV,
+            message: "neither CHELA_HOME nor HOME is set; refusing to guess a \
+                      credential directory (a relative path would sit inside the \
+                      model-visible workspace)"
+                .to_string(),
+        })
+}
+
+fn parse_oauth(value: &Value) -> Result<OAuthConfig, ConfigError> {
+    let object = value.as_object().ok_or_else(|| ConfigError::Field {
+        key: "oauth",
+        message: "expected an object".to_string(),
+    })?;
+    let required = |key: &'static str| -> Result<String, ConfigError> {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| ConfigError::Field {
+                key,
+                message: "missing or not a string".to_string(),
+            })
+    };
+    let callback_port = match object.get("callback_port") {
+        None | Some(Value::Null) => None,
+        Some(port) => Some(
+            port.as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .ok_or_else(|| ConfigError::Field {
+                    key: "oauth.callback_port",
+                    message: "expected a port in 0..=65535".to_string(),
+                })?,
+        ),
+    };
+
+    Ok(OAuthConfig {
+        client_id: required("client_id")?,
+        authorize_url: required("authorize_url")?,
+        token_url: required("token_url")?,
+        callback_port,
+        manual_redirect_url: object
+            .get("manual_redirect_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        scopes: object
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|scopes| {
+                scopes
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+// Integer parsing is split into "get a u64 from this source" and "narrow it to the
+// target type, rejecting zero". Both the file path and the env path share the second
+// half, so a bound can never be validated one way from JSON and another from the
+// environment (PR #20 review F2).
+
+fn json_u64(value: &Value, key: &'static str) -> Result<u64, ConfigError> {
+    value.as_u64().ok_or_else(|| ConfigError::Field {
+        key,
+        message: "expected a positive integer".to_string(),
+    })
+}
+
+fn env_u64(raw: &str, key: &'static str) -> Result<u64, ConfigError> {
+    raw.parse::<u64>().map_err(|_| ConfigError::Field {
+        key,
+        message: format!("expected a positive integer, got {raw:?}"),
+    })
+}
+
+fn positive_usize(raw: u64, key: &'static str) -> Result<usize, ConfigError> {
+    let parsed = usize::try_from(raw).map_err(|_| ConfigError::Field {
+        key,
+        message: format!("{raw} is out of range"),
+    })?;
+    reject_zero(parsed == 0, key)?;
+    Ok(parsed)
+}
+
+fn positive_u32(raw: u64, key: &'static str) -> Result<u32, ConfigError> {
+    let parsed = u32::try_from(raw).map_err(|_| ConfigError::Field {
+        key,
+        message: format!("{raw} is out of range"),
+    })?;
+    reject_zero(parsed == 0, key)?;
+    Ok(parsed)
+}
+
+fn reject_zero(is_zero: bool, key: &'static str) -> Result<(), ConfigError> {
+    if is_zero {
+        return Err(ConfigError::Field {
+            key,
+            message: "must be greater than zero".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        default_home, ChelaConfig, ConfigError, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS,
+        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
+        MODEL_ENV,
+    };
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Home value for tests that do not care where it points.
+    fn nowhere() -> PathBuf {
+        PathBuf::from("/nonexistent-chela-home")
+    }
+
+    fn temp_home(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time should be after epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("chela-config-{label}-{nanos}"))
+    }
+
+    /// Clears every config env var, runs `body`, then restores what was there.
+    /// Holds the crate env lock for the duration — these vars are process-global.
+    fn with_env<T>(vars: &[(&str, Option<&str>)], body: impl FnOnce() -> T) -> T {
+        let _guard = crate::test_env_lock();
+        let managed = [CHELA_HOME_ENV, MODEL_ENV, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV];
+        let saved: Vec<(&str, Option<String>)> = managed
+            .iter()
+            .map(|key| (*key, std::env::var(key).ok()))
+            .collect();
+        for key in &managed {
+            std::env::remove_var(key);
+        }
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let outcome = body();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        outcome
+    }
+
+    #[test]
+    fn defaults_are_the_documented_ones() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        assert_eq!(config.model(), DEFAULT_MODEL);
+        assert_eq!(config.loop_config().max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert_eq!(
+            config.loop_config().max_output_tokens,
+            DEFAULT_MAX_OUTPUT_TOKENS
+        );
+        assert!(config.oauth().is_none());
+    }
+
+    #[test]
+    fn applies_file_overrides_including_oauth() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "model": "claude-opus-5",
+                    "max_iterations": 7,
+                    "max_output_tokens": 4096,
+                    "oauth": {
+                        "client_id": "cid",
+                        "authorize_url": "https://example.test/authorize",
+                        "token_url": "https://example.test/token",
+                        "callback_port": 54545,
+                        "scopes": ["a", "b"]
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("file config should apply");
+
+        assert_eq!(config.model(), "claude-opus-5");
+        assert_eq!(config.loop_config().max_iterations, 7);
+        assert_eq!(config.loop_config().max_output_tokens, 4096);
+        let oauth = config.oauth().expect("oauth config");
+        assert_eq!(oauth.client_id, "cid");
+        assert_eq!(oauth.callback_port, Some(54_545));
+        assert_eq!(oauth.scopes, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn rejects_zero_max_iterations() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({ "max_iterations": 0 }),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("zero iterations must be rejected");
+        assert!(error.to_string().contains("greater than zero"));
+    }
+
+    #[test]
+    fn rejects_zero_max_output_tokens_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({ "max_output_tokens": 0 }),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("zero output tokens must be rejected");
+        assert!(error.to_string().contains("greater than zero"));
+    }
+
+    #[test]
+    fn rejects_oauth_missing_required_fields() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({ "oauth": { "client_id": "cid" } }),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("incomplete oauth must be rejected");
+        assert!(error.to_string().contains("authorize_url"));
+    }
+
+    #[test]
+    fn rejects_non_object_config_root() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(&json!([1, 2, 3]), &PathBuf::from("config.json"))
+            .expect_err("array root must be rejected");
+        assert!(error.to_string().contains("must be a JSON object"));
+    }
+
+    // ---------------------------------------------------------------- apply_env
+
+    #[test]
+    fn apply_env_rejects_zero_max_output_tokens() {
+        // Regression for PR #20 review F2: this passed before the env path was routed
+        // through the same validator as the file path, and a zero flowed into every
+        // provider request as `max_tokens: 0`.
+        let error = with_env(&[(MAX_OUTPUT_TOKENS_ENV, Some("0"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect_err("zero must be rejected")
+        });
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+        assert!(error.to_string().contains(MAX_OUTPUT_TOKENS_ENV), "{error}");
+    }
+
+    #[test]
+    fn apply_env_rejects_zero_max_iterations() {
+        let error = with_env(&[(MAX_ITERATIONS_ENV, Some("0"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect_err("zero must be rejected")
+        });
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+        assert!(error.to_string().contains(MAX_ITERATIONS_ENV), "{error}");
+    }
+
+    #[test]
+    fn apply_env_overrides_model_and_bounds() {
+        let config = with_env(
+            &[
+                (MODEL_ENV, Some("claude-opus-5")),
+                (MAX_ITERATIONS_ENV, Some("11")),
+                (MAX_OUTPUT_TOKENS_ENV, Some("2048")),
+            ],
+            || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config.apply_env().expect("env should apply");
+                config
+            },
+        );
+
+        assert_eq!(config.model(), "claude-opus-5");
+        assert_eq!(config.loop_config().max_iterations, 11);
+        assert_eq!(config.loop_config().max_output_tokens, 2048);
+    }
+
+    #[test]
+    fn apply_env_rejects_non_numeric_bounds() {
+        let error = with_env(&[(MAX_ITERATIONS_ENV, Some("lots"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect_err("non-numeric must be rejected")
+        });
+        assert!(error.to_string().contains("positive integer"), "{error}");
+    }
+
+    #[test]
+    fn apply_env_ignores_blank_values() {
+        let config = with_env(
+            &[(MODEL_ENV, Some("   ")), (MAX_ITERATIONS_ENV, Some(""))],
+            || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config.apply_env().expect("blank env should be ignored");
+                config
+            },
+        );
+
+        assert_eq!(config.model(), DEFAULT_MODEL);
+        assert_eq!(config.loop_config().max_iterations, DEFAULT_MAX_ITERATIONS);
+    }
+
+    // ------------------------------------------------------------------- load()
+
+    #[test]
+    fn load_falls_back_to_defaults_when_config_file_is_missing() {
+        let home = temp_home("missing");
+        let config = with_env(&[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))], || {
+            ChelaConfig::load().expect("a missing config file is not an error")
+        });
+
+        assert_eq!(config.home(), &home);
+        assert_eq!(config.model(), DEFAULT_MODEL);
+        assert_eq!(config.loop_config().max_iterations, DEFAULT_MAX_ITERATIONS);
+    }
+
+    #[test]
+    fn load_reports_malformed_json_rather_than_ignoring_it() {
+        let home = temp_home("malformed");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::write(home.join("config.json"), "{ not json").expect("seed config");
+
+        let error = with_env(&[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))], || {
+            ChelaConfig::load().expect_err("malformed config must not be ignored")
+        });
+
+        assert!(
+            matches!(error, ConfigError::Parse { .. }),
+            "expected a Parse error, got {error:?}"
+        );
+        std::fs::remove_dir_all(home).expect("cleanup");
+    }
+
+    #[test]
+    fn load_treats_an_empty_config_file_as_no_config() {
+        let home = temp_home("empty");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::write(home.join("config.json"), "   \n").expect("seed config");
+
+        let config = with_env(&[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))], || {
+            ChelaConfig::load().expect("empty config file is not an error")
+        });
+
+        assert_eq!(config.model(), DEFAULT_MODEL);
+        std::fs::remove_dir_all(home).expect("cleanup");
+    }
+
+    #[test]
+    fn load_applies_file_then_lets_env_win() {
+        let home = temp_home("precedence");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"model":"from-file","max_iterations":3,"max_output_tokens":128}"#,
+        )
+        .expect("seed config");
+
+        let config = with_env(
+            &[
+                (CHELA_HOME_ENV, Some(home.to_str().expect("utf8"))),
+                (MODEL_ENV, Some("from-env")),
+                (MAX_ITERATIONS_ENV, Some("9")),
+            ],
+            || ChelaConfig::load().expect("config should load"),
+        );
+
+        // Env wins where set; the file still supplies what env does not override.
+        assert_eq!(config.model(), "from-env");
+        assert_eq!(config.loop_config().max_iterations, 9);
+        assert_eq!(config.loop_config().max_output_tokens, 128);
+        std::fs::remove_dir_all(home).expect("cleanup");
+    }
+
+    #[test]
+    fn load_rejects_a_bad_env_override_even_with_a_valid_file() {
+        let home = temp_home("env-invalid");
+        std::fs::create_dir_all(&home).expect("home dir");
+        std::fs::write(home.join("config.json"), r#"{"max_output_tokens":128}"#)
+            .expect("seed config");
+
+        let error = with_env(
+            &[
+                (CHELA_HOME_ENV, Some(home.to_str().expect("utf8"))),
+                (MAX_OUTPUT_TOKENS_ENV, Some("0")),
+            ],
+            || ChelaConfig::load().expect_err("zero from env must be rejected"),
+        );
+
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+        std::fs::remove_dir_all(home).expect("cleanup");
+    }
+
+    // -------------------------------------------------------------- default_home
+
+    #[test]
+    fn default_home_prefers_chela_home() {
+        let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
+            default_home().expect("explicit home should resolve")
+        });
+        assert_eq!(resolved, PathBuf::from("/tmp/explicit-chela"));
+    }
+
+    #[test]
+    fn default_home_fails_closed_without_home() {
+        // Regression for PR #20 review F7: this used to return a RELATIVE ./.chela,
+        // putting the credential store inside the model-visible workspace.
+        let _guard = crate::test_env_lock();
+        let saved_home = std::env::var("HOME").ok();
+        let saved_chela = std::env::var(CHELA_HOME_ENV).ok();
+        std::env::remove_var(CHELA_HOME_ENV);
+        std::env::remove_var("HOME");
+
+        let outcome = default_home();
+
+        if let Some(value) = saved_home {
+            std::env::set_var("HOME", value);
+        }
+        if let Some(value) = saved_chela {
+            std::env::set_var(CHELA_HOME_ENV, value);
+        }
+
+        let error = outcome.expect_err("must refuse to guess a credential directory");
+        assert!(error.to_string().contains("refusing to guess"), "{error}");
+    }
+}
