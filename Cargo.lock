@@ -86,6 +86,12 @@ dependencies = [
 [[package]]
 name = "chela"
 version = "0.0.1"
+dependencies = [
+ "chela-kernel",
+ "chela-providers",
+ "chela-tools",
+ "chela-transport",
+]
 
 [[package]]
 name = "chela-context"
@@ -113,6 +119,7 @@ version = "0.0.1"
 dependencies = [
  "chela-context",
  "chela-kernel",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
@@ -142,6 +149,10 @@ dependencies = [
 [[package]]
 name = "chela-transport"
 version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cpufeatures"

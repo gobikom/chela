@@ -94,6 +94,26 @@ pub struct TurnSummary {
     pub context_exhausted: bool,
 }
 
+/// Notified as a turn progresses, so a caller can stream events at the moment they happen
+/// rather than reconstructing them from [`TurnSummary`] afterwards.
+///
+/// Deliberately expressed in kernel-native terms — ids, names, strings — and NOT in the
+/// transport's event type. The kernel knows nothing about stream-json; the binary maps
+/// these callbacks onto wire events. Inverting that would make the kernel depend on its
+/// own outermost layer.
+///
+/// All methods default to no-ops so an existing caller is unaffected by additions.
+pub trait TurnObserver {
+    fn on_turn_start(&mut self, _turn: u32) {}
+    fn on_assistant_text(&mut self, _text: &str) {}
+    fn on_tool_call(&mut self, _id: &str, _name: &str, _input: &str) {}
+    fn on_tool_result(&mut self, _id: &str, _output: &str, _is_error: bool) {}
+}
+
+/// Observer that discards everything, for callers that do not stream.
+pub struct NoopObserver;
+impl TurnObserver for NoopObserver {}
+
 pub struct ConversationRuntime<C, T> {
     session: Session,
     api_client: C,
@@ -103,6 +123,7 @@ pub struct ConversationRuntime<C, T> {
     max_iterations: usize,
     usage_tracker: UsageTracker,
     compaction_config: CompactionConfig,
+    observer: Box<dyn TurnObserver>,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -128,7 +149,15 @@ where
             max_iterations: usize::MAX,
             usage_tracker,
             compaction_config: CompactionConfig::default(),
+            observer: Box::new(NoopObserver),
         }
+    }
+
+    /// Stream turn progress to `observer` as it happens.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Box<dyn TurnObserver>) -> Self {
+        self.observer = observer;
+        self
     }
 
     #[must_use]
@@ -159,6 +188,8 @@ where
                 ));
             }
 
+            self.observer.on_turn_start(u32::try_from(iterations).unwrap_or(u32::MAX));
+
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),
                 messages: self.session.messages.clone(),
@@ -178,6 +209,16 @@ where
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+
+            for block in &assistant_message.blocks {
+                match block {
+                    ContentBlock::Text { text } => self.observer.on_assistant_text(text),
+                    ContentBlock::ToolUse { id, name, input } => {
+                        self.observer.on_tool_call(id, name, input);
+                    }
+                    ContentBlock::ToolResult { .. } => {}
+                }
+            }
 
             self.session.push(assistant_message.clone());
             assistant_messages.push(assistant_message);
@@ -203,6 +244,16 @@ where
                         ConversationMessage::tool_result(tool_use_id, tool_name, reason, true)
                     }
                 };
+                if let Some(ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                }) = result_message.blocks.first()
+                {
+                    self.observer.on_tool_result(tool_use_id, output, *is_error);
+                }
+
                 self.session.push(result_message.clone());
                 tool_results.push(result_message);
             }

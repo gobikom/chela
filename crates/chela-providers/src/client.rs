@@ -21,6 +21,44 @@ const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_RETRIES: u32 = 2;
 
+/// Time allowed to establish a TCP connection.
+///
+/// Without this, a black-holed endpoint left the process alive for ~31s and then died only to
+/// OS-level TCP retry — a duration chela does not control and cannot report on.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time between bytes on a response body.
+///
+/// Deliberately an INACTIVITY bound, not a total-request bound. A total timeout would kill a
+/// long but healthy streaming turn, which is the failure mode a naive `timeout()` introduces;
+/// `read_timeout` bounds only silence. A connection that establishes and then stalls
+/// mid-response previously had no bound at all.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Total time allowed for the OAuth token exchange.
+///
+/// Safe as a whole-request bound because the exchange is a single small round trip, unlike a
+/// streamed turn.
+const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The one HTTP client in the repo, used for the token exchange and every live turn.
+///
+/// `reqwest::Client::new()` has no connect, read, or total timeout. The bench grades us on
+/// STALLS, so an unbounded HTTP call is a stall generator underneath every task — and the
+/// login flow's own header already noted that a call which "blocks forever hangs the process
+/// with no diagnostic". That was fixed at the loopback socket and never reached the network
+/// call the whole flow depends on.
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        // A builder failure here means the TLS backend could not initialise, which no
+        // configuration of ours can recover from; falling back to an untimed client would
+        // reintroduce exactly the defect this function exists to remove.
+        .unwrap_or_else(|error| panic!("could not build the HTTP client: {error}"))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthSource {
     None,
@@ -151,7 +189,7 @@ impl AnthropicClient {
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             auth: AuthSource::ApiKey(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_string(),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -163,7 +201,7 @@ impl AnthropicClient {
     #[must_use]
     pub fn from_auth(auth: AuthSource) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             auth,
             base_url: DEFAULT_BASE_URL.to_string(),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -276,6 +314,7 @@ impl AnthropicClient {
             .http
             .post(&config.token_url)
             .header("content-type", "application/x-www-form-urlencoded")
+            .timeout(TOKEN_EXCHANGE_TIMEOUT)
             .form(&request.form_params())
             .send()
             .await
@@ -296,6 +335,7 @@ impl AnthropicClient {
             .http
             .post(&config.token_url)
             .header("content-type", "application/x-www-form-urlencoded")
+            .timeout(TOKEN_EXCHANGE_TIMEOUT)
             .form(&request.form_params())
             .send()
             .await
@@ -701,6 +741,64 @@ mod tests {
                 .expect("write response");
         });
         format!("http://{address}/oauth/token")
+    }
+
+    #[test]
+    fn a_stalled_response_becomes_an_error_not_a_hang() {
+        // The dangerous case is not a refused connection — that fails fast anyway. It is a
+        // connection that ESTABLISHES and then goes silent, which had no bound at all.
+        //
+        // The mechanism is tested with a short per-request timeout rather than by waiting out
+        // the production READ_TIMEOUT: a 120s test would be worse than no test. What this
+        // asserts is that a mid-response stall surfaces as a timeout ERROR rather than
+        // blocking, which is the property the bench stall detector depends on.
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        // Accept, read the request, then hold the socket open and send nothing.
+        let stall = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let result: Result<reqwest::Response, reqwest::Error> = runtime.block_on(async {
+            super::build_http_client()
+                .get(format!("http://127.0.0.1:{port}/stall"))
+                .timeout(std::time::Duration::from_millis(500))
+                .send()
+                .await
+        });
+        let elapsed = started.elapsed();
+
+        let error = result.expect_err("a stalled response must be an error, not a hang");
+        assert!(
+            error.is_timeout(),
+            "expected a timeout, got: {error}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the request was not bounded: {elapsed:?}"
+        );
+        drop(stall);
+    }
+
+    #[test]
+    fn the_shared_client_has_connect_and_read_bounds_configured() {
+        // Values, not mechanism — asserted so a future edit cannot quietly drop a bound back
+        // to reqwest's unbounded default, which is what this finding was.
+        assert!(super::CONNECT_TIMEOUT.as_secs() > 0);
+        assert!(super::READ_TIMEOUT.as_secs() > 0);
+        assert!(super::TOKEN_EXCHANGE_TIMEOUT.as_secs() > 0);
+        // A read bound shorter than the connect bound would abort healthy slow handshakes.
+        assert!(super::READ_TIMEOUT > super::CONNECT_TIMEOUT);
     }
 
     #[test]

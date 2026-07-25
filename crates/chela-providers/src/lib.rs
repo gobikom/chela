@@ -9,6 +9,7 @@
 
 pub mod anthropic;
 pub mod client;
+pub mod login;
 pub mod error;
 pub mod oauth;
 pub mod sse;
@@ -22,7 +23,14 @@ pub use client::{
     oauth_token_is_expired, read_base_url, resolve_saved_oauth_token, resolve_startup_auth_source,
     AnthropicClient, AuthSource, MessageStream,
 };
-pub use error::ApiError;
+pub use error::{
+    classify_auth_failure, ApiError, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
+    CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
+};
+pub use login::{
+    constant_time_eq, open_browser, run_login, sanitize_for_terminal,
+    wait_for_verified_callback, LoginError, CALLBACK_TIMEOUT,
+};
 pub use oauth::{
     clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
     generate_state, load_oauth_credentials, loopback_redirect_uri, parse_oauth_callback_query,

@@ -24,7 +24,7 @@ use chela_kernel::{
     ToolError, ToolExecutor,
 };
 use chela_providers::{
-    read_base_url, AnthropicClient, ContentBlockDelta, InputContentBlock, InputMessage,
+    read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
     MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent, ToolChoice,
     ToolDefinition,
 };
@@ -305,9 +305,28 @@ impl AnthropicRuntimeClient {
         loop_config: LoopConfig,
         allowed_tools: BTreeSet<String>,
     ) -> Result<Self, String> {
-        let client = AnthropicClient::from_env()
+        let auth = AnthropicClient::from_env()
             .map_err(|error| error.to_string())?
-            .with_base_url(read_base_url());
+            .auth_source()
+            .clone();
+        Self::with_auth(auth, model, loop_config, allowed_tools)
+    }
+
+    /// Build from an already-resolved credential.
+    ///
+    /// The caller resolves auth so it can distinguish an auth failure from every other
+    /// startup failure — that distinction is exit 3 versus exit 10, and it is lost if
+    /// resolution happens in here.
+    ///
+    /// # Errors
+    /// Returns a message if the tokio runtime cannot be built.
+    pub fn with_auth(
+        auth: AuthSource,
+        model: impl Into<String>,
+        loop_config: LoopConfig,
+        allowed_tools: BTreeSet<String>,
+    ) -> Result<Self, String> {
+        let client = AnthropicClient::from_auth(auth).with_base_url(read_base_url());
         Ok(Self {
             runtime: tokio::runtime::Runtime::new().map_err(|error| error.to_string())?,
             client,

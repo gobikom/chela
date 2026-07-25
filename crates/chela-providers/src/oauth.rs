@@ -342,6 +342,31 @@ pub fn code_challenge_s256(verifier: &str) -> String {
 
 #[must_use]
 pub fn loopback_redirect_uri(port: u16) -> String {
+    // ┌───────────────────────────────────────────────────────────────────────────────────┐
+    // │ THIS VALUE IS REGISTERED SERVER-SIDE. DO NOT CHANGE IT ON LOCAL REASONING ALONE.  │
+    // └───────────────────────────────────────────────────────────────────────────────────┘
+    //
+    // The `localhost` form is not a style choice and not an oversight in the code we vendored.
+    // It is half of a contract with an authorization server we do not control: the redirect
+    // URI is registered against the public client_id, and the registration accepts this form.
+    //
+    // WE ALREADY GOT THIS WRONG ONCE. M2's security review changed it to the literal
+    // `127.0.0.1` citing RFC 8252 §8.3, which recommends exactly that. The advice is correct
+    // in the abstract and wrong here. Every check we had passed — 174 unit tests, four CI
+    // self-tests, two review rounds by three independent agents, one of which read this line
+    // specifically and confirmed no `localhost` remained — and the first real login failed at
+    // the server:
+    //
+    //     Redirect URI http://127.0.0.1:54545/callback is not supported by client.
+    //
+    // Nothing in this repository could have caught it, because the fact that makes it wrong
+    // lives on Anthropic's server. See PATCHES.md, "the R2-F3 regression".
+    //
+    // The security concern behind the RFC advice is real and is NOT solved by this string:
+    // on a dual-stack host the browser may resolve `localhost` to ::1, and any local UID may
+    // bind there. It is solved in `bind_loopback_listeners`, which binds BOTH 127.0.0.1 and
+    // ::1 so there is no address left for a squatter to own. Change that function, not this
+    // one.
     format!("http://localhost:{port}/callback")
 }
 
@@ -360,13 +385,37 @@ pub fn credentials_path() -> io::Result<PathBuf> {
 /// looked identical to "never logged in" and silently forced a fresh login instead of
 /// saying what was wrong (PR #20 review F3).
 pub fn load_oauth_credentials() -> io::Result<Option<OAuthTokenSet>> {
-    if let Some(token_set) = read_oauth_credentials_at(&credentials_path()?)? {
+    let own = credentials_path()?;
+
+    // HARDEN BEFORE THE FIRST READ, not only when writing.
+    //
+    // `create_private_dir` had exactly one caller — `write_credentials_root` — so the 0700
+    // repair only ran on the WRITE path. A normal `chela -p` run loads a credential and never
+    // writes one unless a refresh fires, so it read the token out of a still-lax directory
+    // and used it; the repair happened after the substituted token had already been sent.
+    // That is the substitution threat the mode fix was for, left open on the path that
+    // actually runs.
+    //
+    // Only an EXISTING directory is verified here: a read must not conjure `$CHELA_HOME` into
+    // being, and a read-only home should still be able to report "not logged in".
+    if let Some(parent) = own.parent() {
+        if !parent.as_os_str().is_empty() && fs::symlink_metadata(parent).is_ok() {
+            create_private_dir(parent)?;
+        }
+    }
+    ensure_not_substitutable(&own)?;
+
+    if let Some(token_set) = read_oauth_credentials_at(&own)? {
         return Ok(Some(token_set));
     }
     // Fall back to Claude Code's store, read-only.
     let Some(fallback) = claude_code_credentials_path() else {
         return Ok(None);
     };
+    // The same substitution check applies to Claude Code's store: it is read-only to us, but
+    // a token we READ from a file anyone can replace is exactly as substitutable as one in
+    // our own. We do not repair its directory — it is not ours to chmod.
+    ensure_not_substitutable(&fallback)?;
     match read_oauth_credentials_at(&fallback) {
         Ok(token_set) => Ok(token_set),
         // Not being logged into Claude Code is the normal case, not a failure.
@@ -497,7 +546,7 @@ fn read_credentials_root(path: &PathBuf) -> io::Result<Map<String, Value>> {
 
 fn write_credentials_root(path: &PathBuf, root: &Map<String, Value>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        create_private_dir(parent)?;
     }
     let rendered = serde_json::to_string_pretty(&Value::Object(root.clone()))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -522,6 +571,142 @@ fn write_credentials_root(path: &PathBuf, root: &Map<String, Value>) -> io::Resu
         return Err(error);
     }
     Ok(())
+}
+
+/// Create the credential directory owner-only, verify it, and repair a lax mode.
+///
+/// The credential FILE is 0600, but that alone is not enough: the directory was created at
+/// the process umask, so a lax umask (containers, CI images) leaves `$CHELA_HOME` group- or
+/// world-WRITABLE. Anyone who can write the directory can rename their own store over ours,
+/// substituting a token without ever reading the file they replaced.
+///
+/// # Why this works through a file descriptor
+///
+/// The first version used `exists()`, `metadata()` and `set_permissions()` — three path-based
+/// calls, each of which FOLLOWS SYMLINKS, with a race between every pair. In exactly the
+/// environment the repair targets (lax umask, writable parent) that made this a
+/// chmod-to-0700 primitive against any directory the process could reach, and let credentials
+/// be written wherever an attacker pointed the link.
+///
+/// So: refuse a symlink outright, then `fstat`/`fchmod` through an open descriptor, and
+/// confirm the descriptor is the same object `symlink_metadata` inspected. The FILE path
+/// already had this treatment via `create_new` + `O_EXCL`; the directory path did not.
+#[cfg(unix)]
+fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    use std::fs::{DirBuilder, File};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if fs::symlink_metadata(dir).is_err() {
+        // `create` rather than `create_all` for the leaf so the mode applies to it; parents
+        // are created first without it, which is correct — they are not the credential dir.
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        DirBuilder::new().mode(0o700).create(dir)?;
+    }
+
+    let link = fs::symlink_metadata(dir)?;
+    if link.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is a symlink; refusing to use it as the credential directory",
+                dir.display()
+            ),
+        ));
+    }
+
+    let handle = File::open(dir)?;
+    let meta = handle.metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    // If the path was swapped between the two inspections, the descriptor is a different
+    // object and the mode we are about to set would land somewhere we never checked.
+    if meta.dev() != link.dev() || meta.ino() != link.ino() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} changed while it was being checked", dir.display()),
+        ));
+    }
+    // Mode alone does not establish trust: a directory someone else owns can be 0700 and
+    // still be theirs to replace.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is owned by uid {}, not by this process (uid {euid}); refusing to use it",
+                dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Refuse a credential file that anyone else can REPLACE.
+///
+/// This is the substitution threat stated precisely: a group- or world-writable credential
+/// file (or one we do not own) can be swapped for an attacker's token. Read permission is
+/// deliberately NOT policed here — see the caller for why the two stores differ.
+#[cfg(unix)]
+fn ensure_not_substitutable(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // Absence is not a fault; the caller maps it to "not logged in".
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a symlink; refusing to read a credential through it", path.display()),
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is writable by other users (mode {:o}); refusing to use it — run: chmod 600 {}",
+                path.display(),
+                meta.mode() & 0o777,
+                path.display()
+            ),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is owned by uid {}, not by this process (uid {euid}); refusing to use it",
+                path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_not_substitutable(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
 }
 
 /// A temp path unique to this process, so two chela instances sharing a `$CHELA_HOME`
@@ -793,11 +978,8 @@ mod tests {
 
         // Only Claude Code has a credential: chela reads it rather than forcing
         // a fresh login.
-        std::fs::write(
-            claude_home.join("credentials.json"),
-            "{\"oauth\":{\"accessToken\":\"borrowed\",\"scopes\":[]}}\n",
-        )
-        .expect("seed claude credentials");
+        write_credential_fixture(&claude_home.join("credentials.json"),
+            "{\"oauth\":{\"accessToken\":\"borrowed\",\"scopes\":[]}}\n");
         assert_eq!(
             load_oauth_credentials()
                 .expect("load")
@@ -891,8 +1073,7 @@ mod tests {
         std::fs::create_dir_all(&claude_home).expect("claude home");
         std::env::set_var("CHELA_HOME", &chela_home);
         std::env::set_var("CLAUDE_CONFIG_HOME", &claude_home);
-        std::fs::write(claude_home.join("credentials.json"), "{ not json at all")
-            .expect("seed corrupt store");
+        write_credential_fixture(&claude_home.join("credentials.json"), "{ not json at all");
 
         let outcome = load_oauth_credentials();
 
@@ -1027,6 +1208,50 @@ mod tests {
         assert!(callback_debug.contains("access_denied"), "{callback_debug}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn credential_directory_is_owner_only_and_repaired_if_lax() {
+        // The FILE was already 0600, but the directory was created at the process umask. A
+        // lax umask leaves $CHELA_HOME group- or world-WRITABLE, and whoever can write the
+        // directory can rename their own store over ours — substituting a token without ever
+        // reading the one they replaced.
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = env_lock();
+        let root = temp_config_home();
+        let home = root.join("chela");
+        std::env::set_var("CHELA_HOME", &home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", root.join("no-claude-store"));
+
+        // Created fresh → 0700.
+        save_oauth_credentials(&OAuthTokenSet {
+            access_token: "x".to_string(),
+            refresh_token: None,
+            expires_at: None,
+            scopes: Vec::new(),
+        })
+        .expect("save");
+        let mode = std::fs::metadata(&home).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "fresh credential dir must be 0700");
+
+        // Already exists and world-writable → repaired, not left as found. This is the common
+        // case: a store from an earlier run under a different umask.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o777)).expect("loosen");
+        save_oauth_credentials(&OAuthTokenSet {
+            access_token: "y".to_string(),
+            refresh_token: None,
+            expires_at: None,
+            scopes: Vec::new(),
+        })
+        .expect("save again");
+        let mode = std::fs::metadata(&home).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "existing lax credential dir must be repaired: {mode:o}");
+
+        std::env::remove_var("CHELA_HOME");
+        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     #[test]
     fn parses_callback_query_and_target() {
         let params =
@@ -1042,4 +1267,98 @@ mod tests {
         assert_eq!(params.state.as_deref(), Some("xyz"));
         assert!(parse_oauth_callback_request_target("/wrong?code=abc").is_err());
     }
+
+    use std::fs;
+    use std::io;
+
+    /// Write a credential fixture the way a credential store is actually created — 0600.
+    ///
+    /// These fixtures used `fs::write`, which lands at the process umask (0664 here). That is
+    /// group-writable, and a group-writable credential file is now REFUSED as substitutable,
+    /// so the fixtures were modelling a store that must not be accepted.
+    #[cfg(unix)]
+    fn write_credential_fixture(path: &std::path::Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).expect("fixture");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    /// Scratch directory OUTSIDE the repository tree. Standing rule: probes that create or
+    /// delete directories never run inside the working tree, not even transiently.
+    #[cfg(unix)]
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-oauth-test-{}-{}-{:?}",
+            tag,
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lax_credential_directory_is_repaired_before_it_is_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("lax-dir");
+        let dir = root.join("home");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).expect("chmod");
+
+        super::create_private_dir(&dir).expect("verify");
+
+        let mode = fs::metadata(&dir).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "a group-writable credential dir must be repaired");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_credential_directory_is_refused_not_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("symlink-dir");
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).expect("victim");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let link = root.join("home");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+
+        let error = super::create_private_dir(&link).expect_err("a symlink must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        // The point of the finding: the old path-based code would have chmodded the TARGET.
+        let mode = fs::metadata(&victim).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "refusing must not have modified the symlink target");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_credential_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("lax-file");
+        let path = root.join("credentials.json");
+        fs::write(&path, "{}").expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod");
+
+        let error = super::ensure_not_substitutable(&path).expect_err("must refuse");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("chmod 600"), "the error must name the fix: {error}");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        super::ensure_not_substitutable(&path).expect("0600 must be accepted");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_absent_credential_file_is_not_a_substitution_fault() {
+        let root = scratch("absent");
+        super::ensure_not_substitutable(&root.join("nope.json"))
+            .expect("absence is 'not logged in', not a permission fault");
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

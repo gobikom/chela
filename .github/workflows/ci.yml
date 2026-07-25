@@ -55,6 +55,8 @@ jobs:
         run: scripts/vendor-audit.sh
       - name: vendor audit self-test
         run: ci/test-vendor-audit.sh
+      - name: auth negative test (AC4)
+        run: ci/test-auth-negative.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.

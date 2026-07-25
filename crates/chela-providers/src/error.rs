@@ -193,3 +193,98 @@ mod tests {
         assert!(error.to_string().contains("not set"), "{error}");
     }
 }
+
+/// Machine-readable `code` for an auth failure that needs a credential obtained.
+pub const CODE_PROVIDER_AUTH: &str = "provider_auth";
+
+/// Machine-readable `code` for an auth failure where a credential SOURCE exists but cannot
+/// be read or parsed.
+pub const CODE_CREDENTIAL_UNREADABLE: &str = "credential_unreadable";
+
+/// The provider could not be REACHED. Neither obtain-a-credential nor repair-one: the
+/// operator action is restore connectivity and retry, which no auth code communicates.
+pub const CODE_PROVIDER_UNREACHABLE: &str = "provider_unreachable";
+
+/// Classify an auth failure into a wire `code` and a redaction-safe message.
+///
+/// # Why two codes and not one
+///
+/// Every one of these failures exits 3, which §7 is right about — they are all provider auth
+/// failures. But they previously all carried `code: "provider_auth"`, so seven distinct
+/// situations reached an automated caller as one identifier. The human message distinguished
+/// them; the field a pool consumer keys on did not. That is a machine interface lying by
+/// omission.
+///
+/// The split is by **what the operator must do**, because that is the only distinction a
+/// caller can act on, and there are exactly two:
+///
+/// - [`CODE_PROVIDER_AUTH`] — there is no usable credential. Obtain one (`chela login`, or
+///   set `ANTHROPIC_API_KEY`).
+/// - [`CODE_CREDENTIAL_UNREADABLE`] — something that should be a credential exists and cannot
+///   be understood. Repair or remove it; logging in again will not help until you do.
+///
+/// Deliberately not three or four: finer categories would describe the *cause* rather than
+/// the *action*, and the cause is already in the message.
+///
+/// # Redaction
+///
+/// `ApiError`'s `Display` is redaction-safe (see `EnvVarProblem`), but classification happens
+/// here so AC4's "no plaintext token in output or logs" is upheld at the point of emission
+/// rather than assumed of every upstream variant.
+/// # Why these all share exit 3
+///
+/// Design §7 defines a small fixed exit-code vocabulary, and exit 3 covers every failure to
+/// establish provider authentication — absent credential, unusable credential, and unreachable
+/// auth endpoint alike. It is deliberately NOT subdivided.
+///
+/// The returned code is the actionable channel: `provider_auth` means obtain a credential,
+/// `credential_unreadable` means repair one, `provider_unreachable` means restore connectivity.
+/// **A consumer holding only the exit code cannot distinguish these** — that is intended. The
+/// exit code is coarse triage; providing the actionable distinction on the event stream is a
+/// large part of why this milestone exists.
+pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
+    match error {
+        ApiError::MissingApiKey => (
+            CODE_PROVIDER_AUTH,
+            "no credential available — run `chela login`, or set ANTHROPIC_API_KEY".to_string(),
+        ),
+        ApiError::ExpiredOAuthToken => (
+            CODE_PROVIDER_AUTH,
+            "saved claude-sub token is expired and has no refresh token — run `chela login`"
+                .to_string(),
+        ),
+        // A stored credential that will not parse, or a store that will not open. `Io` covers
+        // permission-denied and the parse failures the credential reader converts to
+        // `InvalidData`; `Json` covers a malformed token payload.
+        ApiError::Io(_) | ApiError::Json(_) => (
+            CODE_CREDENTIAL_UNREADABLE,
+            format!("credential store could not be read: {error}"),
+        ),
+        // A credential env var that is set but not valid unicode. Same operator action as a
+        // broken store — repair the source — which is why the code is not named for the
+        // store specifically. Putting this under `provider_auth` would tell an automated
+        // caller to log in, which would not fix it.
+        ApiError::InvalidApiKeyEnv(_) => (
+            CODE_CREDENTIAL_UNREADABLE,
+            format!("credential environment variable could not be read: {error}"),
+        ),
+        // REACHABILITY IS NOT AN AUTH FAULT. `Http` covers connection-refused, DNS failure,
+        // TLS failure — and the token-exchange timeout added earlier in this same review
+        // round. It reaches here on a normal startup: an expired-but-refreshable OAuth token
+        // triggers `refresh_oauth_token`, whose `.send()` maps every reqwest error to `Http`.
+        //
+        // Under the catch-all that told an operator with a down network to run `chela login`,
+        // which cannot fix it. The three operator actions are distinct — obtain a credential,
+        // repair a credential, or restore connectivity — so they need distinct codes.
+        //
+        // Worth recording HOW this surfaced: before the timeout fix, this call hung, so the
+        // misclassification was unreachable. Making the call fail fast walked it straight
+        // into this gap. Two independently-correct fixes; the defect is emergent from their
+        // interaction, and neither could have been caught reviewing either fix alone.
+        ApiError::Http(_) => (
+            CODE_PROVIDER_UNREACHABLE,
+            format!("could not reach the provider: {error} — check connectivity and retry"),
+        ),
+        other => (CODE_PROVIDER_AUTH, format!("provider auth failed: {other}")),
+    }
+}

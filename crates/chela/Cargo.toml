@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+chela-kernel = { workspace = true }
+chela-providers = { workspace = true }
+chela-tools = { workspace = true }
+chela-transport = { workspace = true }
+
 [[bin]]
 name = "chela"
 path = "src/main.rs"

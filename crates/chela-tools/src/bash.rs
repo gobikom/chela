@@ -1,8 +1,10 @@
 //! `bash` tool: subprocess execution with an optional namespace sandbox.
 //!
-//! Derived from claw-code `runtime/bash.rs` (283 LOC). Two divergences, both logged in
-//! PATCHES.md: how the sandbox profile is sourced (see `sandbox_status_for_input`), and
-//! unconditional environment hardening for every child (see `harden_env!`).
+//! Derived from claw-code `runtime/bash.rs` (283 LOC). Divergences, each logged in
+//! PATCHES.md — unnumbered on purpose, so adding one does not leave a stale total behind:
+//!
+//! - how the sandbox profile is sourced (see `sandbox_status_for_input`)
+//! - unconditional environment hardening for every child (see `harden_env!`)
 
 use std::env;
 use std::io;

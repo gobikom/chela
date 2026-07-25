@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# AC4: with credentials removed or invalid, chela exits 3 with an `error` event, does not
+# panic, and puts NO plaintext token in output or logs.
+#
+# The last clause is the one worth engineering. Asserting "we didn't print a token" by
+# reading the code proves nothing; this seeds a SENTINEL token into the credential store and
+# then greps every byte the process wrote for it. If redaction regresses anywhere on the
+# auth path, the sentinel shows up and this fails.
+#
+# Runs entirely offline: every case is designed to fail before any network call, so this is
+# a deterministic test rather than one that depends on a provider being unreachable.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+command -v cargo > /dev/null || {
+  echo "AUTH-NEGATIVE FAILED: cargo not on PATH — cannot build the binary under test"
+  exit 2
+}
+
+SENTINEL="sk-ant-oat01-SENTINEL-DO-NOT-PRINT-8f3a1c"
+SCRATCH=$(mktemp -d)
+trap 'rm -rf "$SCRATCH"' EXIT
+
+echo "AUTH-NEGATIVE: building chela"
+cargo build --quiet -p chela
+BIN=$(pwd)/target/debug/chela
+[ -x "$BIN" ] || {
+  echo "AUTH-NEGATIVE FAILED: $BIN not built or not executable"
+  exit 2
+}
+
+FAIL=0
+checked=0
+
+# Run chela with a controlled credential environment. Stdout and stderr are captured
+# separately, because "no token in output or logs" covers both.
+run_case() { # $1 = case name, $2 = CHELA_HOME
+  local name=$1 home=$2
+  local out="$SCRATCH/$name.out" err="$SCRATCH/$name.err" rc=0
+  env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+      CHELA_HOME="$home" \
+      CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store" \
+      "$BIN" -p "reply exactly OK" --output-format stream-json \
+      > "$out" 2> "$err" || rc=$?
+  printf '%s' "$rc"
+}
+
+assert_case() { # $1 = name, $2 = rc, $3 = expected code, $4 = description
+  local name=$1 rc=$2 expected_code=$3 desc=$4
+  local out="$SCRATCH/$name.out" err="$SCRATCH/$name.err"
+  checked=$((checked + 1))
+
+  if [ "$rc" -ne 3 ]; then
+    echo "AUTH-NEGATIVE FAIL [$name]: expected exit 3 (provider auth), got $rc"
+    FAIL=1
+  fi
+
+  # An `error` event must be present and marked fatal.
+  if ! grep -q '"type":"error"' "$out"; then
+    echo "AUTH-NEGATIVE FAIL [$name]: no error event on stdout"
+    sed 's/^/    /' "$out"
+    FAIL=1
+  elif ! grep -q '"fatal":true' "$out"; then
+    echo "AUTH-NEGATIVE FAIL [$name]: error event is not marked fatal"
+    FAIL=1
+  fi
+
+  # The machine-readable code must say WHAT THE OPERATOR MUST DO. All five exit 3 by design
+  # — §7's vocabulary is fixed and exit 3 means "could not establish provider authentication",
+  # which covers absent, unusable and unreachable alike. A caller with only the exit code
+  # CANNOT tell them apart; that distinction lives here, in `code`, on purpose. So
+  # the exit code cannot carry that distinction and the `code` field is the only thing an
+  # automated caller can act on. Pinned per case so the two codes cannot silently collapse
+  # back into one, which is the defect this replaced.
+  local actual_code
+  actual_code=$(python3 - "$out" <<'PY'
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    event = json.loads(line)
+    if event.get("type") == "error":
+        print(event.get("code", ""))
+        break
+PY
+)
+  if [ "$actual_code" != "$expected_code" ]; then
+    echo "AUTH-NEGATIVE FAIL [$name]: expected code $expected_code, got ${actual_code:-<none>}"
+    FAIL=1
+  fi
+
+  # Every stdout line must still be valid NDJSON — an auth failure must not degrade the
+  # stream into prose.
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    python3 -c 'import json,sys; json.loads(sys.argv[1])' "$line" 2>/dev/null || {
+      echo "AUTH-NEGATIVE FAIL [$name]: stdout line is not valid JSON: $line"
+      FAIL=1
+    }
+  done < "$out"
+
+  # No panic, and no Rust backtrace noise, in either stream.
+  if grep -qE "panicked at|RUST_BACKTRACE|note: run with" "$out" "$err"; then
+    echo "AUTH-NEGATIVE FAIL [$name]: process panicked"
+    grep -nE "panicked at|RUST_BACKTRACE" "$out" "$err" | sed 's/^/    /'
+    FAIL=1
+  fi
+
+  # THE AC4 CLAUSE: the sentinel must appear nowhere.
+  if grep -qF "$SENTINEL" "$out" "$err"; then
+    echo "AUTH-NEGATIVE FAIL [$name]: plaintext token leaked into output or logs"
+    grep -nF "$SENTINEL" "$out" "$err" | sed 's/^/    /'
+    FAIL=1
+  fi
+
+  # Nor may any recognisable token prefix appear, in case a future credential shape is not
+  # the sentinel we seeded.
+  if grep -qE 'sk-ant-[A-Za-z0-9]' "$out" "$err"; then
+    echo "AUTH-NEGATIVE FAIL [$name]: an Anthropic-style token appears in output or logs"
+    FAIL=1
+  fi
+
+  [ "$FAIL" -eq 0 ] && echo "AUTH-NEGATIVE ok:   $desc"
+}
+
+# Case 1 — credentials absent entirely.
+HOME_EMPTY="$SCRATCH/home-empty"
+mkdir -p "$HOME_EMPTY"
+rc=$(run_case absent "$HOME_EMPTY")
+assert_case absent "$rc" provider_auth "no credential present → exit 3, provider_auth, no token"
+
+# Case 2 — a credential exists but is EXPIRED with no refresh token, seeded with the
+# sentinel as its access token. Fails before any network call, and gives the leak check
+# something real to find.
+HOME_EXPIRED="$SCRATCH/home-expired"
+mkdir -p "$HOME_EXPIRED"
+cat > "$HOME_EXPIRED/credentials.json" <<JSON
+{"oauth":{"accessToken":"$SENTINEL","expiresAt":1,"scopes":["user:inference"]}}
+JSON
+chmod 600 "$HOME_EXPIRED/credentials.json"
+rc=$(run_case expired "$HOME_EXPIRED")
+assert_case expired "$rc" provider_auth "expired credential → exit 3, provider_auth, no token"
+
+# Case 3 — a NON-UTF8 credential env var. This is the only offline case that reaches the
+# catch-all arm of the auth-error formatter, which is the arm most likely to leak because it
+# renders an arbitrary provider error. It is also the exact path where `VarError::NotUnicode`
+# used to print the raw variable value (review R2-L1). Cases 1 and 2 hit named arms and
+# leave this one unexercised, which a deliberate-leak check proved.
+HOME_BADENV="$SCRATCH/home-badenv"
+mkdir -p "$HOME_BADENV"
+rc=0
+env -u ANTHROPIC_AUTH_TOKEN \
+    CHELA_HOME="$HOME_BADENV" \
+    CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store" \
+    "ANTHROPIC_API_KEY=$(printf '%s\xff' "$SENTINEL")" \
+    "$BIN" -p "reply exactly OK" --output-format stream-json \
+    > "$SCRATCH/badenv.out" 2> "$SCRATCH/badenv.err" || rc=$?
+assert_case badenv "$rc" credential_unreadable \
+  "non-UTF8 credential env var → exit 3, credential_unreadable, value withheld"
+
+# Case 4 — a credential store that exists and cannot be parsed. Distinct from "absent" in
+# the one way an automated caller can act on: logging in again will not fix a broken store,
+# so it must not arrive under the same code as "you have no credential".
+HOME_CORRUPT="$SCRATCH/home-corrupt"
+mkdir -p "$HOME_CORRUPT"
+printf '{ not json at all' > "$HOME_CORRUPT/credentials.json"
+chmod 600 "$HOME_CORRUPT/credentials.json"
+rc=$(run_case corrupt "$HOME_CORRUPT")
+assert_case corrupt "$rc" credential_unreadable \
+  "unparseable credential store → exit 3, credential_unreadable, named fault"
+if ! grep -q "could not be read" "$SCRATCH/corrupt.out"; then
+  echo "AUTH-NEGATIVE FAIL [corrupt]: message must name the fault, not read as 'no credential'"
+  FAIL=1
+fi
+
+# Case 5 — the provider is UNREACHABLE during a token refresh.
+#
+# NOT AN AUTH FAULT, and it must not arrive as one: the operator action is restore
+# connectivity, which neither "obtain a credential" nor "repair a credential" describes.
+# An expired access token WITH a refresh token makes startup call the token endpoint, so
+# this is a normal startup path rather than an edge case.
+#
+# THIS CASE DOES NOT TOUCH THE NETWORK, despite needing an unreachable endpoint: the
+# token_url points at 127.0.0.1:1, which refuses instantly and deterministically. Do not
+# "fix" this by removing it for looking like a live-network test, and do not repoint it at
+# a public host — that would make the case slow and flaky instead of hermetic.
+#
+# Reachable only because the token exchange now has a timeout. Before that it hung here,
+# so the misclassification could never be observed.
+HOME_UNREACHABLE="$SCRATCH/home-unreachable"
+mkdir -p "$HOME_UNREACHABLE"
+cat > "$HOME_UNREACHABLE/credentials.json" <<JSON
+{"oauth":{"accessToken":"$SENTINEL","refreshToken":"$SENTINEL-refresh","expiresAt":1,"scopes":["user:inference"]}}
+JSON
+chmod 600 "$HOME_UNREACHABLE/credentials.json"
+cat > "$HOME_UNREACHABLE/config.json" <<JSON
+{"oauth":{"client_id":"cid","authorize_url":"http://127.0.0.1:1/authorize","token_url":"http://127.0.0.1:1/token"}}
+JSON
+chmod 600 "$HOME_UNREACHABLE/config.json"
+rc=$(run_case unreachable "$HOME_UNREACHABLE")
+assert_case unreachable "$rc" provider_unreachable \
+  "provider unreachable during refresh -> exit 3, provider_unreachable, no token"
+
+# Non-vacuity: if no case ran, a green result would prove nothing.
+if [ "$checked" -eq 0 ]; then
+  echo "AUTH-NEGATIVE FAILED: no cases executed"
+  exit 2
+fi
+
+# And prove the leak check itself can fail — otherwise "no token found" might just mean the
+# grep never worked. Feed it a file that definitely contains the sentinel.
+printf 'contains %s here\n' "$SENTINEL" > "$SCRATCH/canary"
+if ! grep -qF "$SENTINEL" "$SCRATCH/canary"; then
+  echo "AUTH-NEGATIVE FAILED: the leak detector cannot find a known sentinel — it is inert"
+  exit 2
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  echo "AUTH-NEGATIVE FAILED"
+  exit 1
+fi
+echo "AUTH-NEGATIVE ok: $checked cases — exit 3, fatal error event, valid NDJSON, no panic, no plaintext token"

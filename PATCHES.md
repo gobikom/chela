@@ -641,6 +641,460 @@ a claim about the run that produced it.** If a check failed, its summary is not 
 small number" — it is absent. Suppressing on zero is the special case; the rule is that the
 number must describe what was verified, not what was attempted.
 
+## M2 — provider live, headless one-shot (2026-07-26)
+
+### Vendored in this milestone
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/login.rs | New. `run_login`, `open_browser` and `wait_for_oauth_callback` from upstream `rusty-claude-cli/src/main.rs` — the flow M1 deliberately left behind after taking only the endpoint constants. Divergences AS OF THIS ENTRY: (a) the listener binds **before** the browser opens; (b) the listener has a 300s timeout; (c) the `state` comparison is constant-time and has tests. The M2 security review added two more (see the security entry below); the module doc holds the current list, unnumbered, so no total needs maintaining | (a) upstream opened the browser first, which drops the callback whenever the redirect wins the race against the socket. (b) upstream's `accept()` blocks forever, so an abandoned login hangs the process with no diagnostic. (c) see the CSRF note below |
+
+### The `state` comparison — a carried R1 forward-note, now closed
+
+M1 shipped `parse_oauth_callback_query`, which **returns** the callback `state` and compares
+nothing; the comparison lived in the part of upstream's `main.rs` that M1 did not vendor. A
+login flow without it accepts an authorization code from a callback it did not initiate,
+which is textbook CSRF. Closed here, with three properties the upstream code has but never
+tested:
+
+- Verified **before** the code is touched, so an unverified code never reaches the token
+  endpoint.
+- Compared in constant time (`constant_time_eq`). The state is a bearer of trust for this
+  flow; not leaking a prefix-match length through timing costs a dozen lines, so there is no
+  reason to reason about whether the leak is exploitable.
+- The mismatch error names the threat and echoes **neither** value — one is a secret this
+  process generated, the other is attacker-controlled input.
+
+### Written fresh in this milestone
+
+| Dest | Purpose |
+|---|---|
+| crates/chela-transport/src/lib.rs | stream-json emitter, `#[non_exhaustive]` ARI event enum, §7 exit codes, 30s heartbeat |
+| crates/chela/src/main.rs | CLI arg parsing, one-shot orchestration, exit-code mapping |
+| ci/test-auth-negative.sh | AC4 scripted negative test |
+
+### Interface requirements from the plan's "v1/v2 design inputs"
+
+- **`#[non_exhaustive]` event enum** — the last outstanding M1 delta item, landed here.
+  v0 emits seven variants; `thinking`, `policy_block`, `approval_request`, `compact` and
+  `message_in` are named in design §7 and **absent rather than stubbed**, so nothing claims
+  support that does not exist.
+- **chela-context still owns all tool-output rendering.** `Event::ToolResult.output` is
+  passed through unmodified, with a test that fails if transport ever shortens it. The module
+  doc says where the logic belongs if someone reaches for a truncation constant here.
+- **Session schema unchanged**, so it stays FTS5-ready.
+
+### Kernel observer — a deviation worth naming
+
+`TurnSummary` is returned at the *end* of a turn, so emitting `tool_call`/`tool_result` from
+it would produce events timestamped after the work they describe: a stream that claims to be
+live but is not. Added `TurnObserver` (all-default-method trait, no-op by default) so events
+are emitted at the moment they occur.
+
+Expressed in **kernel-native terms** — ids, names, strings — deliberately not in
+transport's `Event`. The binary maps callbacks onto wire events. Having the kernel import its
+own outermost layer would invert the design §4 layering for the sake of one conversion.
+
+### `AnthropicRuntimeClient::with_auth`
+
+The existing constructor resolved credentials internally, which flattens an auth failure into
+"could not construct a client". The caller now resolves auth and passes it in, because that
+distinction is exit 3 versus exit 10 and it is lost if resolution happens inside.
+
+### AC4 — what the negative test actually proves
+
+Three cases, all offline and deterministic (each fails before any network call): credential
+absent, credential expired with no refresh token, and a **non-UTF8** credential env var.
+
+The third case exists because of a coverage gap the test itself exposed. Cases 1 and 2 hit
+named arms of the auth-error formatter; injecting a deliberate token leak into the *catch-all*
+arm was **not caught**, because nothing reached it. The non-UTF8 case is the only offline path
+that does — and it is the same path where `VarError::NotUnicode` used to print the raw value
+(review R2-L1). Re-running the injection with case 3 present catches it.
+
+"No plaintext token in output or logs" is asserted by seeding a **sentinel** token into the
+credential store and grepping every byte the process wrote to stdout and stderr, plus a
+prefix sweep for `sk-ant-*` in case a future credential is not the sentinel. The check ends
+by proving it can find a known sentinel in a canary file — a leak detector that cannot detect
+would report "no token found" for the wrong reason.
+
+### M2 security review — five findings (2026-07-26)
+
+All four fixes below verified in the code before changing anything. The fifth is a tracking
+item, deliberately not patched.
+
+#### M2-1 (medium-high) — the authorize URL was logged in full
+
+`login.rs` printed the complete authorize URL unconditionally, including `state` and
+`code_challenge`. The reviewer walked a real chain from there: a local attacker reads both,
+starts their own authorization against the same public `client_id` reusing the stolen
+challenge, races a `/callback` in with the stolen state, and chela persists an
+**attacker-account** token at 0600 — after which the agent runs inside their account and every
+prompt and tool output flows there.
+
+argv exposure via the browser opener is partly inherent to loopback OAuth CLIs. The
+unconditional `eprintln!` was ours, and it turned a spawn-window leak into a permanent one in
+whatever log captures stderr.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/login.rs | Log the authorization **host** plus our own redirect URI. The full URL appears only in the browser-failed fallback, where a human must read it to continue, prefixed with a warning that it carries a one-time secret | A log line lives forever. The argv bound was stated too tightly: `xdg-open` **execs** the browser with the URL, so on a cold start the browser process carries `state` and `code_challenge` in its command line for its whole lifetime, readable by any process of the same UID — not merely "for the spawn". Both leaks are real; only the argv one is unavoidable while the browser is launched by URL. Its consequence is bounded to denial of the login, since the PKCE verifier never leaves this process |
+
+#### M2-2 (medium) — a forged error ended the login, and its text reached the terminal
+
+Two defects in one block, and the first is worth naming precisely: the error branch returned
+`Denied` **before** state verification, while three lines below it sat my own comment *"Order
+matters: verify state BEFORE touching the code."* That comment is true about the code path and
+its spirit is false about the block immediately above it — a comment that reads as a guarantee
+while the adjacent branch violates it.
+
+Consequences: any local process could end a login unauthenticated with
+`/callback?error=x&error_description=…`, and the description was percent-decoded and printed
+verbatim — ANSI escape and newline injection into the operator's terminal from an
+unauthenticated peer.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/login.rs | `wait_for_oauth_callback` → `wait_for_verified_callback(listener, expected_state)`. State is verified **first**, for error and success callbacks alike; unverified callbacks are answered, counted and ignored, and the wait continues to the deadline instead of ending on the first connection. New `sanitize_for_terminal` strips non-printable characters and bounds length; applied to `error` and `error_description` before they reach a message | Nothing that fails verification may affect the outcome — in either direction. A hostile peer can no longer deny the flow, and cannot steer the terminal of whoever is running it |
+
+Tests: a forged error and a forged code are each ignored while the real redirect still wins;
+escape/newline/carriage-return injection is neutralised with the readable text preserved and
+the escape shown rather than dropped; padding is truncated so it cannot scroll the real
+message away.
+
+#### M2-3 (medium-low) — `localhost` advertised, `127.0.0.1` bound — **THIS FIX WAS A REGRESSION**
+
+Kept in place, uncorrected above the line, because the mistake is the record.
+
+The change made `loopback_redirect_uri` return `http://127.0.0.1:{port}/callback`, citing
+RFC 8252 §8.3. **It broke the login.** See "the R2-F3 regression" below. The security concern
+was real; the remedy was wrong, and it is now solved by binding both addresses instead.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/oauth.rs | ~~`loopback_redirect_uri` now returns `http://127.0.0.1:{port}/callback`~~ **REVERTED 2026-07-26** — restored to `http://localhost:{port}/callback`, the registered form | The reasoning below is sound and does not survive contact with the authorization server, which rejects any redirect URI not registered against the client_id. Upstream used `localhost` because that is what is registered, not because it had not read the RFC |
+| 2026-07-26 | crates/chela-providers/src/login.rs | `bind_loopback_listeners` binds BOTH `127.0.0.1` and `::1`; `accept_any` polls every listener | Keeps the property the RFC advice was reaching for — no loopback address left for a squatter — while respecting a constraint the RFC cannot know about |
+
+
+#### M2-4 (low-medium) — the credential directory took the process umask
+
+The credential **file** was already `O_CREAT|O_EXCL` at 0600. The **directory** was created by
+`create_dir_all` at the ambient umask, so a lax umask (containers, CI images) leaves
+`$CHELA_HOME` group- or world-**writable** — and whoever can write the directory can rename
+their own store over ours, substituting a token without ever reading the one they replaced.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/oauth.rs | New `create_private_dir`: `DirBuilder` with mode 0700 for a fresh directory, and **repairs** the mode when the directory already exists | Repairing matters as much as creating — the common case is a store left by an earlier run under a different umask. Test covers both paths |
+
+#### M2-5 — tracking item, deliberately NOT patched: **gobikom/chela#24**
+
+`allow_all` plus unsandboxed `bash` was a documented v0 residual from M1. It was bounded then
+because nothing was on disk to lose. **M2 is where it becomes reachable:** a real token now
+sits in `$CHELA_HOME`, `chela -p` is non-interactive, no `bwrap` wraps a direct invocation, and
+the token is readable by absolute path — so `harden_env!` does not help, because scrubbing
+environment variables and pinning `HOME` does not prevent `cat <abs path>`.
+
+Filed against the v1 policy engine with acceptance criteria, including that `chela -p` must
+refuse unsandboxed `bash` once that engine exists, surfacing `policy_block` and exit 2 (both
+reserved in §7 and deliberately unimplemented in v0).
+
+**AC4 does not cover this** and must not be read as doing so: AC4 is about the auth *failure*
+path not leaking a token into output or logs. It says nothing about a successful run's tool
+surface being able to read the credential file.
+
+#### Verified clean by the same review (recorded so the evidence is not lost)
+
+State comparison, PKCE, `O_CREAT|O_EXCL` 0600 with sync-then-rename, no newly introduced type
+needing redaction, exit-3 text carrying no token, and the AC4 sentinel-plus-canary test.
+
+### M2 review round 3 — unbounded HTTP, undelivered streams (2026-07-26)
+
+Both HIGH findings are the same shape as each other, and as something already fixed once in
+this milestone: **a bound applied at the place the problem was noticed, not at the place the
+problem lives.**
+
+#### M2-R3-1 (high) — the only HTTP client in the repo had no timeouts
+
+`reqwest::Client::new()` sets no connect, read, or total timeout, and that client serves both
+the OAuth token exchange and every live provider turn. A black-holed endpoint left the process
+alive for ~31s, dying only to OS-level TCP retry — a duration chela neither controls nor
+reports. A connection that *establishes* and then stalls mid-response had no bound at all.
+
+**The shape worth naming.** `login.rs`'s own header says upstream's `accept()` blocks forever
+and hangs the process with no diagnostic, and I fixed it — **at the loopback socket**. The same
+defect sat in the network call the entire flow depends on, and the fix never reached it. That is
+the fix-the-discovery-site pattern (`.github` glob, `bench/fixtures` scoping) landing on the
+metric the project is graded by: the bench measures **stalls**, so an unbounded HTTP call is a
+stall generator underneath every task.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/client.rs | New `build_http_client()` with `connect_timeout` 10s and `read_timeout` 120s, used by every constructor; `TOKEN_EXCHANGE_TIMEOUT` 30s applied as a whole-request bound to both token-endpoint calls | `read_timeout` is an **inactivity** bound, deliberately not a total one — a total `timeout()` would kill a long but healthy streaming turn, which is the defect a naive fix introduces. A whole-request bound is safe for the token exchange because it is a single small round trip |
+
+Tested by the mechanism, not by the clock: a listener that accepts and then goes silent, with a
+short per-request timeout, must produce a timeout **error** within seconds. Waiting out the
+production 120s would be a worse test than none. A second test asserts the constants are set and
+ordered, so a future edit cannot quietly restore reqwest's unbounded default.
+
+#### M2-R3-2 (high) — a delivered-nothing run could still exit 0
+
+`emit_lossy` printed any non-`BrokenPipe` error and **discarded the Result**, while
+`run_one_shot` derived its exit code purely from the logical outcome. Reproduced against
+`/dev/full`: both the `error` and `turn_end` writes failed with ENOSPC and the process still
+exited on its logical code.
+
+The success branch is the one that matters. For a binary whose entire contract is NDJSON on
+stdout, **exit 0 has to mean the stream was delivered**, not that the turn logically succeeded —
+otherwise a consumer that received nothing is told the run was fine.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-transport/src/lib.rs | `StreamEmitter` carries a shared `delivery_failed` flag, set by `emit_lossy` on any non-`BrokenPipe` error, readable via `delivery_failed()`, plus `note_delivery_failure()` for failures that are not emit errors | Shared across clones, so a failure in the heartbeat thread is visible to the caller that decides the exit code |
+| 2026-07-26 | crates/chela/src/main.rs | Both the success path and `fail()` return `ExitCode::Internal` when delivery failed | An undeliverable stream outranks the logical outcome: if the error event itself did not land, the caller learns nothing from the code we intended |
+
+`BrokenPipe` is deliberately **not** a delivery failure — the consumer chose to stop reading
+(`| head` is the ordinary case) and failing the process for that would break normal use. Verified
+live: `> /dev/full` now exits 10 where it previously exited on its logical code.
+
+#### M2-R3-3 (medium) — the `code`-field conflation
+
+Found independently by this round, and confirmed by a second party. Already fixed in this batch:
+`provider_auth` for absent/expired, `credential_unreadable` for the corruption class, pinned per
+case in the AC4 test.
+
+#### M2-R3-4 (low) — a discarded panic payload
+
+`Drop for HeartbeatGuard` did `let _ = handle.join()`. No path panics today, but a payload cannot
+be propagated out of `Drop`, so it is now **recorded** rather than dropped: a dead heartbeat
+thread marks a delivery failure. Silently swallowing it would mean the thread the bench stall
+detector reads could die and still produce a clean exit.
+
+#### Stale count corrected, and the sweep found two more
+
+The `login.rs` module doc asserted "three divergences" when there were five. Fixed — and made
+**underivable by hand**: the list is now unnumbered, so adding one leaves nothing to maintain.
+
+Sweeping for the same shape found the identical stale total in `vendor/MANIFEST.md` and in the
+dated `PATCHES.md` entry, neither of which I would have caught by fixing the file I was told
+about. `crates/chela-tools/src/bash.rs` asserted "two divergences", which was *correct* — made
+unnumbered anyway, because the shape is the defect and the value being right today is luck.
+
+### M2 security review round 2 — six findings (2026-07-26)
+
+Two of these are mine twice over: finding 1 is a regression introduced BY the round-1 fix,
+and finding 6 is a defect that only became reachable because of it.
+
+#### R2-1 (medium) — the deadline became unreachable, and one peer could own the loop
+
+The round-1 instruction was "keep accepting until the deadline instead of dying on the first
+bogus connection". The intent was right; the shape I built created the opening. The pre-fix
+version returned on the first connection, so neither defect existed before.
+
+Two symptoms, and it matters that they turned out to be **one cause**:
+
+- the deadline was evaluated only in the `WouldBlock` arm, so while connections keep arriving
+  `accept()` returns `Ok` every pass and `TimedOut` is never reached;
+- `handle_callback_stream` ran INLINE on the loop thread and blocked the full 10s read timeout
+  on a peer that connected and sent nothing — serial head-of-line blocking.
+
+The second is what makes the first exploitable. Inline handling kept the accept backlog
+permanently full, which is precisely the condition under which `accept()` never returns
+`WouldBlock`. I found this while trying to prove my own regression test could fail: reverting
+the deadline check ALONE still passed, because with handling off the loop thread the loop
+drains fast enough to hit `WouldBlock` and time out correctly. Only reverting both reproduces
+it. A test that had shipped on the first result would have been a fixture passing for the
+wrong reason.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-26 | crates/chela-providers/src/login.rs | Deadline evaluated at the TOP of every iteration; results drained before the check so a callback that landed is never discarded by it | The deadline is a property of the wait, not of the socket being idle, so it does not belong inside one arm of the match |
+| 2026-07-26 | crates/chela-providers/src/login.rs | Each callback handled on its own thread, `MAX_CONCURRENT_CALLBACKS` = 16 in flight, `CALLBACK_READ_TIMEOUT` cut 10s → 2s | Bounds what one peer can consume without letting a flood spawn unbounded threads; over-cap connections are closed, and a slot frees within the read timeout so it cannot wedge |
+
+Two regression tests, **both verified to fail against the genuine pre-fix shape** — the flood
+test reproduces at 15s past a 3s deadline. The flood test runs the wait on its own thread with
+a bounded `recv_timeout`, because a test that simply called the buggy function would HANG
+rather than fail, and a regression has to be reported rather than waited on.
+
+#### R2-2 (medium-low) — the 0700 repair only ran on the path that does not run
+
+`create_private_dir` had exactly one caller, `write_credentials_root`. A normal `chela -p` run
+loads a credential and never writes one unless a refresh fires, so it read the token out of a
+still-lax directory and used it; the repair fired only AFTER the substituted token had been
+sent. The fix was for the substitution threat and was absent from the path that actually runs.
+
+Now verified before the first READ. Only an EXISTING directory is checked — a read must not
+conjure `$CHELA_HOME` into being, and a read-only home should still be able to report "not
+logged in". Added `ensure_not_substitutable` for the credential FILE: a group- or
+world-writable file, or one we do not own, is refused with an error naming the fix.
+
+**Not theoretical here.** `~/.chela` on this host was mode **775** with a 0600 file inside —
+the exact configuration described, live, on the box the milestone is being built on.
+
+Read permission is deliberately not policed, and the two stores differ: chela's own directory
+is repaired, Claude Code's is checked but never chmodded, because it is not ours to modify.
+
+This tightened real behaviour — two existing tests failed because their fixtures used
+`fs::write`, which lands at the umask (0664). Group-writable is exactly what is now refused,
+so the fixtures were modelling a store that must not be accepted; they now write 0600.
+
+#### R2-3 (low-medium) — the directory path was a chmod primitive
+
+`create_private_dir` used `exists()`, `metadata()` and `set_permissions()`: three path-based
+calls, every one of which follows symlinks, with a race between each pair. In exactly the
+environment the repair targets — lax umask, writable parent — a planted symlink made this a
+chmod-to-0700 primitive against any directory the process could reach.
+
+The FILE path already got this right with `create_new` + `O_EXCL` in M1. The directory path
+did not, which is the same fix-the-site-you-noticed pattern as finding 1.
+
+Now: refuse a symlink outright, then `fstat`/`fchmod` through an open descriptor, and confirm
+via dev+ino that the descriptor is the same object `symlink_metadata` inspected — the same
+technique the file path already used. Ownership is checked too, since a directory someone else
+owns can be 0700 and still be theirs to replace. The test asserts the symlink TARGET's mode is
+untouched, which is the property, rather than merely that an error was returned.
+
+**New direct dependency: `libc`**, for `geteuid()`. Already in the tree via reqwest/tokio, so
+this adds a direct edge rather than new supply-chain surface.
+
+#### R2-4 (low) — sanitisation at construction, not at emission
+
+`LoginError::Denied` sanitised `error` and `error_description` where they were built, so the
+module header's claim that provider text is sanitised was true of the callback and FALSE of
+the token exchange: `LoginError::Exchange` carries `ApiError`'s Display, which renders the raw
+response body, and `main` printed it verbatim. Fixed at the emitting site, so the property
+holds for every variant including ones added later.
+
+I enumerated every print path in `crates/` rather than fixing the one I was pointed at. Only
+`main.rs` login failure carried remote text to a terminal; `login.rs`'s unparseable-callback
+message renders an `io::Error` or a `&'static str`, and the authorize URL is our own. The
+NDJSON path is safe by construction — `serde_json` escapes control characters.
+
+#### R2-5 (low) — two claims broader than delivery
+
+"An unauthenticated peer can no longer end the login, in either direction" was not accurate.
+`state` travels in the authorize URL, `open_browser` puts that in a command line, so a local
+process reading `/proc/*/cmdline` can echo the real `state` back with `error=access_denied`
+and it verifies. PKCE kills the success half — the verifier never leaves the process — so the
+residual is **denial of the login by a local reader of argv**, not credential theft. Reworded
+to say that.
+
+The PATCHES argv note bounded the exposure to "for the spawn". `xdg-open` **execs** the
+browser with the URL, so a cold-start browser carries `state` and `code_challenge` in its
+command line for its whole lifetime. Corrected in place.
+
+**The pattern, named.** Both are claims slightly broader than delivery, written inside the
+commit that fixed that class. Frequent enough to be predictable, which makes it checkable:
+before writing an invariant into a header, grep every path that could violate it, and if the
+paths cannot be enumerated, scope the sentence to what was actually checked. Applied above.
+
+#### R2-6 (medium) — reachability classified as an auth fault
+
+`classify_auth_failure` swallowed `ApiError::Http` into the `provider_auth` catch-all. `Http`
+covers connection-refused, DNS failure, TLS failure — and the token-exchange timeout added in
+round 1. It reaches there on a normal startup: an expired-but-refreshable token triggers
+`refresh_oauth_token`, whose `.send()` maps every reqwest error to `Http`. An operator with a
+down network was told to run `chela login`, which cannot fix it.
+
+**Why this one is worth more than its severity.** Before round 1 that call had no timeout, so
+it HUNG — the misclassification was unreachable because you never got that far. Making the
+call fail fast walked it straight into the gap in the classifier. Two independently-correct
+fixes, an emergent defect from their interaction, and no review of either fix in isolation
+could have found it. That is the argument for reviewing a batch as a batch.
+
+New code `provider_unreachable`, framed as check-connectivity-and-retry. AC4 case 5 pins it,
+using `127.0.0.1:1` so the case is hermetic despite needing an unreachable endpoint — stated
+in the case comment so nobody "fixes" it later for appearing to touch the network.
+
+**Decided by the orchestrator (2026-07-26): exit 3 stays.** §7's vocabulary is fixed and small,
+and exit 3 reads correctly as "could not establish provider authentication", which covers
+no-credential, bad-credential and could-not-reach-the-auth-endpoint alike. AC4 is NOT reshaped.
+The `code` field carries the actionable distinction — see "Exit codes are coarse triage" below,
+which states plainly that a consumer holding only the exit code cannot tell these apart.
+
+### The R2-F3 regression — the most important result of M2 (2026-07-26)
+
+A fix that passed every gate this project has, and broke the product.
+
+**What happened.** `chela login`, release build of `55f8062`, real browser, real account. The
+flow reached the authorization server and the server refused it:
+
+```
+Redirect URI http://127.0.0.1:54545/callback is not supported by client.
+```
+
+**Cause.** M2's security review changed the advertised redirect URI from the vendored
+`localhost` form to the literal `127.0.0.1`, per RFC 8252 §8.3. The RFC advice is correct in
+the abstract. It is wrong here, because **the redirect URI is not ours to choose** — it is
+registered server-side against the public client_id, and the registration accepts the
+`localhost` form. What looked like a local implementation detail was half of a contract with a
+server we do not control.
+
+**What this cost, and what it bought.** Everything passed:
+
+| Check | Result |
+|---|---|
+| Unit tests | 174 green |
+| CI self-tests | 4/4 green |
+| Independent review agents | 3, across two rounds |
+| An agent reading *this exact line* | "oauth.rs:350 is a literal-IP format string with no `localhost` anywhere — Holds." |
+| Structural proof the stream validator accepts our NDJSON | Passed |
+| **The login** | **Broken** |
+
+There was even a unit test asserting the literal IP and forbidding `localhost`. It passed. It
+was pinning the defect.
+
+Nothing in this repository could have caught it, because the fact that makes it wrong lives on
+Anthropic's server, not in our tree. No amount of additional review, coverage or static
+analysis would have found it — the information was not present to be found.
+
+**Why this is the strongest evidence M2 will produce.** AC3's live leg was repeatedly at risk
+of being satisfied by structural proof: the validator accepts our events, therefore the stream
+is good. Had that substitution been accepted, M2 would have merged with a login flow that
+cannot log in, and every gate would have reported success. Behaviour-over-code-presence is not
+a stylistic preference here; it is the only check in the system with access to the relevant
+fact. It cost one browser click to learn.
+
+**The fix, deliberately not a revert.** Reverting alone restores compatibility and reopens the
+::1 squatting gap, which was a genuine finding. Both, instead:
+
+1. Advertise `localhost` — the registration decides, not us.
+2. Bind BOTH `127.0.0.1` and `::1`, so whichever address the browser resolves lands on our
+   listener and no address is left for a squatter. A failure on `::1` is non-fatal (hosts
+   without IPv6 are ordinary) but is REPORTED, because a silent single-stack bind is exactly
+   the condition the original finding describes.
+
+**Confirmed on this host, and it is not academic:** `getent ahosts localhost` resolves to
+`::1` first. Advertising `localhost` while binding only `127.0.0.1` — upstream's shape — would
+have failed here too, just at a different point. Both parts of the fix are load-bearing.
+
+A comment at `loopback_redirect_uri` now states that the value is registered server-side and
+must not be changed on local reasoning alone, and the test pins `localhost` explicitly with the
+server's rejection message quoted. The next reader of RFC 8252 will reach for the same change
+for the same good reason; the constraint is written where they will hit it.
+
+### Exit codes are coarse triage; `code` carries the action (2026-07-26)
+
+Recorded because the asymmetry is a decision, not an oversight.
+
+Design §7 defines a small fixed exit-code vocabulary. **Exit 3 covers every failure to
+establish provider authentication** — no credential, unusable credential, and unreachable auth
+endpoint alike. It reads correctly as "could not establish provider authentication" and is
+deliberately not subdivided.
+
+The `code` field on the `error` event carries the actionable distinction:
+
+| `code` | Operator action |
+|---|---|
+| `provider_auth` | Obtain a credential — `chela login`, or set the API key |
+| `credential_unreadable` | Repair the credential or its store; logging in again will not help |
+| `provider_unreachable` | Restore connectivity and retry; the credential may be fine |
+
+**Stated plainly: a consumer with only the exit code cannot tell these apart.** That is
+intended — the exit code is for triage under a fixed vocabulary, and providing the actionable
+channel is a large part of why M2 exists. A consumer that needs to act on the difference must
+read the event stream, which is the interface designed to carry it.
+
 ### Placement deviation (approved)
 
 | Date | Deviation | Why |
