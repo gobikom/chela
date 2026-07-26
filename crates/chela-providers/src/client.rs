@@ -702,6 +702,87 @@ mod tests {
         crate::test_env_lock()
     }
 
+    /// `expect_err` for a credential-bearing result, discarding the payload rather than
+    /// rendering it — `expect_err` requires `T: Debug`, and satisfying that is what printed a
+    /// live OAuth token into test output (#38 review).
+    ///
+    /// SCOPE, because an earlier version of this comment overclaimed it: assertions routed
+    /// through this cannot render the payload. **Nothing requires routing through it and no
+    /// gate detects a bypass** — `result.expect_err(…)` on `Result<String, _>` is the original
+    /// leak verbatim and compiles with no bound added, `String: Debug` being in std. A discard,
+    /// not a guarantee; the type-level fix is a redacted newtype (chela#42). Full history and
+    /// the other bypasses: PATCHES.md.
+    fn expect_auth_error<T>(
+        result: Result<T, crate::error::ApiError>,
+        context: &str,
+    ) -> crate::error::ApiError {
+        match result {
+            Ok(_) => panic!(
+                "{context} — got Ok(<redacted: a credential was found where the test expected none; \
+                 the value is deliberately not printed>)"
+            ),
+            Err(error) => error,
+        }
+    }
+
+    /// Compare a credential-bearing result against an expected value without rendering either:
+    /// `assert_eq!` renders both sides through `Debug` on mismatch, the same leak by a
+    /// different macro.
+    fn assert_credential_eq(
+        result: Result<String, crate::error::ApiError>,
+        expected: &str,
+        context: &str,
+    ) {
+        match result {
+            // `Display` on `ApiError`, not `Debug`: M2 made Display redaction-safe.
+            Err(error) => panic!("{context}: expected a credential, got error: {error}"),
+            Ok(value) => assert!(
+                value == expected,
+                "{context}: the credential did not match (both values withheld)"
+            ),
+        }
+    }
+
+    /// Pins EVERY credential source a test could read to something absent, and keeps it pinned
+    /// on the way out.
+    ///
+    /// REMOVING `CHELA_HOME` and `CLAUDE_CONFIG_HOME` is not isolation, it is the opposite:
+    /// `default_home()` then resolves to `$HOME/.chela` and the fallback to `$HOME/.claude`,
+    /// the real stores of whoever runs the tests. Two tests did that and passed only while
+    /// neither file existed; the day a real login created one they began succeeding where they
+    /// assert failure, and printing the credential they found (#38 review).
+    ///
+    /// The env vars are here because they are consulted FIRST (`from_env_or_saved`), so a
+    /// helper that pinned only the stores would leave an exported `ANTHROPIC_API_KEY` in play
+    /// while promising isolation (#41 review).
+    ///
+    /// `Drop` re-pins rather than unsetting: unsetting RESTORES the hazard for whatever runs
+    /// next. RAII rather than a call, so a test cannot skip teardown by omission.
+    struct PinnedCredentialSources {
+        base: std::path::PathBuf,
+    }
+
+    impl PinnedCredentialSources {
+        fn new() -> Self {
+            let base = temp_config_home();
+            Self::pin(&base);
+            Self { base }
+        }
+
+        fn pin(base: &std::path::Path) {
+            std::env::set_var("CHELA_HOME", base.join("absent-chela-home"));
+            std::env::set_var("CLAUDE_CONFIG_HOME", base.join("absent-claude-home"));
+            std::env::remove_var("ANTHROPIC_API_KEY");
+            std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+        }
+    }
+
+    impl Drop for PinnedCredentialSources {
+        fn drop(&mut self) {
+            Self::pin(&self.base);
+        }
+    }
+
     fn temp_config_home() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "api-oauth-test-{}-{}",
@@ -855,35 +936,117 @@ mod tests {
     #[test]
     fn read_api_key_requires_presence() {
         let _guard = env_lock();
-        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-        std::env::remove_var("ANTHROPIC_API_KEY");
-        std::env::remove_var("CHELA_HOME");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
-        let error = super::read_api_key().expect_err("missing key should error");
+        let _pinned = PinnedCredentialSources::new();
+        let error = expect_auth_error(super::read_api_key(), "missing key should error");
         assert!(matches!(error, crate::error::ApiError::MissingApiKey));
     }
 
     #[test]
     fn read_api_key_requires_non_empty_value() {
         let _guard = env_lock();
+        // This one never isolated the stores at all, so an empty env var fell straight through
+        // to the real ones.
+        let _pinned = PinnedCredentialSources::new();
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "");
-        std::env::remove_var("ANTHROPIC_API_KEY");
-        let error = super::read_api_key().expect_err("empty key should error");
+        let error = expect_auth_error(super::read_api_key(), "empty key should error");
         assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+    }
+
+    #[test]
+    fn a_failing_credential_assertion_never_prints_the_credential() {
+        // THE CLASS, not the two call sites. Fixing the two assertions that leaked is a guard
+        // against two assertions; this runs the scenario that produced the leak — a real
+        // credential present where a test expects none — and asserts the failure output
+        // contains no credential.
+        //
+        // The seeded token is sk-ant-shaped so the check is meaningful: it looks exactly like
+        // the thing that must not appear.
+        const SENTINEL: &str = "sk-ant-oat01-SENTINEL-MUST-NOT-BE-PRINTED-9f2b1c";
+
+        let _guard = env_lock();
+        std::env::remove_var("ANTHROPIC_API_KEY");
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+        let base = temp_config_home();
+        let chela_home = base.join("seeded-chela-home");
+        std::fs::create_dir_all(&chela_home).expect("seed dir");
+        std::env::set_var("CHELA_HOME", &chela_home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", base.join("absent-claude-home"));
+        save_oauth_credentials(&crate::oauth::OAuthTokenSet {
+            access_token: SENTINEL.to_string(),
+            refresh_token: None,
+            expires_at: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("time")
+                    .as_secs()
+                    + 3_600,
+            ),
+            scopes: vec!["user:inference".to_string()],
+        })
+        .expect("seed credential");
+
+        // Sanity: the scenario is real. If this is not Ok the test below would pass vacuously,
+        // proving only that nothing happened.
+        let loaded = super::read_api_key();
+        assert!(
+            loaded.is_ok(),
+            "the leak scenario requires a credential to be FOUND; setup is wrong"
+        );
+
+        // Silence the default hook so the harness does not print the payload we are about to
+        // inspect — and so a regression prints nothing either.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        // `AssertUnwindSafe` because `ApiError` transitively holds a `reqwest::Error`, which is
+        // not `UnwindSafe`. Sound here: nothing is observed after the unwind except the panic
+        // payload itself.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = expect_auth_error(loaded, "a credential was expected to be absent");
+        }));
+        std::panic::set_hook(previous);
+
+        std::env::remove_var("CHELA_HOME");
+        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            eprintln!("client tests: could not remove {}: {error}", base.display());
+        }
+
+        let panic_payload =
+            outcome.expect_err("the assertion must fail — a credential was present");
+        let message = panic_payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                panic_payload
+                    .downcast_ref::<&str>()
+                    .map(std::string::ToString::to_string)
+            })
+            .expect("panic payload should be a string");
+
+        assert!(
+            !message.contains(SENTINEL),
+            "the failure message rendered the credential"
+        );
+        assert!(
+            !message.contains("sk-ant"),
+            "the failure message contains an Anthropic-shaped token"
+        );
+        assert!(
+            message.contains("redacted"),
+            "the failure should say a value was withheld, not stay silent"
+        );
     }
 
     #[test]
     fn read_api_key_prefers_api_key_env() {
         let _guard = env_lock();
+        // Safe today only because the env branch returns before any store is consulted.
+        // Pinned anyway: relying on an early return means a change to auth precedence would
+        // quietly turn this into a test that reads the developer's real credential.
+        let _pinned = PinnedCredentialSources::new();
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "auth-token");
         std::env::set_var("ANTHROPIC_API_KEY", "legacy-key");
-        assert_eq!(
-            super::read_api_key().expect("api key should load"),
-            "legacy-key"
-        );
-        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-        std::env::remove_var("ANTHROPIC_API_KEY");
+        assert_credential_eq(super::read_api_key(), "legacy-key", "api key should load");
     }
 
     #[test]

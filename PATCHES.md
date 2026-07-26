@@ -1173,3 +1173,77 @@ Three paths that shorten data are **declared exclusions, not silent passes**:
 The requirement's words are "tool-**output** truncation/rendering paths". All three are
 tool-*input* pagination or prompt assembly. Recorded here so a later reader does not have to
 re-derive why they were passed over.
+
+### A MANIFEST row that was false, and the check that could not see it (2026-07-26)
+
+`vendor/MANIFEST.md` recorded `crates/chela-providers/src/error.rs` as **`COPY | byte-identical`**.
+It was neither, and had not been since M2: 134 lines upstream against 290 here, carrying
+`EnvVarProblem` and its redaction (PR #20 review R2-L1), the three `CODE_*` constants, and
+`classify_auth_failure`. The row is corrected to `MODIFIED` with the divergence named.
+
+**How it was established, since a governance record deserves better than an assertion.** The
+upstream snapshot is on disk at `vendor/claw-code-f77886a/`, so the claim is directly checkable:
+
+```
+cmp vendor/claw-code-f77886a/rust/crates/api/src/error.rs crates/chela-providers/src/error.rs   # differ
+cmp vendor/claw-code-f77886a/rust/crates/api/src/sse.rs   crates/chela-providers/src/sse.rs     # identical
+```
+
+`sse.rs` passing the same check is what makes the result evidence rather than a broken command:
+a method that reported "differs" for everything would prove nothing.
+
+**The row was not the finding.** `ci/test-vendor-audit.sh` passes on this tree and always has —
+it never compares a `COPY` row against the snapshot sitting beside it, so a row can claim
+byte-identical about a file that has diverged and no gate objects. That is the same shape this
+project has repeatedly named: a check whose green means less than a reader assumes. Tracked as
+chela#39, with the falsifiability requirement attached — any fix must be shown to fail when a
+`COPY` file is modified.
+
+Found while evaluating whether `error.rs`'s test module could be moved out of the LOC budget
+(chela#40). The evaluation was abandoned; the discovery was not.
+
+### The credential leak in the test suite (2026-07-26)
+
+`crates/chela-providers/src/client.rs` is a governed vendored file (`vendor/MANIFEST.md`,
+MODIFIED), so this gets its own dated section like every other security finding that touched one.
+It was missing from the first version of PR #41 — the log recorded the incidental MANIFEST
+correction and not the leak, which is this project's own standard cutting the other way: the
+delivery exceeded what the governance log said (PR #41 review).
+
+**What happened.** A failing assertion printed a live `sk-ant-` OAuth access token in plaintext.
+Twice: first chela's own store, then — after that file was deleted — the Claude Code credential
+every agent on the host runs on, identified by hash rather than by eye.
+
+**Two defects, and the first is what made the second reachable.**
+
+| Defect | Correction |
+|---|---|
+| `read_api_key_requires_presence` and `read_api_key_requires_non_empty_value` **removed** `CHELA_HOME` and `CLAUDE_CONFIG_HOME`. Removing them is not isolation: `default_home()` then resolves to `$HOME/.chela` and the fallback to `$HOME/.claude` — the real stores of whoever runs the tests. They passed only while neither file existed; the day AC3's login created one they began succeeding where they assert failure. CI has no such file, so green CI said nothing | `PinnedCredentialSources`, an RAII guard that pins the two stores to absent directories **and** clears `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, which are consulted first. `Drop` re-pins rather than unsetting, because unsetting restores the hazard for whatever runs next |
+| `expect_err` rendered the credential it rejected. It requires `T: Debug`, and `read_api_key` returns `Result<String, _>` — the one credential-bearing result in the crate whose `Ok` is a bare `String`, every other one having a hand-written redacted `Debug` (PR #20 review F8) | `expect_auth_error<T>` discards the payload; `assert_credential_eq` does the same for the equality case, because `assert_eq!` renders both sides through its own `Debug` |
+
+**What the fix is NOT, stated because the first version of the doc comment overclaimed it.** It
+was written as "reintroducing the leak now requires ADDING a bound — visible in review".
+`String: Debug` is already in std, so there was nothing to add and no visible edit would occur.
+PR #41's security review compiled **four** counterexamples, none of which adds a bound anywhere:
+
+| Bypass | Why it renders |
+|---|---|
+| `result.expect_err("…")` on `Result<String, _>` | the original leak verbatim — `String: Debug` is in std |
+| a sibling helper taking `T: Display` | `Display` prints the same bytes |
+| `assert_eq!(result.unwrap(), expected)` | `assert_eq!` renders BOTH sides through its own `Debug`. **This was live in PR #41** and now routes through `assert_credential_eq` |
+| `expect_auth_error` itself | correctly discards — the control, without which the set proves nothing |
+
+What is enforced is therefore a body-level discard inside two helpers, and it is **opt-in**:
+nothing requires routing through them and no gate detects a bypass. The doc comment states that
+scope and names the first bypass, because that is the call a future author reaches for; the rest
+is here, where provenance belongs. The type-level fix — a redacted newtype, so the credential
+cannot be printed by any macro — is chela#42.
+
+Attribution, since the two results sound contradictory and are not: silent-failure-hunter proved
+by mutation that the discard works; security-reviewer compiled the four bypasses. Both are true —
+the guard holds for code that goes through it, and nothing makes code go through it. The claim
+collapsed those into one, which is what made it false.
+
+Worth recording as a pattern: the *design* survived adversarial review and the *claim about it*
+did not. Two agents reached opposite-sounding conclusions and both were right — the guard works
+for code that goes through it, and nothing makes code go through it.
