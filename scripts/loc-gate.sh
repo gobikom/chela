@@ -1,8 +1,37 @@
 #!/usr/bin/env bash
 # LOC gate: per-crate budgets + total + crate allowlist (loc-budget.toml).
-# Exit 1 on any violation. Uses non-blank .rs line count (tokei-compatible approximation).
+# Exit 1 on any violation. Counts non-blank .rs lines OUTSIDE `#[cfg(test)]` items.
+#
+# WHY TESTS ARE NOT COUNTED (chela#40, decided by นุด 2026-07-26).
+# The budget exists to stop scope creep back to a monolith (`docs/DESIGN.md` risks table), and
+# every number in loc-budget.toml was sized from PRODUCTION projections (approved plan line
+# 114). The gate counted production + in-src tests, which was 36% test code by the time it
+# first bound — so it was enforcing numbers against a quantity they were never chosen for.
+# Two perverse incentives followed, both found by the gate binding on real work rather than
+# predicted: unit tests were pushed out of `src/` into `tests/`, where they cannot reach
+# private items and therefore test less; and narrowing a doc comment that a security review had
+# proven false COST budget, because the honest scoped claim needs more words than the confident
+# wrong one. Budgets are unchanged — only the quantity being measured is.
+#
+# Excluded test LOC is REPORTED per crate, not silently dropped: production code hidden inside
+# `#[cfg(test)]` is free under this rule and nothing detects it, so the number stays visible
+# (chela#40 guard 3).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# python3 is REQUIRED, and a missing one is a failure rather than a skip. The counter needs a
+# real lexer — nesting block comments, raw-string delimiters, and `'{'` versus `&'a str` all
+# defeat brace matching done with grep — and a gate that degrades to PASS on a missing
+# dependency is the exact defect PR #20 review C1 removed from this file's neighbours.
+if ! command -v python3 > /dev/null; then
+  echo "LOC-GATE FAIL: python3 not found — scripts/loc-count.py cannot run, so nothing was measured"
+  exit 2
+fi
+COUNTER=$(dirname "$0")/loc-count.py
+if [ ! -r "$COUNTER" ]; then
+  echo "LOC-GATE FAIL: $COUNTER is missing or unreadable — nothing was measured"
+  exit 2
+fi
 
 # nullglob so an empty crates/ yields ZERO iterations instead of one iteration with the
 # literal pattern `crates/*/`. The previous vacuity guard counted crates inside the loop it
@@ -12,40 +41,128 @@ shopt -s nullglob
 
 FAIL=0
 UNCOUNTED=0
+# EVERY value is validated as an integer here. `[ "$loc" -gt "$budget" ]` with a non-numeric
+# budget errors, the `if` reads that as "not over budget", and the crate PASSES — so a typo, a
+# quoted value, an inline `# comment` or `5_000` silently disables a budget while the output
+# still looks ordinary. Reproduced at `chela = 900 / notanumber`, exit 0 (chela#45).
 declare -A BUDGET
+numeric_or_die() { # $1 = key, $2 = raw value, $3 = section
+  # Bounded to nine digits: bash arithmetic is 64-bit and a longer literal compares as garbage
+  # rather than erroring, which is the fail-open direction this check exists to remove.
+  if [[ ! "$2" =~ ^[0-9]{1,9}$ ]]; then
+    echo "LOC-GATE FAIL: [$3] $1 = '$2' is not an integer — a budget that cannot be compared"
+    echo "               passes everything, so this is refused rather than skipped"
+    exit 1
+  fi
+}
+strip_value() { # drop an inline comment, surrounding quotes and whitespace
+  local raw=${1%%#*}
+  raw=${raw//\"/}
+  printf '%s' "$raw" | tr -d ' \t'
+}
 while IFS='=' read -r k v; do
-  k=$(echo "$k" | tr -d ' "'); v=$(echo "$v" | tr -d ' ')
-  [ -n "$k" ] && BUDGET[$k]=$v
+  k=$(echo "$k" | tr -d ' "'); v=$(strip_value "$v")
+  [ -n "$k" ] || continue
+  numeric_or_die "$k" "$v" budgets
+  BUDGET[$k]=$v
 done < <(sed -n '/^\[budgets\]/,/^\[/p' loc-budget.toml | grep '=')
-TOTAL_MAX=$(grep -A2 '^\[total\]' loc-budget.toml | grep 'max' | tr -d ' ' | cut -d= -f2)
+if [ "${#BUDGET[@]}" -eq 0 ]; then
+  echo "LOC-GATE FAIL: no budgets parsed from loc-budget.toml — nothing could be enforced"
+  exit 1
+fi
+TOTAL_MAX=$(strip_value "$(grep -A2 '^\[total\]' loc-budget.toml | grep 'max' | cut -d= -f2)")
+numeric_or_die max "$TOTAL_MAX" total
 
-count_loc() { # $1 = crate dir; prints LOC on success, returns 1 if a file cannot be read
+# Recorded test LOC per crate. Excluded test code is not budgeted — that would be Option B,
+# which chela#40 declined because nobody has sized a second number — so growth is REPORTED
+# against this baseline rather than enforced. The point is that production code laundered into
+# `#[cfg(test)]` shows up as a jump here instead of as silence. Update with the printed figures
+# when a change legitimately adds tests.
+declare -A TEST_BASELINE
+while IFS='=' read -r k v; do
+  k=$(echo "$k" | tr -d ' "'); v=$(strip_value "$v")
+  [ -n "$k" ] || continue
+  numeric_or_die "$k" "$v" test_loc_baseline
+  TEST_BASELINE[$k]=$v
+done < <(sed -n '/^\[test_loc_baseline\]/,/^\[/p' loc-budget.toml | grep '=' || true)
+
+count_loc() { # $1 = crate dir; prints "<production> <test>", returns 1 if a file cannot be read
   local dir=${1%/}          # strip the glob's trailing slash, or paths render as "x//src"
-  local file lines total=0
+  local file counted
   local -a files=()
 
-  # find failing is a real error (src/ vanished mid-run, permissions on the directory).
-  mapfile -t files < <(find "$dir/src" -name '*.rs' -not -path '*/tests/*' \
-                       -not -path '*/benches/*' -type f) || return 1
+  # THE DIRECTORY ITSELF MUST BE LISTABLE. `mapfile < <(find …)` reports MAPFILE's status, not
+  # find's, so an unreadable src/ made find fail, the array come back empty, and the crate score
+  # 0 and PASS — the degrade-to-PASS outcome the guards forbid, reached through the new
+  # empty-files shortcut (PR #43 review). Reading a directory needs both -r and -x.
+  if [ ! -r "$dir/src" ] || [ ! -x "$dir/src" ]; then
+    echo "  reason: $dir/src is not readable and listable (needs -r and -x)" >&2
+    return 1
+  fi
+  # `-xtype f` resolves symlinks: cargo compiles a symlinked module and `-type f` skipped it,
+  # so a 900-line file could be laundered out of the budget with no signal at all (chela#44).
+  # The `*/tests/*` and `*/benches/*` filters are gone from UNDER src/ — cargo excludes neither,
+  # so they only ever hid compiled code. The gate's own `crates/<name>/tests/` remains outside
+  # src/ and therefore outside this find by construction.
+  # `-L` so symlinked DIRECTORIES are descended, not just symlinked files resolved. cargo
+  # compiles through both; `find` without -L descends neither, which hid 800 lines behind
+  # `src/sub -> ../outside` with the gate printing ok (chela#44, third shape of that class).
+  # A symlink LOOP makes find exit non-zero under -L, which fails the crate — fail-closed.
+  local found
+  found=$(find -L "$dir/src" -name '*.rs' -type f) || {
+    echo "  reason: find failed under $dir/src — a symlink loop or an unreadable subdirectory" >&2
+    return 1
+  }
+  # A broken symlink is skipped by -L rather than counted. cargo would not compile it either,
+  # but silence about a dangling module is how a file goes missing unnoticed.
+  local dangling
+  dangling=$(find "$dir/src" -name '*.rs' -xtype l 2>/dev/null || true)
+  if [ -n "$dangling" ]; then
+    echo "  note: broken symlink(s) under $dir/src, not counted:" >&2
+    printf '    %s\n' "$dangling" >&2
+  fi
+  if [ -n "$found" ]; then
+    mapfile -t files <<< "$found"
+  fi
 
+  # Readability is checked explicitly rather than inferred from an exit code: the counter
+  # reports its own failures, but an unreadable file must fail the CRATE, not be skipped.
   for file in "${files[@]}"; do
     [ -n "$file" ] || continue
-    # Readability is checked explicitly rather than inferred from an exit code.
-    [ -r "$file" ] || return 1
-    # `grep -c -v` exits 1 when NOTHING matches, which for this pattern means "the file has
-    # no non-blank lines" — a legitimate zero, not a failure. Inferring "unreadable" from
-    # that exit code made the gate reject a blank placeholder module and blame the
-    # filesystem for it. A real grep error prints nothing on stdout, which the numeric
-    # check below catches.
-    lines=$(grep -c -v '^[[:space:]]*$' "$file" 2>/dev/null || true)
-    [[ "$lines" =~ ^[0-9]+$ ]] || return 1
-    total=$((total + lines))
+    if [ ! -r "$file" ]; then
+      echo "  reason: $file is not readable" >&2
+      return 1
+    fi
   done
 
-  printf '%s\n' "$total"
+  # No .rs files is a legitimate zero (chela-policy and chela-rpc are near-empty stubs), and
+  # the post-loop aggregate guard is what catches a tree where EVERYTHING measured zero.
+  if [ "${#files[@]}" -eq 0 ]; then
+    printf '0 0\n'
+    return 0
+  fi
+
+  # Bounded: the counter is a lexer over untrusted-shaped input, and a pathological file must
+  # fail the crate rather than hang the job. `timeout` returns 124, which is a non-zero exit
+  # like any other here.
+  local status=0
+  counted=$(timeout 120 python3 "$COUNTER" "${files[@]}") || status=$?
+  if [ "$status" -eq 124 ]; then
+    echo "  reason: the counter TIMED OUT after 120s" >&2
+    return 1
+  elif [ "$status" -ne 0 ]; then
+    echo "  reason: the counter refused to count this crate (see its message above)" >&2
+    return 1
+  fi
+  if [[ ! "$counted" =~ ^[0-9]{1,18}\ [0-9]{1,18}$ ]]; then
+    echo "  reason: the counter returned malformed output: '$counted'" >&2
+    return 1
+  fi
+  printf '%s\n' "$counted"
 }
 
 TOTAL=0
+TOTAL_TEST=0
 CRATES_SEEN=0
 
 # Checked BEFORE the loop, so it cannot be satisfied by the loop's own bookkeeping.
@@ -79,15 +196,39 @@ for dir in "${CRATE_DIRS[@]}"; do
   # Counting inside an `if` keeps `set -e` from aborting the whole run on one unreadable
   # file. Aborting mid-loop would skip every remaining crate AND the total check, so a
   # single permission error could mask a second, real budget breach.
-  if ! loc=$(count_loc "$dir" 2>/dev/null); then
+  if ! counted=$(count_loc "$dir"); then
     echo "LOC-GATE FAIL: crate '$name' could not be counted (unreadable source under ${dir%/}/src)"
     FAIL=1; UNCOUNTED=1; continue
   fi
+  loc=${counted% *}
+  test_loc=${counted#* }
   TOTAL=$((TOTAL + loc))
-  if [ "$loc" -gt "${BUDGET[$name]}" ]; then
-    echo "LOC-GATE FAIL: $name = $loc LOC > budget ${BUDGET[$name]}"; FAIL=1
+  TOTAL_TEST=$((TOTAL_TEST + test_loc))
+  # A crate whose .rs files hold ONLY test code is the laundering shape, not a stub: a stub
+  # has no content at all and scores 0/0, which stays legitimate (chela-policy, chela-rpc).
+  #
+  # STATED HONESTLY: this tests for at least one non-blank line OUTSIDE a cfg(test) span. A
+  # single comment satisfies it, so it catches the careless case and not a determined one. A
+  # ratio would be a second budget nobody has sized, which chela#40 declined.
+  if [ "$loc" -eq 0 ] && [ "$test_loc" -gt 0 ]; then
+    echo "LOC-GATE FAIL: $name has $test_loc test LOC and NO production code — every line is"
+    echo "               inside #[cfg(test)], which is how production code becomes free"
+    FAIL=1
+  fi
+  baseline=${TEST_BASELINE[$name]:-}
+  if [ -z "$baseline" ]; then
+    delta=", no test baseline recorded"
+  elif [ "$test_loc" -gt "$baseline" ]; then
+    delta=", test LOC +$((test_loc - baseline)) vs baseline $baseline — verify it is tests"
+  elif [ "$test_loc" -lt "$baseline" ]; then
+    delta=", test LOC -$((baseline - test_loc)) vs baseline $baseline"
   else
-    echo "LOC-GATE ok:   $name = $loc / ${BUDGET[$name]}"
+    delta=""
+  fi
+  if [ "$loc" -gt "${BUDGET[$name]}" ]; then
+    echo "LOC-GATE FAIL: $name = $loc LOC > budget ${BUDGET[$name]} (excluded $test_loc test LOC$delta)"; FAIL=1
+  else
+    echo "LOC-GATE ok:   $name = $loc / ${BUDGET[$name]} (excluded $test_loc test LOC$delta)"
   fi
 done
 # Second vacuity check: even with crate directories present, a total of 0 across all of
@@ -105,6 +246,6 @@ if [ "$UNCOUNTED" -ne 0 ]; then
 elif [ "$TOTAL" -gt "$TOTAL_MAX" ]; then
   echo "LOC-GATE FAIL: total = $TOTAL LOC > $TOTAL_MAX"; FAIL=1
 else
-  echo "LOC-GATE ok:   total = $TOTAL / $TOTAL_MAX"
+  echo "LOC-GATE ok:   total = $TOTAL / $TOTAL_MAX (excluded $TOTAL_TEST test LOC)"
 fi
 exit $FAIL

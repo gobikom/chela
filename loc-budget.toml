@@ -1,6 +1,19 @@
-# Per-crate LOC budgets (design doc §4, R3 APPROVED).
-# Counted: .rs under crates/<name>/src, excluding tests/, benches/, generated, vendor/.
+# Per-crate PRODUCTION LOC budgets (design doc §4, R3 APPROVED).
+#
+# Counted: non-blank lines in every `*.rs` file reachable under crates/<name>/src, following
+# symlinks, minus the lines of every `#[cfg(test)]` item (chela#40, decided 2026-07-26).
+#
+# Stated as it is rather than as it was hoped to be: earlier versions of this header claimed
+# exclusions the gate never performed — "generated", "vendor/", and nested tests/ or benches/
+# paths under src/. The gate has no notion of the first two, vendored code lives in crates/
+# like the rest, and the tests/benches path filters were removed in the same PR that corrected
+# this line because cargo excludes neither.
+#
+# These numbers were sized from production projections (approved plan line 114) and did not
+# change when the counting was corrected to match — only the quantity measured did.
+# Excluded test LOC is reported per crate by the gate, so it stays observable.
 # A crate dir not listed here fails the gate (allowlist).
+
 [budgets]
 chela-kernel = 6000
 chela-tools = 4000
@@ -13,3 +26,25 @@ chela = 500
 
 [total]
 max = 25000
+
+# Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
+# Option B (a second enforced number nobody has sized). It exists so that production code
+# laundered into #[cfg(test)] appears as a jump rather than as silence.
+#
+# DO NOT re-baseline from the gate's own output. An earlier version of this comment said to do
+# exactly that, and PR #43 round 3 showed where it leads: introduce a counting bug, copy the
+# new figures here, and the run is byte-for-byte clean with no delta on any line. Re-baselining
+# from the buggy gate launders the bug, and the instruction to do it was written down.
+#
+# These numbers are pinned a SECOND time, as exact assertions in ci/test-loc-gate.sh. Changing
+# them means changing both files in one commit, which is visible in the diff and reviewable —
+# that visibility is the protection, not the numbers themselves.
+[test_loc_baseline]
+chela-context = 264
+chela-kernel = 959
+chela-policy = 0
+chela-providers = 1596
+chela-rpc = 0
+chela-tools = 618
+chela-transport = 261
+chela = 123

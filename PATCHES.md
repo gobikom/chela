@@ -1247,3 +1247,185 @@ collapsed those into one, which is what made it false.
 Worth recording as a pattern: the *design* survived adversarial review and the *claim about it*
 did not. Two agents reached opposite-sounding conclusions and both were right — the guard works
 for code that goes through it, and nothing makes code go through it.
+
+### The LOC gate stops counting `#[cfg(test)]` (chela#40, decided 2026-07-26)
+
+Decided by นุด with **no PR waiting on the answer** — PR #41 was merged under a one-time
+exemption specifically so this could be settled on its merits rather than as an unblock. The
+budgets in `loc-budget.toml` are unchanged; only the quantity being measured is.
+
+**Why the measurement was wrong from the start.** `docs/DESIGN.md:273` gives the budget's
+purpose — stopping scope creep back to a monolith — which is a claim about production surface.
+The approved plan sized every budget from production projections (line 114: *"kernel ~2.1K/6K ·
+tools ~2.5K/4K"*, derived from slimming a 4240-LOC upstream tool file). Test volume appears
+nowhere in that derivation, and the gate counted production plus in-src tests. The mismatch
+existed since the budgets were written; it only surfaced when the testing culture grew enough to
+fill it.
+
+**Two perverse incentives, both found by the gate binding on real work rather than predicted:**
+
+1. `crates/<name>/tests/` sits outside `src/` and was free, but compiles as a separate crate and
+   cannot reach private items — so the cheapest way to pass was to move tests where they test
+   less, in a codebase whose review culture is built on private-path falsifiable testing.
+2. On PR #41, narrowing a doc comment that a security review had proven false cost **+4 lines**:
+   the honest scoped claim needs more words than the confident wrong one. At the moment a review
+   proved a claim false, the cheapest way to satisfy the gate was to keep the claim short.
+
+**Measured baseline after the change** (guard 4 — re-derived, not carried forward from the
+issue's projections; the two independent measurements agree exactly):
+
+| crate | production | excluded test | test % | budget | prod/budget |
+|---|---:|---:|---:|---:|---:|
+| chela-context | 1046 | 264 | 20% | 3500 | 30% |
+| chela-kernel | 1233 | 959 | 43% | 6000 | 21% |
+| chela-policy | 1 | 0 | 0% | 2500 | 0% |
+| chela-providers | 2419 | 1596 | 39% | 4000 | 60% |
+| chela-rpc | 1 | 0 | 0% | 1500 | 0% |
+| chela-tools | 1519 | 618 | 28% | 4000 | 38% |
+| chela-transport | 227 | 261 | 53% | 1500 | 15% |
+| chela | 366 | 123 | 25% | 500 | 73% |
+| **total** | **6812** | **3821** | **36%** | 25000 | 27% |
+
+**Why the counting is a Python lexer and not a grep.** The extent of a `#[cfg(test)]` item means
+matching its braces, and that is only correct if you know which braces are code. Rust nests block
+comments; raw-string terminators depend on their opening hash count; `'{'` is a char literal
+while `&'a str` is a lifetime, and treating the second as an unterminated literal blanks the rest
+of the file. `scripts/loc-count.py` lexes once into a mask — strings, chars and comments blanked,
+newlines preserved — and matches braces on the mask. `python3` is a hard requirement that fails
+loudly; a gate that degrades to PASS on a missing dependency is the C1 defect already removed
+from this file's neighbours, and `ci/test-loc-gate.sh` case 17 proves it fails.
+
+**What is NOT enforced — and the first version of this disclosure was wrong, not merely
+incomplete** (PR #43 review). The risk surface is not "code genuinely inside `#[cfg(test)]`". It
+is **any position where the literal tokens `#[cfg(test)]` precede an item**, whether or not rustc
+evaluates the attribute: this is a text scanner and it agrees with the compiler by construction,
+never by consulting it. Macro laundering is the demonstrated instance — tokens inside or produced
+by a `macro_rules!` body read here as an attribute and are not one to rustc.
+
+That also breaks the mitigation as originally stated. Laundered lines are counted as *excluded
+test LOC*, so guard 3's per-crate figure is **false**, not just incomplete. The baseline delta
+added in review narrows it — a jump in excluded lines is at least a signal — but "excluded 1596"
+must be read as *lines this scanner attributed to tests*, not as a measured quantity of tests.
+
+Exclusion is also line-granular: a line holding both production code and the start of a test item
+counts as test.
+
+**Bodyless positions are excluded line-locally, not refused** (PR #43 round 2). A `#[cfg(test)]`
+on a struct field, an enum variant, a match arm or a STATEMENT is legal Rust with no extent of
+its own. The first fix refused the crate; that is denial-of-merge on valid code — the same defect
+as the `extern crate alloc` false positive found in the same review — so the attribute's own line
+is excluded, nothing more, and the position is reported. The safety property that matters, never
+swallowing the following item, is secured by the zero width rather than by the refusal. This
+deviates from the round-2 note, which asked for fields to keep failing while statements went
+zero-width; drawing that line between two equally legal bodyless positions did not survive being
+written down.
+
+**Bounded to the attributed item, after review found it was not.** `#[cfg(test)]` on a struct
+field, an enum variant or a match arm has no body of its own, and the first implementation
+scanned forward for a brace or a semicolon — running into the NEXT item and deleting it from the
+count. Measured: two added lines removed 407 lines from a crate, the crate still passed at 5/500,
+and the file compiled without `--test`. The counter now requires the next non-attribute token to
+be an item keyword and FAILS the crate otherwise, because excluding to the next brace deletes
+production code from the budget while excluding nothing would silently disagree with rustc.
+
+Two pre-existing weaknesses found alongside and filed rather than fixed here: the gate's file
+set diverges from cargo's (symlinks, `#[path]`, `src/tests/`, `include!`) — chela#44 — and a
+non-numeric budget value fails OPEN, reproduced at `chela = 900 / notanumber`, exit 0 — chela#45.
+
+**The fixtures were the weakest part, and review proved it by mutation.** With the item check
+removed entirely, the field and variant cases still PASSED — not because the intended check
+fired, but because a different error carried the same generic substring their assertion grepped
+for. And no case covered statement position at all, which is the one shape that fails SILENTLY
+when the check is defeated: a count and exit 0. Every bodyless fixture now asserts exact
+production and excluded counts, and the statement case exists. Re-running the same mutation now
+fails them.
+
+**Guards, each with its own fixture, each demonstrated red by its own mutation** (see the
+round-4 entry below for the kill matrix and for the four fixtures that turned out to be dead). Cases 9 and 10 are a
+pair and neither means anything alone: 600 production lines against a budget of 500 must still
+FAIL, and the same 600 inside `#[cfg(test)]` must pass with `excluded 603` reported exactly. Then
+one fixture per brace trap — nested `mod`, a `}` inside a string and inside a comment,
+`#[cfg(test)]` on a bare `fn`, two `#[cfg(test)]` blocks in one file, lifetimes versus char
+literals — each asserting exact production and excluded counts, because every one of those traps
+fails by mis-locating the end of the item and shows up as a wrong number rather than an error.
+"It passed" is not evidence for any of them.
+
+### The LOC gate, round 4: the fixtures were the defect, twice over (2026-07-27)
+
+Three review rounds raised severity rather than lowering it (0C/3H → 0C/4I → 3C/2H) for one
+reason: the counter's correctness was verified by fixtures written from INTENT, and the fixtures
+kept passing while the thing they named was broken. Round 3 demonstrated it — three deliberate
+regressions were invisible to the self-test AND to the gate on real code.
+
+**The structural answer is the whole-tree invariant** (`ci/test-loc-gate.sh` case 30). Every
+per-crate production and excluded figure, and the total 6812 / 3821, asserted exactly against the
+real tree. No fixture can be written around it: any change in counting moves it. It caught the
+historical truncation bug twice — once when it was introduced, before any test existed for it,
+and again when it was deliberately reintroduced in review.
+
+It also closes the re-baselining hole. `[test_loc_baseline]` could be edited to match a buggy
+counter's output for a byte-for-byte clean run, and `loc-budget.toml`'s own comment *instructed*
+the reader to do exactly that. The comment is corrected, and the excluded figures are now pinned
+in a second file, so laundering requires editing both in one commit.
+
+**ACCEPTED RISK, stated rather than left implicit** (chela#40 guard 5, round-4 item 5): nothing
+mechanically prevents a single commit that changes the counter, the baseline and the pinned
+invariant together. What changed is that the numbers must move *in the diff*, in a file whose
+purpose is to hold them still. That is a reviewability property, not an enforcement one, and it
+is the honest limit of this approach.
+
+**Every fixture is now demonstrated red by a specific mutation, individually.** Doing that found
+four fixtures that could not fail at all:
+
+| Fixture | Why it could not fail |
+|---|---|
+| lifetimes vs char literals | contained no `#[cfg(test)]`, so its counts were fixed whatever the lexer did |
+| brace inside a char literal | the literal sat OUTSIDE the test item, so an unbalanced brace changed nothing |
+| raw-string hashes | the raw string contained no `"`, so ignoring the hash count ended it in the same place |
+| brace in a line comment | did not exist; fixture 12 covered a string and a block comment only |
+
+All four were written believing they tested those properties. None did. They are the same defect
+as the two the reviewers found, discovered by the same method — and the method is the point: a
+fixture whose kill-mutation has not been demonstrated is a claim, not a check.
+
+**One guard is honestly redundant.** Removing the explicit `-r`/`-x` check on `src/` fails no
+fixture, because `find -L` reports the error itself and the crate fails on find's status. The
+check is kept as defence-in-depth, and is recorded here as not load-bearing rather than left
+looking proven.
+
+### Round 5: a fixture that could not fail, for the fifth time — and why (2026-07-27)
+
+Case 33 (const-generic) was rewritten in round 4 and still could not fail: deleting the entire
+`>`-lookahead produced byte-identical output. The cause is the same one that made four earlier
+fixtures dead, and it is worth naming as a rule rather than as five incidents.
+
+**Wrapping the subject in `mod t { … }` puts the scanner at depth 1 before the interesting
+construct is reached.** Every depth-0 branch — which is where the item-extent decisions live —
+is then unreachable, and the fixture measures nothing. Four of the five dead fixtures had a
+wrapper; the fifth had no `#[cfg(test)]` at all.
+
+**The rule: a fixture for a depth-0 decision must attribute the item directly, with no wrapper.**
+Case 33 is now `#[cfg(test)] fn helper() -> Foo<{ N }, { M }> { … }`, multi-line and
+multi-argument, and goes red under both kill-mutations (delete the lookahead; narrow it back to
+`>` only), each turning 2/7 into 6/3.
+
+A `type X = Foo<…>;` fixture does NOT work for this and was rejected after being written: it
+ends at its semicolon for reasons unrelated to the lookahead, so it cannot distinguish one from
+the other.
+
+**A rule was removed for failing the same bar.** Round 5 first added `SEMI_TERMINATED` — items
+that always end at `;` and never have a brace body — as an exact alternative to the lookahead.
+No fixture could distinguish its presence: the lookahead already covers every shape it was added
+for. It was deleted rather than shipped, on the same standard this review applies to fixtures. A
+code path no test can reach is a claim, not a mechanism.
+
+**The multi-argument bug it was meant to fix is real and is fixed directly:** in
+`Foo<{ N }, { M }>` the first argument's `}` is followed by a comma, so a lookahead accepting
+only `>` ended the item there. A comma now counts too — no item legally ends `},` at depth 0.
+
+**Artifact leak, fixed twice.** The self-test's banner claimed "Never leaves artifacts" while a
+dozen scratch trees were removed only on the success path. The first fix — an array plus an EXIT
+trap — still leaked one per run: `dir=$(new_scratch)` runs the function in a command-substitution
+SUBSHELL, so the array append never reaches the parent. Scratch dirs are now named by a
+PID-scoped prefix, which a subshell cannot lose. Verified at zero leaked directories after both
+a failing and a clean run, on a server at 87% disk.
