@@ -1429,3 +1429,41 @@ trap — still leaked one per run: `dir=$(new_scratch)` runs the function in a c
 SUBSHELL, so the array append never reaches the parent. Scratch dirs are now named by a
 PID-scoped prefix, which a subshell cannot lose. Verified at zero leaked directories after both
 a failing and a clean run, on a server at 87% disk.
+
+### chela#38 — the Claude Code credential fallback was dead on every host (2026-07-27)
+
+`claude_code_credentials_path()` resolved to `~/.claude/credentials.json`. Claude Code writes
+`~/.claude/`**`.`**`credentials.json`. And with the filename fixed the reader still failed: it
+looked for a top-level `oauth` key where the real file uses `claudeAiOauth`.
+
+**Fixing either alone changes nothing observable**, which is the property that let this survive
+two milestones. The doc comment promised credential reuse; the code could not deliver it in the
+environment it runs in; and the symptom — "not logged in" — is byte-identical to the truth,
+"looked in the wrong place". M2's live login was very likely unnecessary for exactly this reason.
+
+| Divergence | Why |
+|---|---|
+| Both filenames tried, dotted first | The dotted name is what Claude Code writes here, verified on disk. The undotted name is kept because it is what M1 looked for and dropping it would silently break any host where that IS the name |
+| Both top-level keys accepted (`claudeAiOauth`, then `oauth`) | The first is the real file's; the second is chela's own spelling, so a hand-copied store still works |
+| Unknown inner fields tolerated | Every real Claude Code credential carries `refreshTokenExpiresAt`, `subscriptionType` and `rateLimitTier`, none of which chela models. Rejecting unknown fields would fail on the only file this fallback exists to read |
+| `CredentialSource` returned, and reported for the fallback only | "Found a credential at X" and "no credential anywhere" reached the operator as the same silence. Reported only for the fallback, because a line on every ordinary run is noise |
+| PR #20 F3 preserved across two candidates: **absence advances, failure stops** | A candidate that is not there moves to the next; one that exists and cannot be read is an error naming it. Continuing past a failure would be that swallow reintroduced as "try the other one" |
+
+**Verified on this host, without spending AC3.** Pointing `ANTHROPIC_BASE_URL` at a dead loopback
+makes the credential resolve while no request reaches Anthropic:
+
+```
+chela: using the credential from the Claude Code store (read-only) at
+       /home/openclaw/.claude/.credentials.json (key `claudeAiOauth`)
+```
+
+Then the turn fails on connectivity, as designed. No token appears in stdout or stderr.
+
+**The tests live in `crates/chela-providers/tests/` and pin both stores.** PR #41 established why
+the hard way: a test that reads the developer's real credential store printed a live OAuth token
+into CI-visible output. Every fixture here constructs its paths rather than defaulting to them,
+and the token values are sentinels — if one ever appears in a failure message, the assertion that
+produced it is wrong.
+
+Each fixture is demonstrated red by the bug it names: reverting the dotted filename, dropping the
+`claudeAiOauth` key, and turning the failure-stops rule back into a swallow.

@@ -9,8 +9,8 @@
 
 pub mod anthropic;
 pub mod client;
-pub mod login;
 pub mod error;
+pub mod login;
 pub mod oauth;
 pub mod sse;
 pub mod types;
@@ -24,17 +24,18 @@ pub use client::{
     AnthropicClient, AuthSource, MessageStream,
 };
 pub use error::{
-    classify_auth_failure, ApiError, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
-    CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
+    classify_auth_failure, ApiError, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE, CODE_PROVIDER_AUTH,
+    CODE_PROVIDER_UNREACHABLE,
 };
 pub use login::{
-    constant_time_eq, open_browser, run_login, sanitize_for_terminal,
-    wait_for_verified_callback, LoginError, CALLBACK_TIMEOUT,
+    constant_time_eq, open_browser, run_login, sanitize_for_terminal, wait_for_verified_callback,
+    LoginError, CALLBACK_TIMEOUT,
 };
 pub use oauth::{
     clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
-    generate_state, load_oauth_credentials, loopback_redirect_uri, parse_oauth_callback_query,
-    parse_oauth_callback_request_target, save_oauth_credentials, OAuthAuthorizationRequest,
+    generate_state, load_oauth_credentials, load_oauth_credentials_with_source,
+    loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
+    save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
     OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
     PkceChallengeMethod, PkceCodePair,
 };

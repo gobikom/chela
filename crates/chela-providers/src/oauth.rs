@@ -385,6 +385,72 @@ pub fn credentials_path() -> io::Result<PathBuf> {
 /// looked identical to "never logged in" and silently forced a fresh login instead of
 /// saying what was wrong (PR #20 review F3).
 pub fn load_oauth_credentials() -> io::Result<Option<OAuthTokenSet>> {
+    let Some((token_set, source)) = load_oauth_credentials_with_source()? else {
+        return Ok(None);
+    };
+    // Reported for the FALLBACK only: "found one at X" and "not logged in" were the same
+    // output, which is how #38 hid for two milestones — but a line on every ordinary run is
+    // noise. Prints a path and a key name, never a secret.
+    if source.store == CredentialStore::ClaudeCode {
+        eprintln!("chela: {}", source.describe());
+    }
+    Ok(Some(token_set))
+}
+
+/// Which store a credential came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialStore {
+    /// chela's own store — `$CHELA_HOME`, else `~/.chela`. The only one chela writes to.
+    Chela,
+    /// Claude Code's store, read-only.
+    ClaudeCode,
+}
+
+/// Where a loaded credential actually came from (#38: the fallback looked for a filename that
+/// does not exist here, and "found nothing" was indistinguishable from "never logged in").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialSource {
+    pub store: CredentialStore,
+    pub path: PathBuf,
+    /// The top-level JSON key the credential was found under.
+    pub key: &'static str,
+}
+
+impl CredentialSource {
+    /// One line naming the store, the path and the key. Carries no secret.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let store = match self.store {
+            CredentialStore::Chela => "own store",
+            CredentialStore::ClaudeCode => "Claude Code store (read-only)",
+        };
+        format!(
+            "using the credential from the {store} at {} (key `{}`)",
+            self.path.display(),
+            self.key
+        )
+    }
+}
+
+/// Filenames Claude Code is known to use, in the order tried. Dotted first: that is what it
+/// writes here, verified on disk. The undotted name is kept because it is what M1 looked for.
+const CLAUDE_CODE_CREDENTIAL_FILES: [&str; 2] = [".credentials.json", "credentials.json"];
+
+/// Keys accepted in Claude Code's store, in the order tried. `claudeAiOauth` is what the real
+/// file uses; `oauth` is chela's spelling. Fixing only the filename or only the key changes
+/// nothing observable — which is what made #38 survive a partial fix.
+const CLAUDE_CODE_OAUTH_KEYS: [&str; 2] = ["claudeAiOauth", "oauth"];
+
+/// The key chela writes, and the only one accepted in its own store.
+const CHELA_OAUTH_KEY: &str = "oauth";
+
+/// Load the OAuth credential and say where it came from.
+///
+/// # Errors
+/// As [`load_oauth_credentials`]: absence is `Ok(None)`, a store that exists but cannot be
+/// read or understood is an error.
+pub fn load_oauth_credentials_with_source() -> io::Result<Option<(OAuthTokenSet, CredentialSource)>>
+{
     let own = credentials_path()?;
 
     // HARDEN BEFORE THE FIRST READ, not only when writing.
@@ -405,51 +471,83 @@ pub fn load_oauth_credentials() -> io::Result<Option<OAuthTokenSet>> {
     }
     ensure_not_substitutable(&own)?;
 
-    if let Some(token_set) = read_oauth_credentials_at(&own)? {
-        return Ok(Some(token_set));
+    if let Some((token_set, key)) = read_oauth_credentials_at(&own, &[CHELA_OAUTH_KEY])? {
+        return Ok(Some((
+            token_set,
+            CredentialSource {
+                store: CredentialStore::Chela,
+                path: own,
+                key,
+            },
+        )));
     }
-    // Fall back to Claude Code's store, read-only.
-    let Some(fallback) = claude_code_credentials_path() else {
-        return Ok(None);
-    };
-    // The same substitution check applies to Claude Code's store: it is read-only to us, but
-    // a token we READ from a file anyone can replace is exactly as substitutable as one in
-    // our own. We do not repair its directory — it is not ours to chmod.
-    ensure_not_substitutable(&fallback)?;
-    match read_oauth_credentials_at(&fallback) {
-        Ok(token_set) => Ok(token_set),
-        // Not being logged into Claude Code is the normal case, not a failure.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        // Anything else — corrupt JSON, permission denied, a directory where a file
-        // belongs — is reported with the path, so the operator can fix the real problem.
-        Err(error) => Err(io::Error::new(
-            error.kind(),
-            format!(
-                "cannot read the Claude Code credential store at {}: {error}",
-                fallback.display()
-            ),
-        )),
+
+    // Claude Code's store, read-only. The rule between candidates is PR #20 F3's:
+    // **absence advances, failure stops.** Continuing past a failure would be that swallow
+    // reintroduced as "try the other one".
+    for fallback in claude_code_credential_paths() {
+        // A token READ from a file anyone can replace is as substitutable as one of our own.
+        // We do not repair that directory — not ours to chmod. This also refuses symlinks
+        // outright, which is what keeps the search inside `~/.claude`.
+        ensure_not_substitutable(&fallback)?;
+        match read_oauth_credentials_at(&fallback, &CLAUDE_CODE_OAUTH_KEYS) {
+            Ok(Some((token_set, key))) => {
+                return Ok(Some((
+                    token_set,
+                    CredentialSource {
+                        store: CredentialStore::ClaudeCode,
+                        path: fallback,
+                        key,
+                    },
+                )))
+            }
+            // Not there, or there without any credential key in it. Normal — try the next.
+            Ok(None) => {}
+            // Corrupt JSON, permission denied, a directory where a file belongs — reported
+            // with the path, so the operator can fix the real problem.
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot read the Claude Code credential store at {}: {error}",
+                        fallback.display()
+                    ),
+                ))
+            }
+        }
     }
+    Ok(None)
 }
 
-fn read_oauth_credentials_at(path: &PathBuf) -> io::Result<Option<OAuthTokenSet>> {
+/// Read a credential from `path`, accepting the first of `keys` that holds one, and returning
+/// which key matched — with two accepted spellings that stops being answerable by reading.
+fn read_oauth_credentials_at(
+    path: &PathBuf,
+    keys: &[&'static str],
+) -> io::Result<Option<(OAuthTokenSet, &'static str)>> {
     let root = read_credentials_root(path)?;
-    let Some(oauth) = root.get("oauth") else {
-        return Ok(None);
-    };
-    if oauth.is_null() {
-        return Ok(None);
+    for key in keys {
+        let Some(oauth) = root.get(*key) else {
+            continue;
+        };
+        if oauth.is_null() {
+            continue;
+        }
+        // Unknown inner fields are tolerated (no `deny_unknown_fields`): Claude Code sends
+        // `refreshTokenExpiresAt`, `subscriptionType`, `rateLimitTier`. A key that is present
+        // and MALFORMED is still an error — a credential that exists and cannot be understood.
+        let stored = serde_json::from_value::<StoredOAuthCredentials>(oauth.clone())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        return Ok(Some((stored.into(), key)));
     }
-    let stored = serde_json::from_value::<StoredOAuthCredentials>(oauth.clone())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(Some(stored.into()))
+    Ok(None)
 }
 
 pub fn save_oauth_credentials(token_set: &OAuthTokenSet) -> io::Result<()> {
     let path = credentials_path()?;
     let mut root = read_credentials_root(&path)?;
     root.insert(
-        "oauth".to_string(),
+        CHELA_OAUTH_KEY.to_string(),
         serde_json::to_value(StoredOAuthCredentials::from(token_set.clone()))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
     );
@@ -459,7 +557,7 @@ pub fn save_oauth_credentials(token_set: &OAuthTokenSet) -> io::Result<()> {
 pub fn clear_oauth_credentials() -> io::Result<()> {
     let path = credentials_path()?;
     let mut root = read_credentials_root(&path)?;
-    root.remove("oauth");
+    root.remove(CHELA_OAUTH_KEY);
     write_credentials_root(&path, &root)
 }
 
@@ -513,13 +611,19 @@ fn credentials_home_dir() -> io::Result<PathBuf> {
 /// v0 scope allows reusing an existing valid Claude Code credential rather than
 /// forcing a fresh login. Reads only — a refreshed or newly issued token is
 /// always written to chela's own store.
-fn claude_code_credentials_path() -> Option<PathBuf> {
+fn claude_code_credential_paths() -> Vec<PathBuf> {
     let home = if let Some(path) = std::env::var_os("CLAUDE_CONFIG_HOME") {
         PathBuf::from(path)
     } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".claude")
+        let Some(home) = std::env::var_os("HOME") else {
+            return Vec::new();
+        };
+        PathBuf::from(home).join(".claude")
     };
-    Some(home.join("credentials.json"))
+    CLAUDE_CODE_CREDENTIAL_FILES
+        .iter()
+        .map(|name| home.join(name))
+        .collect()
 }
 
 fn read_credentials_root(path: &PathBuf) -> io::Result<Map<String, Value>> {
@@ -671,7 +775,10 @@ fn ensure_not_substitutable(path: &std::path::Path) -> io::Result<()> {
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{} is a symlink; refusing to read a credential through it", path.display()),
+            format!(
+                "{} is a symlink; refusing to read a credential through it",
+                path.display()
+            ),
         ));
     }
     if meta.mode() & 0o022 != 0 {
@@ -714,7 +821,12 @@ fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
 fn temp_credentials_path(path: &PathBuf) -> io::Result<PathBuf> {
     let name = path
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "credential path has no file name"))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credential path has no file name",
+            )
+        })?
         .to_string_lossy()
         .into_owned();
     Ok(path.with_file_name(format!(".{name}.{}.tmp", std::process::id())))
@@ -747,11 +859,18 @@ fn create_private(path: &PathBuf) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn create_private(path: &PathBuf) -> io::Result<File> {
-    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
         Ok(file) => Ok(file),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             fs::remove_file(path)?;
-            fs::OpenOptions::new().write(true).create_new(true).open(path)
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
         }
         Err(error) => Err(error),
     }
@@ -978,8 +1097,10 @@ mod tests {
 
         // Only Claude Code has a credential: chela reads it rather than forcing
         // a fresh login.
-        write_credential_fixture(&claude_home.join("credentials.json"),
-            "{\"oauth\":{\"accessToken\":\"borrowed\",\"scopes\":[]}}\n");
+        write_credential_fixture(
+            &claude_home.join("credentials.json"),
+            "{\"oauth\":{\"accessToken\":\"borrowed\",\"scopes\":[]}}\n",
+        );
         assert_eq!(
             load_oauth_credentials()
                 .expect("load")
@@ -997,7 +1118,9 @@ mod tests {
         };
         save_oauth_credentials(&mine).expect("save");
         assert_eq!(
-            load_oauth_credentials().expect("load").expect("own credential"),
+            load_oauth_credentials()
+                .expect("load")
+                .expect("own credential"),
             mine,
             "chela's own store must win over the fallback"
         );
@@ -1032,7 +1155,10 @@ mod tests {
         .expect("save");
 
         let path = credentials_path().expect("credentials path");
-        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600, "credential file must be 0600");
 
         // F4: the temp file must be CREATED private, not created world-readable and
@@ -1041,7 +1167,10 @@ mod tests {
         let probe = path.with_file_name("perm-probe.tmp");
         let _ = std::fs::remove_file(&probe);
         drop(super::create_private(&probe).expect("create_private"));
-        let probe_mode = std::fs::metadata(&probe).expect("probe metadata").permissions().mode();
+        let probe_mode = std::fs::metadata(&probe)
+            .expect("probe metadata")
+            .permissions()
+            .mode();
         assert_eq!(
             probe_mode & 0o777,
             0o600,
@@ -1100,8 +1229,11 @@ mod tests {
         let claude_home = root.join("claude");
         std::fs::create_dir_all(&claude_home).expect("claude home");
         let foreign = claude_home.join("credentials.json");
-        std::fs::write(&foreign, "{\"oauth\":{\"accessToken\":\"x\",\"scopes\":[]}}")
-            .expect("seed store");
+        std::fs::write(
+            &foreign,
+            "{\"oauth\":{\"accessToken\":\"x\",\"scopes\":[]}}",
+        )
+        .expect("seed store");
         std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o000))
             .expect("make unreadable");
         std::env::set_var("CHELA_HOME", &chela_home);
@@ -1231,7 +1363,10 @@ mod tests {
             scopes: Vec::new(),
         })
         .expect("save");
-        let mode = std::fs::metadata(&home).expect("metadata").permissions().mode();
+        let mode = std::fs::metadata(&home)
+            .expect("metadata")
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o700, "fresh credential dir must be 0700");
 
         // Already exists and world-writable → repaired, not left as found. This is the common
@@ -1244,8 +1379,15 @@ mod tests {
             scopes: Vec::new(),
         })
         .expect("save again");
-        let mode = std::fs::metadata(&home).expect("metadata").permissions().mode();
-        assert_eq!(mode & 0o077, 0, "existing lax credential dir must be repaired: {mode:o}");
+        let mode = std::fs::metadata(&home)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "existing lax credential dir must be repaired: {mode:o}"
+        );
 
         std::env::remove_var("CHELA_HOME");
         std::env::remove_var("CLAUDE_CONFIG_HOME");
@@ -1310,7 +1452,10 @@ mod tests {
         super::create_private_dir(&dir).expect("verify");
 
         let mode = fs::metadata(&dir).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "a group-writable credential dir must be repaired");
+        assert_eq!(
+            mode, 0o700,
+            "a group-writable credential dir must be repaired"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1330,7 +1475,10 @@ mod tests {
 
         // The point of the finding: the old path-based code would have chmodded the TARGET.
         let mode = fs::metadata(&victim).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755, "refusing must not have modified the symlink target");
+        assert_eq!(
+            mode, 0o755,
+            "refusing must not have modified the symlink target"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1345,7 +1493,10 @@ mod tests {
 
         let error = super::ensure_not_substitutable(&path).expect_err("must refuse");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains("chmod 600"), "the error must name the fix: {error}");
+        assert!(
+            error.to_string().contains("chmod 600"),
+            "the error must name the fix: {error}"
+        );
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
         super::ensure_not_substitutable(&path).expect("0600 must be accepted");
@@ -1360,5 +1511,4 @@ mod tests {
             .expect("absence is 'not logged in', not a permission fault");
         let _ = fs::remove_dir_all(&root);
     }
-
 }
