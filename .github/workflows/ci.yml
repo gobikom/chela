@@ -35,6 +35,22 @@ jobs:
           pip install --quiet --require-hashes --only-binary :all: --no-deps \
             -r ci/gate-requirements.txt
           python3 -c 'import yaml'
+      # First, and deliberately: this gate protects the workflow file that runs every
+      # other gate. If `${{ }}` gets back into a `run:` block, nothing below is trustworthy.
+      - name: workflow injection gate
+        run: scripts/workflow-injection-gate.sh
+      - name: workflow injection self-test
+        run: ci/test-workflow-injection.sh
+      # Then the two meta-gates, which check that the gates below are wired at all and that
+      # none of them degrades to a pass when a dependency goes missing.
+      - name: gates-wired self-test
+        run: ci/test-gates-wired.sh
+      - name: gate-dependency self-test
+        run: ci/test-gate-dependencies.sh
+      - name: claim-drift gate
+        run: scripts/claim-drift-gate.sh
+      - name: claim-drift self-test
+        run: ci/test-claim-drift.sh
       - name: cargo check
         run: cargo check --workspace --all-targets
       - name: cargo test

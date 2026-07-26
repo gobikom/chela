@@ -1467,3 +1467,135 @@ produced it is wrong.
 
 Each fixture is demonstrated red by the bug it names: reverting the dotted filename, dropping the
 `claudeAiOauth` key, and turning the failure-stops rule back into a swallow.
+
+## Record two — gate hardening, the eight findings from the M1 arc (2026-07-27)
+
+The 1,042 lines of review-grown meta-gates held back from record one (chela#22 split), restored
+from `d26eeae` with the eight findings that were open when the split was made, and wired into
+`ci.yml`. Files: `scripts/workflow-injection-gate.sh`, `scripts/claim-drift-gate.sh`,
+`ci/test-workflow-injection.sh`, `ci/test-claim-drift.sh`, `ci/test-gates-wired.sh`,
+`ci/test-gate-dependencies.sh`.
+
+| # | Where | What was wrong | What it is now |
+|---|---|---|---|
+| F1 | `test-gates-wired.sh` `invokes()` | The docstring said "COMMAND position"; the code split each line on shell operators and accepted the name in ANY position. A live `echo` naming a gate counted as running it | The position is computed: a `run:` block is split into commands, assignments and interpreter prefixes are stepped over, and the first remaining word is the command. Heredoc bodies are stripped alongside comments, since they are data too |
+| F2 | `workflow-injection-gate.sh` `resolve_local_use()` | `normpath(reference[2:])` sliced before normalising, so `.//path` became the ABSOLUTE `/path`, `isfile()` said False, and the target was skipped in silence | `normpath` runs on the whole reference; results outside the tree are reported rather than dropped |
+| F3 | `claim-drift-gate.sh` `SEARCH_PATHS` | Omitted README.md, PROJECT.md, CLAUDE.md and docs/ while the header claimed "anywhere" | Those four are scanned, every declared path must exist, and every top-level entry must be classified as scanned or explicitly excluded |
+| F4 | `claim-drift-gate.sh` banned scan | `grep -F` without `-i`; the exact step name the gate was written to catch returns under one capital letter | `-i` on the banned scan. The REQUIRED scan stays case-sensitive, deliberately: the capitals in "does NOT stop" are the correction |
+| T1 | `ci/test-claim-drift.sh` | No fixture for the workflow-YAML surface, so a clean revert of `d26eeae` — step name and the two new BANNED entries together — went green in both the gate and its self-test | Fixtures for a banned phrase in a workflow STEP NAME and for a deleted correction in `ci.yml`, with the phrase spelled out literally rather than read from the table under test |
+| T2 | both harnesses | No fixture proved discovery had to be recursive; reverting `find` to a flat glob still printed full coverage | Both enumerators take a root and are run against a planted tree containing `ci/lib/sneaky-gate.sh` and `scripts/deep/buried-gate.sh`. In a temp directory, never in the working tree |
+| S2 | `test-gate-dependencies.sh` reverse check | `except (OSError, yaml.YAMLError): continue` swallowed an unparseable workflow, then the harness reported full coverage | The reverse check refuses, exit 2. A fixture plants a broken workflow in scratch, because the real tree parses and the branch would otherwise never execute |
+| S3 | `workflow-injection-gate.sh` | An unresolved `uses: ./…` was dropped with no warning; a referenced action that existed but did not parse escaped as a traceback at exit 1, colliding with the documented "1 = violation" | Both are reported and exit 2, "the gate could not run". The self-test asserts the exact code, not merely non-zero |
+
+**Two rules from the arc, applied rather than cited.**
+
+*A guard against zero is not a guard against incompleteness.* Every vacuity guard in this tree
+asked "did I measure zero?"; none asked "did I measure everything I was declared to measure?"
+So each declared set is now checked against reality: `SEARCH_PATHS` entries must exist, `EXEMPT`
+entries must exist, `NO_DEPS_ALLOWLIST` and `NOT_DEPENDENCY_TESTABLE` entries must name scripts
+that exist, `NOT_A_GATE` and `INDIRECT` likewise, and `test-gate-dependencies.sh` asserts that
+`checked + skipped` accounts for every enumerated script. A stale allowlist entry is not inert —
+it protects nothing today and starts applying again the day a file takes that path.
+
+*A summary line is a claim about the check that produced it.* `claim-drift-gate.sh` now prints a
+line per phrase and per correction, and its counters record what was VERIFIED rather than what was
+attempted. `test-gates-wired.sh` used to print "all 14 gates/self-tests are invoked by a CI step"
+with `INDIRECT` entries inside that 14 and exempt from the check the sentence describes; direct
+and indirect are now separate numbers.
+
+**Every fixture is shown red by the mutation it names.** Restoring the any-position matcher fails
+`named as the argument of a live echo`; restoring `normpath(reference[2:])` turns the `.//path`
+fixture from exit 1 to exit 2; dropping `-i` fails the capitalisation fixture; reverting the two
+step-name BANNED entries fails the step-name fixture; a flat glob fails the recursion probe in
+both harnesses; restoring the swallowed `except` fails the broken-workflow probe.
+
+Three fixtures were found to be passing for the wrong reason and were fixed before they counted.
+`8e`–`8g` in the injection self-test declared workflows whose only step was the `uses:` under
+test, so the zero-run-steps vacuity guard produced exit 2 whatever the resolver did; `8b`/`8c`
+had the same shape and would have stayed green if force-scanning broke entirely. The
+declared-but-absent fixture in the claim-drift self-test hid `docs/` by renaming it in place,
+where the partition check caught it and the fixture would have passed with no declared-path check
+at all — it now moves the directory out of the tree.
+
+**End-to-end, on the attack F1 describes.** A tree with both injection-gate steps deleted and a
+live `echo` naming them left behind:
+
+```
+pre-fix  (d26eeae): GATES-WIRED ok: matcher self-checks pass; all 14 gates/self-tests are
+                    invoked by a CI step                                          exit 0
+post-fix          : GATES-WIRED MISSING  ci/test-workflow-injection.sh
+                    GATES-WIRED MISSING  scripts/workflow-injection-gate.sh       exit 1
+```
+
+**A ninth, found by running the suite against a clean clone rather than the working tree.**
+`ci/test-auth-negative.sh` landed on main after this allowlist was written (record one, AC4), so
+it arrived unclassified. In a clean clone it exits 0 under the shim and the harness correctly
+called it a silent no-op; in the working tree it exited non-zero and the harness printed
+`hard-fails when a dependency is missing`. Both runs were wrong in the same way: the script uses
+no third-party Python module, and the second failure was cargo missing from PATH — a cause the
+shim never established and the harness had no business naming. It is now allowlisted with that
+justification, and an allowlisted script that exits non-zero is reported as indeterminate at
+exit 2 instead of being counted as a hard-fail. The mutation that removes that branch prints
+the false line again, on a host without cargo, at exit 0.
+
+This is the same defect as S2 one level out: the evidence a check reports must be evidence it
+gathered. It was invisible until two environments disagreed.
+
+### PR #47 review — symlinks, and one probe that was not a probe
+
+**CRITICAL: symlink traversal, four scripts.** Every enumerator in this record walked the tree
+without following symlinked directories, which is the coverage question one mechanism below F3:
+not only WHICH paths are declared, but whether the tool traverses what they contain.
+
+Reproduced before fixing. With `ci/lib -> ../docs/.gatelib` planted, `ci/lib/sneaky-gate.sh` is
+invocable by CI and `find scripts ci` returns nothing for it — `test-gates-wired.sh` printed
+*all 14 verified invoked by a CI step* and `test-gate-dependencies.sh` never dependency-tested
+it. With `docs/linked -> ../bench/leak`, `grep -r` found no banned phrase and `grep -R` found it.
+
+| Script | Fix |
+|---|---|
+| `claim-drift-gate.sh` | `grep -rilF` → `grep -RilF` |
+| `test-gates-wired.sh` | `os.walk(..., followlinks=True)` + (dev, inode) cycle guard + repo confinement |
+| `test-gate-dependencies.sh` | `find` → `find -L`, plus a confinement check and an explicit error branch, since `find -L` exits non-zero on a filesystem loop |
+| `workflow-injection-gate.sh` | same walk treatment; exclusions now apply to the RESOLVED path as well as the walked name |
+
+**What followlinks does and does not buy, per script.** For `test-gates-wired.sh` and
+`test-gate-dependencies.sh` the gap was exploitable: their roots are `scripts/` and `ci/`, so a
+gate whose real home is elsewhere in the repository hid behind a link. For
+`workflow-injection-gate.sh` the walk root is the repository root, so every real directory was
+already reached under its own name — the change makes the symlink policy explicit and tested
+rather than an accident of the walk root, and the executed path was already covered, because
+`uses: ./link` force-scans through the link via `isfile()`. Both directions are now fixtures.
+
+Two hazards arrive with `followlinks` and neither is handled by ignoring it. A link out of the
+repository would scan somebody else's workflows as ours — `.prp -> ../prp-framework` is exactly
+this shape in the working tree — so those are not followed, and are **reported and counted in
+the summary line** rather than skipped in silence. And a link to an already-walked directory
+enumerates its contents twice; directories are keyed by `(device, inode)` and visited once.
+
+**A cycle does not hang, which is worse.** The first version of that fixture asserted the gate
+*terminated* and would have passed with no guard at all: `os.walk` descends a loop until the
+path exceeds `PATH_MAX`, and the resulting scandir failure is **discarded** by the default
+`onerror=None`. The walk stops early, nothing is said, and the run prints ok. So the fixture now
+asserts the file COUNT — 2 with the guard, 42 without — and both walks pass `onerror`, so an
+unreadable directory is reported instead of vanishing. Permission-denied has the same shape and
+is the likelier one in practice.
+
+**HIGH: `command -v` counted as an invocation.** `command` is transparent, because
+`command scripts/x.sh` really does run the script — but `command -v X` locates X and never
+executes it, and the generic flag-skipping stepped over the `-v` and read X as the command word.
+F1 again in a new costume, and live in this very file: the `EXTERNAL_TOOLS` note in
+`test-gate-dependencies.sh` describes `command -v jq` as the probe shape that defeats shadowing.
+`type`, `which` and `hash` need no entry — they are not transparent, so their arguments are
+already read as data. Fixtures both ways: `command -v scripts/loc-gate.sh` is False,
+`command scripts/loc-gate.sh` is True.
+
+**Deferred, with the reviewer's agreement:** arithmetic expansion `$((...))` in the command
+splitter, and basename collision between two gates with the same filename in different
+directories. Neither has an instance in the tree today.
+
+**One thing moved for a reason unrelated to the eight.** `test-gate-dependencies.sh` wrote its
+silent-skip probe to `scripts/.gate-deps-probe.sh` — inside the working tree — and removed it on
+the way out, leaving a stray executable behind on any early exit, where the two harnesses that
+now enumerate `scripts/` recursively would report it as an unwired gate. It writes to a temp
+directory instead. Nothing about the probe needed to live in the repository.
