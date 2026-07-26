@@ -83,6 +83,32 @@ impl Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Name of the tool whose successful call ends the turn.
+///
+/// Defined here rather than in `chela-tools` because the loop is what gives it meaning;
+/// `chela-tools` re-exports this one so the name cannot drift between the crate that
+/// declares the tool and the crate that acts on it.
+pub const DONE_TOOL: &str = "done";
+
+/// Why the loop stopped.
+///
+/// An enum rather than a `bool` because "the agent said it was finished" and "the agent
+/// stopped talking" are different events that a caller must be able to tell apart, and a
+/// boolean named for one of them invites reading the other as its negation plus a judgement.
+/// Both variants describe an ORDERLY exit; a turn that fails returns `Err` and produces no
+/// summary at all.
+///
+/// **Neither variant is a success signal.** `done` carries only a summary — it has no field
+/// in which a model can report that it gave up — so [`Self::Done`] means the agent claimed
+/// completion, not that completion happened. See chela#28.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// A [`DONE_TOOL`] call succeeded.
+    Done,
+    /// The assistant produced a turn with no tool calls, without ever calling `done`.
+    AssistantStopped,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnSummary {
     pub assistant_messages: Vec<ConversationMessage>,
@@ -91,7 +117,12 @@ pub struct TurnSummary {
     pub usage: TokenUsage,
     /// Set when the session crossed the compaction threshold. v0 does not
     /// compact — the caller reports exhaustion rather than silently growing.
+    ///
+    /// Independent of [`Self::ended`]: exhaustion is a property of the session measured
+    /// after the loop, not a reason the loop stopped. All four combinations are real.
     pub context_exhausted: bool,
+    /// Which terminal condition ended the loop.
+    pub ended: TurnEnd,
 }
 
 /// Notified as a turn progresses, so a caller can stream events at the moment they happen
@@ -179,6 +210,7 @@ where
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
         let mut iterations = 0;
+        let mut ended_by_done = false;
 
         loop {
             iterations += 1;
@@ -228,6 +260,7 @@ where
             }
 
             for (tool_use_id, tool_name, input) in pending_tool_uses {
+                let is_done_tool = tool_name == DONE_TOOL;
                 let result_message = match self.permission_policy.authorize(&tool_name, &input) {
                     PermissionOutcome::Allow => {
                         let (output, is_error) =
@@ -252,10 +285,23 @@ where
                 }) = result_message.blocks.first()
                 {
                     self.observer.on_tool_result(tool_use_id, output, *is_error);
+                    // A FAILED `done` is not terminal: malformed input comes back as an
+                    // error result, and the model must be able to see it and call again.
+                    // Ending the turn on it would strand the task on a typo.
+                    ended_by_done |= is_done_tool && !*is_error;
                 }
 
                 self.session.push(result_message.clone());
                 tool_results.push(result_message);
+            }
+
+            // Terminal `done`, checked after the whole batch so every tool the assistant
+            // asked for still runs and still reports. Before this, the loop ended only when
+            // an assistant turn happened to contain no tool call — which meant the PROVIDER
+            // decided when the task was over, and a scripted one could end a test run by
+            // cooperating rather than by the code doing anything.
+            if ended_by_done {
+                break;
             }
         }
 
@@ -268,6 +314,11 @@ where
             iterations,
             usage: self.usage_tracker.cumulative_usage(),
             context_exhausted,
+            ended: if ended_by_done {
+                TurnEnd::Done
+            } else {
+                TurnEnd::AssistantStopped
+            },
         })
     }
 
@@ -375,7 +426,7 @@ impl ToolExecutor for StaticToolExecutor {
 mod tests {
     use super::{
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
-        StaticToolExecutor, ToolError,
+        StaticToolExecutor, ToolError, TurnEnd, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -559,6 +610,95 @@ mod tests {
         assert!(matches!(
             &summary.tool_results[0].blocks[0],
             ContentBlock::ToolResult { is_error: true, output, .. } if output == "no such file"
+        ));
+    }
+
+    /// Emits every tool in `batch` as ONE assistant message, then text forever after.
+    struct BatchThenText {
+        batch: Vec<&'static str>,
+        calls: usize,
+    }
+
+    impl ApiClient for BatchThenText {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                let mut events = self
+                    .batch
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| AssistantEvent::ToolUse {
+                        id: format!("tool-{index}"),
+                        name: (*name).to_string(),
+                        input: "{}".to_string(),
+                    })
+                    .collect::<Vec<_>>();
+                events.push(AssistantEvent::MessageStop);
+                return Ok(events);
+            }
+            Ok(vec![
+                AssistantEvent::TextDelta("still going".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    #[test]
+    fn a_successful_done_ends_the_turn_after_the_rest_of_its_batch_runs() {
+        // `done` arriving alongside other tool calls must not cancel them: the assistant
+        // asked for all of them, and a result the model never receives is a result it will
+        // ask for again. So the batch completes, THEN the turn ends.
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BatchThenText {
+                batch: vec!["work", DONE_TOOL],
+                calls: 0,
+            },
+            StaticToolExecutor::new()
+                .register("work", |_input| Ok("worked".to_string()))
+                .register(DONE_TOOL, |_input| Ok("finished".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(
+            summary.iterations, 1,
+            "the turn must not take a second pass"
+        );
+        assert_eq!(summary.ended, TurnEnd::Done);
+        assert_eq!(
+            summary.tool_results.len(),
+            2,
+            "the sibling tool still ran and still reported"
+        );
+    }
+
+    #[test]
+    fn a_failed_done_is_not_terminal() {
+        // Ending on a FAILED `done` would strand the task: the model gets no chance to see
+        // the error and call again, and the summary would be indistinguishable from a real
+        // completion.
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BatchThenText {
+                batch: vec![DONE_TOOL],
+                calls: 0,
+            },
+            StaticToolExecutor::new()
+                .register(DONE_TOOL, |_input| Err(ToolError::new("malformed input"))),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(summary.iterations, 2, "the loop must take another turn");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        assert!(matches!(
+            &summary.tool_results[0].blocks[0],
+            ContentBlock::ToolResult { is_error: true, .. }
         ));
     }
 

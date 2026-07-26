@@ -1106,3 +1106,70 @@ read the event stream, which is the interface designed to carry it.
 | Date | Action | Why |
 |---|---|---|
 | 2026-07-25 | NOTICE corrected: claw-code is **MIT**, not MIT/Apache-2.0. Added `vendor/LICENSE-MIT-clawcode` with the standard MIT text attributed to the claw-code upstream | Verified at the pin: `rust/Cargo.toml` `[workspace.package]` declares `license = "MIT"`, and `git ls-tree -r f77886a` finds no LICENSE/NOTICE/COPYING file anywhere in the tree. Asserting a dual licence the upstream never granted is a legal-accuracy problem, not a docs nit. MIT requires the licence text to accompany substantial portions and upstream ships none, so chela preserves it conservatively on upstream's behalf. thclaws genuinely ships both texts and keeps MIT OR Apache-2.0. **Upstream compliance gap** — claw-code shipping MIT code with no licence file — is recorded in `vendor/MANIFEST.md`; filing an upstream issue is a นุด decision and deliberately not an M1 blocker |
+
+## M3 — tool loop (2026-07-26)
+
+M3 is a proving milestone: the loop, the five tools and the `tool_call`/`tool_result` events
+arrived with M1 and were wired during M2. Three things below are new code, and each is here
+because proving the existing code required it.
+
+### Divergences from upstream introduced in this milestone
+
+| File | Divergence | Why |
+|---|---|---|
+| `chela-kernel/src/conversation.rs` | A successful `done` tool call ends the turn. Upstream has no `done` tool and its loop ends only when an assistant turn contains no tool use | The approved plan's AC5 task is *read → edit → bash-verify → done*. Without a terminal `done`, the loop cannot stop on `done`, and an integration script has to supply an extra cooperating text-only turn — which means **the fixture ends the run, not the code under test**. That is a fixture passing for the wrong reason at the centre of the milestone. Terminal only on SUCCESS: a malformed `done` returns an error result the model can act on, because ending the turn on a failed call would strand a task on a typo with a summary indistinguishable from real completion |
+| `chela-kernel/src/conversation.rs` | `TurnSummary` reports WHICH terminal condition fired — see the `TurnEnd` row below for the shape that shipped, and the exit-1 note for why it is not a success signal | Upstream's loop has one ending, so it has nothing to report |
+| `chela-tools/src/lib.rs` | The provider-stream → kernel-event mapping is extracted from `AnthropicRuntimeClient::stream` into the public `assistant_events_from_stream`. Upstream inlines the equivalent mapping in its sub-agent driver | A test that drives a re-implementation of the mapping proves the re-implementation. The extraction makes the shipping path reachable without a socket, so the integration harness replays recorded SSE bytes through the real `SseParser` and the real mapping. **Pure move**: no mapping is left inline; `stream` collects the stream and calls the function, and keeps only its non-streaming fallback, which needs the client |
+| `chela-tools/src/lib.rs` | `DONE_TOOL` is re-exported from `chela-kernel` rather than declared in both | The kernel is what acts on the name. Two constants could drift and the tool would silently stop ending anything |
+| `chela-kernel/src/lib.rs` | The re-export block gains `DONE_TOOL`, `TurnEnd` | A governed PARTIAL file (`vendor/MANIFEST.md`), so it gets a row like any other. Logged after review pointed out that only the `chela-tools` half of the same change was recorded — the M1 precedent is that both sides of a re-export are entries |
+| `chela-tools/src/lib.rs` | `assistant_events_from_stream` keys pending tool blocks by the wire `index`; upstream's equivalent keeps one pending tool | Found by the PR #29 security review. Interleaved content blocks made the single-pending shape drop one tool call outright and splice the dropped block's `input_json_delta` fragments into the surviving one — for `bash`, argument injection sourced from the model's own output. Nothing in the protocol promises sequential blocks. An unterminated block is now emitted rather than discarded, so a truncated call becomes a visible `is_error` result instead of a vanished intent |
+| `chela-kernel/src/conversation.rs` | `TurnSummary.ended: TurnEnd` (`Done` \| `AssistantStopped`), replacing the `ended_by_done: bool` this PR first shipped | The bool reached no production consumer, so `turn_end.stop_reason` still said `"done"` for a turn the agent abandoned — the exact conflation terminal-`done` was added to remove, arriving on the wire as a false claim and feeding M4's grader. An enum because the two endings are different events, not one event and its negation; `context_exhausted` stays separate because exhaustion is measured after the loop and is not a reason it stopped. **`ended_by_done` no longer exists as a field.** It survives as a local variable inside `run_turn`, so a reader grepping the name will find hits — the row above used to describe the bool as current and was only caught by reading, not by grep |
+| `chela-tools/src/lib.rs` | `AnthropicRuntimeClient::stream` gates its non-streaming retry on whether the RAW stream contained a `message_stop`, not on whether the mapped events contain one | Emitting unterminated tool blocks (row above) made the mapper's synthesised stop match the old predicate, which silently cancelled the retry: a truncated tool-only stream stopped being retried and its half-received JSON became permanent session history. Asking the wire is also the better question — whether the provider finished is a fact about the provider, not about our mapping. `tests/stream_fallback.rs` covers both directions over a loopback socket |
+| `chela-tools/src/lib.rs` | `AnthropicRuntimeClient::with_base_url` | Added so the retry path above is testable without setting a process-global env var; two tests on two ports would otherwise race. It would also serve a self-hosted endpoint, but **nothing wires a flag or config key into it and nothing should until chela#31/#32 close** — a model that can read the credential store and also steer the base URL has a route to send it somewhere, not merely to read it (noted on #31) |
+
+### What M3 does NOT deliver, stated because a comment in the tree implied otherwise
+
+`chela/src/main.rs` carried: *"exit 1 is reserved for a failed task and becomes reachable when
+M3 wires `done`."* M3 wires `done`. **Exit 1 remains unreachable FROM A COMPLETED TURN, and
+that is not an oversight.** `done`'s schema carries only `summary` — there is no field in which
+a model can report that the task FAILED — so a turn that completed and a turn the agent
+abandoned arrive at the exit-code decision identically.
+
+**Scope matters here and an earlier draft of this entry dropped it** (PR #29 review). Exit 1 is
+reachable today, and was before M3: `run_one_shot`'s `Err` arm returns `ExitCode::TaskFailed`
+(`chela-transport/src/lib.rs`, `ExitCode::TaskFailed = 1`) when the loop errors — the iteration
+ceiling, or a stream that never stops. That arm predates M3 (present at `f049b72`). The claim
+that was true and that this entry meant is the narrow one above; the unscoped sentence was
+false, and being false in a governance document is worse than in a code comment, because the
+point of this file is to be trusted without re-derivation.
+
+Adding a success/failure field to `done` would have made the original comment true by inventing
+a protocol shape with no upstream equivalent, purely to satisfy an earlier claim: the
+claim-outruns-delivery defect run backwards. The comment was corrected instead, and points at
+chela#28, which records the design options rather than pretending the answer is known.
+
+What M3 *does* deliver on this axis is the distinction on the **event stream**, which is where
+M2 established that actionable detail belongs: `turn_end.stop_reason` is now `"done"` only when
+a `done` call succeeded, and `"assistant_stopped"` when the agent simply stopped emitting tool
+calls. Before that fix the field said `"done"` for both, which is the same conflation one layer
+out — and it is the field M4 grades runs from.
+
+### Gap C — verified, not assumed, and its exclusions declared
+
+The plan's non-foreclosure requirement 2 (*chela-context owns ALL tool-output rendering*) was
+verified to hold as written; no M3 change was needed. `chela-context/src/render.rs` is the sole
+renderer and truncator (`render.rs` `DEFAULT_MAX_OUTPUT_CHARS` at :20, `truncate_output` at
+:68), and all five tools funnel through one private `render()` in `chela-tools/src/lib.rs`
+(:210-215 at this HEAD). `bash.rs` and `sandbox.rs` contain no capping of their own.
+
+Three paths that shorten data are **declared exclusions, not silent passes**:
+
+| Path | Why it is outside the requirement's subject |
+|---|---|
+| `chela-tools/src/file_ops.rs` `apply_limit` | `grep_search`'s `head_limit`/`offset` — pagination the model asked for, declared in the tool's own JSON schema |
+| `chela-tools/src/file_ops.rs` `read_file` | `offset`/`limit` — same: a window the caller requested, not a ceiling applied behind its back |
+| `chela-kernel/src/prompt.rs` `truncate_instruction_content` | Instruction files in the system prompt. Prompt assembly, not tool output |
+
+The requirement's words are "tool-**output** truncation/rendering paths". All three are
+tool-*input* pagination or prompt assembly. Recorded here so a later reader does not have to
+re-derive why they were passed over.

@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 use std::process::ExitCode as ProcessExitCode;
 
 use chela_kernel::{
-    load_system_prompt, ChelaConfig, ConversationRuntime, PermissionPolicy, Session, TurnObserver,
+    load_system_prompt, ChelaConfig, ConversationRuntime, PermissionPolicy, Session, TurnEnd,
+    TurnObserver,
 };
 use chela_providers::{classify_auth_failure, resolve_startup_auth_source};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
@@ -297,11 +298,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     match outcome {
         Ok(summary) => {
             let cost = summary.usage.estimate_cost_usd().total_cost_usd();
-            let stop_reason = if summary.context_exhausted {
-                "context_exhausted"
-            } else {
-                "done"
-            };
+            let stop_reason = stop_reason_for(&summary);
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
                 cost_usd: Some(cost),
@@ -309,8 +306,21 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             // Exit 0 must mean the stream was DELIVERED, not merely that the turn logically
             // succeeded. A consumer whose stdout hit ENOSPC received no turn_end, and
             // reporting success there would tell it the run was fine when it never saw the
-            // result. v0 has no verify phase, so a delivered completed turn is a clean exit;
-            // exit 1 is reserved for a failed task and becomes reachable when M3 wires `done`.
+            // result. v0 has no verify phase, so a delivered completed turn is a clean exit.
+            //
+            // EXIT 1 IS UNREACHABLE HERE, and M3 did not change that. (It IS reachable from
+            // the `Err` arm below — a loop error is a failed task. What no completed turn can
+            // produce is exit 1.) M3 wired `done` as the loop's terminal event, but `done`'s
+            // schema carries only a summary — it has no field in which a model can report
+            // that the task FAILED — so a completed turn and an abandoned one arrive here
+            // identically. Inventing that field to make an earlier version of this comment
+            // come true would have been the wrong repair; deferred to v1, options recorded in
+            // chela#28.
+            //
+            // The distinction that DOES exist rides the event stream, per M2's split between
+            // a coarse exit code and an actionable `code`/`stop_reason`: see
+            // `stop_reason_for`, which emits "assistant_stopped" rather than "done" for a turn
+            // nothing claimed to finish.
             if emitter.delivery_failed() {
                 ExitCode::Internal
             } else {
@@ -323,6 +333,29 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             "turn_failed",
             &error.to_string(),
         ),
+    }
+}
+
+/// The `turn_end.stop_reason` for a turn that completed.
+///
+/// `"done"` used to be emitted for EVERY non-exhausted turn, so a run where the agent simply
+/// stopped talking was labelled identically to one where it called `done`. That is the
+/// completed-versus-abandoned conflation this whole milestone is about, arriving on the wire
+/// as a false claim — and M4 grades runs from exactly this field.
+///
+/// Exhaustion keeps precedence, unchanged from M2: it makes the run untrustworthy whatever the
+/// agent claimed. THAT IS LOSSY ON PURPOSE — both endings arrive as `"context_exhausted"`, so
+/// the `TurnEnd` fact is dropped in that case. Accepted for v0: a consumer seeing
+/// `context_exhausted` already knows a limit was hit, so this loses detail rather than
+/// asserting something false, which is what separates it from the `"done"`-for-everything
+/// version it replaced. Options and sizing in chela#35.
+fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
+    if summary.context_exhausted {
+        return "context_exhausted";
+    }
+    match summary.ended {
+        TurnEnd::Done => "done",
+        TurnEnd::AssistantStopped => "assistant_stopped",
     }
 }
 
@@ -369,10 +402,41 @@ fn today() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{today, Cli, OneShotOptions};
+    use super::{stop_reason_for, today, Cli, OneShotOptions, TurnEnd};
+    use chela_kernel::{TokenUsage, TurnSummary};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn summary(ended: TurnEnd, context_exhausted: bool) -> TurnSummary {
+        TurnSummary {
+            assistant_messages: Vec::new(),
+            tool_results: Vec::new(),
+            iterations: 1,
+            usage: TokenUsage::default(),
+            context_exhausted,
+            ended,
+        }
+    }
+
+    #[test]
+    fn stop_reason_distinguishes_a_finished_turn_from_an_abandoned_one() {
+        // The wire label a consumer grades on. Before this, both rows below read "done".
+        assert_eq!(stop_reason_for(&summary(TurnEnd::Done, false)), "done");
+        assert_eq!(
+            stop_reason_for(&summary(TurnEnd::AssistantStopped, false)),
+            "assistant_stopped"
+        );
+    }
+
+    #[test]
+    fn exhaustion_outranks_both_endings() {
+        // Deliberate: an exhausted run is untrustworthy whatever the agent claimed, and
+        // `TurnSummary` still carries `ended` for a caller that needs the other fact.
+        for ended in [TurnEnd::Done, TurnEnd::AssistantStopped] {
+            assert_eq!(stop_reason_for(&summary(ended, true)), "context_exhausted");
+        }
     }
 
     #[test]

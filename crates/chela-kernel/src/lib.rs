@@ -20,7 +20,7 @@ pub use compact::{
 pub use config::{default_home, ChelaConfig, ConfigError, LoopConfig, OAuthConfig, CHELA_HOME_ENV};
 pub use conversation::{
     ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, NoopObserver, RuntimeError,
-    StaticToolExecutor, ToolError, ToolExecutor, TurnObserver, TurnSummary,
+    StaticToolExecutor, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{

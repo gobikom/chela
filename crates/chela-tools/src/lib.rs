@@ -16,7 +16,7 @@
 //! five tools functionally, and renaming them would change the prompt surface
 //! the specs were tuned against.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chela_context::{render_tool_output, ContentBlock, ConversationMessage, MessageRole};
 use chela_kernel::{
@@ -39,7 +39,11 @@ pub mod file_ops;
 pub mod sandbox;
 
 /// Name of the tool the model calls to end the turn.
-pub const DONE_TOOL: &str = "done";
+///
+/// Re-exported from the kernel rather than declared twice: the kernel is what acts on this
+/// name (a successful `done` call breaks the loop), so two constants could drift apart and
+/// the tool would simply stop ending anything.
+pub use chela_kernel::DONE_TOOL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
@@ -129,8 +133,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::ReadOnly,
         },
-        // Written fresh — no upstream equivalent. Loop integration (treating a
-        // `done` call as the terminal event) lands in M3.
+        // Written fresh — no upstream equivalent. Loop integration landed in M3: a
+        // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
             name: DONE_TOOL,
             description: "Signal that the task is complete. Call this once, last, with a short summary of what changed.",
@@ -335,6 +339,20 @@ impl AnthropicRuntimeClient {
             allowed_tools,
         })
     }
+
+    /// Point this client at a different endpoint, overriding [`read_base_url`].
+    ///
+    /// Exists because `stream`'s non-streaming retry cannot be reached from inside the
+    /// process: it needs a first response that ends mid-stream and a second that succeeds.
+    /// `tests/stream_fallback.rs` serves both from a loopback socket. The alternative was to
+    /// set `ANTHROPIC_BASE_URL` from the tests, which is process-global and would have made
+    /// two tests on two ports race each other — a flaky test guarding a silent-failure fix is
+    /// worse than no test.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.client = self.client.with_base_url(base_url);
+        self
+    }
 }
 
 impl ApiClient for AnthropicRuntimeClient {
@@ -363,74 +381,38 @@ impl ApiClient for AnthropicRuntimeClient {
                 .stream_message(&message_request)
                 .await
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let mut events = Vec::new();
-            let mut pending_tool: Option<(String, String, String)> = None;
-            let mut saw_stop = false;
+            let mut stream_events = Vec::new();
 
             while let Some(event) = stream
                 .next_event()
                 .await
                 .map_err(|error| RuntimeError::new(error.to_string()))?
             {
-                match event {
-                    ApiStreamEvent::MessageStart(start) => {
-                        for block in start.message.content {
-                            push_output_block(block, &mut events, &mut pending_tool, true);
-                        }
-                    }
-                    ApiStreamEvent::ContentBlockStart(start) => {
-                        push_output_block(
-                            start.content_block,
-                            &mut events,
-                            &mut pending_tool,
-                            true,
-                        );
-                    }
-                    ApiStreamEvent::ContentBlockDelta(delta) => match delta.delta {
-                        ContentBlockDelta::TextDelta { text } => {
-                            if !text.is_empty() {
-                                events.push(AssistantEvent::TextDelta(text));
-                            }
-                        }
-                        ContentBlockDelta::InputJsonDelta { partial_json } => {
-                            if let Some((_, _, input)) = &mut pending_tool {
-                                input.push_str(&partial_json);
-                            }
-                        }
-                    },
-                    ApiStreamEvent::ContentBlockStop(_) => {
-                        if let Some((id, name, input)) = pending_tool.take() {
-                            events.push(AssistantEvent::ToolUse { id, name, input });
-                        }
-                    }
-                    ApiStreamEvent::MessageDelta(delta) => {
-                        events.push(AssistantEvent::Usage(TokenUsage {
-                            input_tokens: delta.usage.input_tokens,
-                            output_tokens: delta.usage.output_tokens,
-                            cache_creation_input_tokens: 0,
-                            cache_read_input_tokens: 0,
-                        }));
-                    }
-                    ApiStreamEvent::MessageStop(_) => {
-                        saw_stop = true;
-                        events.push(AssistantEvent::MessageStop);
-                    }
-                }
+                stream_events.push(event);
             }
 
-            if !saw_stop
-                && events.iter().any(|event| {
-                    matches!(event, AssistantEvent::TextDelta(text) if !text.is_empty())
-                        || matches!(event, AssistantEvent::ToolUse { .. })
-                })
-            {
-                events.push(AssistantEvent::MessageStop);
-            }
-
-            if events
+            // DID THE PROVIDER FINISH THE STREAM? Asked of the wire, not of our mapping.
+            //
+            // This used to be `events.iter().any(MessageStop)`, which conflated an organic
+            // stop with the one `assistant_events_from_stream` synthesises for a truncated
+            // stream that carried content. That was harmless while a truncated tool-only
+            // stream produced no events at all — the predicate was false and the retry below
+            // fired. Once an unterminated tool block started being emitted rather than
+            // dropped, the synthesis began matching, the retry was skipped, and half-received
+            // tool JSON became a permanent `ToolUse` in session history, replayed to the model
+            // on every later turn (PR #29 review round 2).
+            //
+            // `saw_stop` lives inside the mapper and cannot be read from here, so asking the
+            // raw events is not a workaround — it is the better question. Whether the provider
+            // finished is a fact about the wire; whether a `MessageStop` exists afterwards is a
+            // fact about us.
+            let provider_finished_the_stream = stream_events
                 .iter()
-                .any(|event| matches!(event, AssistantEvent::MessageStop))
-            {
+                .any(|event| matches!(event, ApiStreamEvent::MessageStop(_)));
+
+            let events = assistant_events_from_stream(stream_events);
+
+            if provider_finished_the_stream {
                 return Ok(events);
             }
 
@@ -445,6 +427,115 @@ impl ApiClient for AnthropicRuntimeClient {
             Ok(response_to_events(response))
         })
     }
+}
+
+/// Map a provider event stream onto the kernel's assistant events.
+///
+/// Extracted verbatim from [`AnthropicRuntimeClient::stream`], which now collects the
+/// stream and calls this. The extraction is what makes the mapping reachable **without a
+/// socket**: the M3 integration harness replays recorded SSE bytes through
+/// `chela_providers::SseParser` and then through this function, so it exercises the shipping
+/// path rather than a parallel re-implementation of it that could drift from it silently.
+///
+/// `stream`'s fallback to a non-streaming request stays in `stream` — it needs the client.
+///
+/// The synthesised trailing [`AssistantEvent::MessageStop`] is not tidiness: the kernel
+/// rejects a stream that never stops (`build_assistant_message`), and some providers close
+/// a complete message without an explicit `message_stop` frame.
+///
+/// # Blocks are keyed by their `index`, and that is load-bearing
+///
+/// Every block event on the wire carries `index` (`chela-providers/src/types.rs`). An earlier
+/// version of this function ignored all three and kept ONE pending tool, which is correct
+/// only while the provider never interleaves blocks. When it does, that shape fails two ways
+/// at once (PR #29 review, security): a second `content_block_start` overwrites the first, so
+/// a tool call the model asked for **disappears**, and the first block's `input_json_delta`
+/// fragments are appended to the second block's input — **splicing one tool's arguments into
+/// another's**, which for `bash` is argument injection from the model's own output.
+///
+/// Nothing in the protocol promises sequential blocks, so keying by `index` is the fix rather
+/// than a hardening. `interleaved_content_blocks_do_not_splice_one_tool_into_another` in
+/// `tests/tool_loop.rs` is the regression: it fails against the single-pending shape.
+///
+/// A tool is emitted when its block STOPS, which is the earliest its input is complete — so
+/// with interleaved blocks the emission order is stop order, not index order. Sound because
+/// the API pairs a `tool_result` to its call by `tool_use_id`, never by position.
+#[must_use]
+pub fn assistant_events_from_stream(
+    stream_events: impl IntoIterator<Item = ApiStreamEvent>,
+) -> Vec<AssistantEvent> {
+    let mut events = Vec::new();
+    // BTreeMap, not HashMap: the flush below must be deterministic in index order.
+    let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
+    let mut saw_stop = false;
+
+    for event in stream_events {
+        match event {
+            ApiStreamEvent::MessageStart(start) => {
+                // `message_start.content` is a list, not indexed events; position is the only
+                // index it has. Normally empty — a tool call here would be unusual.
+                for (position, block) in start.message.content.into_iter().enumerate() {
+                    let index = u32::try_from(position).unwrap_or(u32::MAX);
+                    if let Some(tool) = push_output_block(block, &mut events, true) {
+                        pending_tools.insert(index, tool);
+                    }
+                }
+            }
+            ApiStreamEvent::ContentBlockStart(start) => {
+                if let Some(tool) = push_output_block(start.content_block, &mut events, true) {
+                    pending_tools.insert(start.index, tool);
+                }
+            }
+            ApiStreamEvent::ContentBlockDelta(delta) => match delta.delta {
+                ContentBlockDelta::TextDelta { text } => {
+                    if !text.is_empty() {
+                        events.push(AssistantEvent::TextDelta(text));
+                    }
+                }
+                ContentBlockDelta::InputJsonDelta { partial_json } => {
+                    if let Some((_, _, input)) = pending_tools.get_mut(&delta.index) {
+                        input.push_str(&partial_json);
+                    }
+                }
+            },
+            ApiStreamEvent::ContentBlockStop(stop) => {
+                if let Some((id, name, input)) = pending_tools.remove(&stop.index) {
+                    events.push(AssistantEvent::ToolUse { id, name, input });
+                }
+            }
+            ApiStreamEvent::MessageDelta(delta) => {
+                events.push(AssistantEvent::Usage(TokenUsage {
+                    input_tokens: delta.usage.input_tokens,
+                    output_tokens: delta.usage.output_tokens,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                }));
+            }
+            ApiStreamEvent::MessageStop(_) => {
+                saw_stop = true;
+                events.push(AssistantEvent::MessageStop);
+            }
+        }
+    }
+
+    // A tool block that never got its `content_block_stop` — a truncated stream. Emit it
+    // rather than discard it: its input is incomplete JSON, so the executor reports a visible
+    // `tool_result{is_error:true}` the model can retry from, whereas dropping it makes the
+    // model's intent vanish with nothing anywhere saying so.
+    for (_, (id, name, input)) in std::mem::take(&mut pending_tools) {
+        events.push(AssistantEvent::ToolUse { id, name, input });
+    }
+
+    if !saw_stop
+        && events.iter().any(|event| {
+            matches!(event, AssistantEvent::TextDelta(text) if !text.is_empty())
+                || matches!(event, AssistantEvent::ToolUse { .. })
+        })
+    {
+        events.push(AssistantEvent::MessageStop);
+    }
+
+    events
 }
 
 fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
@@ -488,17 +579,22 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
         .collect()
 }
 
+/// Emit a text block, or hand back a tool block for the caller to file under its index.
+///
+/// Returns the tool rather than storing it because the two callers file it differently: the
+/// streaming path keys by the wire `index`, the non-streaming path has no indices and emits
+/// immediately. Storing it in here is what made the streaming path index-blind.
 fn push_output_block(
     block: OutputContentBlock,
     events: &mut Vec<AssistantEvent>,
-    pending_tool: &mut Option<(String, String, String)>,
     streaming_tool_input: bool,
-) {
+) -> Option<(String, String, String)> {
     match block {
         OutputContentBlock::Text { text } => {
             if !text.is_empty() {
                 events.push(AssistantEvent::TextDelta(text));
             }
+            None
         }
         OutputContentBlock::ToolUse { id, name, input } => {
             let initial_input = if streaming_tool_input
@@ -509,18 +605,16 @@ fn push_output_block(
             } else {
                 input.to_string()
             };
-            *pending_tool = Some((id, name, initial_input));
+            Some((id, name, initial_input))
         }
     }
 }
 
 fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
     let mut events = Vec::new();
-    let mut pending_tool = None;
 
     for block in response.content {
-        push_output_block(block, &mut events, &mut pending_tool, false);
-        if let Some((id, name, input)) = pending_tool.take() {
+        if let Some((id, name, input)) = push_output_block(block, &mut events, false) {
             events.push(AssistantEvent::ToolUse { id, name, input });
         }
     }
