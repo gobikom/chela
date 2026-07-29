@@ -82,7 +82,14 @@ san_full = bash_sanitize(joined)
 # a var assigned from a real hash of schema.prisma (not in a string/comment)
 hash_vars = set(m.group(1) for m in re.finditer(
     r"([A-Za-z_]\w*)\s*=\$\([^)]*" + HASH_CMD + r"\s+\S*" + SCHEMA_PRISMA, san_full))
-if not hash_vars:
+
+# GHA output pattern: echo "key=$(sha256sum ...schema.prisma...)" >> $GITHUB_OUTPUT
+# The key becomes accessible via ${{ steps.<id>.outputs.<key> }}
+gha_hash_output = bool(re.search(
+    r"echo\s+" + r"['\"]" + r"[A-Za-z_]\w*=\$\([^)]*" + HASH_CMD + r"\s+\S*" + SCHEMA_PRISMA,
+    joined))
+
+if not hash_vars and not gha_hash_output:
     sys.exit(1)
 
 # the API build (docker build -f Dockerfile, boundary) with a --build-arg whose
@@ -101,6 +108,10 @@ for line in joined.splitlines():
     if api_arg_name is None:  # inline form: --build-arg NAME=…$(sha256sum … schema.prisma)
         m = re.search(r"--build-arg\s+([A-Za-z_]\w*)=[^#\n]*\$\([^)]*" + HASH_CMD + r"\s+\S*" + SCHEMA_PRISMA, line)
         if m:
+            api_arg_name = m.group(1)
+    if api_arg_name is None:  # GHA expression form: --build-arg NAME="${{ steps.*.outputs.* }}"
+        m = re.search(r"--build-arg\s+([A-Za-z_]\w*)=.*?steps\.[\w-]+\.outputs\.[\w-]+", line)
+        if m and gha_hash_output:
             api_arg_name = m.group(1)
     if api_arg_name:
         break
