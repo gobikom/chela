@@ -445,11 +445,14 @@ fn with_workspace<T>(label: &str, body: impl FnOnce(&Path) -> T) -> T {
     std::env::set_current_dir(&workspace).expect("enter scratch workspace");
     let cwd_guard = CwdGuard { previous };
 
-    let outcome = body(&workspace);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&workspace)));
 
     drop(cwd_guard);
     remove_scratch(&workspace);
-    outcome
+    match result {
+        Ok(outcome) => outcome,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Seed `greeting.txt`, run `turns` through the real loop with the real tools, and hand back
@@ -799,6 +802,63 @@ fn a_turn_that_never_calls_done_still_ends_when_the_assistant_stops() {
         TurnEnd::AssistantStopped,
         "this turn ended because the assistant stopped, and must not claim otherwise"
     );
+}
+
+// ---------------------------------------------------------------- denied `done` (Gap D follow-up, #33)
+
+#[test]
+fn a_done_rejected_by_the_allow_list_does_not_end_the_turn() {
+    // The allow-list is the mechanism the v0 executor uses to reject a tool — the
+    // v1 policy engine (#24) will add a second. This test proves the non-terminal
+    // property through the mechanism that exists today: a `ChelaToolExecutor` whose
+    // allow-list does NOT include `done`. The call arrives as `is_error: true` and
+    // `ended_by_done` stays false, so the loop continues.
+    let allowed: BTreeSet<String> = ["bash", "read_file", "edit_file", "grep_search"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    with_workspace("deny-done", |workspace| {
+        std::fs::write(workspace.join("greeting.txt"), "hello world\n").expect("seed");
+
+        let log = Arc::new(Mutex::new(ProviderLog::default()));
+        let records = Arc::new(Mutex::new(Vec::new()));
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ScriptedProvider::new(vec![TURN_DONE, TURN_TEXT_ONLY], Arc::clone(&log)),
+            ChelaToolExecutor::new().with_allowed_tools(allowed),
+            PermissionPolicy::allow_all(),
+            vec!["deny-done test".to_string()],
+        )
+        .with_max_iterations(4)
+        .with_observer(Box::new(RecordingObserver {
+            records: Arc::clone(&records),
+        }));
+
+        let summary = runtime
+            .run_turn("try to call done")
+            .expect("a denied done must not fail the run");
+
+        let recorded = lock(&records).clone();
+        let results = tool_results(&recorded);
+        let (id, output, is_error) = results[0];
+        assert_eq!(id, "toolu_step4");
+        assert!(
+            is_error,
+            "a done call rejected by the allow-list must be an error: {output}"
+        );
+        assert!(
+            output.contains("not enabled"),
+            "the error must name the tool: {output}"
+        );
+        assert_eq!(
+            summary.ended,
+            TurnEnd::AssistantStopped,
+            "the turn must not end via done — it should end because the assistant stopped"
+        );
+        assert_eq!(summary.iterations, 2);
+    });
 }
 
 // ---------------------------------------------------------------- falsifiability
