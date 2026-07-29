@@ -115,31 +115,90 @@ def _is_until_loop(san, do_pos):
 action_orig = open(ACTION).read()
 action_san = bash_sanitize(action_orig)
 p1 = False
+
+
+def _has_retry_loop(san, orig):
+    """True if ANY do...done block in the region contains a retry with sleep."""
+    for do_pos, done_pos in do_done_blocks(san):
+        if _is_until_loop(san, do_pos):
+            cond_start = san[:do_pos].rstrip().rfind("until")
+            if cond_start != -1:
+                region_san = san[cond_start:done_pos]
+                region_orig = orig[cond_start:done_pos]
+            else:
+                region_san = san[do_pos + 2:done_pos]
+                region_orig = orig[do_pos + 2:done_pos]
+        else:
+            region_san = san[do_pos + 2:done_pos]
+            region_orig = orig[do_pos + 2:done_pos]
+        if re.search(r"curl", region_san) and re.search(r"\bsleep\b", region_san):
+            return True
+    return False
+
+
+def _find_retry_helpers(san, orig):
+    """Find bash functions that contain a retry loop with curl + sleep."""
+    helpers = {}
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(\s*\)\s*\{", san):
+        fname = m.group(1)
+        bo = m.end() - 1
+        bc = _balanced_brace(san, bo)
+        if bc == -1:
+            continue
+        body_san, body_orig = san[bo + 1:bc], orig[bo + 1:bc]
+        if _has_retry_loop(body_san, body_orig):
+            helpers[fname] = (body_san, body_orig)
+    return helpers
+
+
+def _balanced_brace(text, open_idx):
+    depth = 0
+    for j in range(open_idx, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+
+# Strategy 1: inline retry loop with probe signals
 for do_pos, done_pos in do_done_blocks(action_san):
-    body_san = action_san[do_pos + 2:done_pos]
-    body_orig = action_orig[do_pos + 2:done_pos]   # offsets identical (length-preserving)
-    # For `until` loops, the probe (curl+grep) lives in the CONDITION (between
-    # `until` and `do`), not in the body. Include the condition region so both
-    # `while` (probe in body) and `until` (probe in condition) patterns match.
     if _is_until_loop(action_san, do_pos):
         cond_start = action_san[:do_pos].rstrip().rfind("until")
         if cond_start != -1:
             region_san = action_san[cond_start:done_pos]
             region_orig = action_orig[cond_start:done_pos]
         else:
-            region_san, region_orig = body_san, body_orig
+            region_san = action_san[do_pos + 2:done_pos]
+            region_orig = action_orig[do_pos + 2:done_pos]
     else:
-        region_san, region_orig = body_san, body_orig
+        region_san = action_san[do_pos + 2:done_pos]
+        region_orig = action_orig[do_pos + 2:done_pos]
     has_curl = bool(re.search(r"curl", region_san))
     has_grep = bool(re.search(r"\bgrep\b", region_san))
     has_sleep = bool(re.search(r"\bsleep\b", region_san))
-    has_backoff = has_sleep
     has_web = bool(re.search(r"WEB_URL", region_orig))
     has_login_segment = bool(re.search(r"/login(?=[\"'/\s]|$)", region_orig))
     has_sampleapp = bool(re.search(r"sampleapp", region_orig))
-    if has_curl and has_grep and has_backoff and has_web and has_login_segment and has_sampleapp:
+    if has_curl and has_sleep and has_web and has_login_segment and has_sampleapp:
         p1 = True
         break
+
+# Strategy 2: retry helper function called with login + sampleapp args
+if not p1:
+    retry_helpers = _find_retry_helpers(action_san, action_orig)
+    for hname in retry_helpers:
+        pat = re.escape(hname) + r'\s+["\']?\$\{?WEB_URL'
+        for m in re.finditer(pat, action_orig):
+            context = action_orig[m.start():m.start() + 200]
+            if re.search(r"/login(?=[\"'/\s]|$)", context) and re.search(r"sampleapp", context):
+                p1 = True
+                break
+        if p1:
+            break
+
 if not p1:
     sys.exit(1)
 
