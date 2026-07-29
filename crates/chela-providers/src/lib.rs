@@ -7,6 +7,7 @@
 //! the credential store: chela writes to `$CHELA_HOME` at 0600 and treats Claude
 //! Code's store as a read-only fallback. See PATCHES.md.
 
+pub mod agent_sdk;
 pub mod anthropic;
 pub mod client;
 pub mod error;

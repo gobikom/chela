@@ -30,7 +30,9 @@ USAGE:
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
         --output-format <f>   Output format. v0 supports: stream-json (default)
-        --model <model>       Override the configured model
+        --model <model>       Override the configured model.
+                          Prefix agent/ to use Claude Code subscription auth
+                          (e.g. --model agent/claude-sonnet-5)
         --cwd <dir>           Run with this working directory
     -h, --help                Print this help
     -V, --version             Print the version

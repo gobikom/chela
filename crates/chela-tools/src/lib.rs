@@ -358,6 +358,17 @@ impl AnthropicRuntimeClient {
 
 impl ApiClient for AnthropicRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        // Agent SDK path: model prefix "agent/" → spawn claude subprocess instead of HTTP.
+        if self.model.starts_with("agent/") {
+            let system =
+                (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+            return self.runtime.block_on(chela_providers::agent_sdk::stream(
+                &self.model,
+                system.as_deref(),
+                &request.messages,
+            ));
+        }
+
         let tools = tool_specs_for_allowed_tools(Some(&self.allowed_tools))
             .into_iter()
             .map(|spec| ToolDefinition {
