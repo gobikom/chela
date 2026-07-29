@@ -106,9 +106,10 @@ def do_done_blocks(san):
 
 
 def _is_until_loop(san, do_pos):
-    """True if the do...done block is preceded by `until` (condition-exit loop)."""
-    prefix = san[:do_pos].rstrip()
-    return bool(re.search(r"\buntil\b[^;]*$", prefix))
+    """True if the do...done block is preceded by `until` (condition-exit loop).
+    The condition may end with `;` before `do` (valid bash: `until cmd; do`)."""
+    prefix = san[:do_pos].rstrip().rstrip(";").rstrip()
+    return bool(re.search(r"\buntil\b", prefix))
 
 
 # ---- P1: retry loop in the smoke action ----

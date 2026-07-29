@@ -90,7 +90,8 @@ def if_offsets(san):
     return out
 
 
-RESET = r"gh\s+workflow\s+run\s+reset-smoke-account(?=[^\w-]|$)"
+RESET_SAN = r"gh\s+workflow\s+run\s+(?:reset-smoke-account(?=[^\w-]|$)|\"[^\"]*\"|\$\{?\w+\}?)"
+RESET_ORIG = r"gh\s+workflow\s+run\s+(?:reset-smoke-account|\"?\$\{?\w+\}?\"?)"
 CURL = r"\bcurl\b"
 LOGIN_EP = r"api/auth/login"
 
@@ -170,7 +171,7 @@ for step in steps:
     if not r:
         continue
     orig_r, san_r = str(r), bash_sanitize(str(r))
-    rt = re.search(RESET, san_r)
+    rt = re.search(RESET_SAN, san_r) or re.search(RESET_ORIG, orig_r)
     if not rt:
         continue
     p_reset = rt.start()
