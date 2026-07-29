@@ -389,26 +389,23 @@ impl ApiClient for AnthropicRuntimeClient {
                 stream_events.push(event);
             }
 
-            // DID THE PROVIDER FINISH THE STREAM? Asked of the wire, not of our mapping.
+            // DID THE PROVIDER FINISH THE STREAM? A fact about the wire, and it must stay
+            // one. `saw_stop` now comes back from the mapper, which is the same fact the
+            // separate `stream_events.iter().any(MessageStop)` scan used to establish — the
+            // flag is set only where a real `MessageStop` arrives, never by the synthesis
+            // path (chela#34 removed the second pass; the mapper's doc comment carries the
+            // guarantee, and `saw_stop_reports_the_wire_not_the_synthesis` pins it).
             //
-            // This used to be `events.iter().any(MessageStop)`, which conflated an organic
-            // stop with the one `assistant_events_from_stream` synthesises for a truncated
-            // stream that carried content. That was harmless while a truncated tool-only
-            // stream produced no events at all — the predicate was false and the retry below
-            // fired. Once an unterminated tool block started being emitted rather than
-            // dropped, the synthesis began matching, the retry was skipped, and half-received
-            // tool JSON became a permanent `ToolUse` in session history, replayed to the model
-            // on every later turn (PR #29 review round 2).
-            //
-            // `saw_stop` lives inside the mapper and cannot be read from here, so asking the
-            // raw events is not a workaround — it is the better question. Whether the provider
-            // finished is a fact about the wire; whether a `MessageStop` exists afterwards is a
-            // fact about us.
-            let provider_finished_the_stream = stream_events
-                .iter()
-                .any(|event| matches!(event, ApiStreamEvent::MessageStop(_)));
-
-            let events = assistant_events_from_stream(stream_events);
+            // WHAT MUST NOT COME BACK: `events.iter().any(MessageStop)`. That conflates an
+            // organic stop with the one the mapper SYNTHESISES for a truncated stream that
+            // carried content. It was harmless while a truncated tool-only stream produced no
+            // events at all — the predicate was false and the retry below fired. Once an
+            // unterminated tool block started being emitted rather than dropped, the synthesis
+            // began matching, the retry was skipped, and half-received tool JSON became a
+            // permanent `ToolUse` in session history, replayed to the model on every later
+            // turn (PR #29 review round 2).
+            let (events, provider_finished_the_stream) =
+                assistant_events_from_stream(stream_events);
 
             if provider_finished_the_stream {
                 return Ok(events);
@@ -458,10 +455,26 @@ impl ApiClient for AnthropicRuntimeClient {
 /// A tool is emitted when its block STOPS, which is the earliest its input is complete — so
 /// with interleaved blocks the emission order is stop order, not index order. Sound because
 /// the API pairs a `tool_result` to its call by `tool_use_id`, never by position.
+///
+/// # Returns
+///
+/// The mapped events, and whether the stream carried a real `MessageStop` from the provider.
+///
+/// THE BOOL IS NOT "does the returned Vec end with a MessageStop". When a truncated stream
+/// still carried content, this function SYNTHESISES a `MessageStop` into the events so the
+/// kernel sees a well-formed turn — and deliberately leaves the flag false, because the
+/// provider did not finish. The two answers differ on exactly the case that matters, and a
+/// caller deciding whether to retry wants this one: `AnthropicRuntimeClient::stream` falls
+/// back to a non-streaming request when the stream did not complete, and reading the
+/// synthesised stop as an organic one skipped that retry and wrote half-received tool JSON
+/// into session history (PR #29 review round 2).
+///
+/// Returned rather than recomputed by the caller: the caller used to scan the raw events for
+/// `MessageStop` in a second pass, which was the same answer arrived at twice (chela#34).
 #[must_use]
 pub fn assistant_events_from_stream(
     stream_events: impl IntoIterator<Item = ApiStreamEvent>,
-) -> Vec<AssistantEvent> {
+) -> (Vec<AssistantEvent>, bool) {
     let mut events = Vec::new();
     // BTreeMap, not HashMap: the flush below must be deterministic in index order.
     let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
@@ -533,7 +546,10 @@ pub fn assistant_events_from_stream(
         events.push(AssistantEvent::MessageStop);
     }
 
-    events
+    // `saw_stop`, NOT "does `events` end with a MessageStop". The synthesis just above
+    // pushes one without setting the flag, and that difference is the whole point of
+    // returning it — see the doc comment.
+    (events, saw_stop)
 }
 
 fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {

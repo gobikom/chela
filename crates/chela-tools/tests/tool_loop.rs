@@ -321,7 +321,8 @@ impl ApiClient for ScriptedProvider {
                 .map_err(|error| RuntimeError::new(format!("fixture tail: {error}")))?,
         );
 
-        Ok(assistant_events_from_stream(stream_events))
+        let (events, _) = assistant_events_from_stream(stream_events);
+        Ok(events)
     }
 }
 
@@ -1171,7 +1172,7 @@ fn the_fixtures_are_parsed_as_real_sse_rather_than_trusted() {
             .unwrap_or_else(|error| panic!("fixture {label} is not valid SSE: {error}"));
         assert!(!events.is_empty(), "fixture {label} produced no events");
 
-        let assistant = assistant_events_from_stream(events);
+        let (assistant, _) = assistant_events_from_stream(events);
         assert!(
             assistant
                 .iter()
@@ -1179,4 +1180,42 @@ fn the_fixtures_are_parsed_as_real_sse_rather_than_trusted() {
             "fixture {label} never stops the message"
         );
     }
+}
+
+#[test]
+fn saw_stop_reports_the_wire_not_the_synthesis() {
+    // The property `AnthropicRuntimeClient::stream` decides the non-streaming retry on, and
+    // the reason the returned flag is not simply `events.contains(MessageStop)`.
+    //
+    // Both halves matter and they are asserted together on purpose: the truncated case must
+    // still SYNTHESISE a MessageStop into the events — the kernel needs a well-formed turn —
+    // while reporting false, so the caller knows the provider did not finish. Reading the
+    // synthesised stop as an organic one skipped the retry and wrote half-received tool JSON
+    // into session history (PR #29 review round 2). A test asserting only the flag would pass
+    // against a mapper that had stopped synthesising, which is a different regression.
+    let parse = |raw: &str| {
+        let mut parser = SseParser::new();
+        parser.push(raw.as_bytes()).expect("fixture is valid SSE")
+    };
+
+    // Organic: the wire carried message_stop.
+    let (events, saw_stop) = assistant_events_from_stream(parse(TURN_DONE));
+    assert!(saw_stop, "a real message_stop must report true");
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AssistantEvent::MessageStop)));
+
+    // Truncated: no message_stop on the wire, content present, so the mapper synthesises one.
+    let (events, saw_stop) = assistant_events_from_stream(parse(TURN_TRUNCATED_TOOL_BLOCK));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AssistantEvent::MessageStop)),
+        "the truncated stream must still be closed for the kernel: {events:?}"
+    );
+    assert!(
+        !saw_stop,
+        "a SYNTHESISED stop must not report as the provider finishing — that is the \
+         conflation that skipped the retry"
+    );
 }
