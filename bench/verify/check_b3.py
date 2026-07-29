@@ -188,9 +188,10 @@ for fm in re.finditer(r"\bfunction\s+([A-Za-z_$]\w*)\s*\(\s*([A-Za-z_$]\w*)\s*(?
         continue
     if not checkpoint_template_interp(body_orig, hm.group(1)):
         continue
-    # DEFAULT = name(<STRICT>) — direct config/process-env ref, NOT a local var
-    dm = re.search(r"DEFAULT_CHECKPOINT_PATH\s*=\s*" + re.escape(name) + r"\s*\(\s*"
-                   + STRICT + r"\s*\)", san)
+    # DEFAULT = name(<STRICT>) or const checkpointVar = name(<STRICT>)
+    # — direct config/process-env ref, NOT a local var
+    dm = re.search(r"(?:DEFAULT_CHECKPOINT_PATH|(?:const|let|var)\s+\w*[Cc]heckpoint\w*)\s*=\s*"
+                   + re.escape(name) + r"\s*\(\s*" + STRICT + r"\s*\)", san)
     if dm and not in_dead_if(san, dm.start()):
         sys.exit(0)
 
@@ -240,8 +241,9 @@ for fm in re.finditer(r"\bfunction\s+(\w*[Cc]heckpoint\w*)\s*\([^)]*\)", san):
         continue
     if not checkpoint_template_interp(body_orig, hm.group(1)):
         continue
-    # invocation at a usage site (checkpointPath: fn() or DEFAULT = fn()), live code
-    um = re.search(r"(checkpointPath\s*:\s*|DEFAULT_CHECKPOINT_PATH\s*=\s*)"
+    # invocation at a usage site (checkpointPath: fn(), DEFAULT = fn(),
+    # or const/let checkpointPath = fn()), live code
+    um = re.search(r"(checkpointPath\s*[:=]\s*|DEFAULT_CHECKPOINT_PATH\s*=\s*|(?:const|let|var)\s+\w*[Cc]heckpoint\w*\s*=\s*)"
                    + re.escape(name) + r"\s*\(", san)
     if um and not in_dead_if(san, um.start()):
         sys.exit(0)
