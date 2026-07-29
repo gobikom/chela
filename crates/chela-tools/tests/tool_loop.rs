@@ -44,7 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, ConversationRuntime,
-    MessageRole, PermissionPolicy, RuntimeError, Session, TurnEnd, TurnObserver, TurnSummary,
+    MessageRole, PermissionPolicy, RuntimeError, Session, ToolExecutor, TurnEnd, TurnObserver,
+    TurnSummary,
 };
 use chela_providers::SseParser;
 use chela_tools::{assistant_events_from_stream, chela_tool_specs, ChelaToolExecutor};
@@ -977,55 +978,45 @@ fn a_truncated_tool_block_surfaces_as_an_error_rather_than_vanishing() {
 // test in the tree would still pass.
 
 #[test]
-fn every_one_of_the_five_tools_executes_through_the_dispatcher() {
+fn every_one_of_the_five_tools_executes_through_the_full_executor() {
     with_workspace("dispatch", |workspace| {
         std::fs::write(workspace.join("greeting.txt"), "hello world\n").expect("seed");
 
-        let read =
-            chela_tools::execute_tool("read_file", &serde_json::json!({ "path": "greeting.txt" }))
-                .expect("read_file");
+        let mut executor = ChelaToolExecutor::new();
+
+        let read = executor
+            .execute("read_file", r#"{"path": "greeting.txt"}"#)
+            .expect("read_file");
         assert!(read.contains("hello world"), "{read}");
 
-        let edit = chela_tools::execute_tool(
-            "edit_file",
-            &serde_json::json!({
-                "path": "greeting.txt",
-                "old_string": "hello",
-                "new_string": "goodbye"
-            }),
-        )
-        .expect("edit_file");
+        let edit = executor
+            .execute(
+                "edit_file",
+                r#"{"path": "greeting.txt", "old_string": "hello", "new_string": "goodbye"}"#,
+            )
+            .expect("edit_file");
         assert!(edit.contains("greeting.txt"), "{edit}");
         assert_eq!(
             std::fs::read_to_string(workspace.join("greeting.txt")).expect("read back"),
             "goodbye world\n"
         );
 
-        let bash = chela_tools::execute_tool(
-            "bash",
-            &serde_json::json!({ "command": "printf ran-through-dispatch" }),
-        )
-        .expect("bash");
+        let bash = executor
+            .execute("bash", r#"{"command": "printf ran-through-dispatch"}"#)
+            .expect("bash");
         assert!(bash.contains("ran-through-dispatch"), "{bash}");
 
-        // The renamed fields are passed deliberately: `-n` and `-i` are the two whose serde
-        // rename is invisible from the Rust field name, and `output_mode: content` is what
-        // makes the response carry matched lines rather than only filenames.
-        let grep = chela_tools::execute_tool(
-            "grep_search",
-            &serde_json::json!({
-                "pattern": "goodbye",
-                "output_mode": "content",
-                "-n": true,
-                "-i": false,
-                "head_limit": 10
-            }),
-        )
-        .expect("grep_search");
+        let grep = executor
+            .execute(
+                "grep_search",
+                r#"{"pattern": "goodbye", "output_mode": "content", "-n": true, "-i": false, "head_limit": 10}"#,
+            )
+            .expect("grep_search");
         assert!(grep.contains("goodbye world"), "{grep}");
         assert!(grep.contains(":1:"), "line numbers were requested: {grep}");
 
-        let done = chela_tools::execute_tool("done", &serde_json::json!({ "summary": "all five" }))
+        let done = executor
+            .execute("done", r#"{"summary": "all five"}"#)
             .expect("done");
         assert!(done.contains("\"done\": true"), "{done}");
     });
@@ -1049,7 +1040,8 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
         std::fs::write(workspace.join("ctx.txt"), "before\nTARGET\nafter\n").expect("seed txt");
         std::fs::write(workspace.join("other.rs"), "TARGET\n").expect("seed rs");
 
-        let search = |extra: serde_json::Value| -> String {
+        let mut executor = ChelaToolExecutor::new();
+        let search = |executor: &mut ChelaToolExecutor, extra: serde_json::Value| -> String {
             let mut input = serde_json::json!({
                 "pattern": "TARGET",
                 "output_mode": "content",
@@ -1059,12 +1051,14 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
             for (key, value) in extra.as_object().expect("object") {
                 object.insert(key.clone(), value.clone());
             }
-            chela_tools::execute_tool("grep_search", &input).expect("grep_search")
+            executor
+                .execute("grep_search", &input.to_string())
+                .expect("grep_search")
         };
 
         // Baseline: no context requested, so neither neighbouring line appears. This is what
         // each dead rename below would silently fall back to.
-        let plain = search(serde_json::json!({}));
+        let plain = search(&mut executor, serde_json::json!({}));
         assert!(plain.contains("TARGET"), "{plain}");
         assert!(
             !plain.contains("before"),
@@ -1076,7 +1070,7 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
         );
 
         // -A: the line AFTER the match, and not the one before.
-        let after = search(serde_json::json!({ "-A": 1 }));
+        let after = search(&mut executor, serde_json::json!({ "-A": 1 }));
         assert!(
             after.contains("after"),
             "`-A: 1` did not reach the primitive: {after}"
@@ -1087,7 +1081,7 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
         );
 
         // -B: the line BEFORE, and not the one after.
-        let before = search(serde_json::json!({ "-B": 1 }));
+        let before = search(&mut executor, serde_json::json!({ "-B": 1 }));
         assert!(
             before.contains("before"),
             "`-B: 1` did not reach the primitive: {before}"
@@ -1100,7 +1094,7 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
         // -C: both. Passed WITHOUT `context`, which would satisfy the assertion on its own —
         // `grep_search` reads `context.or(context_short)`, so including it would hide a dead
         // `-C` rename completely.
-        let around = search(serde_json::json!({ "-C": 1 }));
+        let around = search(&mut executor, serde_json::json!({ "-C": 1 }));
         assert!(
             around.contains("before") && around.contains("after"),
             "`-C: 1`: {around}"
@@ -1108,7 +1102,7 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
 
         // type: filters by extension. Both seeded files match the pattern, so a dead rename
         // returns the .rs file too.
-        let typed = search(serde_json::json!({ "type": "txt" }));
+        let typed = search(&mut executor, serde_json::json!({ "type": "txt" }));
         assert!(typed.contains("ctx.txt"), "{typed}");
         assert!(
             !typed.contains("other.rs"),
@@ -1116,11 +1110,12 @@ fn every_renamed_grep_field_survives_the_json_boundary() {
         );
 
         // -i: case-insensitivity, driven at the value the default does not give.
-        let insensitive = chela_tools::execute_tool(
-            "grep_search",
-            &serde_json::json!({ "pattern": "target", "output_mode": "content", "-i": true }),
-        )
-        .expect("grep_search");
+        let insensitive = executor
+            .execute(
+                "grep_search",
+                r#"{"pattern": "target", "output_mode": "content", "-i": true}"#,
+            )
+            .expect("grep_search");
         assert!(
             insensitive.contains("TARGET"),
             "`-i: true` did not reach the primitive: {insensitive}"
@@ -1137,11 +1132,13 @@ fn a_renamed_grep_field_that_stopped_working_would_be_visible() {
     with_workspace("grep-rename", |workspace| {
         std::fs::write(workspace.join("greeting.txt"), "hello world\n").expect("seed");
 
-        let numbered = chela_tools::execute_tool(
-            "grep_search",
-            &serde_json::json!({ "pattern": "hello", "output_mode": "content", "-n": false }),
-        )
-        .expect("grep_search");
+        let mut executor = ChelaToolExecutor::new();
+        let numbered = executor
+            .execute(
+                "grep_search",
+                r#"{"pattern": "hello", "output_mode": "content", "-n": false}"#,
+            )
+            .expect("grep_search");
 
         assert!(numbered.contains("hello world"), "{numbered}");
         assert!(

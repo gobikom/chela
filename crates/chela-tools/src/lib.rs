@@ -157,7 +157,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
 /// Returns a message describing an unknown tool, malformed input, or a tool
 /// failure. The caller turns that into a `tool_result {is_error:true}` — a
 /// failing tool is data for the model, not a crash.
-pub fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
+pub(crate) fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
     match name {
         "bash" => from_value::<BashCommandInput>(input).and_then(run_bash),
         "read_file" => from_value::<ReadFileInput>(input).and_then(run_read_file),
@@ -196,6 +196,9 @@ fn run_edit_file(input: EditFileInput) -> Result<String, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_grep_search(input: GrepSearchInput) -> Result<String, String> {
+    if input.head_limit == Some(0) {
+        return Err("head_limit must be >= 1".to_string());
+    }
     render(&grep_search(&input).map_err(io_to_string)?)
 }
 
