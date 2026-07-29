@@ -617,7 +617,7 @@ rm -rf "$ALLTEST_TREE"
 DELTA_TREE=$(fixture_tree)
 {
   printf 'const REAL: u8 = 0;\n#[cfg(test)]\nmod t {\n'
-  # Must EXCEED the recorded baseline for chela (128), or the delta is a decrease and this
+  # Must EXCEED the recorded baseline for chela (145), or the delta is a decrease and this
   # fixture asserts the wrong direction — which is how it was first written.
   seq 1 200 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
   printf '}\n'
@@ -626,7 +626,7 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # THE EXACT NUMBER. Required in round 2, reported done, and not applied — this line was
 # byte-identical across both commits while the report said otherwise. A substring match here
 # passes with the delta hardcoded to +1 against a true difference of 200.
-if ! grep -q "test LOC +75 vs baseline 128" <<<"$delta_output"; then
+if ! grep -q "test LOC +58 vs baseline 145" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -668,9 +668,9 @@ expect_line "chela-policy = 1 / 2500 (excluded 0 test LOC)"
 expect_line "chela-providers = 2534 / 4000 (excluded 1657 test LOC)"
 expect_line "chela-rpc = 1 / 1500 (excluded 0 test LOC)"
 expect_line "chela-tools = 1520 / 4000 (excluded 625 test LOC)"
-expect_line "chela-transport = 227 / 1500 (excluded 261 test LOC)"
-expect_line "chela = 362 / 500 (excluded 128 test LOC)"
-expect_line "total = 6925 / 25000 (excluded 3908 test LOC)"
+expect_line "chela-transport = 239 / 1500 (excluded 306 test LOC)"
+expect_line "chela = 369 / 500 (excluded 145 test LOC)"
+expect_line "total = 6944 / 25000 (excluded 3970 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

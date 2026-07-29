@@ -66,6 +66,18 @@ pub enum Event {
         stop_reason: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
+        /// Whether the run hit the context limit, carried separately from `stop_reason`.
+        ///
+        /// `TurnSummary` holds two independent facts — how the turn ended, and whether the
+        /// context was exhausted — and `stop_reason` alone could carry only one of them, so
+        /// `(Done, exhausted)` and `(AssistantStopped, exhausted)` both arrived as
+        /// `"context_exhausted"` and the ending was lost (chela#35).
+        ///
+        /// Omitted when false: a flag that is absent unless true keeps the ordinary event
+        /// small, and `false` versus "not reported" is not a distinction a consumer needs
+        /// here — an exhausted run is the exceptional one.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        context_exhausted: bool,
     },
     Error {
         code: String,
@@ -321,6 +333,7 @@ mod tests {
             Event::TurnEnd {
                 stop_reason: "done".to_string(),
                 cost_usd: Some(0.01),
+                context_exhausted: false,
             },
             Event::Error {
                 code: "provider_auth".to_string(),
@@ -371,13 +384,58 @@ mod tests {
             .emit(&Event::TurnEnd {
                 stop_reason: "done".to_string(),
                 cost_usd: None,
+                context_exhausted: false,
             })
             .expect("emit");
 
         let text = recorder.text();
         assert!(!text.contains("context_pct"), "{text}");
         assert!(!text.contains("cost_usd"), "{text}");
+        assert!(!text.contains("context_exhausted"), "{text}");
         assert!(!text.contains("null"), "{text}");
+    }
+
+    #[test]
+    fn context_exhausted_is_on_the_wire_when_true_and_absent_when_false() {
+        // The whole point of chela#35: both facts travel, independently. The pairing matters
+        // more than either half — `stop_reason` carried only one of them before, so the two
+        // exhausted rows below were indistinguishable on the wire.
+        let (emitter, recorder) = emitter();
+        for (stop_reason, exhausted) in [
+            ("done", true),
+            ("assistant_stopped", true),
+            ("done", false),
+            ("assistant_stopped", false),
+        ] {
+            emitter
+                .emit(&Event::TurnEnd {
+                    stop_reason: stop_reason.to_string(),
+                    cost_usd: None,
+                    context_exhausted: exhausted,
+                })
+                .expect("emit");
+        }
+
+        let text = recorder.text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains(r#""stop_reason":"done""#), "{}", lines[0]);
+        assert!(
+            lines[0].contains(r#""context_exhausted":true"#),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(r#""stop_reason":"assistant_stopped""#)
+                && lines[1].contains(r#""context_exhausted":true"#),
+            "{}",
+            lines[1]
+        );
+        // Absent, not `false`: `skip_serializing_if` is what keeps the ordinary event small.
+        assert!(!lines[2].contains("context_exhausted"), "{}", lines[2]);
+        assert!(!lines[3].contains("context_exhausted"), "{}", lines[3]);
+        // ...and the two exhausted rows differ, which is the regression under test.
+        assert_ne!(lines[0], lines[1]);
     }
 
     #[test]
@@ -432,6 +490,7 @@ mod tests {
         emitter.emit_lossy(&Event::TurnEnd {
             stop_reason: "done".to_string(),
             cost_usd: None,
+            context_exhausted: false,
         });
 
         assert!(

@@ -205,9 +205,18 @@ resume(session_id) -> session                           # reattach from SQLite s
   `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
   `policy_block {policy_id, reason}`, `approval_request {action, tier}`, `message
   {text}`, `compact {before, after}`, `heartbeat {ts, context_pct}`, `turn_end
-  {stop_reason, cost}`, `error {code, fatal}`. Superset-compatible with `claude -p
-  --output-format stream-json` where fields overlap; chela-specific events are additive
-  so the existing multi-agents parser degrades gracefully.
+  {stop_reason, cost, context_exhausted}`, `error {code, fatal}`. Superset-compatible with
+  `claude -p --output-format stream-json` where fields overlap; chela-specific events are
+  additive so the existing multi-agents parser degrades gracefully.
+  - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
+    `assistant_stopped`, `error`, or (v1) `interrupted`. `turn_end.context_exhausted` is a
+    separate boolean, omitted when false. The two are independent facts and one string could
+    only carry one of them — until chela#35 an exhausted turn reported
+    `stop_reason: "context_exhausted"` and the ending was discarded, so a grader could not
+    tell "hit the limit having claimed completion" from "hit the limit having given up".
+  - **This one is not additive.** `stop_reason` no longer takes the value
+    `"context_exhausted"`; a consumer that tested for that string reads the new field
+    instead. It is the only field in §7 whose existing values have narrowed.
 - **Exit/error codes:** 0 = clean, 1 = task failed (verify phase red), 2 = policy
   fail-closed block unresolved, 3 = provider auth failure, 4 = context exhausted after
   compact, 10 = internal error. Documented in the ARI spec file, versioned.

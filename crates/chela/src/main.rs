@@ -298,6 +298,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
                 cost_usd: Some(cost),
+                context_exhausted: summary.context_exhausted,
             });
             // Exit 0 must mean the stream was DELIVERED, not merely that the turn logically
             // succeeded. A consumer whose stdout hit ENOSPC received no turn_end, and
@@ -339,16 +340,18 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 /// completed-versus-abandoned conflation this whole milestone is about, arriving on the wire
 /// as a false claim — and M4 grades runs from exactly this field.
 ///
-/// Exhaustion keeps precedence, unchanged from M2: it makes the run untrustworthy whatever the
-/// agent claimed. THAT IS LOSSY ON PURPOSE — both endings arrive as `"context_exhausted"`, so
-/// the `TurnEnd` fact is dropped in that case. Accepted for v0: a consumer seeing
-/// `context_exhausted` already knows a limit was hit, so this loses detail rather than
-/// asserting something false, which is what separates it from the `"done"`-for-everything
-/// version it replaced. Options and sizing in chela#35.
+/// Exhaustion no longer takes precedence here, and no longer needs to (chela#35). It used to:
+/// both endings arrived as `"context_exhausted"` and the `TurnEnd` fact was dropped, which was
+/// lossy on purpose because one string could carry only one of the two facts. It now travels
+/// as `turn_end.context_exhausted`, so this field answers one question — how did the turn end —
+/// and answers it in every case.
+///
+/// WIRE CHANGE, stated because it is not additive: an exhausted turn now reports `"done"` or
+/// `"assistant_stopped"` where it previously reported `"context_exhausted"`. A consumer that
+/// tested `stop_reason == "context_exhausted"` must read the new field instead. Nothing is
+/// lost — the urgency the old precedence protected is still on the wire, and now beside the
+/// ending rather than on top of it.
 fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
-    if summary.context_exhausted {
-        return "context_exhausted";
-    }
     match summary.ended {
         TurnEnd::Done => "done",
         TurnEnd::AssistantStopped => "assistant_stopped",
@@ -368,6 +371,10 @@ fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str
     emitter.emit_lossy(&Event::TurnEnd {
         stop_reason: "error".to_string(),
         cost_usd: None,
+        // A run that failed before producing a TurnSummary has no exhaustion measurement.
+        // Reporting false asserts "we checked and the context was fine"; it did not get that
+        // far. The field is omitted from the wire either way, which is the honest shape here.
+        context_exhausted: false,
     });
     // If the error itself could not be delivered, the caller learns nothing from the exit
     // code we intended — so an undeliverable stream outranks the logical failure.
@@ -427,11 +434,29 @@ mod tests {
     }
 
     #[test]
-    fn exhaustion_outranks_both_endings() {
-        // Deliberate: an exhausted run is untrustworthy whatever the agent claimed, and
-        // `TurnSummary` still carries `ended` for a caller that needs the other fact.
+    fn the_ending_survives_exhaustion() {
+        // The inversion of the test this replaces (chela#35). Exhaustion used to overwrite
+        // both endings with "context_exhausted", so these two rows were one string on the
+        // wire; the fact now travels as `turn_end.context_exhausted` instead of on top of
+        // this field, and `stop_reason` answers exactly one question in every case.
+        assert_eq!(stop_reason_for(&summary(TurnEnd::Done, true)), "done");
+        assert_eq!(
+            stop_reason_for(&summary(TurnEnd::AssistantStopped, true)),
+            "assistant_stopped"
+        );
+    }
+
+    #[test]
+    fn stop_reason_ignores_exhaustion_entirely() {
+        // Stronger than the pair above and the reason both exist: exhaustion must not change
+        // this field for ANY ending, which is a claim about the whole cross-product rather
+        // than about two rows of it. A precedence rule reintroduced for one variant would
+        // slip past a two-case test.
         for ended in [TurnEnd::Done, TurnEnd::AssistantStopped] {
-            assert_eq!(stop_reason_for(&summary(ended, true)), "context_exhausted");
+            assert_eq!(
+                stop_reason_for(&summary(ended, true)),
+                stop_reason_for(&summary(ended, false)),
+            );
         }
     }
 

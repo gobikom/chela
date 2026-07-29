@@ -44,7 +44,7 @@ SCHEMA = {
     "tool_result": ({"id", "output", "is_error"}, set()),
     "message": ({"text"}, set()),
     "heartbeat": ({"ts"}, {"context_pct"}),
-    "turn_end": ({"stop_reason"}, {"cost_usd"}),
+    "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted"}),
     "error": ({"code", "fatal", "message"}, set()),
 }
 
@@ -54,7 +54,7 @@ TYPES = {
     "tool_result": {"id": str, "output": str, "is_error": bool},
     "message": {"text": str},
     "heartbeat": {"ts": int, "context_pct": int},
-    "turn_end": {"stop_reason": str, "cost_usd": (int, float)},
+    "turn_end": {"stop_reason": str, "cost_usd": (int, float), "context_exhausted": bool},
     "error": {"code": str, "fatal": bool, "message": str},
 }
 
