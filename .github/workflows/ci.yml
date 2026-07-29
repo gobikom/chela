@@ -17,7 +17,17 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A backstop, not a performance target. Per-test defences only cover the failure modes
+    # someone anticipated; a job-level bound covers the ones nobody did, which is the whole
+    # point (chela#36 — during PR #29 a harness bug made a mutation run hang instead of going
+    # red, and it burned seven minutes before a manual kill).
+    #
+    # Measured end-to-end on an 8-core host with a cold target dir: cargo check 19s, cargo
+    # test 26s, all gate self-tests ~65s — about two minutes. ubuntu-latest is 4 vCPU and
+    # slower, and there is no cache action here, so every run compiles from scratch. Ten
+    # minutes leaves roughly a 3x margin over the measured time. If a legitimate run ever
+    # approaches this, the answer is a cache step, not a bigger number.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
@@ -86,7 +96,9 @@ jobs:
   bench-separation:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # No compilation in this job — a git diff and a bash self-test, both a few seconds. Five
+    # minutes is already an order of magnitude of headroom.
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
