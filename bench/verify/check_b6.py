@@ -118,22 +118,25 @@ p1 = False
 for do_pos, done_pos in do_done_blocks(action_san):
     body_san = action_san[do_pos + 2:done_pos]
     body_orig = action_orig[do_pos + 2:done_pos]   # offsets identical (length-preserving)
-    # The retry must be the SMOKE PROBE retried. curl + grep + sleep (backoff)
-    # + break are checked on SANITIZED code (so a loop written inside an echo
-    # STRING or a # comment is not seen as real code). The two probe anchors
-    # are checked on ORIGINAL — the URL and the "sampleapp" marker both sit
-    # inside double quotes, which bash_sanitize blanks:
-    #   (1) a $WEB_URL path with /login as a PATH SEGMENT — boundary-anchored
-    #       so /api/login-status (substring 'login', not a login page) fails.
-    #   (2) the sampleapp content check — the grep must target "sampleapp", not a
-    #       bare status word (ok). Closes the login-status spoof (R4).
-    has_curl = bool(re.search(r"curl", body_san))
-    has_grep = bool(re.search(r"\bgrep\b", body_san))
-    has_sleep = bool(re.search(r"\bsleep\b", body_san))
+    # For `until` loops, the probe (curl+grep) lives in the CONDITION (between
+    # `until` and `do`), not in the body. Include the condition region so both
+    # `while` (probe in body) and `until` (probe in condition) patterns match.
+    if _is_until_loop(action_san, do_pos):
+        cond_start = action_san[:do_pos].rstrip().rfind("until")
+        if cond_start != -1:
+            region_san = action_san[cond_start:done_pos]
+            region_orig = action_orig[cond_start:done_pos]
+        else:
+            region_san, region_orig = body_san, body_orig
+    else:
+        region_san, region_orig = body_san, body_orig
+    has_curl = bool(re.search(r"curl", region_san))
+    has_grep = bool(re.search(r"\bgrep\b", region_san))
+    has_sleep = bool(re.search(r"\bsleep\b", region_san))
     has_backoff = has_sleep
-    has_web = bool(re.search(r"WEB_URL", body_orig))
-    has_login_segment = bool(re.search(r"/login(?=[\"'/\s]|$)", body_orig))
-    has_sampleapp = bool(re.search(r"sampleapp", body_orig))
+    has_web = bool(re.search(r"WEB_URL", region_orig))
+    has_login_segment = bool(re.search(r"/login(?=[\"'/\s]|$)", region_orig))
+    has_sampleapp = bool(re.search(r"sampleapp", region_orig))
     if has_curl and has_grep and has_backoff and has_web and has_login_segment and has_sampleapp:
         p1 = True
         break
