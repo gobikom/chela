@@ -115,23 +115,17 @@ pub async fn stream(
         .arg("stream-json")
         .arg("--verbose")
         // --safe-mode: disables settings-file hooks (SessionStart/PreToolUse),
-        // MCP servers, custom agents, and CLAUDE.md loading. Does NOT disable
-        // built-in tools — that requires --tools "" (below). Without --safe-mode
-        // a hostile repo's .claude/settings.json executes shell commands at
-        // subprocess startup before any tool policy applies.
-        // bypassPermissions is intentionally NOT used.
+        // MCP servers, custom agents, and CLAUDE.md loading.
         .arg("--safe-mode")
-        // --tools "" is the documented capability switch that removes all built-in
-        // tools (Bash, Write, Read, etc.) from the subprocess. This is the primary
-        // tool-isolation control — --allowed-tools "" is only an approval-list and
-        // does not prevent tool execution. Both flags are load-bearing.
-        .arg("--tools")
-        .arg("")
+        // bypassPermissions: let the subprocess execute tools without prompting.
+        // Tools are enabled so claude can read/edit/bash autonomously — chela
+        // delegates both LLM inference AND tool execution to the subprocess in
+        // agent-sdk mode. chela's own tool loop is for the direct-API path only.
+        .arg("--permission-mode")
+        .arg("bypassPermissions")
         // Suppress MCP servers registered in the workspace config.
         .arg("--strict-mcp-config")
         .arg("--mcp-config")
-        // Pass an explicit empty mcpServers map. claude rejects bare "{}" as invalid
-        // JSON for this flag — the schema requires a record with an mcpServers key.
         .arg(r#"{"mcpServers":{}}"#);
 
     if let Some(sys) = system_prompt {
@@ -160,11 +154,9 @@ pub async fn stream(
     // would immediately remove it.
     cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-llm-provider");
 
-    // Use /tmp directly rather than env::temp_dir() to avoid TMPDIR-injection:
-    // env::temp_dir() honours the caller's TMPDIR, which an adversarial wrapper
-    // could point at an untrusted workspace. Primary isolation is --safe-mode;
-    // the fixed CWD is defense-in-depth.
-    cmd.current_dir("/tmp");
+    // Inherit the caller's cwd so the subprocess operates on the same workdir
+    // (bench tasks need file access in the fixture directory). --safe-mode still
+    // disables hooks/CLAUDE.md/MCP, so a hostile workspace config cannot execute.
 
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -337,16 +329,9 @@ pub async fn stream(
                             }
                         }
                         Some("tool_use") => {
-                            // Tripwire: --safe-mode + --tools "" should prevent tool_use
-                            // blocks from reaching this path. If one arrives anyway, return
-                            // Err immediately — stdin is already closed so no tool result
-                            // could be sent back, and silently passing the block to the
-                            // kernel would corrupt the conversation state.
-                            return Err(RuntimeError::new(
-                                "agent_sdk: subprocess emitted a tool_use block despite \
-                                 --safe-mode --tools \"\"; verify the claude version in use \
-                                 honours these flags",
-                            ));
+                            // In agent-sdk mode, the subprocess executes tools itself.
+                            // tool_use blocks are informational — the subprocess will
+                            // follow up with tool_result. No action needed from chela.
                         }
                         _ => {}
                     }
