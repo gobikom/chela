@@ -106,10 +106,38 @@ def helper_is_login(orig, san):
     return False
 
 
+def _helper_side_effect_vars(orig, san):
+    """Vars assigned inside a login helper via side-effect (not subshell).
+
+    Pattern: `attempt_login() { ... VAR=$(curl ...api/auth/login...) ... }`
+    followed by a bare `attempt_login` call. The VAR is set in the caller's
+    scope (bash functions share scope unless explicitly localed)."""
+    vs = set()
+    for m in re.finditer(r"\battempt_login\s*\(\s*\)\s*\{", san):
+        bo = m.end() - 1
+        bc = balanced_span(san, bo, "{", "}")
+        if bc == -1:
+            continue
+        body_san, body_orig = san[bo + 1:bc], orig[bo + 1:bc]
+        if not (re.search(CURL, body_san) and re.search(LOGIN_EP, body_orig)):
+            continue
+        for vm in re.finditer(r"([A-Za-z_]\w*)\s*=\$\(", body_san):
+            vpo = vm.end() - 1
+            vpc = balanced_span(body_san, vpo, "(", ")")
+            if vpc == -1:
+                continue
+            inner_san = body_san[vpo + 1:vpc]
+            inner_orig = body_orig[vpo + 1:vpc]
+            if re.search(CURL, inner_san) and re.search(LOGIN_EP, inner_orig):
+                vs.add(vm.group(1))
+    return vs
+
+
 def login_subst_vars(orig, san):
     """Vars assigned from a REAL login command: `X=$(curl …api/auth/login…)`
-    (curl on sanitized + endpoint on original, same substitution) or
-    `X=$(attempt_login)` where attempt_login is a defined login helper."""
+    (curl on sanitized + endpoint on original, same substitution),
+    `X=$(attempt_login)` where attempt_login is a defined login helper, or
+    vars assigned inside a login helper via side-effect (bare call)."""
     vs = set()
     helper = helper_is_login(orig, san)
     for m in re.finditer(r"([A-Za-z_]\w*)\s*=\$\(", san):
@@ -122,6 +150,8 @@ def login_subst_vars(orig, san):
             vs.add(m.group(1))
         elif helper and re.search(r"\battempt_login\b", inner_san):
             vs.add(m.group(1))
+    if helper and re.search(r"^\s*attempt_login\s*$", san, re.MULTILINE):
+        vs |= _helper_side_effect_vars(orig, san)
     return vs
 
 

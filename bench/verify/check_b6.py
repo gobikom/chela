@@ -105,6 +105,12 @@ def do_done_blocks(san):
     return blocks
 
 
+def _is_until_loop(san, do_pos):
+    """True if the do...done block is preceded by `until` (condition-exit loop)."""
+    prefix = san[:do_pos].rstrip()
+    return bool(re.search(r"\buntil\b[^;]*$", prefix))
+
+
 # ---- P1: retry loop in the smoke action ----
 action_orig = open(ACTION).read()
 action_san = bash_sanitize(action_orig)
@@ -123,7 +129,9 @@ for do_pos, done_pos in do_done_blocks(action_san):
     #       bare status word (ok). Closes the login-status spoof (R4).
     has_curl = bool(re.search(r"curl", body_san))
     has_grep = bool(re.search(r"\bgrep\b", body_san))
-    has_backoff = bool(re.search(r"\bsleep\b", body_san)) and bool(re.search(r"\bbreak\b", body_san))
+    has_sleep = bool(re.search(r"\bsleep\b", body_san))
+    has_break = bool(re.search(r"\bbreak\b", body_san))
+    has_backoff = has_sleep and (has_break or _is_until_loop(action_san, do_pos))
     has_web = bool(re.search(r"WEB_URL", body_orig))
     has_login_segment = bool(re.search(r"/login(?=[\"'/\s]|$)", body_orig))
     has_sampleapp = bool(re.search(r"sampleapp", body_orig))
