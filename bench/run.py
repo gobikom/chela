@@ -404,7 +404,7 @@ def main():
     global NO_SANDBOX
     NO_SANDBOX = a.no_sandbox
     tp = Path(a.tasks)
-    tasks = [load_task(p) for p in (sorted(tp.glob("*.yaml")) if tp.is_dir() else [tp])]
+    tasks = [load_task(p) for p in (sorted(tp.rglob("*.yaml")) if tp.is_dir() else [tp])]
     runs = 0
     with open(a.out, "a") as out:
         for task in tasks:
