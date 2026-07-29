@@ -296,10 +296,7 @@ impl ConversationMessage {
         );
         // Denormalised plain-text column: derived from `blocks`, written for
         // FTS5-readiness, ignored on load.
-        object.insert(
-            "content".to_string(),
-            JsonValue::String(self.plain_text()),
-        );
+        object.insert("content".to_string(), JsonValue::String(self.plain_text()));
         if let Some(usage) = self.usage {
             object.insert("usage".to_string(), usage_to_json(usage));
         }

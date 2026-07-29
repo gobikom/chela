@@ -47,7 +47,6 @@ pub struct StructuredPatchHunk {
     pub lines: Vec<String>,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EditFileOutput {
     #[serde(rename = "filePath")]
@@ -67,7 +66,6 @@ pub struct EditFileOutput {
     #[serde(rename = "gitDiff")]
     pub git_diff: Option<serde_json::Value>,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrepSearchInput {
@@ -138,7 +136,6 @@ pub fn read_file(
     })
 }
 
-
 pub fn edit_file(
     path: &str,
     old_string: &str,
@@ -183,7 +180,6 @@ pub fn edit_file(
         git_diff: None,
     })
 }
-
 
 pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     // An explicit path is confined by `normalize_path`; the default is the workspace root
@@ -426,7 +422,10 @@ fn open_confined(path: &str) -> io::Result<(File, PathBuf)> {
 /// Same guarantee as [`open_confined`], for a read-write handle.
 fn open_confined_for_write(path: &str) -> io::Result<(File, PathBuf)> {
     let checked = normalize_path(path)?;
-    let file = fs::OpenOptions::new().read(true).write(true).open(&checked)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&checked)?;
     verify_handle_matches_path(&file, &checked)?;
     Ok((file, checked))
 }
@@ -500,7 +499,6 @@ fn confine_to_workspace(canonical: &Path, root: &Path) -> io::Result<PathBuf> {
         ),
     ))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -649,8 +647,8 @@ mod tests {
             // A sibling sharing a name prefix must not pass a naive string check.
             "/workspace-evil/secrets",
         ] {
-            let error = confine_to_workspace(Path::new(outside), root)
-                .expect_err("must reject {outside}");
+            let error =
+                confine_to_workspace(Path::new(outside), root).expect_err("must reject {outside}");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains("escapes the workspace"));
         }
@@ -721,8 +719,13 @@ mod tests {
             let target = outside.join("victim.txt");
             std::fs::write(&target, "original").expect("seed outside file");
 
-            let edit_error = edit_file(target.to_string_lossy().as_ref(), "original", "tampered", false)
-                .expect_err("editing outside the workspace must be refused");
+            let edit_error = edit_file(
+                target.to_string_lossy().as_ref(),
+                "original",
+                "tampered",
+                false,
+            )
+            .expect_err("editing outside the workspace must be refused");
             assert_eq!(edit_error.kind(), std::io::ErrorKind::PermissionDenied);
             assert_eq!(
                 std::fs::read_to_string(&target).expect("read back"),
@@ -864,8 +867,8 @@ mod tests {
 
             // Absolute, but inside the root — must also be allowed.
             let absolute = root.join("deep/nested/ok.txt");
-            let output =
-                read_file(absolute.to_string_lossy().as_ref(), None, None).expect("absolute inside");
+            let output = read_file(absolute.to_string_lossy().as_ref(), None, None)
+                .expect("absolute inside");
             assert_eq!(output.file.content, "fine");
         });
     }

@@ -158,11 +158,7 @@ impl Cli {
             return Err("-p/--prompt must not be empty".to_string());
         }
 
-        Ok(Self::OneShot(OneShotOptions {
-            prompt,
-            model,
-            cwd,
-        }))
+        Ok(Self::OneShot(OneShotOptions { prompt, model, cwd }))
     }
 }
 
@@ -461,7 +457,12 @@ mod tests {
     #[test]
     fn parses_model_and_cwd() {
         let parsed = Cli::parse(&args(&[
-            "--prompt", "task", "--model", "claude-opus-5", "--cwd", "/tmp/work",
+            "--prompt",
+            "task",
+            "--model",
+            "claude-opus-5",
+            "--cwd",
+            "/tmp/work",
         ]))
         .expect("parse");
         assert_eq!(

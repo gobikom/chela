@@ -4,8 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chela_kernel::OAuthConfig;
 
 use crate::oauth::{
-    load_oauth_credentials, save_oauth_credentials, OAuthRefreshRequest,
-    OAuthTokenExchangeRequest,
+    load_oauth_credentials, save_oauth_credentials, OAuthRefreshRequest, OAuthTokenExchangeRequest,
 };
 use serde::Deserialize;
 
@@ -860,10 +859,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         let error = result.expect_err("a stalled response must be an error, not a hang");
-        assert!(
-            error.is_timeout(),
-            "expected a timeout, got: {error}"
-        );
+        assert!(error.is_timeout(), "expected a timeout, got: {error}");
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "the request was not bounded: {elapsed:?}"
@@ -930,7 +926,10 @@ mod tests {
         let rendered = format!("{token_set:?}");
         assert!(!rendered.contains(SECRET), "token leaked: {rendered}");
         assert!(rendered.contains("REDACTED"), "{rendered}");
-        assert!(rendered.contains('7'), "non-secret context lost: {rendered}");
+        assert!(
+            rendered.contains('7'),
+            "non-secret context lost: {rendered}"
+        );
     }
 
     #[test]

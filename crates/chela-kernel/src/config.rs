@@ -128,11 +128,12 @@ impl ChelaConfig {
         match std::fs::read_to_string(&path) {
             Ok(contents) if contents.trim().is_empty() => {}
             Ok(contents) => {
-                let value =
-                    serde_json::from_str::<Value>(&contents).map_err(|error| ConfigError::Parse {
+                let value = serde_json::from_str::<Value>(&contents).map_err(|error| {
+                    ConfigError::Parse {
                         path: path.clone(),
                         message: error.to_string(),
-                    })?;
+                    }
+                })?;
                 config.apply_file(&value, &path)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -158,8 +159,10 @@ impl ChelaConfig {
                 .to_string();
         }
         if let Some(max_iterations) = object.get("max_iterations") {
-            self.loop_config.max_iterations =
-                positive_usize(json_u64(max_iterations, "max_iterations")?, "max_iterations")?;
+            self.loop_config.max_iterations = positive_usize(
+                json_u64(max_iterations, "max_iterations")?,
+                "max_iterations",
+            )?;
         }
         if let Some(max_output_tokens) = object.get("max_output_tokens") {
             self.loop_config.max_output_tokens = positive_u32(
@@ -389,7 +392,12 @@ mod tests {
     /// Holds the crate env lock for the duration — these vars are process-global.
     fn with_env<T>(vars: &[(&str, Option<&str>)], body: impl FnOnce() -> T) -> T {
         let _guard = crate::test_env_lock();
-        let managed = [CHELA_HOME_ENV, MODEL_ENV, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV];
+        let managed = [
+            CHELA_HOME_ENV,
+            MODEL_ENV,
+            MAX_ITERATIONS_ENV,
+            MAX_OUTPUT_TOKENS_ENV,
+        ];
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
             .map(|key| (*key, std::env::var(key).ok()))
@@ -549,7 +557,9 @@ mod tests {
     fn apply_env_rejects_non_numeric_bounds() {
         let error = with_env(&[(MAX_ITERATIONS_ENV, Some("lots"))], || {
             let mut config = ChelaConfig::defaults_in(nowhere());
-            config.apply_env().expect_err("non-numeric must be rejected")
+            config
+                .apply_env()
+                .expect_err("non-numeric must be rejected")
         });
         assert!(error.to_string().contains("positive integer"), "{error}");
     }
@@ -574,9 +584,10 @@ mod tests {
     #[test]
     fn load_falls_back_to_defaults_when_config_file_is_missing() {
         let home = temp_home("missing");
-        let config = with_env(&[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))], || {
-            ChelaConfig::load().expect("a missing config file is not an error")
-        });
+        let config = with_env(
+            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            || ChelaConfig::load().expect("a missing config file is not an error"),
+        );
 
         assert_eq!(config.home(), &home);
         assert_eq!(config.model(), DEFAULT_MODEL);
@@ -589,9 +600,10 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home dir");
         std::fs::write(home.join("config.json"), "{ not json").expect("seed config");
 
-        let error = with_env(&[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))], || {
-            ChelaConfig::load().expect_err("malformed config must not be ignored")
-        });
+        let error = with_env(
+            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            || ChelaConfig::load().expect_err("malformed config must not be ignored"),
+        );
 
         assert!(
             matches!(error, ConfigError::Parse { .. }),
@@ -606,9 +618,10 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home dir");
         std::fs::write(home.join("config.json"), "   \n").expect("seed config");
 
-        let config = with_env(&[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))], || {
-            ChelaConfig::load().expect("empty config file is not an error")
-        });
+        let config = with_env(
+            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            || ChelaConfig::load().expect("empty config file is not an error"),
+        );
 
         assert_eq!(config.model(), DEFAULT_MODEL);
         std::fs::remove_dir_all(home).expect("cleanup");

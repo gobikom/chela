@@ -51,6 +51,12 @@ jobs:
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
         run: ci/test-claim-drift.sh
+      # Before cargo check, because a formatting failure is the cheapest one to report and
+      # needs no build. The tree was swept fmt-clean in the same PR that added this step:
+      # a gate without a sweep fails on its first run, and a sweep without a gate drifts
+      # back within weeks (chela#30).
+      - name: cargo fmt
+        run: cargo fmt --all --check
       - name: cargo check
         run: cargo check --workspace --all-targets
       - name: cargo test

@@ -47,9 +47,9 @@ use chela_kernel::OAuthConfig;
 use crate::anthropic::{anthropic_oauth_config, DEFAULT_OAUTH_CALLBACK_PORT};
 use crate::client::{AnthropicClient, AuthSource};
 use crate::oauth::{
-    generate_pkce_pair, generate_state, loopback_redirect_uri,
-    parse_oauth_callback_request_target, save_oauth_credentials, OAuthAuthorizationRequest,
-    OAuthCallbackParams, OAuthTokenExchangeRequest, OAuthTokenSet,
+    generate_pkce_pair, generate_state, loopback_redirect_uri, parse_oauth_callback_request_target,
+    save_oauth_credentials, OAuthAuthorizationRequest, OAuthCallbackParams,
+    OAuthTokenExchangeRequest, OAuthTokenSet,
 };
 use crate::read_base_url;
 
@@ -150,7 +150,9 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
     eprintln!("chela: listening for the OAuth redirect on {redirect_uri}");
     if let Err(error) = open_browser(&authorize_url) {
         eprintln!("chela: could not open a browser automatically ({error})");
-        eprintln!("chela: open this URL manually — it contains a one-time secret, do not share it:");
+        eprintln!(
+            "chela: open this URL manually — it contains a one-time secret, do not share it:"
+        );
         eprintln!("{authorize_url}");
     }
 
@@ -216,7 +218,9 @@ fn accept_any(listeners: &[TcpListener]) -> io::Result<(TcpStream, std::net::Soc
     for listener in listeners {
         match listener.accept() {
             Ok(accepted) => return Ok(accepted),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => last_would_block = Some(error),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                last_would_block = Some(error)
+            }
             Err(error) => return Err(error),
         }
     }
@@ -482,11 +486,11 @@ mod tests {
         authorize_host, constant_time_eq, sanitize_for_terminal, wait_for_verified_callback,
         wait_for_verified_callback_until, LoginError, CALLBACK_TIMEOUT,
     };
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
 
     const STATE: &str = "expected-state-value";
 
@@ -513,7 +517,8 @@ mod tests {
             send_callback(port, &format!("/callback?code=abc123&state={STATE}"));
         });
 
-        let callback = wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+        let callback =
+            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
         sender.join().expect("sender");
 
         assert_eq!(callback.code.as_deref(), Some("abc123"));
@@ -527,11 +532,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             send_callback(
                 port,
-                &format!("/callback?error=access_denied&error_description=user%20declined&state={STATE}"),
+                &format!(
+                    "/callback?error=access_denied&error_description=user%20declined&state={STATE}"
+                ),
             );
         });
 
-        let callback = wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+        let callback =
+            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
         sender.join().expect("sender");
 
         assert_eq!(callback.error.as_deref(), Some("access_denied"));
@@ -555,7 +563,8 @@ mod tests {
             send_callback(port, &format!("/callback?code=real-code&state={STATE}"));
         });
 
-        let callback = wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+        let callback =
+            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
         sender.join().expect("sender");
 
         assert_eq!(
@@ -576,7 +585,8 @@ mod tests {
             send_callback(port, &format!("/callback?code=real-code&state={STATE}"));
         });
 
-        let callback = wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+        let callback =
+            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
         sender.join().expect("sender");
         assert_eq!(callback.code.as_deref(), Some("real-code"));
     }
@@ -593,8 +603,14 @@ mod tests {
         assert!(!safe.contains('\u{1b}'), "escape survived: {safe:?}");
         assert!(!safe.contains('\n'), "newline survived: {safe:?}");
         assert!(!safe.contains('\r'), "carriage return survived: {safe:?}");
-        assert!(safe.contains("FAKE PROMPT"), "readable text should survive: {safe:?}");
-        assert!(safe.contains("\\x1b"), "the escape should be shown, not dropped: {safe:?}");
+        assert!(
+            safe.contains("FAKE PROMPT"),
+            "readable text should survive: {safe:?}"
+        );
+        assert!(
+            safe.contains("\\x1b"),
+            "the escape should be shown, not dropped: {safe:?}"
+        );
     }
 
     #[test]
@@ -602,7 +618,11 @@ mod tests {
         // A megabyte of padding must not scroll the real message off the screen.
         let padded = "A".repeat(10_000);
         let safe = sanitize_for_terminal(&padded);
-        assert!(safe.chars().count() < 300, "not bounded: {} chars", safe.chars().count());
+        assert!(
+            safe.chars().count() < 300,
+            "not bounded: {} chars",
+            safe.chars().count()
+        );
         assert!(safe.ends_with("(truncated)"), "{safe}");
     }
 
@@ -623,7 +643,9 @@ mod tests {
     fn only_the_host_is_logged_not_the_authorize_query() {
         // The authorize URL carries `state` and `code_challenge`; logging it put both into
         // whatever captures stderr.
-        let host = authorize_host("https://platform.claude.com/oauth/authorize?state=SECRET&code_challenge=ALSO");
+        let host = authorize_host(
+            "https://platform.claude.com/oauth/authorize?state=SECRET&code_challenge=ALSO",
+        );
         assert_eq!(host, "platform.claude.com");
         assert!(!host.contains("SECRET"));
         assert!(!host.contains("code_challenge"));
@@ -631,7 +653,10 @@ mod tests {
 
     #[test]
     fn authorize_host_degrades_without_panicking() {
-        assert_eq!(authorize_host("platform.claude.com/x"), "platform.claude.com");
+        assert_eq!(
+            authorize_host("platform.claude.com/x"),
+            "platform.claude.com"
+        );
         assert_eq!(authorize_host(""), "the authorization server");
     }
 
@@ -666,7 +691,10 @@ mod tests {
     #[test]
     fn listener_is_non_blocking_so_the_deadline_can_be_enforced() {
         let (listener, _port) = listener();
-        assert!(CALLBACK_TIMEOUT.as_secs() > 0, "a zero timeout would busy-loop");
+        assert!(
+            CALLBACK_TIMEOUT.as_secs() > 0,
+            "a zero timeout would busy-loop"
+        );
         match listener.accept() {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             other => panic!("listener is not non-blocking: {other:?}"),
@@ -739,8 +767,9 @@ mod tests {
             let port = listener.local_addr().expect("addr").port();
 
             let sender = std::thread::spawn(move || {
-                let mut stream = std::net::TcpStream::connect((addr.trim_matches(['[', ']']), port))
-                    .expect("connect");
+                let mut stream =
+                    std::net::TcpStream::connect((addr.trim_matches(['[', ']']), port))
+                        .expect("connect");
                 stream
                     .write_all(b"GET /callback?code=c&state=the-state HTTP/1.1\r\n\r\n")
                     .expect("write");
@@ -820,7 +849,10 @@ mod tests {
         }
 
         match outcome {
-            Ok(timed_out) => assert!(timed_out, "the wait ended under flood, but not with TimedOut"),
+            Ok(timed_out) => assert!(
+                timed_out,
+                "the wait ended under flood, but not with TimedOut"
+            ),
             Err(_) => panic!(
                 "TimedOut is unreachable under a connection flood — the wait did not return \
                  within 15s of a 3s deadline (waited {elapsed:?})"
@@ -846,9 +878,7 @@ mod tests {
         let sender = std::thread::spawn(move || {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
             stream
-                .write_all(
-                    b"GET /callback?code=the-code&state=the-expected-state HTTP/1.1\r\n\r\n",
-                )
+                .write_all(b"GET /callback?code=the-code&state=the-expected-state HTTP/1.1\r\n\r\n")
                 .expect("write");
         });
 

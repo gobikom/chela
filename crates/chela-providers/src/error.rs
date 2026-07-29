@@ -178,7 +178,10 @@ mod tests {
         let displayed = error.to_string();
         let debugged = format!("{error:?}");
 
-        assert!(!displayed.contains(SECRET), "leaked via Display: {displayed}");
+        assert!(
+            !displayed.contains(SECRET),
+            "leaked via Display: {displayed}"
+        );
         assert!(!debugged.contains(SECRET), "leaked via Debug: {debugged}");
         assert!(displayed.contains("value withheld"), "{displayed}");
         assert!(matches!(

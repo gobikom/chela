@@ -461,7 +461,10 @@ mod tests {
             ts: 1,
             context_pct: None,
         });
-        assert!(emitter.delivery_failed(), "failure must be visible through the original");
+        assert!(
+            emitter.delivery_failed(),
+            "failure must be visible through the original"
+        );
     }
 
     #[test]
@@ -493,10 +496,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         // Dropping must not block for the interval.
-        assert!(
-            elapsed < HEARTBEAT_INTERVAL,
-            "drop blocked for {elapsed:?}"
-        );
+        assert!(elapsed < HEARTBEAT_INTERVAL, "drop blocked for {elapsed:?}");
         // No heartbeat is due yet, so the stream must be empty rather than carry an
         // immediate beat that would misreport the cadence.
         assert_eq!(recorder.text(), "");

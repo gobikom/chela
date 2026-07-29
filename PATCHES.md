@@ -1599,3 +1599,38 @@ silent-skip probe to `scripts/.gate-deps-probe.sh` — inside the working tree �
 the way out, leaving a stray executable behind on any early exit, where the two harnesses that
 now enumerate `scripts/` recursively would report it as an unwired gate. It writes to a temp
 directory instead. Nothing about the probe needed to live in the repository.
+
+## fmt sweep + fmt gate (2026-07-29)
+
+`cargo fmt --all` across the tree, and a `cargo fmt --all --check` step added before
+`cargo check`. Both in one commit because each alone is unstable: a gate without a sweep fails
+on its first run, a sweep without a gate drifts back (chela#30).
+
+Twelve `.rs` files, formatting only — import reordering, line wrapping, and brace-wrapping a
+match-arm body. Verified the way the issue asks for: re-run `cargo fmt --all` and confirm an
+empty diff, rather than by reading the files. `cargo test --workspace` reports 203 passed
+before and after, the same count.
+
+**The pinned LOC numbers moved, and were re-pinned in the same commit.** This is the workflow
+`ci/test-loc-gate.sh` documents at its whole-tree invariant, not an exception to it — but the
+direction is worth stating, because "test LOC went up by 55" is the shape of the laundering
+this baseline exists to catch:
+
+| crate | test LOC | production |
+|---|---|---|
+| chela-kernel | 959 → 973 | 1233 → 1237 |
+| chela-providers | 1628 → 1657 | 2531 → 2534 |
+| chela-tools | 618 → 625 | 1519 → 1520 |
+| chela | 123 → 128 | 366 → 362 |
+| chela-context | unchanged | 1046 → 1043 |
+| **total** | **3853 → 3908** | **6924 → 6925** |
+
+Production total moved by one line. The +55 is rustfmt breaking long lines inside `#[cfg(test)]`
+blocks — `login.rs` alone accounts for most of it, where a `format!` argument and a `let`
+binding each wrapped onto a second and third line. No code moved into or out of a test module,
+which is the thing the baseline is watching for.
+
+Fixture 27 in `ci/test-loc-gate.sh` moved with it: its synthetic tree has 203 test LOC in
+`chela`, so re-pinning that baseline from 123 to 128 changes the asserted delta from +80 to +75.
+The number is asserted exactly, on purpose — a substring match there once passed against a
+hardcoded +1.

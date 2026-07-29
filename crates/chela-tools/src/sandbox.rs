@@ -49,7 +49,6 @@ pub struct SandboxRequest {
     pub allowed_mounts: Vec<String>,
 }
 
-
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SandboxStatus {
@@ -66,7 +65,6 @@ pub struct SandboxStatus {
     pub allowed_mounts: Vec<String>,
     pub fallback_reason: Option<String>,
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxSandboxCommand {
@@ -97,9 +95,6 @@ impl SandboxConfig {
         }
     }
 }
-
-
-
 
 #[must_use]
 pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) -> SandboxStatus {
@@ -226,7 +221,6 @@ fn command_exists(command: &str) -> bool {
 mod tests {
     use super::{build_linux_sandbox_command, FilesystemIsolationMode, SandboxConfig};
     use std::path::Path;
-
 
     #[test]
     fn defaults_to_no_self_sandboxing() {

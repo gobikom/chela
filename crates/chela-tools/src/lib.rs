@@ -269,9 +269,7 @@ impl ToolExecutor for ChelaToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         if let Some(allowed) = &self.allowed_tools {
             if !allowed.contains(tool_name) {
-                return Err(ToolError::new(format!(
-                    "tool `{tool_name}` is not enabled"
-                )));
+                return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
             }
         }
         let value = serde_json::from_str(input)
@@ -656,7 +654,11 @@ mod tests {
     #[test]
     fn every_spec_has_an_object_schema_and_a_description() {
         for spec in chela_tool_specs() {
-            assert!(!spec.description.is_empty(), "{} lacks a description", spec.name);
+            assert!(
+                !spec.description.is_empty(),
+                "{} lacks a description",
+                spec.name
+            );
             assert_eq!(
                 spec.input_schema.get("type").and_then(|kind| kind.as_str()),
                 Some("object"),
@@ -705,9 +707,7 @@ mod tests {
         let mut executor =
             ChelaToolExecutor::new().with_allowed_tools(BTreeSet::from([DONE_TOOL.to_string()]));
 
-        assert!(executor
-            .execute(DONE_TOOL, r#"{"summary":"ok"}"#)
-            .is_ok());
+        assert!(executor.execute(DONE_TOOL, r#"{"summary":"ok"}"#).is_ok());
         let error = executor
             .execute("bash", r#"{"command":"echo hi"}"#)
             .expect_err("bash is not in the allow list");

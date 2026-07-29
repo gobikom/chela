@@ -220,7 +220,8 @@ where
                 ));
             }
 
-            self.observer.on_turn_start(u32::try_from(iterations).unwrap_or(u32::MAX));
+            self.observer
+                .on_turn_start(u32::try_from(iterations).unwrap_or(u32::MAX));
 
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),
@@ -564,7 +565,11 @@ mod tests {
             .iter()
             .map(|message| message.id)
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec![1, 2, 3, 4], "loop must push through Session::push");
+        assert_eq!(
+            ids,
+            vec![1, 2, 3, 4],
+            "loop must push through Session::push"
+        );
     }
 
     #[test]
