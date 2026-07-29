@@ -19,6 +19,7 @@ except ImportError:
     sys.exit("pyyaml is required: pip install pyyaml")
 
 STALL_TIMEOUT = 600
+STREAM_MAX_BYTES = 8 * 1024 * 1024  # cap stream accumulation to prevent OOM on verbose harnesses
 HARNESSES = {
     # Model pinning (design §8.1 same-model control): claude-code + thclaws both run
     # claude-sonnet-5 via claude-sub. codex CANNOT run Claude models — it is a
@@ -26,7 +27,7 @@ HARNESSES = {
     "claude-code": lambda prompt: ["claude", "-p", prompt, "--model", "claude-sonnet-5", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
     "codex":       lambda prompt: ["codex", "exec", "--full-auto", "--skip-git-repo-check", prompt],
     "thclaws":     lambda prompt: ["thclaws", "-p", prompt, "-m", "agent/claude-sonnet-5"],
-    "chela":       lambda prompt: ["chela", "-p", prompt],  # stub — not implemented in Phase 0
+    "chela":       lambda prompt: ["/home/openclaw/repos/agents/chela/target/release/chela", "-p", prompt, "--output-format", "stream-json", "--model", "claude-sonnet-5"],
     "dummy":       lambda prompt: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
 VERIFY_ALLOWLIST = {"cargo", "npm", "pnpm", "npx", "pytest", "python3", "vitest", "grep", "test", "diff"}
@@ -79,7 +80,9 @@ HARNESS_PROFILES = {
     "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
                     "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"],
                     "scope_exempt": [".thclaws/"]},
-    "chela":       {"rw": [], "ro": []},
+    "chela":       {"rw": [],
+                    "ro": ["~/.claude/.credentials.json",
+                           "~/repos/agents/chela/target/release/chela"]},
 }
 DEFAULT_PROFILE = {"rw": [], "ro": []}
 
@@ -237,10 +240,18 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                                 start_new_session=True)
         os.set_blocking(proc.stdout.fileno(), False)
         last_output = time.time()
+        stream_chunks = []
+        stream_total = 0
+        stream_truncated = False
         while proc.poll() is None:
             chunk = proc.stdout.read() or b""
             now = time.time()
             if chunk:
+                if stream_total < STREAM_MAX_BYTES:
+                    stream_chunks.append(chunk)
+                    stream_total += len(chunk)
+                else:
+                    stream_truncated = True
                 last_output = now
             if now - t0 > timeout:
                 os.killpg(proc.pid, signal.SIGKILL); timed_out = True; break
@@ -248,6 +259,20 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                 stalls += 1; os.killpg(proc.pid, signal.SIGKILL); break
             time.sleep(1)
         proc.wait()
+        # Drain bytes written during the last sleep interval before process exited.
+        # Keep non-blocking to avoid hanging if a background child (--no-sandbox) holds
+        # the write end open after the main process exits.
+        try:
+            remainder = proc.stdout.read() or b""
+            if remainder and stream_total < STREAM_MAX_BYTES:
+                stream_chunks.append(remainder)
+                stream_total += len(remainder)
+            elif remainder:
+                stream_truncated = True
+        except OSError as e:
+            import errno as _errno
+            if e.errno != _errno.EBADF:  # EBADF = pipe already closed, expected on clean exit
+                rec["stream_drain_error"] = f"{type(e).__name__}[{e.errno}]: {e}"
         rec["wall_secs"] = round(time.time() - t0, 1)
         # chela#5: preserve what the agent changed before the workdir is disposed
         diffs = []
@@ -262,6 +287,41 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             rec["edit_diff"] = "".join(diffs)[:20000]  # cap 20KB per record
         rec["timed_out"] = timed_out
         rec["stall_events"] = stalls
+        raw_stream = b"".join(stream_chunks)
+        event_counts = {}
+        heartbeat_ts = []
+        stream_parse_errors = 0
+        for line in raw_stream.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+                kind = ev.get("type")
+                if kind and isinstance(kind, str):
+                    kind = kind[:64]  # cap key length; prevent SUT-controlled key explosion
+                    if kind in event_counts or len(event_counts) < 100:  # allow existing keys past cap
+                        event_counts[kind] = event_counts.get(kind, 0) + 1
+                if kind == "heartbeat" and "ts" in ev:
+                    ts_val = ev["ts"]
+                    # bool is a subclass of int; range clamp rejects inf/nan floats and oversized ints
+                    # (math.isfinite raises OverflowError on ints outside float range; range check is exact)
+                    if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and 0 <= ts_val <= 4e9:
+                        heartbeat_ts.append(ts_val)
+            except (ValueError, AttributeError, TypeError, RecursionError):
+                stream_parse_errors += 1
+        if event_counts:
+            rec["stream_event_counts"] = event_counts
+        if stream_parse_errors:
+            rec["stream_parse_errors"] = stream_parse_errors
+        if len(heartbeat_ts) >= 2:
+            heartbeat_ts.sort()
+            max_gap = max(heartbeat_ts[i+1] - heartbeat_ts[i] for i in range(len(heartbeat_ts)-1))
+            rec["heartbeat_max_interval_s"] = max_gap
+        elif len(heartbeat_ts) == 1:
+            rec["heartbeat_max_interval_s"] = 0
+        if timed_out or stalls > 0 or stream_truncated:
+            rec["stream_data_complete"] = False
         allowed = task.get("allowed_edits")
         if allowed is not None and harness == "dummy":
             # dummy harness writes its own marker file; exempt it (dummy-only)
@@ -357,7 +417,12 @@ def main():
             except Exception as e:  # one bad task must not kill the batch
                 rec = {"task_id": task.get("id", "?"), "harness": a.harness,
                        "error": f"{type(e).__name__}: {e}", "passed": False}
-            out.write(json.dumps(rec) + "\n")
+            try:
+                line = json.dumps(rec, allow_nan=False)
+            except (ValueError, TypeError):
+                line = json.dumps({"task_id": rec.get("task_id", "?"), "harness": a.harness,
+                                   "error": "unserializable_record", "passed": False})
+            out.write(line + "\n")
             print(f"{rec['task_id']}: passed={rec['passed']} "
                   f"wall={rec.get('wall_secs', '-')}s stalls={rec.get('stall_events', '-')} "
                   f"error={rec.get('error', '')}")
