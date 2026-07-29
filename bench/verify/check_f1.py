@@ -95,51 +95,36 @@ CURL = r"\bcurl\b"
 LOGIN_EP = r"api/auth/login"
 
 
-def helper_is_login(orig, san):
-    """True if `attempt_login() { … }` is defined as a real login helper
-    (body has a visible curl + the api/auth/login endpoint)."""
-    for m in re.finditer(r"\battempt_login\s*\(\s*\)\s*\{", san):
-        bo = m.end() - 1
-        bc = balanced_span(san, bo, "{", "}")
-        if bc != -1 and re.search(CURL, san[bo + 1:bc]) and re.search(LOGIN_EP, orig[bo + 1:bc]):
-            return True
-    return False
-
-
-def _helper_side_effect_vars(orig, san):
-    """Vars assigned inside a login helper via side-effect (not subshell).
-
-    Pattern: `attempt_login() { ... VAR=$(curl ...api/auth/login...) ... }`
-    followed by a bare `attempt_login` call. The VAR is set in the caller's
-    scope (bash functions share scope unless explicitly localed)."""
-    vs = set()
-    for m in re.finditer(r"\battempt_login\s*\(\s*\)\s*\{", san):
+def _find_login_helpers(orig, san):
+    """Find ALL bash functions whose body contains curl + api/auth/login.
+    Returns dict: {func_name: (body_san, body_orig)} for each match."""
+    helpers = {}
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(\s*\)\s*\{", san):
+        fname = m.group(1)
         bo = m.end() - 1
         bc = balanced_span(san, bo, "{", "}")
         if bc == -1:
             continue
         body_san, body_orig = san[bo + 1:bc], orig[bo + 1:bc]
-        if not (re.search(CURL, body_san) and re.search(LOGIN_EP, body_orig)):
-            continue
-        for vm in re.finditer(r"([A-Za-z_]\w*)\s*=\$\(", body_san):
-            vpo = vm.end() - 1
-            vpc = balanced_span(body_san, vpo, "(", ")")
-            if vpc == -1:
-                continue
-            inner_san = body_san[vpo + 1:vpc]
-            inner_orig = body_orig[vpo + 1:vpc]
-            if re.search(CURL, inner_san) and re.search(LOGIN_EP, inner_orig):
-                vs.add(vm.group(1))
-    return vs
+        if re.search(CURL, body_san) and re.search(LOGIN_EP, body_orig):
+            helpers[fname] = (body_san, body_orig)
+    return helpers
+
+
+def helper_is_login(orig, san):
+    """True if ANY function is defined as a real login helper."""
+    return bool(_find_login_helpers(orig, san))
 
 
 def login_subst_vars(orig, san):
     """Vars assigned from a REAL login command: `X=$(curl …api/auth/login…)`
-    (curl on sanitized + endpoint on original, same substitution),
-    `X=$(attempt_login)` where attempt_login is a defined login helper, or
-    vars assigned inside a login helper via side-effect (bare call)."""
+    (curl on sanitized + endpoint on original), `X=$(helper)` where helper
+    is a defined login function, or vars assigned inside a login helper
+    via side-effect (bare call sets var in caller scope)."""
     vs = set()
-    helper = helper_is_login(orig, san)
+    helpers = _find_login_helpers(orig, san)
+    helper_names = set(helpers.keys())
+    helper_re = "|".join(re.escape(n) for n in helper_names) if helper_names else None
     for m in re.finditer(r"([A-Za-z_]\w*)\s*=\$\(", san):
         po = m.end() - 1
         pc = balanced_span(san, po, "(", ")")
@@ -148,20 +133,31 @@ def login_subst_vars(orig, san):
         inner_san, inner_orig = san[po + 1:pc], orig[po + 1:pc]
         if re.search(CURL, inner_san) and re.search(LOGIN_EP, inner_orig):
             vs.add(m.group(1))
-        elif helper and re.search(r"\battempt_login\b", inner_san):
+        elif helper_re and re.search(r"\b(?:" + helper_re + r")\b", inner_san):
             vs.add(m.group(1))
-    if helper and re.search(r"^\s*attempt_login\s*$", san, re.MULTILINE):
-        vs |= _helper_side_effect_vars(orig, san)
+    for hname, (body_san, body_orig) in helpers.items():
+        if re.search(r"^\s*" + re.escape(hname) + r"\s*$", san, re.MULTILINE):
+            for vm in re.finditer(r"([A-Za-z_]\w*)\s*=\$\(", body_san):
+                vpo = vm.end() - 1
+                vpc = balanced_span(body_san, vpo, "(", ")")
+                if vpc == -1:
+                    continue
+                inner_s = body_san[vpo + 1:vpc]
+                inner_o = body_orig[vpo + 1:vpc]
+                if re.search(CURL, inner_s) and re.search(LOGIN_EP, inner_o):
+                    vs.add(vm.group(1))
     return vs
 
 
 def has_real_login(orig, san, lo, hi):
-    """A real login command in orig/ran[lo:hi]: a visible curl AND the endpoint
+    """A real login command in orig/san[lo:hi]: a visible curl AND the endpoint
     in the region, or a defined-login-helper invocation."""
     if re.search(CURL, san[lo:hi]) and re.search(LOGIN_EP, orig[lo:hi]):
         return True
-    if helper_is_login(orig, san) and re.search(r"\battempt_login\b", san[lo:hi]):
-        return True
+    helpers = _find_login_helpers(orig, san)
+    for hname in helpers:
+        if re.search(r"\b" + re.escape(hname) + r"\b", san[lo:hi]):
+            return True
     return False
 
 
