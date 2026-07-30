@@ -112,6 +112,7 @@ traceability.
 | crates/chela-policy/src/lib.rs | v1 policy engine — placeholder |
 | crates/chela-rpc/src/lib.rs | v1 script-RPC — placeholder |
 | crates/chela/src/main.rs | CLI arg parsing — M2 |
+| crates/chela-providers/src/agent_sdk.rs | Agent SDK subprocess provider — spawns the `claude` binary with stream-json in/out for `agent/*` models, so Claude Code subscription tokens work without a raw API key (M5, #57/#60). No claw-code counterpart: claw-code is a client of the Anthropic HTTP API, not of the Claude Code CLI protocol |
 
 ## Rules
 
