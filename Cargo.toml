@@ -13,6 +13,10 @@ license = "MIT OR Apache-2.0"
 # Already in the tree via reqwest/tokio; the direct edge buys geteuid() for the
 # credential-ownership checks in chela-providers. Logged in PATCHES.md.
 libc = "0.2"
+# Same call as `libc` above: already in the tree via reqwest, so the direct edge adds no
+# crate to the graph. It buys correct userinfo and IPv6-literal handling for the
+# ANTHROPIC_BASE_URL check (chela#31 item 4) that hand-rolled parsing gets wrong.
+url = "2"
 chela-context = { path = "crates/chela-context" }
 chela-kernel = { path = "crates/chela-kernel" }
 chela-providers = { path = "crates/chela-providers" }

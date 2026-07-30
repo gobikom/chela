@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "chela"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chela-kernel",
  "chela-providers",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "chela-context"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "chela-kernel"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chela-context",
  "serde_json",
@@ -111,11 +111,11 @@ dependencies = [
 
 [[package]]
 name = "chela-policy"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "chela-providers"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chela-context",
  "chela-kernel",
@@ -125,20 +125,22 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "url",
 ]
 
 [[package]]
 name = "chela-rpc"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "chela-tools"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chela-context",
  "chela-kernel",
  "chela-providers",
  "glob",
+ "libc",
  "regex",
  "serde",
  "serde_json",
@@ -148,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "chela-transport"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

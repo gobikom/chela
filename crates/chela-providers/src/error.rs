@@ -26,12 +26,51 @@ impl Display for EnvVarProblem {
     }
 }
 
+/// Why `ANTHROPIC_BASE_URL` was rejected (chela#31 item 4).
+///
+/// Carries **no value**, for the same reason [`EnvVarProblem`] does not. The rejected URL
+/// is the one place a credential can hide in plain sight — `https://user:pass@host` — and
+/// an error message is an output channel: it reaches logs, stderr, and stream-json stdout.
+/// Naming the failed check is enough for an operator, who can read the variable they set.
+/// Not storing the value is stronger than formatting around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseUrlProblem {
+    Unparseable,
+    UnsupportedScheme,
+    InsecureNonLoopback,
+    EmbeddedCredentials,
+}
+
+impl Display for BaseUrlProblem {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable => write!(f, "not a valid absolute URL (value withheld)"),
+            Self::UnsupportedScheme => write!(f, "scheme must be https, or http for loopback"),
+            Self::InsecureNonLoopback => write!(
+                f,
+                "http is permitted only for localhost, 127.0.0.1 and ::1 — \
+                 a bearer credential must not cross the network in cleartext"
+            ),
+            // The whole point of the variant: say what is wrong, echo none of it.
+            Self::EmbeddedCredentials => {
+                write!(f, "must not embed userinfo (value withheld)")
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     MissingApiKey,
     ExpiredOAuthToken,
     Auth(String),
     InvalidApiKeyEnv(EnvVarProblem),
+    /// `ANTHROPIC_BASE_URL` was set to something the bearer credential must not be sent to.
+    ///
+    /// Rejected rather than silently replaced with the default: a fallback hides a
+    /// misconfigured or hostile value, and the operator cannot then tell which host the
+    /// credential went to.
+    InvalidBaseUrl(BaseUrlProblem),
     Http(reqwest::Error),
     Io(std::io::Error),
     Json(serde_json::Error),
@@ -64,6 +103,7 @@ impl ApiError {
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
             | Self::InvalidApiKeyEnv(_)
+            | Self::InvalidBaseUrl(_)
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidSseFrame(_)
@@ -93,6 +133,9 @@ impl Display for ApiError {
                     f,
                     "failed to read ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY: {error}"
                 )
+            }
+            Self::InvalidBaseUrl(problem) => {
+                write!(f, "ANTHROPIC_BASE_URL rejected: {problem}")
             }
             Self::Http(error) => write!(f, "http error: {error}"),
             Self::Io(error) => write!(f, "io error: {error}"),
@@ -270,6 +313,12 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         ApiError::InvalidApiKeyEnv(_) => (
             CODE_CREDENTIAL_UNREADABLE,
             format!("credential environment variable could not be read: {error}"),
+        ),
+        // Not an auth fault and not a credential fault: the credential may be perfectly
+        // good, and the operator action is to fix the endpoint, not to log in again.
+        ApiError::InvalidBaseUrl(_) => (
+            CODE_PROVIDER_UNREACHABLE,
+            format!("{error} — unset it to use the default endpoint"),
         ),
         // REACHABILITY IS NOT AN AUTH FAULT. `Http` covers connection-refused, DNS failure,
         // TLS failure — and the token-exchange timeout added earlier in this same review

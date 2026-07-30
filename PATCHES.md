@@ -1634,3 +1634,434 @@ Fixture 27 in `ci/test-loc-gate.sh` moved with it: its synthetic tree has 203 te
 `chela`, so re-pinning that baseline from 123 to 128 changes the asserted delta from +80 to +75.
 The number is asserted exactly, on purpose — a substring match there once passed against a
 hardcoded +1.
+
+---
+
+## chela#31 — v0 security residuals (2026-07-30)
+
+Four items from the PR #29 multi-agent review, none an M3 regression. Three land enforced;
+item 1 lands **partial**, and the part that does not land is recorded as an open residual
+below rather than as a fixed item. Commit trailer is `Refs #31`, not `Fixes #31`.
+
+### Divergences from upstream introduced here
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-07-30 | crates/chela-tools/src/sandbox.rs | `CONFINEMENT_PRELUDE` — the `unshare --mount` namespace is now populated: tmpfs root, **recursively** read-only rbinds of `/bin /sbin /usr /lib /lib64 /etc`, rbind `/dev` with a private tmpfs over `/dev/shm`, fresh `proc`, rw bind of the workspace at its original absolute path, validated allow-list binds, then `pivot_root`. Upstream emits namespace flags only. | chela#31 items 1 & 2. `filesystem_active` reported `true` with nothing enforcing it; either enforce it or stop claiming it, and this enforces it. Treatment moves SLIM → MODIFIED in `vendor/MANIFEST.md`. |
+| 2026-07-30 | crates/chela-tools/src/sandbox.rs | `filesystem_active` is derived from host capability, probed at runtime, instead of from request flags; `build_linux_sandbox_command` emits the prelude on exactly that condition; `CHELA_SANDBOX_FILESYSTEM_MODE` / `CHELA_SANDBOX_ALLOWED_MOUNTS` now report what was **enforced**, not what was requested. | chela#31 item 2. An env var that names a mode nothing implements is the same defect one level down. |
+| 2026-07-30 | crates/chela-tools/src/bash.rs | Default timeout (120 000 ms) when `timeout` is absent, ceiling of 600 000 ms when it is present. Upstream applies a timeout only when one is passed. | chela#31 item 3. `bash {"command":"sleep infinity"}` hung the harness. The value is chosen, not inherited — the snapshot has no default to anchor to (`runtime/bash.rs:109` has the same `if let Some(timeout_ms)` shape); 120 s is Claude Code's own `bash` default. |
+| 2026-07-30 | crates/chela-tools/src/bash.rs | `Command::output()` replaced with a capped read loop: 10 MiB combined stdout+stderr, child killed on exceed. New `BashCommandOutput.output_truncated` field, plus a note appended to stderr and `return_code_interpretation: "output_limit"`. | chela#31 item 3. `cat /dev/urandom` grew the process until OOM, before the 30k render ceiling could apply. Truncation is reported in the struct because a short result that reads as complete is a silent failure. Killing on the deadline also fixes a quieter upstream bug: wrapping `output()` in `timeout` abandoned the future and left the child running. |
+| 2026-07-30 | crates/chela-tools/src/lib.rs | `bash` tool spec description and `timeout` schema now state the default and the ceiling. | chela#31 item 3. A limit the caller is never told about is a trap — `cargo build` legitimately runs past two minutes. **This ends the "4 specs verbatim" claim**: `vendor/MANIFEST.md` and the module doc are corrected in the same commit. Three specs (`read_file`, `edit_file`, `grep_search`) remain verbatim. |
+| 2026-07-30 | crates/chela-providers/src/client.rs | `read_base_url()` returns `Result<String, ApiError>` and validates: `https` required, `http` loopback-only, no embedded userinfo, nothing unparseable. Was `unwrap_or_else(\|_\| DEFAULT_BASE_URL)`. | chela#31 item 4. The bearer credential was attached to whatever host and scheme the variable named, and a silent fall back hid a misconfigured or hostile value. |
+| 2026-07-30 | crates/chela-providers/src/error.rs | `ApiError::InvalidBaseUrl(BaseUrlProblem)`. `BaseUrlProblem` carries **no value**, like `EnvVarProblem`. | The rejected URL is the one place a credential hides in plain sight (`https://user:pass@host`), and an error message is an output channel. |
+| 2026-07-30 | crates/chela-providers/src/login.rs | `LoginError::Config(String)`. | `run_login` reaches `read_base_url`; a rejected endpoint is not an exchange failure and must not be reported as one. |
+| 2026-07-30 | Cargo.toml, crates/chela-providers/Cargo.toml | Direct dependency on `url = "2"`. | Same call as `libc`: `url 2.5.8` is already in `Cargo.lock` via `reqwest`, so the direct edge adds no crate to the graph. It buys correct userinfo and IPv6-literal handling that hand-rolled parsing gets wrong. |
+
+### OPEN RESIDUAL — `bash` can still read the credential store on the default path
+
+**This is not mitigated, and it is not defence in depth. It is unclosed.**
+
+The sandbox default is `enabled: false` (sanctioned: bench isolation is the external `bwrap`
+wrapper — PROJECT.md, and the `sandbox.rs` module doc on nested isolation layers). With that
+default a `bash` child runs as **the same UID as the harness**, so the `0600` credential store
+under `$CHELA_HOME` is readable by it, and its output goes to stream-json stdout. The
+confinement added above is real only on the `enabled: true` path.
+
+The default was deliberately not flipped here: that is a design decision belonging to
+นุด/PSak, not something to slip into a residuals PR. Tracked as chela#73, which poses
+the actual question — whether v1 flips the default, or whether the credential store stops
+being same-UID-readable at all (a broker or keyring process, after which no filesystem
+confinement is needed to protect it).
+
+Because item 1 lands partial, issue #31's own checkbox for it stays unchecked and #31 stays
+open.
+
+### Residual — confinement is unavailable where the host forbids user namespaces
+
+`filesystem_active` reports `false` with a `fallback_reason` naming the probe failure, so the
+status does not overclaim. But on such a host, requesting confinement gets none. The probe is
+a runtime attempt rather than an OS check, so this cannot go stale silently; the end-to-end
+test prints a named `SKIPPED` line, and `CHELA_REQUIRE_CONFINEMENT=1` turns that skip into a
+failure for hosts that are supposed to support it.
+
+### Two defects found in this PR's own tests, by falsifying them
+
+Recorded because both were green-for-the-wrong-reason, which is the failure mode this repo
+keeps re-finding:
+
+1. **The end-to-end confinement test passed with `pivot_root` removed.** It asserted only
+   "the secret was unreadable" and "the command failed" — both satisfied when the prelude
+   aborts and the command never runs. It now requires the child to print a marker, to report
+   the workspace at its original absolute path, and to fail to read the secret. Removing
+   `pivot_root` now goes red on the secret being readable.
+2. **The capability probe used the production prelude, so breaking the prelude disabled the
+   test that guards it.** Every confinement test skipped while reporting `ok`.
+   `CONFINEMENT_PROBE_SCRIPT` is now deliberately separate from `CONFINEMENT_PRELUDE`. The
+   duplication is the price of a gate that cannot be switched off by the bug it exists to
+   catch.
+
+### The pinned LOC numbers moved, and were re-pinned in the same commit
+
+Per the workflow `ci/test-loc-gate.sh` documents. Every line is from this commit's own tests —
+no pre-existing drift is absorbed here (#70 cleared that before this branch rebased onto it):
+
+| crate | file | test LOC | production |
+|---|---|---|---|
+| chela-tools | sandbox.rs | 58 → 756 | 198 → 741 |
+| chela-tools | bash.rs | 125 → 389 | 280 → 627 |
+| chela-tools | lib.rs | unchanged | 615 → 629 |
+| chela-providers | client.rs | 626 → 739 | 599 → 650 |
+| chela-providers | error.rs | unchanged | 243 → 290 |
+| chela-providers | login.rs | unchanged | 446 → 452 |
+| **chela-tools** | **total** | **625 → 1587** | **1550 → 2454** |
+| **chela-providers** | **total** | **1685 → 1798** | **2900 → 3004** |
+
+### chela#31 review round 1 — six defects in the fix itself (2026-07-30)
+
+The multi-agent review of PR #74 found six real defects **in the confinement work**, two of
+them in code that had already been falsification-tested. Recorded in full because the pattern
+is the point: a control that is verified only where it is easy to verify is not verified.
+
+| Severity | Defect | Fix |
+|---|---|---|
+| **Destructive** | An `allowed_mounts` entry beginning with `../` escaped the sandbox and **truncated a host file**. The prelude created the mount target with `mkdir -p` / `: >` on `"$newroot$extra"` *before* `pivot_root` — i.e. on the real filesystem. Demonstrated in review: a 0600 credential store went from 17 bytes to 0, silently, `exit=0`, and the command then ran normally. The prelude's own doc comment claimed at the time that "nothing here touches the real filesystem". | `validate_allowed_mount` rejects non-absolute paths, any `..`, and control characters in Rust; the prelude repeats the check next to the `mkdir` it protects. Invalid entries are **not** filtered out — they are passed through so the prelude refuses and `set -eu` stops the command, because silently dropping a requested mount is the item-2 defect wearing a different hat. Regression: `a_traversing_allowed_mount_cannot_touch_a_file_outside_the_sandbox`. **Round 2 showed this fix was incomplete** — it closed the `..` spelling, not the class; see the round-2 section. |
+| **High** | `mount --rbind` + a single `mount -o remount,bind,ro` marks only the **top** mount read-only. Submounts stayed writable and wrote **through to the real host file**. Not reproducible on this bare-metal host, which has no submounts under the bound directories — but every container bind-mounts `/etc/resolv.conf`, `/etc/hosts` and `/etc/hostname` individually. The claim held exactly where it was easy to test and failed where it mattered. | `remount_recursive_ro` walks `/proc/self/mountinfo` and remounts every mount under the target, deepest first. Verified both ways in a scratch namespace. **Round 2 found two gaps in this fix** — an unescaped mountinfo prefix and no automated regression test; see the round-2 section. |
+| Medium | `for extra in $mounts` was an unquoted expansion of a `:`-joined string, so one entry could glob into many mounts, and a path legitimately containing `:` was split in half. | Mounts are now one `argv` entry each and the loop is `for extra in "$@"`; the script runs under `set -euf`. |
+| Medium | `run_capped` returned early on a pipe-read error or a failed `start_kill`, skipping `child.wait()`. Since `execute_bash` builds a single-shot current-thread runtime that is dropped when `block_on` returns, no reaper survives — a tool call could return having orphaned a running child. | The capture loop moved into `capture_streams`; `run_capped` now reaps unconditionally between the capture and any error propagation. |
+| Medium | The timeout path **discarded all output captured before the deadline**. Harmless upstream, where `output()` had nothing buffered to lose; not harmless here, where the loop has been accumulating. It is also the more common bound for a real command to hit. Applying "a silent truncation is a silent failure" to the byte cap but not to the timeout was inconsistent. | Partial output is returned, with `output_truncated: true` and an explicit stderr note. Regression: `a_timeout_returns_the_output_produced_before_it_fired`. |
+| Low | `restricts_filesystem()` — the oracle item 2 uses to pin `filesystem_active` against the built command — matched the marker **anywhere** in argv, so `bash {"command":"chela-sandbox-confine"}` made an unconfined argv claim confinement. | Checks the marker's position as `sh -c <script> $0`, not its membership. |
+
+Two further gaps, both about the fix being unverifiable rather than wrong:
+
+- `probe_confinement` had no timeout, in the security check added by the issue whose item 3 is
+  "no default timeout". A wedged `unshare` would hang the harness on its first tool call.
+  Bounded at 20 s by `wait_bounded`, which also always reaps.
+- Nothing pinned a **lower** bound on `DEFAULT_TIMEOUT_MS`: shrinking it from 120 000 to 1 left
+  the whole fast suite green. `the_default_timeout_does_not_interrupt_an_ordinary_command`
+  closes that.
+
+`prepare_sandbox_dirs` no longer discards `create_dir_all` errors — `harden_env!` points
+`HOME` and `TMPDIR` at those directories unconditionally, so a silent failure handed the child
+an environment naming paths that do not exist. `BashCommandInput` gained
+`#[serde(deny_unknown_fields)]`, which makes the `additionalProperties: false` the tool spec
+advertises actually true rather than a claim the deserialiser did not enforce.
+
+**CI declares a confinement expectation.** A capability-gated test that skips reports `ok`,
+and cargo captures a passing test's stdout, so the loud `SKIPPED` line was invisible on the
+runner — and the confinement tests were in fact stepping over themselves on every CI run
+with no signal. The first attempt at a fix set `CHELA_REQUIRE_CONFINEMENT=1` in CI, which
+turns a skip into a failure; the runner then proved it cannot create user namespaces at all,
+so that setting only painted CI red. What shipped instead is
+`CHELA_EXPECT_CONFINEMENT=unavailable`, which pins the capability and fails if it ever
+changes. See "CI does not prove item 1" below for the measurement and the consequences.
+
+### Residuals from the same review — open, not closed
+
+- **Requesting confinement on a host that cannot provide it still runs the command, unconfined.**
+  `filesystem_active` is `false` and `fallback_reason` says why, so nothing is *claimed* that is
+  not enforced — but nothing refuses either. A strict mode that fails the call instead is a
+  behaviour change beyond this issue; raised with the orchestrator.
+- **Per-request sandbox overrides can widen the sandbox.** `filesystemMode` and `allowedMounts`
+  arrive in the tool input, are absent from the advertised spec, and this PR is what made them
+  operative. A model that emits `allowedMounts` can mount a directory the operator never
+  configured. `deny_unknown_fields` makes the advertised schema honest, but the fields are
+  genuine struct members, so it does not close this. The fix is to source them from
+  `SandboxConfig` only, or to let a request narrow but never widen — a design change, raised
+  with the orchestrator rather than taken unilaterally.
+- **A workspace that is an ancestor of `$CHELA_HOME` re-imports the credential store** through
+  the workspace bind, while the status still reports confinement. Not attacker-triggered — it
+  needs chela launched with `cwd` at `$HOME` or `/` — but the central claim is false in that
+  configuration.
+- **The host `/dev` is rbind'ed wholesale**, so host device nodes are visible in the sandbox.
+  `/dev/mem` and `/dev/kmsg` are DAC-blocked for the unmapped real uid, and `/dev/shm` now gets
+  a private tmpfs, but the exposure is wider than a minimal `/dev` would be.
+
+### CI does not prove item 1 — measured, stated, and pinned (2026-07-30)
+
+GitHub's `ubuntu-latest` **cannot create unprivileged user namespaces**:
+`unshare: write failed /proc/self/uid_map: Operation not permitted`, observed directly in
+run `30515295123`. The plan flagged this as a risk; it is now a measured fact, not a risk.
+
+Consequences, stated plainly rather than left implicit:
+
+- The two end-to-end confinement tests (`confined_child_cannot_read_outside_the_workspace`,
+  `a_traversing_allowed_mount_cannot_touch_a_file_outside_the_sandbox`) **do not run in CI**.
+  On the first CI run of this work they skipped and the job went green, because a skipping
+  test reports `ok` and `cargo test` captures a passing test's stdout.
+- **The evidence that item 1 works is therefore local, not CI.** The PR body records the
+  commands and their output; `CHELA_REQUIRE_CONFINEMENT=1` forbids the skip and is how those
+  runs are known to have executed rather than stepped over.
+- What CI *does* enforce is everything that needs no namespace: the `filesystem_active`
+  coupling from both directions, the argv shape, traversal rejection in Rust, the timeout and
+  output-cap behaviour, and the base-URL rules.
+
+`CHELA_EXPECT_CONFINEMENT=unavailable` on the CI test step pins the capability itself, so the
+gap cannot quietly change shape: `the_confinement_capability_of_this_host_is_declared` fails
+if the runner ever gains user namespaces, and the fix at that point is to switch CI to
+`CHELA_REQUIRE_CONFINEMENT=1` and collect the coverage that is missing today. Forcing CI red
+now would prove nothing and block every merge; hiding the gap is what the first run did.
+
+### chela#31 review round 2 — the first fixes closed spellings, not classes (2026-07-30)
+
+Round 2 re-attacked the round-1 fixes rather than reading them. Two of the six were still
+bypassable: the patches had closed the exact input round 1 used, not the defect behind it.
+That is the finding worth keeping — "fixed, with a regression test that passes" was not
+enough twice in a row on the same function.
+
+| Severity | Defect | Fix |
+|---|---|---|
+| **Destructive (again)** | The allow-list `mkdir -p` / `: >` **follow symlinks**, and they run on the real filesystem before `pivot_root`. Round 1 blocked `..`; a **symlink** planted in the workspace on an earlier unconfined call reached exactly as far, with no `..` anywhere. Demonstrated end-to-end through the public `execute_bash` API: a host file truncated to zero bytes, `exit=0`, command ran normally, `filesystem_active: true`. | Ordering. The allow-list loop now runs **before** the workspace is bound into the new root, so every component of `"$newroot$extra"` is fresh tmpfs or a read-only system bind — nothing attacker-writable is a path component. Regression: `a_symlinked_allowed_mount_cannot_truncate_a_file_outside_the_sandbox`, falsified by moving the loop back below the bind. |
+| **High** | `remount_recursive_ro` compared a raw prefix against `/proc/self/mountinfo`, which **escapes** space, tab, newline and backslash as `\040 \011 \012 \134`. A workspace path containing any of them matched nothing — so *no* submount was made read-only, for all six system directories at once, while the top-level remount still succeeded and nothing looked wrong. `awk -v` also re-processes backslashes in the value. | The prefix is escaped the same way before comparing and passed through `ENVIRON` rather than `awk -v`. A newline in the target is refused outright rather than escaped, so that case fails closed. |
+| **High** | The model could widen its own sandbox: `allowedMounts` arrives in the tool input and was fed straight into the request. Review mounted the credential directory and read the OAuth store out of a sandbox reporting `filesystem_active: true` — item 1 defeated on the `enabled: true` path, the one this issue claims to enforce. | Mounts come from operator config only; the request's `allowedMounts` is ignored. Regression: `a_tool_request_cannot_add_allowed_mounts`. |
+| **High** | The recursive-read-only fix had **no automated regression test**. Reverting it left the entire suite green — the repo's "shown red by a perturbation" bar met once, at the moment of writing, and not afterwards. | `RECURSIVE_RO_HELPER` is its own const so it can be run standalone; `remount_recursive_ro_covers_submounts` plants a real submount in a scratch namespace and asserts the host file is unchanged. Falsified by restoring the non-recursive remount. |
+| **High** | Rust validated the **raw** `allowed_mounts` while the launcher bound the **normalized** ones, so a relative entry was reported `rejected` in `fallback_reason` and then silently turned into `<cwd>/<entry>` and mounted. The two layers disagreed while a comment claimed they could not. Control characters and empty entries diverged the same way. | Validation moved after normalization; the prelude's `case` now rejects the same set Rust does, including empty and newline. |
+| Medium | The confined child keeps `CAP_SYS_ADMIN` over its own mount namespace and could undo every read-only remount — `mount -o remount,bind,rw /etc/hosts` succeeded and wrote through to the host file. | The command re-execs through a nested user+mount namespace, which marks the inherited mounts `MNT_LOCKED`; the same remount then returns `EPERM`. Verified in a scratch namespace. |
+| Medium | `capture_streams` discarded everything already captured when a pipe read failed — the same silent truncation the timeout path had just been fixed for. | The bytes are returned with an explicit note; `CappedRun.notes` carries it to the caller's stderr. |
+| Medium | `wait_bounded` never drained the probe's stderr on the timeout or error branches, so a probe that wrote a real diagnostic and then hung was reported as a bare timeout. | Drained on every branch. |
+| Medium | `prepare_sandbox_dirs` reported `create_dir_all` failures only to the harness's own stderr, which the model driving the tool never sees. | Missing `.sandbox-home` / `.sandbox-tmp` now produce a note in the tool result. |
+| Medium | Nothing verified that CI actually sets a confinement expectation; deleting the `env:` block would silently restore the invisible skip. | `ci_declares_a_confinement_expectation` reads `.github/workflows/ci.yml` and requires the env **key**. Its first version matched the variable name anywhere in the file and so passed against a deleted block — the surrounding comment still mentioned it. Same green-for-the-wrong-reason class, caught by falsifying it. |
+| Low | A reap failure in `run_capped` discarded successfully captured output, and was itself lost when the capture also failed. | Output is returned with a note; the reap error is reported either way. |
+
+**Stale claim corrected.** The round-1 section said "CI now sets `CHELA_REQUIRE_CONFINEMENT=1`",
+which was true of the commit that wrote it and false by the time it was read — the next commit
+replaced that with `CHELA_EXPECT_CONFINEMENT=unavailable` after CI proved the runner has no
+user namespaces. Corrected in place. It is worth naming plainly: this file's whole purpose is
+that claims do not outrun delivery, and a stale one survived inside the section describing a
+fix for stale claims.
+
+### Residuals still open after round 2
+
+- Requesting confinement on a host that cannot provide it still runs the command unconfined.
+  `filesystem_active` is `false` with a `fallback_reason`, so nothing is claimed — but nothing
+  refuses. A strict mode is a behaviour change beyond this issue.
+- `BashCommandInput` accepts four fields the advertised tool spec does not list
+  (`namespaceRestrictions`, `isolateNetwork`, `filesystemMode`, `allowedMounts`).
+  `deny_unknown_fields` makes the struct's own boundary real but does not reconcile it with
+  the spec. The one that could widen the sandbox is now ignored; closing the rest means
+  advertising or dropping the fields, which is a tool-surface decision.
+- A workspace that is an ancestor of `$CHELA_HOME` re-imports the credential store through the
+  workspace bind while the status reports confinement.
+- The host `/dev` is rbind'ed wholesale; `/dev/shm` is private but the device table is not
+  minimal.
+
+### chela#31 review round 3 — a third symlink, and two fixes that were never pinned (2026-07-30)
+
+Round 3 attacked the round-2 fixes the same way round 2 attacked round 1's, and found a
+third route to the same destination. The pattern across all three rounds is now the finding
+worth keeping: **every escape in this file has been a symlink, and every "verified by hand"
+fix has been the one that regressed.**
+
+| Severity | Defect | Fix |
+|---|---|---|
+| **High** | `$newroot` is the literal string `<workspace>/.sandbox-root`, and `/proc/self/mountinfo` reports the **canonical** path. Replacing `.sandbox-root` with a symlink — which the agent can do, since it is inside the workspace — made the two differ, so `remount_recursive_ro`'s prefix matched nothing and every submount stayed read-write while the top-level remount still succeeded. Review wrote to the host's `/etc/hosts` through it, exit 0, with `filesystem_active: true`. The round-1 defect resurrected through a new trigger. | `remount_recursive_ro` canonicalises its target (`target=$(cd "$1" && pwd -P)`), and the prelude canonicalises `$newroot` before mounting the tmpfs. Regression: `a_symlinked_target_does_not_disable_the_recursive_remount`, at the helper level — an earlier version of that test went through `build_linux_sandbox_command` and passed with the fix removed, because `/etc` has no submounts on this host and the top-level remount alone was enough. |
+| **High** | The nested-`unshare` re-exec — the round-2 fix stopping the child undoing its own confinement — shipped **with no test**. Reverting it left all 56 tests green. Round 2 had named exactly this defect for round 1's recursive-ro fix, and then repeated it in the same commit. | `the_confined_child_cannot_remount_its_own_jail_read_write`. |
+| **High** | The capability probe never exercised the nested `unshare` the prelude now requires. A host permitting one namespace level but not two would report `filesystem_active: true` and then fail every single command — item 2's defect one probe-completeness level down. | `CONFINEMENT_PROBE_SCRIPT` attempts the nested namespace, before `pivot_root` (nothing is executable in the probe's bare-tmpfs root afterwards — the same reason it does not run `umount`). |
+| **High** | A killed command was not actually dead. `unshare --fork --pid` makes the real command init of a new PID namespace, so signalling the direct child left `sleep infinity` running forever while the call returned `timed_out: true` — the hang item 3 exists to close, moved one process along. | The child is spawned in its own process group and the deadline/cap kill the group. Regression: `a_timed_out_sandboxed_command_leaves_nothing_running`, falsified by reverting to the single-pid kill (an orphan pid survived). |
+| Medium | `truncated` covered both the byte cap and a pipe read error, and `execute_bash_async` labelled both `output_limit` — telling a caller that a transient I/O failure was "your command produced too much output". `return_code_interpretation` is the field automation keys on. | An `Incomplete` enum replaces the bool: `output_limit` and `output_read_error` are now distinct. |
+| Medium | A reap failure collapsed `status` to `None`, which `return_code_interpretation` renders identically to a clean exit 0 — "a short result that reads as complete", one field over. | `reap_failed` carries its own interpretation value. |
+| Medium | `mount --rbind /dev` brought in the host's `/dev/mqueue`: writable, host-shared, outside the workspace, and a channel across the `--ipc` boundary. | Masked with a private tmpfs, like `/dev/shm`. |
+| Low | `remount_recursive_ro` escaped the prefix for comparison but fed the still-**escaped** `mountinfo` path back to `mount`, so any submount with a space in its path killed the whole call with "mount point does not exist". | The path is unescaped before use; a submount path containing a newline fails closed rather than being mangled. |
+| Low | A reap failure alongside a capture failure was printed to the harness's own stderr and never reached the caller. | **This row was false when written** — the edit never reached the file (a shell aborted before it applied) and round 4 caught the claim, not the code. Actually fixed in round 4; see below. |
+
+**A test of mine was green for the wrong reason for the third time**, and again only
+falsification found it: `a_symlinked_sandbox_root_does_not_disable_the_read_only_remounts`
+drove the real launcher and passed with the canonicalisation removed, because the defect
+needs a planted submount and `/etc` has none here. Replaced with the helper-level test above.
+Three for three: the `$(printf '\n')` pattern that matched everything, the `contains()` that
+matched a comment, and now a test whose scenario could not reach the defect. Perturbation is
+the only thing that has caught any of them.
+
+### Residuals after round 3
+
+Unchanged from round 2, plus:
+
+- The allow-list ordering argument has a host-dependent edge: an **absolute** symlink inside
+  the read-only system binds still resolves against the real root, because `pivot_root` has
+  not happened when the targets are created. It needs an operator-configured mount pointing
+  through such a symlink, and `allowed_mounts` cannot be set from tool input, so it is
+  documented in the prelude doc rather than closed.
+- The host `/dev` is still rbind'ed wholesale. `/dev/shm` and `/dev/mqueue` are masked; the
+  device table is not minimal.
+
+### chela#31 review round 4 — a fourth symlink-family escape, and a false entry in this file (2026-07-30)
+
+| Severity | Defect | Fix |
+|---|---|---|
+| **High** | The `/dev` rbind brought in the host's **`/dev/pts`**, and `--map-root-user` maps the harness uid to root inside the namespace — so the confined child *owns* every pty that uid holds, and mode `crw--w----` lets it write to them. Review wrote escape sequences onto the operator's other terminals from inside the sandbox. Exactly the shared-writable-outside-the-workspace class that `/dev/shm` (round 2) and `/dev/mqueue` (round 3) were masked for, one node over — the third time the same family has been closed one member at a time. | A private `devpts` instance (`newinstance,ptmxmode=0666,mode=0620`) with `/dev/ptmx` bound to it. Verified: inside the sandbox `/dev/pts` contains only `ptmx`, and none of the host's ptys. |
+| **Critical (this file)** | The round-3 row above claimed a reap-failure fix that **was never applied** — the shell that was to make the edit aborted first, the claim shipped anyway, and two reviewers independently caught the file lying about its own contents. | The fix is now really applied: a reap failure alongside a capture failure is folded into the returned `io::Error`. The round-3 row is corrected in place rather than quietly rewritten. |
+| **High** | `a_timed_out_sandboxed_command_leaves_nothing_running` — the only regression test for the round-3 orphan fix — **failed open**. `Command::new("pgrep").output().map(..).unwrap_or_default()` collapses a spawn failure to `""`, and `"".is_empty()` passes, so a missing or broken `pgrep` made the test report `ok` having verified nothing. | The oracle must now prove it ran: `.expect(..)` on the spawn, and an assertion that `pgrep`'s exit code is 0 or 1 (1 being "no matches", the success case). |
+| **High** | `reap_failed` had no coverage and contradicted its neighbours: deleting its `return_code_interpretation` arm left the suite green, and even when it fired, `interrupted: false` and `outputTruncated: false` said the run completed normally. | The interpretation is extracted into `interpret_return_code` and unit-tested across every outcome; `interrupted` now includes `reap_failed`. |
+| Medium | The round-3 unescape-before-mount fix had no coverage — reverting it left the suite green, because no test planted a submount whose path needed escaping. | `remount_recursive_ro_covers_submounts` now plants a submount named `a sub`. Falsified: with the fix reverted the test fails on `mount: …/dst/a\040sub: mount point does not exist`. |
+| Low | The `Five things this script gets right` block and the module doc were not updated for round 3's canonicalisation and `/dev/mqueue` mask. | Both added; the module doc now names all three masked `/dev` nodes. |
+
+**Four rounds, four escapes, and every one of them a symlink or a `/dev` node.** Worth stating
+plainly rather than filing away: this file's defects have not been a series of unrelated
+mistakes but two families — *names resolved before `pivot_root` that the agent can redirect*,
+and *host-shared writable things the `/dev` rbind carries in*. Closing them one member at a
+time is what produced four rounds. A minimal `/dev` built from an explicit node list, and
+resolving every path against the new root before use, would close both families rather than
+their current members; both are larger than this issue and are recorded as residuals.
+
+**And four green-for-the-wrong-reason guards, all mine, all caught only by perturbation:** a
+`$(printf '\n')` pattern that matched every path, a `contains()` that matched a comment, a
+test whose scenario could not reach the defect it named, and an oracle that passed when its
+own detection tool was missing. Running a test and seeing it pass has been worth nothing here
+without also seeing it fail.
+
+### Residuals after round 4
+
+Unchanged from round 3, plus:
+
+- `/dev` is still an rbind of the host's, with `/dev/shm`, `/dev/mqueue` and `/dev/pts`
+  masked individually. A minimal `/dev` assembled from an explicit node list would close the
+  family instead of its known members.
+- `Incomplete::ReadError` has no regression test: forcing a pipe read error needs a seam that
+  does not exist yet. The label is unit-tested via `interpret_return_code`; the path that
+  produces it is not.
+
+### chela#31 — the landing shape, by ruling (2026-07-30)
+
+Five review rounds. Items 2, 3 and 4 land as built. **Item 1's confinement stays in the tree
+and stops claiming to be a control.** Ruled by devlead-claude, accepted by PSak; the executor
+raised the scope question with evidence rather than deciding it.
+
+#### Why the claim is withheld
+
+Item 2's defect is *a control that reports itself active while enforcing nothing*. Merging
+`filesystem_active: true` on a confinement with two known-open escape families would re-ship
+that defect in a better disguise, this time with four rounds of evidence that we knew. An
+operator who sets `enabled: true` reads `filesystem_active: true` as "the child cannot reach
+outside the workspace". Today that is false.
+
+So `resolve_filesystem_confinement` returns `false` with a `fallback_reason` naming chela#75,
+even on a host that can confine and where the prelude runs. Nothing is deleted: the prelude,
+the hardening from four rounds, and `restricts_filesystem()` all stay, so chela#75 flips the
+claim with a one-line change and the coupling test already in place to keep it honest.
+`filesystem_active_is_never_claimed_while_the_escape_families_are_open` pins it; the
+perturbation is returning `(true, None)`.
+
+#### The two open families — stated as families, not as six patched instances
+
+A list of six closed escapes reads like completeness. It is not. These are **two classes**,
+and closing members one at a time is what produced four review rounds.
+
+**Family A — names resolved before `pivot_root` that the agent can redirect.** The prelude
+must create mount targets on the real filesystem before pivoting, and those creates follow
+symlinks. Closed members: `../` in an allow-list entry (truncated a 0600 credential store to
+zero bytes); a symlink in the workspace as a path component of the same create (same
+truncation, no `..`); a symlink at `.sandbox-root` (defeated the mountinfo prefix comparison,
+left submounts writable, reached the host's `/etc/hosts`).
+*Structural fix (chela#75):* resolve every path against the new root rather than
+string-concatenating and validating spellings.
+
+**Family B — host-shared writable objects the `/dev` rbind carries in.** Closed members:
+`/dev/shm`, `/dev/mqueue`, `/dev/pts` — the last one letting the child write escape sequences
+onto the operator's terminals, because `--map-root-user` makes it the owner of every pty the
+harness uid holds.
+*Structural fix (chela#75):* build `/dev` from an explicit node list, never an rbind.
+
+**Six closed members do not close two families.** chela#75 carries both structural fixes and
+requires a falsifier per family — a planted symlink and a host-shared `/dev` object, each
+shown red before its fix — before `filesystem_active` may report `true`.
+
+#### Round 5 findings, all fixed here
+
+- `restricts_filesystem`'s marker-**position** check (round 1) had no test; reverting it to
+  the membership check left the suite green. Pinned by
+  `the_marker_cannot_be_spoofed_by_the_user_command`.
+- The mountinfo **prefix** escaping (round 2) had no test either: round 4's `a sub` fixture
+  sits one path segment too deep and exercises the sibling unescape fix. Pinned by
+  `a_space_in_the_target_path_does_not_disable_the_recursive_remount`, where the space is in
+  the target itself.
+- `output_truncated`'s doc said "exceeded the byte cap"; it is true for any incomplete
+  capture. Corrected.
+- `interpret_return_code` never tested an incomplete capture *together with* a reap failure.
+  Both combinations are now pinned and the precedence is documented rather than incidental.
+
+#### Still open, and why they are not in this PR
+
+Everything in the residual lists above stays open, plus: the reap-fold-on-capture-error path
+and `Incomplete::ReadError`'s production path have no regression tests, because forcing
+either needs a seam that does not exist yet. They are declared here rather than claimed as
+covered — which is the distinction round 4 was caught on.
+
+### The timeout this PR made disarmable — round 5's security re-run (2026-07-30)
+
+`crates/chela-tools/src/bash.rs` is a governed vendored file (`vendor/MANIFEST.md`, MODIFIED),
+so this gets its own dated section.
+
+**Round 5's security agent died on an HTTP 529 mid-review.** The round was reported as "0 open"
+on the strength of the other two agents, with the death flagged rather than papered over. The
+re-run, ordered by devlead, found this. The value of the flag was the finding; a round counted
+clean because a reviewer never finished would have shipped it.
+
+**The defect.** `run_capped` created its deadline INSIDE `capture_streams` and then reaped with a
+bare `child.wait().await`. `capture_streams`'s loop is `while stdout_open || stderr_open`, so a
+child that closes both pipe write ends and keeps running drives both reads to EOF; the loop exits
+**by its own condition** with `timed_out == false`, neither `kill_process_group` site is reached,
+and control falls to a wait with no bound at all. The timeout was disarmable by the child, and
+closing your own file descriptors is the child's prerogative.
+
+| input | before | after |
+|---|---|---|
+| `sleep 20`, `timeout: 1000` | 1.00 s, `interrupted=true` | unchanged |
+| `exec 1>/dev/null 2>/dev/null; sleep 20`, `timeout: 1000` | **20.01 s, `interrupted=false`, `rci=None`** | 1.00 s, `interrupted=true`, `rci=timeout` |
+| `exec 1>&- 2>&-; sleep infinity`, `timeout: 1000` | **never returns** | 1.00 s, `interrupted=true`, `rci=timeout` |
+
+**Two wrong outcomes, and the second is the one this project keeps re-finding.** The wall-clock
+bound item 3 exists to add was not applied — and `execute_bash` is called synchronously from
+`lib.rs:175` with nothing above it imposing a timeout, so the middle row wedges the tool loop and
+the bottom row wedges it permanently. Worse, because `incomplete.is_none() && !timed_out`,
+`run_capped` kept the real `ExitStatus`, so a command that ran 20x its stated timeout returned
+`interrupted: false`, `outputTruncated: false`, `returnCodeInterpretation: None` — the values
+`interpret_return_code` reserves for a clean exit 0. **That is item 2's defect in a third suit: a
+control reporting success while enforcing nothing.** Item 2 is why chela#31 exists.
+
+**It was a REGRESSION introduced by this PR, not a pre-existing gap**, which is why it lands here
+rather than in a follow-up. The shape it replaced —
+`timeout(Duration::from_millis(timeout_ms), command.output())` — fired at the deadline whatever
+the pipes were doing. It left an orphan behind, which is the defect this PR legitimately fixes,
+but the call returned. Moving the deadline inside the capture loop while leaving `child.wait()`
+outside it turned bounded-with-orphan into unbounded-hang. A fix that makes the harness hangable
+is worse than the defect it replaced.
+
+**The fix.** One deadline, created in `run_capped` and shared by the capture and the reap.
+`capture_streams` takes a `tokio::time::Instant` instead of making its own; `reap_within` bounds
+`child.wait()` by that same deadline, kills through the existing `kill_process_group` path when it
+expires, and sets `timed_out` so the run reports the truth. This also bounds the BYTE-CAP arm,
+which killed and then waited with no bound of its own — one answer to "is this path bounded"
+instead of one per arm, which was the question that produced this finding in the first place.
+
+**`REAP_GRACE_MS` is stated, not hidden.** `run_capped` returns within `timeout_ms +
+REAP_GRACE_MS`, not within `timeout_ms`. A grace exists because `wait()` on a SIGKILLed child is
+not instantaneous and is not guaranteed — a process in uninterruptible sleep does not die until
+its I/O completes — and the alternative to bounding it is the hang this change removes. When the
+grace expires the run reports `reap_failed` and says a process may still exist. An orphan that is
+REPORTED beats a hang; an orphan that is silent is what item 2 is about.
+
+**Falsifiability — three cases, one test, each perturbation actually run.**
+`a_child_that_closes_its_own_pipes_cannot_disarm_the_timeout` drives all three rows above. Case 1
+is the arm that already worked, pinned so a fix to the other two cannot regress it. The 30 s
+harness bound lives in the test rather than in `timeout-minutes` on the job: a test that hangs is
+not a red test, it is an outage, and CI would have reported this defect as an infrastructure
+problem.
+
+| perturbation | result |
+|---|---|
+| (a) deadline back inside `capture_streams`, bare `child.wait()` | case 2 red on elapsed at 20.01 s; case 3 red on the harness bound at 30 s |
+| (b) drop `capture.timed_out \|= reap.killed_at_deadline` | case 2 red on `interrupted` in 2.03 s |
+| (c) drop `kill_process_group` in `reap_within` | **initially GREEN** — see below |
+
+**(c) is the result worth recording.** It was written into the doc comment as a falsifier and it
+did not falsify anything: the run still returned inside every bound and still said `interrupted`
+/ `timeout`, so every assertion passed while the child was never killed. A named perturbation that
+had been reasoned about rather than run. The `could not reap the child` assertion was added to
+close it, and (c) now goes red in 4.03 s. This is the fifth time on this PR that a guard was green
+for the wrong reason and only perturbation found it — four during the original five rounds, and
+this one after them.
+
+**LOC re-pinned in the same commit**, across `loc-budget.toml` and `ci/test-loc-gate.sh`:
+chela-tools 2454 → 2555 production, 1587 → 1710 test; total 8350 → 8451 and 5073 → 5196. The +123
+test LOC is `a_child_that_closes_its_own_pipes_cannot_disarm_the_timeout` and its
+`execute_bash_within` harness; the +101 production is `reap_within`, `REAP_GRACE_MS`, and the
+notes on why the deadline is shared.

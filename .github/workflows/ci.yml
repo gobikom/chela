@@ -70,6 +70,23 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets
       - name: cargo test
+        # MEASURED, not assumed: this runner CANNOT create unprivileged user namespaces —
+        # `unshare: write failed /proc/self/uid_map: Operation not permitted`, seen on
+        # ubuntu-latest in run 30515295123. So the filesystem-confinement tests (chela#31
+        # item 1) cannot execute here, and a skipping test reports `ok` with its stdout
+        # captured. On the first CI run of that work they skipped and the job went green.
+        #
+        # `CHELA_REQUIRE_CONFINEMENT=1` would turn the skip into a failure — correct
+        # locally, where the capability exists, but here it would just paint CI red forever
+        # and prove nothing. So CI instead pins the capability it HAS: if this runner ever
+        # gains user namespaces, `the_confinement_capability_of_this_host_is_declared`
+        # fails and says to switch this variable to CHELA_REQUIRE_CONFINEMENT=1 and take
+        # the real coverage. The one thing it will not do is report nothing.
+        #
+        # Until then CI does not prove item 1 works. That is stated in PATCHES.md, and the
+        # evidence for it is the local run recorded in the PR body.
+        env:
+          CHELA_EXPECT_CONFINEMENT: unavailable
         run: cargo test --workspace
       - name: LOC gate
         run: scripts/loc-gate.sh

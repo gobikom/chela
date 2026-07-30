@@ -7,8 +7,9 @@ use crate::oauth::{
     load_oauth_credentials, save_oauth_credentials, OAuthRefreshRequest, OAuthTokenExchangeRequest,
 };
 use serde::Deserialize;
+use url::{Host, Url};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, BaseUrlProblem};
 use crate::sse::SseParser;
 use crate::types::{MessageRequest, MessageResponse, StreamEvent};
 
@@ -210,7 +211,7 @@ impl AnthropicClient {
     }
 
     pub fn from_env() -> Result<Self, ApiError> {
-        Ok(Self::from_auth(AuthSource::from_env_or_saved()?).with_base_url(read_base_url()))
+        Ok(Self::from_auth(AuthSource::from_env_or_saved()?).with_base_url(read_base_url()?))
     }
 
     #[must_use]
@@ -505,7 +506,7 @@ fn resolve_saved_oauth_token_set(
     let Some(refresh_token) = token_set.refresh_token.clone() else {
         return Err(ApiError::ExpiredOAuthToken);
     };
-    let client = AnthropicClient::from_auth(AuthSource::None).with_base_url(read_base_url());
+    let client = AnthropicClient::from_auth(AuthSource::None).with_base_url(read_base_url()?);
     let refreshed = client_runtime_block_on(async {
         client
             .refresh_oauth_token(
@@ -583,9 +584,63 @@ fn read_auth_token() -> Option<String> {
         .and_then(std::convert::identity)
 }
 
-#[must_use]
-pub fn read_base_url() -> String {
-    std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
+/// The endpoint the bearer credential will be sent to.
+///
+/// Rejects rather than falling back (chela#31 item 4). The previous
+/// `unwrap_or_else(|_| DEFAULT_BASE_URL)` meant a misconfigured — or hostile —
+/// `ANTHROPIC_BASE_URL` produced a working client pointed somewhere unexpected, with
+/// nothing in the output saying so. An unset variable still means the default; a *set* one
+/// is either honoured or refused.
+///
+/// The bar: `https` everywhere, `http` only for loopback so local proxying keeps working,
+/// no embedded userinfo, nothing unparseable. Empty is treated as unset, matching
+/// `read_env_non_empty`'s convention elsewhere in this file.
+///
+/// # Errors
+/// [`ApiError::InvalidBaseUrl`] when the variable is set and fails any of those checks.
+/// The error names the failed check and never echoes the value.
+pub fn read_base_url() -> Result<String, ApiError> {
+    let raw = match std::env::var("ANTHROPIC_BASE_URL") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(DEFAULT_BASE_URL.to_string()),
+        // The payload holds the raw value; discard it rather than carry it into an error.
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable))
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_BASE_URL.to_string());
+    }
+    validate_base_url(trimmed).map_err(ApiError::InvalidBaseUrl)?;
+    Ok(trimmed.to_string())
+}
+
+fn validate_base_url(value: &str) -> Result<(), BaseUrlProblem> {
+    let parsed = Url::parse(value).map_err(|_| BaseUrlProblem::Unparseable)?;
+
+    // Checked before anything else: a rejection for some other reason would still have to
+    // avoid quoting the value, and this is the reason the value cannot be quoted.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BaseUrlProblem::EmbeddedCredentials);
+    }
+
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if parsed.host().is_some_and(is_loopback) => Ok(()),
+        "http" => Err(BaseUrlProblem::InsecureNonLoopback),
+        _ => Err(BaseUrlProblem::UnsupportedScheme),
+    }
+}
+
+/// Loopback by host, not by name: `127.0.0.1` and `127.0.0.2` are both loopback, and
+/// `localhost.example.com` is not localhost. A substring match would get both wrong.
+fn is_loopback(host: Host<&str>) -> bool {
+    match host {
+        Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    }
 }
 
 fn request_id_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -1349,5 +1404,130 @@ mod tests {
             headers.get("authorization").and_then(|v| v.to_str().ok()),
             Some("Bearer proxy-token")
         );
+    }
+
+    // ------------------------------------------ ANTHROPIC_BASE_URL (chela#31 item 4)
+
+    #[test]
+    fn base_url_accepts_https_and_loopback_http_only() {
+        use super::{validate_base_url, BaseUrlProblem};
+
+        for accepted in [
+            "https://api.anthropic.com",
+            "https://proxy.internal.example:8443/v1",
+            "http://localhost:4000",
+            "http://LOCALHOST:4000",
+            "http://127.0.0.1:4000",
+            "http://127.0.0.2:4000",
+            "http://[::1]:4000",
+        ] {
+            assert_eq!(
+                validate_base_url(accepted),
+                Ok(()),
+                "{accepted} should be accepted"
+            );
+        }
+
+        for (rejected, problem) in [
+            (
+                "http://api.anthropic.com",
+                BaseUrlProblem::InsecureNonLoopback,
+            ),
+            // Not localhost, however much it looks like it — a substring check accepts this.
+            (
+                "http://localhost.evil.example",
+                BaseUrlProblem::InsecureNonLoopback,
+            ),
+            (
+                "http://127.0.0.1.evil.example",
+                BaseUrlProblem::InsecureNonLoopback,
+            ),
+            (
+                "https://user:pass@api.anthropic.com",
+                BaseUrlProblem::EmbeddedCredentials,
+            ),
+            (
+                "https://token@api.anthropic.com",
+                BaseUrlProblem::EmbeddedCredentials,
+            ),
+            // Userinfo is rejected even when the rest would fail another check, so that the
+            // reported reason is the one that must never echo the value.
+            (
+                "http://user:pass@evil.example",
+                BaseUrlProblem::EmbeddedCredentials,
+            ),
+            ("file:///etc/passwd", BaseUrlProblem::UnsupportedScheme),
+            ("ftp://example.com", BaseUrlProblem::UnsupportedScheme),
+            ("api.anthropic.com", BaseUrlProblem::Unparseable),
+            ("/v1/messages", BaseUrlProblem::Unparseable),
+            ("not a url at all", BaseUrlProblem::Unparseable),
+        ] {
+            assert_eq!(
+                validate_base_url(rejected),
+                Err(problem),
+                "{rejected} should be rejected as {problem:?}"
+            );
+        }
+    }
+
+    /// The rejection must not become the leak. `Display` and `Debug` both.
+    #[test]
+    fn rejecting_a_url_with_userinfo_never_echoes_it() {
+        let error = super::validate_base_url("https://alice:hunter2@api.anthropic.com")
+            .expect_err("must be rejected");
+        let error = super::ApiError::InvalidBaseUrl(error);
+
+        for rendered in [format!("{error}"), format!("{error:?}")] {
+            assert!(!rendered.contains("hunter2"), "password leaked: {rendered}");
+            assert!(!rendered.contains("alice"), "username leaked: {rendered}");
+        }
+    }
+
+    /// Unset means the default; set-and-bad means an error, never a silent fall back.
+    ///
+    /// Perturbation: restore `unwrap_or_else(|_| DEFAULT_BASE_URL)` and the reject cases
+    /// return the default instead of erroring.
+    #[test]
+    fn read_base_url_rejects_rather_than_falling_back() {
+        let _guard = crate::test_env_lock();
+        let saved = std::env::var_os("ANTHROPIC_BASE_URL");
+
+        std::env::remove_var("ANTHROPIC_BASE_URL");
+        assert_eq!(
+            super::read_base_url().expect("unset is the default"),
+            super::DEFAULT_BASE_URL
+        );
+
+        std::env::set_var("ANTHROPIC_BASE_URL", "");
+        assert_eq!(
+            super::read_base_url().expect("empty is the default"),
+            super::DEFAULT_BASE_URL,
+            "empty is treated as unset, as elsewhere in this file"
+        );
+
+        std::env::set_var("ANTHROPIC_BASE_URL", "  https://proxy.example:8443  ");
+        assert_eq!(
+            super::read_base_url().expect("a valid https proxy is accepted"),
+            "https://proxy.example:8443",
+            "surrounding whitespace is trimmed, not passed into the request URL"
+        );
+
+        for hostile in [
+            "http://evil.example",
+            "https://user:pass@evil.example",
+            "totally-not-a-url",
+        ] {
+            std::env::set_var("ANTHROPIC_BASE_URL", hostile);
+            let result = super::read_base_url();
+            assert!(
+                matches!(result, Err(super::ApiError::InvalidBaseUrl(_))),
+                "{hostile} must be refused, not silently replaced with the default — got {result:?}"
+            );
+        }
+
+        match saved {
+            Some(value) => std::env::set_var("ANTHROPIC_BASE_URL", value),
+            None => std::env::remove_var("ANTHROPIC_BASE_URL"),
+        }
     }
 }

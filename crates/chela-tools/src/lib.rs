@@ -1,11 +1,16 @@
 //! chela-tools — the v0 tool surface and the provider bridge.
 //!
 //! Derived from claw-code `tools/src/lib.rs` (4240 LOC), slimmed to five tools.
-//! The four vendored tool specs (`bash`, `read_file`, `edit_file`,
-//! `grep_search`) are copied **verbatim** — description strings and JSON schemas
-//! unchanged — because edit ergonomics are the hard 20% and the approved plan
-//! says to take the Claude-Code-shaped specs as-is and tune only on bench
-//! evidence. `done` has no upstream equivalent and is written fresh.
+//! Three of the four vendored tool specs (`read_file`, `edit_file`, `grep_search`)
+//! are copied **verbatim** — description strings and JSON schemas unchanged —
+//! because edit ergonomics are the hard 20% and the approved plan says to take
+//! the Claude-Code-shaped specs as-is and tune only on bench evidence. `done` has
+//! no upstream equivalent and is written fresh.
+//!
+//! `bash` is the one exception, and it is not a tuning change: chela#31 item 3
+//! gave `bash` a default timeout and an output cap that upstream does not have,
+//! so its spec has to say so or the limits are invisible to the caller. Logged in
+//! PATCHES.md; `vendor/MANIFEST.md` no longer claims four verbatim specs.
 //!
 //! Dropped (v1+, or out of scope entirely): `write_file`, `glob_search`,
 //! `WebFetch`, `WebSearch`, `TodoWrite`, `Skill`, `Agent`, `ToolSearch`,
@@ -61,12 +66,20 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "bash",
-            description: "Execute a shell command in the current workspace.",
+            // Diverges from the vendored spec text (chela#31 item 3, PATCHES.md). The
+            // upstream description says nothing about a timeout because upstream has no
+            // default; chela does, and a default the caller is never told about is a trap —
+            // `cargo build` legitimately runs past two minutes, and the model can only know
+            // to ask for longer if the spec says so.
+            description: "Execute a shell command in the current workspace. Commands are \
+                          killed after 120000 ms unless `timeout` is given; `timeout` is \
+                          capped at 600000 ms. Output beyond 10 MiB is truncated and the \
+                          command killed.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "minimum": 1 },
+                    "timeout": { "type": "integer", "minimum": 1, "maximum": 600000 },
                     "description": { "type": "string" },
                     "run_in_background": { "type": "boolean" },
                     "dangerouslyDisableSandbox": { "type": "boolean" }
@@ -331,7 +344,8 @@ impl AnthropicRuntimeClient {
         loop_config: LoopConfig,
         allowed_tools: BTreeSet<String>,
     ) -> Result<Self, String> {
-        let client = AnthropicClient::from_auth(auth).with_base_url(read_base_url());
+        let client = AnthropicClient::from_auth(auth)
+            .with_base_url(read_base_url().map_err(|error| error.to_string())?);
         Ok(Self {
             runtime: tokio::runtime::Runtime::new().map_err(|error| error.to_string())?,
             client,

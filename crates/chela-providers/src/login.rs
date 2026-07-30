@@ -84,6 +84,10 @@ pub enum LoginError {
     /// Nobody redirected back within [`CALLBACK_TIMEOUT`].
     TimedOut,
     Exchange(String),
+    /// The environment names an endpoint this login must not send the code to
+    /// (chela#31 item 4). Distinct from `Exchange`: nothing was exchanged, and the
+    /// operator action is to fix the variable, not to retry.
+    Config(String),
 }
 
 impl std::fmt::Display for LoginError {
@@ -105,6 +109,7 @@ impl std::fmt::Display for LoginError {
                 CALLBACK_TIMEOUT.as_secs()
             ),
             Self::Exchange(message) => write!(f, "token exchange failed: {message}"),
+            Self::Config(message) => write!(f, "login configuration rejected: {message}"),
         }
     }
 }
@@ -174,7 +179,8 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
 
     let code = callback.code.ok_or(LoginError::Malformed("code"))?;
 
-    let client = AnthropicClient::from_auth(AuthSource::None).with_base_url(read_base_url());
+    let client = AnthropicClient::from_auth(AuthSource::None)
+        .with_base_url(read_base_url().map_err(|error| LoginError::Config(error.to_string()))?);
     let exchange =
         OAuthTokenExchangeRequest::from_config(oauth, code, state, pkce.verifier, redirect_uri);
     let runtime = tokio::runtime::Runtime::new()?;

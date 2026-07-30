@@ -8,13 +8,54 @@
 
 use std::env;
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 use tokio::runtime::Builder;
-use tokio::time::timeout;
+
+/// Wall-clock ceiling applied when the caller does not pass `timeout` (chela#31 item 3).
+///
+/// Without it, `bash {"command":"sleep infinity"}` hangs the harness with no way out.
+///
+/// The value is **chosen, not inherited**: the vendored snapshot has no default to anchor
+/// to — claw-code `runtime/bash.rs` has the same `if let Some(timeout_ms)` shape and its
+/// tool spec only says `minimum: 1`. 120 s is Claude Code's own `bash` default, which makes
+/// it the value the models driving this harness were trained against. Callers that need
+/// longer pass `timeout` explicitly, and the tool spec says so — a default nobody is told
+/// about is a trap.
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// Ceiling on a caller-supplied `timeout`, so an absurd value cannot re-open the hang the
+/// default closes. 600 s matches Claude Code's `bash` maximum. Advertised in the tool spec
+/// and clamped here, so the two cannot disagree.
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// Ceiling on captured stdout+stderr before the child is killed (chela#31 item 3).
+///
+/// Without it, `cat /dev/urandom` grows the harness until the OOM killer arrives, long
+/// before the 30k render ceiling downstream can ever apply. 10 MiB is far above any real
+/// tool output and far below anything that threatens the process.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Read chunk for the capture loop.
+const CAPTURE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Grace allowed for collecting a child that has already been SIGKILLed.
+///
+/// This is the ONLY time `run_capped` may spend past the deadline, so the total bound on the
+/// function is `timeout_ms + REAP_GRACE_MS` rather than `timeout_ms`. Stated rather than
+/// implied, because "bounded" and "bounded by the number the caller passed" are different
+/// claims and the tool spec advertises the second.
+///
+/// A grace exists at all because `wait()` on a SIGKILLed child is not instantaneous and is not
+/// guaranteed: a process in uninterruptible sleep does not die until its I/O completes. The
+/// alternative to a bound here is waiting forever, which is the defect this whole change
+/// removes — so the grace expires, the run reports `reap_failed`, and the caller learns that a
+/// process may still exist. An orphan that is REPORTED is strictly better than a hang.
+const REAP_GRACE_MS: u64 = 2_000;
 
 use crate::sandbox::{
     build_linux_sandbox_command, resolve_sandbox_status_for_request, FilesystemIsolationMode,
@@ -82,7 +123,20 @@ macro_rules! harden_env {
     }};
 }
 
+/// `deny_unknown_fields` refuses keys this struct does not name — without it serde accepted
+/// any extra key silently.
+///
+/// It does **not** make the advertised schema exactly true, and saying so would be the kind
+/// of claim this repo treats as a defect: the spec in `lib.rs` advertises five properties
+/// while this struct accepts nine. The four extra ones (`namespaceRestrictions`,
+/// `isolateNetwork`, `filesystemMode`, `allowedMounts`) are chela additions that predate
+/// this change and are still honoured for the sandbox-narrowing directions. The one that
+/// could WIDEN the sandbox — `allowedMounts` — is ignored at
+/// `sandbox_status_for_input`; see the note there. Closing the remaining gap means either
+/// advertising the fields or dropping them, which is a tool-surface decision, and it is
+/// recorded as an open residual in PATCHES.md.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct BashCommandInput {
     pub command: String,
     pub timeout: Option<u64>,
@@ -130,6 +184,14 @@ pub struct BashCommandOutput {
     pub persisted_output_size: Option<u64>,
     #[serde(rename = "sandboxStatus")]
     pub sandbox_status: Option<SandboxStatus>,
+    /// `true` when the returned output is **incomplete for any reason** — the byte cap, a
+    /// pipe read error, or the deadline. Which reason is in `returnCodeInterpretation`.
+    ///
+    /// chela divergence (chela#31 item 3, logged in PATCHES.md). It is in the returned
+    /// struct rather than in a log line on purpose: a short result that reads as complete
+    /// is exactly the silent failure the cap exists to prevent.
+    #[serde(rename = "outputTruncated")]
+    pub output_truncated: Option<bool>,
 }
 
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
@@ -160,6 +222,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
             persisted_output_path: None,
             persisted_output_size: None,
             sandbox_status: Some(sandbox_status),
+            output_truncated: None,
         });
     }
 
@@ -167,57 +230,444 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
 }
 
+/// The wall-clock bound actually applied to a request.
+///
+/// Total, by construction: there is no input for which this returns "no limit". That is the
+/// property `no_bash_request_is_unbounded` pins — not the value of any constant, which would
+/// pass just as well if the bound were never applied.
+fn effective_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(1, MAX_TIMEOUT_MS)
+}
+
+/// What [`run_capped`] observed: output up to the cap, and why it stopped.
+struct CappedRun {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// `None` when the child was killed rather than allowed to exit.
+    status: Option<ExitStatus>,
+    incomplete: Option<Incomplete>,
+    timed_out: bool,
+    /// The child could not be reaped, so its exit status is genuinely unknown. Distinct
+    /// from `status: None` on a killed run, and distinct from a clean exit 0 — a caller
+    /// reading `return_code_interpretation` must not see those as the same thing.
+    reap_failed: bool,
+    /// Problems that must reach the caller even though the run itself produced output —
+    /// a failed reap, a partial read. Appended to stderr rather than logged and forgotten.
+    notes: Vec<String>,
+}
+
+/// Run `command`, capturing at most [`MAX_CAPTURED_OUTPUT_BYTES`] and killing it on either
+/// the byte cap or the deadline.
+///
+/// Replaces `Command::output()`, which buffers the child to completion and so cannot be
+/// bounded from the outside. Killing on the deadline here also fixes a second, quieter
+/// problem in the old shape: wrapping `output()` in `tokio::time::timeout` abandoned the
+/// future but left the child running.
+async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<CappedRun> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own process group, so the deadline and the byte cap can kill the whole tree.
+        // Killing just the direct child is not enough once the sandbox is on: `unshare
+        // --fork --pid` makes the real command PID 1 of a new PID namespace, so killing the
+        // `unshare` wrapper left `sleep infinity` running forever while the tool call
+        // returned `timed_out: true` — the hang this issue exists to close, moved one
+        // process along.
+        .process_group(0)
+        .spawn()?;
+
+    // ONE deadline, spanning the capture AND the reap.
+    //
+    // It used to live inside `capture_streams`, and the reap below was a bare
+    // `child.wait().await` with no bound at all. That made the timeout DISARMABLE BY THE
+    // CHILD: `capture_streams`'s loop runs `while stdout_open || stderr_open`, so a child that
+    // closes both pipe write ends and keeps running drives both reads to EOF, the loop exits
+    // by its own condition with `timed_out == false` and no kill, and control falls to the
+    // unbounded wait. `exec 1>&- 2>&-; sleep infinity` with `timeout: 1000` never returned,
+    // and `exec 1>/dev/null 2>/dev/null; sleep 20` returned after 20 s reporting
+    // `interrupted: false` — the values reserved for a clean exit.
+    //
+    // That was a REGRESSION introduced by this PR, not a pre-existing gap. The shape it
+    // replaced, `timeout(Duration::from_millis(timeout_ms), command.output())`, fired at the
+    // deadline whatever the pipes were doing; it left an orphan behind, which is the defect
+    // this function exists to fix, but the CALL RETURNED. Pipe closure is the child's choice
+    // and must not be able to disarm the bound (security re-run of round 5).
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+    // Everything after the spawn goes through this, so that NO path out of the function
+    // leaves the child unreaped. The `?` operators that used to be inline here returned
+    // early on a pipe-read error or a failed `start_kill`, skipping `child.wait()` — and
+    // because `execute_bash` builds a single-shot current-thread runtime that is dropped
+    // the moment `block_on` returns, there is no reaper left afterwards. A tool call could
+    // return having orphaned a running child.
+    let outcome = capture_streams(&mut child, deadline).await;
+    let reap = reap_within(&mut child, deadline).await;
+    let reaped = reap.status;
+
+    let mut capture = match outcome {
+        Ok(capture) => capture,
+        Err(error) => {
+            // Both failures reach the caller. An earlier version printed the reap error to
+            // the harness's own stderr, which the agent driving the tool never sees — and
+            // PATCHES.md claimed it had been folded in when it had not. Claim and code now
+            // agree.
+            return Err(match reaped {
+                Ok(_) => error,
+                Err(reap_error) => io::Error::other(format!(
+                    "{error}; the child could also not be reaped: {reap_error}"
+                )),
+            });
+        }
+    };
+    if capture.incomplete == Some(Incomplete::OutputCap) {
+        trim_to_cap(&mut capture.stdout, &mut capture.stderr);
+    }
+    // A reap failure does not justify discarding output that was captured successfully: the
+    // command's result is still the useful part, and the failure is reported alongside it.
+    let (status, reap_failed, mut notes) = match reaped {
+        Ok(status) => (Some(status), false, Vec::new()),
+        Err(error) => (
+            None,
+            true,
+            vec![format!("chela: could not reap the child: {error}")],
+        ),
+    };
+    if let Some(Incomplete::ReadError(read_error)) = &capture.incomplete {
+        notes.push(format!(
+            "chela: reading the child's output failed ({read_error}); the output above is \
+             incomplete"
+        ));
+    }
+    // The capture can end cleanly while the child keeps running — see the note on `deadline`.
+    // When that happens the run TIMED OUT, whatever the capture loop concluded, and saying so
+    // is half the fix: the bypass returned `interrupted: false`, `outputTruncated: false` and
+    // `returnCodeInterpretation: None`, which are the values reserved for a clean exit. A
+    // command that ran 20x its stated timeout must not be indistinguishable from one that
+    // succeeded — that is item 2's defect in a third suit.
+    //
+    // The note is added only when the capture loop did NOT already time out, because on that
+    // arm the deadline expiring during the reap is expected rather than news.
+    if reap.killed_at_deadline && !capture.timed_out {
+        notes.push(String::from(
+            "chela: the command was still running when the deadline expired, so it was killed \
+             there",
+        ));
+    }
+    // Precedence, stated because both can be true at once: a run that hit the byte cap and
+    // THEN outlived the deadline is reported as a timeout, exceeding the wall clock being the
+    // more severe fact. The cap is not lost — `incomplete` still says `OutputCap`.
+    capture.timed_out |= reap.killed_at_deadline;
+    Ok(CappedRun {
+        stdout: capture.stdout,
+        stderr: capture.stderr,
+        status: (capture.incomplete.is_none() && !capture.timed_out)
+            .then_some(status)
+            .flatten(),
+        incomplete: capture.incomplete,
+        timed_out: capture.timed_out,
+        reap_failed,
+        notes,
+    })
+}
+
+/// What the bounded reap did.
+struct Reap {
+    /// `Err` when the child could not be collected — including the case where it was still
+    /// not collectable [`REAP_GRACE_MS`] after being killed, which the error names.
+    status: io::Result<ExitStatus>,
+    /// The deadline expired with the child still running, so it was killed there.
+    killed_at_deadline: bool,
+}
+
+/// Collect the child, never past `deadline` plus [`REAP_GRACE_MS`].
+///
+/// `capture_streams` can return with the child STILL RUNNING — see the note on `deadline` in
+/// [`run_capped`] — so this cannot be a bare `child.wait()`. The kill goes through the same
+/// `kill_process_group` path the deadline and byte-cap arms use, which is what reaches the
+/// real command when `unshare --fork --pid` has made it init of its own PID namespace.
+///
+/// This also bounds the byte-cap arm, which killed and then waited without a bound of its own:
+/// the wait now cannot outlast the deadline either way, so there is one answer to "is this
+/// path bounded" rather than one per arm.
+async fn reap_within(child: &mut tokio::process::Child, deadline: tokio::time::Instant) -> Reap {
+    if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
+        return Reap {
+            status,
+            killed_at_deadline: false,
+        };
+    }
+
+    kill_process_group(child);
+    match tokio::time::timeout(Duration::from_millis(REAP_GRACE_MS), child.wait()).await {
+        Ok(status) => Reap {
+            status,
+            killed_at_deadline: true,
+        },
+        // Returning is the lesser evil, and the caller is TOLD rather than left to infer it:
+        // this `Err` sets `reap_failed`, which `interpret_return_code` turns into
+        // `reap_failed` rather than the `None` that means a clean exit 0, and the message
+        // reaches the model on stderr. Waiting here is how the hang comes back.
+        Err(_) => Reap {
+            status: Err(io::Error::other(format!(
+                "the child was killed at the deadline but did not exit within \
+                 {REAP_GRACE_MS} ms, so a process may still exist"
+            ))),
+            killed_at_deadline: true,
+        },
+    }
+}
+
+/// Why the capture stopped short, if it did.
+///
+/// A single `truncated: bool` covered both the byte cap and a pipe read error, and
+/// `execute_bash_async` then labelled every incomplete run `output_limit` — telling a
+/// caller that a transient I/O failure was "your command produced too much output". The
+/// structured field is the one automation keys on, so it has to name the real cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Incomplete {
+    OutputCap,
+    ReadError(String),
+}
+
+/// What the capture loop saw. A read error is carried rather than returned as `Err` so the
+/// bytes read before it are not lost.
+struct CaptureOutcome {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    incomplete: Option<Incomplete>,
+    timed_out: bool,
+}
+
+/// Reads until both pipes are at EOF, the byte cap is hit, or `deadline` passes.
+///
+/// NOTE THE FIRST OF THOSE: double EOF is not the same event as "the child exited". A child
+/// can close its own stdout and stderr and keep running, and this loop then returns normally
+/// with `timed_out == false`. That is why the deadline is owned by [`run_capped`] and shared
+/// with the reap rather than being created here — a bound that only covers the reading cannot
+/// be the bound the tool spec advertises.
+async fn capture_streams(
+    child: &mut tokio::process::Child,
+    deadline: tokio::time::Instant,
+) -> io::Result<CaptureOutcome> {
+    let mut child_stdout = child.stdout.take().ok_or_else(|| pipe_missing("stdout"))?;
+    let mut child_stderr = child.stderr.take().ok_or_else(|| pipe_missing("stderr"))?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut incomplete: Option<Incomplete> = None;
+    let mut timed_out = false;
+    let mut stdout_chunk = vec![0u8; CAPTURE_CHUNK_BYTES];
+    let mut stderr_chunk = vec![0u8; CAPTURE_CHUNK_BYTES];
+
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+
+    while stdout_open || stderr_open {
+        let read_error = tokio::select! {
+            read = child_stdout.read(&mut stdout_chunk), if stdout_open => match read {
+                Ok(0) => { stdout_open = false; None }
+                Ok(count) => { stdout.extend_from_slice(&stdout_chunk[..count]); None }
+                Err(error) => Some(error),
+            },
+            read = child_stderr.read(&mut stderr_chunk), if stderr_open => match read {
+                Ok(0) => { stderr_open = false; None }
+                Ok(count) => { stderr.extend_from_slice(&stderr_chunk[..count]); None }
+                Err(error) => Some(error),
+            },
+            () = &mut sleep => {
+                timed_out = true;
+                None
+            }
+        };
+
+        // A read error means the capture is incomplete, so the child must not be left to
+        // run: kill first (best-effort — it may already be gone). The bytes already read
+        // are RETURNED rather than thrown away, for the same reason the timeout path keeps
+        // them: discarding real output and reporting only an errno is a silent truncation.
+        if let Some(error) = read_error {
+            kill_process_group(child);
+            return Ok(CaptureOutcome {
+                stdout,
+                stderr,
+                incomplete: Some(Incomplete::ReadError(error.to_string())),
+                timed_out: false,
+            });
+        }
+        if timed_out || stdout.len() + stderr.len() > MAX_CAPTURED_OUTPUT_BYTES {
+            if !timed_out {
+                incomplete = Some(Incomplete::OutputCap);
+            }
+            // Best-effort: a child that exited between the deadline firing and this call
+            // yields `InvalidInput`, which is not a failure of anything.
+            kill_process_group(child);
+            break;
+        }
+    }
+
+    Ok(CaptureOutcome {
+        stdout,
+        stderr,
+        incomplete,
+        timed_out,
+    })
+}
+
+/// SIGKILL the child's process group, best effort.
+///
+/// `Child::start_kill` signals one PID. With the sandbox on, that PID is the `unshare`
+/// wrapper and the command itself is init of a new PID namespace — killing the wrapper
+/// tears down that namespace only if the signal reaches it, and the orphan survived in
+/// review. The group kill covers both shapes; the direct kill stays as a fallback for the
+/// case where the group is somehow unavailable.
+fn kill_process_group(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        // Negative pid = the whole process group, which `process_group(0)` made equal to
+        // the child's own pid.
+        let group = -(pid as i32);
+        // SAFETY: `kill(2)` with a group id and SIGKILL. Failure is expected and ignored
+        // when the group has already exited.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+}
+
+fn pipe_missing(stream: &str) -> io::Error {
+    io::Error::other(format!("child {stream} pipe was not captured"))
+}
+
+/// Drop the overshoot from the last read so the reported total is exactly the cap.
+///
+/// stderr goes first: when a command floods, the flood is nearly always on stdout, and the
+/// diagnostic on stderr is the part worth keeping. Both are trimmed from the tail.
+fn trim_to_cap(stdout: &mut Vec<u8>, stderr: &mut Vec<u8>) {
+    let excess = (stdout.len() + stderr.len()).saturating_sub(MAX_CAPTURED_OUTPUT_BYTES);
+    let from_stderr = excess.min(stderr.len());
+    stderr.truncate(stderr.len() - from_stderr);
+    let from_stdout = (excess - from_stderr).min(stdout.len());
+    stdout.truncate(stdout.len() - from_stdout);
+}
+
+/// Map an outcome to `return_code_interpretation`.
+///
+/// Its own function so every combination can be pinned by a unit test. Automation keys on
+/// this field, so "we hit the output cap", "the pipe failed" and "we could not determine
+/// the exit status" must not all arrive as `output_limit` — or, worse, as the `None` that
+/// means a clean exit 0.
+/// Precedence is deliberate: an incomplete capture outranks a reap failure, because "the
+/// output you are reading is not all of it" is the more actionable fact. The reap failure is
+/// not lost — it still reaches `interrupted` and the stderr note.
+fn interpret_return_code(
+    incomplete: Option<&Incomplete>,
+    reap_failed: bool,
+    status: Option<ExitStatus>,
+) -> Option<String> {
+    match incomplete {
+        Some(Incomplete::OutputCap) => Some(String::from("output_limit")),
+        Some(Incomplete::ReadError(_)) => Some(String::from("output_read_error")),
+        None if reap_failed => Some(String::from("reap_failed")),
+        None => status.and_then(|status| status.code()).and_then(|code| {
+            if code == 0 {
+                None
+            } else {
+                Some(format!("exit_code:{code}"))
+            }
+        }),
+    }
+}
+
 async fn execute_bash_async(
     input: BashCommandInput,
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
 ) -> io::Result<BashCommandOutput> {
-    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
-
-    let output_result = if let Some(timeout_ms) = input.timeout {
-        match timeout(Duration::from_millis(timeout_ms), command.output()).await {
-            Ok(result) => (result?, false),
-            Err(_) => {
-                return Ok(BashCommandOutput {
-                    stdout: String::new(),
-                    stderr: format!("Command exceeded timeout of {timeout_ms} ms"),
-                    raw_output_path: None,
-                    interrupted: true,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: input.dangerously_disable_sandbox,
-                    return_code_interpretation: Some(String::from("timeout")),
-                    no_output_expected: Some(true),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: Some(sandbox_status),
-                });
-            }
+    let command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
+    let timeout_ms = effective_timeout_ms(input.timeout);
+    let mut run = run_capped(command, timeout_ms).await?;
+    // Model-visible, not just harness-visible. `prepare_sandbox_dirs` prints its own
+    // failures to the harness's stderr, which the agent driving the tool never sees; it
+    // would only meet a confusing downstream "no such file or directory" from a tool that
+    // tried to use HOME or TMPDIR.
+    for dir in [".sandbox-home", ".sandbox-tmp"] {
+        let path = cwd.join(dir);
+        if !path.is_dir() {
+            run.notes.push(format!(
+                "chela: {} is missing, so HOME/TMPDIR for this command point at a path that \
+                 does not exist",
+                path.display()
+            ));
         }
-    } else {
-        (command.output().await?, false)
-    };
+    }
 
-    let (output, interrupted) = output_result;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if run.timed_out {
+        // Partial output is RETURNED, not dropped. Upstream's shape discarded it, which was
+        // harmless there because `output()` had nothing buffered to lose — this capture loop
+        // does. Throwing it away would be the same silent-truncation defect the byte cap
+        // exists to prevent, on the bound that a real command (`cargo build`, a long test
+        // run) is far more likely to hit.
+        let mut stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "Command exceeded timeout of {timeout_ms} ms; the command was killed and any \
+             output above is partial"
+        ));
+        for note in &run.notes {
+            stderr.push('\n');
+            stderr.push_str(note);
+        }
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        return Ok(BashCommandOutput {
+            no_output_expected: Some(stdout.trim().is_empty()),
+            stdout,
+            stderr,
+            raw_output_path: None,
+            interrupted: true,
+            is_image: None,
+            background_task_id: None,
+            backgrounded_by_user: None,
+            assistant_auto_backgrounded: None,
+            dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+            return_code_interpretation: Some(String::from("timeout")),
+            structured_content: None,
+            persisted_output_path: None,
+            persisted_output_size: None,
+            sandbox_status: Some(sandbox_status),
+            output_truncated: Some(true),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let mut stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    if run.incomplete == Some(Incomplete::OutputCap) {
+        // Said in the stream the model actually reads, as well as in the struct field.
+        stderr.push_str(&format!(
+            "\nchela: output exceeded {MAX_CAPTURED_OUTPUT_BYTES} bytes; the command was \
+             killed and the output above is truncated"
+        ));
+    }
+    for note in &run.notes {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(note);
+    }
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
-    let return_code_interpretation = output.status.code().and_then(|code| {
-        if code == 0 {
-            None
-        } else {
-            Some(format!("exit_code:{code}"))
-        }
-    });
+    let return_code_interpretation =
+        interpret_return_code(run.incomplete.as_ref(), run.reap_failed, run.status);
 
     Ok(BashCommandOutput {
         stdout,
         stderr,
         raw_output_path: None,
-        interrupted,
+        interrupted: run.incomplete.is_some() || run.reap_failed,
         is_image: None,
         background_task_id: None,
         backgrounded_by_user: None,
@@ -229,6 +679,7 @@ async fn execute_bash_async(
         persisted_output_path: None,
         persisted_output_size: None,
         sandbox_status: Some(sandbox_status),
+        output_truncated: Some(run.incomplete.is_some()),
     })
 }
 
@@ -244,9 +695,35 @@ fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> 
         input.namespace_restrictions,
         input.isolate_network,
         input.filesystem_mode,
-        input.allowed_mounts.clone(),
+        // NOT `input.allowed_mounts`. Review demonstrated a tool call supplying
+        // `allowedMounts: ["<credential dir>"]` and reading the OAuth store out of a
+        // sandbox that reported `filesystem_active: true` — the model widening the boundary
+        // meant to contain it, on the very path this issue claims to enforce. Mounts come
+        // from operator config only. `SandboxRequest.allowed_mounts` still exists so config
+        // can populate it; it is the REQUEST that may not.
+        None,
     );
     resolve_sandbox_status_for_request(&request, cwd)
+}
+
+/// Resolve a sandbox status straight from tool-input overrides, for the sandbox tests.
+#[cfg(test)]
+pub(crate) fn sandbox_status_for_test(
+    filesystem_mode: Option<FilesystemIsolationMode>,
+    allowed_mounts: Option<Vec<String>>,
+) -> SandboxStatus {
+    let input = BashCommandInput {
+        command: "true".to_string(),
+        timeout: None,
+        description: None,
+        run_in_background: None,
+        dangerously_disable_sandbox: Some(false),
+        namespace_restrictions: Some(true),
+        isolate_network: None,
+        filesystem_mode,
+        allowed_mounts,
+    };
+    sandbox_status_for_input(&input, std::path::Path::new("/workspace"))
 }
 
 fn prepare_command(
@@ -299,14 +776,30 @@ fn prepare_tokio_command(
     prepared
 }
 
+/// Create the three workspace-local sandbox directories.
+///
+/// Failures are reported rather than discarded. `harden_env!` points `HOME` and `TMPDIR` at
+/// two of these unconditionally, so a silent creation failure hands the child an environment
+/// naming directories that do not exist — and every downstream tool then fails with a
+/// "no such file or directory" that traces back to nothing.
 fn prepare_sandbox_dirs(cwd: &std::path::Path) {
-    let _ = std::fs::create_dir_all(cwd.join(".sandbox-home"));
-    let _ = std::fs::create_dir_all(cwd.join(".sandbox-tmp"));
+    // Mount point for the confined root is included: empty on the host, the child's tmpfs
+    // is mounted over it inside the namespace and dies with it.
+    for dir in [".sandbox-home", ".sandbox-tmp", ".sandbox-root"] {
+        let path = cwd.join(dir);
+        if let Err(error) = std::fs::create_dir_all(&path) {
+            eprintln!(
+                "chela: could not create {}: {error} — HOME/TMPDIR for the tool child may \
+                 point at a missing directory",
+                path.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_bash, BashCommandInput};
+    use super::{execute_bash, BashCommandInput, BashCommandOutput};
     use crate::sandbox::FilesystemIsolationMode;
 
     fn input(command: &str) -> BashCommandInput {
@@ -429,6 +922,407 @@ mod tests {
             output.stdout.ends_with(".sandbox-home"),
             "HOME must be pinned with the sandbox off too, got {:?}",
             output.stdout
+        );
+    }
+
+    // ------------------------------------- timeout + output cap (chela#31 item 3)
+
+    /// No request may be unbounded — including the one that asks for nothing.
+    ///
+    /// This asserts the property, not the number: changing `DEFAULT_TIMEOUT_MS` leaves it
+    /// green, removing the defaulting does not.
+    #[test]
+    fn no_bash_request_is_unbounded() {
+        use super::{effective_timeout_ms, MAX_TIMEOUT_MS};
+
+        for requested in [None, Some(0), Some(1), Some(5_000), Some(u64::MAX)] {
+            let effective = effective_timeout_ms(requested);
+            assert!(
+                (1..=MAX_TIMEOUT_MS).contains(&effective),
+                "timeout {requested:?} resolved to {effective} ms, outside 1..={MAX_TIMEOUT_MS}"
+            );
+        }
+    }
+
+    /// The bound is not decorative: a child that ignores it gets killed.
+    ///
+    /// Perturbation: delete the `deadline` arm of the `select!` in `run_capped` and this
+    /// test stops returning at all.
+    #[test]
+    fn a_finite_timeout_kills_a_hanging_child() {
+        let started = std::time::Instant::now();
+        let mut request = input("sleep 60");
+        request.timeout = Some(250);
+        let output = execute_bash(request).expect("bash command should execute");
+
+        assert!(output.interrupted, "a hanging child must be interrupted");
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("timeout")
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the child outlived its timeout by {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Runs `execute_bash` on its own thread and refuses to wait longer than `bound`.
+    ///
+    /// The bound lives HERE, not in CI. A test that hangs is not a red test, it is an outage:
+    /// `timeout-minutes: 10` on the job would report the defect below as an infrastructure
+    /// problem rather than as this defect, and whoever read that would go looking at the
+    /// runner. With the bound in the test, a regression fails the suite in seconds and names
+    /// itself.
+    ///
+    /// The worker thread is left running on the failure path. That is deliberate: it is
+    /// already blocked on the very call that will not return, and the alternative is the hang.
+    fn execute_bash_within(
+        request: BashCommandInput,
+        bound: std::time::Duration,
+    ) -> BashCommandOutput {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(execute_bash(request));
+        });
+        match receiver.recv_timeout(bound) {
+            Ok(result) => result.expect("bash command should execute"),
+            Err(_) => panic!(
+                "execute_bash did not return within {bound:?} — the deadline was disarmed and \
+                 the harness would have hung here"
+            ),
+        }
+    }
+
+    /// THE BOUND MUST NOT BE DISARMABLE BY THE CHILD (security re-run of round 5).
+    ///
+    /// The property: no path out of `run_capped` may exceed the deadline, whatever the child
+    /// does with its pipes — pipe closure is the child's choice.
+    ///
+    /// Every other timeout test here drives a child that keeps both pipes open, so the
+    /// `select!`'s deadline arm always won and the capture loop's OWN exit was never exercised
+    /// under a still-running child. That was the gap: `while stdout_open || stderr_open` ends
+    /// normally at double EOF with `timed_out == false` and no kill, and the reap that
+    /// followed had no bound at all. Case 2 returned after 20 s reporting a clean exit; case 3
+    /// never returned.
+    ///
+    /// Case 1 is not filler. It is the arm that already worked, pinned so that a fix to the
+    /// other two cannot regress it.
+    ///
+    /// Perturbations, each of which must turn this red — verified, not asserted:
+    /// (a) move the deadline back inside `capture_streams` and restore
+    ///     `let reaped = child.wait().await;` → case 2 fails on elapsed, case 3 hangs and is
+    ///     caught by `execute_bash_within`. The harness bound is 30 s and the elapsed
+    ///     assertion is 10 s ON PURPOSE: case 2 returns at ~20 s under (a) and must fail on
+    ///     the precise assertion, leaving the blunt harness bound for case 3, which never
+    ///     returns at all;
+    /// (b) drop `capture.timed_out |= reap.killed_at_deadline` → cases 2 and 3 return a clean
+    ///     exit and fail on `interrupted`;
+    /// (c) drop the `kill_process_group` call in `reap_within` → every case spends the full
+    ///     `REAP_GRACE_MS` and reports `reap_failed`.
+    ///
+    /// (c) is here because it did NOT turn this test red when first claimed. The run still
+    /// returned inside every bound and still said `interrupted` / `timeout`, so the assertions
+    /// as written passed while the child was never killed — green for the wrong reason, on a
+    /// perturbation named in the doc comment above it. The `reap_failed` assertion below is
+    /// what closes it, and it exists because the perturbation was actually run rather than
+    /// reasoned about.
+    #[test]
+    fn a_child_that_closes_its_own_pipes_cannot_disarm_the_timeout() {
+        for (command, label, closes_pipes) in [
+            ("sleep 20", "pipes left open", false),
+            (
+                "exec 1>/dev/null 2>/dev/null; sleep 20",
+                "pipes redirected to /dev/null",
+                true,
+            ),
+            (
+                "exec 1>&- 2>&-; sleep infinity",
+                "pipes closed outright, child never exits",
+                true,
+            ),
+        ] {
+            let mut request = input(command);
+            request.timeout = Some(1_000);
+
+            let started = std::time::Instant::now();
+            let output = execute_bash_within(request, std::time::Duration::from_secs(30));
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < std::time::Duration::from_secs(10),
+                "[{label}] returned after {elapsed:?} — the 1000 ms bound was not applied"
+            );
+            assert!(
+                output.interrupted,
+                "[{label}] a command killed at the deadline must report interrupted"
+            );
+            assert_eq!(
+                output.return_code_interpretation.as_deref(),
+                Some("timeout"),
+                "[{label}] a run that outlived its timeout must not be reported as a clean exit"
+            );
+            assert_eq!(
+                output.output_truncated,
+                Some(true),
+                "[{label}] output cut short by a kill is truncated output"
+            );
+            assert!(
+                output.stderr.contains("exceeded timeout"),
+                "[{label}] the model reads stderr, so the reason has to be there: {:?}",
+                output.stderr
+            );
+            // The kill has to WORK, not merely be attempted: without it the child survives
+            // its own deadline, `reap_within` spends the whole grace, and the run reports a
+            // reap failure — an orphan, which is the defect one layer along from the hang.
+            assert!(
+                !output.stderr.contains("could not reap the child"),
+                "[{label}] the child outlived the kill: {:?}",
+                output.stderr
+            );
+            // Proves WHICH path ran. Without this the two new cases could pass by accident
+            // through the capture loop's deadline arm — the arm they are specifically not
+            // supposed to reach — and the test would say nothing about the reap.
+            assert_eq!(
+                output
+                    .stderr
+                    .contains("still running when the deadline expired"),
+                closes_pipes,
+                "[{label}] the run took the wrong arm out of the capture loop: {:?}",
+                output.stderr
+            );
+        }
+    }
+
+    /// The byte cap kills the producer and says so — in the struct, not only in a log line.
+    ///
+    /// Perturbation: remove the `MAX_CAPTURED_OUTPUT_BYTES` check in `run_capped` and the
+    /// captured output grows past the cap with `output_truncated` false.
+    #[test]
+    fn the_output_cap_kills_a_flooding_child_and_reports_truncation() {
+        use super::MAX_CAPTURED_OUTPUT_BYTES;
+
+        let output = execute_bash(input("cat /dev/zero")).expect("bash command should execute");
+
+        assert_eq!(
+            output.output_truncated,
+            Some(true),
+            "an unbounded producer must be reported as truncated"
+        );
+        assert!(
+            output.stdout.len() <= MAX_CAPTURED_OUTPUT_BYTES,
+            "captured {} bytes, cap is {MAX_CAPTURED_OUTPUT_BYTES}",
+            output.stdout.len()
+        );
+        assert!(
+            output.stderr.contains("truncated"),
+            "the truncation must also be visible in the stream the model reads: {:?}",
+            output.stderr
+        );
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("output_limit"),
+            "a truncated run must not be reported as a clean exit"
+        );
+        assert!(output.interrupted);
+    }
+
+    /// Output below the cap is returned whole and is not flagged.
+    #[test]
+    fn output_under_the_cap_is_not_reported_as_truncated() {
+        let output = execute_bash(input("printf 'small'")).expect("bash command should execute");
+
+        assert_eq!(output.output_truncated, Some(false));
+        assert_eq!(output.stdout, "small");
+    }
+
+    /// A collapsed default must not pass unnoticed.
+    ///
+    /// `no_bash_request_is_unbounded` pins the upper bound; nothing pinned the lower one,
+    /// so shrinking `DEFAULT_TIMEOUT_MS` from 120 000 to 1 left the whole fast suite green
+    /// (verified in review). This runs a fast command with `timeout: None` and requires it
+    /// to finish normally, which a collapsed default breaks.
+    #[test]
+    fn the_default_timeout_does_not_interrupt_an_ordinary_command() {
+        let mut request = input("sleep 0.3; printf done");
+        request.timeout = None;
+        let output = execute_bash(request).expect("bash command should execute");
+
+        assert!(
+            !output.interrupted,
+            "an ordinary command was interrupted by the default timeout — it is too small"
+        );
+        assert_eq!(output.stdout, "done");
+    }
+
+    /// Partial output survives the deadline. Discarding it would be the same silent
+    /// truncation the byte cap exists to prevent, on the bound a real command is likelier
+    /// to hit.
+    #[test]
+    fn a_timeout_returns_the_output_produced_before_it_fired() {
+        let mut request = input("printf 'PARTIAL'; sleep 60");
+        request.timeout = Some(400);
+        let output = execute_bash(request).expect("bash command should execute");
+
+        assert!(output.interrupted);
+        assert_eq!(
+            output.stdout, "PARTIAL",
+            "output produced before the deadline must be returned, not dropped"
+        );
+        assert_eq!(output.output_truncated, Some(true));
+        assert!(output.stderr.contains("exceeded timeout"));
+    }
+
+    /// A killed command must actually be dead. With the sandbox on, `unshare --fork --pid`
+    /// makes the real command init of a new PID namespace, so signalling the direct child
+    /// left `sleep infinity` running forever while the call returned `timed_out: true` —
+    /// the hang chela#31 item 3 exists to close, moved one process along.
+    ///
+    /// Perturbation that must turn this red: replace `kill_process_group` with
+    /// `let _ = child.start_kill();` and drop `.process_group(0)`.
+    #[test]
+    fn a_timed_out_sandboxed_command_leaves_nothing_running() {
+        if crate::sandbox::confinement_unsupported_reason().is_some() {
+            println!("SKIPPED a_timed_out_sandboxed_command_leaves_nothing_running: no userns");
+            return;
+        }
+
+        let marker = format!("chela-orphan-probe-{}", std::process::id());
+        let mut request = input(&format!("sleep 900 # {marker}"));
+        request.timeout = Some(500);
+        request.dangerously_disable_sandbox = Some(false);
+        request.namespace_restrictions = Some(true);
+        let output = execute_bash(request).expect("bash command should execute");
+        assert!(output.interrupted);
+
+        // Give the kill a moment to be reaped, then look for anything still carrying the
+        // marker in its command line.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // `.unwrap_or_default()` here made the whole test fail OPEN: a missing or broken
+        // `pgrep` produced an empty string, `is_empty()` passed, and the test reported `ok`
+        // having verified nothing. That is the fourth green-for-the-wrong-reason guard in
+        // this change, so the oracle now has to prove it ran.
+        let probe = std::process::Command::new("pgrep")
+            .args(["-f", &marker])
+            .output()
+            .expect("pgrep must be available for this test to mean anything");
+        // pgrep exits 1 for "no matches", which is the success case here; anything above
+        // that is the oracle itself failing.
+        assert!(
+            probe.status.code().is_some_and(|code| code <= 1),
+            "pgrep failed ({:?}), so this test cannot tell whether an orphan survived",
+            probe.status
+        );
+        let survivors = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+
+        assert!(
+            survivors.is_empty(),
+            "the command outlived its timeout — still-running pids: {survivors}"
+        );
+    }
+
+    /// Every outcome gets its own label, and none of them is the `None` that means a clean
+    /// exit 0. `reap_failed` and `output_read_error` had no coverage at all — deleting
+    /// either arm left the suite green.
+    #[test]
+    fn every_incomplete_outcome_has_its_own_interpretation() {
+        use super::{interpret_return_code, Incomplete};
+
+        assert_eq!(
+            interpret_return_code(Some(&Incomplete::OutputCap), false, None).as_deref(),
+            Some("output_limit")
+        );
+        assert_eq!(
+            interpret_return_code(Some(&Incomplete::ReadError("EIO".to_string())), false, None)
+                .as_deref(),
+            Some("output_read_error"),
+            "a pipe failure must not be reported as an output-cap hit"
+        );
+        assert_eq!(
+            interpret_return_code(None, true, None).as_deref(),
+            Some("reap_failed"),
+            "an unknown exit status must not render as a clean exit 0"
+        );
+        assert_eq!(
+            interpret_return_code(None, false, None),
+            None,
+            "a clean run stays unlabelled"
+        );
+        // Both at once: incomplete capture wins, by documented precedence.
+        assert_eq!(
+            interpret_return_code(Some(&Incomplete::OutputCap), true, None).as_deref(),
+            Some("output_limit")
+        );
+        assert_eq!(
+            interpret_return_code(Some(&Incomplete::ReadError("EIO".to_string())), true, None)
+                .as_deref(),
+            Some("output_read_error")
+        );
+    }
+
+    /// `trim_to_cap`'s stderr-first branch had no coverage; only stdout overflow was driven.
+    #[test]
+    fn trim_to_cap_drops_the_overshoot_stderr_first() {
+        use super::{trim_to_cap, MAX_CAPTURED_OUTPUT_BYTES};
+
+        // Overshoot smaller than stderr: stderr absorbs all of it, stdout is untouched.
+        let mut stdout = vec![b'o'; MAX_CAPTURED_OUTPUT_BYTES - 10];
+        let mut stderr = vec![b'e'; 30];
+        trim_to_cap(&mut stdout, &mut stderr);
+        assert_eq!(stdout.len() + stderr.len(), MAX_CAPTURED_OUTPUT_BYTES);
+        assert_eq!(stdout.len(), MAX_CAPTURED_OUTPUT_BYTES - 10);
+        assert_eq!(stderr.len(), 10);
+
+        // Overshoot larger than stderr: stderr empties, the rest comes off stdout.
+        let mut stdout = vec![b'o'; MAX_CAPTURED_OUTPUT_BYTES];
+        let mut stderr = vec![b'e'; 5];
+        trim_to_cap(&mut stdout, &mut stderr);
+        assert_eq!(stdout.len() + stderr.len(), MAX_CAPTURED_OUTPUT_BYTES);
+        assert!(stderr.is_empty());
+
+        // Already under the cap: nothing is dropped.
+        let mut stdout = b"small".to_vec();
+        let mut stderr = b"also small".to_vec();
+        trim_to_cap(&mut stdout, &mut stderr);
+        assert_eq!(stdout, b"small");
+        assert_eq!(stderr, b"also small");
+    }
+
+    /// The advertised `additionalProperties: false` must be enforced by the deserialiser,
+    /// not merely printed in the schema.
+    #[test]
+    fn unknown_input_fields_are_rejected() {
+        let error = serde_json::from_value::<BashCommandInput>(serde_json::json!({
+            "command": "printf hi",
+            "notARealField": true
+        }))
+        .expect_err("an unknown field must be refused");
+
+        assert!(
+            error.to_string().contains("notARealField"),
+            "the refusal must name the field: {error}"
+        );
+    }
+
+    /// The real end-to-end proof for `timeout: None`, which needs the full
+    /// [`super::DEFAULT_TIMEOUT_MS`] to elapse and so is too slow for every run.
+    ///
+    /// `#[ignore]` rather than deleted: `cargo test -- --ignored` lists it, so it is a
+    /// deferred test rather than an absent one. Run and recorded in the PR body.
+    #[test]
+    #[ignore = "takes DEFAULT_TIMEOUT_MS (~120s); run with --ignored"]
+    fn the_default_timeout_bounds_a_command_that_would_never_exit() {
+        let started = std::time::Instant::now();
+        let mut request = input("sleep infinity");
+        request.timeout = None;
+        let output = execute_bash(request).expect("bash command should execute");
+
+        assert!(output.interrupted);
+        assert!(
+            started.elapsed()
+                < std::time::Duration::from_millis(super::DEFAULT_TIMEOUT_MS + 30_000),
+            "took {:?}",
+            started.elapsed()
         );
     }
 

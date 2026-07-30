@@ -25,8 +25,8 @@ pub use client::{
     AnthropicClient, AuthSource, MessageStream,
 };
 pub use error::{
-    classify_auth_failure, ApiError, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE, CODE_PROVIDER_AUTH,
-    CODE_PROVIDER_UNREACHABLE,
+    classify_auth_failure, ApiError, BaseUrlProblem, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
+    CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
 };
 pub use login::{
     constant_time_eq, open_browser, run_login, sanitize_for_terminal, wait_for_verified_callback,
