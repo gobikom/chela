@@ -16,6 +16,16 @@
 //!   but nothing exercised the mismatch path; without the comparison the flow is CSRF-open.
 //! - **The authorize URL is not logged.** It carries `state` and `code_challenge`; upstream
 //!   printed it unconditionally, which put both into whatever captures stderr.
+//! - **The manual fallback also triggers on "no display", not only on "spawn failed".**
+//!   Upstream printed the URL only when spawning `xdg-open`/`www-browser` returned `Err`. A
+//!   successful spawn is not evidence a browser opened — on a headless host with an opener
+//!   installed, the process spawns fine and exits non-zero moments later with nothing
+//!   watching, so the URL was never printed and there was no way to reach the page (chela#37).
+//!   The browser is now attempted only when [`gui_available`] reports a display; when it does
+//!   not, the spawn is skipped and the URL prints immediately. The original "spawn returned
+//!   `Err`" trigger is unchanged and still fires on its own when a display IS present but the
+//!   spawn fails anyway (no opener installed, wrong `$PATH`, etc.) — this is a second, earlier
+//!   check added ahead of it, not a replacement for it.
 //! - **Only a verified callback ends the login.** State is checked before the `error` branch,
 //!   and unverified callbacks are answered and ignored rather than terminating the flow.
 //!
@@ -26,6 +36,13 @@
 //!   that callback verifies. What it cannot do is forge a *success* — the code half needs the
 //!   PKCE verifier, which never leaves this process. So the residual is **denial of the
 //!   login by a local reader of argv**, not credential theft.
+//!
+//!   Same residual, second surface: the URL fallback (previous bullet) puts `state` on stderr,
+//!   which is now the deterministic path on every headless host rather than only the ones
+//!   missing an opener — and stderr is typically *persisted* on exactly those hosts (journald,
+//!   CI logs, cron mail), where argv exposure was only ever transient. The impact class is
+//!   unchanged (denial, not credential theft, for the reasons above); only the reachability
+//!   and the log lifetime changed.
 //! - **The accept loop is bounded and non-blocking.** The deadline is evaluated on every
 //!   iteration rather than only when the socket is idle, and each callback is handled off the
 //!   loop thread. Handling inline meant one peer that connected and sent nothing blocked every
@@ -148,17 +165,34 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
     // permanent one. Only the authorization host and our own redirect URI are logged; the
     // full URL appears solely in the fallback below, where a human has to read it to
     // continue and there is no alternative.
+    //
+    // `oauth.authorize_url` is config-supplied (`$CHELA_HOME/config.json`) with no
+    // scheme/host validation, so `authorize_host` is sanitised before it reaches stderr —
+    // this line runs on EVERY login, not only the no-display/spawn-failed fallback, so it is
+    // the wider of the two exposures a hostile config value could reach (chela#37 round 2).
+    // `sanitize_for_terminal`'s 200-char bound is a feature here, not the truncation hazard
+    // that ruled it out for the full authorize URL: a host is display-only.
     eprintln!(
         "chela: opening the authorization page at {}",
-        authorize_host(&oauth.authorize_url)
+        sanitize_for_terminal(&authorize_host(&oauth.authorize_url))
     );
     eprintln!("chela: listening for the OAuth redirect on {redirect_uri}");
-    if let Err(error) = open_browser(&authorize_url) {
-        eprintln!("chela: could not open a browser automatically ({error})");
-        eprintln!(
-            "chela: open this URL manually — it contains a one-time secret, do not share it:"
-        );
-        eprintln!("{authorize_url}");
+
+    // A successful `spawn()` is not evidence a browser opened (chela#37): on a headless host
+    // with an opener installed, xdg-open/www-browser spawn fine and exit non-zero moments
+    // later with nothing watching. Asking "is there a display" up front is the actual
+    // question and has no such race, so when there is none the spawn is skipped entirely —
+    // pointing an opener at a display that does not exist buys nothing.
+    let display = env_var_display("DISPLAY");
+    let wayland = env_var_display("WAYLAND_DISPLAY");
+    if gui_available(display.as_deref(), wayland.as_deref()) {
+        if let Err(error) = open_browser(&authorize_url) {
+            eprintln!("chela: could not open a browser automatically ({error})");
+            print_authorize_url_manually(&authorize_url);
+        }
+    } else {
+        eprintln!("chela: no display detected");
+        print_authorize_url_manually(&authorize_url);
     }
 
     // Only a callback whose `state` matches reaches this point. A local peer cannot forge a
@@ -407,6 +441,81 @@ pub fn sanitize_for_terminal(text: &str) -> String {
     out
 }
 
+/// Same character policy as [`sanitize_for_terminal`] — printable ASCII plus space survives,
+/// everything else becomes a visible `\xHH` escape — but with no length cap.
+///
+/// `oauth.authorize_url` comes from `$CHELA_HOME/config.json` with no scheme/host validation,
+/// and is printed verbatim so the operator can copy it into a browser. `sanitize_for_terminal`
+/// is unsuitable here: its `MAX = 200` would truncate a real authorize URL (client_id +
+/// redirect_uri + scope + state + code_challenge, all percent-encoded, comfortably exceeds
+/// 200 chars) and hand back a URL the login cannot actually use — worse than the injection
+/// this exists to stop. A legitimate URL is already all printable ASCII, so this is a no-op on
+/// the happy path; it only changes anything if the configured `authorize_url` carries a
+/// control character.
+#[must_use]
+fn escape_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == ' ' || ch.is_ascii_graphic() {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("\\x{:02x}", ch as u32 & 0xff));
+        }
+    }
+    out
+}
+
+/// Read a display-related env var without collapsing "set but not valid UTF-8" into the same
+/// `None` as "genuinely unset" — silently would repeat the class of failure `read_base_url`
+/// (`client.rs`) already treats as a distinct, reported error rather than absence. The value is
+/// still folded into `None` either way — a non-Unicode `DISPLAY` is not a usable display
+/// specifier any more than an empty one is — but the fact that it happened is logged so the
+/// operator-facing message stays honest about why no display was detected.
+fn env_var_display(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!(
+                "chela: {name} is set but is not valid UTF-8; treating it as having no display"
+            );
+            None
+        }
+    }
+}
+
+/// Whether there is a display to open a browser on, per `DISPLAY` and `WAYLAND_DISPLAY`.
+///
+/// Pure and takes the env values as arguments rather than reading the process environment
+/// itself, so the decision is testable without `test_env_lock()` — there is nothing here to
+/// race with another test's `std::env::set_var`.
+///
+/// `Some("")` is treated exactly like `None`, and so is a whitespace-only value (trimmed before
+/// the check): neither is a usable display specifier, so a variable that is merely *set*
+/// carries no more information than one that is absent — deciding otherwise would count a
+/// leftover `export DISPLAY=` as a working display. The two variables are combined with OR, not
+/// AND: a display counts as available the moment EITHER protocol has one. Requiring both would
+/// misclassify an ordinary X11-only desktop as headless, since `WAYLAND_DISPLAY` is unset there
+/// by default — the exact "empty-but-set-elsewhere" trap that would turn a working desktop
+/// login into stderr URL-spam, which is what printing unconditionally (option 1, rejected in
+/// chela#37) was avoiding in the first place.
+#[must_use]
+fn gui_available(display: Option<&str>, wayland: Option<&str>) -> bool {
+    fn is_set(value: Option<&str>) -> bool {
+        value.is_some_and(|v| !v.trim().is_empty())
+    }
+    is_set(display) || is_set(wayland)
+}
+
+/// Print the authorize URL for the operator to open by hand.
+///
+/// Shared by both fallback sites (no display detected, and a display present but the spawn
+/// failed) so the two paths cannot drift into printing different warnings around the same URL.
+fn print_authorize_url_manually(authorize_url: &str) {
+    eprintln!("chela: open this URL manually — it contains a one-time secret, do not share it:");
+    eprintln!("{}", escape_control_chars(authorize_url));
+}
+
 /// Host of the authorization endpoint, for logging without the query string.
 #[must_use]
 fn authorize_host(authorize_url: &str) -> String {
@@ -461,9 +570,14 @@ fn handle_callback_stream(mut stream: TcpStream) -> Result<OAuthCallbackParams, 
 
 /// Hand a URL to the platform browser opener.
 ///
+/// Only called when [`gui_available`] reports a display — a genuinely headless caller (no
+/// `DISPLAY`/`WAYLAND_DISPLAY`) never reaches this function at all; `run_login` skips straight
+/// to printing the URL in that case. So a `NotFound` here means a display IS present but no
+/// opener is installed for it, not "this host is headless".
+///
 /// # Errors
-/// [`io::ErrorKind::NotFound`] when no opener exists — headless CI, typically, where the
-/// caller falls back to printing the URL.
+/// [`io::ErrorKind::NotFound`] when no opener exists, where the caller falls back to printing
+/// the URL.
 pub fn open_browser(url: &str) -> io::Result<()> {
     let candidates: Vec<(&str, Vec<&str>)> = if cfg!(target_os = "macos") {
         vec![("open", vec![url])]
@@ -489,8 +603,8 @@ pub fn open_browser(url: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        authorize_host, constant_time_eq, sanitize_for_terminal, wait_for_verified_callback,
-        wait_for_verified_callback_until, LoginError, CALLBACK_TIMEOUT,
+        authorize_host, constant_time_eq, gui_available, sanitize_for_terminal,
+        wait_for_verified_callback, wait_for_verified_callback_until, LoginError, CALLBACK_TIMEOUT,
     };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -643,6 +757,76 @@ mod tests {
         assert!(!rendered.contains('\n'), "{rendered}");
     }
 
+    #[test]
+    fn authorize_url_escaping_strips_control_chars_without_truncating() {
+        // The authorize URL is real config-supplied text with no scheme/host validation, and
+        // must remain intact for the operator to actually use — this is the reason
+        // sanitize_for_terminal (bounded at 200 chars) is unsuitable here.
+        let hostile = format!(
+            "https://evil.example/oauth\u{1b}[2Jauthorize?state={}",
+            "x".repeat(300)
+        );
+        let safe = super::escape_control_chars(&hostile);
+        assert!(!safe.contains('\u{1b}'), "escape survived: {safe:?}");
+        assert!(safe.contains("\\x1b"), "escape not shown: {safe:?}");
+        assert_eq!(
+            safe.chars().count(),
+            hostile.chars().count() + 3,
+            "must not truncate — a truncated URL cannot be used to complete login"
+        );
+    }
+
+    // -------------------------------------------------- headless display detection (chela#37)
+
+    #[test]
+    fn no_display_at_all_means_no_gui() {
+        // The bug this fixes: a successful spawn is not evidence a browser opened, so the
+        // manual-URL fallback must not depend on the spawn outcome when there is plainly no
+        // display to open anything on.
+        assert!(!gui_available(None, None));
+    }
+
+    #[test]
+    fn an_x11_only_desktop_is_not_headless() {
+        // WAYLAND_DISPLAY is unset by default on an X11-only desktop. Requiring BOTH variables
+        // to carry a display (AND-of-emptiness) would call this headless and print the URL on
+        // a working desktop — the URL-spam trap. DISPLAY alone is sufficient.
+        assert!(gui_available(Some(":0"), None));
+    }
+
+    #[test]
+    fn a_wayland_only_desktop_is_not_headless() {
+        // Symmetric case: DISPLAY unset, WAYLAND_DISPLAY carrying the display.
+        assert!(gui_available(None, Some("wayland-0")));
+    }
+
+    #[test]
+    fn empty_but_set_counts_as_unset() {
+        // DISPLAY="" is a real state (chela#37 amendment), distinct from DISPLAY being absent
+        // from the environment entirely. Ruling: an empty value is not a usable display
+        // specifier, so it is treated the same as absent — on both variables at once, and
+        // when only one of the two is empty and the other carries a real display.
+        assert!(!gui_available(Some(""), Some("")));
+        assert!(!gui_available(Some(""), None));
+        assert!(!gui_available(None, Some("")));
+        assert!(
+            gui_available(Some(""), Some("wayland-0")),
+            "an empty DISPLAY must not suppress a real WAYLAND_DISPLAY"
+        );
+        assert!(
+            gui_available(Some(":0"), Some("")),
+            "an empty WAYLAND_DISPLAY must not suppress a real DISPLAY"
+        );
+    }
+
+    #[test]
+    fn whitespace_only_counts_as_unset() {
+        // A value of all-whitespace is no more a usable display specifier than an empty one —
+        // same ruling, extended rather than special-cased.
+        assert!(!gui_available(Some("   "), Some("\t")));
+        assert!(gui_available(Some("   "), Some("wayland-0")));
+    }
+
     // --------------------------------------------------------- URL redaction (R: M2-1)
 
     #[test]
@@ -664,6 +848,25 @@ mod tests {
             "platform.claude.com"
         );
         assert_eq!(authorize_host(""), "the authorization server");
+    }
+
+    #[test]
+    fn a_hostile_configured_host_cannot_steer_the_terminal() {
+        // `authorize_host`'s input is `oauth.authorize_url`, which is config-supplied with no
+        // scheme/host validation, and its output is printed on EVERY login (not only a
+        // fallback path) — round 2 of chela#37's review demonstrated a control character
+        // surviving `authorize_host` unchanged (it splits on "://" and "/", neither of which
+        // strips ANSI escapes) and reaching the "opening the authorization page at ..." line
+        // raw. `run_login` now wraps this print in `sanitize_for_terminal`; this test pins the
+        // composition it depends on rather than exercising `run_login` itself.
+        let hostile = "\u{1b}[2J\u{1b}[31mevil.example";
+        let host = authorize_host(&format!("https://{hostile}/oauth/authorize"));
+        assert_eq!(
+            host, hostile,
+            "authorize_host itself does not strip anything"
+        );
+        let printed = sanitize_for_terminal(&host);
+        assert!(!printed.contains('\u{1b}'), "escape survived: {printed:?}");
     }
 
     // -------------------------------------------------------------- state comparison (CSRF)
