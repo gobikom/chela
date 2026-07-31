@@ -14,9 +14,12 @@ permissions:
 # which bash treats as data. `if:` conditions are evaluated by GitHub, not bash, and are
 # safe. Any new `run:` step must follow this rule — see ci/test-bench-separation.sh for
 # the regression test.
+env:
+  PATH: /home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openclaw]
     # A backstop, not a performance target. Per-test defences only cover the failure modes
     # someone anticipated; a job-level bound covers the ones nobody did, which is the whole
     # point (chela#36 — during PR #29 a harness bug made a mutation run hang instead of going
@@ -112,7 +115,7 @@ jobs:
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
   bench-separation:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openclaw]
     # No compilation in this job — a git diff and a bash self-test, both a few seconds. Five
     # minutes is already an order of magnitude of headroom.
     timeout-minutes: 5
