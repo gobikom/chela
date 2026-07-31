@@ -43,11 +43,7 @@ max = 25000
 chela-context = 264
 chela-kernel = 973
 chela-policy = 0
-<<<<<<< HEAD
-chela-providers = 1879
-=======
-chela-providers = 3105
->>>>>>> origin/main
+chela-providers = 3186
 chela-rpc = 0
 chela-tools = 1710
 chela-transport = 306
