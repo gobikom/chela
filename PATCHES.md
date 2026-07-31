@@ -2065,3 +2065,390 @@ chela-tools 2454 → 2555 production, 1587 → 1710 test; total 8350 → 8451 an
 test LOC is `a_child_that_closes_its_own_pipes_cannot_disarm_the_timeout` and its
 `execute_bash_within` harness; the +101 production is `reap_within`, `REAP_GRACE_MS`, and the
 notes on why the deadline is shared.
+
+### chela#42 — the credential newtype, and what it replaces (2026-07-30)
+
+`crates/chela-providers/src/client.rs` is a governed vendored file (`vendor/MANIFEST.md`,
+MODIFIED), so this change gets its own dated section. `crates/chela-providers/src/secret.rs` is
+written fresh and is recorded in the MANIFEST's written-fresh table; upstream carries credentials
+as bare `String`, so there is no vendor source to diverge from.
+
+**What was enforced before, stated exactly.** PR #41 gave `expect_auth_error` and
+`assert_credential_eq`, two helpers whose bodies discard a credential payload rather than
+rendering it. That is a body-level discard inside two functions, and it is opt-in: nothing
+requires a future test to route through them and no gate detects a bypass. The four bypasses
+PR #41's security review compiled are listed in the section above; none of them adds a bound
+anywhere, so none would look like anything in review.
+
+**What is enforced now.** The credential is `Credential`, a newtype whose only formatting path is
+a hand-written `Debug` printing `Credential([REDACTED])`. `AuthSource`'s variants hold it, the
+accessors return `Option<&Credential>` instead of `Option<&str>`, and `read_api_key` returns
+`Result<Credential, ApiError>`.
+
+| PR #41 bypass | Status now | Proven by |
+|---|---|---|
+| 1. `result.expect_err("…")` on the `read_api_key` result | still compiles, renders `Credential([REDACTED])` | `client::tests::pattern_1_expect_err_renders_redacted_not_the_credential` |
+| 2. a sibling helper taking `T: Display` | does not compile | `secret::tests::credential_implements_none_of_the_traits_that_would_re_open_rendering` — see the correction below, this is NOT proven by the doctest |
+| 3. `assert_eq!(result.unwrap(), expected)` | still compiles, renders `[REDACTED]` both sides | `client::tests::pattern_3_assert_eq_renders_redacted_on_both_sides` |
+| 4. `expect_auth_error` itself | unchanged — still discards | PR #41's test, kept as written |
+
+**`PartialEq`/`Eq` are implemented on purpose.** Pattern 3 is a leak and the tempting fix is to
+make the comparison impossible. Then the next author who needs an equality assertion deletes the
+newtype to get it back, and the property goes with it. Keeping the assertion COMPILING and its
+output redacted is what survives contact with a future test author.
+
+## WHAT THIS DOES NOT COVER — chela#79
+
+**This PR does not make credential redaction complete in `chela-providers`, and an earlier draft
+of this entry implied it did.**
+
+chela#42's issue body asserts that "every other credential-bearing type in `chela-providers`
+already does this" and that `read_api_key` "is the one place that opts out of the crate's own
+discipline". **PR #77's security review falsified that premise.** `OAuthTokenSet`,
+`PkceCodePair`, `OAuthTokenExchangeRequest` and `OAuthRefreshRequest` have hand-written redacted
+`Debug` impls AND `pub` bare `String` fields — so they protect the container and not the
+contents, which is verbatim the defect `secret.rs` opens by describing.
+`assert_eq!(token_set.access_token, x)` is leak pattern 3 reproduced on the type that actually
+carries the credential between the store and `AuthSource`. `read_api_key` was never the one place
+that opted out; it was the one place anyone had looked.
+
+Worse, `oauth::OAuthTokenSet` derives `Serialize`, and `chela_context::render_tool_output` is
+generic over `T: Serialize` and terminates on stdout — **a rendering path with no `Debug` in it
+at all**. Everything #42 builds protects against `Debug`, and the scanner below is blind to it
+for the same reason.
+
+Ruled to **chela#79** by devlead-claude rather than bolted on here: it needs its own design (a
+hand-written `Serialize` for `StoredOAuthCredentials` is a decision about the on-disk format) and
+its own falsifiers on the serialization path, and putting a second security mechanism through a
+review loop that is measuring the first one is what four rounds of expanding confinement surface
+cost on #74.
+
+## Round 1 of review — the check this PR is built on was green for the wrong reason
+
+Three agents. The critical finding was reached independently by two of them, and it is the
+sharpest instance yet of this project's recurring defect.
+
+**The whole-crate scanner passed with its field matcher disabled.** Replacing
+`credential_field`'s body with `None` — so it can never find anything, in any file — left
+`no_credential_field_in_this_crate_is_printable_by_a_derived_debug` reporting **ok**, while the
+unit-level positive control went red. It also passed against three *real* leaking structs, each
+built as compiling code and confirmed to print a live secret under `{:?}`: a rustfmt-wrapped
+`#[derive(\n Debug,\n)]`, a `#[cfg_attr(all(), derive(Debug))]`, and an ordinary
+`mod inner { … }`. Two further blind spots came out of the same review: `pub(crate)` fields, and
+a doc comment sitting between the derive and the item.
+
+**The cause was not the parser — it was the guard.** The vacuity guards counted files and
+`Debug`-deriving items and nothing else, so *they measured a quantity unrelated to the mechanism
+under test*: `types.rs` alone contributes ~18 such items, which kept `debug_items >= 10`
+satisfied no matter what the field matcher did. A guard that cannot go red when the thing it
+guards is removed is not a guard. That sentence generalises past this scanner and is the reason
+this paragraph is here rather than in a commit message.
+
+The rewrite joins wrapped attributes before deciding, understands `cfg_attr(…, derive(…))`,
+recognises items at any brace depth so nested modules are seen, strips full visibility
+qualifiers, and does not let a comment detach an attribute from its item. **The guard is now
+tied to the mechanism**: every real file is re-scanned with a known offender appended, and the
+scan must find it — which fails if the matcher stops matching, if the parser gives up part way
+through that file, or if the file's own content masks the offender.
+
+| perturbation | before | after |
+|---|---|---|
+| `credential_field` returns `None` unconditionally | green | red, on the first file scanned |
+| real leaking struct, rustfmt-wrapped derive, in `client.rs` | green | red |
+| real leaking struct, `cfg_attr` derive, nested `mod`, `pub(crate)` field | green | red |
+
+**The `compile_fail` doctests do not enforce anything, and the correction is on the record.**
+A `compile_fail` block passes for ANY compilation failure, and rustdoc has no
+expected-diagnostic matching on stable — verified directly: a block marked `compile_fail,E0277`
+is accepted when its snippet fails with E0599 instead. Round 1 proved the practical version by
+putting a typo in the `Display` block and watching it pass. The positive control over `String`
+shows the harness works, which is a different claim from "the block above failed for the reason
+stated", and the second claim is the one this file originally made. devlead-claude had credited
+that control as evidence and struck it.
+
+Enforcement is now
+`credential_implements_none_of_the_traits_that_would_re_open_rendering`, an autoref-
+specialization probe: the inherent method exists only when its bound holds, so when it does not,
+method resolution autorefs and finds the trait default instead. The answer is a runtime bool, so
+it can be asserted and made red — adding `impl Display for Credential` or
+`impl AsRef<str> for Credential` each turn it red, verified. It covers `Display`,
+`AsRef<str>`, `Deref<Target = str>` and `Into<String>`, with `String` as a positive control for
+all four (a probe that answered "false" for everything — the failure mode that makes the
+assertions vacuous — fails on the control first). The probe must expand at the call site with a
+concrete type: a generic `fn probe<T>()` is type-checked once where nothing is known about `T`
+and answers "false" for everything, including `String`.
+
+`AsRef<str>` also got its own doctest. It had been riding on the `Deref` block, and deref
+coercion does not exercise `AsRef` — so a future `impl AsRef<str> for Credential` would have
+left every doctest passing while opening every `S: AsRef<str>` sink to a credential.
+
+**`x-api-key` was not marked sensitive while `Authorization` was — by accident.**
+`RequestBuilder` implements `Debug` and prints its headers, and `HeaderValue`'s `Debug` prints
+the value verbatim unless `is_sensitive` is set. `bearer_auth` sets it; `header` does not. So one
+`dbg!` on a builder printed the API key in cleartext next to a redacted bearer token, which is
+worse than neither being marked: the redacted one makes the output look like redaction is
+working. `sensitive()` now marks it, and `both_credential_headers_are_marked_sensitive` pins
+BOTH — the `Authorization` case because a protection that is incidental to a dependency
+regresses silently on a version bump.
+
+**`capture_panic_message` mutated the process-global panic hook with no lock.**
+`take_hook`/`set_hook` are not thread-local and this crate's tests run in parallel; two
+overlapping windows finishing out of order leave the wrong hook installed, and the case that
+matters is the DEFAULT hook being restored inside a still-open window — which would print a real
+regression's secret to stderr before that test's assertions ran. The side channel the silencing
+exists to close, defeated by the silencing itself. The lock is documented as a precondition
+rather than taken inside (the call sites already hold it and `Mutex` is not reentrant), and the
+one call site that did not hold it now does. Residual, named: this serialises the sites that
+mutate the hook, not unrelated tests that panic during the window — that direction loses a
+diagnostic rather than printing a secret.
+
+**The scanner's limits are now stated in its own docs**, because an unstated limit reads as
+coverage: named fields only, textual type matching, `Debug` treated as THE rendering path so
+`Serialize` is invisible (chela#79), and this crate's `src/` only.
+
+**LOC re-pinned in the same commit**, across `loc-budget.toml` and `ci/test-loc-gate.sh`, and
+re-derived from `scripts/loc-gate.sh` on the rebased tree rather than by adding the pre-rebase
+delta to the new base: chela-providers 3004 → 3206 production and 1798 → 2466 test; total
+8451 → 8653 and 5196 → 5864. The test growth is this change's own tests — the newtype's
+behaviour tests, the four trait probes, the scanner's fixtures including the six shapes that
+defeated its first version, the two leak-pattern tests with their `SeededCredential` fixture, and
+the sensitive-header test. The production growth is `secret.rs`, most of it doc comment.
+
+### chela#42 round 2 — the rewritten guard was still green for the wrong reason (2026-07-30)
+
+Both round-2 agents independently reproduced a hole in the scanner that round 1 had just
+rewritten to close exactly this class. That is the second time on this PR, and the fourth
+distinct "green for the wrong reason" across #74 and #42 combined.
+
+**The scanner counted braces over raw lines, comments and string literals included.** A single
+stray `}` in a TRAILING `//` comment, a doc comment, or a block comment closed the enclosing
+item one line early, so a credential field declared after it was never visited. The end-of-file
+canary was unaffected — depth had self-corrected by then — so the guard still reported the file
+as scanned. Both agents demonstrated it against real crate source with a struct proven to print
+a live secret under `{:?}`.
+
+**This repo had already written the lesson down.** `scripts/loc-gate.sh`'s own header says
+"nesting block comments, raw-string delimiters, and `'{'` versus `&'a str` all defeat brace
+matching done with grep", which is why `loc-count.py` is a real lexer. The scanner did not apply
+it. `code_only` is now a line-state lexer that blanks comment text and string/char literal
+contents before either brace counting or field matching sees them, with fixtures for the
+trailing comment, doc comment, block comment, string literal, char literal `'}'`, raw string,
+and the `&'a str` lifetime that must NOT be mistaken for one.
+
+**The trait probes tested `Credential` and not `&Credential`.** `impl Display for &Credential`
+and `impl AsRef<str> for &Credential` both COMPILE — std's blanket `impl<T: Display> Display for
+&T` only fires when `T` itself is `Display`, so there is no coherence conflict — and round 2
+wrote both, proved `format!("{}", &credential)` returned the secret through a generic
+`S: AsRef<str>` sink, and watched the probe stay green. The probes now instantiate
+`&Credential` and `&&Credential` as well. The reference CONTROLS are pinned as an exact matrix
+including false cases (`&String` is not `Deref<Target = str>`; `&&String` is not
+`Into<String>`), so a probe that collapsed to a constant fails whichever constant it collapsed
+to.
+
+**`sensitive()` implemented the anti-pattern its own comment named.** The comment said "the
+fallback that would hide it is exactly the shape this crate keeps removing" and then substituted
+a placeholder when `HeaderValue::from_str` rejected the bytes — marked sensitive, so it looked
+like a redacted credential. A key with a stray newline went to the API as the literal
+`chela-invalid-credential-bytes` and came back a remote 401 with no local diagnostic.
+`AuthSource::apply` is now `Result<RequestBuilder, ApiError>` and rejects, like `read_base_url`
+does. The error names the HEADER and never the value, for the reason `BaseUrlProblem` carries no
+value: reproducing rejected bytes in a message re-opens the leak at the error path.
+
+`Authorization` is now built and marked here rather than through reqwest's `bearer_auth`. Its
+protection was incidental to a dependency, and an incidental protection sitting beside an
+unmarked `x-api-key` is what made the unmarked one look redacted.
+
+**`capture_panic_message`'s precondition is now checked, not just documented.** Round 2 built a
+deterministic two-thread reproduction of the violation. A `try_lock` that SUCCEEDS proves nobody
+holds the mutex, so the caller does not either. One-sided and stated as such: another thread
+holding it also yields `Err`, so a violation can hide behind an unrelated holder — it fails to
+catch rather than falsely accusing.
+
+| perturbation | result |
+|---|---|
+| `code_only` returns the raw line | red on the trailing-comment fixture |
+| `impl Display for &Credential` | red — "&Credential must not implement Display" |
+| restore the substituting fallback in `sensitive()` | red — "a credential with a newline must not build a request" |
+| drop the lock guard at the `secret.rs` call site | red — the precondition assert fires |
+
+**LOC re-pinned in the same commit**: chela-providers 3206 → 3231 production and 2466 → 2738
+test; total 8653 → 8678 and 5864 → 6136.
+
+### chela#42 round 3 — the same class, one level deeper (2026-07-30)
+
+Both round-3 agents independently found the same critical, and it is the third instance of one
+class on this PR.
+
+**`code_only` tracked block comments with a `bool`, and Rust block comments NEST.**
+`/* outer /* inner */ still outer, } */` is one comment — confirmed against `rustc` — and a bool
+exits at the first `*/`, one level early. Everything after it is counted as code, so the stray
+`}` went back into the brace count and hid the field declared after it, while the end-of-file
+canary still passed. Round 2's defect, reopened by a new route.
+
+`scripts/loc-gate.sh`'s header lists "nesting block comments" FIRST among what defeats brace
+matching. Round 2 quoted that line in the doc comment of the lexer it was writing, and did not
+implement the first item on the list. The comment tracker is now a depth counter, with fixtures
+for single-line and multi-line nesting.
+
+**A wrapper around a `Credential` is not covered by the type, and nothing here failed.**
+`struct LoggableAuth(Credential)` with a hand-written `Display` calling `expose_secret()`
+compiles and renders the real secret. The trait probes only instantiate `Credential` and its
+references; the scanner only sees named fields under a derived `Debug`. Both agents wrote it,
+ran it, and watched the whole suite stay green.
+
+Documented — and made catchable. Such a wrapper MUST call `expose_secret` to reach the bytes,
+the field being private with no second accessor, so
+`every_expose_secret_call_site_is_accounted_for` pins the call sites per file. A new one changes
+a number and has to be justified in the diff, the same protection `[test_loc_baseline]` uses.
+Stated for what it is: a VISIBILITY mechanism, not a prohibition, and it reads this crate only.
+
+**Two self-inflicted faults in that audit test, both caught by it failing rather than by
+reasoning.** It first matched its own literal in the matcher and reported one call site too many.
+Then it counted the `LoggableAuth` example in this module's header — documentation ABOUT the
+hazard read as an instance of it. The needle is now assembled at runtime and counted through the
+same lexer the scanner uses, so a mention in a comment or a string is not a call site. Then it
+fired a third time, correctly, when a replacement assertion added a real call site during the
+`is_empty` removal below — which is the mechanism working.
+
+**`is_empty()` removed.** It had no production caller; only its own unit test used it. An unused
+public accessor on a credential type is surface with no user.
+
+| perturbation | result |
+|---|---|
+| block-comment depth back to a bool | red on the nested-comment fixture |
+| add the leaking `LoggableAuth` wrapper | red — the audit list changed |
+
+**LOC re-pinned in the same commit**: chela-providers 3231 → 3244 production and 2738 → 2828
+test; total 8678 → 8691 and 6136 → 6226.
+
+### chela#42 round 4 — the audit list was a grep, and the matcher was line-shaped (2026-07-30)
+
+Fourth round, fourth instance of the same class. Both findings were compiled and run, not argued.
+
+**`every_expose_secret_call_site_is_accounted_for` matched the literal `.expose_secret()`.**
+Three ordinary shapes do not contain that substring and were invisible to it:
+`Credential::expose_secret(c)` (UFCS, no leading dot), `let f = Credential::expose_secret;`
+(a function pointer, no call parens at all), and an ordinary `c.expose_secret()` in
+**`chela-tools`** — which the walk never opened, because it read this crate's `src/` only while
+`Credential` is `pub`-exported. The audit introduced in round 3 to catch the wrapper class could
+be bypassed by writing the same call three slightly different ways.
+
+It now counts USES of the name — reached through `.` or `::`, and not a prefix of a longer
+identifier — across every crate in the workspace, keyed by path under `crates/` rather than by
+bare file name, since every crate has a `lib.rs` and two of them would land as indistinguishable
+rows. `the_use_counter_sees_every_call_shape_and_no_definition` is the counter's own positive
+control: it pins that the three defeat shapes count, and that the `pub fn` definition and a name
+like `expose_secret_returns_the_value` do not — so the pin measures call sites and not how
+things happen to be named.
+
+**The field matcher was line-shaped, and two ordinary layouts hid a real leak.**
+`struct Session { api_key: String }` on one line set the item's depth on the same line whose
+braces had not been counted yet, so `depth > open_at` was never true and the field was never
+inspected. And `id: u32, api_key: String,` packed onto one line read as a single field named
+`id`, because the split takes the FIRST colon. Both print a live secret under `{:?}`.
+
+Fixed by re-flowing the code before the state machine sees it: every brace and every top-level
+comma starts its own line, so both shapes become the multi-line form already handled. Attribute
+lines pass through untouched — splitting their commas would tear `#[derive(Debug, Clone)]` in
+half. The item now opens at its BRACE rather than at its header, because after re-flowing the
+header line contributes no braces and would otherwise close the item in the iteration that
+opened it. Fixtures added for the one-line struct, packed fields, both together, a generic type
+whose parameters contain a comma, and a tuple struct followed by a braced item — the last
+because a pending open must lapse rather than latch onto the next brace it sees.
+
+**The file walk is recursive**, and reaches every crate. `read_dir` does not recurse; no crate
+has a subdirectory under `src/` today, so nothing was missed — but `scripts/loc-gate.sh` uses
+`find -L` and would have counted a file the credential gates could not see. A gate whose reach
+silently differs from the budget gate's is the same shape as everything else in this section.
+
+| perturbation | result |
+|---|---|
+| `Credential::expose_secret(c)` added to `client.rs` | red — client.rs 2 → 3 |
+| `let f = Credential::expose_secret;` in `client.rs` | red — client.rs 2 → 3 |
+| `c.expose_secret()` added to `chela-tools/src/lib.rs` | red — a new row appears |
+| leaking file planted in `src/nested/` (scratch copy) | red — the nested file is scanned |
+
+**LOC re-pinned in the same commit**: chela-providers 3244 production unchanged and 2828 → 3014
+test; total 8691 unchanged and 6226 → 6412.
+
+### chela#42 round 5 — the scanner stops claiming to be a gate (2026-07-30)
+
+Round 5 returned four findings and, at my request, a convergence judgement. The judgement was
+that one half of this work had not converged and structurally could not. devlead-claude ruled
+**option (B)**: keep the source scan, reframed as a best-effort lint. This section records why,
+because the reasoning generalises past this module.
+
+**Round 5's findings, none of them contrived.** A workspace crate outside `crates/` — an
+`xtask/`, a `fuzz/` — calling `expose_secret` was permanently invisible to the call-site pin. A
+`where` clause on its own line, which is what rustfmt emits for ANY bounded generic struct, made
+the field scan miss the credential entirely; likewise a wrapped generic list and an enum with a
+`where` clause. A const-generic block default (`struct S<const N: usize = { 1 + 2 }>`) opened the
+item on the wrong brace. A dispatch macro — `call_it!(cred, expose_secret)` — was invisible to
+the call-site pin from the FIRST invocation.
+
+**The two mechanisms here converged differently, for a structural reason.**
+
+- The **type-level** guarantees are checked by the COMPILER. Private field, hand-written `Debug`,
+  one audited accessor, and an autoref probe that goes red when `Display` or `AsRef<str>` is
+  added. The oracle is rustc, so there is no grammar left for us to re-derive. Converged in
+  round 1 and untouched since.
+- The **scan** asked US to be the oracle for "no bare credential field exists anywhere" — a
+  negative claim over an open-ended grammar. Every round bought one more spelling. After four
+  rounds of hardening its regression table still had no `where`-clause entry.
+
+**The naming was the defect, not the parser.** A test called
+`every_expose_secret_call_site_is_accounted_for` asserts completeness it does not have, inside a
+change whose entire thesis is that an unstated limit reads as coverage. That is the same defect
+as the round-1 vacuity guard, committed by the author, in the fix for it. Both names are gone:
+`careless_bare_credential_fields_are_absent` and `known_expose_secret_call_sites_are_pinned`
+say what is actually true, and `AUDITED` is now `KNOWN_CALL_SITES`.
+
+devlead-claude's own correction is recorded here too, because the record should carry it: the
+brief that asked for "one mechanical check that a future `#[derive(Debug)]` on a credential type
+is caught" **asked a hand-rolled lexer to establish a negative claim over an open-ended
+grammar**, and that is not achievable. The requirement was reframed, not missed.
+
+**What changed in this commit.**
+
+- The lint's header LEADS with the limit and enumerates all six known-blind shapes: macro
+  dispatch (open, unfixable textually), `Serialize` (open, chela#79), tuple fields (open by
+  construction), type aliases (open), downstream consumers (open by construction), and the four
+  grammar shapes closed here.
+- It states where the sound property lives, so the next person reaches for it instead of
+  hardening the lexer: compiler-checked for the type, and the POSITIVE, ENUMERABLE claim "every
+  credential-bearing field in this crate is typed `Credential`" for the rest — a short list a
+  reviewer can read in full, which chela#79 shortens.
+- The walk covers the WORKSPACE ROOT rather than `crates/`. This is the one round-5 finding
+  worth fixing rather than documenting: it removes a category — where code can live — not one
+  more spelling of a declaration.
+- The `where` clause, wrapped generic list, enum-with-`where` and const-generic-default shapes
+  are fixed, with fixtures. Not required by the ruling; taken because once nothing claims
+  completeness, improving a lint is just improving a lint. The treadmill was never the fixes —
+  it was pairing each fix with a coverage claim.
+
+| perturbation | result |
+|---|---|
+| `xtask/` crate outside `crates/` calling `expose_secret` | red — a new row appears |
+| `where` clause on its own line | red |
+| wrapped generic list, enum with `where`, const-generic default | red |
+| macro dispatch `call_it!(cred, expose_secret)` | **still invisible — documented as open, not claimed** |
+
+**LOC re-pinned in the same commit**: chela-providers 3244 → 3261 production and 3014 → 3105
+test; total 8691 → 8708 and 6412 → 6503.
+
+**Targeted re-review of the reframe (2026-07-30).** Clean on the reframe itself — no name, doc
+line or assertion message left claiming completeness, the `vendor/` exclusion verified correct
+(it is not a workspace member and cannot reference chela's `Credential`), no shape previously
+caught was lost to the `where`-clause work, and the LOC pins match live gate output exactly.
+
+One finding, and it is about the gap LIST rather than the lint's coverage: the entry claiming
+const-generic block defaults CLOSED was true only for a simple expression. A default whose block
+carries a statement — `struct S<const N: usize = { let x = 1; x }>` — was still missed, because
+`reflow` keeps that block inside the header segment and the pending open was cancelled by the
+`;` inside it. Confirmed to pre-date the reframe rather than be introduced by it.
+
+Fixed rather than caveated, so the list stays short and true: `ends_declaration` tests for a `;`
+at the OUTER bracket level instead of anywhere in the segment. Perturbation: revert it to
+`contains(';')` and the new fixture goes red. An over-claiming gap list is the same defect as a
+silent one, pointing the other way, which is why this got fixed at the same standard as the
+findings that produced the list.

@@ -63,7 +63,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, ConversationMessage, LoopConfig};
-use chela_providers::AuthSource;
+use chela_providers::{AuthSource, Credential};
 use chela_tools::AnthropicRuntimeClient;
 
 /// A tool block that starts and delta-streams but never gets its `content_block_stop`, and no
@@ -324,7 +324,7 @@ fn read_one_request(stream: &mut TcpStream) -> Option<()> {
 
 fn runtime_client(server: &CannedServer) -> AnthropicRuntimeClient {
     AnthropicRuntimeClient::with_auth(
-        AuthSource::ApiKey("test-key-not-a-credential".to_string()),
+        AuthSource::ApiKey(Credential::new("test-key-not-a-credential")),
         "claude-opus-5",
         LoopConfig::default(),
         BTreeSet::from(["read_file".to_string()]),

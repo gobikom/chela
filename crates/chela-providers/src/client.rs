@@ -10,6 +10,7 @@ use serde::Deserialize;
 use url::{Host, Url};
 
 use crate::error::{ApiError, BaseUrlProblem};
+use crate::secret::Credential;
 use crate::sse::SseParser;
 use crate::types::{MessageRequest, MessageResponse, StreamEvent};
 
@@ -59,21 +60,25 @@ fn build_http_client() -> reqwest::Client {
         .unwrap_or_else(|error| panic!("could not build the HTTP client: {error}"))
 }
 
+/// The variants hold `Credential`, not `String`. The hand-written `Debug` below already kept
+/// the CONTAINER from printing, but the payload was reachable two ways it did not cover — a
+/// `match` on a public variant, and the `&str` handed out by the accessors — so the protection
+/// stopped at the type's own boundary (chela#42).
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthSource {
     None,
-    ApiKey(String),
-    BearerToken(String),
+    ApiKey(Credential),
+    BearerToken(Credential),
     ApiKeyAndBearer {
-        api_key: String,
-        bearer_token: String,
+        api_key: Credential,
+        bearer_token: Credential,
     },
 }
 
 impl AuthSource {
     pub fn from_env() -> Result<Self, ApiError> {
-        let api_key = read_env_non_empty("ANTHROPIC_API_KEY")?;
-        let auth_token = read_env_non_empty("ANTHROPIC_AUTH_TOKEN")?;
+        let api_key = read_env_credential("ANTHROPIC_API_KEY")?;
+        let auth_token = read_env_credential("ANTHROPIC_AUTH_TOKEN")?;
         match (api_key, auth_token) {
             (Some(api_key), Some(bearer_token)) => Ok(Self::ApiKeyAndBearer {
                 api_key,
@@ -85,8 +90,11 @@ impl AuthSource {
         }
     }
 
+    /// Borrowed and still redacted. This returned `Option<&str>` until chela#42: the type
+    /// protected the container and then handed out an unprotected view of the contents, which
+    /// is the one place that opted out of the crate's own discipline.
     #[must_use]
-    pub fn api_key(&self) -> Option<&str> {
+    pub fn api_key(&self) -> Option<&Credential> {
         match self {
             Self::ApiKey(api_key) | Self::ApiKeyAndBearer { api_key, .. } => Some(api_key),
             Self::None | Self::BearerToken(_) => None,
@@ -94,7 +102,7 @@ impl AuthSource {
     }
 
     #[must_use]
-    pub fn bearer_token(&self) -> Option<&str> {
+    pub fn bearer_token(&self) -> Option<&Credential> {
         match self {
             Self::BearerToken(token)
             | Self::ApiKeyAndBearer {
@@ -114,15 +122,63 @@ impl AuthSource {
         }
     }
 
-    pub fn apply(&self, mut request_builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// The audited exposure boundary in production code: header construction is where a
+    /// credential legitimately becomes bytes on the wire, and `expose_secret` names it so that
+    /// `grep -rn expose_secret crates/` enumerates every such place.
+    ///
+    /// Fallible, and that is the whole point. An earlier version substituted a placeholder
+    /// when a credential could not be a header value, so a key with a stray newline — a
+    /// copy-paste from a `.env`, a secrets manager that appends one — was sent as the literal
+    /// string `chela-invalid-credential-bytes`, marked sensitive so it looked like a redacted
+    /// credential, and came back as a remote 401 with no local diagnostic. Its own comment
+    /// said "the fallback that would hide it is exactly the shape this crate keeps removing"
+    /// and then implemented that fallback (PR #77 round 2). `read_base_url` rejects rather
+    /// than falling back; so does this.
+    pub fn apply(
+        &self,
+        mut request_builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ApiError> {
         if let Some(api_key) = self.api_key() {
-            request_builder = request_builder.header("x-api-key", api_key);
+            request_builder = request_builder.header("x-api-key", sensitive(api_key, "x-api-key")?);
         }
         if let Some(token) = self.bearer_token() {
-            request_builder = request_builder.bearer_auth(token);
+            // Built here rather than through `bearer_auth` so the sensitivity marking is OURS.
+            // reqwest's `bearer_auth` happens to mark it; relying on that made the unmarked
+            // `x-api-key` beside it look redacted, and it would regress on a dependency bump
+            // with nothing to notice.
+            let value = Credential::new(format!("Bearer {}", token.expose_secret()));
+            request_builder =
+                request_builder.header("authorization", sensitive(&value, "authorization")?);
         }
-        request_builder
+        Ok(request_builder)
     }
+}
+
+/// A header value carrying a credential, marked sensitive.
+///
+/// `RequestBuilder` implements `Debug` and prints its headers, and `HeaderValue`'s `Debug`
+/// prints the value VERBATIM unless `is_sensitive` is set. `bearer_auth` sets it; `header`
+/// does not — so before this, one `dbg!` on a builder printed the API key in cleartext while
+/// redacting the bearer token. That is worse than neither being marked: the redacted one makes
+/// the output look like redaction is working (PR #77 review).
+///
+/// Returns `Err` rather than substituting anything. The error names the HEADER and never the
+/// value: `InvalidHeaderValue`'s own `Display` echoes nothing useful, and reproducing the
+/// rejected bytes in a message would re-open the leak at the error path — the same reasoning
+/// that made `BaseUrlProblem` a fieldless enum in chela#31.
+fn sensitive(
+    credential: &Credential,
+    header: &str,
+) -> Result<reqwest::header::HeaderValue, ApiError> {
+    let mut value = reqwest::header::HeaderValue::from_str(credential.expose_secret()).map_err(
+        |_| {
+            ApiError::Auth(format!(
+                "the credential for the `{header}` header cannot be sent as an HTTP header value (its value is deliberately not reported); check it for a stray newline or control character"
+            ))
+        },
+    )?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -171,7 +227,7 @@ impl std::fmt::Debug for OAuthTokenSet {
 
 impl From<OAuthTokenSet> for AuthSource {
     fn from(value: OAuthTokenSet) -> Self {
-        Self::BearerToken(value.access_token)
+        Self::BearerToken(Credential::new(value.access_token))
     }
 }
 
@@ -190,7 +246,7 @@ impl AnthropicClient {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             http: build_http_client(),
-            auth: AuthSource::ApiKey(api_key.into()),
+            auth: AuthSource::ApiKey(Credential::new(api_key)),
             base_url: DEFAULT_BASE_URL.to_string(),
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
@@ -223,8 +279,10 @@ impl AnthropicClient {
     #[must_use]
     pub fn with_auth_token(mut self, auth_token: Option<String>) -> Self {
         match (
-            self.auth.api_key().map(ToOwned::to_owned),
-            auth_token.filter(|token| !token.is_empty()),
+            self.auth.api_key().cloned(),
+            auth_token
+                .filter(|token| !token.is_empty())
+                .map(Credential::new),
         ) {
             (Some(api_key), Some(bearer_token)) => {
                 self.auth = AuthSource::ApiKeyAndBearer {
@@ -393,7 +451,7 @@ impl AnthropicClient {
             .post(&request_url)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json");
-        let mut request_builder = self.auth.apply(request_builder);
+        let mut request_builder = self.auth.apply(request_builder)?;
 
         request_builder = request_builder.json(request);
         request_builder.send().await.map_err(ApiError::from)
@@ -415,8 +473,8 @@ impl AnthropicClient {
 
 impl AuthSource {
     pub fn from_env_or_saved() -> Result<Self, ApiError> {
-        if let Some(api_key) = read_env_non_empty("ANTHROPIC_API_KEY")? {
-            return match read_env_non_empty("ANTHROPIC_AUTH_TOKEN")? {
+        if let Some(api_key) = read_env_credential("ANTHROPIC_API_KEY")? {
+            return match read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
                 Some(bearer_token) => Ok(Self::ApiKeyAndBearer {
                     api_key,
                     bearer_token,
@@ -424,7 +482,7 @@ impl AuthSource {
                 None => Ok(Self::ApiKey(api_key)),
             };
         }
-        if let Some(bearer_token) = read_env_non_empty("ANTHROPIC_AUTH_TOKEN")? {
+        if let Some(bearer_token) = read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
             return Ok(Self::BearerToken(bearer_token));
         }
         match load_saved_oauth_token() {
@@ -438,7 +496,7 @@ impl AuthSource {
                     Err(ApiError::ExpiredOAuthToken)
                 }
             }
-            Ok(Some(token_set)) => Ok(Self::BearerToken(token_set.access_token)),
+            Ok(Some(token_set)) => Ok(Self::BearerToken(Credential::new(token_set.access_token))),
             Ok(None) => Err(ApiError::MissingApiKey),
             Err(error) => Err(error),
         }
@@ -463,8 +521,8 @@ pub fn resolve_startup_auth_source<F>(load_oauth_config: F) -> Result<AuthSource
 where
     F: FnOnce() -> Result<Option<OAuthConfig>, ApiError>,
 {
-    if let Some(api_key) = read_env_non_empty("ANTHROPIC_API_KEY")? {
-        return match read_env_non_empty("ANTHROPIC_AUTH_TOKEN")? {
+    if let Some(api_key) = read_env_credential("ANTHROPIC_API_KEY")? {
+        return match read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
             Some(bearer_token) => Ok(AuthSource::ApiKeyAndBearer {
                 api_key,
                 bearer_token,
@@ -472,7 +530,7 @@ where
             None => Ok(AuthSource::ApiKey(api_key)),
         };
     }
-    if let Some(bearer_token) = read_env_non_empty("ANTHROPIC_AUTH_TOKEN")? {
+    if let Some(bearer_token) = read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
         return Ok(AuthSource::BearerToken(bearer_token));
     }
 
@@ -480,7 +538,9 @@ where
         return Err(ApiError::MissingApiKey);
     };
     if !oauth_token_is_expired(&token_set) {
-        return Ok(AuthSource::BearerToken(token_set.access_token));
+        return Ok(AuthSource::BearerToken(Credential::new(
+            token_set.access_token,
+        )));
     }
     if token_set.refresh_token.is_none() {
         return Err(ApiError::ExpiredOAuthToken);
@@ -568,12 +628,19 @@ fn read_env_non_empty(key: &str) -> Result<Option<String>, ApiError> {
     }
 }
 
+/// The same read, wrapped at the point the value stops being an environment string and starts
+/// being a credential. Wrapping here rather than at each construction site means there is no
+/// window in which a caller holds it as a bare `String`.
+fn read_env_credential(key: &str) -> Result<Option<Credential>, ApiError> {
+    Ok(read_env_non_empty(key)?.map(Credential::new))
+}
+
 #[cfg(test)]
-fn read_api_key() -> Result<String, ApiError> {
+fn read_api_key() -> Result<Credential, ApiError> {
     let auth = AuthSource::from_env_or_saved()?;
     auth.api_key()
         .or_else(|| auth.bearer_token())
-        .map(ToOwned::to_owned)
+        .cloned()
         .ok_or(ApiError::MissingApiKey)
 }
 
@@ -747,6 +814,7 @@ mod tests {
         now_unix_timestamp, oauth_token_is_expired, resolve_saved_oauth_token,
         resolve_startup_auth_source, AnthropicClient, AuthSource, OAuthTokenSet,
     };
+    use crate::secret::Credential;
     use crate::types::{ContentBlockDelta, MessageRequest};
 
     // One lock for the whole crate: `oauth::tests` mutates the same credential
@@ -783,7 +851,7 @@ mod tests {
     /// `assert_eq!` renders both sides through `Debug` on mismatch, the same leak by a
     /// different macro.
     fn assert_credential_eq(
-        result: Result<String, crate::error::ApiError>,
+        result: Result<Credential, crate::error::ApiError>,
         expected: &str,
         context: &str,
     ) {
@@ -791,7 +859,7 @@ mod tests {
             // `Display` on `ApiError`, not `Debug`: M2 made Display redaction-safe.
             Err(error) => panic!("{context}: expected a credential, got error: {error}"),
             Ok(value) => assert!(
-                value == expected,
+                value == Credential::new(expected),
                 "{context}: the credential did not match (both values withheld)"
             ),
         }
@@ -940,11 +1008,11 @@ mod tests {
 
         for auth in [
             AuthSource::None,
-            AuthSource::ApiKey(SECRET.to_string()),
-            AuthSource::BearerToken(SECRET.to_string()),
+            AuthSource::ApiKey(Credential::new(SECRET)),
+            AuthSource::BearerToken(Credential::new(SECRET)),
             AuthSource::ApiKeyAndBearer {
-                api_key: SECRET.to_string(),
-                bearer_token: SECRET.to_string(),
+                api_key: Credential::new(SECRET),
+                bearer_token: Credential::new(SECRET),
             },
         ] {
             let rendered = format!("{auth:?}");
@@ -1091,6 +1159,125 @@ mod tests {
         );
     }
 
+    /// Seeds a REAL credential into an isolated store and re-pins the sources absent on the way
+    /// out. The leak patterns below only prove something when a credential is actually found —
+    /// with none present, `read_api_key` returns `Err` and every assertion passes vacuously.
+    ///
+    /// `Drop` re-pins rather than unsetting, for the reason `PinnedCredentialSources` gives:
+    /// unsetting restores the hazard for whatever runs next.
+    struct SeededCredential {
+        base: std::path::PathBuf,
+    }
+
+    impl SeededCredential {
+        fn new(secret: &str) -> Self {
+            let base = temp_config_home();
+            let chela_home = base.join("seeded-chela-home");
+            std::fs::create_dir_all(&chela_home).expect("seed dir");
+            std::env::set_var("CHELA_HOME", &chela_home);
+            std::env::set_var("CLAUDE_CONFIG_HOME", base.join("absent-claude-home"));
+            std::env::remove_var("ANTHROPIC_API_KEY");
+            std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+            save_oauth_credentials(&crate::oauth::OAuthTokenSet {
+                access_token: secret.to_string(),
+                refresh_token: None,
+                expires_at: Some(now_unix_timestamp() + 3_600),
+                scopes: vec!["user:inference".to_string()],
+            })
+            .expect("seed credential");
+            Self { base }
+        }
+    }
+
+    impl Drop for SeededCredential {
+        fn drop(&mut self) {
+            PinnedCredentialSources::pin(&self.base);
+            if let Err(error) = std::fs::remove_dir_all(&self.base) {
+                eprintln!(
+                    "client tests: could not remove {}: {error}",
+                    self.base.display()
+                );
+            }
+        }
+    }
+
+    /// Distinct from the sentinel above so a cross-test contamination is visible rather than
+    /// masked by a shared constant. `sk-ant`-shaped so the assertions are meaningful.
+    const PATTERN_SENTINEL: &str = "sk-ant-oat01-PATTERN-SENTINEL-MUST-NOT-PRINT-3c7e12";
+
+    /// LEAK PATTERN 1 (chela#42) — `expect_err` on the `Result` from `read_api_key`, the
+    /// original #38-review leak verbatim.
+    ///
+    /// It compiled with no bound added anywhere, because `String: Debug` is in std, so there
+    /// was nothing for a reviewer to see. It STILL compiles — that is the point, the newtype
+    /// makes the leak harmless rather than making the call impossible — and now renders
+    /// `Credential([REDACTED])`.
+    #[test]
+    fn pattern_1_expect_err_renders_redacted_not_the_credential() {
+        let _guard = env_lock();
+        let _seeded = SeededCredential::new(PATTERN_SENTINEL);
+
+        let loaded = super::read_api_key();
+        assert!(
+            loaded.is_ok(),
+            "the leak scenario requires a credential to be FOUND; setup is wrong"
+        );
+
+        let message = crate::capture_panic_message(move || {
+            let _ = loaded.expect_err("a credential was expected to be absent");
+        });
+
+        assert!(
+            !message.contains(PATTERN_SENTINEL),
+            "expect_err rendered the credential: {message}"
+        );
+        assert!(
+            !message.contains("sk-ant"),
+            "the message contains an Anthropic-shaped token: {message}"
+        );
+        assert!(
+            message.contains("[REDACTED]"),
+            "the failure should name the withheld value: {message}"
+        );
+    }
+
+    /// LEAK PATTERN 3 (chela#42) — `assert_eq!` renders BOTH sides through its own `Debug` on
+    /// mismatch. This was live in PR #41.
+    ///
+    /// Deliberately written the naive way, with no helper: a future author reaching for
+    /// `assert_eq!` gets this behaviour without knowing chela#42 exists, which is the whole
+    /// reason `PartialEq` is implemented rather than withheld.
+    #[test]
+    fn pattern_3_assert_eq_renders_redacted_on_both_sides() {
+        let _guard = env_lock();
+        let _seeded = SeededCredential::new(PATTERN_SENTINEL);
+
+        let loaded = super::read_api_key();
+        assert!(loaded.is_ok(), "setup is wrong: no credential was found");
+
+        const EXPECTED_OTHER: &str = "sk-ant-oat01-EXPECTED-OTHER-MUST-NOT-PRINT-8b40da";
+        let message = crate::capture_panic_message(move || {
+            assert_eq!(
+                loaded.expect("a credential was seeded"),
+                Credential::new(EXPECTED_OTHER)
+            );
+        });
+
+        assert!(
+            !message.contains(PATTERN_SENTINEL),
+            "the left side leaked: {message}"
+        );
+        assert!(
+            !message.contains(EXPECTED_OTHER),
+            "the right side leaked: {message}"
+        );
+        assert!(
+            !message.contains("sk-ant"),
+            "the message contains an Anthropic-shaped token: {message}"
+        );
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
     #[test]
     fn read_api_key_prefers_api_key_env() {
         let _guard = env_lock();
@@ -1119,7 +1306,7 @@ mod tests {
             expires_at: Some(123),
             scopes: vec!["scope:a".to_string()],
         });
-        assert_eq!(auth.bearer_token(), Some("access-token"));
+        assert_eq!(auth.bearer_token(), Some(&Credential::new("access-token")));
         assert_eq!(auth.api_key(), None);
     }
 
@@ -1129,8 +1316,8 @@ mod tests {
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "auth-token");
         std::env::set_var("ANTHROPIC_API_KEY", "legacy-key");
         let auth = AuthSource::from_env().expect("env auth");
-        assert_eq!(auth.api_key(), Some("legacy-key"));
-        assert_eq!(auth.bearer_token(), Some("auth-token"));
+        assert_eq!(auth.api_key(), Some(&Credential::new("legacy-key")));
+        assert_eq!(auth.bearer_token(), Some(&Credential::new("auth-token")));
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
@@ -1152,7 +1339,10 @@ mod tests {
         .expect("save oauth credentials");
 
         let auth = AuthSource::from_env_or_saved().expect("saved auth");
-        assert_eq!(auth.bearer_token(), Some("saved-access-token"));
+        assert_eq!(
+            auth.bearer_token(),
+            Some(&Credential::new("saved-access-token"))
+        );
 
         clear_oauth_credentials().expect("clear credentials");
         std::env::remove_var("CHELA_HOME");
@@ -1228,7 +1418,10 @@ mod tests {
 
         let auth = resolve_startup_auth_source(|| panic!("config should not be loaded"))
             .expect("startup auth");
-        assert_eq!(auth.bearer_token(), Some("saved-access-token"));
+        assert_eq!(
+            auth.bearer_token(),
+            Some(&Credential::new("saved-access-token"))
+        );
 
         clear_oauth_credentials().expect("clear credentials");
         std::env::remove_var("CHELA_HOME");
@@ -1385,14 +1578,101 @@ mod tests {
         );
     }
 
+    /// Both credential headers must be marked sensitive, so `HeaderValue`'s `Debug` withholds
+    /// them and any `{:?}` on a request or its headers cannot print a credential.
+    ///
+    /// `x-api-key` is marked by `sensitive()`; `Authorization` is marked by reqwest's
+    /// `bearer_auth`. The second is a property of a DEPENDENCY, which is exactly why it is
+    /// pinned here — an incidental protection that nothing asserts regresses silently on a
+    /// version bump, and this one previously made the unmarked `x-api-key` look redacted by
+    /// sitting next to it (PR #77 review).
+    ///
+    /// Perturbation: drop `value.set_sensitive(true)` in `sensitive()` and this goes red on
+    /// the `x-api-key` case; the rendered value becomes the key in cleartext.
     #[test]
-    fn auth_source_applies_headers() {
+    fn both_credential_headers_are_marked_sensitive() {
+        const SECRET: &str = "sk-ant-SUPERSECRET-do-not-print";
+
         let auth = AuthSource::ApiKeyAndBearer {
-            api_key: "test-key".to_string(),
-            bearer_token: "proxy-token".to_string(),
+            api_key: Credential::new(SECRET),
+            bearer_token: Credential::new(SECRET),
         };
         let request = auth
             .apply(reqwest::Client::new().post("https://example.test"))
+            .expect("a valid credential must build a header")
+            .build()
+            .expect("request build");
+
+        for name in ["x-api-key", "authorization"] {
+            let value = request.headers().get(name).expect("header present");
+            assert!(
+                value.is_sensitive(),
+                "{name} is not marked sensitive, so Debug prints it verbatim"
+            );
+            let rendered = format!("{value:?}");
+            assert!(
+                !rendered.contains(SECRET),
+                "{name} rendered the credential: {rendered}"
+            );
+        }
+
+        // The whole headers map, which is what `RequestBuilder`'s own Debug prints.
+        let rendered = format!("{:?}", request.headers());
+        assert!(
+            !rendered.contains(SECRET),
+            "the header map rendered a credential: {rendered}"
+        );
+    }
+
+    /// A credential that cannot be a header value is REJECTED, not substituted.
+    ///
+    /// Round 2 found the substituting version: a key with a stray newline went out as the
+    /// literal `chela-invalid-credential-bytes`, marked sensitive so it looked like a redacted
+    /// credential, and the only signal was a remote 401.
+    ///
+    /// The error must name the header and NOT the value — reproducing the rejected bytes in a
+    /// message re-opens the leak at the error path, which is why `BaseUrlProblem` carries no
+    /// value either.
+    #[test]
+    fn a_credential_that_cannot_be_a_header_is_rejected_not_substituted() {
+        const SECRET: &str = "sk-ant-SECRET-with-a\nnewline-in-it";
+
+        for auth in [
+            AuthSource::ApiKey(Credential::new(SECRET)),
+            AuthSource::BearerToken(Credential::new(SECRET)),
+        ] {
+            let outcome = auth.apply(reqwest::Client::new().post("https://example.test"));
+            let error = match outcome {
+                Ok(_) => panic!("a credential with a newline must not build a request"),
+                Err(error) => error,
+            };
+
+            let rendered = format!("{error}");
+            assert!(
+                !rendered.contains("sk-ant"),
+                "the error rendered the credential: {rendered}"
+            );
+            assert!(
+                rendered.contains("cannot be sent as an HTTP header value"),
+                "the error must say what is wrong: {rendered}"
+            );
+            let debugged = format!("{error:?}");
+            assert!(
+                !debugged.contains("sk-ant"),
+                "the error's Debug rendered the credential: {debugged}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_source_applies_headers() {
+        let auth = AuthSource::ApiKeyAndBearer {
+            api_key: Credential::new("test-key"),
+            bearer_token: Credential::new("proxy-token"),
+        };
+        let request = auth
+            .apply(reqwest::Client::new().post("https://example.test"))
+            .expect("a valid credential must build a header")
             .build()
             .expect("request build");
         let headers = request.headers();
