@@ -2976,3 +2976,87 @@ this PR branched — grepped for `chela#84`/`step-ordering`/`ordering` before wr
   than left standing now that it had been found twice (security-reviewer, code-reviewer, Low).
 
 Refs #21, #83.
+
+## chela#78 — `bash` spec text corrected for the background path (2026-08-01)
+
+Filed by devlead-claude as a residual while fixing PR #74's HIGH, itself found while working
+chela#31 item 3. Unchanged from `main` — a pre-existing gap, not a #74 or #31 regression.
+
+chela#31 item 3 gave the foreground `bash` path a default timeout, an output cap, and a
+bounded reap, and updated the `bash` tool spec text to say so (logged above, 2026-07-30). It
+did not touch the background path (`run_in_background: true`), which has none of those
+bounds: `execute_bash` spawns the child with null stdio and returns the pid immediately,
+`crates/chela-tools/src/bash.rs:201-215`. The spec text corrected in chela#31 was written as
+if it covered both paths — it said commands are killed after 120000 ms with no exception, and
+a caller reading only the spec had no way to learn that `run_in_background: true` opts out of
+every bound the rest of the sentence claims. Same shape as the round-2 finding on PR #74 (the
+model could widen its own sandbox by passing `allowedMounts`): a control that reports itself
+present while the caller can decline it.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-tools/src/lib.rs | `bash` tool spec description gains a fourth sentence: `run_in_background: true` gets no timeout, no output cap, and no reaping, and the call returns immediately with a pid. | chela#78. The first three sentences (chela#31 item 3) were true of the foreground path only; stated without qualification they were a claim the background path did not meet. |
+
+**Behaviour is unchanged.** This is Option 1 of the four the issue listed ("say so in the
+spec — cheapest honest move ... fixes the false claim without changing behaviour"), chosen
+because the scope call between options belongs to PSak/นุด, not to the executor. Options 2-4
+(track+reap, give background children a process group, or drop `run_in_background` from the
+v0 surface pending the v1 policy engine) are filed as **chela#97**.
+
+Two tests pin the two halves of the correction so they cannot drift apart again:
+`crates/chela-tools/src/lib.rs`'s `bash_spec_names_the_bound_background_commands_escape` pins
+the spec TEXT (confirmed red against the pre-fix wording — it failed with "the spec claims a
+timeout and an output cap but never names the field that escapes both"); `bash.rs`'s
+`background_commands_bypass_every_bound_the_spec_names` pins the runtime PROPERTY the text
+now describes. Neither test alone would have caught chela#31 item 3's gap — the text could be
+corrected while the runtime property drifts, or the other way around.
+
+### Review round 2 (devlead-claude) — the rationale for the runtime test was wrong
+
+The round-1 PR body claimed the runtime test's `elapsed < 5s` assertion would catch a
+regression that routes `run_in_background` through the foreground bounded pipeline
+(`effective_timeout_ms`/`run_capped`) with `timeout: 200`. **That claim was false**, caught by
+devlead-claude's review rather than by running it: `run_capped`'s worst case for a 200 ms
+timeout is `200ms + REAP_GRACE_MS` = 2.2 s, comfortably under a 5 s bound — that regression
+returns in time to pass the elapsed check. The pattern is bash.rs:1142 again (a guard that
+reads as sufficient but measures the wrong quantity), reintroduced inside the very test
+written to close it, on the first attempt.
+
+Verified empirically rather than re-reasoned about, per the round-1 PR body's own AC3
+discipline:
+
+- **Reroute-to-foreground perturbation** (delete the early `return`, fall through to
+  `execute_bash_async`): panics on `output.background_task_id.expect(...)` — "the caller needs
+  a pid to find this process later" — NOT on the elapsed assertion. That path never sets
+  `background_task_id`, so the pid check is what actually catches this regression shape.
+- **Added-wait perturbation** (`thread::sleep(Duration::from_secs(6))` at the top of the
+  branch, background structure otherwise intact): panics on the elapsed assertion with the 6 s
+  figure in the message. This is the shape the elapsed check DOES catch — a background branch
+  that stays structurally background but gains a wait before returning.
+- **Out-of-band-watchdog gap** (pr-test-analyzer, same round): neither of the above proves the
+  spawned child's `timeout` is actually ignored over its *lifetime* — a regression that returns
+  immediately (passing both checks above) but kills the child later, on its configured
+  deadline, would go undetected. Closed with a third assertion: after the fast return, sleep
+  past `timeout + REAP_GRACE_MS` (2.5 s total) and confirm the pid is still alive
+  (`libc::kill(pid, 0) == 0`) before the test's own cleanup kill.
+
+Fixes: the doc comment on `background_commands_bypass_every_bound_the_spec_names` now
+attributes each regression shape to the assertion that actually catches it; the elapsed bound
+tightened from 5 s to 2 s (its job is "did something make it wait," not "did it wait as long as
+the foreground timeout," which is the pid assertion's job — 5 s was never wrong on its own
+terms, just too loosely justified); a liveness probe closes the watchdog gap; the cleanup kill
+switched from a shelled-out `kill -9` to a direct `libc::kill` call (silent-failure-hunter,
+Medium — matches this file's own `kill_process_group` idiom and reports failure via `eprintln!`
+rather than discarding it, `prepare_sandbox_dirs` sets the same bar).
+
+**LOC re-pin.** The additional assertions moved `chela-tools` test LOC past the previously
+pinned baseline. Re-ran `scripts/loc-gate.sh` against the final diff and pinned exactly what it
+printed (not hand-assembled, per the standing instruction against re-baselining from
+memory/assumption — PR #43 round 3 is the standing example of why): `loc-budget.toml`
+`[test_loc_baseline].chela-tools` 1710 → 1863; `ci/test-loc-gate.sh`'s whole-tree
+`chela-tools` line 2555/1710 → 2565/1863, `total` line 8941/6879 → 8951/7032. Production LOC
+for `chela-tools` (2565) is unchanged by this round — every added line is inside `#[cfg(test)]`,
+confirmed by the gate itself (which counts production and test LOC separately) rather than
+assumed.
+
+Refs #78, #31, #97.
