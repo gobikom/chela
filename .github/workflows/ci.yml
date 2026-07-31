@@ -95,20 +95,18 @@ jobs:
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
         run: ci/test-loc-gate.sh
-      - name: vendor snapshot digest (drift + post-hoc tamper check, see #21)
+      - name: vendor verify (digest + audit share one BLOBS.sha read — chela#84)
         # Expected SHA-256 of vendor/<pin>/BLOBS.sha, read from the EXPECTED_BLOBS_SHA256
         # repository variable (Settings > Actions > Variables on gobikom/chela), not from a
         # literal in this file. A repository variable is set outside any PR-head checkout,
         # so the PR-head checkout cannot supply its own value for it — that closes the
         # same-PR laundering path this step's literal used to leave open (tamper a vendored
         # file, regenerate BLOBS.sha, paste a matching digest here — demonstrated end-to-end
-        # in review). That is a claim about ACCESS: `ci/test-vendor-audit.sh` case 3b
-        # mechanically confirms this specific step invokes the digest script by variable
-        # reference, not a hardcoded value, and that no 64-hex-character literal exists
-        # anywhere under `.github/workflows/`. It is NOT a claim that
-        # `vars.EXPECTED_BLOBS_SHA256` resolves correctly on a given run — only this step
-        # going green on an actual run verifies that, and no such run had executed as of
-        # this change. chela#21 is where that run, once it exists, gets linked.
+        # in review). That is a claim about ACCESS: no digest literal is read anywhere as the
+        # live EXPECTED_BLOBS_SHA256 value, and none exists anywhere under
+        # `.github/workflows/` at all. It is NOT a claim that `vars.EXPECTED_BLOBS_SHA256`
+        # resolves correctly on a given run — only this step going green on an actual run
+        # verifies that.
         #
         # Residual 1: anyone with repo-settings access can still change the variable directly.
         # That is a different threat model (insider / compromised maintainer, not a PR
@@ -116,25 +114,70 @@ jobs:
         # the same identity that authors every PR in this single-maintainer repo, so it is
         # currently inert as a control — see PATCHES.md.
         #
-        # Residual 2 (confirmed, NOT closed by this step's own configuration, and WIDER than
-        # first thought): four rounds of review on `ci/test-vendor-audit.sh` case 3b's check
-        # of THIS step's own YAML found an escalating, not converging, sequence of bypasses —
-        # step-ordering (swap vendor/claw-code-f77886a/BLOBS.sha via extra steps), a `shell:`
-        # override that stops the pinned run: text from ever executing, a `needs:` chain that
-        # skips this job via a different job, container/runner substitution of `sha256sum`
-        # itself, and others. That check now closes every SPECIFIC attack four rounds could
-        # find, but is explicitly NOT a complete boundary: a PR author controls the entire
-        # workflow file, and no per-step property list can be known to be exhaustive. Full
-        # writeup and the case for revisiting option 2 (a base-ref-triggered check) at
-        # chela#84.
+        # chela#84: this used to be TWO separate steps — a digest check, then `vendor audit` —
+        # each independently reading vendor/claw-code-f77886a/BLOBS.sha. Nothing enforced they
+        # read the SAME bytes, so a PR could insert ordinary `run:` steps around them that
+        # swapped BLOBS.sha in between: one value that matched this anchor for the digest
+        # check, a different, tampered value for the audit — demonstrated end-to-end in
+        # review. Merging them into one step removes the `run:`-step seam an attacker would
+        # insert into.
+        #
+        # That alone is not the whole fix. `base64` below reads the live path exactly ONCE,
+        # into this step's own shell — not into a fresh file that both scripts would then each
+        # independently re-open. Two earlier versions of this fix got that "exactly once"
+        # property wrong in two different ways, both caught by review: first, `cp` into a
+        # `mktemp -d` path with both scripts pointed at it — a same-uid, PR-authored
+        # background process (started in an earlier, ordinary `run:` step, and not torn down
+        # between steps of the same job on this repo's self-hosted runners; see
+        # `~/ops/scripts/runner-orphan-cleanup.sh`, which exists BECAUSE such processes
+        # survive) can race a swap into the gap between two independent reads of a shared
+        # path. Then, a plain-text capture plus a SEPARATE `wc -c` read to detect embedded
+        # NUL-byte loss — which is itself a second, independent `openat()` of the live path,
+        # reintroducing exactly the shape the first fix closed (even though, unlike the first
+        # version, both scripts still only ever see the ONE value `base64` captured — the
+        # second read fed only a sanity comparison, not a second trust decision). Base64
+        # encoding the file in one read is NUL-safe by construction, so it needs neither a
+        # frozen copy nor a second read to detect corruption: decode failure or a length
+        # mismatch after `base64 -d` would itself be visible to `sha256sum`. Handing both
+        # scripts the CONTENT via VENDOR_BLOBS_CONTENT_B64 (an exported shell variable, not a
+        # path) removes the second disk read a race would need to land in — see
+        # scripts/vendor-blobs-digest.sh and scripts/vendor-audit.sh for the consuming half.
+        # `ci/test-vendor-ordering-redproof.sh` reproduces the exact step-ordering attack this
+        # closes, AND checks (by stubbing both scripts and recording what
+        # VENDOR_BLOBS_CONTENT_B64 actually was at each script's real call site inside the
+        # extracted step text) that this step's capture is genuinely wired to both — catching
+        # a future edit that dropped, renamed, or selectively `unset` the export between the
+        # two calls, none of which the two-`cp` RED/GREEN cases alone would notice (merging
+        # the steps blocks that specific attack regardless of whether the capture is wired at
+        # all). A first attempt at this check (grepping the extracted text for the export
+        # string) was defeated five different ways in round 4 review — matching text proves
+        # nothing about what runs. This replacement is a real improvement, not a complete
+        # proof: round 5 review found it still cannot distinguish a genuine single capture
+        # from a step edited to plausibly re-read the live path while the same bytes happen
+        # to still be on disk — closing that needs mutating the file mid-step, a materially
+        # different test design, filed as chela#96 rather than attempted under the round cap.
+        #
+        # This closes THAT specific attack, not the wider class it was one instance of: a PR
+        # author still controls the entire workflow file, and a `shell:` override that stops
+        # this run: text from ever executing, a `needs:` chain that skips this job via a
+        # different job, or container/runner substitution of `cat`/`sha256sum` themselves are
+        # all untouched by this change — no per-step property list can be known to be
+        # exhaustive. That residual, and four rounds of review narrowing it before this fix
+        # existed, are recorded at chela#84.
         #
         # Update the variable ONLY on a pin bump:
         #   gh variable set EXPECTED_BLOBS_SHA256 -R gobikom/chela --body "$(scripts/vendor-blobs-digest.sh)"
         env:
           EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
-        run: scripts/vendor-blobs-digest.sh "$EXPECTED_BLOBS_SHA256"
-      - name: vendor audit
-        run: scripts/vendor-audit.sh
+        shell: bash
+        run: |
+          BLOBS_CONTENT_B64=$(base64 -w0 vendor/claw-code-f77886a/BLOBS.sha) || {
+            echo "vendor verify FAIL: could not read vendor/claw-code-f77886a/BLOBS.sha"
+            exit 1
+          }
+          export VENDOR_BLOBS_CONTENT_B64="$BLOBS_CONTENT_B64"
+          scripts/vendor-blobs-digest.sh "$EXPECTED_BLOBS_SHA256"
+          scripts/vendor-audit.sh
       - name: vendor audit self-test
         # The self-test exercises the digest binding on a clean tree (case 8) and against a
         # laundered one (case 3), so it needs the SAME anchor the step above consumes. It used
@@ -145,6 +188,13 @@ jobs:
         env:
           EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
         run: ci/test-vendor-audit.sh
+      - name: vendor step-ordering red-proof (chela#84)
+        # Falsifiable proof that the attack chela#84 describes — swapping BLOBS.sha between
+        # the digest check and the audit via extra `run:` steps — succeeds against the
+        # pre-fix two-step shape and fails against the actual merged "vendor verify" step
+        # above (extracted from this file, not re-implemented, so it cannot silently drift
+        # from what CI runs). See ci/test-vendor-ordering-redproof.sh.
+        run: ci/test-vendor-ordering-redproof.sh
       - name: auth negative test (AC4)
         run: ci/test-auth-negative.sh
 

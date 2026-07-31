@@ -85,7 +85,7 @@ python3 - "$SCRATCH/.github/workflows/ci.yml" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-marker = "      - name: vendor snapshot digest"
+marker = "      - name: vendor verify"
 assert text.count(marker) == 1, "fixture anchor moved; update this self-test"
 line_end = text.index("\n", text.index(marker))
 text = text[:text.index(marker)] + "      - name: vendor snapshot digest (out-of-band binding)" + text[line_end:]
@@ -114,7 +114,7 @@ python3 - "$SCRATCH/.github/workflows/ci.yml" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-marker = "      - name: vendor snapshot digest"
+marker = "      - name: vendor verify"
 line_end = text.index("\n", text.index(marker))
 text = text[:text.index(marker)] + "      - name: vendor snapshot digest (Out-Of-Band Binding)" + text[line_end:]
 open(path, "w").write(text)

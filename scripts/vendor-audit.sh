@@ -42,18 +42,71 @@ done
 
 # ---------------------------------------------------------------- 1. PRISTINE
 # Checked against the recorded blob list, so this works with no upstream repo (CI).
-BLOBS="$VENDOR_DIR/BLOBS.sha"
-if [ ! -f "$BLOBS" ]; then
-  fail "missing $BLOBS — cannot verify vendor snapshot integrity"
+#
+# VENDOR_BLOBS_CONTENT_B64 (chela#84): when SET — tested with `${VAR+x}`, not `${VAR:-x}`,
+# so a set-but-EMPTY value is never silently treated the same as unset — this script never
+# opens vendor/claw-code-f77886a/BLOBS.sha itself; every read below goes through `blobs_cat`
+# instead, which just re-emits the SAME captured (base64-decoded) bytes.
+# scripts/vendor-blobs-digest.sh honours the same variable, and the merged "vendor verify" CI
+# step reads the live file's bytes into it exactly once, before calling either script — see
+# .github/workflows/ci.yml.
+#
+# This is deliberately CONTENT, not a path to a fresh on-disk copy. Two earlier versions of
+# this fix got that "exactly once" property wrong in two different ways, both caught by
+# review: first, freezing the bytes into a new file under `mktemp -d` and pointing both
+# scripts at THAT path instead (via VENDOR_BLOBS_OVERRIDE) — which does not close the window
+# it claims to, because each of this script's several reads of BLOBS.sha is its OWN
+# independent disk read, and a same-uid PR-authored background process (started in an
+# earlier, ordinary `run:` step — background processes are not torn down between steps of
+# the same job, which is exactly why this repo runs a `runner-orphan-cleanup.sh` cron on its
+# self-hosted runners) can race a swap into the gap between any two of them. Then, a
+# plain-text capture plus a SEPARATE read to detect embedded NUL-byte loss — itself a second,
+# independent open of the live path, reintroducing the same shape the first fix closed. Base64
+# encoding the file in ONE read is NUL-safe by construction, so it needs neither a frozen copy
+# nor a second read to detect corruption. `blobs_cat` below re-emits the one in-memory read
+# taken once by the caller, through `<(...)`/pipe rather than a filesystem path, so there is
+# no second disk read left for a race to land in. Unset (the default, and every self-test
+# invocation in ci/test-vendor-audit.sh) this is byte-for-byte the prior behaviour: read the
+# real path directly, once per call site, same as before this existed.
+#
+# `grep -q ... <(blobs_cat)` rather than `blobs_cat | grep -q ...` at early-exit call sites:
+# this file's own top-of-file NOTE warns that `producer | grep -q` can report the producer's
+# SIGPIPE as pipeline failure under `pipefail` even when the match succeeded. `<(...)` runs
+# the producer as a detached process substitution whose exit status is not part of this
+# pipeline, so it is not subject to that flake — same reasoning as the NOTE, applied to a
+# producer this file did not have before.
+if [ -n "${VENDOR_BLOBS_CONTENT_B64+x}" ]; then
+  blobs_cat() { printf '%s' "$VENDOR_BLOBS_CONTENT_B64" | base64 -d; }
+  BLOBS_EXISTS=1
+  BLOBS_LABEL="BLOBS.sha (content captured once by the caller)"
+else
+  BLOBS="$VENDOR_DIR/BLOBS.sha"
+  if [ -f "$BLOBS" ]; then BLOBS_EXISTS=1; else BLOBS_EXISTS=0; fi
+  # Suppress `cat`'s own stderr ONLY when $BLOBS is already known missing — the "missing
+  # $BLOBS_LABEL" fail() below already names that, so a repeated "No such file" from every
+  # later call site would just be noise. When $BLOBS DOES exist, a `cat` failure here is a
+  # genuine, unexpected I/O error (a mid-run race, a permission change) that earlier code
+  # never suppressed — swallowing it uniformly would turn "the read failed" into the far
+  # less useful "records no blobs" / "not recorded", which sends the reader to check
+  # vendor/ and MANIFEST.md instead of to whatever is actually wrong with the filesystem.
+  if [ "$BLOBS_EXISTS" -eq 1 ]; then
+    blobs_cat() { cat "$BLOBS"; }
+  else
+    blobs_cat() { cat "$BLOBS" 2>/dev/null; }
+  fi
+  BLOBS_LABEL="$BLOBS"
+fi
+if [ "$BLOBS_EXISTS" -ne 1 ]; then
+  fail "missing $BLOBS_LABEL — cannot verify vendor snapshot integrity"
 else
   # C2: this loop enumerates what BLOBS.sha RECORDS. With the snapshot deleted and the file
   # truncated to its header, it recorded nothing, printed "pristine: 0 vendored files match
   # their recorded blobs" and exited 0 — the whole vendored-code governance passing on an
   # empty tree, while the same run printed "BLOBS.sha still enforced". Enumerating what
   # exists can never detect that everything is absent, so the declared set is checked first.
-  declared_blobs=$(grep -c '^[0-9a-f]' "$BLOBS" || true)
+  declared_blobs=$(blobs_cat | grep -c '^[0-9a-f]' || true)
   if [ "$declared_blobs" -eq 0 ]; then
-    fail "$BLOBS records no blobs — the snapshot cannot be verified against an empty list"
+    fail "$BLOBS_LABEL records no blobs — the snapshot cannot be verified against an empty list"
   fi
 
   recorded=0
@@ -68,13 +121,13 @@ else
       fail "vendor copy modified (must stay pristine): $VENDOR_DIR/$rel"
     fi
     recorded=$((recorded + 1))
-  done < <(grep '^[0-9a-f]' "$BLOBS")
+  done < <(blobs_cat | grep '^[0-9a-f]')
 
   # Nothing may sit in the snapshot without being recorded.
   while IFS= read -r vendored; do
     rel=${vendored#"$VENDOR_DIR"/}
     [ "$rel" = "BLOBS.sha" ] && continue
-    grep -qF "  $rel" "$BLOBS" || fail "vendor file not recorded in BLOBS.sha: $vendored"
+    grep -qF "  $rel" <(blobs_cat) || fail "vendor file not recorded in BLOBS.sha: $vendored"
   done < <(find "$VENDOR_DIR" -type f | sort)
   # An "ok" line on a zero denominator is the L1 shape: it reports success having compared
   # nothing, and printed one line below a FAIL saying the list is empty it reads as
@@ -97,7 +150,7 @@ else
       else
         upstream_verified=$((upstream_verified + 1))
       fi
-    done < <(grep '^[0-9a-f]' "$BLOBS")
+    done < <(blobs_cat | grep '^[0-9a-f]')
     if [ "$upstream_verified" -gt 0 ]; then
       ok "upstream: $upstream_verified recorded blobs match claw-code@${CLAW_SHA:0:7}"
     fi
@@ -107,22 +160,31 @@ else
     # (vars.EXPECTED_BLOBS_SHA256, outside any PR-head checkout), closing the specific
     # literal-rewrite vector this note used to describe — a PR can no longer regenerate
     # BLOBS.sha and paste a matching digest into ci.yml, because there is no literal there
-    # left to paste. That does NOT close the general same-PR laundering problem: a PR can
-    # still insert extra steps around the digest check that swap
+    # left to paste. That alone does NOT close the general same-PR laundering problem: a PR
+    # could still insert extra steps around the digest check that swap
     # vendor/claw-code-f77886a/BLOBS.sha between the digest step and this audit, so each
-    # validates a different file that was never simultaneously true — confirmed executable
-    # during chela#21's own review, tracked separately as chela#84. Human review of
-    # `.github/**` remains the compensating control for that class.
+    # validated a different file that was never simultaneously true — confirmed executable
+    # during chela#21's own review. chela#84 closes THAT specific attack: the digest check
+    # and this audit now run as one CI step (the "vendor verify" step in
+    # .github/workflows/ci.yml), and VENDOR_BLOBS_CONTENT_B64 above makes both consume the same
+    # bytes, read off disk exactly once, by construction — not a second re-openable copy
+    # either script could independently race against. It does not close the wider class — a
+    # `shell:` override, a `needs:` chain that skips the job, or a substituted runner remain
+    # untouched by this, and human review of `.github/**` is still the compensating control
+    # for those.
     echo "VENDOR-AUDIT note:  upstream cross-check skipped — claw-code repo not at $CLAW_REPO"
     # "BLOBS.sha still enforced" is true in the normal case and FALSE in a run where the
     # list is empty — and it was being printed as reassurance next to the failure proving it
     # false. Conditional on there being something to enforce.
     if [ "${declared_blobs:-0}" -gt 0 ]; then
       echo "                    (BLOBS.sha still enforced; no digest literal is readable as"
-      echo "                     the workflow's anchor value any more (chela#21), but that"
-      echo "                     does NOT stop step-ordering laundering between this check"
-      echo "                     and the digest step — see chela#84. Set CLAW_CODE_REPO to"
-      echo "                     additionally re-verify against the upstream pin.)"
+      echo "                     the workflow's anchor value any more (chela#21), and the CI"
+      echo "                     'vendor verify' step now reads BLOBS.sha once for both this"
+      echo "                     check and the digest step, closing step-ordering laundering"
+      echo "                     between them for that one attack (chela#84 — not the wider"
+      echo "                     class; see this script's own comment above for what remains"
+      echo "                     open). Set CLAW_CODE_REPO to additionally re-verify against"
+      echo "                     the upstream pin.)"
     else
       echo "                    (BLOBS.sha records nothing, so NOTHING is enforced here — see"
       echo "                     the failure above. Set CLAW_CODE_REPO to verify against the pin.)"
@@ -140,7 +202,7 @@ declared_sources=0
 present_sources=0
 for src in $mapped_sources; do
   declared_sources=$((declared_sources + 1))
-  if grep -qF "  $src" "$BLOBS" 2>/dev/null; then
+  if grep -qF "  $src" <(blobs_cat); then
     present_sources=$((present_sources + 1))
   else
     fail "MANIFEST maps $src but it is not recorded in the snapshot"

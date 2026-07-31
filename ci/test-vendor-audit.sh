@@ -397,10 +397,12 @@ fi
 # separate matter, and since #83 it is no longer the open hole this comment used to describe.
 # The expected digest is read from the EXPECTED_BLOBS_SHA256 repository variable rather than
 # a literal in the tree, so the PR-head checkout cannot supply its own value for it, leaving
-# a same-PR tamper nothing to paste a matching digest into. That is a claim about ACCESS —
-# case 3b above checks it mechanically — and NOT a claim that the variable resolves correctly
-# on any given run, which only the CI step itself going green can establish. Neither claim is
-# established by THIS run, which never consults the variable at all.
+# a same-PR tamper nothing to paste a matching digest into. That is a claim about ACCESS, and
+# NOT a claim that the variable resolves correctly on any given run, which only the CI step
+# itself going green can establish. Neither claim is established by THIS run, which never
+# consults the variable at all. (There is no "case 3b" in this file, despite an
+# earlier — now corrected — comment elsewhere in this repo claiming one mechanically checks
+# this; see PATCHES.md's chela#84 entry.)
 # A gate that prints a false reassurance on success is worse than a silent one, because the
 # operator reads the green line and not the markdown.
 if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then

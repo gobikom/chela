@@ -2670,3 +2670,309 @@ plus the reformatted call sites in the five updated `Platform::Other` tests). To
   fix warrants. Left as a documented, minor duplication rather than a defect.
 
 Refs #37, #81, #91, #93.
+
+## chela#84 — step-ordering laundering closed for the demonstrated attack (not the wider class): digest + audit share one BLOBS.sha read (2026-08-01)
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | `.github/workflows/ci.yml` | The "vendor snapshot digest" and "vendor audit" steps merged into one step, "vendor verify" (`shell: bash` pinned explicitly) | Each used to read `vendor/claw-code-f77886a/BLOBS.sha` independently, with nothing enforcing they read the same bytes — a PR could insert ordinary `run:` steps around them that swapped the file in between, so each check validated a different version that was never simultaneously true. Filed as chela#84, out of chela#21's own review (chela#21 closed the narrower *value*-laundering vector: a PR head cannot supply its own `EXPECTED_BLOBS_SHA256`. It never closed, and could not close as scoped, *ordering* laundering) |
+| 2026-08-01 | `scripts/vendor-blobs-digest.sh`, `scripts/vendor-audit.sh` | Both honour a new `VENDOR_BLOBS_CONTENT_B64` env var (base64-encoded, NUL-safe by construction — see "round 3 review" below), tested with `${VAR+x}` so set-but-empty is never treated as unset — when set, read `BLOBS.sha`'s *bytes* from it instead of opening the live tracked file at all; unset (every self-test invocation, and any standalone run), behaviour is byte-for-byte unchanged | The merged step reads the live file into this variable exactly once, so both consumers judge the same bytes by construction rather than by convention — see "round 1 review" below for why this has to be content, not a path |
+| 2026-08-01 | `ci/test-vendor-ordering-redproof.sh` (new) | Falsifiable proof, wired into `ci.yml` | Reproduces the exact two-`cp` attack from the issue against the pre-fix two-step shape (RED — passes both checks) and against the actual merged step's `run:` text, extracted verbatim from `ci.yml` rather than re-implemented (GREEN — fails under both static choices of `BLOBS.sha` available to an attacker who no longer has a step to swap it between, each rejection checked for the specific reason named, not just a non-zero exit code) |
+| 2026-08-01 | `ci/test-claim-drift.sh` | Two fixture anchors (`marker = "      - name: vendor snapshot digest"`) updated to the renamed step's prefix (`"vendor verify"`) | The rename broke this self-test's own fixture-construction step — `AssertionError: fixture anchor moved`. Caught by devlead review before merge, not by CI (this self-test failing IS the correct behaviour of a gate refusing to run on a moved anchor rather than passing vacuously; it is not itself a security gap) |
+| 2026-08-01 | `scripts/vendor-blobs-digest.sh` | Removed a false claim that `ci/test-vendor-audit.sh` case 3b "mechanically confirms" the digest step's configuration (variable-not-literal reference, no `continue-on-error`/`if:`, no 64-hex literal anywhere under `.github/workflows/`) | No case 3b exists in `ci/test-vendor-audit.sh` and never has on `main` — confirmed by grep and `git log`. Pre-existing drift from chela#21, inherited unmodified through #83/#88/#89/#90/#92; found during this PR's own security review while this exact paragraph was already being touched for chela#84, so corrected here rather than re-typed forward. The underlying ACCESS claim (no digest literal readable anywhere under `.github/workflows/`) is still true and still stated — only the false attribution of a mechanical check that does not exist was removed. Whether that configuration actually IS mechanically checked somewhere is a chela#21-scoped question, not this PR's |
+
+**Design ruling — candidate 1 (merge into one atomic, single-read step), not candidate 3
+(a step-ordering gate).** The issue's own candidate 3 — a heuristic gate asserting nothing
+under `vendor/**` is written by any `run:` step but `actions/checkout` — was explicitly
+scoped in the issue as defense-in-depth only, not a fix: a sufficiently indirect write
+(dynamically constructed paths, an invoked helper script) is not reliably detectable by
+static shell analysis. It is not added here; candidate 1 removes the seam the attack needs
+rather than trying to police it after the fact, and doing both in one PR would make it harder
+to tell which one actually closed the gap this PR claims to close.
+
+**Round 1 review (multi-agent) found the first cut of "single-read" was not actually
+single-read.** The first version of this fix merged the two CI steps and pointed both
+scripts at a FROZEN COPY — one `cp` of the live `BLOBS.sha` into a fresh file under
+`mktemp -d`, both scripts reading that path via `VENDOR_BLOBS_OVERRIDE`. security-reviewer
+built a working exploit against it: a PR-authored background process, started in an earlier,
+ordinary `run:` step, watches the frozen path via inotify and races a swap into the gap
+between `vendor-blobs-digest.sh`'s read and `vendor-audit.sh`'s own, separate, independent
+read of the SAME path. Verified end-to-end — the merged step exited 0 with a tampered
+vendored file. This repository's self-hosted runners do not tear down background processes
+between steps of the same job (`~/ops/scripts/runner-orphan-cleanup.sh` exists BECAUSE they
+survive), so the mechanism is real, not theoretical, on how this repo actually runs CI.
+
+The root cause is exactly the load-bearing distinction the issue's own design ruling names:
+*"a merged script that internally re-reads the file from disk twice has NOT fixed anything —
+it has only moved the window inside the script."* A frozen COPY is still a second,
+independently-openable file; nothing about two separate `open()` calls on a fresh path is
+different from two separate `open()` calls on the original path, against a same-uid attacker
+who can write to either between the two reads. **Fixed by holding the bytes in the CI step's
+own shell process (`VENDOR_BLOBS_CONTENT_B64`, an exported variable — base64-encoded since
+round 3, see below) instead of a fresh file, and having every consumer — including
+`vendor-audit.sh`'s several internal reads of `BLOBS.sha`, not just the top-level digest
+check — draw from that one in-memory copy via `<(...)` process substitution or a straight
+pipe, never a filesystem path.** There is no second disk read left for a race to land in,
+because there is no second disk read. `scripts/vendor-audit.sh`'s `blobs_cat()` helper makes
+every one of its five `BLOBS.sha` read sites go through the same single captured copy when
+`VENDOR_BLOBS_CONTENT_B64` is set (unset — the default and every existing self-test
+invocation — each site reads the real path directly, unchanged).
+
+**Round 1 review, other fixes folded in:**
+- Early-exit `grep -q` queries against `blobs_cat`'s output were written as
+  `blobs_cat | grep -qF ...` in a first draft — the same SIGPIPE-under-`pipefail` flake this
+  file's own top-of-file NOTE already warns about for exactly this shape (`producer | grep
+  -q` can report the producer's SIGPIPE as pipeline failure even on a successful early match).
+  Rewritten as `grep -qF ... <(blobs_cat)`: a process substitution's exit status is not part
+  of the calling pipeline, so it cannot flake the same way (code-reviewer, confirmed against
+  the file's own documented failure mode).
+- `ci/test-vendor-ordering-redproof.sh`'s embedded Python (extracting the "vendor verify"
+  step's `run:` text) had no `ImportError`/`OSError`/`YAMLError` guards, unlike every other
+  PyYAML-dependent gate in this repo — a missing dependency or unparseable workflow would
+  have surfaced as a raw traceback instead of a named `RED-PROOF SETUP FAIL` (code-reviewer,
+  pr-test-analyzer).
+- The same file's EXIT trap restored fixtures with unchecked `cp` calls — a failed restore
+  (disk full, a race with cleanup) would silently leave a tampered vendored file in the
+  tracked tree with no signal at all. Now checked, and named loudly on failure
+  (silent-failure-hunter, Critical).
+- `run_extracted_step()` discarded all output and treated any non-zero exit as "correctly
+  rejected the tamper" — indistinguishable from an unrelated break (a `mktemp` failure, a
+  broken `cp`). Output is now captured and checked for the SPECIFIC script's own failure
+  text (`BLOBS-DIGEST FAIL` / `vendor copy modified`) on each branch, mirroring the "a guard
+  that passes for a reason other than the one it names is worse than a silent one" principle
+  `ci/test-vendor-audit.sh`'s own case 3 states explicitly (silent-failure-hunter,
+  security-reviewer, pr-test-analyzer — flagged independently by three agents).
+- The same file's `git hash-object` call sat inside a `printf` argument's command
+  substitution — a failure there would report `printf`'s exit status, not `git
+  hash-object`'s, silently writing a blank hash line into the test's own fixture
+  (silent-failure-hunter).
+- `scripts/vendor-audit.sh`'s runtime-echoed text (printed on every hosted CI run, since
+  `$CLAW_REPO` never exists there) dropped the "not the wider class" qualifier every other
+  location carefully preserves — the single most-read surface of the five locations stating
+  this claim said the wider laundering class was closed, unqualified. Corrected
+  (comment-analyzer, High).
+- This section's own header stated the claim unqualified ("closed") with the scope note
+  fifty lines below it; retitled with the qualifier in the header itself
+  (comment-analyzer, Medium).
+- The false `ci/test-vendor-audit.sh` case 3b claim (pre-existing chela#21-era drift,
+  described in its own table row above).
+
+**Why `scripts/vendor-blobs-digest.sh` and `scripts/vendor-audit.sh` are still called by name
+from `ci.yml`, not delegated to a new `scripts/vendor-verify.sh`.** `ci/test-gates-wired.sh`
+requires every `scripts/*.sh`/`ci/*.sh` to appear in COMMAND position in some workflow's
+`run:` text — mechanically enforcing that CI's actual gate set is visible in the workflow
+file itself, not hidden inside another script's internals (that gate exists because of a real
+miss: a written, passing, never-wired gate went unenforced for a whole review round). Wrapping
+both scripts in a new file callable as `scripts/vendor-verify.sh` would have satisfied the
+single-read property but broken that wiring-transparency guarantee. The capture-and-call
+sequence is written directly in the step's `run:` block instead, which keeps both scripts
+individually wired **and** keeps the single-read property in the one place a step-ordering
+attack could reach — see the step's own comment in `ci.yml` for the full reasoning.
+
+**Round 3 review — devlead's own perturbation testing, and two agents, converged on the same
+gap: the mechanism-pin covered the SCRIPTS, not the ci.yml WIRING.** Round 2's "mechanism"
+red-proof case set `VENDOR_BLOBS_CONTENT` (now `_B64`) directly and called the two scripts —
+proving THEY consume content correctly, but never exercising whether the CI step itself still
+exports that variable. Deleting `export VENDOR_BLOBS_CONTENT_B64` from `ci.yml` left every
+case in the file green: the two GREEN cases only need the steps MERGED (which alone already
+blocks the specific two-`cp` attack they exercise), and the scripts-side mechanism case
+bypasses the step entirely. Devlead reproduced this by hand; security-reviewer found the
+identical gap independently in the same round. Fixed by asserting, directly against the same
+extracted step text the GREEN cases execute, that it still contains `export
+VENDOR_BLOBS_CONTENT_B64` — verified to actually catch the exact deletion devlead
+demonstrated (shown red, restored, re-run green, below).
+
+**Round 3 review, also folded in:**
+- A second-agent finding (disputed severity, "Critical" by one reading) that the round-2
+  NUL-byte guard — a separate `wc -c` read compared against the captured content's length —
+  was itself a second, independent read of the live path, contradicting this section's own
+  "reads exactly once" claim. Whether that specific gap was exploitable for split-view
+  laundering is doubtful (both consumers still only ever saw the ONE value `cat` captured;
+  the second read fed only a sanity comparison, not an independent trust decision) — but the
+  claim was checked and it was carrying more assurance than the mechanism it needed, `cat`
+  actually a second `openat()` existed. Fixed properly rather than argued down: replaced the
+  plain-text-capture-plus-byte-count-check with a single `base64 -w0` read
+  (`VENDOR_BLOBS_CONTENT_B64`), which is NUL-safe by construction and needs no second read to
+  detect corruption at all — simpler than what it replaces, not just safer.
+- The round-2 "Critical" trap-propagation finding was re-verified empirically and found
+  overstated: under `set -e` (already present throughout this script), a plain `trap restore
+  EXIT` already propagates a failing `return` correctly; the gap only exists without `-e`.
+  The `|| exit 1` fix is kept as defence-in-depth, not as a fix for a live bug — comment and
+  this entry corrected to say so precisely rather than leave a disproven "Critical" standing.
+
+**Round 4 review — the wiring pin itself was too weak, and one bypass reopened the real
+attack.** Round 3's wiring check was `grep -q 'export VENDOR_BLOBS_CONTENT_B64'` against the
+extracted step text — a TEXT match, not a behavioral one. Review defeated it five ways
+(a comment containing the string, a differently-suffixed export, an export with no
+assignment, and two that matter): `env -u VENDOR_BLOBS_CONTENT_B64` on just the audit call,
+and `unset VENDOR_BLOBS_CONTENT_B64` inserted between the two script calls. The last two
+desync the two scripts' view of the variable while the export line itself stays untouched —
+and demonstrated end-to-end against unmodified HEAD: the merged step exited 0 on a tampered
+vendor tree, digest validating the pristine bytes and audit validating the laundered ones,
+with all four red-proof cases still printing green. That is chela#84 verbatim, reopened by
+the very check meant to prevent exactly that.
+
+**Fixed by checking BEHAVIOR, not text.** Both scripts are temporarily replaced (backed up,
+restored via the same trap discipline as the rest of this file) with stub scripts that record
+what `VENDOR_BLOBS_CONTENT_B64` actually WAS, base64-decoded, at the moment each one would
+have run — then the real, unmodified extracted step text is executed against those stubs, and
+the record is checked against the known-pristine content at BOTH call sites independently.
+This cannot be satisfied by a comment, a rename, or a selective `unset`/`env -u` on just one
+call, because it observes the real runtime environment at the real call site, not the source
+text. Verified to catch both the original devlead-demonstrated deletion and the
+`unset`-between-calls split-view, each shown red then restored to green.
+
+**Round 4 review, also folded in:**
+- The step extractor now refuses to run if the "vendor verify" step carries a step-level
+  `if:` (which could disable it entirely on some runs, invisible to anything that only
+  examines the extracted `run:` text) or if `shell:` is not pinned to `bash` (extraction would
+  otherwise silently test the wrong shell semantics) — named explicitly in the Scope section
+  below rather than left as a blind spot.
+- A pre-existing, PR-84-independent same-uid race in `scripts/vendor-audit.sh`'s own internal
+  double-reads of COPY-row vendored sources, `MANIFEST.md`, `PATCHES.md`, and `NOTICE` — found
+  during this round, confirmed exploitable against unmodified HEAD with no `ci.yml` diff at
+  all — is explicitly out of this PR's scope and filed as **chela#95**; see the Scope section.
+- Two leftover mentions of `VENDOR_BLOBS_CONTENT` (pre-round-3, non-`_B64`) in this entry's
+  own table row and round-1-review paragraph, corrected to match the shipped name.
+
+**Red-proof, run against this branch (round 4, behavioral wiring check):**
+
+```
+RED-PROOF ok: both scripts pass against a pristine VENDOR_BLOBS_CONTENT_B64 while the
+              on-disk BLOBS.sha holds bytes neither script has ever been shown —
+              confirms the scripts' half of the mechanism (content, not path) is what
+              is under test below, not just today's two outcomes
+RED-PROOF ok: the pre-fix two-separate-step shape passes BOTH checks against a
+              tampered vendor tree (digest against the pristine BLOBS.sha, audit
+              against the laundered one swapped in between) — this is the chela#84
+              attack, reproduced end-to-end
+RED-PROOF ok: BOTH scripts observed the correct, expected VENDOR_BLOBS_CONTENT_B64 at
+              their actual call sites inside the real extracted step text — the capture
+              is behaviorally wired, not merely textually present
+RED-PROOF ok: the merged 'vendor verify' step (extracted verbatim from
+              .github/workflows/ci.yml) rejects a tampered vendor tree under BOTH
+              static choices of BLOBS.sha, each for the specific reason this script
+              names — there is no longer a run:-step seam for the chela#84 attack to
+              land in. Step-ordering laundering is closed for this specific attack
+              (see the step's own comment for the residual scope this does NOT close).
+```
+
+Behavioral wiring check verified to catch what the text-based one missed: both deleting the
+export line and inserting `unset VENDOR_BLOBS_CONTENT_B64` between the two script calls make
+the third case above print `RED-PROOF FAIL` (naming which script observed the wrong value)
+and exit non-zero in a scratch copy; reverting either change returns it to the green output
+above.
+
+**Round 5 review (the cap — see "Process" below) — two real, narrow defects fixed; one wider
+gap in the guard itself, filed rather than chased further.**
+
+- The EXIT trap combining script and fixture cleanup (`trap 'restore_scripts || exit 1;
+  restore || exit 1' EXIT`) had the same shape round 2 fixed and round 3 corrected the
+  diagnosis of, in a new place: if `restore_scripts` failed, its `|| exit 1` fired INSIDE the
+  trap and `restore` — the PRISTINE/BLOBS fixture restore — never ran at all, which could
+  leave a tampered vendored file in the tracked tree. Fixed by accumulating both cleanups'
+  status and exiting once, at the end, so a failure in either one still runs the other
+  (security-reviewer).
+- The step extractor refused `if:` and non-`bash` `shell:` (added round 4) but not
+  `continue-on-error: true`, which disarms the gate exactly as completely — the step fails,
+  the job still goes green, and nothing that only examines `run:` text would notice. Added
+  the same refusal, same shape as the existing checks (security-reviewer).
+- **The behavioral wiring check itself (added round 4) is defeated by ci.yml edits that look
+  like innocent robustness improvements** — re-deriving the capture right before the audit
+  call, or issuing decoy calls with the correct value before an `unset`. Demonstrated
+  end-to-end with a same-uid racer: roughly 1 in 5 attempts reopened the tampered-tree pass
+  chela#84 closes, with every red-proof case (including the wiring check) reporting green.
+  Root cause: this check resets on-disk `BLOBS.sha` to match the expected value before
+  running, so "read the captured variable" and "read fresh from disk" are indistinguishable
+  to it. Closing this needs mutating the file MID-step (the same technique the RED
+  reproduction already uses, applied inside the stub-execution context) — a materially
+  different test design, not a patch to the current one. **Not attempted here**, per the
+  standing round-cap ruling: this widens scope rather than fixing a defect in the current
+  claim, so it is filed as **chela#96** and the claim in both this entry and `ci.yml`'s own
+  comment is narrowed to say what the check actually catches (three specific bypasses found
+  so far) rather than imply it is a complete proof.
+
+**Process note, stated plainly because the pattern is worth naming.** Three consecutive
+review rounds (3, 4, 5) each found that the GUARD protecting this fix was itself the defect,
+not the fix it guards. The fix itself — merged step, single `base64 -w0` read,
+`VENDOR_BLOBS_CONTENT_B64` honoured via `${VAR+x}` in both scripts — has been independently
+re-verified sound in every round since round 3 and no round has found a defect in it. chela#96
+should be scoped with that history in mind: whatever closes it needs to be verified to hold
+under adversarial mutation, not merely pass its own self-test, or the pattern repeats a fourth
+time.
+
+**Scope — narrow claim, stated precisely (issue AC8).** This closes the ONE demonstrated
+attack: swapping `vendor/claw-code-f77886a/BLOBS.sha` between the digest check and the audit
+via extra `run:` steps, AND the same-uid background-process race against a frozen-copy
+implementation of that fix (round 1's own near-miss, closed in round 2). It does **not**
+close the wider class chela#84 itself documents: a PR still controls the entire workflow
+file, so a `shell:` override that stops the pinned `run:` text from ever executing, a
+`needs:` chain that skips this job via a different job, a step-level `if:` on the merged
+step itself (`ci/test-vendor-ordering-redproof.sh` now refuses to run rather than prove
+something narrower than it claims if it finds one, but cannot make the step run when it
+otherwise wouldn't), or container/runner substitution of `cat`/`sha256sum`/`base64` themselves
+are all untouched by this change — no per-step property list can be known to be exhaustive,
+and no claim to the contrary is made anywhere in this PR (checked against
+`scripts/claim-drift-gate.sh`'s BANNED table, which already covers the F6-era version of this
+exact overclaim pattern).
+
+**Also explicitly out of scope: `scripts/vendor-audit.sh`'s OWN internal double-reads of
+other files.** Round 4 review found the audit script reads each COPY-row vendored source
+twice (`git hash-object` in the PRISTINE check, `cmp` in the COPY check), and
+`vendor/MANIFEST.md`/`PATCHES.md`/`NOTICE` more than once each, each read independently from
+disk — the identical same-uid race class chela#84 names, but against files other than
+`BLOBS.sha`, demonstrated with no `ci.yml` diff at all. This is a **pre-existing** property of
+`vendor-audit.sh`, not introduced or worsened by this PR (`VENDOR_BLOBS_CONTENT_B64` only
+ever covers `BLOBS.sha` itself), and closing it would mean applying the same single-capture
+treatment to several more files — a larger, separate change. Filed as **chela#95**, following
+this repo's established pattern (chela#84 itself was filed the same way, out of chela#21's
+review) rather than expanding this already-large diff under review pressure. Every comment in
+this PR that says "removes the second disk read" or "reads exactly once" is about
+`BLOBS.sha` specifically — read in that scope, not as a claim about `vendor-audit.sh` as a
+whole.
+
+**Every stale reference to step-ordering laundering as still-open, updated in this same
+commit** (`scripts/claim-drift-gate.sh`'s REQUIRED-phrase discipline, applied to
+comments/output no REQUIRED entry names): `scripts/vendor-audit.sh` (the upstream-skip note,
+both the source comment and the text it echoes at runtime) and `scripts/vendor-blobs-digest.sh`
+(Residual 2). `ci/test-vendor-audit.sh` carried no such stale claim as of main at the time
+this PR branched — grepped for `chela#84`/`step-ordering`/`ordering` before writing the round
+1 entry, confirmed clean.
+
+**Round 2 review, four more fixes:**
+- The `restore()` trap function added in round 1 returned a status on cleanup failure without
+  an explicit `exit`, flagged as Critical on the claim that a bash EXIT trap's plain `return`
+  never changes the script's already-determined exit status. **Round 3 review verified this
+  empirically and found the claim overstated**: under `set -e` (which this script has always
+  had), a plain `trap restore EXIT` already propagates a failing `return` correctly — the
+  gap only exists without `-e`. The fix (`trap 'restore || exit 1' EXIT`) is kept anyway, as
+  defence-in-depth that does not depend on `-e` staying set rather than as a fix for a live
+  bug (code-reviewer, round 3).
+- `scripts/vendor-audit.sh`'s `blobs_cat()` suppressed `cat`'s stderr unconditionally in
+  file-mode, where the pre-PR code only suppressed it at ONE of five sites (the one already
+  known to be checking a possibly-missing file after an earlier failure was reported).
+  Applying that uniformly turned a genuine, unexpected I/O error at any of the other four
+  sites into silent empty output, degrading the diagnostic from "the read failed" to "records
+  no blobs"/"not recorded" — technically still a FAIL, but naming the wrong cause. Now
+  suppressed only when `$BLOBS` is already known missing (code-reviewer/silent-failure-hunter,
+  High).
+- `ci/test-vendor-ordering-redproof.sh`'s two GREEN checks (Choice 1/Choice 2) only prove
+  today's two static outcomes — they would pass identically if a future edit quietly dropped
+  `VENDOR_BLOBS_CONTENT` and both scripts went back to reading the live path, because the two
+  choices tested are exactly what a direct re-read would also see. Added a third case that
+  pins the MECHANISM instead: `VENDOR_BLOBS_CONTENT` set directly to pristine bytes, the
+  on-disk file corrupted to something neither script has been shown, asserting both still
+  pass — the case that actually goes red if either script regresses to reading disk
+  (security-reviewer, Medium).
+- Bash command substitution silently drops embedded NUL bytes, so `$(cat ... && printf x)`
+  could in principle bind the digest check to a byte-stream different from the committed
+  file without any signal. `BLOBS.sha` is `sha256sum`-format text and not expected to ever
+  contain one, but the merged step now compares `wc -c` on the real file against the
+  captured content's byte length and fails loud on any mismatch rather than silently
+  normalizing (security-reviewer, Low).
+- `ci/test-vendor-audit.sh:401` carried its own copy of the false "case 3b" claim (independent
+  of the table-row correction above, in a file this PR does not otherwise touch) — found
+  independently by two round-2 reviewers after the first correction landed. Removed rather
+  than left standing now that it had been found twice (security-reviewer, code-reviewer, Low).
+
+Refs #21, #83.
