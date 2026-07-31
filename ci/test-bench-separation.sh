@@ -72,4 +72,35 @@ if [ -e "$SCRATCH/pwned" ]; then
   echo "SELF-TEST FAIL: branch name was evaluated as code"; exit 1
 fi
 
-echo "SELF-TEST ok: bench-separation gate allows clean cases, blocks both violation classes, and treats branch names as data"
+# 7. chela#21 — a `.github/**` edit must be FLAGGED, visibly, and must NOT hard-fail. A
+#    hard fail here would make every legitimate workflow edit unmergeable, including the PR
+#    that added this note. This is a separate branch from cases 1-4: crates/bench alone,
+#    with no bench/ involved, so rules A and B are not in play — only the new note is.
+commit_on feat/only-workflow .github/workflows/__sep_f.yml
+workflow_output=$("$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD feat/only-workflow 2>&1) || {
+  echo "SELF-TEST FAIL: gate hard-failed on a .github/-only PR — it must flag, not fail:"
+  printf '%s\n' "$workflow_output"
+  exit 1
+}
+if ! grep -q '\.github/' <<<"$workflow_output"; then
+  echo "SELF-TEST FAIL: gate did not visibly flag a .github/ edit:"
+  printf '%s\n' "$workflow_output"
+  exit 1
+fi
+
+# 7b. The note must not fire on a PR that never touches .github/ — it names what changed,
+#     not a permanent banner. Re-checkout the earlier branch: `HEAD` is resolved by the gate
+#     against whatever this clone currently has checked out, and case 7 moved that on.
+git checkout --quiet feat/only-crates
+clean_output=$("$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD feat/only-crates 2>&1) || {
+  echo "SELF-TEST FAIL: a crates-only PR unexpectedly failed the gate:"
+  printf '%s\n' "$clean_output"
+  exit 1
+}
+if grep -q '\.github/' <<<"$clean_output"; then
+  echo "SELF-TEST FAIL: gate flagged .github/ on a PR that never touched it:"
+  printf '%s\n' "$clean_output"
+  exit 1
+fi
+
+echo "SELF-TEST ok: bench-separation gate allows clean cases, blocks both violation classes, treats branch names as data, and flags (without failing) a .github/ edit"

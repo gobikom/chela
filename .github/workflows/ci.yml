@@ -96,13 +96,42 @@ jobs:
       - name: LOC gate self-test
         run: ci/test-loc-gate.sh
       - name: vendor snapshot digest (drift + post-hoc tamper check, see #21)
-        # Expected SHA-256 of vendor/<pin>/BLOBS.sha. Catches accidental drift and
-        # post-hoc tampering. It does NOT stop same-PR laundering: this workflow runs from
-        # the PR head, so a single PR can change the vendored file, BLOBS.sha, and this
-        # literal together — demonstrated end-to-end in review. Real anchor tracked in #21;
-        # human review of this file is the compensating control. Update ONLY on a pin bump.
+        # Expected SHA-256 of vendor/<pin>/BLOBS.sha, read from the EXPECTED_BLOBS_SHA256
+        # repository variable (Settings > Actions > Variables on gobikom/chela), not from a
+        # literal in this file. A repository variable is set outside any PR-head checkout,
+        # so the PR-head checkout cannot supply its own value for it — that closes the
+        # same-PR laundering path this step's literal used to leave open (tamper a vendored
+        # file, regenerate BLOBS.sha, paste a matching digest here — demonstrated end-to-end
+        # in review). That is a claim about ACCESS: `ci/test-vendor-audit.sh` case 3b
+        # mechanically confirms this specific step invokes the digest script by variable
+        # reference, not a hardcoded value, and that no 64-hex-character literal exists
+        # anywhere under `.github/workflows/`. It is NOT a claim that
+        # `vars.EXPECTED_BLOBS_SHA256` resolves correctly on a given run — only this step
+        # going green on an actual run verifies that, and no such run had executed as of
+        # this change. chela#21 is where that run, once it exists, gets linked.
+        #
+        # Residual 1: anyone with repo-settings access can still change the variable directly.
+        # That is a different threat model (insider / compromised maintainer, not a PR
+        # author). CODEOWNERS on .github/** exists for this, but sends its review request to
+        # the same identity that authors every PR in this single-maintainer repo, so it is
+        # currently inert as a control — see PATCHES.md.
+        #
+        # Residual 2 (confirmed, NOT closed by this step's own configuration, and WIDER than
+        # first thought): four rounds of review on `ci/test-vendor-audit.sh` case 3b's check
+        # of THIS step's own YAML found an escalating, not converging, sequence of bypasses —
+        # step-ordering (swap vendor/claw-code-f77886a/BLOBS.sha via extra steps), a `shell:`
+        # override that stops the pinned run: text from ever executing, a `needs:` chain that
+        # skips this job via a different job, container/runner substitution of `sha256sum`
+        # itself, and others. That check now closes every SPECIFIC attack four rounds could
+        # find, but is explicitly NOT a complete boundary: a PR author controls the entire
+        # workflow file, and no per-step property list can be known to be exhaustive. Full
+        # writeup and the case for revisiting option 2 (a base-ref-triggered check) at
+        # chela#84.
+        #
+        # Update the variable ONLY on a pin bump:
+        #   gh variable set EXPECTED_BLOBS_SHA256 -R gobikom/chela --body "$(scripts/vendor-blobs-digest.sh)"
         env:
-          EXPECTED_BLOBS_SHA256: 00fbe770aa5b31643351acf6c613cacf0341b8f671b5f5cc5ab6d326b40134e2
+          EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
         run: scripts/vendor-blobs-digest.sh "$EXPECTED_BLOBS_SHA256"
       - name: vendor audit
         run: scripts/vendor-audit.sh

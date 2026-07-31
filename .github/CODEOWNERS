@@ -1,0 +1,15 @@
+# Routes review for gate-logic changes to a specific reviewer (chela#21, option 3, "CODEOWNERS
+# on .github/**", implemented alongside the EXPECTED_BLOBS_SHA256 repository-variable anchor).
+#
+# On this single-maintainer private repo, this is a REVIEW-ROUTING control, not an enforcement
+# one — and today it is INERT even as routing: GitHub never requests review from a PR's own
+# author, and @gobikom is both the sole code owner below and the author of every PR in this
+# repo (confirmed via `gh pr view <n> --json author` — every PR here is authored by @gobikom).
+# So this file currently routes to no one. It starts doing something the day a second identity
+# opens PRs touching .github/**, and it gains actual enforcement teeth only on top of that, if
+# branch protection on `main` also requires code-owner review before merge — checked via
+# `gh api repos/gobikom/chela/branches/main/protection`, which returned 404 ("Branch not
+# protected") as of this file's introduction. See PATCHES.md for both checks and for why they
+# are stated here rather than assumed.
+
+/.github/ @gobikom

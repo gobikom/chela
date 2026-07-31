@@ -103,19 +103,25 @@ else
     fi
   else
     # Bounded degradation, not a skip-to-green: BLOBS.sha is still fully enforced above.
-    # NOTE: the digest binding in scripts/vendor-blobs-digest.sh does NOT close the
-    # same-PR laundering path — for pull_request events the workflow runs from the PR
-    # head, so its literal is PR-controlled and a single PR can tamper a file, regenerate
-    # BLOBS.sha, and update the digest together. Executed end-to-end by a reviewer. The
-    # binding catches accidental drift and post-hoc tampering only; a real anchor is
-    # tracked in #21, and human review of .github/** is the current compensating control.
+    # NOTE: chela#21 moved the digest binding's expected value to a repository variable
+    # (vars.EXPECTED_BLOBS_SHA256, outside any PR-head checkout), closing the specific
+    # literal-rewrite vector this note used to describe — a PR can no longer regenerate
+    # BLOBS.sha and paste a matching digest into ci.yml, because there is no literal there
+    # left to paste. That does NOT close the general same-PR laundering problem: a PR can
+    # still insert extra steps around the digest check that swap
+    # vendor/claw-code-f77886a/BLOBS.sha between the digest step and this audit, so each
+    # validates a different file that was never simultaneously true — confirmed executable
+    # during chela#21's own review, tracked separately as chela#84. Human review of
+    # `.github/**` remains the compensating control for that class.
     echo "VENDOR-AUDIT note:  upstream cross-check skipped — claw-code repo not at $CLAW_REPO"
     # "BLOBS.sha still enforced" is true in the normal case and FALSE in a run where the
     # list is empty — and it was being printed as reassurance next to the failure proving it
     # false. Conditional on there being something to enforce.
     if [ "${declared_blobs:-0}" -gt 0 ]; then
-      echo "                    (BLOBS.sha still enforced; the workflow digest binding does NOT"
-      echo "                     stop same-PR laundering — see #21. Set CLAW_CODE_REPO to"
+      echo "                    (BLOBS.sha still enforced; no digest literal is readable as"
+      echo "                     the workflow's anchor value any more (chela#21), but that"
+      echo "                     does NOT stop step-ordering laundering between this check"
+      echo "                     and the digest step — see chela#84. Set CLAW_CODE_REPO to"
       echo "                     additionally re-verify against the upstream pin.)"
     else
       echo "                    (BLOBS.sha records nothing, so NOTHING is enforced here — see"

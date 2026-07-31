@@ -100,8 +100,9 @@ python3 - "$SCRATCH/.github/workflows/ci.yml" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
-assert "does NOT stop same-PR laundering" in text, "fixture anchor moved; update this self-test"
-open(path, "w").write(text.replace("does NOT stop same-PR laundering", "is a strong control"))
+phrase = "the PR-head checkout cannot supply its own value"
+assert phrase in text, "fixture anchor moved; update this self-test"
+open(path, "w").write(text.replace(phrase, "is a strong control"))
 PY
 expect_rc 1 "gate allowed a correction to be deleted from a workflow file"
 cp "$REPO/.github/workflows/ci.yml" "$SCRATCH/.github/workflows/"

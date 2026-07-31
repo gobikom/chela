@@ -183,9 +183,9 @@ BANNED=(
 
 # Corrections that must remain. Format: <file>::<phrase>
 REQUIRED=(
-  "scripts/vendor-blobs-digest.sh::does NOT stop SAME-PR laundering"
-  "ci/test-vendor-audit.sh::same-PR laundering is NOT covered"
-  ".github/workflows/ci.yml::does NOT stop same-PR laundering"
+  "scripts/vendor-blobs-digest.sh::the PR-head checkout cannot supply its own value"
+  "ci/test-vendor-audit.sh::the PR-head checkout cannot supply its own value"
+  ".github/workflows/ci.yml::the PR-head checkout cannot supply its own value"
   "scripts/vendor-audit.sh::NOT close the"
   "crates/chela-tools/src/bash.rs::NOT a credential boundary"
   "ci/gate-requirements.txt::unverified surface it claimed to shrink"

@@ -6,6 +6,15 @@
 #   A. No single PR touches both crates/** and bench/**.
 #   B. bench/** is only touched from a branch named bench/*.
 #
+# A third thing is FLAGGED here, not gated: `.github/**` is executable gate logic (this
+# script included), and it being ungated by rules A/B was the compounding factor chela#21
+# named alongside the digest-anchor hole. This cannot hard-fail on a `.github/` edit —
+# every legitimate workflow change, including the one that added this note, would then be
+# unmergeable — so it prints a visible NOTE in the job output instead, for a reviewer to see
+# beside the result rather than needing to know to look. `scripts/workflow-injection-gate.sh`
+# covers a DIFFERENT surface (`${{ }}` expression injection inside `run:` blocks); it does
+# not flag a `.github/` edit merely for existing, so this is not redundant with it.
+#
 # Usage: bench-separation-gate.sh <base-ref> <head-ref> [branch-name]
 # In CI, branch-name comes from the PR head ref; locally it defaults to the current branch.
 # Operates on the git repository in the CURRENT directory (unlike loc-gate.sh, which reads
@@ -24,7 +33,16 @@ fi
 
 TOUCHES_CRATES=$(printf '%s\n' "$CHANGED" | grep -c '^crates/' || true)
 TOUCHES_BENCH=$(printf '%s\n' "$CHANGED" | grep -c '^bench/' || true)
+TOUCHES_WORKFLOWS=$(printf '%s\n' "$CHANGED" | grep -c '^\.github/' || true)
 FAIL=0
+
+if [ "$TOUCHES_WORKFLOWS" -gt 0 ]; then
+  echo "BENCH-SEPARATION NOTE: this PR touches .github/ ($TOUCHES_WORKFLOWS files) —"
+  echo "  executable gate logic, never safe-class (see CLAUDE.md). Flagged, not failed: a"
+  echo "  hard fail here would make every legitimate workflow edit unmergeable. Requires"
+  echo "  human review of the diff."
+  printf '%s\n' "$CHANGED" | grep -E '^\.github/' | sed 's/^/    /'
+fi
 
 if [ "$TOUCHES_CRATES" -gt 0 ] && [ "$TOUCHES_BENCH" -gt 0 ]; then
   echo "BENCH-SEPARATION FAIL: this PR touches both crates/ ($TOUCHES_CRATES files) and bench/ ($TOUCHES_BENCH files)."
@@ -43,6 +61,6 @@ if [ "$TOUCHES_BENCH" -gt 0 ] && ! grep -qE '^bench/' <<<"$BRANCH"; then
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-  echo "BENCH-SEPARATION ok: crates=$TOUCHES_CRATES bench=$TOUCHES_BENCH branch=$BRANCH"
+  echo "BENCH-SEPARATION ok: crates=$TOUCHES_CRATES bench=$TOUCHES_BENCH workflows=$TOUCHES_WORKFLOWS branch=$BRANCH"
 fi
 exit $FAIL
