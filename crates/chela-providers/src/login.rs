@@ -69,6 +69,7 @@ use crate::oauth::{
     OAuthTokenExchangeRequest, OAuthTokenSet,
 };
 use crate::read_base_url;
+use crate::secret::Credential;
 
 /// How long to wait for the browser to redirect back before giving up.
 pub const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -223,8 +224,8 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
         .map_err(|error| LoginError::Exchange(error.to_string()))?;
 
     save_oauth_credentials(&OAuthTokenSet {
-        access_token: token_set.access_token,
-        refresh_token: token_set.refresh_token,
+        access_token: Credential::new(token_set.access_token),
+        refresh_token: token_set.refresh_token.map(Credential::new),
         expires_at: token_set.expires_at,
         scopes: token_set.scopes,
     })?;

@@ -9,17 +9,26 @@ use sha2::{Digest, Sha256};
 
 use chela_kernel::{default_home, OAuthConfig};
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+use crate::secret::Credential;
+
+// `OAuthTokenSet` deliberately does NOT derive `Serialize`/`Deserialize` (chela#79). It used
+// to derive both, which let it satisfy `chela_context::render_tool_output<T: Serialize>` — a
+// stdout rendering path with no `Debug` anywhere in it, so the hand-written redacted `Debug`
+// below never ran. Removing the derive turns that leak into a compile error: nothing at rustc
+// level can pass this type where a `Serialize` bound is required. `StoredOAuthCredentials`
+// below is the only `Serialize`/`Deserialize` type in this pair; it is the on-disk shape, and
+// its bare `String` fields are the recorded, deliberate exception (see its doc comment).
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokenSet {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
+    pub access_token: Credential,
+    pub refresh_token: Option<Credential>,
     pub expires_at: Option<u64>,
     pub scopes: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PkceCodePair {
-    pub verifier: String,
+    pub verifier: Credential,
     pub challenge: String,
     pub challenge_method: PkceChallengeMethod,
 }
@@ -53,17 +62,17 @@ pub struct OAuthAuthorizationRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthTokenExchangeRequest {
     pub grant_type: &'static str,
-    pub code: String,
+    pub code: Credential,
     pub redirect_uri: String,
     pub client_id: String,
-    pub code_verifier: String,
+    pub code_verifier: Credential,
     pub state: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthRefreshRequest {
     pub grant_type: &'static str,
-    pub refresh_token: String,
+    pub refresh_token: Credential,
     pub client_id: String,
     pub scopes: Vec<String>,
 }
@@ -76,6 +85,13 @@ pub struct OAuthCallbackParams {
     pub error_description: Option<String>,
 }
 
+/// The on-disk credential shape (chela#79). Deliberately bare `String`, not `Credential`:
+/// this is the ONE place a `Credential` must leave the type to become the JSON blob that gets
+/// written to `credentials.json` — the `From<OAuthTokenSet>` impl below is the audited
+/// boundary, and the shape here (field names, `camelCase`, optional fields defaulting) is
+/// UNCHANGED from before this issue, proven by
+/// `stored_oauth_credentials_shape_is_unchanged_by_the_credential_newtype` in `oauth_tests`.
+/// Existing `credentials.json` files must keep loading after this lands.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredOAuthCredentials {
@@ -101,7 +117,7 @@ struct StoredOAuthCredentials {
 // debugging: you can see whether a refresh token exists without learning what it is.
 
 /// Renders `Some(_) -> "[REDACTED]"`, `None -> "None"` without revealing length.
-fn redacted_opt(value: Option<&String>) -> &'static str {
+fn redacted_opt<T>(value: Option<&T>) -> &'static str {
     if value.is_some() {
         "[REDACTED]"
     } else {
@@ -181,8 +197,13 @@ impl std::fmt::Debug for OAuthCallbackParams {
 impl From<OAuthTokenSet> for StoredOAuthCredentials {
     fn from(value: OAuthTokenSet) -> Self {
         Self {
-            access_token: value.access_token,
-            refresh_token: value.refresh_token,
+            // The audited exposure boundary (chela#79): a `Credential` becomes a plaintext
+            // `String` here because this is the on-disk JSON shape — see the struct's doc
+            // comment. `grep -rn expose_secret` must find both of these.
+            access_token: value.access_token.expose_secret().to_string(),
+            refresh_token: value
+                .refresh_token
+                .map(|token| token.expose_secret().to_string()),
             expires_at: value.expires_at,
             scopes: value.scopes,
         }
@@ -192,8 +213,8 @@ impl From<OAuthTokenSet> for StoredOAuthCredentials {
 impl From<StoredOAuthCredentials> for OAuthTokenSet {
     fn from(value: StoredOAuthCredentials) -> Self {
         Self {
-            access_token: value.access_token,
-            refresh_token: value.refresh_token,
+            access_token: Credential::new(value.access_token),
+            refresh_token: value.refresh_token.map(Credential::new),
             expires_at: value.expires_at,
             scopes: value.scopes,
         }
@@ -264,32 +285,47 @@ impl OAuthAuthorizationRequest {
 }
 
 impl OAuthTokenExchangeRequest {
+    /// `code` and `verifier` are already secrets by the time this is called — `verifier` comes
+    /// straight from a `PkceCodePair`, which only ever holds a `Credential` (chela#79) — so
+    /// `verifier` is typed `Credential` here rather than `impl Into<String>` to avoid an
+    /// unwrap-then-rewrap through `expose_secret`. `code` still arrives as a plain string from
+    /// the OAuth callback (`OAuthCallbackParams::code`, out of this issue's scope) and is
+    /// wrapped here, at construction — the earliest point it can be.
     #[must_use]
     pub fn from_config(
         config: &OAuthConfig,
         code: impl Into<String>,
         state: impl Into<String>,
-        verifier: impl Into<String>,
+        verifier: Credential,
         redirect_uri: impl Into<String>,
     ) -> Self {
         Self {
             grant_type: "authorization_code",
-            code: code.into(),
+            code: Credential::new(code.into()),
             redirect_uri: redirect_uri.into(),
             client_id: config.client_id.clone(),
-            code_verifier: verifier.into(),
+            code_verifier: verifier,
             state: state.into(),
         }
     }
 
+    /// `pub(crate)`, not `pub` (security review, chela#79 round 1): the return type is a bare
+    /// `BTreeMap<&str, String>` — `Serialize` AND `Debug` — so exposing this beyond the crate
+    /// would let an external caller reach `render_tool_output`/`{:?}` through it, defeating
+    /// the very guarantee this issue exists to add on `code`/`code_verifier`. Called only from
+    /// `client::AnthropicClient::exchange_oauth_code`, to build the HTTP form body, which is
+    /// the one place this plaintext legitimately needs to exist.
     #[must_use]
-    pub fn form_params(&self) -> BTreeMap<&str, String> {
+    pub(crate) fn form_params(&self) -> BTreeMap<&str, String> {
         BTreeMap::from([
             ("grant_type", self.grant_type.to_string()),
-            ("code", self.code.clone()),
+            ("code", self.code.expose_secret().to_string()),
             ("redirect_uri", self.redirect_uri.clone()),
             ("client_id", self.client_id.clone()),
-            ("code_verifier", self.code_verifier.clone()),
+            (
+                "code_verifier",
+                self.code_verifier.expose_secret().to_string(),
+            ),
             ("state", self.state.clone()),
         ])
     }
@@ -299,22 +335,27 @@ impl OAuthRefreshRequest {
     #[must_use]
     pub fn from_config(
         config: &OAuthConfig,
-        refresh_token: impl Into<String>,
+        refresh_token: Credential,
         scopes: Option<Vec<String>>,
     ) -> Self {
         Self {
             grant_type: "refresh_token",
-            refresh_token: refresh_token.into(),
+            refresh_token,
             client_id: config.client_id.clone(),
             scopes: scopes.unwrap_or_else(|| config.scopes.clone()),
         }
     }
 
+    /// `pub(crate)` — see the note on `OAuthTokenExchangeRequest::form_params`; same reasoning,
+    /// same caller (`client::AnthropicClient::refresh_oauth_token`).
     #[must_use]
-    pub fn form_params(&self) -> BTreeMap<&str, String> {
+    pub(crate) fn form_params(&self) -> BTreeMap<&str, String> {
         BTreeMap::from([
             ("grant_type", self.grant_type.to_string()),
-            ("refresh_token", self.refresh_token.clone()),
+            (
+                "refresh_token",
+                self.refresh_token.expose_secret().to_string(),
+            ),
             ("client_id", self.client_id.clone()),
             ("scope", self.scopes.join(" ")),
         ])
@@ -323,9 +364,10 @@ impl OAuthRefreshRequest {
 
 pub fn generate_pkce_pair() -> io::Result<PkceCodePair> {
     let verifier = generate_random_token(32)?;
+    let challenge = code_challenge_s256(&verifier);
     Ok(PkceCodePair {
-        challenge: code_challenge_s256(&verifier),
-        verifier,
+        verifier: Credential::new(verifier),
+        challenge,
         challenge_method: PkceChallengeMethod::S256,
     })
 }
@@ -964,9 +1006,10 @@ mod tests {
     use super::{
         clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
         generate_state, load_oauth_credentials, loopback_redirect_uri, parse_oauth_callback_query,
-        parse_oauth_callback_request_target, save_oauth_credentials, OAuthAuthorizationRequest,
-        OAuthCallbackParams, OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest,
-        OAuthTokenSet, PkceChallengeMethod, PkceCodePair, StoredOAuthCredentials,
+        parse_oauth_callback_request_target, save_oauth_credentials, Credential,
+        OAuthAuthorizationRequest, OAuthCallbackParams, OAuthConfig, OAuthRefreshRequest,
+        OAuthTokenExchangeRequest, OAuthTokenSet, PkceChallengeMethod, PkceCodePair,
+        StoredOAuthCredentials, Value,
     };
 
     fn sample_config() -> OAuthConfig {
@@ -1007,7 +1050,7 @@ mod tests {
     fn generates_pkce_pair_and_state() {
         let pair = generate_pkce_pair().expect("pkce pair");
         let state = generate_state().expect("state");
-        assert!(!pair.verifier.is_empty());
+        assert!(!pair.verifier.expose_secret().is_empty());
         assert!(!pair.challenge.is_empty());
         assert!(!state.is_empty());
     }
@@ -1042,7 +1085,8 @@ mod tests {
             Some("authorization_code")
         );
 
-        let refresh = OAuthRefreshRequest::from_config(&config, "refresh-token", None);
+        let refresh =
+            OAuthRefreshRequest::from_config(&config, Credential::new("refresh-token"), None);
         assert_eq!(
             refresh.form_params().get("scope").map(String::as_str),
             Some("org:read user:write")
@@ -1060,8 +1104,8 @@ mod tests {
         std::fs::write(&path, "{\"other\":\"value\"}\n").expect("seed credentials");
 
         let token_set = OAuthTokenSet {
-            access_token: "access-token".to_string(),
-            refresh_token: Some("refresh-token".to_string()),
+            access_token: Credential::new("access-token"),
+            refresh_token: Some(Credential::new("refresh-token")),
             expires_at: Some(123),
             scopes: vec!["scope:a".to_string()],
         };
@@ -1079,6 +1123,93 @@ mod tests {
         let cleared = std::fs::read_to_string(&path).expect("read cleared file");
         assert!(cleared.contains("\"other\": \"value\""));
         assert!(!cleared.contains("\"oauth\""));
+
+        std::env::remove_var("CHELA_HOME");
+        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
+    }
+
+    /// AC3 (chela#79): the on-disk shape must not change. This is the exact bytes a
+    /// PRE-#79 `chela login` wrote — `StoredOAuthCredentials`'s fields and `#[serde(...)]`
+    /// attributes are untouched by this issue, so this fixture is what both the old and the
+    /// new code produce; the test exists to make that an assertion instead of an assumption
+    /// a future edit to `StoredOAuthCredentials` could silently invalidate.
+    #[cfg(unix)]
+    #[test]
+    fn stored_oauth_credentials_shape_is_unchanged_by_the_credential_newtype() {
+        const OLD_FORMAT_FIXTURE: &str = r#"{
+            "accessToken": "pre-79-access-token",
+            "refreshToken": "pre-79-refresh-token",
+            "expiresAt": 1735689600,
+            "scopes": ["user:inference", "user:profile"]
+        }"#;
+
+        // 1. The old bytes must still deserialize into the on-disk type.
+        let stored: StoredOAuthCredentials =
+            serde_json::from_str(OLD_FORMAT_FIXTURE).expect("old-format fixture must parse");
+
+        // 2. Loading it into the in-memory type must expose the same values through
+        //    `Credential`, not silently drop or rename anything.
+        let token_set: OAuthTokenSet = stored.clone().into();
+        assert_eq!(
+            token_set.access_token.expose_secret(),
+            "pre-79-access-token"
+        );
+        assert_eq!(
+            token_set
+                .refresh_token
+                .as_ref()
+                .map(Credential::expose_secret),
+            Some("pre-79-refresh-token")
+        );
+        assert_eq!(token_set.expires_at, Some(1_735_689_600));
+        assert_eq!(token_set.scopes, vec!["user:inference", "user:profile"]);
+
+        // 3. Round-tripping back through the store type and re-serializing must reproduce
+        //    the SAME JSON structure as the original fixture — compared as `Value`, not as
+        //    bytes, because key order is a struct-field-order property this test does not
+        //    want to also be pinning.
+        let round_tripped: StoredOAuthCredentials = token_set.into();
+        assert_eq!(
+            round_tripped, stored,
+            "on-disk struct must round-trip exactly"
+        );
+        let original_value: Value =
+            serde_json::from_str(OLD_FORMAT_FIXTURE).expect("fixture parses as Value");
+        let round_tripped_value =
+            serde_json::to_value(&round_tripped).expect("round-tripped value serializes");
+        assert_eq!(
+            round_tripped_value, original_value,
+            "chela#79 must not change the on-disk credential JSON shape"
+        );
+
+        // 4. The same thing through the real load/save functions, not just the struct
+        //    conversion in isolation — a credentials.json written before this issue landed
+        //    must still be readable, and writing it back must not perturb its shape.
+        let _guard = env_lock();
+        let config_home = temp_config_home();
+        std::env::set_var("CHELA_HOME", &config_home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("no-claude-store"));
+        let path = credentials_path().expect("credentials path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        write_credential_fixture(&path, &format!("{{\"oauth\":{OLD_FORMAT_FIXTURE}}}"));
+
+        let loaded = load_oauth_credentials()
+            .expect("pre-#79 file must still load")
+            .expect("credential present");
+        assert_eq!(loaded.access_token.expose_secret(), "pre-79-access-token");
+
+        save_oauth_credentials(&loaded).expect("re-save");
+        let rewritten = std::fs::read_to_string(&path).expect("read rewritten file");
+        let rewritten_oauth: Value = serde_json::from_str::<Value>(&rewritten)
+            .expect("rewritten file is valid JSON")
+            .get("oauth")
+            .cloned()
+            .expect("oauth key present");
+        assert_eq!(
+            rewritten_oauth, original_value,
+            "re-saving a pre-#79 credential must reproduce the same on-disk shape"
+        );
 
         std::env::remove_var("CHELA_HOME");
         std::env::remove_var("CLAUDE_CONFIG_HOME");
@@ -1106,12 +1237,12 @@ mod tests {
                 .expect("load")
                 .expect("fallback credential")
                 .access_token,
-            "borrowed"
+            Credential::new("borrowed")
         );
 
         // Saving writes to chela's own store and never touches Claude Code's.
         let mine = OAuthTokenSet {
-            access_token: "mine".to_string(),
+            access_token: Credential::new("mine"),
             refresh_token: None,
             expires_at: None,
             scopes: Vec::new(),
@@ -1147,7 +1278,7 @@ mod tests {
         std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("no-claude-store"));
 
         save_oauth_credentials(&OAuthTokenSet {
-            access_token: "secret".to_string(),
+            access_token: Credential::new("secret"),
             refresh_token: None,
             expires_at: None,
             scopes: Vec::new(),
@@ -1282,13 +1413,13 @@ mod tests {
         const SECRET: &str = "sk-ant-SUPERSECRET-do-not-print";
 
         let token_set = OAuthTokenSet {
-            access_token: SECRET.to_string(),
-            refresh_token: Some(SECRET.to_string()),
+            access_token: Credential::new(SECRET),
+            refresh_token: Some(Credential::new(SECRET)),
             expires_at: Some(42),
             scopes: vec!["user:inference".to_string()],
         };
         let pkce = PkceCodePair {
-            verifier: SECRET.to_string(),
+            verifier: Credential::new(SECRET),
             challenge: SECRET.to_string(),
             challenge_method: PkceChallengeMethod::S256,
         };
@@ -1297,10 +1428,10 @@ mod tests {
             &config,
             SECRET,
             SECRET,
-            SECRET,
+            Credential::new(SECRET),
             "http://localhost:4545/callback",
         );
-        let refresh = OAuthRefreshRequest::from_config(&config, SECRET, None);
+        let refresh = OAuthRefreshRequest::from_config(&config, Credential::new(SECRET), None);
         let callback = OAuthCallbackParams {
             code: Some(SECRET.to_string()),
             state: Some(SECRET.to_string()),
@@ -1340,6 +1471,149 @@ mod tests {
         assert!(callback_debug.contains("access_denied"), "{callback_debug}");
     }
 
+    // ---------------------------------------------------------------------------------------
+    // chela#79 AC4 / AC7 — the SECOND rendering path, which `debug_never_prints_secrets`
+    // above cannot see.
+    //
+    // `chela_context::render_tool_output<T: Serialize>` (crates/chela-context/src/render.rs)
+    // terminates on stdout and its ENTIRE admission bound is `T: Serialize` — no `Debug`
+    // anywhere in it. Before this issue, `OAuthTokenSet` derived `Serialize`, so every
+    // redacted `Debug` impl above was irrelevant to this path. A type that provably does not
+    // implement `Serialize` provably cannot satisfy that bound, which is provably-cannot-reach
+    // `render_tool_output` — a claim about the ONLY bound that function has.
+    //
+    // This is deliberately NOT a `compile_fail` doctest. `secret.rs`'s own TRAIT-ABSENCE
+    // PROBES section (and PATCHES.md's chela#42 round-1 entry) already found and documented
+    // that `compile_fail` passes for ANY compilation failure — rustdoc has no
+    // expected-diagnostic matching on stable, so a typo silently turns the test into a
+    // no-op. The mechanism below is the same one `secret.rs` uses for `Display` /
+    // `AsRef<str>` / `Deref<str>` / `Into<String>`, reapplied to `Serialize`: the inherent
+    // method exists only when its bound holds, so when it does not, method resolution autorefs
+    // past it to the trait default — a runtime `bool`, assertable and falsifiable by rustc
+    // itself, not by string-matching a diagnostic.
+    // ---------------------------------------------------------------------------------------
+
+    struct SerializeProbe<T>(std::marker::PhantomData<T>);
+
+    impl<T> SerializeProbe<T> {
+        fn new() -> Self {
+            Self(std::marker::PhantomData)
+        }
+    }
+
+    impl<T: serde::Serialize> SerializeProbe<T> {
+        fn is_serialize(&self) -> bool {
+            true
+        }
+    }
+
+    trait NotSerialize {
+        fn is_serialize(&self) -> bool {
+            false
+        }
+    }
+    impl<T> NotSerialize for &SerializeProbe<T> {}
+
+    // Must expand at the call site with a CONCRETE type — see secret.rs's `probe!` for why a
+    // generic `fn probe<T>()` would answer "false" for everything, including the control.
+    macro_rules! probe_serialize {
+        ($t:ty) => {{
+            (&SerializeProbe::<$t>::new()).is_serialize()
+        }};
+    }
+
+    #[test]
+    fn oauth_credential_types_cannot_satisfy_render_tool_outputs_serialize_bound() {
+        // CONTROLS FIRST. A probe that answers "false" for everything — the failure mode that
+        // makes the assertions below vacuous — must be caught here, not below.
+        assert!(probe_serialize!(String), "control: String is Serialize");
+        assert!(
+            probe_serialize!(StoredOAuthCredentials),
+            "control: StoredOAuthCredentials is DELIBERATELY still Serialize — it is the \
+             on-disk shape (chela#79 AC3) and is private to this module, so it cannot reach \
+             render_tool_output from outside chela-providers. This control fails if a future \
+             edit makes it non-Serialize by accident, which would be a silent behavior change \
+             to the credential store."
+        );
+
+        // THE PROPERTY. Each of these is one of the four types chela#79 names: before this
+        // issue, all four derived Serialize over bare String/Option<String> fields.
+        assert!(
+            !probe_serialize!(OAuthTokenSet),
+            "OAuthTokenSet must not implement Serialize (chela#79) — it would satisfy \
+             render_tool_output's only bound and print its Credential fields... except \
+             Credential itself has no Serialize impl either, so this would already be a \
+             second, independent compile error. Restated here as the direct claim about the \
+             sink, not an indirect one about the field type."
+        );
+        assert!(
+            !probe_serialize!(PkceCodePair),
+            "PkceCodePair must not implement Serialize (chela#79)"
+        );
+        assert!(
+            !probe_serialize!(OAuthTokenExchangeRequest),
+            "OAuthTokenExchangeRequest must not implement Serialize (chela#79)"
+        );
+        assert!(
+            !probe_serialize!(OAuthRefreshRequest),
+            "OAuthRefreshRequest must not implement Serialize (chela#79)"
+        );
+
+        // REFERENCE-TYPE ROWS (review round 1 finding on this PR). The value-level assertions
+        // above are not enough on their own — chela#42 round 2 proved the identical coherence
+        // gap for `Credential`/`Display`: `impl Display for &Credential` compiled without
+        // conflicting with any blanket impl, because `Credential` itself was not `Display`
+        // (secret.rs's own reference-type probe rows exist for exactly this reason). `serde`
+        // ships `impl<T: ?Sized + Serialize> Serialize for &T`, which does NOT cover
+        // `&OAuthTokenSet` while `OAuthTokenSet: !Serialize` — so a future in-crate
+        // `impl Serialize for &OAuthTokenSet` would compile, would satisfy
+        // `render_tool_output`'s bound for a caller holding a reference, and would be
+        // invisible to the assertions above, which only ever instantiate
+        // `SerializeProbe<OAuthTokenSet>`, never `SerializeProbe<&OAuthTokenSet>`.
+        //
+        // Controls first, same discipline as above: `&String`/`&&String` and
+        // `&StoredOAuthCredentials`/`&&StoredOAuthCredentials` must still read as `Serialize`
+        // via the blanket impl, or the property rows below would be vacuous.
+        for (label, ok) in [
+            ("&String", probe_serialize!(&String)),
+            ("&&String", probe_serialize!(&&String)),
+            (
+                "&StoredOAuthCredentials",
+                probe_serialize!(&StoredOAuthCredentials),
+            ),
+            (
+                "&&StoredOAuthCredentials",
+                probe_serialize!(&&StoredOAuthCredentials),
+            ),
+        ] {
+            assert!(ok, "control: {label} must still be Serialize");
+        }
+        for (label, ok) in [
+            ("&OAuthTokenSet", probe_serialize!(&OAuthTokenSet)),
+            ("&&OAuthTokenSet", probe_serialize!(&&OAuthTokenSet)),
+            ("&PkceCodePair", probe_serialize!(&PkceCodePair)),
+            ("&&PkceCodePair", probe_serialize!(&&PkceCodePair)),
+            (
+                "&OAuthTokenExchangeRequest",
+                probe_serialize!(&OAuthTokenExchangeRequest),
+            ),
+            (
+                "&&OAuthTokenExchangeRequest",
+                probe_serialize!(&&OAuthTokenExchangeRequest),
+            ),
+            (
+                "&OAuthRefreshRequest",
+                probe_serialize!(&OAuthRefreshRequest),
+            ),
+            (
+                "&&OAuthRefreshRequest",
+                probe_serialize!(&&OAuthRefreshRequest),
+            ),
+        ] {
+            assert!(!ok, "{label} must not implement Serialize (chela#79)");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn credential_directory_is_owner_only_and_repaired_if_lax() {
@@ -1357,7 +1631,7 @@ mod tests {
 
         // Created fresh → 0700.
         save_oauth_credentials(&OAuthTokenSet {
-            access_token: "x".to_string(),
+            access_token: Credential::new("x"),
             refresh_token: None,
             expires_at: None,
             scopes: Vec::new(),
@@ -1373,7 +1647,7 @@ mod tests {
         // case: a store from an earlier run under a different umask.
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o777)).expect("loosen");
         save_oauth_credentials(&OAuthTokenSet {
-            access_token: "y".to_string(),
+            access_token: Credential::new("y"),
             refresh_token: None,
             expires_at: None,
             scopes: Vec::new(),

@@ -27,8 +27,38 @@
 //!
 //! Tracked as **chela#79**, ruled out of #42's scope by devlead-claude because it needs its own
 //! design (a hand-written `Serialize` for `StoredOAuthCredentials` is a decision about the
-//! on-disk format) and its own falsifiers on the serialization path. Credential redaction in
-//! this crate is **not** complete until #79 lands.
+//! on-disk format) and its own falsifiers on the serialization path.
+//!
+//! **chela#79 has landed.** The paragraphs above are kept as written — they are the record of
+//! what PR #77's review found and why it was ruled out of that PR's scope, not a live status
+//! report — but the gap they describe is closed: `oauth::OAuthTokenSet`, `PkceCodePair`,
+//! `OAuthTokenExchangeRequest` and `OAuthRefreshRequest` no longer have bare `String` credential
+//! fields, and `OAuthTokenSet` no longer derives `Serialize`/`Deserialize` at all — removing the
+//! derive turns "reaches `render_tool_output`" from a lint's blind spot into a compile error,
+//! which is the guarantee tier this module's own "What is a guarantee here" section below
+//! distinguishes from a lint. `StoredOAuthCredentials` (private, `oauth.rs`) is the sole
+//! remaining `Serialize`/`Deserialize` type in that pair, by design: it is the on-disk shape,
+//! its bare `String` fields are the recorded exception, and it cannot reach
+//! `render_tool_output` from outside `chela-providers` because it is private. See
+//! `oauth::tests::oauth_credential_types_cannot_satisfy_render_tool_outputs_serialize_bound`
+//! for the enforcement (a trait-absence probe against `Serialize`, the same mechanism this
+//! file uses below for `Display`/`AsRef<str>`/`Deref<str>`/`Into<String>` — chosen over a
+//! `compile_fail` doctest for the reason the "round 1" entry in PATCHES.md gives) and
+//! `oauth::tests::stored_oauth_credentials_shape_is_unchanged_by_the_credential_newtype` for
+//! the on-disk format decision (unchanged).
+//!
+//! **What #79 does NOT cover, found by its own review (round 1) rather than left silent.**
+//! `client::OAuthTokenSet` — a SECOND, unrelated type with the identical name, defined in
+//! `client.rs`, deserialized from the token-exchange/refresh HTTP response — has the same
+//! bare-`String` `access_token`/`refresh_token` shape #79 closed on its `oauth.rs` namesake,
+//! and `resolve_saved_oauth_token` (which returns it) is `pub`-exported at the crate root. It
+//! only derives `Deserialize`, never `Serialize`, so it is not literally #79's `render_
+//! tool_output` mechanism — but `render_tool_output(&token.access_token)` (a bare `String`)
+//! compiles today. Ruled to its own issue, **chela#91**, for the same reason #79 was ruled out
+//! of #42: it needs a wire-format decision (a private DTO, or `Credential` growing a
+//! `Deserialize` impl), not a scope-expansion of a PR whose review was measuring something
+//! else. `oauth::OAuthCallbackParams::code` (the raw authorization code) is the same shape and
+//! folded into #91 rather than opened a third time.
 //!
 //! ## A wrapper around a `Credential` is not covered by the type
 //!
@@ -429,9 +459,17 @@ mod tests {
     //   1. macro dispatch — `macro_rules! call_it { ($o:expr, $m:ident) => { $o.$m() } }` then
     //      `call_it!(cred, expose_secret)`. Invisible from the FIRST invocation; a textual pass
     //      cannot see through macro expansion. OPEN, and unfixable by this approach.
-    //   2. `Serialize` as a rendering path. Only `Debug` is treated as one, so
-    //      `oauth::OAuthTokenSet` — bare `String` fields, derived `Serialize`, reaching stdout
-    //      via `chela_context::render_tool_output` — is reported clean. OPEN, chela#79.
+    //   2. `Serialize` as a rendering path. Only `Debug` is treated as one, so a type deriving
+    //      `Serialize` over a bare credential-shaped field is reported clean by THIS scanner
+    //      regardless of what it reaches. CLOSED for the specific instance chela#79 was filed
+    //      for — `oauth::OAuthTokenSet`, `PkceCodePair`, `OAuthTokenExchangeRequest`,
+    //      `OAuthRefreshRequest` — but not by teaching this lexer about `Serialize`. Those four
+    //      types no longer have bare `String` credential fields, and `OAuthTokenSet` no longer
+    //      derives `Serialize` at all, which is a sibling GUARANTEE
+    //      (`oauth::tests::oauth_credential_types_cannot_satisfy_render_tool_outputs_serialize_bound`,
+    //      a trait-absence probe, same tier as the ones below) rather than an extension of this
+    //      LINT. The general shape stays OPEN: nothing here would catch a NEW type elsewhere in
+    //      this crate that derives `Serialize` over a bare credential-shaped field tomorrow.
     //   3. tuple fields. `ApiKey(String)` has no field NAME to match. OPEN by construction;
     //      the four `AuthSource` variants of that shape hold `Credential` and are covered by
     //      value-level tests instead.
@@ -768,10 +806,15 @@ mod tests {
     ///   seen; the four `AuthSource` variants of that shape hold `Credential` and are covered
     ///   by value-level tests instead.
     /// - Matches the declared type textually, so an alias for `String` would pass.
-    /// - **Treats `Debug` as THE rendering path, and therefore does not see `Serialize`.**
-    ///   `oauth::OAuthTokenSet` derives `Serialize` over bare `String` credential fields and
-    ///   reaches stdout through `chela_context::render_tool_output`; this scan reports that
-    ///   file clean. Tracked as chela#79.
+    /// - **Treats `Debug` as THE rendering path, and therefore does not see `Serialize`.** A
+    ///   type deriving `Serialize` over a bare credential-shaped field is reported clean by
+    ///   this scan regardless of what it reaches. Closed for the four types chela#79 named
+    ///   (`oauth::OAuthTokenSet` and siblings) by a sibling GUARANTEE instead of by extending
+    ///   this LINT — see `oauth::tests::
+    ///   oauth_credential_types_cannot_satisfy_render_tool_outputs_serialize_bound` and the
+    ///   `KNOWN BLIND SHAPES` entry above. Stays open in general: a NEW type deriving
+    ///   `Serialize` over a bare credential field elsewhere in this crate is invisible to this
+    ///   scan today.
     /// - Reads this crate's `src/` (recursively), though `Credential` and `AuthSource` are
     ///   pub-exported. The call-site pin below covers the whole workspace.
     ///
@@ -1219,12 +1262,35 @@ mod tests {
 
     #[test]
     fn known_expose_secret_call_sites_are_pinned() {
-        // file -> mentions of the identifier in CODE. client.rs: the two header constructions
-        // in `AuthSource::apply`. secret.rs: the definition itself, plus the assertion in
+        // file -> mentions of the identifier in CODE.
+        //
+        // client.rs: the two header constructions in `AuthSource::apply`, plus two added by
+        // chela#79's `load_saved_oauth_token` — the point where `crate::oauth::OAuthTokenSet`
+        // (`Credential` fields, the credential-store type) crosses into this module's own
+        // `OAuthTokenSet` (`String` fields, the in-memory/wire type predating #79 and out of
+        // its scope). One audited crossing point rather than one at every caller.
+        //
+        // oauth.rs: chela#79 gave `OAuthTokenSet`, `PkceCodePair`, `OAuthTokenExchangeRequest`
+        // and `OAuthRefreshRequest` `Credential` fields, which need exactly two kinds of
+        // legitimate exit: onto the wire (HTTP form bodies) and onto disk (the on-disk
+        // `StoredOAuthCredentials` shape, unchanged by design — see its doc comment). Six
+        // production sites: `From<OAuthTokenSet> for StoredOAuthCredentials` (access_token,
+        // refresh_token — the disk boundary), `OAuthTokenExchangeRequest::form_params` (code,
+        // code_verifier) and `OAuthRefreshRequest::form_params` (refresh_token) — the wire
+        // boundary — plus one test assertion (`generates_pkce_pair_and_state`) that inspects a
+        // generated verifier's length. Three more are test-only, in
+        // `stored_oauth_credentials_shape_is_unchanged_by_the_credential_newtype` (chela#79
+        // AC3): the round-trip test has to read a `Credential`'s value to compare it against
+        // the plaintext fixture it round-tripped from, which is exactly what a test asserting
+        // redaction is for (secret.rs's own doc comment above names "the tests that assert
+        // redaction" as an expected category of call site).
+        //
+        // secret.rs: the definition itself, plus the assertion in
         // `expose_secret_returns_the_value` that the boundary actually returns the value —
         // without which every caller could be broken and no redaction test would notice.
         const KNOWN_CALL_SITES: &[(&str, usize)] = &[
-            ("crates/chela-providers/src/client.rs", 2),
+            ("crates/chela-providers/src/client.rs", 4),
+            ("crates/chela-providers/src/oauth.rs", 9),
             ("crates/chela-providers/src/secret.rs", 1),
         ];
 

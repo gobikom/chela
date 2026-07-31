@@ -573,7 +573,7 @@ fn resolve_saved_oauth_token_set(
                 config,
                 &OAuthRefreshRequest::from_config(
                     config,
-                    refresh_token,
+                    Credential::new(refresh_token),
                     Some(token_set.scopes.clone()),
                 ),
             )
@@ -585,9 +585,12 @@ fn resolve_saved_oauth_token_set(
         expires_at: refreshed.expires_at,
         scopes: refreshed.scopes,
     };
+    // `client::OAuthTokenSet` (this module, wire-deserialized, `String` fields — out of
+    // chela#79's scope) crosses into `oauth::OAuthTokenSet` (`Credential` fields) here, the
+    // point it is handed to the credential store.
     save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-        access_token: resolved.access_token.clone(),
-        refresh_token: resolved.refresh_token.clone(),
+        access_token: Credential::new(resolved.access_token.clone()),
+        refresh_token: resolved.refresh_token.clone().map(Credential::new),
         expires_at: resolved.expires_at,
         scopes: resolved.scopes.clone(),
     })
@@ -606,9 +609,14 @@ where
 
 fn load_saved_oauth_token() -> Result<Option<OAuthTokenSet>, ApiError> {
     let token_set = load_oauth_credentials().map_err(ApiError::from)?;
+    // `crate::oauth::OAuthTokenSet` (`Credential` fields) crosses back into this module's own
+    // `OAuthTokenSet` (`String` fields, chela#79 out of scope) here — the exposure boundary is
+    // this function, not scattered across every caller.
     Ok(token_set.map(|token_set| OAuthTokenSet {
-        access_token: token_set.access_token,
-        refresh_token: token_set.refresh_token,
+        access_token: token_set.access_token.expose_secret().to_string(),
+        refresh_token: token_set
+            .refresh_token
+            .map(|token| token.expose_secret().to_string()),
         expires_at: token_set.expires_at,
         scopes: token_set.scopes,
     }))
@@ -1094,7 +1102,7 @@ mod tests {
         std::env::set_var("CHELA_HOME", &chela_home);
         std::env::set_var("CLAUDE_CONFIG_HOME", base.join("absent-claude-home"));
         save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: SENTINEL.to_string(),
+            access_token: Credential::new(SENTINEL),
             refresh_token: None,
             expires_at: Some(
                 SystemTime::now()
@@ -1179,7 +1187,7 @@ mod tests {
             std::env::remove_var("ANTHROPIC_API_KEY");
             std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
             save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-                access_token: secret.to_string(),
+                access_token: Credential::new(secret),
                 refresh_token: None,
                 expires_at: Some(now_unix_timestamp() + 3_600),
                 scopes: vec!["user:inference".to_string()],
@@ -1331,8 +1339,8 @@ mod tests {
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
         save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: "saved-access-token".to_string(),
-            refresh_token: Some("refresh".to_string()),
+            access_token: Credential::new("saved-access-token"),
+            refresh_token: Some(Credential::new("refresh")),
             expires_at: Some(now_unix_timestamp() + 300),
             scopes: vec!["scope:a".to_string()],
         })
@@ -1375,8 +1383,8 @@ mod tests {
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
         save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: "expired-access-token".to_string(),
-            refresh_token: Some("refresh-token".to_string()),
+            access_token: Credential::new("expired-access-token"),
+            refresh_token: Some(Credential::new("refresh-token")),
             expires_at: Some(1),
             scopes: vec!["scope:a".to_string()],
         })
@@ -1392,7 +1400,7 @@ mod tests {
         let stored = crate::oauth::load_oauth_credentials()
             .expect("load stored credentials")
             .expect("stored token set");
-        assert_eq!(stored.access_token, "refreshed-token");
+        assert_eq!(stored.access_token, Credential::new("refreshed-token"));
 
         clear_oauth_credentials().expect("clear credentials");
         std::env::remove_var("CHELA_HOME");
@@ -1409,8 +1417,8 @@ mod tests {
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
         save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: "saved-access-token".to_string(),
-            refresh_token: Some("refresh".to_string()),
+            access_token: Credential::new("saved-access-token"),
+            refresh_token: Some(Credential::new("refresh")),
             expires_at: Some(now_unix_timestamp() + 300),
             scopes: vec!["scope:a".to_string()],
         })
@@ -1438,8 +1446,8 @@ mod tests {
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
         save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: "expired-access-token".to_string(),
-            refresh_token: Some("refresh-token".to_string()),
+            access_token: Credential::new("expired-access-token"),
+            refresh_token: Some(Credential::new("refresh-token")),
             expires_at: Some(1),
             scopes: vec!["scope:a".to_string()],
         })
@@ -1454,8 +1462,8 @@ mod tests {
         let stored = crate::oauth::load_oauth_credentials()
             .expect("load stored credentials")
             .expect("stored token set");
-        assert_eq!(stored.access_token, "expired-access-token");
-        assert_eq!(stored.refresh_token.as_deref(), Some("refresh-token"));
+        assert_eq!(stored.access_token, Credential::new("expired-access-token"));
+        assert_eq!(stored.refresh_token, Some(Credential::new("refresh-token")));
 
         clear_oauth_credentials().expect("clear credentials");
         std::env::remove_var("CHELA_HOME");
@@ -1472,8 +1480,8 @@ mod tests {
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
         save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: "expired-access-token".to_string(),
-            refresh_token: Some("refresh-token".to_string()),
+            access_token: Credential::new("expired-access-token"),
+            refresh_token: Some(Credential::new("refresh-token")),
             expires_at: Some(1),
             scopes: vec!["scope:a".to_string()],
         })
@@ -1490,7 +1498,7 @@ mod tests {
         let stored = crate::oauth::load_oauth_credentials()
             .expect("load stored credentials")
             .expect("stored token set");
-        assert_eq!(stored.refresh_token.as_deref(), Some("refresh-token"));
+        assert_eq!(stored.refresh_token, Some(Credential::new("refresh-token")));
 
         clear_oauth_credentials().expect("clear credentials");
         std::env::remove_var("CHELA_HOME");

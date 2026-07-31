@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chela_providers::{load_oauth_credentials_with_source, CredentialStore};
+use chela_providers::{load_oauth_credentials_with_source, Credential, CredentialStore};
 
 const SENTINEL: &str = "sk-ant-oat01-SENTINEL-fallback-fixture-not-a-real-token";
 
@@ -120,7 +120,7 @@ fn the_dotted_filename_and_the_claude_ai_oauth_key_are_both_required() {
             source.path
         );
         assert_eq!(source.key, "claudeAiOauth");
-        assert_eq!(token.access_token, SENTINEL);
+        assert_eq!(token.access_token, Credential::new(SENTINEL));
         assert_eq!(token.scopes, vec!["user:inference", "user:profile"]);
         assert!(token.refresh_token.is_some());
     });
@@ -151,7 +151,10 @@ fn the_undotted_name_still_works_and_the_dotted_one_wins() {
             .expect("readable")
             .expect("the undotted name must still be read");
         assert_eq!(source.key, "oauth");
-        assert_eq!(token.access_token, format!("{SENTINEL}-undotted"));
+        assert_eq!(
+            token.access_token,
+            Credential::new(format!("{SENTINEL}-undotted"))
+        );
 
         write_store(&claude.join(".credentials.json"), &claude_code_body());
         let (token, source) = load_oauth_credentials_with_source()
@@ -159,7 +162,8 @@ fn the_undotted_name_still_works_and_the_dotted_one_wins() {
             .expect("found");
         assert!(source.path.ends_with(".credentials.json"));
         assert_eq!(
-            token.access_token, SENTINEL,
+            token.access_token,
+            Credential::new(SENTINEL),
             "the dotted file must take precedence"
         );
     });
@@ -180,7 +184,10 @@ fn chelas_own_store_is_preferred_over_the_fallback() {
             .expect("readable")
             .expect("found");
         assert_eq!(source.store, CredentialStore::Chela);
-        assert_eq!(token.access_token, format!("{SENTINEL}-own"));
+        assert_eq!(
+            token.access_token,
+            Credential::new(format!("{SENTINEL}-own"))
+        );
     });
 }
 

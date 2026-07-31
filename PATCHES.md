@@ -2452,3 +2452,121 @@ at the OUTER bracket level instead of anywhere in the segment. Perturbation: rev
 `contains(';')` and the new fixture goes red. An over-claiming gap list is the same defect as a
 silent one, pointing the other way, which is why this got fixed at the same standard as the
 findings that produced the list.
+
+### chela#79 — `Serialize` was the second rendering path, closed for the four named types (2026-08-01)
+
+`crates/chela-providers/src/oauth.rs` is a governed vendored file (`vendor/MANIFEST.md`,
+MODIFIED); `secret.rs` is written fresh (see its entry above). This is the fix the "WHAT THIS
+DOES NOT COVER — chela#79" section of the chela#42 entry above named and ruled out of that PR's
+scope.
+
+**What was true.** `oauth::OAuthTokenSet`, `PkceCodePair`, `OAuthTokenExchangeRequest` and
+`OAuthRefreshRequest` had hand-written redacted `Debug` impls and `pub` bare `String` credential
+fields. `OAuthTokenSet` also derived `Serialize`, and `chela_context::render_tool_output<T:
+Serialize>` (terminates on stdout via `Event::ToolResult` / stream-json) has no `Debug` anywhere
+in it — so every one of those `Debug` impls was irrelevant on that path, and `assert_eq!
+(token_set.access_token, x)` was leak pattern 3 on the type that actually carries the credential
+between the store and `AuthSource`.
+
+**What is true now.**
+
+- `OAuthTokenSet` no longer derives `Serialize`/`Deserialize` at all (AC1). This is the load-
+  bearing change: it turns "a credential-bearing value reaches `render_tool_output`" from a
+  lint's blind spot into a compile error, at the same GUARANTEE tier `secret.rs` distinguishes
+  from a LINT.
+- The six fields the issue named — `OAuthTokenSet::{access_token, refresh_token}`,
+  `PkceCodePair::verifier`, `OAuthTokenExchangeRequest::{code, code_verifier}`,
+  `OAuthRefreshRequest::refresh_token` — are `Credential`, not `String` (AC2).
+- `StoredOAuthCredentials` (private, the on-disk shape) is UNCHANGED: still bare `String`
+  fields, still `#[serde(rename_all = "camelCase")]`, still `Serialize`/`Deserialize`. This was
+  a decision, not an oversight — a silent on-disk format change would strand every existing
+  `chela login`. Proven, not assumed:
+  `oauth::tests::stored_oauth_credentials_shape_is_unchanged_by_the_credential_newtype` (AC3)
+  parses a fixture written in the pre-#79 shape, round-trips it through `OAuthTokenSet` and
+  back, and asserts the re-serialized `Value` equals the original — then repeats the same
+  check through the real `load_oauth_credentials`/`save_oauth_credentials` functions, not the
+  struct conversion in isolation.
+- `From<OAuthTokenSet> for StoredOAuthCredentials` (and the reverse) is the audited boundary
+  where a `Credential` becomes, or stops being, the on-disk plaintext — the only place chela#79
+  needed one. `OAuthTokenExchangeRequest::form_params` and `OAuthRefreshRequest::form_params`
+  are the second boundary, onto the HTTP form body.
+
+**AC4 — proving `render_tool_output` cannot render these types, without a `compile_fail`
+doctest.** The chela#42 "round 1" entry above already found and recorded that `compile_fail`
+passes for ANY compilation failure on stable Rust — a typo makes it pass, and it was proven
+against this exact codebase. `oauth::tests::
+oauth_credential_types_cannot_satisfy_render_tool_outputs_serialize_bound` reuses the
+TRAIT-ABSENCE PROBE mechanism `secret.rs` already uses for `Display`/`AsRef<str>`/`Deref<str>`/
+`Into<String>`, applied to `serde::Serialize` instead: the inherent method exists only when its
+bound holds, so absence of the bound autorefs to a trait default instead — a runtime `bool`,
+assertable and falsifiable by rustc itself. `render_tool_output`'s entire admission bound is `T:
+Serialize`, so proving these four types are not `Serialize` is a direct proof about the sink,
+not an indirect one about the field type. `StoredOAuthCredentials` is asserted as a POSITIVE
+control in the same test (it must stay `Serialize` — that is the design, not a regression), so
+the probe cannot silently collapse to "always false" without the control catching it first.
+
+**AC5 / AC6 — falsifiers shown red against the reverted fix, not merely green on the fixed
+tree.** Captured by temporarily `git stash`-ing this change and running three throwaway
+integration tests against the pre-fix tree:
+
+| falsifier | pre-fix (RED) | post-fix |
+|---|---|---|
+| `serde_json::to_string(&token_set)` contains the token | assertion failed — the JSON body with the plaintext token is in the panic message | does not compile — `OAuthTokenSet: Serialize` no longer holds |
+| `chela_context::render_tool_output(&token_set)` — the REAL sink (`Event::ToolResult` / stream-json), not `serde_json` directly | same leak, through the actual production code path | does not compile, same reason |
+| `assert_eq!(token_set.access_token, "expected-other-value")` | panic renders both sides in plaintext (`left: "sk-ant-oat01-…"`) | does not compile (`Credential` has no `PartialEq<str>`); where a same-type comparison IS made, `Credential`'s `Debug` renders `Credential([REDACTED])` |
+
+The reverted-tree run and its captured panic output are pasted in the PR body rather than
+duplicated here — PATCHES.md records what changed and why, not raw command transcripts.
+
+**AC7 — the chela#42 scanner's `KNOWN BLIND SHAPES` item 2 (`Serialize` as a rendering path)
+is CLOSED for the four types this issue named, not by teaching the lexer about `Serialize`.**
+Extending a hand-rolled textual scanner to also match `derive(Serialize)` would have flagged
+`StoredOAuthCredentials` itself as a false positive — it is deliberately `Serialize` over bare
+`String` fields, by the AC3 decision above. The honest fix, consistent with this module's own
+stated preference ("the sound version of what the lint gropes at is a POSITIVE, ENUMERABLE
+claim"), is the sibling guarantee described under AC4: a short, explicit, compiler-checked list
+of the types that must NOT be `Serialize`, rather than a wider lexer pass hoping to infer that
+list from source text. The scanner's own doc comment and gap list are updated to say so — the
+general shape (a NEW type deriving `Serialize` over a bare credential field, elsewhere in this
+crate, tomorrow) stays OPEN, named as such rather than left to read as coverage.
+
+**AC10 — `expose_secret` call-site count re-pinned.** `known_expose_secret_call_sites_are_pinned`
+went from `client.rs: 2, secret.rs: 1` to `client.rs: 4, oauth.rs: 9, secret.rs: 1`. `client.rs`'s
++2 is `load_saved_oauth_token`, the point this module's OWN pre-#79 `OAuthTokenSet` (`String`
+fields, out of chela#79's scope — see the note in that function) is built from the credential
+store's `OAuthTokenSet` (`Credential` fields). `oauth.rs`'s 9 are enumerated in the test's own
+comment: 6 production (the disk and wire boundaries above, plus one length-only test
+inspection) and 3 in the AC3 round-trip test, which has to read a `Credential` back out to
+compare it against the plaintext fixture it round-tripped from.
+
+**Round 1 review (multi-agent, PR #90) — two fixes folded in, one finding split out.**
+
+- `OAuthTokenExchangeRequest::form_params` / `OAuthRefreshRequest::form_params` were `pub`
+  returning a bare `BTreeMap<&str, String>` — itself `Serialize` AND `Debug` — so an external
+  caller could reach `render_tool_output`/`{:?}` through the accessor even though the STRUCT
+  fields were correctly `Credential`. Narrowed to `pub(crate)`; both callers are in-crate
+  (`client::AnthropicClient::{exchange_oauth_code,refresh_oauth_token}`), so nothing else
+  depended on the wider visibility.
+- The `SerializeProbe` trait-absence probe initially mirrored only the VALUE-level half of
+  `secret.rs`'s pattern, missing the reference-type rows (`&T`/`&&T`) that chela#42 round 2
+  proved necessary: `impl Serialize for &OAuthTokenSet` would compile without conflicting with
+  serde's blanket `impl<T: Serialize> Serialize for &T`, because `OAuthTokenSet` itself is not
+  `Serialize` — the identical coherence gap round 2 found for `Credential`/`Display`. Added,
+  mirroring `secret.rs`'s own `&Credential`/`&&Credential` rows, with `&String`/
+  `&&String`/`&StoredOAuthCredentials`/`&&StoredOAuthCredentials` as controls.
+- **`client::OAuthTokenSet`** (a second, differently-scoped type with the identical name,
+  `Deserialize`-only, wire-format) still has bare `String` `access_token`/`refresh_token`, and
+  the `pub`, crate-root-exported `resolve_saved_oauth_token` returns it — so
+  `render_tool_output(&token.access_token)` compiles today. NOT fixed here: it needs its own
+  wire-format decision, the same reasoning #79 was itself split from #42 for. Filed as
+  **chela#91**, referenced from `secret.rs`'s module doc rather than left silent.
+- A second stale doc line was found and fixed: `secret.rs`'s `scan_source` SCOPE doc comment
+  still named `oauth::OAuthTokenSet` and chela#79 as an open example; corrected to the general,
+  still-true claim (this scanner does not treat `Serialize` as a rendering path for ANY type,
+  not only the ones already named).
+
+**LOC re-pinned in the same commit (twice — once for the base fix, again after the round-1
+fixes above)**: chela-providers production 3261 → 3450 (still inside the 4000 budget); total
+workspace 8708 → 8897.
+
+Refs #42, #77, #91.
