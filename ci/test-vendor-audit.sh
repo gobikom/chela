@@ -156,13 +156,191 @@ if ! grep -q "found no .rs files" <<<"$l1_output"; then
 fi
 rm -rf "$L1_TREE"
 
-# 6. Clean tree must pass both the audit and the digest binding.
+# 6. chela#39: a COPY row must be VERIFIED byte-identical, not merely declared so. Perturb
+#    the DESTINATION file, not the vendor/ copy — perturbing vendor/ trips PRISTINE first,
+#    so the test would pass for a reason unrelated to the new COPY check. Assert PRISTINE
+#    stays green while the new check fails.
+COPY_DEST=crates/chela-providers/src/sse.rs
+COPY_DEST_BACKUP=$(mktemp)
+cp "$COPY_DEST" "$COPY_DEST_BACKUP"
+trap 'cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+printf '\n// vendor-audit self-test perturbation\n' >> "$COPY_DEST"
+copy_output=$(scripts/vendor-audit.sh 2>&1 || true)
+# The remaining assertion branches deliberately do NOT disarm the trap before exiting — the
+# still-armed trap restores COPY_DEST *and* cleans up $BACKUP/$BLOBS_BACKUP in one place, so
+# a failure here doesn't leak the earlier cases' temp files (round-2 finding: the old inline
+# restores disarmed the trap first, so those two files were never cleaned on this path).
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a perturbed COPY destination"; exit 1
+fi
+if ! grep -q "COPY row claims byte-identical but differs" <<<"$copy_output"; then
+  echo "SELF-TEST FAIL: a perturbed COPY destination must be named as the reason, got:"
+  printf '%s\n' "$copy_output"; exit 1
+fi
+if ! grep -q "ok:.*pristine:" <<<"$copy_output" || grep -q "vendor copy modified" <<<"$copy_output"; then
+  echo "SELF-TEST FAIL: PRISTINE must stay green when only the destination is perturbed, got:"
+  printf '%s\n' "$copy_output"; exit 1
+fi
+cp "$COPY_DEST_BACKUP" "$COPY_DEST"
+
+# 6b. The destination-missing branch is a distinct code path from "differs" (6) and
+#     "upstream missing" (7) — a dev can delete/move a mapped dest without touching the
+#     MANIFEST. The pre-existing DEST check also fires here with a different message, so
+#     this asserts the COPY-specific message, not just a non-zero exit.
+rm -f "$COPY_DEST"
+missing_dest_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a missing COPY destination"; exit 1
+fi
+if ! grep -q "COPY row's destination missing" <<<"$missing_dest_output"; then
+  echo "SELF-TEST FAIL: a missing COPY destination must be named as the reason, got:"
+  printf '%s\n' "$missing_dest_output"; exit 1
+fi
+cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP"; trap - EXIT
+
+# 7. A COPY row whose upstream source does not exist under the snapshot must fail too — an
+#    unverifiable claim is not a pass. Retarget the row at a path that never existed rather
+#    than touching any file under vendor/, so this stays isolated from PRISTINE (it does
+#    also incidentally trip the pre-existing declared-vs-present check, since the retargeted
+#    path won't appear in BLOBS.sha either — the assertion below checks for the COPY check's
+#    OWN message specifically, not just a non-zero exit, so that overlap doesn't weaken it).
+MANIFEST_BACKUP=$(mktemp)
+cp vendor/MANIFEST.md "$MANIFEST_BACKUP"
+trap 'cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+sed -i 's#| rust/crates/api/src/sse\.rs |#| rust/crates/api/src/sse-does-not-exist.rs |#' vendor/MANIFEST.md
+missing_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a COPY row citing a missing upstream source"; exit 1
+fi
+if ! grep -q "COPY row's upstream source missing under the snapshot" <<<"$missing_output"; then
+  echo "SELF-TEST FAIL: a missing upstream source must be named as the reason, got:"
+  printf '%s\n' "$missing_output"; exit 1
+fi
+cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP"; trap - EXIT
+
+# 7c. A blank src or dest column (a MANIFEST formatting defect) must be counted and failed,
+#     never silently dropped — dropping it would let copy_declared stay above zero from
+#     the OTHER valid COPY rows while this unverifiable one vanishes with no trace, which is
+#     the exact "claim outruns check" shape chela#39 is filed about.
+BLANK_BACKUP=$(mktemp)
+cp vendor/MANIFEST.md "$BLANK_BACKUP"
+trap 'cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+sed -i 's#| rust/crates/api/src/sse\.rs |#|  |#' vendor/MANIFEST.md
+blank_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a COPY row with a blank source column"; exit 1
+fi
+if ! grep -q "COPY row has a blank src or dest column" <<<"$blank_output"; then
+  echo "SELF-TEST FAIL: a blank COPY source column must be named as the reason, got:"
+  printf '%s\n' "$blank_output"; exit 1
+fi
+cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP"; trap - EXIT
+
+# 7d. The source column is MANIFEST text, not trusted input. Re-pointing it at the row's OWN
+#     destination would make cmp tautologically "verify" a file against itself; re-pointing
+#     it outside the recognised rust/|rusty- prefix is a path-traversal-shaped existence
+#     oracle. This case exercises the PREFIX rejection specifically — the path used here
+#     (`../../...`) never reaches the dedicated `*..*` check below it (case 7e2 does).
+REPOINT_BACKUP=$(mktemp)
+cp vendor/MANIFEST.md "$REPOINT_BACKUP"
+trap 'cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+sed -i 's#| rust/crates/api/src/sse\.rs |#| ../../crates/chela-providers/src/sse.rs |#' vendor/MANIFEST.md
+repoint_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a COPY row re-pointed outside the vendor snapshot"; exit 1
+fi
+if ! grep -q "COPY row's source path is not a recognised vendor-mapped path" <<<"$repoint_output"; then
+  echo "SELF-TEST FAIL: a re-pointed COPY source must be named as the reason, got:"
+  printf '%s\n' "$repoint_output"; exit 1
+fi
+cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP"; trap - EXIT
+
+# 7e. The prefix check (7d) and the traversal check are two DIFFERENT guards — a src that
+#     starts with the recognised `rust/` prefix but still contains a `..` segment reaches the
+#     prefix check's `;;` no-op and would sail through if the dedicated `*..*` check below it
+#     were ever dropped in a refactor. `../../...` (case 7d) never exercises this second
+#     guard at all, so it is otherwise completely unpinned by CI.
+TRAVERSAL_BACKUP=$(mktemp)
+cp vendor/MANIFEST.md "$TRAVERSAL_BACKUP"
+trap 'cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+sed -i 's#| rust/crates/api/src/sse\.rs |#| rust/../../../etc/passwd |#' vendor/MANIFEST.md
+traversal_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a COPY row source containing a traversal segment"; exit 1
+fi
+if ! grep -q "COPY row's source path contains a path-traversal segment" <<<"$traversal_output"; then
+  echo "SELF-TEST FAIL: a traversal segment in a prefix-passing COPY source must be named as the reason, got:"
+  printf '%s\n' "$traversal_output"; exit 1
+fi
+cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP"; trap - EXIT
+
+# 7f. The two round-1 self-test cases (7c) only exercised ONE column blank at a time. A COPY
+#     row with BOTH src and dest blank is a distinct case: field-by-field it is indistinguishable
+#     from the "copy_rows is itself empty" sentinel the zero-rows guard (7b) relies on, so the
+#     loop must gate on that emptiness ONCE, before iterating — not by re-testing blankness
+#     per row — or this exact row silently vanishes the same way the round-1 Critical did.
+BOTHBLANK_BACKUP=$(mktemp)
+cp vendor/MANIFEST.md "$BOTHBLANK_BACKUP"
+trap 'cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+sed -i 's#| rust/crates/api/src/sse\.rs | `d7334cd5e4379b254828eec21bc7189c5eac740c` | crates/chela-providers/src/sse\.rs |#|  | `d7334cd5e4379b254828eec21bc7189c5eac740c` |  |#' vendor/MANIFEST.md
+if grep -q '| rust/crates/api/src/sse\.rs |' vendor/MANIFEST.md; then
+  echo "SELF-TEST FAIL: fixture setup did not blank both columns of the sse.rs COPY row"; exit 1
+fi
+bothblank_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if scripts/vendor-audit.sh > /dev/null 2>&1; then
+  echo "SELF-TEST FAIL: audit passed despite a COPY row with BOTH columns blank"; exit 1
+fi
+if ! grep -q "COPY row has a blank src or dest column" <<<"$bothblank_output"; then
+  echo "SELF-TEST FAIL: a both-columns-blank COPY row must be named as the reason, got:"
+  printf '%s\n' "$bothblank_output"; exit 1
+fi
+if grep -q "ok:.*copy:.*2/2" <<<"$bothblank_output"; then
+  echo "SELF-TEST FAIL: the vanished both-blank row must not let copy: silently report a reduced denominator as ok, got:"
+  printf '%s\n' "$bothblank_output"; exit 1
+fi
+cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP"; trap - EXIT
+
+# 7b. L1/C2-shaped vacuity guard, specific to this check: if every COPY row disappeared from
+#     the MANIFEST (typo'd treatment column, a bad edit, a future refactor), the audit must
+#     refuse — not silently report success having cmp'd nothing. Retype all 3 current COPY
+#     rows to MODIFIED in a scratch copy of the tree, so no COPY rows survive parsing (this
+#     also incidentally trips the pre-existing dated-PATCHES-entry check, since the retyped
+#     rows now read as MODIFIED with no PATCHES row — the assertion below checks for the
+#     vacuity guard's own message specifically, so that overlap doesn't weaken it).
+COPY_ZERO_TREE=$(mktemp -d)
+cp -r scripts ci crates vendor NOTICE PATCHES.md "$COPY_ZERO_TREE/" 2>/dev/null
+sed -i 's/| COPY |/| MODIFIED |/g' "$COPY_ZERO_TREE/vendor/MANIFEST.md"
+if grep -q '| COPY |' "$COPY_ZERO_TREE/vendor/MANIFEST.md"; then
+  rm -rf "$COPY_ZERO_TREE"
+  echo "SELF-TEST FAIL: fixture setup did not retype all COPY rows — test is not exercising a zero-COPY-rows tree"; exit 1
+fi
+copy_zero_output=$(cd "$COPY_ZERO_TREE" && scripts/vendor-audit.sh 2>&1 || true)
+if (cd "$COPY_ZERO_TREE" && scripts/vendor-audit.sh > /dev/null 2>&1); then
+  rm -rf "$COPY_ZERO_TREE"
+  echo "SELF-TEST FAIL: audit passed on a tree with zero COPY rows"; exit 1
+fi
+if ! grep -q "found no COPY rows in MANIFEST" <<<"$copy_zero_output"; then
+  rm -rf "$COPY_ZERO_TREE"
+  echo "SELF-TEST FAIL: a zero-COPY-rows tree must be named as the reason, got:"
+  printf '%s\n' "$copy_zero_output"; exit 1
+fi
+if grep -q "ok:.*copy:.*0/0" <<<"$copy_zero_output"; then
+  rm -rf "$COPY_ZERO_TREE"
+  echo "SELF-TEST FAIL: an ok line reports a zero denominator for the copy check"; exit 1
+fi
+rm -rf "$COPY_ZERO_TREE"
+
+# 8. Clean tree must pass both the audit and the digest binding.
 rm -f "$BACKUP" "$BLOBS_BACKUP"; trap - EXIT
 rm -f "$STRAY"
-scripts/vendor-audit.sh > /dev/null
+clean_output=$(scripts/vendor-audit.sh)
 scripts/vendor-blobs-digest.sh "$PINNED" > /dev/null
+if ! grep -q "copy:.*3/3 COPY rows verified" <<<"$clean_output"; then
+  echo "SELF-TEST FAIL: clean tree did not report the COPY check's positive result, got:"
+  printf '%s\n' "$clean_output"; exit 1
+fi
 # Deliberately does NOT claim to defeat laundering: this run regenerated BLOBS.sha WITHOUT
 # updating the workflow digest, which is the post-hoc case. Same-PR laundering updates both
 # together and passes — see #21. A gate that prints a false reassurance on success is worse
 # than a silent one, because the operator reads the green line and not the markdown.
-echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, and an empty crates tree; digest binding catches a BLOBS.sha regenerated WITHOUT a matching workflow digest (post-hoc tampering only — same-PR laundering is NOT covered, see #21); clean tree passes"
+echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; digest binding catches a BLOBS.sha regenerated WITHOUT a matching workflow digest (post-hoc tampering only — same-PR laundering is NOT covered, see #21); clean tree passes"

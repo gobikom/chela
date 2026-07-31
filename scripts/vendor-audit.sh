@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Vendor governance audit (AC1/AC2 instrument).
 #
-# Four independent checks:
+# Five independent checks:
 #   1. PRISTINE  — every file under vendor/<upstream>-<sha>/ still matches the blob SHA
 #                  recorded in that snapshot's BLOBS.sha, and nothing sits in the snapshot
 #                  unrecorded. Always enforced, upstream repo or not. When the upstream
@@ -10,7 +10,11 @@
 #                  either it has a per-file mapping row, or it is listed as written fresh.
 #   3. DEST      — every mapping row's destination path exists (no rows for files that
 #                  were moved or deleted without updating the manifest).
-#   4. VERDICTS  — every support module named in the plan's support/stub map has a verdict
+#   4. COPY      — every mapping row whose Treatment is COPY is byte-identical to its
+#                  recorded upstream source under the vendored snapshot. A COPY row is a
+#                  mechanically checkable claim; chela#39 found one that had been false and
+#                  unnoticed since M2 because nothing compared the bytes.
+#   5. VERDICTS  — every support module named in the plan's support/stub map has a verdict
 #                  recorded in PATCHES.md, and every modified vendored file has a dated
 #                  PATCHES entry.
 #
@@ -181,7 +185,84 @@ for d in $mapped_dests; do
 done
 ok "dest:   $(printf '%s\n' "$mapped_dests" | grep -c .) mapping destinations exist"
 
-# ------------------------------------------------------------- 4. VERDICTS
+# --------------------------------------------------------------- 4. COPY
+# A row marked COPY asserts the destination is byte-identical to the recorded upstream
+# source under the pinned snapshot. That is directly checkable, so cmp it — do not just
+# trust the row. Fail (not warn) on, in the order checked below: the upstream source
+# missing under the snapshot, the destination missing, or bytes differing — an
+# unverifiable COPY claim is the same defect class as a MANIFEST row citing a file that
+# does not exist.
+copy_rows=$(printf '%s\n' "$mapping_rows" | awk -F'|' '{
+  t=$5; gsub(/ /,"",t)
+  if (t=="COPY") { s=$2; d=$4; gsub(/ /,"",s); gsub(/ /,"",d); print s "|" d }
+}')
+copy_declared=0
+copy_verified=0
+# A row with blank src/dest columns is indistinguishable, FIELD BY FIELD, from the sentinel
+# blank line `<(printf '%s\n' "$copy_rows")` emits when copy_rows is itself empty — both
+# read as src='' dest=''. Gate on copy_rows being empty BEFORE the loop, once, so that gate
+# owns the "genuinely zero COPY rows" case entirely; every line the loop body then reaches
+# is a real row from awk and MUST be counted, even one with BOTH fields blank (a corrupt
+# row is not the same claim as "no rows exist" and must not be able to hide behind that
+# sentinel — silently dropping it would let copy_declared stay above zero from OTHER valid
+# rows while this unverifiable one vanishes with no trace, the "claim outruns check" shape
+# chela#39 is filed about).
+if [ -n "$copy_rows" ]; then
+  while IFS='|' read -r src dest; do
+    copy_declared=$((copy_declared + 1))
+    if [ -z "$src" ] || [ -z "$dest" ]; then
+      fail "COPY row has a blank src or dest column: src='$src' dest='$dest'"
+      continue
+    fi
+    # The source column is MANIFEST-supplied text, not trusted input: bound it to the shape
+    # every other check in this file already requires (mapped_sources' own
+    # '^rust/|^rusty-' filter, DEST's '^crates/.*\.rs$'). Without this, a row could be
+    # re-pointed at its own destination (cmp trivially "verifies" a file against itself) or
+    # at an arbitrary path outside the snapshot/tree (an existence oracle via which fail
+    # message comes back).
+    case "$src" in
+      rust/*|rusty-*) ;;
+      *) fail "COPY row's source path is not a recognised vendor-mapped path: $src"; continue ;;
+    esac
+    case "$src" in
+      *..*) fail "COPY row's source path contains a path-traversal segment: $src"; continue ;;
+    esac
+    case "$dest" in
+      crates/*.rs) ;;
+      *) fail "COPY row's destination is not a recognised crates path: $dest"; continue ;;
+    esac
+    case "$dest" in
+      *..*) fail "COPY row's destination contains a path-traversal segment: $dest"; continue ;;
+    esac
+    upstream="$VENDOR_DIR/$src"
+    if [ ! -f "$upstream" ]; then
+      fail "COPY row's upstream source missing under the snapshot: $upstream (dest $dest)"
+      continue
+    fi
+    if [ ! -f "$dest" ]; then
+      fail "COPY row's destination missing (src=$src): $dest"
+      continue
+    fi
+    cmp -s "$upstream" "$dest"
+    cmp_rc=$?
+    if [ "$cmp_rc" -eq 0 ]; then
+      copy_verified=$((copy_verified + 1))
+    elif [ "$cmp_rc" -eq 1 ]; then
+      fail "COPY row claims byte-identical but differs: $dest vs $upstream"
+    else
+      fail "COPY row could not be compared (cmp exited $cmp_rc — check permissions/IO): $dest vs $upstream"
+    fi
+  done < <(printf '%s\n' "$copy_rows")
+fi
+# Same zero-denominator shape as every other guard above: "0 ... ok" would report success
+# having cmp'd nothing — the exact summary-outruns-check defect chela#39 is filed about.
+if [ "$copy_declared" -eq 0 ]; then
+  fail "found no COPY rows in MANIFEST — the byte-identity check compared nothing"
+elif [ "$copy_verified" -eq "$copy_declared" ]; then
+  ok "copy:   $copy_verified/$copy_declared COPY rows verified byte-identical against the snapshot"
+fi
+
+# ------------------------------------------------------------- 5. VERDICTS
 # Support modules from the approved plan's support/stub dependency map.
 SUPPORT_MODULES="runtime/config.rs runtime/hooks.rs runtime/compact.rs runtime/permissions.rs
 runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
