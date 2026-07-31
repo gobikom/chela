@@ -186,7 +186,7 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
     // pointing an opener at a display that does not exist buys nothing.
     let display = env_var_display("DISPLAY");
     let wayland = env_var_display("WAYLAND_DISPLAY");
-    if gui_available(display.as_deref(), wayland.as_deref()) {
+    if gui_available(Platform::current(), display.as_deref(), wayland.as_deref()) {
         if let Err(error) = open_browser(&authorize_url) {
             eprintln!("chela: could not open a browser automatically ({error})");
             print_authorize_url_manually(&authorize_url);
@@ -485,27 +485,64 @@ fn env_var_display(name: &str) -> Option<String> {
     }
 }
 
-/// Whether there is a display to open a browser on, per `DISPLAY` and `WAYLAND_DISPLAY`.
+/// The platform `gui_available` is deciding for.
 ///
-/// Pure and takes the env values as arguments rather than reading the process environment
-/// itself, so the decision is testable without `test_env_lock()` — there is nothing here to
-/// race with another test's `std::env::set_var`.
+/// A value, not a `cfg!` read inside the decision function — see [`gui_available`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Platform {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl Platform {
+    #[must_use]
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Whether there is a display to open a browser on.
 ///
-/// `Some("")` is treated exactly like `None`, and so is a whitespace-only value (trimmed before
-/// the check): neither is a usable display specifier, so a variable that is merely *set*
-/// carries no more information than one that is absent — deciding otherwise would count a
-/// leftover `export DISPLAY=` as a working display. The two variables are combined with OR, not
-/// AND: a display counts as available the moment EITHER protocol has one. Requiring both would
+/// Pure and takes the platform and env values as arguments rather than reading `cfg!` or the
+/// process environment itself, so the decision is testable for every platform from any host —
+/// there is nothing here to race with another test's `std::env::set_var`, and no test needs to
+/// run ON macOS to cover the macOS branch.
+///
+/// `DISPLAY`/`WAYLAND_DISPLAY` are X11/Wayland concepts with no equivalent on macOS or Windows:
+/// a native GUI session on either normally leaves both unset, so probing them there would
+/// misreport a working desktop as headless (chela#82) — behaviourally the same stderr leak of
+/// `state`/`code_challenge` that printing unconditionally (option 1, rejected in chela#37) was
+/// avoiding in the first place. `open_browser` already special-cases both platforms with a
+/// dedicated opener, so this mirrors that split rather than inventing a new one: a GUI is
+/// assumed present on `MacOs` and `Windows`, unconditionally.
+///
+/// `Platform::Other` (Linux/BSD/etc.) keeps the original env-var probe. There, `Some("")` is
+/// treated exactly like `None`, and so is a whitespace-only value (trimmed before the check):
+/// neither is a usable display specifier, so a variable that is merely *set* carries no more
+/// information than one that is absent — deciding otherwise would count a leftover
+/// `export DISPLAY=` as a working display. The two variables are combined with OR, not AND: a
+/// display counts as available the moment EITHER protocol has one. Requiring both would
 /// misclassify an ordinary X11-only desktop as headless, since `WAYLAND_DISPLAY` is unset there
-/// by default — the exact "empty-but-set-elsewhere" trap that would turn a working desktop
-/// login into stderr URL-spam, which is what printing unconditionally (option 1, rejected in
-/// chela#37) was avoiding in the first place.
+/// by default.
 #[must_use]
-fn gui_available(display: Option<&str>, wayland: Option<&str>) -> bool {
+fn gui_available(platform: Platform, display: Option<&str>, wayland: Option<&str>) -> bool {
     fn is_set(value: Option<&str>) -> bool {
         value.is_some_and(|v| !v.trim().is_empty())
     }
-    is_set(display) || is_set(wayland)
+    match platform {
+        // GUI assumed present, mirroring open_browser's own platform split — neither platform
+        // exposes a GUI session through DISPLAY/WAYLAND_DISPLAY, so probing them here would
+        // misreport a working desktop as headless (chela#82).
+        Platform::MacOs | Platform::Windows => true,
+        Platform::Other => is_set(display) || is_set(wayland),
+    }
 }
 
 /// Print the authorize URL for the operator to open by hand.
@@ -571,10 +608,19 @@ fn handle_callback_stream(mut stream: TcpStream) -> Result<OAuthCallbackParams, 
 
 /// Hand a URL to the platform browser opener.
 ///
-/// Only called when [`gui_available`] reports a display — a genuinely headless caller (no
-/// `DISPLAY`/`WAYLAND_DISPLAY`) never reaches this function at all; `run_login` skips straight
-/// to printing the URL in that case. So a `NotFound` here means a display IS present but no
-/// opener is installed for it, not "this host is headless".
+/// Only called when [`gui_available`] reports a display — a genuinely headless caller never
+/// reaches this function at all; `run_login` skips straight to printing the URL in that case.
+/// On `Platform::Other` that means no `DISPLAY`/`WAYLAND_DISPLAY`; on `Platform::MacOs` and
+/// `Platform::Windows`, [`gui_available`] does not consult those variables at all (chela#82) —
+/// there is no environment-variable equivalent to check on either platform, so a GUI is assumed
+/// present unconditionally and this function is always reached. A `NotFound` here means a
+/// display IS present (or is assumed to be, on macOS/Windows) but no opener is installed for it,
+/// not "this host is headless".
+///
+/// A macOS or Windows host that genuinely has no GUI (e.g. an SSH session with no window
+/// server) is NOT distinguishable from one that does — this is the accepted, unavoidable cost
+/// of chela#82's fix, tracked as a known limitation rather than solved with an env-var
+/// heuristic that could not be verified on either platform. See chela#93.
 ///
 /// # Errors
 /// [`io::ErrorKind::NotFound`] when no opener exists, where the caller falls back to printing
@@ -605,7 +651,8 @@ pub fn open_browser(url: &str) -> io::Result<()> {
 mod tests {
     use super::{
         authorize_host, constant_time_eq, gui_available, sanitize_for_terminal,
-        wait_for_verified_callback, wait_for_verified_callback_until, LoginError, CALLBACK_TIMEOUT,
+        wait_for_verified_callback, wait_for_verified_callback_until, LoginError, Platform,
+        CALLBACK_TIMEOUT,
     };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -778,13 +825,16 @@ mod tests {
     }
 
     // -------------------------------------------------- headless display detection (chela#37)
+    //
+    // All of these pin `Platform::Other` — the env-var probe is unchanged there (chela#82 AC6).
+    // The macOS/Windows decision is pinned separately below.
 
     #[test]
     fn no_display_at_all_means_no_gui() {
         // The bug this fixes: a successful spawn is not evidence a browser opened, so the
         // manual-URL fallback must not depend on the spawn outcome when there is plainly no
         // display to open anything on.
-        assert!(!gui_available(None, None));
+        assert!(!gui_available(Platform::Other, None, None));
     }
 
     #[test]
@@ -792,13 +842,13 @@ mod tests {
         // WAYLAND_DISPLAY is unset by default on an X11-only desktop. Requiring BOTH variables
         // to carry a display (AND-of-emptiness) would call this headless and print the URL on
         // a working desktop — the URL-spam trap. DISPLAY alone is sufficient.
-        assert!(gui_available(Some(":0"), None));
+        assert!(gui_available(Platform::Other, Some(":0"), None));
     }
 
     #[test]
     fn a_wayland_only_desktop_is_not_headless() {
         // Symmetric case: DISPLAY unset, WAYLAND_DISPLAY carrying the display.
-        assert!(gui_available(None, Some("wayland-0")));
+        assert!(gui_available(Platform::Other, None, Some("wayland-0")));
     }
 
     #[test]
@@ -807,15 +857,15 @@ mod tests {
         // from the environment entirely. Ruling: an empty value is not a usable display
         // specifier, so it is treated the same as absent — on both variables at once, and
         // when only one of the two is empty and the other carries a real display.
-        assert!(!gui_available(Some(""), Some("")));
-        assert!(!gui_available(Some(""), None));
-        assert!(!gui_available(None, Some("")));
+        assert!(!gui_available(Platform::Other, Some(""), Some("")));
+        assert!(!gui_available(Platform::Other, Some(""), None));
+        assert!(!gui_available(Platform::Other, None, Some("")));
         assert!(
-            gui_available(Some(""), Some("wayland-0")),
+            gui_available(Platform::Other, Some(""), Some("wayland-0")),
             "an empty DISPLAY must not suppress a real WAYLAND_DISPLAY"
         );
         assert!(
-            gui_available(Some(":0"), Some("")),
+            gui_available(Platform::Other, Some(":0"), Some("")),
             "an empty WAYLAND_DISPLAY must not suppress a real DISPLAY"
         );
     }
@@ -824,8 +874,53 @@ mod tests {
     fn whitespace_only_counts_as_unset() {
         // A value of all-whitespace is no more a usable display specifier than an empty one —
         // same ruling, extended rather than special-cased.
-        assert!(!gui_available(Some("   "), Some("\t")));
-        assert!(gui_available(Some("   "), Some("wayland-0")));
+        assert!(!gui_available(Platform::Other, Some("   "), Some("\t")));
+        assert!(gui_available(
+            Platform::Other,
+            Some("   "),
+            Some("wayland-0")
+        ));
+    }
+
+    // ------------------------------------------------- platform-assumed GUI (chela#82)
+
+    #[test]
+    fn macos_with_no_display_vars_still_has_a_gui() {
+        // Falsifier: on native macOS, DISPLAY/WAYLAND_DISPLAY are normally unset even with a
+        // fully working desktop GUI. Against the pre-chela#82 DISPLAY/WAYLAND-only logic this
+        // was RED — gui_available(None, None) was false — which meant the manual-URL fallback
+        // fired on a working desktop: the same stderr leak of `state`/`code_challenge` that
+        // printing unconditionally (option 1, rejected in chela#37) was avoiding in the first
+        // place. Confirmed red against the pre-fix 2-arg signature; see the PR body for the
+        // captured failure.
+        assert!(gui_available(Platform::MacOs, None, None));
+    }
+
+    #[test]
+    fn macos_ignores_display_vars_either_way() {
+        // The macOS branch does not consult DISPLAY/WAYLAND_DISPLAY at all — it is not that
+        // they happen to be unset, the platform decides unconditionally.
+        assert!(gui_available(Platform::MacOs, Some(":0"), None));
+        assert!(gui_available(Platform::MacOs, Some(""), Some("")));
+    }
+
+    #[test]
+    fn windows_assumes_a_gui_same_as_macos() {
+        // Windows has no DISPLAY/WAYLAND_DISPLAY concept either, and open_browser already
+        // carries a dedicated `cmd /C start` branch for it — so it gets the same treatment as
+        // macOS rather than being left on the Other/env-probe path by omission (chela#82 AC2).
+        assert!(gui_available(Platform::Windows, None, None));
+    }
+
+    #[test]
+    fn current_platform_resolves_to_other_on_this_ci_runner() {
+        // `Platform::current()` itself (the cfg!-based selector) has no coverage from the tests
+        // above — they all inject a `Platform` value directly, by design, so the MacOs/Windows
+        // arms are testable without that hardware. This test exercises `current()` on whatever
+        // this CI runner actually is (self-hosted Linux — see .github/workflows/ci.yml), which
+        // catches a reordered/typo'd cfg! chain without needing a macOS or Windows host. It
+        // cannot and does not claim anything about what `current()` resolves to elsewhere.
+        assert_eq!(Platform::current(), Platform::Other);
     }
 
     // --------------------------------------------------------- URL redaction (R: M2-1)

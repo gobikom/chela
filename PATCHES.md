@@ -2570,3 +2570,103 @@ fixes above)**: chela-providers production 3261 → 3450 (still inside the 4000 
 workspace 8708 → 8897.
 
 Refs #42, #77, #91.
+
+## chela#82 — `gui_available` accounts for macOS and Windows (2026-08-01)
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-providers/src/login.rs | `gui_available` gains a `Platform` parameter (`MacOs` / `Windows` / `Other`); on `MacOs` and `Windows` it returns `true` unconditionally, and `Other` keeps the original `DISPLAY`/`WAYLAND_DISPLAY` probe unchanged | `DISPLAY`/`WAYLAND_DISPLAY` are X11/Wayland concepts. On native macOS both are normally unset even with a fully working GUI, so the pre-#82 logic reported no display, skipped the browser spawn, and fell straight to printing the authorize URL (carrying `state` and `code_challenge`) to stderr — behaviourally the same leak as printing unconditionally, the option chela#37 rejected. Filed as chela#82 (found in PR #81 round 2, chela#37) |
+
+**Design — platform stays a value, not a `cfg!` read inside the function.** `Platform::current()`
+(a thin `cfg!(target_os = ...)` wrapper) is called once, at the `run_login` call site;
+`gui_available` itself takes the resulting `Platform` as a parameter, same as it already took
+`display`/`wayland` as parameters rather than reading the environment directly. This keeps the
+function pure and testable for every platform from any host — no test needs to run ON macOS to
+exercise the macOS branch, and there is nothing here to race with another test's
+`std::env::set_var` (chela#82 AC3).
+
+**Windows decided explicitly, not by omission.** `open_browser` already carries a dedicated
+`cmd /C start` branch for `target_os = "windows"` (i.e. the code already contemplates opening a
+browser on Windows), and Windows has no `DISPLAY`/`WAYLAND_DISPLAY` concept either — the same
+gap that motivated the macOS fix. Leaving `Platform::Windows` to fall through to the `Other`
+arm would have reproduced the exact bug this issue files, just on a second platform, silently.
+So `Platform::Windows` is grouped with `Platform::MacOs` in the same match arm: GUI assumed
+present, unconditionally (chela#82 AC2).
+
+**`Platform::Other` behaviour is byte-for-byte unchanged.** The `is_set` helper (empty-string
+and whitespace-only values treated as absent, the two variables combined with OR not AND) is
+untouched; only the calling convention changed, from `gui_available(display, wayland)` to
+`gui_available(Platform::Other, display, wayland)`. The five existing tests pinning this
+behaviour (`no_display_at_all_means_no_gui`, `an_x11_only_desktop_is_not_headless`,
+`a_wayland_only_desktop_is_not_headless`, `empty_but_set_counts_as_unset`,
+`whitespace_only_counts_as_unset`) are updated to pass `Platform::Other` explicitly and still
+assert the identical outcomes (chela#82 AC5/AC6).
+
+**Falsifier, shown red against the pre-fix 2-arg signature.** `macos_with_no_display_vars_still_has_a_gui`
+was added first, calling the *old* `gui_available(None, None)` and asserting `true` — RED,
+because the pre-fix function returns `false` for that input:
+
+```
+thread 'login::tests::macos_with_no_display_vars_still_has_a_gui' panicked at crates/chela-providers/src/login.rs:837:9:
+assertion failed: gui_available(None, None)
+```
+
+The signature was then changed to take `Platform`, the test updated to
+`gui_available(Platform::MacOs, None, None)`, and it now passes (chela#82 AC4). Two more tests
+were added alongside it: `macos_ignores_display_vars_either_way` (the macOS branch does not
+consult `DISPLAY`/`WAYLAND_DISPLAY` at all, even when they ARE set) and
+`windows_assumes_a_gui_same_as_macos`.
+
+**AC8 — unverified on a real macOS host, stated plainly.** There is no macOS host available in
+this environment to verify against. The fix is believed correct from first principles (`open_browser`
+already special-cases `target_os = "macos"`, and the `cfg!` split in `Platform::current()` is
+the same mechanism, so if `open_browser` correctly detects macOS at compile/run time then so
+does this) and is covered by unit tests that exercise the `Platform::MacOs` branch directly
+without needing to run on macOS — but no one has run the built binary on a real macOS machine
+and confirmed the browser actually opens. Handed over explicitly unverified, same handling as
+the CI-unavailable gate on #77/#80/#81. Do not read the test coverage above as a substitute for
+that verification.
+
+**LOC re-pinned in the same commit (twice — once for the base fix, again after round-1 review
+fixes below)**: chela-providers production 3450 → 3494 (the `Platform` enum, its doc comments,
+and the expanded `gui_available`/`open_browser` doc comments sit outside `#[cfg(test)]`, so they
+count as production per `loc-budget.toml`'s own counting rule); test LOC 3437 → 3481 (the four
+new tests — three from the base fix, one added in round 1 for `Platform::current()` coverage —
+plus the reformatted call sites in the five updated `Platform::Other` tests). Total workspace
+8897 → 8941. Both inside budget (4000 / 25000); `loc-budget.toml`'s `[test_loc_baseline]` and
+`ci/test-loc-gate.sh`'s real-tree assertions updated together.
+
+**Round 1 review (multi-agent, PR #92) — two fixes folded in, one class of finding split out.**
+
+- The PATCHES.md LOC paragraph above originally attributed the `Platform` enum's doc comments
+  to the test-LOC delta; they sit outside `#[cfg(test)]` and count as production per
+  `loc-budget.toml`'s own rule. Corrected above (comment-analyzer).
+- `open_browser`'s doc comment still described the pre-chela#82 invariant ("no
+  `DISPLAY`/`WAYLAND_DISPLAY` never reaches this function") as if it still held universally;
+  updated to explain the `Platform::MacOs`/`Platform::Windows` case, where that invariant no
+  longer applies, and to name the accepted headless-macOS/Windows trade-off explicitly rather
+  than leaving it implicit (comment-analyzer; ties into the finding below).
+- Added `current_platform_resolves_to_other_on_this_ci_runner`: `Platform::current()` itself —
+  the `cfg!`-based selector — had no test coverage; every other test injects a `Platform` value
+  directly, by design, so the macOS/Windows arms are testable without that hardware. This
+  catches a reordered/typo'd `cfg!` chain on the one platform CI actually runs (self-hosted
+  Linux) without claiming anything about what `current()` resolves to elsewhere
+  (pr-test-analyzer).
+- **Two findings split out, not fixed here:** (1) `open_browser`'s Windows branch
+  (`cmd /C start`) and macOS branch (`open`) both hand an unvalidated,
+  config-controlled `authorize_url` to a command line without escaping — a real injection
+  surface that chela#82 makes practically reachable on Windows for the first time (the branch
+  was dead code pre-#82, since `gui_available` never returned `true` there). (2) The
+  headless-macOS/Windows spawn-success-not-evidence gap described in the doc-comment update
+  above. Both are pre-existing gaps in `open_browser`/config validation, not defects in the
+  `Platform` design itself, and — like chela#82 as a whole — cannot be verified against a real
+  macOS or Windows host from this environment. Filed as **chela#93**, referenced from
+  `open_browser`'s doc comment rather than left silent, following the chela#91 precedent (PR
+  #90's review).
+- Type-design review flagged that `Platform::current()` and `open_browser`'s own `cfg!` chain
+  are two independent, unenforced three-way platform splits in the same file (Medium). Not
+  unified here: doing so would mean giving the `pub fn open_browser` a new parameter — a
+  breaking change to a re-exported crate API — which is a larger, separate decision than this
+  fix warrants. Left as a documented, minor duplication rather than a defect.
+
+Refs #37, #81, #91, #93.
