@@ -34,6 +34,18 @@ rm -f "$STRAY"
 BLOBS=vendor/claw-code-f77886a/BLOBS.sha
 BLOBS_BACKUP=$(mktemp)
 cp "$BLOBS" "$BLOBS_BACKUP"
+# The anchor comes from the ENVIRONMENT first — `.github/workflows/ci.yml` passes the resolved
+# `vars.EXPECTED_BLOBS_SHA256` into this step. The workflow parse below is the fallback, and it
+# is now only reachable for a workflow that still carries a literal.
+#
+# It used to be the ONLY path, which broke the moment chela#21 moved the digest out of the
+# workflow and into a repository variable: `yaml.safe_load` returns the uninterpolated text
+# `${{ vars.EXPECTED_BLOBS_SHA256 }}`, which is non-empty, so the `-z` guard below waved it
+# through and every digest assertion in this file then ran against a garbage anchor.
+ANCHOR_SOURCE="the EXPECTED_BLOBS_SHA256 environment variable"
+PINNED=${EXPECTED_BLOBS_SHA256:-}
+if [ -z "$PINNED" ]; then
+ANCHOR_SOURCE="a literal in a workflow file"
 PINNED=$(python3 - <<'PYEOF'
 import glob, sys
 try:
@@ -60,10 +72,43 @@ for path in glob.glob(".github/workflows/*.yml"):
                 raise SystemExit
 PYEOF
 )
+fi
 if [ -z "$PINNED" ]; then
   cp "$BLOBS_BACKUP" "$BLOBS"; rm -f "$BLOBS_BACKUP"
-  echo "SELF-TEST FAIL: no EXPECTED_BLOBS_SHA256 pinned in any workflow"; exit 1
+  echo "SELF-TEST FAIL: no EXPECTED_BLOBS_SHA256 supplied by the environment and none pinned"
+  echo "  in any workflow. Set the repository variable, or pass the value into this step."
+  exit 1
 fi
+
+# An UNRESOLVED `${{ … }}` template is not an anchor. It is non-empty, so nothing above
+# rejects it, and every digest assertion downstream would then run against text that cannot
+# match any file — including the NEGATIVE one in case 3, which asserts the binding REJECTS a
+# laundered BLOBS.sha. That assertion passes trivially when the anchor is garbage, so it would
+# have gone green while testing nothing. A guard that cannot fail proves nothing; a guard that
+# passes for a reason other than the one it names is worse, because its green tick is read as
+# evidence. Refused explicitly rather than tolerated.
+DIGEST_ANCHOR_AVAILABLE=1
+case "$PINNED" in
+  *'${{'*)
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      cp "$BLOBS_BACKUP" "$BLOBS"; rm -f "$BLOBS_BACKUP"
+      echo "SELF-TEST FAIL: the anchor resolved to an uninterpolated template from"
+      echo "  ${ANCHOR_SOURCE}:"
+      echo "      $PINNED"
+      echo "  In CI this means the workflow step did not pass vars.EXPECTED_BLOBS_SHA256 into"
+      echo "  this script, or the repository variable is unset. Skipping the digest assertions"
+      echo "  here would leave the laundering check green while testing nothing, so this is a"
+      echo "  hard failure — CI is exactly where this must not be waved through."
+      exit 1
+    fi
+    DIGEST_ANCHOR_AVAILABLE=0
+    echo "SELF-TEST note: digest-binding assertions SKIPPED — no anchor is available locally."
+    echo "                ${ANCHOR_SOURCE} yielded an uninterpolated template, which only CI"
+    echo "                resolves. Cases 3 and 8 below verify NOTHING about the digest on"
+    echo "                this run. Everything else still runs. Set EXPECTED_BLOBS_SHA256 to"
+    echo "                the value from Settings > Actions > Variables to exercise them."
+    ;;
+esac
 
 trap 'cp "$BACKUP" "$PRISTINE"; cp "$BLOBS_BACKUP" "$BLOBS"; rm -f "$BACKUP" "$BLOBS_BACKUP" "$STRAY"' EXIT
 
@@ -78,8 +123,10 @@ printf '\n// laundered\n' >> "$PRISTINE"
 if ! scripts/vendor-audit.sh > /dev/null 2>&1; then
   echo "SELF-TEST note: audit also caught the laundered snapshot (belt and braces)"
 fi
-if scripts/vendor-blobs-digest.sh "$PINNED" > /dev/null 2>&1; then
-  echo "SELF-TEST FAIL: regenerated BLOBS.sha passed the out-of-band digest binding"; exit 1
+if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then
+  if scripts/vendor-blobs-digest.sh "$PINNED" > /dev/null 2>&1; then
+    echo "SELF-TEST FAIL: regenerated BLOBS.sha passed the out-of-band digest binding"; exit 1
+  fi
 fi
 cp "$BACKUP" "$PRISTINE"
 cp "$BLOBS_BACKUP" "$BLOBS"
@@ -334,7 +381,13 @@ rm -rf "$COPY_ZERO_TREE"
 rm -f "$BACKUP" "$BLOBS_BACKUP"; trap - EXIT
 rm -f "$STRAY"
 clean_output=$(scripts/vendor-audit.sh)
-scripts/vendor-blobs-digest.sh "$PINNED" > /dev/null
+# stdout was discarded here, which is why a failing anchor surfaced in CI as a bare
+# `exit code 1` with no output at all — the digest script's diagnostic names the exact cause
+# (missing anchor vs. genuine mismatch) and it was being thrown away at the one moment anyone
+# needed it. Let it through.
+if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then
+  scripts/vendor-blobs-digest.sh "$PINNED"
+fi
 if ! grep -q "copy:.*3/3 COPY rows verified" <<<"$clean_output"; then
   echo "SELF-TEST FAIL: clean tree did not report the COPY check's positive result, got:"
   printf '%s\n' "$clean_output"; exit 1
@@ -350,4 +403,9 @@ fi
 # established by THIS run, which never consults the variable at all.
 # A gate that prints a false reassurance on success is worse than a silent one, because the
 # operator reads the green line and not the markdown.
-echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; digest binding catches a BLOBS.sha regenerated WITHOUT a matching pinned digest (post-hoc tampering; the same-PR path is addressed by the repository variable, which this run does not exercise — see #21); clean tree passes"
+if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then
+  DIGEST_VERDICT="digest binding catches a BLOBS.sha regenerated WITHOUT a matching pinned digest (post-hoc tampering; the same-PR path is addressed by the repository variable, which this run does not exercise — see #21)"
+else
+  DIGEST_VERDICT="digest binding NOT EXERCISED on this run (no anchor available locally — cases 3 and 8 skipped, see the note above)"
+fi
+echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; ${DIGEST_VERDICT}; clean tree passes"

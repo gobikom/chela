@@ -136,6 +136,14 @@ jobs:
       - name: vendor audit
         run: scripts/vendor-audit.sh
       - name: vendor audit self-test
+        # The self-test exercises the digest binding on a clean tree (case 8) and against a
+        # laundered one (case 3), so it needs the SAME anchor the step above consumes. It used
+        # to recover that value by parsing this workflow, which worked only while the digest
+        # was a literal here — moving it to a repository variable left the parse returning the
+        # uninterpolated `${{ vars.… }}` text, and the self-test failed on every run. Passing
+        # the resolved value in is what makes the two steps agree by construction.
+        env:
+          EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
         run: ci/test-vendor-audit.sh
       - name: auth negative test (AC4)
         run: ci/test-auth-negative.sh
