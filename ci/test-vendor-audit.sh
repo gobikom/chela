@@ -339,8 +339,15 @@ if ! grep -q "copy:.*3/3 COPY rows verified" <<<"$clean_output"; then
   echo "SELF-TEST FAIL: clean tree did not report the COPY check's positive result, got:"
   printf '%s\n' "$clean_output"; exit 1
 fi
-# Deliberately does NOT claim to defeat laundering: this run regenerated BLOBS.sha WITHOUT
-# updating the workflow digest, which is the post-hoc case. Same-PR laundering updates both
-# together and passes — see #21. A gate that prints a false reassurance on success is worse
-# than a silent one, because the operator reads the green line and not the markdown.
-echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; digest binding catches a BLOBS.sha regenerated WITHOUT a matching workflow digest (post-hoc tampering only — same-PR laundering is NOT covered, see #21); clean tree passes"
+# Deliberately does NOT claim to defeat laundering: what this run exercised is the POST-HOC
+# case — it regenerated BLOBS.sha WITHOUT updating the pinned digest. The same-PR path is a
+# separate matter, and since #83 it is no longer the open hole this comment used to describe.
+# The expected digest is read from the EXPECTED_BLOBS_SHA256 repository variable rather than
+# a literal in the tree, so the PR-head checkout cannot supply its own value for it, leaving
+# a same-PR tamper nothing to paste a matching digest into. That is a claim about ACCESS —
+# case 3b above checks it mechanically — and NOT a claim that the variable resolves correctly
+# on any given run, which only the CI step itself going green can establish. Neither claim is
+# established by THIS run, which never consults the variable at all.
+# A gate that prints a false reassurance on success is worse than a silent one, because the
+# operator reads the green line and not the markdown.
+echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; digest binding catches a BLOBS.sha regenerated WITHOUT a matching pinned digest (post-hoc tampering; the same-PR path is addressed by the repository variable, which this run does not exercise — see #21); clean tree passes"
