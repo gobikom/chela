@@ -174,6 +174,30 @@ not the primary path. claw-code ships native claude-sub OAuth (generic PKCE + to
 refresh in `runtime/oauth.rs`, `AuthCredentials::BearerToken` in `api/client.rs`, and the
 Anthropic OAuth bootstrap at `rusty-claude-cli/src/main.rs:452`), so v0 takes it from
 there. Net effect: **thclaws contributes nothing to v0.**
+
+**Provider selection (v1, chela#103 M4).** The paragraph above is where v0's claude-sub OAuth
+came from, and it is now history rather than a description of what runs. A turn is routed by
+exactly four rules, in order:
+
+1. model prefix `agent/` → Claude Code subprocess (agent-sdk), which is where subscription auth
+   still legitimately lives, because the operator asked for it by naming the model;
+2. `ANTHROPIC_API_KEY` set → direct HTTP, `x-api-key`;
+3. `ANTHROPIC_AUTH_TOKEN` set → direct HTTP, `Authorization: Bearer`;
+4. otherwise → `MissingApiKey`, exit 3.
+
+**No stored credential is consulted** — not chela's own `$CHELA_HOME/credentials.json`, and not
+Claude Code's `~/.claude/.credentials.json`. Before M4 both were, in that order, and because a
+machine that has never run `chela login` has no `~/.chela`, the *second* one is what an
+unconfigured run actually reached: chela authenticated as the human's Claude Code subscription
+and spent their quota, announcing it as a single stderr line under an exit code that said
+nothing about it. Reading another application's credential store as an implicit default is a
+billing decision taken on the operator's behalf; an environment variable is one they made.
+`ANTHROPIC_AUTH_TOKEN` survives for that reason and no other.
+
+`chela login` still exists and still writes a credential, which v1 does not read (chela#91
+tracks the wider cleanup). It is documented that way in `--help` rather than removed: M4 was
+not asked to delete it, and a command that says what it does is fine where one that silently
+achieves nothing is not.
 | **hermes-agent** (219K★, Python) | concepts only: closed learning loop (auto-skill creation, self-improving skills, FTS5 session search), script-RPC tools (zero-context-cost pipelines), terminal-backend abstraction trait (local/Docker/SSH/Modal/Daytona), agentskills.io compatibility | all code (Python) |
 | **tinyagi** (TS) | SQLite message queue pattern: atomic + retry + dead-letter, concurrent-across-agents / sequential-per-agent — note for future pool upgrade | all code; orchestration overlaps soul-orchestra |
 | **openclaw gateway** | nothing to build — it stays as the channel layer; chela never touches channels | — |

@@ -175,7 +175,12 @@ pub async fn stream(
     }
 
     let claude_bin = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
-    let stripped_model = model.strip_prefix("agent/").unwrap_or(model);
+    // The SAME constant the two routing decisions use. This was a third independent
+    // `"agent/"` literal until chela#103 M4 review round 2: routing on one value and stripping
+    // on another would send the subprocess a model name still carrying the prefix.
+    let stripped_model = model
+        .strip_prefix(crate::AGENT_MODEL_PREFIX)
+        .unwrap_or(model);
 
     let mut cmd = Command::new(&claude_bin);
     cmd.arg("--output-format")

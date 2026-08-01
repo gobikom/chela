@@ -75,7 +75,79 @@ pub enum AuthSource {
     },
 }
 
+/// The model-name prefix that routes a turn to the Claude Code subprocess instead of HTTP.
+///
+/// Defined once and consumed by ALL THREE places that depend on it: [`resolve_startup_auth`]
+/// here (which credential to resolve), `AnthropicRuntimeClient::stream` in chela-tools (which
+/// transport to take), and `agent_sdk::stream` (stripping the prefix before handing the model
+/// to `claude`).
+///
+/// They were three independent literals, and the startup one was missing entirely until review
+/// round 1 of chela#103 M4: `chela --model agent/… ` with no `ANTHROPIC_*` set resolved a
+/// credential it would never use, failed, and exited 3 without ever reaching the subprocess.
+/// `bench/run.py`'s own chela arm is exactly that configuration. Round 2 then found the third
+/// site still hardcoded, so this doc named two when there were three — the same class of
+/// divergence, in a comment about preventing it.
+pub const AGENT_MODEL_PREFIX: &str = "agent/";
+
+/// Resolve the credential a run should start with, given the model it will use.
+///
+/// The routing rule in full, in order (design §"Provider selection (v1)"):
+///
+/// ```text
+/// model starts with `agent/`  → Claude Code subprocess, which carries its OWN auth
+/// otherwise                   → AuthSource::from_env (see below)
+/// ```
+///
+/// **The `agent/` branch resolves nothing on purpose.** `agent_sdk::stream` spawns `claude`
+/// with `ANTHROPIC_*` scrubbed from its environment — a subscription credential is not an API
+/// key and cannot be handed over as one — so requiring an API key to reach that path would fail
+/// every subscription run before it started. Returning [`AuthSource::None`] is safe because the
+/// `agent/` branch in `stream` never touches the HTTP client the value ends up in.
+///
+/// # Errors
+/// Whatever [`AuthSource::from_env`] returns, for a non-`agent/` model.
+pub fn resolve_startup_auth(model: &str) -> Result<AuthSource, ApiError> {
+    if model.starts_with(AGENT_MODEL_PREFIX) {
+        return Ok(AuthSource::None);
+    }
+    AuthSource::from_env()
+}
+
 impl AuthSource {
+    /// THE credential resolver. Environment only, by design (chela#103 M4).
+    ///
+    /// Callers on the startup path want [`resolve_startup_auth`], which applies the `agent/`
+    /// routing rule first. This function is the credential half alone.
+    ///
+    /// ```text
+    /// ANTHROPIC_API_KEY set                     → ApiKey            → x-api-key
+    /// ANTHROPIC_AUTH_TOKEN set                  → BearerToken       → Authorization: Bearer
+    /// both set                                  → ApiKeyAndBearer   → both headers
+    /// neither                                   → ApiError::MissingApiKey → exit 3
+    /// ```
+    ///
+    /// **A SAVED OAUTH CREDENTIAL IS NOT CONSULTED, and that removal is the milestone.** Before
+    /// M4 there were two further branches behind `load_saved_oauth_token()`: chela's own store,
+    /// and — reached whenever chela's own was absent — Claude Code's store at
+    /// `~/.claude/.credentials.json`. On a machine with no `~/.chela` (the normal case) an
+    /// unconfigured `chela -p …` therefore authenticated as *the human's Claude Code
+    /// subscription* and spent their quota, reporting only a one-line note on stderr and an
+    /// exit code that said nothing about it. Reading another application's credential store as
+    /// an implicit default is not a fallback, it is a billing decision taken on the operator's
+    /// behalf; an env var is one they made.
+    ///
+    /// `ANTHROPIC_AUTH_TOKEN` survives that cut for the same reason: it is set deliberately,
+    /// per-process, by a user or a compatible proxy (psak's ruling, brief D1).
+    ///
+    /// This is the ONLY resolver. Two more once existed with identical precedence —
+    /// `from_env_or_saved` and `resolve_startup_auth_source` — which is how the fallback could
+    /// have survived a fix applied to one of them; M4 deleted both rather than editing both
+    /// (brief D2, HC-2).
+    ///
+    /// # Errors
+    /// [`ApiError::MissingApiKey`] when neither variable is set, and
+    /// [`ApiError::InvalidApiKeyEnv`] when one is set to something that is not valid unicode.
     pub fn from_env() -> Result<Self, ApiError> {
         let api_key = read_env_credential("ANTHROPIC_API_KEY")?;
         let auth_token = read_env_credential("ANTHROPIC_AUTH_TOKEN")?;
@@ -225,6 +297,9 @@ impl std::fmt::Debug for OAuthTokenSet {
     }
 }
 
+/// Kept for the login/refresh side, NOT for provider selection: since chela#103 M4 no
+/// resolver reaches a stored credential, so this conversion is no longer on any path that
+/// decides how a turn authenticates (brief D3). See [`AuthSource::from_env`].
 impl From<OAuthTokenSet> for AuthSource {
     fn from(value: OAuthTokenSet) -> Self {
         Self::BearerToken(Credential::new(value.access_token))
@@ -264,10 +339,6 @@ impl AnthropicClient {
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
         }
-    }
-
-    pub fn from_env() -> Result<Self, ApiError> {
-        Ok(Self::from_auth(AuthSource::from_env_or_saved()?).with_base_url(read_base_url()?))
     }
 
     #[must_use]
@@ -471,38 +542,6 @@ impl AnthropicClient {
     }
 }
 
-impl AuthSource {
-    pub fn from_env_or_saved() -> Result<Self, ApiError> {
-        if let Some(api_key) = read_env_credential("ANTHROPIC_API_KEY")? {
-            return match read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
-                Some(bearer_token) => Ok(Self::ApiKeyAndBearer {
-                    api_key,
-                    bearer_token,
-                }),
-                None => Ok(Self::ApiKey(api_key)),
-            };
-        }
-        if let Some(bearer_token) = read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
-            return Ok(Self::BearerToken(bearer_token));
-        }
-        match load_saved_oauth_token() {
-            Ok(Some(token_set)) if oauth_token_is_expired(&token_set) => {
-                if token_set.refresh_token.is_some() {
-                    Err(ApiError::Auth(
-                        "saved OAuth token is expired; load runtime OAuth config to refresh it"
-                            .to_string(),
-                    ))
-                } else {
-                    Err(ApiError::ExpiredOAuthToken)
-                }
-            }
-            Ok(Some(token_set)) => Ok(Self::BearerToken(Credential::new(token_set.access_token))),
-            Ok(None) => Err(ApiError::MissingApiKey),
-            Err(error) => Err(error),
-        }
-    }
-}
-
 #[must_use]
 pub fn oauth_token_is_expired(token_set: &OAuthTokenSet) -> bool {
     token_set
@@ -510,50 +549,22 @@ pub fn oauth_token_is_expired(token_set: &OAuthTokenSet) -> bool {
         .is_some_and(|expires_at| expires_at <= now_unix_timestamp())
 }
 
+/// Load the saved OAuth credential and refresh it if it has expired.
+///
+/// **NOT part of provider selection.** Since chela#103 M4 the only credential resolver is
+/// [`AuthSource::from_env`], which never reaches a stored credential; this function is the
+/// store-side half that `chela login` populates, kept so the refresh machinery stays
+/// exercised and reviewable for the wider OAuth cleanup (chela#91). Nothing on the `chela -p`
+/// startup path calls it.
+///
+/// # Errors
+/// Propagates a store that cannot be read, an expired credential with no refresh token
+/// ([`ApiError::ExpiredOAuthToken`]), and any failure of the refresh exchange itself.
 pub fn resolve_saved_oauth_token(config: &OAuthConfig) -> Result<Option<OAuthTokenSet>, ApiError> {
     let Some(token_set) = load_saved_oauth_token()? else {
         return Ok(None);
     };
     resolve_saved_oauth_token_set(config, token_set).map(Some)
-}
-
-pub fn resolve_startup_auth_source<F>(load_oauth_config: F) -> Result<AuthSource, ApiError>
-where
-    F: FnOnce() -> Result<Option<OAuthConfig>, ApiError>,
-{
-    if let Some(api_key) = read_env_credential("ANTHROPIC_API_KEY")? {
-        return match read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
-            Some(bearer_token) => Ok(AuthSource::ApiKeyAndBearer {
-                api_key,
-                bearer_token,
-            }),
-            None => Ok(AuthSource::ApiKey(api_key)),
-        };
-    }
-    if let Some(bearer_token) = read_env_credential("ANTHROPIC_AUTH_TOKEN")? {
-        return Ok(AuthSource::BearerToken(bearer_token));
-    }
-
-    let Some(token_set) = load_saved_oauth_token()? else {
-        return Err(ApiError::MissingApiKey);
-    };
-    if !oauth_token_is_expired(&token_set) {
-        return Ok(AuthSource::BearerToken(Credential::new(
-            token_set.access_token,
-        )));
-    }
-    if token_set.refresh_token.is_none() {
-        return Err(ApiError::ExpiredOAuthToken);
-    }
-
-    let Some(config) = load_oauth_config()? else {
-        return Err(ApiError::Auth(
-            "saved OAuth token is expired; runtime OAuth config is missing".to_string(),
-        ));
-    };
-    Ok(AuthSource::from(resolve_saved_oauth_token_set(
-        &config, token_set,
-    )?))
 }
 
 fn resolve_saved_oauth_token_set(
@@ -607,6 +618,14 @@ where
         .block_on(future)
 }
 
+/// Read whatever credential the stores hold — chela's own, then Claude Code's read-only
+/// fallback, both behind [`load_oauth_credentials`].
+///
+/// **THE SEAM M4 CUT.** Both stores are reached through this one function, so removing its
+/// callers from provider selection removed BOTH at once; a fix aimed at "the saved OAuth
+/// token" and applied only to chela's own store would have left the Claude Code path — the
+/// one that spends a human's subscription — fully live (brief HC-3). Its only remaining
+/// caller is [`resolve_saved_oauth_token`], which nothing on the startup path calls.
 fn load_saved_oauth_token() -> Result<Option<OAuthTokenSet>, ApiError> {
     let token_set = load_oauth_credentials().map_err(ApiError::from)?;
     // `crate::oauth::OAuthTokenSet` (`Credential` fields) crosses back into this module's own
@@ -645,7 +664,7 @@ fn read_env_credential(key: &str) -> Result<Option<Credential>, ApiError> {
 
 #[cfg(test)]
 fn read_api_key() -> Result<Credential, ApiError> {
-    let auth = AuthSource::from_env_or_saved()?;
+    let auth = AuthSource::from_env()?;
     auth.api_key()
         .or_else(|| auth.bearer_token())
         .cloned()
@@ -819,8 +838,8 @@ mod tests {
     use chela_kernel::OAuthConfig;
 
     use crate::client::{
-        now_unix_timestamp, oauth_token_is_expired, resolve_saved_oauth_token,
-        resolve_startup_auth_source, AnthropicClient, AuthSource, OAuthTokenSet,
+        now_unix_timestamp, oauth_token_is_expired, resolve_saved_oauth_token, AnthropicClient,
+        AuthSource, OAuthTokenSet,
     };
     use crate::secret::Credential;
     use crate::types::{ContentBlockDelta, MessageRequest};
@@ -882,9 +901,11 @@ mod tests {
     /// neither file existed; the day a real login created one they began succeeding where they
     /// assert failure, and printing the credential they found (#38 review).
     ///
-    /// The env vars are here because they are consulted FIRST (`from_env_or_saved`), so a
+    /// The env vars are here because they are consulted FIRST (`AuthSource::from_env`), so a
     /// helper that pinned only the stores would leave an exported `ANTHROPIC_API_KEY` in play
-    /// while promising isolation (#41 review).
+    /// while promising isolation (#41 review). Since chela#103 M4 they are consulted ONLY —
+    /// pinning the stores is now belt-and-braces for this helper's own callers, and still
+    /// required: `load_oauth_credentials_with_source` is called directly by some tests.
     ///
     /// `Drop` re-pins rather than unsetting: unsetting RESTORES the hazard for whatever runs
     /// next. RAII rather than a call, so a test cannot skip teardown by omission.
@@ -1094,26 +1115,10 @@ mod tests {
         const SENTINEL: &str = "sk-ant-oat01-SENTINEL-MUST-NOT-BE-PRINTED-9f2b1c";
 
         let _guard = env_lock();
-        std::env::remove_var("ANTHROPIC_API_KEY");
-        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+        // Seeded in the environment, not a store — see `SeededCredential` for why M4 moved it.
         let base = temp_config_home();
-        let chela_home = base.join("seeded-chela-home");
-        std::fs::create_dir_all(&chela_home).expect("seed dir");
-        std::env::set_var("CHELA_HOME", &chela_home);
-        std::env::set_var("CLAUDE_CONFIG_HOME", base.join("absent-claude-home"));
-        save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: Credential::new(SENTINEL),
-            refresh_token: None,
-            expires_at: Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("time")
-                    .as_secs()
-                    + 3_600,
-            ),
-            scopes: vec!["user:inference".to_string()],
-        })
-        .expect("seed credential");
+        PinnedCredentialSources::pin(&base);
+        std::env::set_var("ANTHROPIC_API_KEY", SENTINEL);
 
         // Sanity: the scenario is real. If this is not Ok the test below would pass vacuously,
         // proving only that nothing happened.
@@ -1135,11 +1140,8 @@ mod tests {
         }));
         std::panic::set_hook(previous);
 
-        std::env::remove_var("CHELA_HOME");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
-        if let Err(error) = std::fs::remove_dir_all(&base) {
-            eprintln!("client tests: could not remove {}: {error}", base.display());
-        }
+        // Re-pinned, not unset: unsetting would point the next test at the real stores.
+        PinnedCredentialSources::pin(&base);
 
         let panic_payload =
             outcome.expect_err("the assertion must fail — a credential was present");
@@ -1167,9 +1169,19 @@ mod tests {
         );
     }
 
-    /// Seeds a REAL credential into an isolated store and re-pins the sources absent on the way
-    /// out. The leak patterns below only prove something when a credential is actually found —
-    /// with none present, `read_api_key` returns `Err` and every assertion passes vacuously.
+    /// Seeds a REAL credential where `read_api_key` will find it, and re-pins every source
+    /// absent on the way out. The leak patterns below only prove something when a credential is
+    /// actually found — with none present, `read_api_key` returns `Err` and every assertion
+    /// passes vacuously.
+    ///
+    /// SEEDS `ANTHROPIC_API_KEY`, NOT A STORE. It seeded `$CHELA_HOME/credentials.json` until
+    /// chela#103 M4 removed stored credentials from resolution; a store no longer reaches
+    /// `read_api_key`, so leaving it there would have turned all three leak tests vacuous while
+    /// they still passed. What they exercise is unchanged: a credential is found, an assertion
+    /// about it fails, and the failure output must not render it. The `Credential` newtype is
+    /// what makes that hold, and it does not know which source the value came from.
+    ///
+    /// The stores are still pinned absent — isolation is not the same thing as the seed.
     ///
     /// `Drop` re-pins rather than unsetting, for the reason `PinnedCredentialSources` gives:
     /// unsetting restores the hazard for whatever runs next.
@@ -1180,19 +1192,8 @@ mod tests {
     impl SeededCredential {
         fn new(secret: &str) -> Self {
             let base = temp_config_home();
-            let chela_home = base.join("seeded-chela-home");
-            std::fs::create_dir_all(&chela_home).expect("seed dir");
-            std::env::set_var("CHELA_HOME", &chela_home);
-            std::env::set_var("CLAUDE_CONFIG_HOME", base.join("absent-claude-home"));
-            std::env::remove_var("ANTHROPIC_API_KEY");
-            std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-            save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-                access_token: Credential::new(secret),
-                refresh_token: None,
-                expires_at: Some(now_unix_timestamp() + 3_600),
-                scopes: vec!["user:inference".to_string()],
-            })
-            .expect("seed credential");
+            PinnedCredentialSources::pin(&base);
+            std::env::set_var("ANTHROPIC_API_KEY", secret);
             Self { base }
         }
     }
@@ -1200,12 +1201,6 @@ mod tests {
     impl Drop for SeededCredential {
         fn drop(&mut self) {
             PinnedCredentialSources::pin(&self.base);
-            if let Err(error) = std::fs::remove_dir_all(&self.base) {
-                eprintln!(
-                    "client tests: could not remove {}: {error}",
-                    self.base.display()
-                );
-            }
         }
     }
 
@@ -1330,32 +1325,254 @@ mod tests {
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
 
+    /// AC3 + AC11 (chela#103 M4) — the milestone, asserted where it can regress silently.
+    ///
+    /// Both stores are seeded with a VALID, UNEXPIRED credential and both are readable, and
+    /// resolution must still fail. This replaces a test that asserted the opposite
+    /// (`auth_source_from_saved_oauth_when_env_absent`): what it proved was real behaviour, and
+    /// that behaviour is the defect M4 removed.
+    ///
+    /// THE CLAUDE CODE STORE IS THE POINT, not chela's own. With no `~/.chela` — the normal
+    /// state of a machine that has never run `chela login`, including the one this was written
+    /// on — every unconfigured run fell through to `~/.claude/.credentials.json` and
+    /// authenticated as the human's Claude Code subscription. A test seeding only chela's own
+    /// store would pass on that machine while the wider path stayed live.
+    ///
+    /// NON-VACUITY IS ASSERTED, NOT ASSUMED. `load_oauth_credentials_with_source` is called
+    /// first and required to find the Claude Code credential. Without that, a fixture whose
+    /// store was mis-shaped, unreadable or in the wrong place would make `from_env` return
+    /// `MissingApiKey` for the wrong reason and this test would go green having proved nothing
+    /// (brief HC-3).
     #[test]
-    fn auth_source_from_saved_oauth_when_env_absent() {
+    fn saved_oauth_is_not_consulted_even_with_a_readable_claude_code_store() {
         let _guard = env_lock();
-        let config_home = temp_config_home();
-        std::env::set_var("CHELA_HOME", &config_home);
-        std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("no-claude-store"));
-        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+        let base = temp_config_home();
+        let chela_home = base.join("chela-home");
+        let claude_home = base.join("claude-home");
+        std::fs::create_dir_all(&chela_home).expect("seed chela home");
+        std::fs::create_dir_all(&claude_home).expect("seed claude home");
+        std::env::set_var("CHELA_HOME", &chela_home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", &claude_home);
         std::env::remove_var("ANTHROPIC_API_KEY");
-        save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: Credential::new("saved-access-token"),
-            refresh_token: Some(Credential::new("refresh")),
-            expires_at: Some(now_unix_timestamp() + 300),
-            scopes: vec!["scope:a".to_string()],
-        })
-        .expect("save oauth credentials");
+        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
 
-        let auth = AuthSource::from_env_or_saved().expect("saved auth");
-        assert_eq!(
-            auth.bearer_token(),
-            Some(&Credential::new("saved-access-token"))
+        // Claude Code's real shape: dotted filename, `claudeAiOauth` key, camelCase fields.
+        let claude_store = claude_home.join(".credentials.json");
+        std::fs::write(
+            &claude_store,
+            format!(
+                "{{\"claudeAiOauth\":{{\"accessToken\":\"claude-code-token\",\
+                 \"expiresAt\":{},\"scopes\":[\"user:inference\"]}}}}",
+                now_unix_timestamp() + 3_600
+            ),
+        )
+        .expect("seed claude code store");
+        // 0600 or `ensure_not_substitutable` refuses the file, and the fallback would then be
+        // unreadable rather than ignored — a different reason for the same `MissingApiKey`.
+        std::fs::set_permissions(
+            &claude_store,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .expect("restrict claude code store");
+        save_oauth_credentials(&crate::oauth::OAuthTokenSet {
+            access_token: Credential::new("chela-own-token"),
+            refresh_token: Some(Credential::new("refresh")),
+            expires_at: Some(now_unix_timestamp() + 3_600),
+            scopes: vec!["user:inference".to_string()],
+        })
+        .expect("seed chela store");
+
+        // The fixture is real: a credential IS reachable on disk right now.
+        let found = crate::oauth::load_oauth_credentials_with_source()
+            .expect("the seeded stores must be readable")
+            .expect("a credential must be present, or the assertion below proves nothing");
+        assert_eq!(found.1.store, crate::oauth::CredentialStore::Chela);
+
+        // ...and selection ignores it anyway.
+        let error = expect_auth_error(
+            AuthSource::from_env(),
+            "a stored credential must not authenticate a run",
+        );
+        assert!(
+            matches!(error, crate::error::ApiError::MissingApiKey),
+            "a readable store must leave the run UNAUTHENTICATED, not merely unusable"
         );
 
-        clear_oauth_credentials().expect("clear credentials");
-        std::env::remove_var("CHELA_HOME");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
-        std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
+        // Now with chela's own store removed, so the Claude Code fallback is the only
+        // candidate — the exact configuration that spent a human's subscription quota.
+        clear_oauth_credentials().expect("clear chela store");
+        let fallback = crate::oauth::load_oauth_credentials_with_source()
+            .expect("the Claude Code store must still be readable")
+            .expect("the fallback credential must be present");
+        assert_eq!(
+            fallback.1.store,
+            crate::oauth::CredentialStore::ClaudeCode,
+            "the fallback must be reachable, or the case below is not the one that mattered"
+        );
+        let error = expect_auth_error(
+            AuthSource::from_env(),
+            "Claude Code's credential store must not authenticate a chela run",
+        );
+        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+
+        PinnedCredentialSources::pin(&base);
+        std::fs::remove_dir_all(base).expect("cleanup temp dir");
+    }
+
+    /// AC7 — the kept API-key path, end to end: env var → variant → wire header.
+    ///
+    /// Asserted through `from_env` rather than by constructing `AuthSource::ApiKey` directly,
+    /// because the thing that can regress is the RESOLUTION, and a hand-built variant would
+    /// keep passing through any change to it.
+    #[test]
+    fn api_key_env_resolves_to_the_x_api_key_header_alone() {
+        let _guard = env_lock();
+        let _pinned = PinnedCredentialSources::new();
+        std::env::set_var("ANTHROPIC_API_KEY", "api-key-value");
+
+        let auth = AuthSource::from_env().expect("an API key in the environment must resolve");
+        assert_eq!(auth.api_key(), Some(&Credential::new("api-key-value")));
+        assert_eq!(auth.bearer_token(), None);
+
+        let request = auth
+            .apply(reqwest::Client::new().post("https://example.test"))
+            .expect("a valid credential must build a header")
+            .build()
+            .expect("request build");
+        assert_eq!(
+            request
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok()),
+            Some("api-key-value")
+        );
+        assert!(
+            request.headers().get("authorization").is_none(),
+            "an API key must not also be sent as a bearer token"
+        );
+        assert_eq!(
+            format!("{auth:?}"),
+            "ApiKey([REDACTED])",
+            "the variant must not render its payload"
+        );
+    }
+
+    /// AC9 (psak's ruling, brief D1) — `ANTHROPIC_AUTH_TOKEN` alone still authenticates.
+    ///
+    /// The task's three-branch phrasing omitted this variable, and reading it as exhaustive
+    /// would have removed a deliberate, per-process credential alongside the stored one. It is
+    /// pinned here so that the next reader of that phrasing cannot quietly act on it.
+    #[test]
+    fn auth_token_env_alone_resolves_to_a_bearer_header() {
+        let _guard = env_lock();
+        let _pinned = PinnedCredentialSources::new();
+        std::env::set_var("ANTHROPIC_AUTH_TOKEN", "bearer-value");
+
+        let auth = AuthSource::from_env().expect("an auth token in the environment must resolve");
+        assert_eq!(auth.bearer_token(), Some(&Credential::new("bearer-value")));
+        assert_eq!(auth.api_key(), None);
+
+        let request = auth
+            .apply(reqwest::Client::new().post("https://example.test"))
+            .expect("a valid credential must build a header")
+            .build()
+            .expect("request build");
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer bearer-value")
+        );
+        assert!(request.headers().get("x-api-key").is_none());
+    }
+
+    /// REGRESSION, review round 1 — an `agent/` model must not need an API key.
+    ///
+    /// The first cut of M4 replaced `resolve_startup_auth_source` with `AuthSource::from_env`
+    /// at the one startup call site, which put the credential gate BEFORE the model-prefix
+    /// routing decision. `chela --model agent/claude-sonnet-5` with no `ANTHROPIC_*` set then
+    /// exited 3 without ever spawning the subprocess — breaking the exact configuration
+    /// `bench/run.py`'s chela arm uses, and contradicting AC2, which says exit 3 requires **no
+    /// `agent/` prefix** AND no API key AND no auth token.
+    ///
+    /// Asserted with the stores pinned absent, so a pass cannot come from a credential found
+    /// somewhere else.
+    #[test]
+    fn an_agent_model_resolves_without_any_credential() {
+        let _guard = env_lock();
+        let _pinned = PinnedCredentialSources::new();
+
+        let auth = super::resolve_startup_auth("agent/claude-sonnet-5")
+            .expect("an agent/ model must not require a credential");
+        assert_eq!(
+            auth,
+            AuthSource::None,
+            "the subprocess carries its own auth; resolving one here would be a claim we cannot back"
+        );
+
+        // ...and the prefix is not a blanket bypass: anything else still needs a credential.
+        let error = expect_auth_error(
+            super::resolve_startup_auth("claude-sonnet-5"),
+            "a non-agent model with no credential must still fail",
+        );
+        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+
+        // A model merely CONTAINING the prefix is not an agent model.
+        let error = expect_auth_error(
+            super::resolve_startup_auth("not-agent/claude-sonnet-5"),
+            "the prefix must anchor at the start",
+        );
+        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+    }
+
+    /// Every site that decides "is this an agent model" must key on the SAME prefix, or a run
+    /// can resolve a credential for one path and take the other.
+    ///
+    /// The value assertion alone is NOT enough, and round 2 proved it: the first version of
+    /// this test asserted only `AGENT_MODEL_PREFIX == "agent/"`, which stays green no matter
+    /// how many sites hardcode the literal instead of using it — and one did (`agent_sdk`'s
+    /// `strip_prefix`). So the source of the sibling site is scanned too, at COMPILE time via
+    /// `include_str!`: no I/O, and if the file is ever moved the test fails to build rather
+    /// than silently scanning nothing.
+    ///
+    /// Scoped to `agent_sdk.rs` deliberately — the other two sites are in this crate and this
+    /// module, where the constant is in scope and visible. This one is a module away and was
+    /// the one that drifted.
+    #[test]
+    fn the_agent_prefix_is_defined_once() {
+        assert_eq!(super::AGENT_MODEL_PREFIX, "agent/");
+
+        let agent_sdk_source = include_str!("agent_sdk.rs");
+        assert!(
+            agent_sdk_source.contains("AGENT_MODEL_PREFIX"),
+            "agent_sdk must route on the shared constant, not its own literal"
+        );
+        assert!(
+            !agent_sdk_source.contains("strip_prefix(\"agent/\")"),
+            "agent_sdk hardcodes the prefix again — routing and stripping can now disagree"
+        );
+    }
+
+    /// AC10 (brief D4) — the removal must not reroute exit 3 into exit 10.
+    ///
+    /// Asserted on the CODE, not the message: `classify_auth_failure`'s wire `code` is what an
+    /// automated caller keys on, and chela#116 is open about exit-code confusion. The
+    /// end-to-end exit status itself is pinned by `ci/test-auth-negative.sh`.
+    #[test]
+    fn a_missing_credential_still_classifies_as_provider_auth() {
+        let (code, message) =
+            crate::error::classify_auth_failure(&crate::error::ApiError::MissingApiKey);
+        assert_eq!(code, crate::error::CODE_PROVIDER_AUTH);
+        assert!(
+            !message.contains("chela login"),
+            "the remedy must not name a command that cannot supply a credential v1 reads: \
+             {message}"
+        );
+        assert!(
+            message.contains("ANTHROPIC_API_KEY") && message.contains("ANTHROPIC_AUTH_TOKEN"),
+            "the remedy must name both variables that DO work: {message}"
+        );
     }
 
     #[test]
@@ -1408,39 +1625,22 @@ mod tests {
         std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
     }
 
+    /// AC3 — a REFRESHABLE stored credential must not make startup touch the network.
+    ///
+    /// Replaces `resolve_startup_auth_source_errors_when_refreshable_token_lacks_config`, which
+    /// asserted that this configuration produced a specific *refresh* failure. Startup no
+    /// longer refreshes anything, so the interesting property inverted: what must now be proved
+    /// is that nothing is attempted at all.
+    ///
+    /// The token endpoint points at `127.0.0.1:1`, which refuses instantly. If resolution ever
+    /// consults the store again this fails as a connection error rather than `MissingApiKey`,
+    /// so the assertion distinguishes "did not authenticate" from "did not try" — and it stays
+    /// hermetic either way.
     #[test]
-    fn resolve_startup_auth_source_uses_saved_oauth_without_loading_config() {
+    fn an_expired_refreshable_credential_is_not_refreshed_at_startup() {
         let _guard = env_lock();
         let config_home = temp_config_home();
-        std::env::set_var("CHELA_HOME", &config_home);
-        std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("no-claude-store"));
-        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
-        std::env::remove_var("ANTHROPIC_API_KEY");
-        save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-            access_token: Credential::new("saved-access-token"),
-            refresh_token: Some(Credential::new("refresh")),
-            expires_at: Some(now_unix_timestamp() + 300),
-            scopes: vec!["scope:a".to_string()],
-        })
-        .expect("save oauth credentials");
-
-        let auth = resolve_startup_auth_source(|| panic!("config should not be loaded"))
-            .expect("startup auth");
-        assert_eq!(
-            auth.bearer_token(),
-            Some(&Credential::new("saved-access-token"))
-        );
-
-        clear_oauth_credentials().expect("clear credentials");
-        std::env::remove_var("CHELA_HOME");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
-        std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn resolve_startup_auth_source_errors_when_refreshable_token_lacks_config() {
-        let _guard = env_lock();
-        let config_home = temp_config_home();
+        std::fs::create_dir_all(&config_home).expect("seed dir");
         std::env::set_var("CHELA_HOME", &config_home);
         std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("no-claude-store"));
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
@@ -1453,12 +1653,17 @@ mod tests {
         })
         .expect("save expired oauth credentials");
 
-        let error =
-            resolve_startup_auth_source(|| Ok(None)).expect_err("missing config should error");
+        let error = expect_auth_error(
+            AuthSource::from_env(),
+            "an expired stored credential must not authenticate a run",
+        );
         assert!(
-            matches!(error, crate::error::ApiError::Auth(message) if message.contains("runtime OAuth config is missing"))
+            matches!(error, crate::error::ApiError::MissingApiKey),
+            "expiry is not the reason — the credential is never read at all"
         );
 
+        // The credential is still on disk, untouched: resolution neither consumed nor
+        // rewrote it. `resolve_saved_oauth_token` remains the only thing that can (chela#91).
         let stored = crate::oauth::load_oauth_credentials()
             .expect("load stored credentials")
             .expect("stored token set");
@@ -1466,8 +1671,7 @@ mod tests {
         assert_eq!(stored.refresh_token, Some(Credential::new("refresh-token")));
 
         clear_oauth_credentials().expect("clear credentials");
-        std::env::remove_var("CHELA_HOME");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        PinnedCredentialSources::pin(&config_home);
         std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
     }
 

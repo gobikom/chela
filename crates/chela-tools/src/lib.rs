@@ -363,22 +363,12 @@ pub struct AnthropicRuntimeClient {
 }
 
 impl AnthropicRuntimeClient {
-    /// # Errors
-    /// Returns a message if credentials cannot be resolved or the tokio runtime
-    /// cannot be built.
-    pub fn new(
-        model: impl Into<String>,
-        loop_config: LoopConfig,
-        allowed_tools: BTreeSet<String>,
-    ) -> Result<Self, String> {
-        let auth = AnthropicClient::from_env()
-            .map_err(|error| error.to_string())?
-            .auth_source()
-            .clone();
-        Self::with_auth(auth, model, loop_config, allowed_tools)
-    }
-
     /// Build from an already-resolved credential.
+    ///
+    /// The ONLY constructor. A `new()` that resolved its own credential existed alongside
+    /// this until chela#103 M4 and had no callers in the tree — it was the last non-test
+    /// route into the second auth resolver, and deleting it is what let the compiler prove
+    /// nothing else reached one (brief D2, AC12).
     ///
     /// The caller resolves auth so it can distinguish an auth failure from every other
     /// startup failure — that distinction is exit 3 versus exit 10, and it is lost if
@@ -421,7 +411,9 @@ impl AnthropicRuntimeClient {
 impl ApiClient for AnthropicRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
         // Agent SDK path: model prefix "agent/" → spawn claude subprocess instead of HTTP.
-        if self.model.starts_with("agent/") {
+        // Same constant `resolve_startup_auth` routes on, so the credential decision taken at
+        // startup and the transport decision taken here cannot disagree (chela#103 M4 review).
+        if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             let system =
                 (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
             return self.runtime.block_on(chela_providers::agent_sdk::stream(

@@ -264,8 +264,10 @@ pub const CODE_PROVIDER_UNREACHABLE: &str = "provider_unreachable";
 /// The split is by **what the operator must do**, because that is the only distinction a
 /// caller can act on, and there are exactly two:
 ///
-/// - [`CODE_PROVIDER_AUTH`] — there is no usable credential. Obtain one (`chela login`, or
-///   set `ANTHROPIC_API_KEY`).
+/// - [`CODE_PROVIDER_AUTH`] — there is no usable credential. Obtain one: set
+///   `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. **Not `chela login`** — since chela#103 M4
+///   provider selection reads the environment only, so a stored credential does not resolve
+///   this and telling an operator otherwise sends them somewhere that cannot help.
 /// - [`CODE_CREDENTIAL_UNREADABLE`] — something that should be a credential exists and cannot
 ///   be understood. Repair or remove it; logging in again will not help until you do.
 ///
@@ -292,8 +294,13 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
     match error {
         ApiError::MissingApiKey => (
             CODE_PROVIDER_AUTH,
-            "no credential available — run `chela login`, or set ANTHROPIC_API_KEY".to_string(),
+            "no credential available — set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN".to_string(),
         ),
+        // Unreachable from `run_one_shot` since chela#103 M4: startup resolves from the
+        // environment only, so no stored token is loaded and none can be found expired. Kept
+        // because the variant is still produced by `resolve_saved_oauth_token`, and left
+        // pointing at `chela login` because that IS the path it describes. Tracked as an
+        // exit-code residual on chela#116.
         ApiError::ExpiredOAuthToken => (
             CODE_PROVIDER_AUTH,
             "saved claude-sub token is expired and has no refresh token — run `chela login`"
@@ -302,6 +309,10 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         // A stored credential that will not parse, or a store that will not open. `Io` covers
         // permission-denied and the parse failures the credential reader converts to
         // `InvalidData`; `Json` covers a malformed token payload.
+        //
+        // Also unreachable from `run_one_shot` since M4, for the same reason as the arm above —
+        // startup opens no store, so no store can fail to open. Reached from `chela login` and
+        // `resolve_saved_oauth_token`, which is why the wording still describes a store.
         ApiError::Io(_) | ApiError::Json(_) => (
             CODE_CREDENTIAL_UNREADABLE,
             format!("credential store could not be read: {error}"),

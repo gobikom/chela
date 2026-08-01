@@ -137,9 +137,16 @@ mkdir -p "$HOME_EMPTY"
 rc=$(run_case absent "$HOME_EMPTY")
 assert_case absent "$rc" provider_auth "no credential present → exit 3, provider_auth, no token"
 
-# Case 2 — a credential exists but is EXPIRED with no refresh token, seeded with the
-# sentinel as its access token. Fails before any network call, and gives the leak check
-# something real to find.
+# Case 2 — a credential exists in chela's own store and is NOT CONSULTED (chela#103 M4).
+#
+# WHAT THIS CASE PROVES CHANGED WITH M4, though its assertions did not. It used to prove that
+# an EXPIRED credential was read, found unusable, and reported as exit 3 / provider_auth. Since
+# M4 removed stored credentials from provider selection, the file is never opened at all and
+# the run is simply unauthenticated — which reaches the same code by a different route.
+#
+# The credential is still seeded EXPIRED and still carries the sentinel, for two reasons: the
+# expiry keeps the case hermetic if the removal is ever reverted (a live token would reach the
+# network), and the sentinel keeps the leak check fed with something real to find.
 HOME_EXPIRED="$SCRATCH/home-expired"
 mkdir -p "$HOME_EXPIRED"
 cat > "$HOME_EXPIRED/credentials.json" <<JSON
@@ -147,7 +154,13 @@ cat > "$HOME_EXPIRED/credentials.json" <<JSON
 JSON
 chmod 600 "$HOME_EXPIRED/credentials.json"
 rc=$(run_case expired "$HOME_EXPIRED")
-assert_case expired "$rc" provider_auth "expired credential → exit 3, provider_auth, no token"
+assert_case expired "$rc" provider_auth \
+  "a credential in chela's own store is not consulted → exit 3, provider_auth, no token"
+# The file must still be there afterwards: not consumed, not rewritten, not deleted.
+if ! grep -qF "$SENTINEL" "$HOME_EXPIRED/credentials.json"; then
+  echo "AUTH-NEGATIVE FAIL [expired]: the store was modified by a run that must not read it"
+  FAIL=1
+fi
 
 # Case 3 — a NON-UTF8 credential env var. This is the only offline case that reaches the
 # catch-all arm of the auth-error formatter, which is the arm most likely to leak because it
@@ -166,35 +179,58 @@ env -u ANTHROPIC_AUTH_TOKEN \
 assert_case badenv "$rc" credential_unreadable \
   "non-UTF8 credential env var → exit 3, credential_unreadable, value withheld"
 
-# Case 4 — a credential store that exists and cannot be parsed. Distinct from "absent" in
-# the one way an automated caller can act on: logging in again will not fix a broken store,
-# so it must not arrive under the same code as "you have no credential".
+# Case 4 — a credential store that exists and cannot be parsed.
+#
+# THE ONE CASE WHOSE MEANING GENUINELY INVERTED, and it is a semantic change rather than a
+# test that needed updating. It used to assert `credential_unreadable` and, specifically, that
+# the message must NOT read as "no credential" — an assertion that exists because reporting a
+# corrupt store as absent was a real defect (PR #20 review F3): logging in again cannot fix a
+# broken store, so the two situations had to be distinguishable to an automated caller.
+#
+# Since chela#103 M4 nothing on the startup path opens the file, so there is no fault to
+# report and "you have no credential" is the TRUTHFUL message. Both halves of the old
+# assertion are therefore inverted below: the code is now `provider_auth`, and the message
+# must NOT claim a store was read. Reporting `credential_unreadable` here would now be the
+# defect — it would name a fault chela did not observe.
+#
+# `credential_unreadable` is NOT thereby untested: case 3 (a non-UTF8 credential env var)
+# still reaches it, and that is the path a broken credential can still take in v1.
 HOME_CORRUPT="$SCRATCH/home-corrupt"
 mkdir -p "$HOME_CORRUPT"
 printf '{ not json at all' > "$HOME_CORRUPT/credentials.json"
 chmod 600 "$HOME_CORRUPT/credentials.json"
 rc=$(run_case corrupt "$HOME_CORRUPT")
-assert_case corrupt "$rc" credential_unreadable \
-  "unparseable credential store → exit 3, credential_unreadable, named fault"
-if ! grep -q "could not be read" "$SCRATCH/corrupt.out"; then
-  echo "AUTH-NEGATIVE FAIL [corrupt]: message must name the fault, not read as 'no credential'"
+assert_case corrupt "$rc" provider_auth \
+  "an unparseable store is not consulted → exit 3, provider_auth, no fault claimed"
+if grep -q "could not be read" "$SCRATCH/corrupt.out"; then
+  echo "AUTH-NEGATIVE FAIL [corrupt]: reported reading a store the run must never open"
   FAIL=1
 fi
 
-# Case 5 — the provider is UNREACHABLE during a token refresh.
+# Case 5 — an expired-but-REFRESHABLE credential with a reachable-looking token endpoint.
 #
-# NOT AN AUTH FAULT, and it must not arrive as one: the operator action is restore
-# connectivity, which neither "obtain a credential" nor "repair a credential" describes.
-# An expired access token WITH a refresh token makes startup call the token endpoint, so
-# this is a normal startup path rather than an edge case.
+# WHAT IT PROVED: that a startup token refresh which cannot reach the network arrives as
+# `provider_unreachable` rather than as an auth fault, because the operator action is restore
+# connectivity and neither auth code says that.
 #
-# THIS CASE DOES NOT TOUCH THE NETWORK, despite needing an unreachable endpoint: the
-# token_url points at 127.0.0.1:1, which refuses instantly and deterministically. Do not
-# "fix" this by removing it for looking like a live-network test, and do not repoint it at
-# a public host — that would make the case slow and flaky instead of hermetic.
+# WHAT IT PROVES NOW: that startup performs NO TOKEN EXCHANGE AT ALL. Since chela#103 M4 the
+# stored credential is never read, so the refresh it would have triggered never happens. That
+# is a stronger statement than case 2's and it is the one worth keeping the fixture for — a
+# refreshable credential is the configuration most likely to make a future change quietly
+# reintroduce a network call on the credential path.
 #
-# Reachable only because the token exchange now has a timeout. Before that it hung here,
-# so the misclassification could never be observed.
+# The assertion is now `provider_auth`, and the SUBSTITUTION is the whole test: if resolution
+# ever consults the store again, this case reverts to `provider_unreachable` — the connection
+# to 127.0.0.1:1 is refused instantly — and fails loudly with the old code. It cannot pass
+# both ways.
+#
+# THIS CASE STILL DOES NOT TOUCH THE NETWORK. The token_url points at 127.0.0.1:1, which
+# refuses instantly and deterministically. Do not repoint it at a public host, and do not
+# remove it for looking like a live-network test: it is the tripwire described above.
+#
+# `provider_unreachable` is no longer reachable from startup auth at all — `InvalidBaseUrl`
+# and `Http` now surface elsewhere. Tracked as an exit-code residual on chela#116 rather than
+# widened here.
 HOME_UNREACHABLE="$SCRATCH/home-unreachable"
 mkdir -p "$HOME_UNREACHABLE"
 cat > "$HOME_UNREACHABLE/credentials.json" <<JSON
@@ -206,8 +242,104 @@ cat > "$HOME_UNREACHABLE/config.json" <<JSON
 JSON
 chmod 600 "$HOME_UNREACHABLE/config.json"
 rc=$(run_case unreachable "$HOME_UNREACHABLE")
-assert_case unreachable "$rc" provider_unreachable \
-  "provider unreachable during refresh -> exit 3, provider_unreachable, no token"
+assert_case unreachable "$rc" provider_auth \
+  "a refreshable credential triggers no token exchange -> exit 3, provider_auth, no token"
+
+# Case 6 — CLAUDE CODE'S OWN CREDENTIAL STORE, present and readable (chela#103 M4).
+#
+# THE CASE THE MILESTONE EXISTS FOR, and the one every other case here would miss. Before M4,
+# a machine with no `~/.chela` — the normal state, and the state of the machine this was
+# written on — fell through to `~/.claude/.credentials.json`, authenticated as the human's
+# Claude Code subscription and spent their quota, reporting it as one stderr line and an exit
+# code that said nothing. Cases 1-5 all pin `CLAUDE_CONFIG_HOME` at a path that does not
+# exist, so none of them can see this.
+#
+# NON-VACUITY, AND WHERE IT ACTUALLY LIVES. The store is seeded in Claude Code's REAL shape —
+# dotted filename, `claudeAiOauth` key, camelCase fields, mode 0600 — because chela rejects a
+# world-writable credential file and skips a key it does not recognise. Get any of that wrong
+# and the run exits 3 because the fallback was unreadable rather than because it was ignored.
+#
+# THIS SCRIPT CANNOT TELL THOSE TWO APART BY ITSELF, and an earlier version of this comment
+# claimed the sentinel grep below did it. It does not: chela never writes to Claude Code's
+# store even before M4, so that grep is true no matter how mis-shaped the fixture is. Rename
+# the key to `claude_ai_oauth` and every assertion here still passes.
+#
+# So the shape is asserted STATICALLY below, against the same filename and key constants
+# `claude_code_credential_paths` / `CLAUDE_CODE_OAUTH_KEYS` use, and the proof that a store of
+# that shape is genuinely LOADABLE lives in the unit test
+# `saved_oauth_is_not_consulted_even_with_a_readable_claude_code_store`, which calls
+# `load_oauth_credentials_with_source` and asserts it returns `CredentialStore::ClaudeCode`
+# before asserting the resolver ignores it. What THIS case adds is the end-to-end half the
+# unit test cannot reach: a real binary, a real exit code, and a real stderr scan.
+HOME_NO_CHELA="$SCRATCH/home-no-chela"
+CLAUDE_STORE_DIR="$SCRATCH/claude-store"
+mkdir -p "$HOME_NO_CHELA" "$CLAUDE_STORE_DIR"
+cat > "$CLAUDE_STORE_DIR/.credentials.json" <<JSON
+{"claudeAiOauth":{"accessToken":"$SENTINEL","expiresAt":99999999999,"scopes":["user:inference"]}}
+JSON
+chmod 600 "$CLAUDE_STORE_DIR/.credentials.json"
+rc=0
+env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+    CHELA_HOME="$HOME_NO_CHELA" \
+    CLAUDE_CONFIG_HOME="$CLAUDE_STORE_DIR" \
+    "$BIN" -p "reply exactly OK" --output-format stream-json --policy allow-all \
+    > "$SCRATCH/claudecode.out" 2> "$SCRATCH/claudecode.err" || rc=$?
+assert_case claudecode "$rc" provider_auth \
+  "Claude Code's store is present, valid and IGNORED -> exit 3, provider_auth, no token"
+# The old behaviour announced itself on stderr. Its absence is the observable signal that the
+# store was not read — and the credential is UNEXPIRED here, so had it been read the run would
+# have reached the network instead of exiting 3.
+if grep -q "Claude Code store" "$SCRATCH/claudecode.err"; then
+  echo "AUTH-NEGATIVE FAIL [claudecode]: chela reported using Claude Code's credential store"
+  sed 's/^/    /' "$SCRATCH/claudecode.err"
+  FAIL=1
+fi
+# The fixture must be the shape chela WOULD read, asserted against the real constants rather
+# than by eye. `.credentials.json` must be one of CLAUDE_CODE_CREDENTIAL_FILES, `claudeAiOauth`
+# one of CLAUDE_CODE_OAUTH_KEYS, and the mode 0600 or `ensure_not_substitutable` refuses it.
+# Without these three, this case degrades into "an absent store exits 3", which case 1 already
+# proves, and stops testing the fallback at all.
+for constant in '".credentials.json"' '"claudeAiOauth"'; do
+  if ! grep -qF "$constant" crates/chela-providers/src/oauth.rs; then
+    echo "AUTH-NEGATIVE FAIL [claudecode]: fixture uses $constant but the loader no longer does"
+    FAIL=1
+  fi
+done
+if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d.get("claudeAiOauth"),dict) and d["claudeAiOauth"].get("accessToken") else 1)' \
+     "$CLAUDE_STORE_DIR/.credentials.json"; then
+  echo "AUTH-NEGATIVE FAIL [claudecode]: the fixture is not a well-formed Claude Code store"
+  FAIL=1
+fi
+if [ "$(stat -c '%a' "$CLAUDE_STORE_DIR/.credentials.json")" != "600" ]; then
+  echo "AUTH-NEGATIVE FAIL [claudecode]: fixture mode is not 0600 — chela would refuse it as substitutable"
+  FAIL=1
+fi
+# Unconsumed and unrewritten: chela never writes to this store, so this asserts only that the
+# run left it alone — NOT that it was readable. See the comment above.
+if ! grep -qF "$SENTINEL" "$CLAUDE_STORE_DIR/.credentials.json"; then
+  echo "AUTH-NEGATIVE FAIL [claudecode]: the run modified a store it must never open"
+  FAIL=1
+fi
+
+# Case 7 — chela's OWN store holding a VALID, UNEXPIRED credential, ignored.
+#
+# Case 2 covers chela's own store but seeds it EXPIRED, so a regression there could be excused
+# as "expiry rejected it". This is the symmetric partner to case 6: the credential is good, it
+# is in chela's own store, and it must still not authenticate the run. Had it been read, the
+# run would have reached the network rather than exiting 3.
+HOME_VALID="$SCRATCH/home-valid"
+mkdir -p "$HOME_VALID"
+cat > "$HOME_VALID/credentials.json" <<JSON
+{"oauth":{"accessToken":"$SENTINEL","expiresAt":99999999999,"scopes":["user:inference"]}}
+JSON
+chmod 600 "$HOME_VALID/credentials.json"
+rc=$(run_case validstore "$HOME_VALID")
+assert_case validstore "$rc" provider_auth \
+  "a VALID credential in chela's own store is ignored -> exit 3, provider_auth, no token"
+if ! grep -qF "$SENTINEL" "$HOME_VALID/credentials.json"; then
+  echo "AUTH-NEGATIVE FAIL [validstore]: the store was modified by a run that must not read it"
+  FAIL=1
+fi
 
 # Non-vacuity: if no case ran, a green result would prove nothing.
 if [ "$checked" -eq 0 ]; then

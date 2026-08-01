@@ -1112,7 +1112,7 @@ The `code` field on the `error` event carries the actionable distinction:
 
 | `code` | Operator action |
 |---|---|
-| `provider_auth` | Obtain a credential — `chela login`, or set the API key |
+| `provider_auth` | Obtain a credential — set `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. **NOT `chela login`** as of chela#103 M4: provider selection reads the environment only, so a stored credential no longer resolves this. The wording above was the emitted message until M4 removed the fallback that made it true |
 | `credential_unreadable` | Repair the credential or its store; logging in again will not help |
 | `provider_unreachable` | Restore connectivity and retry; the credential may be fine |
 

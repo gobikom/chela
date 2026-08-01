@@ -19,7 +19,7 @@ use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
 };
 use chela_policy::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyEngine};
-use chela_providers::{classify_auth_failure, resolve_startup_auth_source};
+use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::{Event, ExitCode, StreamEmitter};
 
@@ -28,21 +28,23 @@ chela — the lean, learning agent harness
 
 USAGE:
     chela -p <task> [--output-format stream-json] [--model <model>] [--cwd <dir>]
-    chela login
+    chela login               # writes a credential v1 does NOT consume — see AUTH
     chela --help | --version
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
         --output-format <f>   Output format. v0 supports: stream-json (default)
-        --model <model>       Override the configured model.
-                          Prefix agent/ to use Claude Code subscription auth
-                          (e.g. --model agent/claude-sonnet-5)
+        --model <model>       Override the configured model. Prefix agent/ to use
+                          Claude Code subscription auth (e.g. agent/claude-sonnet-5)
         --cwd <dir>           Run with this working directory
-        --policy <p>          Policy engine: allow-all | headless.
-                          Default: headless if a known credential store
-                          exists, allow-all otherwise.
+        --policy <p>          Policy engine: allow-all | headless. Default:
+                          headless if a known credential store exists, else allow-all
     -h, --help                Print this help
     -V, --version             Print the version
+
+AUTH:
+    An agent/ model authenticates through the subprocess. Otherwise: ANTHROPIC_API_KEY, else
+    ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read — chela's own or otherwise.
 
 EXIT CODES:
     0   clean
@@ -278,16 +280,15 @@ fn path_might_hold_credentials(path: &std::path::Path) -> bool {
     }
 }
 
-/// Every credential store the auth resolver can read from — chela's own
-/// (`$CHELA_HOME/credentials.json`) AND the read-only Claude Code fallback. Widened
-/// chela#103 M1b round 2 (gobikom/chela#114): bench passes `--policy allow-all` explicitly
-/// (PR #109), so the narrower chela-only set this replaced was protecting nothing while
-/// leaving a fallback-only auth configuration unpoliced.
+/// Every path that may hold a credential ON DISK — chela's own (`$CHELA_HOME/credentials.json`)
+/// AND Claude Code's. NOT "what the auth resolver reads": since chela#103 M4 the resolver reads
+/// only the environment. These still matter here because a policy engine must keep the agent
+/// away from credential files whether or not chela itself uses them (widened M1b round 2,
+/// gobikom/chela#114; bench passes `--policy allow-all` explicitly, PR #109).
 ///
 /// `credentials_path()`'s `Err` (unresolvable `$CHELA_HOME`/`HOME`) is folded into "no path
 /// here" via `.into_iter()`, not propagated — safe only because `run_one_shot` calls
-/// `ChelaConfig::load()` moments later, which fails on that exact precondition. This
-/// function does not independently guard against it.
+/// `ChelaConfig::load()` moments later, which fails on that exact precondition.
 fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     let mut paths: HashSet<_> = chela_providers::credentials_path().into_iter().collect();
     paths.extend(chela_providers::claude_code_credential_paths());
@@ -360,9 +361,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     };
     let model = options.model.unwrap_or_else(|| config.model().to_string());
 
-    // Auth is resolved here, separately from every other startup step, so an auth failure
-    // is reportable as exit 3 rather than being flattened into a generic internal error.
-    let auth = match resolve_startup_auth_source(|| Ok(config.oauth().cloned())) {
+    // Resolved separately from every other startup step so an auth failure is exit 3, not a
+    // generic internal error. Model-aware: an `agent/` run authenticates via the subprocess.
+    let auth = match resolve_startup_auth(&model) {
         Ok(auth) => auth,
         Err(error) => {
             let (code, message) = classify_auth_failure(&error);
