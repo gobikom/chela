@@ -231,6 +231,152 @@ const TURN_DONE_MALFORMED: &str = concat!(
     "\n\n",
 );
 
+/// A `done` reporting that the agent gave up — `success: false` (chela#28).
+const TURN_DONE_FAILURE: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_done_fail","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"could not replace the greeting\", \"success\": false}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// A `done` reporting success EXPLICITLY, so the default is not the only route to `Done`.
+const TURN_DONE_SUCCESS: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_done_ok","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"replaced the greeting\", \"success\": true}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// A `done` whose `success` is a STRING. `DoneInput` types the field `Option<bool>`, so this
+/// fails to deserialise and must behave exactly like the missing-`summary` case: an error
+/// result the model can see, and the loop keeps going. (The rejection is serde's, not the JSON
+/// schema's — nothing validates a call against `input_schema`, which is only ever sent to the
+/// provider.) The dangerous failure here is a lenient read that treats "not true" as failure
+/// and exits 1 on a typo.
+const TURN_DONE_BAD_SUCCESS: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bad_success","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"typed the flag wrong\", \"success\": \"no\"}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// TWO `done` calls in ONE assistant message: a reported failure, then a reported success.
+/// The batch runs to completion either way, so both execute — the question is which one the
+/// turn's ending reflects.
+const TURN_DONE_FAILURE_THEN_SUCCESS: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_first_fail","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"gave up\", \"success\": false}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_second_ok","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"actually fine\", \"success\": true}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":1}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// A `done` whose failure flag is MISSPELLED — `succes`, not `success`. The whole call is
+/// otherwise well-formed, which is what makes it dangerous: absent means success, so a lenient
+/// parser reads this as "finished successfully" and exits 0 on a run the model was trying to
+/// report as failed. `DoneInput`'s `deny_unknown_fields` is what turns it into an error the
+/// model can see and retry.
+const TURN_DONE_MISSPELLED_SUCCESS: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_misspelled","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"could not do it\", \"succes\": false}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// A `done` whose `success` is JSON `null`. The second route to the same inversion the
+/// misspelled-key fixture covers: a bare `Option<bool>` reads `null` as `None`, and `None`
+/// means success — so an explicit non-answer would have become an explicit success.
+const TURN_DONE_NULL_SUCCESS: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_null_success","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"unsure\", \"success\": null}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// The MIRROR of the fixture above: a reported success first, then a reported failure. Exists
+/// because the rule under test is "the FIRST one decides", not "a failure decides" — and a
+/// plausible wrong implementation ("a later failure should always win, to be safe") passes the
+/// fail-then-succeed case and only shows up here.
+const TURN_DONE_SUCCESS_THEN_FAILURE: &str = concat!(
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_first_ok","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"finished\", \"success\": true}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_second_fail","name":"done","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"summary\": \"changed my mind\", \"success\": false}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":1}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
 /// A turn that leaves a mark on disk. Scripted AFTER `done` in one test, where it must never
 /// run: "the loop stopped" is otherwise only inferable from a counter, and a counter can be
 /// wrong in the same direction as the bug.
@@ -786,6 +932,286 @@ fn a_failed_done_does_not_end_the_turn() {
     );
 }
 
+// ---------------------------------------------------------------- reported task failure (chela#28)
+//
+// The seam these cover: raw `done` input on the wire → the schema → the executor → the
+// kernel's reading of the SAME input → `TurnEnd`. The other half of the chain, `TurnEnd` →
+// process exit code, is unit-tested in `chela/src/main.rs`, which is where that mapping
+// lives; spawning the binary here would test the harness rather than the decision.
+
+#[test]
+fn a_done_reporting_failure_ends_the_turn_as_a_reported_failure() {
+    let outcome = run_scripted_task(
+        "done-failure",
+        vec![TURN_DONE_FAILURE, TURN_BASH_MUST_NOT_RUN],
+    );
+    let summary = outcome
+        .summary
+        .expect("reporting failure is an ORDERLY ending, not a run error");
+
+    assert_eq!(
+        summary.ended,
+        TurnEnd::DoneFailed,
+        "the agent said it did not accomplish the task; the ending must carry that"
+    );
+    assert_eq!(
+        summary.iterations, 1,
+        "a reported failure still ends the turn"
+    );
+    assert!(
+        !outcome.files.contains("ran-after-done.txt"),
+        "the turn after done must not have executed: {:?}",
+        outcome.files
+    );
+
+    let results = tool_results(&outcome.records);
+    let (_, output, is_error) = results[0];
+    assert!(
+        !is_error,
+        "a well-formed done is a SUCCESSFUL call: {output}"
+    );
+    assert!(
+        output.contains("\"success\": false"),
+        "the tool must echo the reported value back to the model: {output}"
+    );
+}
+
+#[test]
+fn an_explicit_success_and_an_omitted_one_both_end_the_turn_as_done() {
+    // AC4's compatibility claim, tested against its neighbour rather than alone: the pair is
+    // what proves omission means success, because a build that read omission as failure would
+    // still pass the explicit-true row on its own.
+    for (label, turn) in [
+        ("done-success-explicit", TURN_DONE_SUCCESS),
+        ("done-success-omitted", TURN_DONE),
+    ] {
+        let outcome = run_scripted_task(label, vec![turn, TURN_BASH_MUST_NOT_RUN]);
+        let summary = outcome
+            .summary
+            .expect("a successful done completes the run");
+        assert_eq!(summary.ended, TurnEnd::Done, "{label}");
+
+        let results = tool_results(&outcome.records);
+        assert!(
+            results[0].1.contains("\"success\": true"),
+            "{label}: the echoed value must be the RESOLVED one: {}",
+            results[0].1
+        );
+    }
+}
+
+#[test]
+fn the_kernels_reading_of_success_and_the_tools_echo_of_it_cannot_disagree() {
+    // One function owns the absent-means-success default (`chela_kernel::done_reported_success`)
+    // precisely so these two can never drift. This is the test that would catch a second
+    // `unwrap_or` growing in `chela-tools`: it asserts the value the MODEL reads back equals
+    // the value the LOOP acted on, for every shape of the field.
+    //
+    // Scope, stated so nobody over-credits it: expectations come FROM the shared function, so
+    // this proves the two call sites AGREE — not that the default they agree on is the right
+    // one. Flipping `done_reported_success` to `unwrap_or(false)` leaves this test green. That
+    // the default is `true` is pinned separately, against hardcoded literals, by
+    // `an_absent_success_field_reads_as_success` and by the omitted-vs-explicit pair above.
+    let mut executor = ChelaToolExecutor::new();
+    for (raw_field, expected) in [
+        (None, chela_kernel::done_reported_success(None)),
+        (Some(true), chela_kernel::done_reported_success(Some(true))),
+        (
+            Some(false),
+            chela_kernel::done_reported_success(Some(false)),
+        ),
+    ] {
+        let input = match raw_field {
+            Some(value) => format!(r#"{{"summary": "s", "success": {value}}}"#),
+            None => r#"{"summary": "s"}"#.to_string(),
+        };
+        let output = executor
+            .execute("done", &input)
+            .unwrap_or_else(|error| panic!("done({input}) must succeed: {error}"));
+        let echoed: serde_json::Value = serde_json::from_str(&output).expect("done output is JSON");
+        assert_eq!(
+            echoed["success"], expected,
+            "tool echo disagrees with the kernel for input {input}"
+        );
+
+        // ...and the loop reaches the ending that same value implies.
+        let turn = match raw_field {
+            Some(false) => TURN_DONE_FAILURE,
+            Some(true) => TURN_DONE_SUCCESS,
+            None => TURN_DONE,
+        };
+        let ended = run_scripted_task("done-agreement", vec![turn])
+            .summary
+            .expect("done completes the run")
+            .ended;
+        let ended_says_success = match ended {
+            TurnEnd::Done => true,
+            TurnEnd::DoneFailed => false,
+            TurnEnd::AssistantStopped => panic!("a done call must end the turn via done"),
+        };
+        assert_eq!(
+            ended_says_success, expected,
+            "the loop's ending disagrees with the echoed value for input {input}"
+        );
+    }
+}
+
+#[test]
+fn a_done_whose_success_is_the_wrong_type_stays_non_terminal() {
+    // The regression that would hurt most: reading "not the literal true" as failure. A typo
+    // in an optional flag would then exit 1 on a run that had not even finished, and the model
+    // would never get the chance to correct it.
+    let outcome = run_scripted_task(
+        "done-bad-success",
+        vec![TURN_DONE_BAD_SUCCESS, TURN_DONE, TURN_BASH_MUST_NOT_RUN],
+    );
+    let summary = outcome
+        .summary
+        .expect("a malformed done must not fail the run");
+
+    let results = tool_results(&outcome.records);
+    let (id, output, is_error) = results[0];
+    assert_eq!(id, "toolu_bad_success");
+    assert!(
+        is_error,
+        "a non-boolean `success` must fail `DoneInput`'s typed deserialisation: {output}"
+    );
+
+    assert_eq!(summary.iterations, 2, "bad done, then the good one");
+    assert_eq!(
+        summary.ended,
+        TurnEnd::Done,
+        "the run ended on the WELL-FORMED done that followed, as a success"
+    );
+}
+
+#[test]
+fn the_first_successful_done_in_a_batch_decides_in_both_orders() {
+    // Both calls run — the batch always completes — so the ending is decided by which one is
+    // READ, and it is the first. Asserted in BOTH orders on purpose: the fail-then-succeed row
+    // alone is also satisfied by "a reported failure always wins", a plausible wrong rule that
+    // would then silently override a model's later, corrected success. Only the mirror row
+    // distinguishes "the first decides" from "a failure decides".
+    for (label, turn, expected) in [
+        (
+            "done-failure-then-success",
+            TURN_DONE_FAILURE_THEN_SUCCESS,
+            TurnEnd::DoneFailed,
+        ),
+        (
+            "done-success-then-failure",
+            TURN_DONE_SUCCESS_THEN_FAILURE,
+            TurnEnd::Done,
+        ),
+    ] {
+        let outcome = run_scripted_task(label, vec![turn]);
+        let summary = outcome.summary.expect("the turn completes");
+
+        assert_eq!(
+            tool_results(&outcome.records).len(),
+            2,
+            "{label}: both done calls in the batch must still have run and reported"
+        );
+        assert_eq!(
+            summary.ended, expected,
+            "{label}: the FIRST successful done must decide the ending"
+        );
+    }
+}
+
+#[test]
+fn only_an_omitted_success_may_mean_success() {
+    // The quietest way this feature could fail, in both of its shapes. Absence resolves to
+    // SUCCESS, so anything else silently treated as absence reports success for a run the
+    // model was trying to fail — exit 0, `stop_reason: "done"`, no error it could have seen
+    // and corrected. Two routes reach that resting state and each needs its own guard on
+    // `DoneInput`: a key the struct does not name (`deny_unknown_fields`) and a present value
+    // that is not a boolean (`literal_bool`, since `Option<bool>` reads `null` as `None`).
+    //
+    // Nothing else in the suite covers either: the wrong-TYPE case fails on the field's type
+    // and the malformed case on a missing required field, so both stay green with either guard
+    // removed. The omitted row rides along so this states the whole rule rather than half of
+    // it — without it, "reject everything" would also pass.
+    for (label, turn, want_error) in [
+        ("done-null-success", TURN_DONE_NULL_SUCCESS, true),
+        (
+            "done-misspelled-success",
+            TURN_DONE_MISSPELLED_SUCCESS,
+            true,
+        ),
+        ("done-omitted-success", TURN_DONE, false),
+    ] {
+        let outcome = run_scripted_task(label, vec![turn, TURN_DONE_FAILURE]);
+        let summary = outcome.summary.expect("the run completes either way");
+        let results = tool_results(&outcome.records);
+        let (_, output, is_error) = results[0];
+
+        assert_eq!(
+            is_error, want_error,
+            "{label}: only an OMITTED success may be read as absent: {output}"
+        );
+        if want_error {
+            assert_eq!(
+                summary.ended,
+                TurnEnd::DoneFailed,
+                "{label}: the loop must continue to the well-formed done that followed"
+            );
+            assert_eq!(
+                summary.iterations, 2,
+                "{label}: rejected done, then the good one"
+            );
+        } else {
+            assert_eq!(
+                summary.ended,
+                TurnEnd::Done,
+                "{label}: an omitted success still means success"
+            );
+        }
+    }
+
+    // The rejection must also NAME what was wrong, or the model cannot correct it.
+    let misspelled = run_scripted_task(
+        "done-misspelled-names-the-field",
+        vec![TURN_DONE_MISSPELLED_SUCCESS, TURN_DONE_FAILURE],
+    );
+    let output = tool_results(&misspelled.records)[0].1;
+    assert!(
+        output.contains("succes"),
+        "the error must name the offending field: {output}"
+    );
+}
+
+#[test]
+fn the_done_schema_advertises_success_without_requiring_it() {
+    // A field the description never mentions is a field the model will never set, and a field
+    // moved into `required` would break every caller written against the original schema.
+    let spec = chela_tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "done")
+        .expect("the done tool must be advertised");
+
+    assert_eq!(
+        spec.input_schema["properties"]["success"]["type"], "boolean",
+        "schema: {}",
+        spec.input_schema
+    );
+    assert_eq!(
+        spec.input_schema["required"],
+        serde_json::json!(["summary"]),
+        "`success` must stay optional"
+    );
+    assert_eq!(
+        spec.input_schema["additionalProperties"],
+        serde_json::json!(false),
+        "the schema must stay closed"
+    );
+    assert!(
+        spec.description.contains("success"),
+        "the description must name the field, or no model will use it: {}",
+        spec.description
+    );
+}
+
 #[test]
 fn a_turn_that_never_calls_done_still_ends_when_the_assistant_stops() {
     // Terminal-`done` must not become the ONLY way out: the pre-existing exit — an assistant
@@ -812,7 +1238,9 @@ fn a_done_rejected_by_the_allow_list_does_not_end_the_turn() {
     // v1 policy engine (#24) will add a second. This test proves the non-terminal
     // property through the mechanism that exists today: a `ChelaToolExecutor` whose
     // allow-list does NOT include `done`. The call arrives as `is_error: true` and
-    // `ended_by_done` stays false, so the loop continues.
+    // `done_outcome` stays `None`, so the loop continues. `None`, not `false` —
+    // since chela#28 `false` is a MEANINGFUL outcome (a reported failure, exit 1),
+    // and a rejected call must produce no outcome at all rather than a failed one.
     let allowed: BTreeSet<String> = ["bash", "read_file", "edit_file", "grep_search"]
         .iter()
         .map(|s| (*s).to_string())

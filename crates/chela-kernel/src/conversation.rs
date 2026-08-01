@@ -119,21 +119,72 @@ impl std::error::Error for RuntimeError {}
 /// declares the tool and the crate that acts on it.
 pub const DONE_TOOL: &str = "done";
 
+/// Whether a [`DONE_TOOL`] call claims the task SUCCEEDED, given the `success` field that
+/// call carried (`None` when the field was absent).
+///
+/// This is the ONLY place the absent-means-success default is defined. Two crates need the
+/// same answer — the loop, to decide how the turn ended, and `chela-tools`, to echo the
+/// resolved value back to the model — and a second `unwrap_or` in either of them would be
+/// free to drift from this one silently, so both call this instead.
+///
+/// Absent means success because `done` shipped without the field: a caller written against
+/// that schema says "I finished" by omitting it, and reading omission as failure would
+/// retroactively fail every run made before the field existed.
+#[must_use]
+pub fn done_reported_success(success: Option<bool>) -> bool {
+    success.unwrap_or(true)
+}
+
+/// The `success` value a [`DONE_TOOL`] call's raw input JSON carries. `None` ONLY when the
+/// field is genuinely absent — never when it is present and unreadable.
+///
+/// That distinction is the whole point. `None` resolves to success via
+/// [`done_reported_success`], so folding "present but not a boolean" into it would report a
+/// claim we could not read as a claim of success, and exit 0 on a run the model may have been
+/// trying to fail. A present-but-unreadable value is therefore NOT a success claim, and the
+/// exit code says so.
+///
+/// This holds for every [`ToolExecutor`], which is why it is decided here. `chela-tools`
+/// rejects such a call before the loop sees it, so on the shipped path this branch is
+/// unreachable — but that is a property of one executor, not of the kernel, and a guarantee
+/// that depends on which implementation happens to be wired in is not one the kernel can
+/// state. An input that does not parse at all is different again: no `done` claim was
+/// recoverable from it, so it is treated as absent rather than as a reported failure.
+///
+/// Read from the call's INPUT rather than from the tool's rendered output: that rendering is
+/// a presentation format owned by `chela-tools`, and parsing it here would break the loop
+/// every time the format changed.
+fn reported_success_field(input: &str) -> Option<bool> {
+    let input = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    match input.get("success") {
+        None => None,
+        Some(value) => Some(value.as_bool().unwrap_or(false)),
+    }
+}
+
 /// Why the loop stopped.
 ///
 /// An enum rather than a `bool` because "the agent said it was finished" and "the agent
 /// stopped talking" are different events that a caller must be able to tell apart, and a
 /// boolean named for one of them invites reading the other as its negation plus a judgement.
-/// Both variants describe an ORDERLY exit; a turn that fails returns `Err` and produces no
+/// Every variant describes an ORDERLY exit; a turn that fails returns `Err` and produces no
 /// summary at all.
 ///
-/// **Neither variant is a success signal.** `done` carries only a summary — it has no field
-/// in which a model can report that it gave up — so [`Self::Done`] means the agent claimed
-/// completion, not that completion happened. See chela#28.
+/// **No variant is evidence about the task.** [`Self::Done`] and [`Self::DoneFailed`] relay
+/// what the model reported through `done`'s `success` field, and nothing checks that report —
+/// the outcome was claimed, not measured. Grading a run against its actual result is future
+/// work; see chela#28.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEnd {
-    /// A [`DONE_TOOL`] call succeeded.
+    /// A [`DONE_TOOL`] call succeeded and reported the task done.
     Done,
+    /// A [`DONE_TOOL`] call succeeded and reported the task NOT done — the agent finished
+    /// the turn cleanly having given up on the work.
+    ///
+    /// A third variant rather than a field on [`Self::Done`] so that every `match` on this
+    /// enum stops compiling until it accounts for the case; a boolean would default the
+    /// unconsidered reader into the success arm, which is the direction that misleads.
+    DoneFailed,
     /// The assistant produced a turn with no tool calls, without ever calling `done`.
     AssistantStopped,
 }
@@ -148,7 +199,9 @@ pub struct TurnSummary {
     /// compact — the caller reports exhaustion rather than silently growing.
     ///
     /// Independent of [`Self::ended`]: exhaustion is a property of the session measured
-    /// after the loop, not a reason the loop stopped. All four combinations are real.
+    /// after the loop, not a reason the loop stopped. Every combination with every
+    /// [`TurnEnd`] variant is real — stated without a count so that adding a variant
+    /// cannot quietly falsify this line, as chela#28's third one would have.
     pub context_exhausted: bool,
     /// Which terminal condition ended the loop.
     pub ended: TurnEnd,
@@ -296,7 +349,10 @@ where
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
         let mut iterations = 0;
-        let mut ended_by_done = false;
+        // `Some(reported_success)` once a `done` call has succeeded; `None` while the loop is
+        // still running. Not a `bool` plus a second flag: the two facts — that the turn ended
+        // via `done` at all, and what that `done` reported — can never be read apart.
+        let mut done_outcome: Option<bool> = None;
 
         loop {
             iterations += 1;
@@ -390,7 +446,13 @@ where
                     // A FAILED `done` is not terminal: malformed input comes back as an
                     // error result, and the model must be able to see it and call again.
                     // Ending the turn on it would strand the task on a typo.
-                    ended_by_done |= is_done_tool && !*is_error;
+                    //
+                    // The FIRST successful `done` in a batch decides. A second one cannot
+                    // overwrite a reported failure with a success, which is the direction
+                    // that would launder a bad run into exit 0.
+                    if is_done_tool && !*is_error && done_outcome.is_none() {
+                        done_outcome = Some(done_reported_success(reported_success_field(&input)));
+                    }
                 }
 
                 self.session.push(result_message.clone());
@@ -402,7 +464,7 @@ where
             // an assistant turn happened to contain no tool call — which meant the PROVIDER
             // decided when the task was over, and a scripted one could end a test run by
             // cooperating rather than by the code doing anything.
-            if ended_by_done {
+            if done_outcome.is_some() {
                 break;
             }
         }
@@ -416,10 +478,10 @@ where
             iterations,
             usage: self.usage_tracker.cumulative_usage(),
             context_exhausted,
-            ended: if ended_by_done {
-                TurnEnd::Done
-            } else {
-                TurnEnd::AssistantStopped
+            ended: match done_outcome {
+                Some(true) => TurnEnd::Done,
+                Some(false) => TurnEnd::DoneFailed,
+                None => TurnEnd::AssistantStopped,
             },
         })
     }
@@ -572,8 +634,8 @@ impl ToolExecutor for StaticToolExecutor {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
-        StaticToolExecutor, ToolError, TurnEnd, DONE_TOOL,
+        done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
+        ConversationRuntime, RuntimeError, StaticToolExecutor, ToolError, TurnEnd, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -1188,6 +1250,161 @@ mod tests {
         );
     }
 
+    /// Emits ONE `done` call carrying `input`, then text forever after — for driving the
+    /// `success` flag through the real loop rather than through `reported_success_field` alone.
+    struct DoneWithInput {
+        input: &'static str,
+        calls: usize,
+    }
+
+    impl ApiClient for DoneWithInput {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-done".to_string(),
+                        name: DONE_TOOL.to_string(),
+                        input: self.input.to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            Ok(vec![
+                AssistantEvent::TextDelta("still going".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    /// Denies `done` per-call (L2). Allows everything else.
+    struct DenyDone;
+    impl PolicyEngine for DenyDone {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == DONE_TOOL {
+                PolicyDecision::Deny {
+                    policy_id: "deny-done-test".to_string(),
+                    reason: "done is denied".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "deny-done-test"
+        }
+    }
+
+    /// Denies `done` terminally (L1). Allows everything else.
+    struct DenyDoneTerminally;
+    impl PolicyEngine for DenyDoneTerminally {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == DONE_TOOL {
+                PolicyDecision::DenyTerminal {
+                    policy_id: "deny-done-terminal-test".to_string(),
+                    reason: "done is denied".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "deny-done-terminal-test"
+        }
+    }
+
+    #[test]
+    fn a_policy_denied_done_reporting_failure_sets_no_outcome_at_all() {
+        // The dangerous direction is not that the denial is ignored — it is that a DENIED
+        // `done` carrying `success: false` might still be read, turning a call the policy
+        // refused to run into a reported task failure and an exit 1. `Deny` hardcodes
+        // `is_error: true` upstream of the outcome check, which is what prevents it; nothing
+        // pinned that, so a refactor routing `Deny` differently would have been silent.
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DoneWithInput {
+                input: r#"{"summary": "gave up", "success": false}"#,
+                calls: 0,
+            },
+            StaticToolExecutor::new().register(DONE_TOOL, |_input| {
+                panic!("done must never execute — it was denied before dispatch")
+            }),
+            Box::new(DenyDone) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime
+            .run_turn("go")
+            .expect("an L2 denial continues the turn");
+
+        assert_eq!(
+            summary.ended,
+            TurnEnd::AssistantStopped,
+            "a denied done must leave NO outcome — not a reported failure, and not a success"
+        );
+        assert_eq!(summary.iterations, 2, "the loop must take another turn");
+    }
+
+    #[test]
+    fn a_terminally_denied_done_produces_no_summary_to_read_an_outcome_from() {
+        // The L1 counterpart: the turn aborts with `Err`, so there is no `TurnSummary` and no
+        // `TurnEnd` at all. Exit 2 (policy) must win over any exit code the `success` flag in
+        // the aborted call might otherwise have implied.
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DoneWithInput {
+                input: r#"{"summary": "gave up", "success": false}"#,
+                calls: 0,
+            },
+            StaticToolExecutor::new().register(DONE_TOOL, |_input| {
+                panic!("done must never execute — it was denied before dispatch")
+            }),
+            Box::new(DenyDoneTerminally) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("a terminal denial must abort the turn");
+
+        assert_eq!(error.policy_id(), Some("deny-done-terminal-test"));
+    }
+
+    #[test]
+    fn the_success_flag_reaches_the_ending_through_the_real_loop() {
+        // `reported_success_field` is unit-tested on strings; this proves the loop actually
+        // WIRES it — that the input the model sent is the input that gets read, rather than
+        // the flag being parsed correctly somewhere nothing consults.
+        for (input, expected) in [
+            (r#"{"summary": "s", "success": false}"#, TurnEnd::DoneFailed),
+            (r#"{"summary": "s", "success": true}"#, TurnEnd::Done),
+            (r#"{"summary": "s"}"#, TurnEnd::Done),
+        ] {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneWithInput { input, calls: 0 },
+                StaticToolExecutor::new().register(DONE_TOOL, |_input| Ok("finished".to_string())),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            );
+
+            let summary = runtime.run_turn("go").expect("turn should succeed");
+            assert_eq!(summary.ended, expected, "input {input}");
+        }
+    }
+
     /// Emits every tool in `batch` as ONE assistant message, then text forever after.
     struct BatchThenText {
         batch: Vec<&'static str>,
@@ -1248,6 +1465,54 @@ mod tests {
             2,
             "the sibling tool still ran and still reported"
         );
+    }
+
+    #[test]
+    fn an_absent_success_field_reads_as_success() {
+        // The v0-compatibility rule, stated in ONE place so `chela-tools` can share it.
+        // Reading omission as failure would retroactively fail every run made against the
+        // schema that had no such field.
+        assert!(done_reported_success(None));
+        assert!(done_reported_success(Some(true)));
+        assert!(!done_reported_success(Some(false)));
+    }
+
+    #[test]
+    fn a_present_but_unreadable_success_is_never_read_as_absent() {
+        // ABSENT is the only thing that may resolve to success, and this function is where the
+        // kernel guarantees it for EVERY `ToolExecutor` rather than trusting one. A present
+        // value we cannot read is a claim we cannot read — reporting it as success would exit 0
+        // on a run the model may have been trying to fail, which is the inversion this whole
+        // milestone exists to prevent.
+        //
+        // Deliberately NOT justified by "chela-tools rejects these first". It does, so on the
+        // shipped path these rows are unreachable — but that is a property of one executor, and
+        // a kernel guarantee resting on which implementation happens to be wired in is not a
+        // guarantee. Round 3 of the PR #115 review caught exactly that claim being made here.
+        assert_eq!(reported_success_field(r#"{"success": false}"#), Some(false));
+        assert_eq!(reported_success_field(r#"{"success": true}"#), Some(true));
+        assert_eq!(reported_success_field(r#"{"summary": "s"}"#), None);
+
+        // Present, unreadable: not absent, and therefore not success.
+        for input in [
+            r#"{"success": "false"}"#,
+            r#"{"success": "true"}"#,
+            r#"{"success": 0}"#,
+            r#"{"success": 1}"#,
+            r#"{"success": null}"#,
+            r#"{"success": []}"#,
+            r#"{"success": {"value": true}}"#,
+        ] {
+            assert_eq!(
+                reported_success_field(input),
+                Some(false),
+                "{input} carries a success field that cannot be read as a claim of success"
+            );
+        }
+
+        // No recoverable `done` claim at all — absent, not a reported failure.
+        assert_eq!(reported_success_field("not json at all"), None);
+        assert_eq!(reported_success_field("[]"), None);
     }
 
     #[test]

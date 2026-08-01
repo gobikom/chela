@@ -209,7 +209,10 @@ resume(session_id) -> session                           # reattach from SQLite s
   `claude -p --output-format stream-json` where fields overlap; chela-specific events are
   additive so the existing multi-agents parser degrades gracefully.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
-    `assistant_stopped`, `error`, or (v1) `interrupted`. `turn_end.context_exhausted` is a
+    `done_failure`, `assistant_stopped`, `error`, or (v1) `interrupted`. `done_failure` is a
+    `done` call whose `success` field said the agent did not accomplish the task; it is
+    additive, so `done` keeps its existing meaning and every consumer matching it still
+    works. `turn_end.context_exhausted` is a
     separate boolean, omitted when false. The two are independent facts and one string could
     only carry one of them — until chela#35 an exhausted turn reported
     `stop_reason: "context_exhausted"` and the ending was discarded, so a grader could not
@@ -217,9 +220,36 @@ resume(session_id) -> session                           # reattach from SQLite s
   - **This one is not additive.** `stop_reason` no longer takes the value
     `"context_exhausted"`; a consumer that tested for that string reads the new field
     instead. It is the only field in §7 whose existing values have narrowed.
-- **Exit/error codes:** 0 = clean, 1 = task failed (verify phase red), 2 = policy
-  fail-closed block unresolved, 3 = provider auth failure, 4 = context exhausted after
-  compact, 10 = internal error. Documented in the ARI spec file, versioned.
+- **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
+  3 = credential could not be resolved at startup, 4 = RESERVED, 10 = internal error.
+  Documented in the ARI spec file, versioned.
+  - Two of these are narrower than this list once read as a promise, and are stated as they
+    are rather than as they were planned. **3** has two producers: a credential that could
+    not be resolved before the run started, and a failed `chela login`. An auth failure that lands
+    once the run is under way — a revoked key, a mid-run expiry — is a turn error and arrives
+    as exit 1, so a wrapper that keys on exit 3 to detect revocation will not see it.
+    **4 is not implemented and nothing emits it**: the exit code of a completed turn is
+    decided by the ending alone, so an exhausted run exits 0 and its exhaustion travels only
+    on `turn_end.context_exhausted`. Reserved rather than deleted because consumers may
+    already branch on it; it is listed here so nobody writes a handler expecting it to fire.
+  - **Exit 1 has two unlike producers, and a caller that treats them alike will be wrong
+    about one of them.** (a) The agent REPORTED failure through `done`'s `success` field —
+    its own account, which nothing in the run checks; a model that claims success it did not
+    achieve still exits 0. (b) The turn ERRORED before completing — a provider fault, a
+    truncated stream, or the iteration ceiling — which is the harness observing a failure
+    rather than the model asserting one. Automation that treats exit 1 as a soft,
+    unverified signal will silently swallow (b); `turn_end.stop_reason` and the terminal
+    `error` event's `code` separate them on the wire. Grading a run against its actual
+    result needs a verifier, which does not exist — the bench harness grades from the JSONL
+    stream instead, and a real verify phase remains future work (chela#28).
+  - **Exit 0 is not proof the task was done either**, in two ways. An agent that stops
+    calling tools without ever calling `done` ends the turn as `assistant_stopped` and exits
+    0, because it claimed nothing in either direction; reading that silence as failure is a
+    separate decision (chela#28 option 3). And a turn that exhausted its context still exits
+    0, per the reserved-4 note above. In both cases `chela … && next-step` proceeds on a run
+    that may have accomplished nothing. Both distinctions are on the wire —
+    `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
+    caller that only reads the exit code.
 - **Cancel/interrupt:** `interrupt` aborts the in-flight provider call + running tools
   (SIGTERM to tool subprocesses, 5s grace, SIGKILL), emits `turn_end
   {stop_reason: interrupted}`, session stays alive.

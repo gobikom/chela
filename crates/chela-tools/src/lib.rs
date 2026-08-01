@@ -160,11 +160,12 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
             name: DONE_TOOL,
-            description: "Signal that the task is complete. Call this once, last, with a short summary of what changed.",
+            description: "Signal that you are finished with the task. Call this once, last, with a short summary of what changed. Set `success` to false if you are stopping without having accomplished the task; omit it or set it to true if you succeeded.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string" }
+                    "summary": { "type": "string" },
+                    "success": { "type": "boolean" }
                 },
                 "required": ["summary"],
                 "additionalProperties": false
@@ -229,6 +230,7 @@ fn run_grep_search(input: GrepSearchInput) -> Result<String, String> {
 fn run_done(input: DoneInput) -> Result<String, String> {
     render(&DoneOutput {
         done: true,
+        success: chela_kernel::done_reported_success(input.success),
         summary: input.summary,
     })
 }
@@ -260,14 +262,50 @@ struct EditFileInput {
     replace_all: Option<bool>,
 }
 
+/// Only an OMITTED `success` may mean success. Everything else that is not a literal boolean
+/// is an error the model can see and retry, because absence resolves to success and any value
+/// silently treated as absence therefore inverts a reported failure into exit 0.
+///
+/// Two attributes are needed, and each closes a different route to that inversion:
+/// `deny_unknown_fields` rejects `{"summary": "…", "succes": false}` — a misspelled flag, which
+/// would otherwise be a well-formed call whose `success` is merely missing. `literal_bool`
+/// rejects `{"summary": "…", "success": null}` — a plain `Option<bool>` reads JSON `null` as
+/// `None`, so the same inversion is reachable by a value rather than by a key.
+///
+/// `deny_unknown_fields` also happens to make this tool's advertised `additionalProperties:
+/// false` true, since these fields are exactly the advertised ones — nothing validates a call
+/// against `input_schema`, which is only ever sent to the provider. `bash::BashCommandInput`
+/// carries the same attribute for the narrower reason its own doc gives; do not read this as
+/// that struct's schema being exactly true, because bash.rs records that it is not.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DoneInput {
     summary: String,
+    /// `None` means the key was OMITTED — never that it was present and unusable. The meaning
+    /// of absence is [`chela_kernel::done_reported_success`]'s to decide, once, which is why
+    /// this stays an `Option` all the way there rather than being defaulted here.
+    #[serde(default, deserialize_with = "literal_bool")]
+    success: Option<bool>,
+}
+
+/// Deserialises a present `success` as a literal boolean, so `null` fails here rather than
+/// arriving as `None` and being read as success. Called only when the key IS present; the
+/// field's `default` supplies `None` when it is not.
+fn literal_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, serde::Serialize)]
 struct DoneOutput {
+    /// Always `true`, and retained from the original shape rather than made to mean anything:
+    /// it reports that the tool RAN, not that the task went well. `success` beside it is the
+    /// one that varies, so do not read this field as an outcome.
     done: bool,
+    /// The RESOLVED value, not the raw field: what the model reads back is what the loop
+    /// acted on, so an omitted `success` cannot look like one thing here and another there.
+    success: bool,
     summary: String,
 }
 

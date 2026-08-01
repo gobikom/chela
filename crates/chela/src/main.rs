@@ -5,12 +5,12 @@
 //! chela login
 //! ```
 //!
-//! Exit codes per design §7: 0 clean, 1 task failed, 2 policy capability denied (L1,
-//! chela#103 M1b), 3 provider auth failure, 10 internal. A PER-CALL policy denial (L2)
-//! stays an `is_error` tool_result and the turn continues; only an L1 capability denial
-//! returns exit 2 — see `chela_policy::PolicyDecision` for the distinction. 4 (context
-//! exhausted after compact) remains entirely unimplemented — compaction is unrelated to
-//! this milestone.
+//! Exit codes per design §7: 0 clean, 1 task failed, 2 policy capability denied (L1, chela#103
+//! M1b), 3 credential or login failure, 10 internal. Exit 1 has TWO unlike producers: the agent
+//! REPORTING failure via `done`'s `success` (its own claim, unverified), and the turn erroring
+//! before completion — `exit_code_for_completed_turn` and `exit_outcome_for_turn_error`. A
+//! PER-CALL policy denial (L2) stays an `is_error` tool_result and the turn continues; only an
+//! L1 capability denial returns exit 2. 4 (context exhausted after compact) is unimplemented.
 
 use std::collections::{BTreeSet, HashSet};
 use std::process::ExitCode as ProcessExitCode;
@@ -46,9 +46,9 @@ OPTIONS:
 
 EXIT CODES:
     0   clean
-    1   task failed
+    1   task failed: the agent reported it via done, or the turn errored
     2   policy capability denied (L1)
-    3   provider auth failure
+    3   credential unresolved at startup, or login failed; mid-run auth exits 1
     10  internal error
 ";
 
@@ -434,28 +434,14 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 cost_usd: Some(cost),
                 context_exhausted: summary.context_exhausted,
             });
-            // Exit 0 must mean the stream was DELIVERED, not merely that the turn logically
-            // succeeded. A consumer whose stdout hit ENOSPC received no turn_end, and
-            // reporting success there would tell it the run was fine when it never saw the
-            // result. v0 has no verify phase, so a delivered completed turn is a clean exit.
-            //
-            // EXIT 1 IS UNREACHABLE HERE, and M3 did not change that. (It IS reachable from
-            // the `Err` arm below — a loop error is a failed task. What no completed turn can
-            // produce is exit 1.) M3 wired `done` as the loop's terminal event, but `done`'s
-            // schema carries only a summary — it has no field in which a model can report
-            // that the task FAILED — so a completed turn and an abandoned one arrive here
-            // identically. Inventing that field to make an earlier version of this comment
-            // come true would have been the wrong repair; deferred to v1, options recorded in
-            // chela#28.
-            //
-            // The distinction that DOES exist rides the event stream, per M2's split between
-            // a coarse exit code and an actionable `code`/`stop_reason`: see
-            // `stop_reason_for`, which emits "assistant_stopped" rather than "done" for a turn
-            // nothing claimed to finish.
+            // Delivery outranks the reported outcome. Exit 0 must mean the stream ARRIVED,
+            // not merely that the turn logically succeeded: a consumer whose stdout hit
+            // ENOSPC saw no turn_end at all, and any code describing the task would tell it
+            // about a run it never received.
             if emitter.delivery_failed() {
                 ExitCode::Internal
             } else {
-                ExitCode::Clean
+                exit_code_for_completed_turn(summary.ended)
             }
         }
         Err(error) => {
@@ -470,6 +456,20 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     match error.policy_id() {
         Some(_) => (ExitCode::PolicyBlock, "policy_capability_denied"),
         None => (ExitCode::TaskFailed, "turn_failed"),
+    }
+}
+
+/// The exit code for a turn that completed, read from the agent's own account of how it ended.
+///
+/// Exit 1 means the agent REPORTED failure through `done`'s `success` field. Nothing checks
+/// that report, so this code relays a claim rather than a measurement; a caller that needs
+/// evidence still has to grade the run. `AssistantStopped` stays clean — a model that went
+/// quiet claimed nothing either way, and reading silence as failure is a separate question
+/// (chela#28).
+fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
+    match ended {
+        TurnEnd::Done | TurnEnd::AssistantStopped => ExitCode::Clean,
+        TurnEnd::DoneFailed => ExitCode::TaskFailed,
     }
 }
 
@@ -494,6 +494,7 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
 fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
     match summary.ended {
         TurnEnd::Done => "done",
+        TurnEnd::DoneFailed => "done_failure",
         TurnEnd::AssistantStopped => "assistant_stopped",
     }
 }
@@ -546,9 +547,9 @@ fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_policy_context, exit_outcome_for_turn_error, known_credential_paths,
-        path_might_hold_credentials, resolve_policy_choice, stop_reason_for, today, Cli,
-        OneShotOptions, PolicyChoice, TurnEnd,
+        build_policy_context, exit_code_for_completed_turn, exit_outcome_for_turn_error,
+        known_credential_paths, path_might_hold_credentials, resolve_policy_choice,
+        stop_reason_for, today, Cli, OneShotOptions, PolicyChoice, TurnEnd,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
@@ -641,6 +642,73 @@ mod tests {
     }
 
     #[test]
+    fn stop_reason_carries_a_reported_failure_as_its_own_value() {
+        // chela#28 on the wire. The value is ADDITIVE — `"done"` keeps meaning what it meant,
+        // so a consumer matching it is unaffected — and it is a new VALUE rather than a new
+        // field because `turn_end` is a closed shape for the bench stream validator.
+        assert_eq!(
+            stop_reason_for(&summary(TurnEnd::DoneFailed, false)),
+            "done_failure"
+        );
+        assert_ne!(
+            stop_reason_for(&summary(TurnEnd::DoneFailed, false)),
+            stop_reason_for(&summary(TurnEnd::Done, false)),
+            "a reported failure must not arrive as a completion"
+        );
+    }
+
+    #[test]
+    fn a_reported_failure_is_the_one_completed_turn_that_exits_nonzero() {
+        // chela#28's ACs 6-8, and the whole point of the milestone: before this, every
+        // completed turn returned `Clean` and exit 1 was reachable only from a loop error.
+        //
+        // Asserted as the full cross-product rather than one row, because the risk here is a
+        // mapping that is right about the new variant and wrong about an old one — silently
+        // turning "the assistant stopped talking" into a failed task for every existing run.
+        assert_eq!(
+            exit_code_for_completed_turn(TurnEnd::DoneFailed),
+            ExitCode::TaskFailed,
+            "done(success=false) must exit 1"
+        );
+        assert_eq!(
+            exit_code_for_completed_turn(TurnEnd::Done),
+            ExitCode::Clean,
+            "done(success=true), and a done with no success field, must exit 0"
+        );
+        assert_eq!(
+            exit_code_for_completed_turn(TurnEnd::AssistantStopped),
+            ExitCode::Clean,
+            "an assistant that stopped without calling done stays exit 0 — chela#28 option 3, \
+             not this milestone"
+        );
+    }
+
+    #[test]
+    fn the_wire_label_and_the_exit_code_never_disagree_about_a_turn() {
+        // The two halves of what a caller is told — `turn_end.stop_reason` for a reader of the
+        // stream, the exit code for a shell — are computed by SEPARATE functions from the same
+        // ending. Nothing but this test makes them agree: adding a fourth `TurnEnd` variant
+        // and mapping it to "done_failure" in one and `Clean` in the other compiles fine, and
+        // a run would then report failure on stdout while telling `&&` it succeeded.
+        //
+        // Written as an equivalence over the whole variant set rather than as rows, so a new
+        // variant is covered the moment it is added to the array — and, being exhaustive, the
+        // array itself stops compiling if a variant is added without touching this test.
+        for ended in [
+            TurnEnd::Done,
+            TurnEnd::DoneFailed,
+            TurnEnd::AssistantStopped,
+        ] {
+            let reported_failure = stop_reason_for(&summary(ended, false)) == "done_failure";
+            let exited_nonzero = exit_code_for_completed_turn(ended) != ExitCode::Clean;
+            assert_eq!(
+                reported_failure, exited_nonzero,
+                "{ended:?}: stop_reason and exit code disagree about whether this turn failed"
+            );
+        }
+    }
+
+    #[test]
     fn the_ending_survives_exhaustion() {
         // The inversion of the test this replaces (chela#35). Exhaustion used to overwrite
         // both endings with "context_exhausted", so these two rows were one string on the
@@ -659,7 +727,11 @@ mod tests {
         // this field for ANY ending, which is a claim about the whole cross-product rather
         // than about two rows of it. A precedence rule reintroduced for one variant would
         // slip past a two-case test.
-        for ended in [TurnEnd::Done, TurnEnd::AssistantStopped] {
+        for ended in [
+            TurnEnd::Done,
+            TurnEnd::DoneFailed,
+            TurnEnd::AssistantStopped,
+        ] {
             assert_eq!(
                 stop_reason_for(&summary(ended, true)),
                 stop_reason_for(&summary(ended, false)),

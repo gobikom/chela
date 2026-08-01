@@ -3309,3 +3309,52 @@ confirmed by the gate itself (which counts production and test LOC separately) r
 assumed.
 
 Refs #78, #31, #97.
+
+## chela#28 — `done` carries a reported success signal, exit 1 becomes reachable (2026-08-01)
+
+`done`'s schema gains an optional `success` boolean, and a cleanly-completed turn the agent
+reports as FAILED now exits 1. Both touched files are vendor-tracked (`conversation.rs` SLIM,
+`chela-tools/src/lib.rs` MODIFIED), so the divergence is recorded here per design §11.1.
+
+**This supersedes the M3-era statement above that exit 1 remains unreachable from a completed
+turn.** That entry is correct as of its own date and is left standing rather than rewritten —
+the reason it said so was that `done` had no field on which a model could report giving up, and
+this is the change that adds one. A reader who lands on the M3 entry should read on to here.
+
+What ships is a SELF-REPORT: exit 1 means the agent said the task failed, and nothing verifies
+that claim. Exit 1 also retains its pre-existing second producer — a turn that errored before
+completing — and the module doc, `--help` text and design doc all now name both, because
+documenting only the new half would have made the older half invisible.
+
+### Divergences from upstream introduced here
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-kernel/src/conversation.rs | `done_reported_success(Option<bool>) -> bool` — the single definition of the absent-means-success default, `pub` so `chela-tools` shares it rather than writing a second `unwrap_or`. Private `reported_success_field` reads the flag from the `done` call's raw input JSON. | chela#28. Two crates need the same answer to "did the model claim success?"; two independent defaults would drift silently, and the drift would be invisible because both spellings look right in isolation. The kernel reads the call's INPUT, not the tool's rendered output, so the loop does not couple to a presentation format owned by the layer above it. |
+| 2026-08-01 | crates/chela-kernel/src/conversation.rs | `TurnEnd` gains a third variant, `DoneFailed`. Not a `bool` field on `Done`. | chela#28. A third variant makes every `match` a compile error until it accounts for the case; a boolean field lets `TurnEnd::Done { .. }` compile while silently defaulting the unconsidered reader into the success arm — which is the direction that misleads. The variant's own doc comment carries this argument, and the enum's doc, which previously asserted `done` has no field for reporting a give-up, is rewritten in the same commit rather than left to become false. |
+| 2026-08-01 | crates/chela-kernel/src/conversation.rs | The loop's `ended_by_done: bool` accumulator becomes `done_outcome: Option<bool>`, set by the FIRST successful `done` in a batch and never overwritten. | chela#28. The two facts — that the turn ended via `done`, and what that `done` reported — can never be read apart, so one value carries both. First-wins rather than last-wins so a second `done` cannot overwrite a reported failure with a success; that is the direction that would launder a bad run into exit 0. |
+| 2026-08-01 | crates/chela-tools/src/lib.rs | `done` tool spec: `success` added to `properties` and named in the `description`. `required` stays `["summary"]`, `additionalProperties` stays `false`. | chela#28. Optional so every caller written against the original schema keeps working — omission means success. Named in the description because a field the description does not mention is a field no model will ever set. |
+| 2026-08-01 | crates/chela-tools/src/lib.rs | `DoneInput` gains `success: Option<bool>`, `#[serde(deny_unknown_fields)]`, and a `literal_bool` deserializer on the field. `DoneOutput` gains a `success: bool` echoing the resolved value. | chela#28; both guards added in PR #115 review. Absence resolves to SUCCESS, so anything silently treated as absence inverts a reported failure into exit 0 with no error the model could see. Two routes reach that state and each needs its own guard: `deny_unknown_fields` rejects a misspelled key (`{"…", "succes": false}`), and `literal_bool` rejects a present-but-non-boolean value — a bare `Option<bool>` reads JSON `null` as `None`. Nothing validates a call against `input_schema`, which is only ever sent to the provider; `deny_unknown_fields` also makes this tool's advertised `additionalProperties: false` true, since `DoneInput`'s fields are exactly the advertised ones. `bash::BashCommandInput` carries the same attribute for the narrower reason its own doc gives — NOT because it makes bash's advertised schema true, which bash.rs and the residuals section below record that it does not. |
+
+**Wire format.** `turn_end.stop_reason` gains the VALUE `"done_failure"`; `"done"` and
+`"assistant_stopped"` are unchanged, and no field is added to the event. `bench/**` is
+untouched and byte-identical: `bench/validate_stream.py` accepts unknown event types but
+REJECTS unknown fields, so a `success` field on `turn_end` would have redded the stream
+validator on a path this milestone was not authorised to touch.
+
+**LOC re-pin.** `crates/chela` was at 500/500 with zero headroom and comes out net-zero: the
+new `exit_code_for_completed_turn` and its `stop_reason_for` arm are funded by the 18-line
+comment block asserting exit 1 was unreachable, which this change made false and which had to
+go regardless. Numbers moved in the same commit and each derived from the diff rather than
+copied from the gate's own output: `[test_loc_baseline]` `chela-kernel` 1408 → 1593, `chela`
+389 → 457; `ci/test-loc-gate.sh` whole-tree `chela-kernel` 1389 → 1450, `chela-tools`
+2722 → 2759, `total` 9907 → 10005 (excluded 8932 → 9185). Most of that test-LOC growth is the
+PR #115 review round, which added the policy-denied-`done` cases, a loop-level test that the
+flag is actually wired, and the misspelled-flag regression test.
+
+Fixture case 27 pins the `chela` baseline a THIRD time, which the plan for this change did not
+account for: its generated-line count must EXCEED the baseline or the assertion silently
+inverts direction and starts testing a decrease. 400 → 500 generated lines, and
+`+14 vs baseline 389` → `+46 vs baseline 457`.
+
+Closes #28. Epic chela#103 (M2).
