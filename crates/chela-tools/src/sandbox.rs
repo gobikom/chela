@@ -18,22 +18,49 @@
 //! Said precisely, because an earlier version of this line said "cannot name a path outside
 //! the workspace at all" and that was broader than the truth: the new root also carries
 //! read-only binds of the system directories it needs to run at all (`/bin`, `/usr`,
-//! `/etc`, …) and an rbind of `/dev`, so the host's device nodes are visible. What the
-//! child cannot reach is the rest of the filesystem — including `$CHELA_HOME` — and it
-//! cannot write to the system directories. `/dev/shm`, `/dev/mqueue` and `/dev/pts` are
-//! private rather than the host's: each was a shared writable resource outside the
-//! workspace that the `/dev` rbind brought straight in.
+//! `/etc`, …). What the child cannot reach is the rest of the filesystem — including
+//! `$CHELA_HOME` — and it cannot write to the system directories.
 //!
-//! # It is built, and it is NOT reported active (chela#75)
+//! # Two escape families, closed structurally (chela#75)
 //!
-//! Review found two open escape *families* here — names resolved before `pivot_root` that
-//! the agent can redirect, and host-shared writable objects the `/dev` rbind carries in —
-//! and closed six members of them. Six members are not two families. By ruling on chela#31,
-//! `filesystem_active` therefore stays `false` even where the host can confine and this
-//! prelude runs: item 2's defect is "a control that reports itself active while enforcing
-//! nothing", and shipping this as active would re-commit it knowingly. The code stays, the
-//! claim does not. chela#75 closes both families structurally and flips the claim, with
-//! `restricts_filesystem` already in place to keep it pinned to the built argv.
+//! Five review rounds on #74 found six defects in the confinement machinery, all instances
+//! of two *families*, closed one member at a time: **Family A** — a name resolved before
+//! `pivot_root`, which the agent (a workspace symlink) or the host image (an absolute
+//! symlink inside a read-only system bind) can redirect, because every path still resolves
+//! against the real root until `pivot_root` runs. **Family B** — a host-shared writable
+//! object the old `mount --rbind /dev` carried in (`/dev/shm`, `/dev/mqueue`, `/dev/pts`
+//! were each closed as they were found). By ruling on chela#31, `filesystem_active` stayed
+//! `false` even where the host could confine and this prelude ran, rather than re-ship
+//! item 2's defect — "a control that reports itself active while enforcing nothing" — behind
+//! six patched spellings that were not a closed family.
+//!
+//! chela#75 closes both families **structurally** rather than adding a seventh spelling:
+//!
+//! - **Family B:** [`MINIMAL_DEV_HELPER`]'s `build_minimal_dev` replaces the `/dev` rbind
+//!   with an explicit node list (`null`, `zero`, `full`, `random`, `urandom`). An object
+//!   that is not on the list is simply absent — including one nobody has found yet.
+//! - **Family A, target side:** [`ALLOWLIST_RELOCATE_HELPER`] no longer creates an
+//!   allow-list mount's requested path by concatenating it onto `$newroot` and running
+//!   `mkdir`/`: >` on the real filesystem. `stage_allowed_mount` binds the real source into
+//!   a path built from a counter, never from the requested path; `relocate_staged_mounts`
+//!   creates the real requested path — and moves the staged mount onto it — only *after*
+//!   `pivot_root`, when "/" the kernel resolves against is already the new root. A symlink
+//!   the requested path passes through, wherever it lives, is followed against that root or
+//!   fails; there is no outside left to reach.
+//!
+//! With both families closed, `filesystem_active` reports `true` for **workspace-only**
+//! mode once the host can confine — the mode that never binds an allow-list mount at all, so
+//! nothing above is even reachable. `restricts_filesystem` keeps that claim pinned to the
+//! argv the launcher built.
+//!
+//! **Allow-list mode's claim stays withheld.** `stage_allowed_mount`'s SOURCE bind
+//! (`mount --rbind "$extra" "$stage"`) still resolves `$extra` against the real root,
+//! pre-`pivot_root` — the target-side fix above never touched it. A symlink at an
+//! allow-listed path is followed as the mount's SOURCE and exposes whatever it points to,
+//! read and write; demonstrated during review with a workspace-planted symlink that let a
+//! confined command read and then truncate an arbitrary host file, `exit 0`. Filed as
+//! chela#100 rather than fixed in this round — see `resolve_filesystem_confinement`'s
+//! `AllowList` arm and `PATCHES.md`.
 //!
 //! **The default path is not confined.** `enabled` defaults to `false` (see above), and with
 //! that default a `bash` child runs as the same UID as the harness, so the `0600` credential
@@ -188,6 +215,125 @@ remount_recursive_ro() {
     done
 }"#;
 
+/// Builds a minimal `/dev` from an EXPLICIT node list, never from an rbind of the host's.
+///
+/// Its own const, like [`RECURSIVE_RO_HELPER`], so `minimal_dev_excludes_objects_outside_the_explicit_node_list`
+/// can drive it standalone against a fabricated stand-in for `/dev`.
+///
+/// `mount --rbind /dev` carries in **everything** the host's `/dev` holds — sockets, loop
+/// and block devices, vendor nodes nobody enumerated — and review closed three of them one
+/// at a time (`/dev/shm` round 2, `/dev/mqueue` round 3, `/dev/pts` round 4). Six closed
+/// escapes are not a closed family; the next unenumerated node is exactly as open as the
+/// first three were. An allow-list closes it *by construction*: anything not named here is
+/// simply absent, including a node that does not exist yet on the day this ships.
+///
+/// `/dev/shm`, `/dev/mqueue` and `/dev/pts` get their own private mount rather than a node
+/// bind, because the child needs to create things under them, not just read or write a
+/// single file — the same treatment they already had before this change, kept here rather
+/// than folded into the loop below.
+///
+/// **Not `/dev/tty`.** An early version of this list included it, on the reasoning that it
+/// was "as needed" per the issue's own wording — but `/dev/tty` is not a fixed device, it is
+/// whatever the OPENING PROCESS's controlling terminal is, and this launcher never calls
+/// `setsid`: `Command::process_group(0)` (`bash.rs`) only detaches the process GROUP for
+/// signal delivery, not the SESSION, so the confined child inherits the harness's real
+/// controlling terminal if it has one. Binding the host's `/dev/tty` node into the sandbox
+/// would let the child open it and write escape sequences to the operator's terminal — the
+/// exact `/dev/pts` class round 4 closed, one node over, and chela doesn't need it: the
+/// `bash` tool talks to its child over pipes, never a pty.
+const MINIMAL_DEV_HELPER: &str = r#"build_minimal_dev() {
+    devsrc="$1"
+    devtgt="$2"
+    mount -t tmpfs -o mode=0755 tmpfs "$devtgt"
+    mkdir -p "$devtgt/shm" "$devtgt/mqueue" "$devtgt/pts"
+    mount -t tmpfs tmpfs "$devtgt/shm"
+    mount -t tmpfs tmpfs "$devtgt/mqueue"
+    mount -t devpts devpts "$devtgt/pts" -o newinstance,ptmxmode=0666,mode=0620
+    # Unlike the old /dev rbind, this tmpfs starts EMPTY — there is no host ptmx node
+    # already sitting here to bind over, so the target has to be created first.
+    : > "$devtgt/ptmx"
+    mount --bind "$devtgt/pts/ptmx" "$devtgt/ptmx"
+    for node in null zero full random urandom; do
+        [ -e "$devsrc/$node" ] || continue
+        : > "$devtgt/$node"
+        mount --bind "$devsrc/$node" "$devtgt/$node"
+    done
+}"#;
+
+/// Stages an allow-list mount's real SOURCE before `pivot_root`, and relocates it to its
+/// real requested TARGET after — see the `chela#75` module doc for why the split exists.
+///
+/// Own const, like [`RECURSIVE_RO_HELPER`] and [`MINIMAL_DEV_HELPER`], so
+/// `an_allowed_mount_target_reached_through_a_symlink_cannot_escape_the_new_root` can drive
+/// `relocate_staged_mounts` standalone.
+///
+/// `stage_allowed_mount` runs before `pivot_root`. It binds the real `$extra` — which is
+/// supposed to name a real host path, that is what allow-list means — into `$stage`, a path
+/// built from nothing but a counter this script chose itself. Never `$newroot` concatenated
+/// with `$extra`: that concatenation is exactly what let a symlink (planted in the
+/// workspace, or already present inside a read-only system bind) redirect the create
+/// somewhere the operator never asked for, because pre-`pivot_root` every path still
+/// resolves against the real root.
+///
+/// `relocate_staged_mounts` runs after `pivot_root`. It creates `$target` — the operator's
+/// actual requested path — for the first time, and moves the staged mount onto it. By this
+/// point "/" the kernel resolves against IS the new root, so however many symlinks
+/// `$target` passes through, the create lands inside this tree or fails; there is no
+/// outside left for it to reach.
+const ALLOWLIST_RELOCATE_HELPER: &str = r#"stage_allowed_mount() {
+    stage="$1"
+    extra="$2"
+    if [ -d "$extra" ]; then
+        mkdir -p "$stage"
+    else
+        : > "$stage"
+    fi
+    mount --rbind "$extra" "$stage"
+}
+
+relocate_staged_mounts() {
+    manifest="$1"
+    [ -f "$manifest" ] || return 0
+    while IFS=: read -r idx target; do
+        stage="/.allow-stage/$idx"
+        if [ -d "$stage" ]; then
+            mkdir -p "$target"
+        else
+            # A top-level absolute file target (e.g. "/vmlinuz") has NO "/" left after
+            # removing the shortest "/*" suffix — "${target%/*}" is empty, and
+            # `mkdir -p ""` fails (`cannot create directory ''`), aborting the whole
+            # script under `set -euf` before the command ever ran. The pre-chela#75
+            # code never hit this because it always prefixed "$newroot" onto the same
+            # expression, which is never empty. Falling back to "/" makes the empty
+            # case a no-op, matching what the old prefixed form did implicitly.
+            parent="${target%/*}"
+            mkdir -p "${parent:-/}"
+            : > "$target"
+        fi
+        # NOT `mount --move`. `/etc` is one of the read-only system binds by this point,
+        # and `/etc/mtab` -> `../proc/self/mounts` is a RELATIVE symlink — util-linux's
+        # mtab-is-a-symlink-to-/proc/self/mounts check compares against the absolute form,
+        # misses the relative one, and tries to write legacy bookkeeping to a read-only
+        # filesystem. The mount itself succeeds; the `mount` CLI still exits non-zero
+        # ("failed to update userspace mount table"), which aborted this whole script under
+        # `set -e` — silently, because the tests this was caught by check the FILESYSTEM
+        # outcome, not the exit code, so an aborted-before-running script looked identical
+        # to a correctly-confined one. Bind, then lazily detach the staging mount, does not
+        # go through that mtab codepath at all.
+        #
+        # `--rbind`, not `--bind`: staging captured "$extra" with `--rbind` (recursive), so
+        # an allow-listed DIRECTORY containing its own submounts (a mount inside a mount,
+        # same shape a container gives `/etc/resolv.conf`) carries them into "$stage". A
+        # plain, non-recursive `--bind` here silently drops every submount at relocation —
+        # the sandboxed view shows the pre-submount directory instead, with nothing in
+        # `fallback_reason` to say so. The operator asked for a mount and got a sandbox
+        # that quietly did not have all of it: the same "control reports itself active
+        # while enforcing less than claimed" shape item 2 exists to close, one level down.
+        mount --rbind "$stage" "$target"
+        umount -l "$stage"
+    done < "$manifest"
+}"#;
+
 const CONFINEMENT_PRELUDE_BODY: &str = r#"mount --make-rprivate /
 mkdir -p "$newroot"
 # CANONICALISE. `$newroot` is `<workspace>/.sandbox-root`, and the workspace is writable by
@@ -206,28 +352,20 @@ for dir in /bin /sbin /usr /lib /lib64 /etc; do
     remount_recursive_ro "$newroot$dir"
 done
 mkdir -p "$newroot/dev" "$newroot/proc"
-mount --rbind /dev "$newroot/dev"
-# The host /dev/shm is a shared writable directory outside the workspace, so it gets a
-# private tmpfs of its own rather than travelling in with the rbind.
-mkdir -p "$newroot/dev/shm" "$newroot/dev/mqueue" "$newroot/dev/pts"
-mount -t tmpfs tmpfs "$newroot/dev/shm"
-mount -t tmpfs tmpfs "$newroot/dev/mqueue"
-# A private devpts instance. The rbind of /dev brings in the host's /dev/pts, and
-# --map-root-user maps the harness uid to root inside the namespace — so the child OWNS
-# every pty that uid holds and mode crw--w---- lets it write to them. Review wrote
-# escape sequences onto the operator's other terminals from inside the sandbox. Same
-# shared-writable-outside-the-workspace class as /dev/shm, one node over.
-mount -t devpts devpts "$newroot/dev/pts" -o newinstance,ptmxmode=0666,mode=0620
-mount --bind "$newroot/dev/pts/ptmx" "$newroot/dev/ptmx"
+build_minimal_dev /dev "$newroot/dev"
 mount -t proc proc "$newroot/proc"
-# ALLOW-LIST BEFORE THE WORKSPACE BIND. Ordering is the security property here, not style:
-# `mkdir`/`: >` on "$newroot$extra" run on the real filesystem (they must, the target has
-# to exist before the bind), and they FOLLOW SYMLINKS. With the workspace already bound
-# into the new root, a symlink the agent planted in the workspace on an earlier unconfined
-# call became a live path component and the create escaped — review demonstrated a host
-# file truncated to zero bytes with `exit=0`, using no `..` at all. Run before the bind and
-# every component of "$newroot$extra" is either fresh tmpfs or a read-only system bind, so
-# there is nothing attacker-writable to point elsewhere.
+# STAGE, do not place. Every allow-list target used to be created by concatenating
+# "$newroot" with the operator's requested path and running mkdir/`: >` on the result —
+# on the real filesystem, before pivot_root, so any symlink the concatenated path passed
+# through (planted in the workspace on an earlier unconfined call, or already present
+# inside a read-only system bind) resolved against the REAL root and escaped. Staging
+# binds the real SOURCE — which is supposed to name a real host path, that is what
+# allow-list means — into a location built from nothing but a counter, never from
+# "$extra", so there is no attacker-influenced path component for a symlink to hide in.
+# The requested target is created for real in `relocate_staged_mounts`, after pivot_root.
+mkdir -p "$newroot/.allow-stage"
+manifest="$newroot/.allow-stage/.manifest"
+i=0
 for extra in "$@"; do
     # Rejections match `validate_allowed_mount` exactly, so the status and the sandbox
     # cannot disagree about which entries were honoured. Empty is refused rather than
@@ -241,13 +379,9 @@ for extra in "$@"; do
         /*) ;;
         *) echo "chela: allow-list mount rejected, not absolute: $extra" >&2; exit 1 ;;
     esac
-    if [ -d "$extra" ]; then
-        mkdir -p "$newroot$extra"
-    else
-        mkdir -p "$newroot${extra%/*}"
-        : > "$newroot$extra"
-    fi
-    mount --rbind "$extra" "$newroot$extra"
+    stage_allowed_mount "$newroot/.allow-stage/$i" "$extra"
+    printf '%s:%s\n' "$i" "$extra" >> "$manifest"
+    i=$((i + 1))
 done
 mkdir -p "$newroot$workspace"
 mount --bind "$workspace" "$newroot$workspace"
@@ -255,6 +389,14 @@ mkdir -p "$newroot/.oldroot"
 cd "$newroot"
 pivot_root . .oldroot
 umount -l /.oldroot
+# Past this line "/" the KERNEL resolves against is the new root — pivot_root changed
+# that, it is not a convention this script upholds. Relocating the allow-list mounts to
+# their real requested path now, rather than before, is the whole structural fix: any
+# symlink the target path passes through — in the workspace, or inside a read-only
+# system bind — is followed against THIS root, and whatever it names either exists here
+# or does not; either way nothing outside this tree is reachable to create or bind onto.
+relocate_staged_mounts "/.allow-stage/.manifest"
+rm -rf /.allow-stage
 cd "$workspace"
 # Re-exec through a NESTED user+mount namespace. The child runs as mapped root with
 # CAP_SYS_ADMIN over its own mount namespace, so without this it can simply undo the work
@@ -321,7 +463,8 @@ exec unshare --user --map-root-user --mount sh -lc "$program"
 fn confinement_prelude() -> String {
     format!(
         "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\nprogram=\"$3\"\nshift 3\n\
-         {RECURSIVE_RO_HELPER}\n{CONFINEMENT_PRELUDE_BODY}"
+         {RECURSIVE_RO_HELPER}\n{MINIMAL_DEV_HELPER}\n{ALLOWLIST_RELOCATE_HELPER}\n\
+         {CONFINEMENT_PRELUDE_BODY}"
     )
 }
 
@@ -587,27 +730,44 @@ fn resolve_filesystem_confinement(
     if let Some(reason) = confinement_unsupported_reason() {
         return (false, Some(reason.to_string()));
     }
-    // NOT `true`, by ruling, even where the host can confine and the prelude would run.
-    //
-    // Item 2 of chela#31 is "a control that reports itself active while enforcing nothing".
-    // The confinement here is real and hardened, but review found two open escape FAMILIES
-    // in it — names resolved before `pivot_root` that the agent can redirect, and
-    // host-shared writable objects the `/dev` rbind carries in — and six closed members do
-    // not close a family. Reporting `filesystem_active: true` on that would re-ship item 2's
-    // exact defect in a better disguise, with four rounds of evidence that we knew.
-    //
-    // So the claim is withheld and the code stays. `restricts_filesystem()` still reads the
-    // built argv, so the day chela#75 closes both families this becomes a one-line change,
-    // with the coupling test already in place to keep it honest.
-    (
-        false,
-        Some(
-            "filesystem confinement is built but NOT reported active: two escape families are \
-             open (see chela#75). The command still runs inside the mount namespace; do not \
-             treat it as a filesystem boundary."
-                .to_string(),
-        ),
-    )
+    // NARROWED, not full: chela#75's own review found that `stage_allowed_mount` still
+    // resolves an allow-list entry's SOURCE with `mount --rbind "$extra" "$stage"`,
+    // pre-`pivot_root`, against the real root — so a symlink at (or through) an
+    // allow-listed path is followed as the mount SOURCE, exposing whatever it points to,
+    // read-write. Demonstrated: an `allowed_mounts` entry pointing at a workspace-planted
+    // symlink let a confined command both `cat` an arbitrary host file's contents and
+    // truncate it, `exit 0`. The chela#75 fix (staging + post-pivot relocation) closes
+    // the TARGET side of family A — the create/bind that used to run on the real
+    // filesystem now runs only after pivot_root — but never touched the SOURCE side,
+    // which was never routed through staging's target-safety at all. `WorkspaceOnly`
+    // mode never reaches this code (`build_linux_sandbox_command` binds no allow-list
+    // mounts outside `AllowList` mode), so its claim is unaffected; `AllowList` mode's
+    // claim is withheld until source resolution is made symlink-safe. Filed as chela#100
+    // rather than fixed here as a fifth "narrow claim ships" round, per this file's own
+    // ruling from chela#31.
+    if request.filesystem_mode == FilesystemIsolationMode::AllowList {
+        return (
+            false,
+            Some(
+                "filesystem confinement in allow-list mode is not reported active: the \
+                 allow-list SOURCE is still resolved against the real root before \
+                 pivot_root, so a symlink at an allowed path can expose an arbitrary host \
+                 file read and write (chela#100). workspace-only mode is unaffected."
+                    .to_string(),
+            ),
+        );
+    }
+    // `true` for workspace-only mode, now that chela#75 closed both escape families
+    // structurally rather than patching their known members: `build_minimal_dev` replaces
+    // the `/dev` rbind with an explicit node list (family B), and
+    // `stage_allowed_mount`/`relocate_staged_mounts` resolve every allow-list TARGET
+    // against the new root, never the real one, by creating it only after `pivot_root`
+    // (family A) — moot here since workspace-only mode binds no allow-list mounts at all.
+    // `restricts_filesystem()` still reads the built argv, so this claim stays pinned to
+    // what actually runs — the day the prelude stops emitting the confinement marker, the
+    // coupling test (`couples_filesystem_active_to_the_built_command`) catches the
+    // mismatch.
+    (true, None)
 }
 
 #[must_use]
@@ -792,7 +952,7 @@ mod tests {
     /// A skip that reports `ok` is invisible under plain `cargo test`, which is how a
     /// broken sandbox stays green. Two defences: the reason is always printed, and setting
     /// `CHELA_REQUIRE_CONFINEMENT` turns a skip into a failure — so a host that is supposed
-    /// to support confinement (this dev box today, CI once verified) proves the tests
+    /// to support confinement (this dev box, and CI as of chela#75) proves the tests
     /// actually ran rather than quietly stepping over them.
     fn skip_unless_confinement_supported(test_name: &str) -> bool {
         let Some(reason) = super::confinement_unsupported_reason() else {
@@ -811,17 +971,18 @@ mod tests {
     ///
     /// The problem this solves is specific. A capability-gated test that skips reports
     /// `ok`, and `cargo test` captures a passing test's stdout, so the loud `SKIPPED` line
-    /// is invisible on a runner. GitHub's `ubuntu-latest` cannot create unprivileged user
-    /// namespaces (`/proc/self/uid_map: Operation not permitted`), so on CI the two
-    /// end-to-end confinement tests skip — and on the first CI run of chela#31 they did
-    /// exactly that, silently, and the job went green.
+    /// is invisible on a runner. On the first CI run of chela#31, `[self-hosted, openclaw]`
+    /// (never GitHub's `ubuntu-latest` — an earlier version of this comment named the
+    /// wrong runner) reported the capability unavailable and the two end-to-end
+    /// confinement tests skipped, silently, and the job went green.
     ///
-    /// `CHELA_REQUIRE_CONFINEMENT=1` (the strict switch used locally) is the right answer
-    /// where the capability exists. Where it does not, forcing red proves nothing, so CI
-    /// sets `CHELA_EXPECT_CONFINEMENT=unavailable` and this test fails the moment reality
-    /// stops matching that — in either direction. A runner that gains user namespaces
-    /// turns this red, and the fix is to switch CI to the strict variable and collect the
-    /// coverage that is currently missing.
+    /// The stated cause was wrong twice over. chela#31 assumed the runner itself lacked
+    /// user namespaces; chela#75 found the real cause was the job's `PATH` missing
+    /// `/usr/sbin`, so the probe's own `pivot_root` call failed with `not found` before it
+    /// ever reached a real capability check — the runner could confine the whole time. CI
+    /// now sets `/usr/sbin` on `PATH` and `CHELA_REQUIRE_CONFINEMENT=1`, per the instruction
+    /// this test itself gives below once a runner gains the capability: a skip is a hard
+    /// failure, not a quiet `ok`.
     #[test]
     fn the_confinement_capability_of_this_host_is_declared() {
         let reason = super::confinement_unsupported_reason();
@@ -1075,19 +1236,23 @@ mod tests {
         );
     }
 
-    /// The status must NOT claim confinement while chela#75's two escape families are open,
-    /// even on a host that can confine and would run the prelude.
+    /// **Workspace-only** mode may claim confinement now that chela#75 closed both escape
+    /// families for it, on a host that can confine and would run the prelude. Allow-list
+    /// mode is deliberately NOT covered here — see
+    /// `filesystem_active_is_withheld_for_allow_list_mode` below.
     ///
-    /// This replaces a test that asserted the opposite. It is the ruling on chela#31 item 2
-    /// taken to its conclusion: six closed escape members do not close two families, and a
-    /// control that reports itself active while escapable is the exact defect item 2 names.
-    /// Under-claiming is safe here; over-claiming is the bug being fixed.
+    /// This replaces `filesystem_active_is_never_claimed_while_the_escape_families_are_open`,
+    /// which pinned the withholding ruling from chela#31. That ruling was conditional on the
+    /// families staying open — "the day chela#75 closes both families this becomes a
+    /// one-line change" (chela#31's own PATCHES.md entry) — and this is that change, for the
+    /// mode where it actually holds.
     ///
-    /// Perturbation that must turn this red: return `(true, None)` from the final arm of
+    /// Perturbation that must turn this red: reintroduce the withholding arm, i.e. return
+    /// `(false, Some(...))` unconditionally from the final arm of
     /// `resolve_filesystem_confinement`.
     #[test]
-    fn filesystem_active_is_never_claimed_while_the_escape_families_are_open() {
-        if skip_unless_confinement_supported("filesystem_active_is_never_claimed") {
+    fn filesystem_active_is_claimed_once_the_escape_families_are_closed() {
+        if skip_unless_confinement_supported("filesystem_active_is_claimed_once_closed") {
             return;
         }
         let request = SandboxConfig::default().resolve_request(
@@ -1101,13 +1266,57 @@ mod tests {
         let (active, reason) = super::resolve_filesystem_confinement(&request, true);
 
         assert!(
+            active,
+            "confinement was not reported active on a host that can confine, with both \
+             escape families closed: {reason:?}"
+        );
+        assert!(
+            reason.is_none(),
+            "an active claim with no enforcement gap must not also carry a fallback reason: \
+             {reason:?}"
+        );
+    }
+
+    /// **Allow-list mode's claim stays withheld**, even on a host that can confine, because
+    /// `stage_allowed_mount` resolves an allow-list entry's SOURCE with
+    /// `mount --rbind "$extra" "$stage"` before `pivot_root` — against the real root — so a
+    /// symlink at an allowed path is followed as the mount source and exposes whatever it
+    /// points to, read and write. chela#75's fix closed the TARGET side (creation deferred
+    /// past `pivot_root`) but never touched source resolution. Demonstrated end-to-end
+    /// during review: an `allowed_mounts` entry pointing at a workspace-planted symlink let
+    /// a confined command `cat` an arbitrary host file and then truncate it, `exit 0`, with
+    /// `filesystem_active: true` claimed for the run. `WorkspaceOnly` mode never reaches
+    /// this arm (`build_linux_sandbox_command` only binds allow-list mounts in `AllowList`
+    /// mode), so its claim is unaffected — this test pins that the withholding is scoped to
+    /// the mode that actually needs it, not a blanket regression back to chela#31's ruling.
+    ///
+    /// Perturbation that must turn this red: delete the `FilesystemIsolationMode::AllowList`
+    /// arm from `resolve_filesystem_confinement`, falling through to the unconditional
+    /// `(true, None)`.
+    #[test]
+    fn filesystem_active_is_withheld_for_allow_list_mode() {
+        if skip_unless_confinement_supported("filesystem_active_is_withheld_for_allow_list_mode") {
+            return;
+        }
+        let request = SandboxConfig::default().resolve_request(
+            Some(true),
+            Some(true),
+            None,
+            Some(FilesystemIsolationMode::AllowList),
+            Some(vec!["/tmp".to_string()]),
+        );
+
+        let (active, reason) = super::resolve_filesystem_confinement(&request, true);
+
+        assert!(
             !active,
-            "confinement was reported active with two escape families open (chela#75)"
+            "allow-list mode's filesystem confinement was reported active, but the \
+             allow-list SOURCE resolution is not yet symlink-safe"
         );
         let reason = reason.expect("withholding the claim must be explained, not silent");
         assert!(
-            reason.contains("chela#75"),
-            "the reason must point at the issue that would close it: {reason}"
+            reason.contains("SOURCE"),
+            "the reason must name what remains open: {reason}"
         );
     }
 
@@ -1267,12 +1476,359 @@ mod tests {
         let _ = std::fs::remove_file(&victim);
         let _ = std::fs::remove_dir_all(&workspace);
 
+        // The child must prove it ran — chela#75's own review caught this exact gap in
+        // `relocate_staged_mounts`: a `mount --move` post-pivot exited non-zero on a
+        // read-only `/etc/mtab` symlink, `set -e` aborted the whole script before the
+        // command ever executed, and this test still passed, because an aborted script
+        // also leaves the victim untouched. "The command failed" and "the command was
+        // confined" are not the same fact; only checking the first proves nothing, which
+        // is the same lesson `confined_child_cannot_read_outside_the_workspace` was
+        // rewritten for in chela#31 round 1.
+        assert!(
+            output.status.success(),
+            "the confined command did not run, so this proves nothing — stderr {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             survived,
             b"credential-must-survive",
             "a symlink in the workspace let an allow-list mount reach outside the sandbox \
              — stderr {:?}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// **Falsifier A, chela#75 — family, not instance.** The previous two tests plant a
+    /// symlink *inside the workspace*, which the round-2 ordering fix (allow-list before
+    /// the workspace bind) already defeats by making sure nothing under the workspace is a
+    /// path component yet. This drives the exact same class through a DIFFERENT directory
+    /// that is "already bound" at allow-list-processing time: not the workspace, but an
+    /// *earlier allow-list entry in the same request*. `allowed_mounts` binds entries in
+    /// order, so by the time the second entry is processed, the first entry's directory is
+    /// already present under the new root — exactly the shape PATCHES.md's residual names
+    /// for a real system directory ("an ABSOLUTE symlink inside the read-only system binds
+    /// still resolves against the real root"), reachable here through the public API
+    /// without needing to plant anything inside a real `/etc`.
+    ///
+    /// Perturbation that must turn this red: revert to creating the allow-list target by
+    /// concatenating `$newroot` with the requested path and running `mkdir`/`: >` on the
+    /// result before `pivot_root` (i.e. drop `stage_allowed_mount` / `relocate_staged_mounts`
+    /// and restore the pre-chela#75 loop body).
+    #[test]
+    fn a_symlink_reached_through_an_earlier_allowed_mount_cannot_escape_the_new_root() {
+        if skip_unless_confinement_supported(
+            "a_symlink_reached_through_an_earlier_allowed_mount_cannot_escape_the_new_root",
+        ) {
+            return;
+        }
+
+        let unique = format!("{}-chained", std::process::id());
+        let workspace = std::env::temp_dir().join(format!("chela-confine-test-{unique}"));
+        std::fs::create_dir_all(workspace.join(".sandbox-root")).expect("workspace");
+
+        // A directory unrelated to the workspace, exposed as the FIRST allow-list entry.
+        let elsewhere = std::env::temp_dir().join(format!("chela-elsewhere-{unique}"));
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        std::fs::create_dir_all(&elsewhere).expect("scratch");
+        let victim = std::env::temp_dir().join(format!("chela-elsewhere-victim-{unique}"));
+        std::fs::write(&victim, b"credential-must-survive").expect("victim");
+        // The symlink lives INSIDE that directory, so by the time the SECOND allow-list
+        // entry (this symlink's own path) is processed, the pre-chela#75 prelude has
+        // already bound `elsewhere` into the new root — the symlink is no longer
+        // "somewhere unmapped", it is a live path component, just as a real `/etc` entry
+        // would be.
+        let redirect = elsewhere.join("pwn");
+        std::os::unix::fs::symlink(&victim, &redirect).expect("symlink");
+
+        let mut status = status_with_filesystem_active(true);
+        status.filesystem_mode = FilesystemIsolationMode::AllowList;
+        status.allowed_mounts = vec![
+            elsewhere.display().to_string(),
+            redirect.display().to_string(),
+        ];
+
+        let launcher =
+            build_linux_sandbox_command("printf ran", &workspace, &status).expect("launcher");
+        let output = std::process::Command::new(&launcher.program)
+            .args(&launcher.args)
+            .output()
+            .expect("child should run");
+
+        let survived = std::fs::read(&victim).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        let _ = std::fs::remove_file(&victim);
+        let _ = std::fs::remove_dir_all(&workspace);
+
+        assert!(
+            output.status.success(),
+            "the confined command did not run, so this proves nothing — stderr {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            survived,
+            b"credential-must-survive",
+            "a symlink reached through an earlier allow-list entry let a later one escape \
+             and truncate a file outside the sandbox — stderr {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// **Regression, chela#75 review round 1.** A top-level absolute target (e.g.
+    /// `/vmlinuz`, a real path with nothing between the leading `/` and the file name) has
+    /// no `/` left after `relocate_staged_mounts` strips the shortest `/*` suffix —
+    /// `"${target%/*}"` is empty, and `mkdir -p ""` used to fail, aborting the whole script
+    /// under `set -euf` before the confined command ever ran. Drives `relocate_staged_mounts`
+    /// standalone (like `an_allowed_mount_target_reached_through_a_symlink_...` did for
+    /// `stage_allowed_mount`) with a manifest target that has no directory component, since
+    /// reaching this through the full launcher would need a real file at the host's actual
+    /// filesystem root.
+    ///
+    /// Perturbation that must turn this red: drop the `${parent:-/}` fallback, restoring
+    /// `mkdir -p "${target%/*}"`.
+    #[test]
+    fn relocate_staged_mounts_handles_a_root_level_target_without_aborting() {
+        if skip_unless_confinement_supported(
+            "relocate_staged_mounts_handles_a_root_level_target_without_aborting",
+        ) {
+            return;
+        }
+
+        let unique = format!("{}-toplevel", std::process::id());
+        let source = std::env::temp_dir().join(format!("chela-toplevel-src-{unique}"));
+        std::fs::write(&source, b"toplevel-content").expect("source");
+        let newroot = std::env::temp_dir().join(format!("chela-toplevel-root-{unique}"));
+        let _ = std::fs::remove_dir_all(&newroot);
+        std::fs::create_dir_all(&newroot).expect("scratch newroot");
+
+        let script = format!(
+            "{helper}\n\
+             set -eu\n\
+             newroot=\"$1\"; source=\"$2\"\n\
+             mount --make-rprivate /\n\
+             newroot=$(cd \"$newroot\" && pwd -P)\n\
+             mount -t tmpfs tmpfs \"$newroot\"\n\
+             for dir in /bin /sbin /usr /lib /lib64; do [ -e \"$dir\" ] || continue; \
+             mkdir -p \"$newroot$dir\"; mount --rbind \"$dir\" \"$newroot$dir\"; done\n\
+             mkdir -p \"$newroot/proc\"\n\
+             mount -t proc proc \"$newroot/proc\"\n\
+             mkdir -p \"$newroot/.allow-stage\"\n\
+             stage_allowed_mount \"$newroot/.allow-stage/0\" \"$source\"\n\
+             printf '0:/chela-toplevel-marker\\n' > \"$newroot/.allow-stage/.manifest\"\n\
+             mkdir -p \"$newroot/.oldroot\"\n\
+             cd \"$newroot\"\n\
+             pivot_root . .oldroot\n\
+             umount -l /.oldroot\n\
+             relocate_staged_mounts /.allow-stage/.manifest\n\
+             cat /chela-toplevel-marker\n",
+            helper = super::ALLOWLIST_RELOCATE_HELPER
+        );
+        let output = std::process::Command::new("unshare")
+            .args(super::namespace_flags(false))
+            .args([
+                "sh",
+                "-c",
+                &script,
+                "chela-toplevel-relocate",
+                &newroot.display().to_string(),
+                &source.display().to_string(),
+            ])
+            .output()
+            .expect("probe should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_dir_all(&newroot);
+
+        assert!(
+            output.status.success(),
+            "relocate_staged_mounts aborted on a root-level target instead of relocating \
+             it — stdout {stdout:?}, stderr {stderr:?}"
+        );
+        assert_eq!(
+            stdout, "toplevel-content",
+            "the root-level target was not correctly relocated: stdout {stdout:?}, stderr \
+             {stderr:?}"
+        );
+    }
+
+    /// **Regression, chela#75 review round 1.** Staging captures an allow-listed
+    /// DIRECTORY with `mount --rbind` (recursive), so a submount inside it — the same
+    /// shape a container gives `/etc/resolv.conf` — comes along. The first version of
+    /// `relocate_staged_mounts` moved the staged content to its final path with a plain,
+    /// non-recursive `mount --bind`, which silently dropped that submount: the confined
+    /// view showed the pre-submount directory instead, with nothing in `fallback_reason`
+    /// to say so.
+    ///
+    /// Perturbation that must turn this red: change `relocate_staged_mounts`'s final
+    /// `mount --rbind "$stage" "$target"` back to `mount --bind "$stage" "$target"`.
+    #[test]
+    fn an_allowed_directorys_submount_survives_relocation() {
+        if skip_unless_confinement_supported("an_allowed_directorys_submount_survives_relocation") {
+            return;
+        }
+
+        let unique = format!("{}-submount", std::process::id());
+        let outer = std::env::temp_dir().join(format!("chela-submount-outer-{unique}"));
+        let _ = std::fs::remove_dir_all(&outer);
+        std::fs::create_dir_all(outer.join("sub")).expect("outer/sub");
+        std::fs::write(outer.join("sub/marker"), b"OUTER").expect("outer marker");
+        let inner = std::env::temp_dir().join(format!("chela-submount-inner-{unique}"));
+        let _ = std::fs::remove_dir_all(&inner);
+        std::fs::create_dir_all(&inner).expect("inner");
+        std::fs::write(inner.join("marker"), b"INNER").expect("inner marker");
+
+        let newroot = std::env::temp_dir().join(format!("chela-submount-root-{unique}"));
+        let _ = std::fs::remove_dir_all(&newroot);
+        std::fs::create_dir_all(&newroot).expect("scratch newroot");
+
+        // Named `want_target`, not `target`: `relocate_staged_mounts` itself binds a
+        // (function-scope-free, POSIX sh has none) variable literally named `target` via
+        // `IFS=: read -r idx target` — reusing that name here silently clobbers it.
+        let want_target = "/chela-submount-target";
+        let script = format!(
+            "{helper}\n\
+             set -eu\n\
+             newroot=\"$1\"; outer=\"$2\"; inner=\"$3\"; want_target=\"$4\"\n\
+             mount --make-rprivate /\n\
+             newroot=$(cd \"$newroot\" && pwd -P)\n\
+             mount -t tmpfs tmpfs \"$newroot\"\n\
+             for dir in /bin /sbin /usr /lib /lib64; do [ -e \"$dir\" ] || continue; \
+             mkdir -p \"$newroot$dir\"; mount --rbind \"$dir\" \"$newroot$dir\"; done\n\
+             mkdir -p \"$newroot/proc\"\n\
+             mount -t proc proc \"$newroot/proc\"\n\
+             # Recreate the container shape: a real submount underneath the directory\n\
+             # that is about to be allow-listed.\n\
+             mount --bind \"$inner\" \"$outer/sub\"\n\
+             mkdir -p \"$newroot/.allow-stage\"\n\
+             stage_allowed_mount \"$newroot/.allow-stage/0\" \"$outer\"\n\
+             printf '0:%s\\n' \"$want_target\" > \"$newroot/.allow-stage/.manifest\"\n\
+             mkdir -p \"$newroot/.oldroot\"\n\
+             cd \"$newroot\"\n\
+             pivot_root . .oldroot\n\
+             umount -l /.oldroot\n\
+             relocate_staged_mounts /.allow-stage/.manifest\n\
+             cat \"$want_target/sub/marker\"\n",
+            helper = super::ALLOWLIST_RELOCATE_HELPER
+        );
+        let output = std::process::Command::new("unshare")
+            .args(super::namespace_flags(false))
+            .args([
+                "sh",
+                "-c",
+                &script,
+                "chela-submount-relocate",
+                &newroot.display().to_string(),
+                &outer.display().to_string(),
+                &inner.display().to_string(),
+                want_target,
+            ])
+            .output()
+            .expect("probe should run");
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&outer);
+        let _ = std::fs::remove_dir_all(&inner);
+        let _ = std::fs::remove_dir_all(&newroot);
+
+        assert!(
+            output.status.success(),
+            "the probe did not run to completion — stdout {stdout:?}, stderr {stderr:?}"
+        );
+        assert_eq!(
+            stdout, "INNER",
+            "the submount was dropped at relocation — the sandbox saw the pre-submount \
+             directory instead of the submounted one: stdout {stdout:?}, stderr {stderr:?}"
+        );
+    }
+
+    /// **Falsifier B, chela#75 — family, not instance.** Drives [`super::MINIMAL_DEV_HELPER`]
+    /// standalone against a fabricated stand-in for `/dev`: the six explicit nodes chela
+    /// expects, plus one more file that represents ANY object an rbind would carry in that
+    /// the allow-list does not name — a vendor device, a socket, tomorrow's new `/dev` entry.
+    /// The claim is that nothing outside the explicit list crosses, not that this one
+    /// particular name is blocked; `/dev/pts`'s host ptys (round 4) and `/dev/mqueue`
+    /// (round 3) were each a *different* name from the same open family.
+    ///
+    /// Perturbation that must turn this red: replace `build_minimal_dev`'s body with
+    /// `mount --rbind "$devsrc" "$devtgt"`, the pre-chela#75 shape.
+    #[test]
+    fn minimal_dev_excludes_objects_outside_the_explicit_node_list() {
+        if skip_unless_confinement_supported(
+            "minimal_dev_excludes_objects_outside_the_explicit_node_list",
+        ) {
+            return;
+        }
+
+        let unique = format!("{}-dev", std::process::id());
+        let devsrc = std::env::temp_dir().join(format!("chela-dev-src-{unique}"));
+        let _ = std::fs::remove_dir_all(&devsrc);
+        std::fs::create_dir_all(&devsrc).expect("scratch devsrc");
+        for node in ["null", "zero", "full", "random"] {
+            std::fs::write(devsrc.join(node), b"").expect("stand-in node");
+        }
+        // "urandom" is deliberately absent, matching a host where it does not exist — the
+        // helper must not fail just because one node is missing, and must not invent it.
+        std::fs::write(devsrc.join("not-on-the-list"), b"host-shared").expect("stand-in extra");
+        // "tty" is present in devsrc (unlike urandom above) to prove it is excluded by
+        // DESIGN, not merely because a test host happens to lack it — an early version of
+        // this list bound it, and it would let a confined child write to the harness's own
+        // controlling terminal (chela#75 review round 1).
+        std::fs::write(devsrc.join("tty"), b"controlling-terminal").expect("stand-in tty");
+
+        let devtgt = std::env::temp_dir().join(format!("chela-dev-tgt-{unique}"));
+        let _ = std::fs::remove_dir_all(&devtgt);
+        std::fs::create_dir_all(&devtgt).expect("scratch devtgt");
+
+        let script = format!(
+            "{helper}\nset -eu\nmount --make-rprivate /\nbuild_minimal_dev \"$1\" \"$2\"\nls \"$2\"\n",
+            helper = super::MINIMAL_DEV_HELPER
+        );
+        let output = std::process::Command::new("unshare")
+            .args(super::namespace_flags(false))
+            .args([
+                "sh",
+                "-c",
+                &script,
+                "chela-minimal-dev",
+                &devsrc.display().to_string(),
+                &devtgt.display().to_string(),
+            ])
+            .output()
+            .expect("probe should run");
+
+        let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&devsrc);
+        let _ = std::fs::remove_dir_all(&devtgt);
+
+        assert!(
+            output.status.success(),
+            "build_minimal_dev failed: {stderr}"
+        );
+        for node in [
+            "null", "zero", "full", "random", "shm", "mqueue", "pts", "ptmx",
+        ] {
+            assert!(
+                listing.lines().any(|line| line == node),
+                "expected /dev/{node} to be present in the minimal dev: {listing:?}"
+            );
+        }
+        assert!(
+            !listing.lines().any(|line| line == "urandom"),
+            "a node absent from the source /dev must not appear in the minimal dev either: \
+             {listing:?}"
+        );
+        assert!(
+            !listing.lines().any(|line| line == "not-on-the-list"),
+            "an object outside the explicit node list crossed into the sandbox's /dev: \
+             {listing:?}"
+        );
+        assert!(
+            !listing.lines().any(|line| line == "tty"),
+            "/dev/tty crossed into the sandbox even though it is present on the host — a \
+             confined child could write to the harness's controlling terminal: {listing:?}"
         );
     }
 

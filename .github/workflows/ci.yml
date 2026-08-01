@@ -15,7 +15,14 @@ permissions:
 # safe. Any new `run:` step must follow this rule — see ci/test-bench-separation.sh for
 # the regression test.
 env:
-  PATH: /home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+  # `/usr/sbin` carries `pivot_root` (chela#75). Its absence here, not any capability the
+  # runner lacks, was why the confinement probe reported unavailable: the probe script
+  # (`sandbox.rs`) shells out to `pivot_root` by name, found nothing on this PATH, and
+  # exited 127 before ever reaching a real capability check. Verified by hand with
+  # `env -i PATH=<this PATH> unshare --user --map-root-user --mount ... pivot_root` — exit
+  # 127, `pivot_root: not found` — versus exit 0 with `/usr/sbin` appended. The runner
+  # itself has always been able to confine (`kernel.unprivileged_userns_clone=1`).
+  PATH: /home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
 
 jobs:
   check:
@@ -73,23 +80,19 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets
       - name: cargo test
-        # MEASURED, not assumed: this runner CANNOT create unprivileged user namespaces —
-        # `unshare: write failed /proc/self/uid_map: Operation not permitted`, seen on
-        # ubuntu-latest in run 30515295123. So the filesystem-confinement tests (chela#31
-        # item 1) cannot execute here, and a skipping test reports `ok` with its stdout
-        # captured. On the first CI run of that work they skipped and the job went green.
-        #
-        # `CHELA_REQUIRE_CONFINEMENT=1` would turn the skip into a failure — correct
-        # locally, where the capability exists, but here it would just paint CI red forever
-        # and prove nothing. So CI instead pins the capability it HAS: if this runner ever
-        # gains user namespaces, `the_confinement_capability_of_this_host_is_declared`
-        # fails and says to switch this variable to CHELA_REQUIRE_CONFINEMENT=1 and take
-        # the real coverage. The one thing it will not do is report nothing.
-        #
-        # Until then CI does not prove item 1 works. That is stated in PATCHES.md, and the
-        # evidence for it is the local run recorded in the PR body.
+        # This runner (`[self-hosted, openclaw]`, not GitHub's `ubuntu-latest` — that was
+        # never what `runs-on:` above named) CAN create unprivileged user namespaces
+        # (`kernel.unprivileged_userns_clone=1`). `CHELA_EXPECT_CONFINEMENT: unavailable`
+        # was passing here for the wrong reason: the job PATH carried neither `/sbin` nor
+        # `/usr/sbin`, so the probe's `pivot_root` call failed with `not found` (exit 127)
+        # before it ever reached a real capability check, and the two end-to-end
+        # confinement tests were silently skipping — see PATCHES.md (chela#75) for the
+        # reproduction. `/usr/sbin` is now on `PATH` above, and this switches to the strict
+        # variable per the instruction `the_confinement_capability_of_this_host_is_declared`
+        # itself gives once a runner gains the capability: a skip is now a hard failure, and
+        # CI runs the confinement tests to completion instead of stepping over them.
         env:
-          CHELA_EXPECT_CONFINEMENT: unavailable
+          CHELA_REQUIRE_CONFINEMENT: "1"
         run: cargo test --workspace
       - name: LOC gate
         run: scripts/loc-gate.sh

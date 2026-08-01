@@ -1157,27 +1157,85 @@ mod tests {
     /// perturbation named in the doc comment above it. The `reap_failed` assertion below is
     /// what closes it, and it exists because the perturbation was actually run rather than
     /// reasoned about.
+    ///
+    /// **Confined and unconfined runs take different arms for the same command (chela#75).**
+    /// `input`'s default request (`WorkspaceOnly`, sandbox enabled) never actually ran
+    /// confined before chela#75 made `filesystem_active` true for it — until then this test
+    /// only ever exercised the unconfined shape. `unshare --fork` (`namespace_flags`,
+    /// `sandbox.rs`) forks a wrapper process that waits for the confined child and forwards
+    /// its exit status; the wrapper inherits its own copy of the harness's stdout/stderr
+    /// pipes across that fork and never closes them. So no matter what the CHILD does with
+    /// ITS copies — redirect to `/dev/null`, close outright — the harness cannot see EOF
+    /// until the WRAPPER exits too, which only happens at the deadline kill: the capture
+    /// loop's own deadline arm fires, not the reap arm. Silently keying the assertion off
+    /// whatever mode the host happens to run (this runner always confines) would drop the
+    /// reap arm from coverage entirely — the exact class of defect this file's discipline
+    /// note exists to catch — so both modes run explicitly, one iteration each, rather than
+    /// once per command with confinement left to chance.
     #[test]
     fn a_child_that_closes_its_own_pipes_cannot_disarm_the_timeout() {
-        for (command, label, closes_pipes) in [
-            ("sleep 20", "pipes left open", false),
+        for (command, label, closes_pipes, confine) in [
+            ("sleep 20", "pipes left open, confined", false, true),
+            ("sleep 20", "pipes left open, unconfined", false, false),
             (
                 "exec 1>/dev/null 2>/dev/null; sleep 20",
-                "pipes redirected to /dev/null",
+                "pipes redirected to /dev/null, confined",
+                true,
+                true,
+            ),
+            (
+                "exec 1>/dev/null 2>/dev/null; sleep 20",
+                "pipes redirected to /dev/null, unconfined",
+                true,
+                false,
+            ),
+            (
+                "exec 1>&- 2>&-; sleep infinity",
+                "pipes closed outright, confined",
+                true,
                 true,
             ),
             (
                 "exec 1>&- 2>&-; sleep infinity",
-                "pipes closed outright, child never exits",
+                "pipes closed outright, unconfined",
                 true,
+                false,
             ),
         ] {
+            // Same skip discipline as sandbox.rs's own confinement tests: a `confine: true`
+            // row is meaningless coverage-wise on a host that cannot confine, and silently
+            // running it unconfined anyway would hide that this iteration proved nothing.
+            if confine && crate::sandbox::confinement_unsupported_reason().is_some() {
+                assert!(
+                    std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_none(),
+                    "CHELA_REQUIRE_CONFINEMENT is set, so [{label}] may not skip"
+                );
+                println!("SKIPPED [{label}]: host cannot confine");
+                continue;
+            }
+
             let mut request = input(command);
             request.timeout = Some(1_000);
+            if !confine {
+                request.dangerously_disable_sandbox = Some(true);
+            }
 
             let started = std::time::Instant::now();
             let output = execute_bash_within(request, std::time::Duration::from_secs(30));
             let elapsed = started.elapsed();
+
+            // The mode this row asked for must be the mode that ran, or every assertion
+            // below is checking the wrong row's expectation.
+            let actually_confined = output
+                .sandbox_status
+                .as_ref()
+                .is_some_and(|status| status.filesystem_active);
+            assert_eq!(
+                actually_confined, confine,
+                "[{label}] ran with filesystem_active={actually_confined}, not the mode this \
+                 row requested — sandbox_status: {:?}",
+                output.sandbox_status
+            );
 
             assert!(
                 elapsed < std::time::Duration::from_secs(10),
@@ -1212,12 +1270,15 @@ mod tests {
             );
             // Proves WHICH path ran. Without this the two new cases could pass by accident
             // through the capture loop's deadline arm — the arm they are specifically not
-            // supposed to reach — and the test would say nothing about the reap.
+            // supposed to reach — and the test would say nothing about the reap. Confined
+            // runs never reach the reap arm regardless of `closes_pipes` — see the doc
+            // comment above.
+            let expect_reap_arm = closes_pipes && !confine;
             assert_eq!(
                 output
                     .stderr
                     .contains("still running when the deadline expired"),
-                closes_pipes,
+                expect_reap_arm,
                 "[{label}] the run took the wrong arm out of the capture loop: {:?}",
                 output.stderr
             );

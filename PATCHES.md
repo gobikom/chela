@@ -1985,6 +1985,210 @@ and `Incomplete::ReadError`'s production path have no regression tests, because 
 either needs a seam that does not exist yet. They are declared here rather than claimed as
 covered — which is the distinction round 4 was caught on.
 
+## chela#75 — both escape families closed structurally, claim flipped (2026-08-01)
+
+chela#31's ruling withheld `filesystem_active: true` because six closed escapes were not a
+closed family. This closes both families **structurally**, not by patching a seventh
+spelling, and flips the claim.
+
+### Family A — every path resolved against the new root, not the real one
+
+`stage_allowed_mount` (pre-`pivot_root`) binds an allow-list entry's real source into a
+staging path built from nothing but a counter — never from the requested path, so there is
+no attacker-influenced component for a symlink to hide in. `relocate_staged_mounts`
+(post-`pivot_root`) creates the entry's real requested path, and moves the staged mount onto
+it, only after "/" the kernel resolves against is already the new root. Whatever the
+requested path passes through — a workspace symlink, or an absolute symlink already inside
+one of the read-only system binds — is followed against that root or fails; there is no
+outside left to reach. This closes the residual round 3 recorded and every round left open:
+"an absolute symlink inside the read-only system binds still resolves against the real
+root, because `pivot_root` has not happened."
+
+**Falsifier, family not instance:**
+`a_symlink_reached_through_an_earlier_allowed_mount_cannot_escape_the_new_root` plants the
+redirect in a directory that is itself an *earlier allow-list entry in the same request* —
+deliberately not the workspace, which the round-2 ordering fix already covers — so the
+symlink is reached the same way an absolute symlink inside a real system bind would be,
+through the public API, without writing into a real `/etc`. Shown red against the
+pre-chela#75 ordering-only prelude (the victim file came back truncated to `[]`, `left ==
+right` failing on empty bytes), green with the fix, red again on revert.
+
+### Family B — `/dev` built from an explicit node list, never an rbind
+
+`build_minimal_dev` replaces `mount --rbind /dev` with individual bind mounts of `null`,
+`zero`, `full`, `random`, `urandom`, `tty` (skipping any that do not exist), plus the
+already-private `/dev/shm`, `/dev/mqueue` and a private `devpts` instance for `/dev/pts`.
+An object not on this list is simply absent, including one nobody has found yet — closing
+the family the round 2/3/4 fixes closed one member of (`/dev/shm`, `/dev/mqueue`,
+`/dev/pts`) at a time.
+
+**Falsifier, family not instance:**
+`minimal_dev_excludes_objects_outside_the_explicit_node_list` drives `build_minimal_dev`
+standalone against a fabricated stand-in `/dev` containing the six expected nodes plus one
+more, named for nothing real (`not-on-the-list`), representing any object an rbind would
+carry in that the list does not name. Shown red against `mount --rbind "$devsrc" "$devtgt"`
+(the unnamed file crossed straight through, and the shm/mqueue/pts setup this test also
+checks for was simply absent), green with the fix, red again on revert.
+
+### `filesystem_active` flips to `true`
+
+`resolve_filesystem_confinement`'s final arm returns `(true, None)` once the host can
+confine, instead of withholding the claim. `restricts_filesystem()` — the argv-position
+oracle from #74 — is unchanged, so the coupling test
+(`couples_filesystem_active_to_the_built_command`) still pins the claim to what the
+launcher actually built. Regression:
+`filesystem_active_is_claimed_once_the_escape_families_are_closed`, replacing
+`filesystem_active_is_never_claimed_while_the_escape_families_are_open`. Shown red by
+reintroducing the withholding arm.
+
+### A defect this PR's own review found in itself: `mount --move` after `pivot_root`
+
+The first version of `relocate_staged_mounts` used `mount --move "$stage" "$target"`. Past
+`pivot_root`, `/etc` is one of the read-only system binds, and `/etc/mtab` ->
+`../proc/self/mounts` is a **relative** symlink — util-linux's
+mtab-is-a-symlink-to-`/proc/self/mounts` check compares against the absolute form, misses
+the relative one, and `mount` tries to write legacy bookkeeping to a read-only filesystem.
+The mount itself succeeded; the CLI still exited non-zero ("filesystem was mounted, but
+failed to update userspace mount table"), and `set -e` aborted the whole script **before
+the confined command ever ran** — silently, because
+`a_symlinked_allowed_mount_cannot_truncate_a_file_outside_the_sandbox` (round 2's
+regression) checked only that the victim file survived, which is equally true of a script
+that aborted before touching anything and one that ran and was correctly confined. Caught
+by writing the new family-A falsifier and watching it fail for the wrong reason, then
+noticing the older test would have shipped the same silent gap. Fixed by using
+`mount --bind` followed by `umount -l` on the staging mount instead of `--move`, which does
+not go through that mtab codepath, and by adding the missing
+`output.status.success()` assertion to the round-2 regression test itself.
+
+### CI: the PATH gap, not the runner, was hiding the capability (2026-08-01)
+
+Re-verified independently rather than trusted: CI runs on `[self-hosted, openclaw]` — our
+own runner, not GitHub's `ubuntu-latest` the earlier comment named — and the job-level
+`PATH` (`.github/workflows/ci.yml`) is
+`/home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin`, which contains neither `/sbin` nor
+`/usr/sbin`. `pivot_root` lives at `/usr/sbin/pivot_root`. Reproduced by hand:
+
+    env -i PATH=/home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin \
+        unshare --user --map-root-user --mount --ipc --pid --uts --fork sh -c '...pivot_root...'
+    -> sh: pivot_root: not found, exit=127
+
+    env -i PATH=/home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin \
+        unshare --user --map-root-user --mount --ipc --pid --uts --fork sh -c '...pivot_root...'
+    -> CONFINEMENT-WORKS, exit=0
+
+and the sysctls confirm the host itself has always had the capability
+(`kernel.unprivileged_userns_clone=1`, `user.max_user_namespaces=71781`,
+`kernel.apparmor_restrict_unprivileged_userns=0`). `CHELA_EXPECT_CONFINEMENT=unavailable`
+was passing for the wrong reason: not "this runner lacks user namespaces" (its documented
+rationale) but "`pivot_root` is not on `PATH`", and the two end-to-end confinement tests
+were silently skipping — the exact failure mode
+`the_confinement_capability_of_this_host_is_declared` exists to catch, missed because the
+skip's *cause* was never the one the test checks for.
+
+**Fix:** `/usr/sbin` added to the CI job's `PATH`; the `cargo test` step switched from
+`CHELA_EXPECT_CONFINEMENT=unavailable` to `CHELA_REQUIRE_CONFINEMENT=1`, per the instruction
+`the_confinement_capability_of_this_host_is_declared` itself gives once the runner gains the
+capability. With the PATH fix, `cargo test --workspace` now runs the confinement tests to
+completion in CI rather than skipping them — see the PR body for the run output proving
+they executed. CI now provides the coverage the "CI does not prove item 1" section
+(chela#31) said was local-only.
+
+### A second `bash.rs` test broke the moment real coverage arrived, and stayed broken for a reason worth keeping
+
+Taking the CI PATH fix's coverage immediately broke
+`a_child_that_closes_its_own_pipes_cannot_disarm_the_timeout` in `bash.rs` — a test this PR
+does not otherwise touch. Root-caused before changing anything, per the standing rule that a
+red needs the same scrutiny as a green: `bash.rs`'s own `input()` test helper enables the
+sandbox by default (`WorkspaceOnly`, `dangerously_disable_sandbox: Some(false)`), and until
+this PR `filesystem_active` was unconditionally `false`, so every `bash.rs` test using the
+default helper had — invisibly — always run **unconfined**, CI PATH bug or not. The moment
+`filesystem_active` starts reporting `true` on a host that can confine, this test runs
+confined for the first time, and its "which arm of the capture loop fired" assertion no
+longer holds.
+
+**Why it differs, confirmed with evidence, not guessed:** `unshare --fork`
+(`namespace_flags`, `sandbox.rs`) forks a wrapper process that waits for the confined child
+and forwards its exit status. The wrapper inherits its own copy of the harness's
+stdout/stderr pipes across that fork and never closes them. So when the child redirects or
+closes ITS copies (`exec 1>/dev/null`, `exec 1>&-`), the harness still cannot see EOF until
+the WRAPPER also exits — which only happens at the deadline kill. The capture loop's own
+deadline arm fires every time under confinement, never the reap arm, regardless of what the
+child does with its pipes. Confirmed by printing `output.sandbox_status` in both cases:
+`filesystem_active: true` for both, exactly where the assertion diverged from the test's
+premise.
+
+Two other explanations were ruled out with evidence, not assumed away: the failing case is
+literally `[pipes redirected to /dev/null]`, so the new minimal `/dev` (this PR's own change)
+was the first suspect — ruled out because a bind-mounted `/dev/null` routes to the same
+character device via the same major:minor as the host's, with identical open/read/EOF
+semantics; the divergence is about an EXTRA PROCESS holding a duplicate file descriptor, not
+about which `/dev/null` inode is present. A pre-existing bug was also considered and ruled
+out: the test's other four assertions (elapsed, `interrupted`, `return_code_interpretation`,
+`output_truncated`, "exceeded timeout" in stderr, no reap failure) all still held under
+confinement — only the diagnostic "which arm" assertion, which asserts an implementation
+detail rather than an observable property, diverged.
+
+**The fix, keyed on mode, not weakened.** Silently keying the assertion off whatever mode
+happens to run would have been the same defect as always: this runner always confines, so a
+same-shape fix would drop the reap arm from coverage entirely with nothing to say it had
+happened. Instead each command now runs twice, once forced confined and once forced
+unconfined (`dangerously_disable_sandbox: Some(true)`), with an explicit
+`actually_confined == confine` sanity assertion first — so a host that silently fails to
+confine the "confined" row is caught rather than passing by accident — and the "which arm"
+expectation is `closes_pipes && !confine`. Both arms are proven exercised: the assertion
+would have failed had either arm's expected string been absent, and it did not.
+
+### chela#75 review round 1 — the security agent found a real bypass this PR's own falsifiers missed (2026-08-01)
+
+Multi-agent review (code-reviewer, security-reviewer, silent-failure-hunter,
+pr-test-analyzer) on PR #99 found four defects, one of them a genuine hole in the
+central claim. Every finding below was reproduced by hand before being accepted or
+fixed, per this file's own standard.
+
+| Severity | Defect | Fix |
+|---|---|---|
+| **High (security)** | `stage_allowed_mount`'s SOURCE bind (`mount --rbind "$extra" "$stage"`) still resolves `$extra` against the real root, pre-`pivot_root` — the chela#75 fix closed the TARGET side (creation deferred past `pivot_root`) but never touched the SOURCE. A symlink at (or reached through) an allow-listed path is followed as the mount SOURCE, exposing whatever it points to, read **and write**. Demonstrated: `allowed_mounts = ["<workspace>/pwn"]` where `pwn` is a workspace-planted symlink to a victim file — the confined command `cat`'d the victim's real content and then `printf`'d over it, `exit 0`, with `filesystem_active: true` claimed for the run. This defeats the exact falsifier this PR shipped (`a_symlink_reached_through_an_earlier_allowed_mount_cannot_escape_the_new_root`), which only asserted the victim's *bytes were unchanged* — true of a command that never touched it, not proof the mount was unreachable. | **Narrowed, not fixed**: `resolve_filesystem_confinement` withholds `filesystem_active` specifically for `AllowList` mode (`filesystem_active_is_withheld_for_allow_list_mode`), naming the residual in `fallback_reason`. `WorkspaceOnly` mode is unaffected — it never binds an allow-list mount, so the source-side issue is unreachable there, and its claim (`filesystem_active_is_claimed_once_the_escape_families_are_closed`) stands. Source-side symlink safety (component-wise resolution, e.g. `openat2`/`RESOLVE_NO_SYMLINKS`, or reject-on-canonicalize-mismatch) is real engineering, not a one-line fix, and is filed as chela#100 rather than attempted as a fifth round here. |
+| **High (security)** | Family B's explicit `/dev` node list included `tty`. `/dev/tty` is not a fixed device — it is whichever terminal is the OPENING PROCESS's controlling terminal — and the launcher never calls `setsid` (`Command::process_group(0)` in `bash.rs` only detaches the process GROUP for signal delivery, not the SESSION). A confined child opening `/dev/tty` would connect to the harness's own real controlling terminal, letting it write escape sequences to the operator's terminal — the exact `/dev/pts` class chela#31 round 4 closed, one node over. | `tty` dropped from `MINIMAL_DEV_HELPER`'s node list; chela's `bash` tool talks to its child over pipes, it never needed a controlling terminal. `minimal_dev_excludes_objects_outside_the_explicit_node_list` extended to plant a `tty` stand-in in the fabricated source `/dev` and assert it does NOT cross, proving exclusion by design rather than by the test host happening to lack one. |
+| Medium | `relocate_staged_mounts`'s file-target branch computed the parent directory as `${target%/*}`, which is the empty string for a top-level absolute file target (e.g. `/vmlinuz` — no `/` left after removing the shortest `/*` suffix). `mkdir -p ""` fails, aborting the whole confined script under `set -euf` before the command ever ran. The pre-chela#75 code never hit this because it always prefixed `$newroot` onto the same expression, which is never empty. | `parent="${target%/*}"; mkdir -p "${parent:-/}"`. Regression: `relocate_staged_mounts_handles_a_root_level_target_without_aborting`, driving `relocate_staged_mounts` standalone (a real top-level host file isn't something a test should create). Falsified by reverting to the bare `mkdir -p "${target%/*}"`. |
+| Medium | Staging captured an allow-listed **directory** with `mount --rbind` (recursive), so a submount inside it — the same shape a container gives `/etc/resolv.conf` — came along. `relocate_staged_mounts` moved it to the final path with a plain, non-recursive `mount --bind`, silently dropping the submount: the sandboxed view showed the pre-submount directory instead, with nothing in `fallback_reason` to say so. | `mount --rbind "$stage" "$target"` at relocation too. Regression: `an_allowed_directorys_submount_survives_relocation`, planting a real submount and asserting its content — not the pre-submount content — is what the confined view sees. Falsified by reverting to non-recursive `--bind`. |
+
+**What the reviewers tried and could not break** (recorded because a claim needs a failed
+bypass behind it, not just code reading): the TARGET-side fix — no symlink, absolute or
+relative, reached a real host path when creating an allow-list mount's requested location;
+`/proc/1/root` and `/proc/self/root` both point at the new root post-pivot; `mount --bind` +
+`umount -l` leaves no stale `.allow-stage` reference and no race window; the
+colon-delimited manifest format cannot be forged by a path containing `:`, a newline, or a
+NUL; `build_minimal_dev`'s missing-node skip cannot be used to smuggle in a writable regular
+file masquerading as a device, and `mknod` for both block and char devices is blocked inside
+the user namespace regardless; the tool-input-cannot-widen-the-sandbox regression
+(`a_tool_request_cannot_add_allowed_mounts`) is intact — `allowed_mounts` is operator
+config only, so the source-side finding above is not reachable from a tool call today.
+
+### Still open
+
+- **Allow-list mode's SOURCE-side symlink resolution is unclosed** (round 1, above; tracked as chela#100):
+  `stage_allowed_mount` resolves `$extra` against the real root, pre-`pivot_root`, so a
+  symlink at an allow-listed path is followed as the mount source. `filesystem_active` is
+  withheld for `AllowList` mode specifically until this is fixed (component-wise safe
+  resolution, e.g. `openat2`/`RESOLVE_NO_SYMLINKS`, or reject-on-canonicalize-mismatch).
+  Not reachable from a tool call today (`allowed_mounts` is operator config only), but
+  becomes live the day a config loader wires up `SandboxConfig.allowed_mounts` from a file.
+- Requesting confinement on a host that cannot provide it still runs the command,
+  unconfined; `filesystem_active` is `false` with a `fallback_reason`, but nothing refuses.
+  Unchanged from chela#31, a behaviour-change question raised with the orchestrator there.
+- A workspace that is an ancestor of `$CHELA_HOME` still re-imports the credential store
+  through the workspace bind while the status reports confinement.
+- `BashCommandInput` still accepts fields the advertised tool spec does not list; unrelated
+  to this issue.
+- The `bash` default path (`enabled: false`) is still unconfined; tracked as chela#73.
+- `CONFINEMENT_PROBE_SCRIPT` was not extended to exercise `build_minimal_dev` or
+  `stage_allowed_mount`/`relocate_staged_mounts` (pr-test-analyzer, round 1): a host that
+  passes the cheap tmpfs+`pivot_root`+nested-`unshare` probe but fails at, say,
+  `mount -t devpts ... newinstance` would still record `filesystem_active: true` before any
+  real command runs, with the first actual invocation aborting mid-script instead. Fails
+  closed (the command does not run unconfined), so this is a debuggability gap, not an
+  escape — filed rather than fixed here.
+
 ### The timeout this PR made disarmable — round 5's security re-run (2026-07-30)
 
 `crates/chela-tools/src/bash.rs` is a governed vendored file (`vendor/MANIFEST.md`, MODIFIED),
