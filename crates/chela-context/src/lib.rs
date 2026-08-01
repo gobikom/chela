@@ -21,5 +21,6 @@ pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionError, UNASSIGNED_MESSAGE_ID,
 };
 pub use usage::{
-    format_usd, pricing_for_model, ModelPricing, TokenUsage, UsageCostEstimate, UsageTracker,
+    format_usd, pricing_for_model, ModelPricing, TokenBudget, TokenUsage, UsageCostEstimate,
+    UsageTracker, DEFAULT_CONTEXT_WINDOW,
 };

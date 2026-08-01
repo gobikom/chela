@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
-use chela_context::{ContentBlock, ConversationMessage, Session, TokenUsage, UsageTracker};
+use chela_context::{
+    ContentBlock, ConversationMessage, Session, TokenBudget, TokenUsage, UsageTracker,
+};
 
 use crate::compact::{compact_session, estimate_session_tokens, CompactionConfig};
 use crate::permissions::{PermissionOutcome, PermissionPolicy};
@@ -203,6 +205,32 @@ where
         self
     }
 
+    /// Replace the runtime's usage tracker (and thus its token budget) wholesale.
+    #[must_use]
+    pub fn with_token_budget(mut self, tracker: UsageTracker) -> Self {
+        self.usage_tracker = tracker;
+        self
+    }
+
+    /// Set the context window size on the runtime's existing usage tracker.
+    #[must_use]
+    pub fn with_context_window(mut self, window: u32) -> Self {
+        self.usage_tracker.set_context_window(window);
+        self
+    }
+
+    /// The runtime's current token budget — context occupancy and compaction signal.
+    #[must_use]
+    pub fn budget(&self) -> &dyn TokenBudget {
+        &self.usage_tracker
+    }
+
+    /// M3 hook — real compaction lands in M3; M0 only exposes the decision.
+    #[must_use]
+    pub fn should_compact_by_budget(&self) -> bool {
+        self.usage_tracker.should_compact()
+    }
+
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         self.session
             .push(ConversationMessage::user_text(user_input.into()));
@@ -328,6 +356,9 @@ where
         estimate_session_tokens(&self.session)
     }
 
+    /// The full concrete tracker. Prefer [`Self::budget`] for anything that
+    /// only needs the [`TokenBudget`] contract, so callers stay decoupled
+    /// from `UsageTracker` specifically.
     #[must_use]
     pub fn usage(&self) -> &UsageTracker {
         &self.usage_tracker
@@ -432,7 +463,10 @@ mod tests {
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
     use crate::prompt::{ProjectContext, SystemPromptBuilder};
-    use chela_context::{ContentBlock, ConversationMessage, MessageRole, Session, TokenUsage};
+    use chela_context::{
+        ContentBlock, ConversationMessage, MessageRole, Session, TokenUsage, UsageTracker,
+        DEFAULT_CONTEXT_WINDOW,
+    };
     use std::path::PathBuf;
 
     struct ScriptedApiClient {
@@ -817,5 +851,59 @@ mod tests {
             .run_turn("hi")
             .expect_err("truncated stream is an error");
         assert!(error.to_string().contains("without a message stop"));
+    }
+
+    #[test]
+    fn with_context_window_sets_the_budgets_window_size() {
+        let runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(4_096);
+
+        assert_eq!(runtime.budget().context_window_size(), 4_096);
+    }
+
+    #[test]
+    fn with_token_budget_replaces_the_tracker() {
+        let mut tracker = UsageTracker::new().with_context_window(1_000);
+        tracker.record(TokenUsage {
+            input_tokens: 900,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+
+        let runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_token_budget(tracker);
+
+        assert_eq!(runtime.budget().context_window_size(), 1_000);
+        assert_eq!(runtime.budget().input_tokens_used(), 900);
+        assert!(runtime.should_compact_by_budget());
+    }
+
+    #[test]
+    fn fresh_runtime_inherits_the_default_context_window() {
+        let runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        assert_eq!(
+            runtime.budget().context_window_size(),
+            DEFAULT_CONTEXT_WINDOW
+        );
     }
 }

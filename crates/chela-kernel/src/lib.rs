@@ -31,7 +31,8 @@ pub use prompt::{
 // Re-exported so `chela-tools` / `chela-providers` can depend on the kernel
 // alone for the shared context types.
 pub use chela_context::{
-    ContentBlock, ConversationMessage, MessageRole, Session, SessionError, TokenUsage, UsageTracker,
+    ContentBlock, ConversationMessage, MessageRole, Session, SessionError, TokenBudget, TokenUsage,
+    UsageTracker,
 };
 
 /// Serialises tests that mutate process-wide environment variables.

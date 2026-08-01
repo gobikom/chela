@@ -80,9 +80,9 @@ impl TokenUsage {
     #[must_use]
     pub fn total_tokens(self) -> u32 {
         self.input_tokens
-            + self.output_tokens
-            + self.cache_creation_input_tokens
-            + self.cache_read_input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
+            .saturating_add(self.cache_read_input_tokens)
     }
 
     #[must_use]
@@ -159,11 +159,54 @@ pub fn format_usd(amount: f64) -> String {
     format!("${amount:.4}")
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Fallback context window used when no explicit size is configured (200K,
+/// current default Claude tier — not necessarily the ceiling for every model).
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
+
+/// Reports how full the model's context window currently is, and whether that
+/// occupancy warrants compaction.
+///
+/// `context_usage_pct` is a **percent in `0.0..=100.0+`**, not a `0.0..=1.0`
+/// fraction — `should_compact()` fires on `> 80.0`, not `> 0.8`.
+///
+/// Contract for implementors: `input_tokens_used`/`context_usage_pct` MUST
+/// reflect current context occupancy — the LATEST turn's input-side tokens
+/// (including cache creation/read), NOT a cumulative sum across turns. The
+/// Anthropic API re-sends the entire conversation every turn, so cumulative
+/// would exceed the window (and 100%) after a handful of turns in any long
+/// conversation regardless of real occupancy, making the signal meaningless.
+pub trait TokenBudget {
+    /// Input-side tokens occupying the context right now (current turn's
+    /// input + cache_creation + cache_read) — not a running total.
+    fn input_tokens_used(&self) -> u32;
+    fn output_tokens_used(&self) -> u32;
+    fn context_window_size(&self) -> u32;
+    /// `input_tokens_used() / context_window_size() * 100`, as a percent
+    /// (`0.0..=100.0+`), not a `0.0..=1.0` fraction.
+    fn context_usage_pct(&self) -> f32;
+    fn should_compact(&self) -> bool;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageTracker {
     latest_turn: TokenUsage,
     cumulative: TokenUsage,
     turns: u32,
+    context_window: u32,
+}
+
+// Manual, not `#[derive(Default)]`: the derive would give `context_window: 0`,
+// which silently makes `context_usage_pct()` return 0.0 forever instead of a
+// real percentage.
+impl Default for UsageTracker {
+    fn default() -> Self {
+        Self {
+            latest_turn: TokenUsage::default(),
+            cumulative: TokenUsage::default(),
+            turns: 0,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+        }
+    }
 }
 
 impl UsageTracker {
@@ -185,11 +228,23 @@ impl UsageTracker {
 
     pub fn record(&mut self, usage: TokenUsage) {
         self.latest_turn = usage;
-        self.cumulative.input_tokens += usage.input_tokens;
-        self.cumulative.output_tokens += usage.output_tokens;
-        self.cumulative.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-        self.cumulative.cache_read_input_tokens += usage.cache_read_input_tokens;
-        self.turns += 1;
+        self.cumulative.input_tokens = self
+            .cumulative
+            .input_tokens
+            .saturating_add(usage.input_tokens);
+        self.cumulative.output_tokens = self
+            .cumulative
+            .output_tokens
+            .saturating_add(usage.output_tokens);
+        self.cumulative.cache_creation_input_tokens = self
+            .cumulative
+            .cache_creation_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens);
+        self.cumulative.cache_read_input_tokens = self
+            .cumulative
+            .cache_read_input_tokens
+            .saturating_add(usage.cache_read_input_tokens);
+        self.turns = self.turns.saturating_add(1);
     }
 
     #[must_use]
@@ -206,11 +261,63 @@ impl UsageTracker {
     pub fn turns(&self) -> u32 {
         self.turns
     }
+
+    /// Builder form of [`Self::set_context_window`].
+    #[must_use]
+    pub fn with_context_window(mut self, window: u32) -> Self {
+        self.context_window = window;
+        self
+    }
+
+    pub fn set_context_window(&mut self, window: u32) {
+        self.context_window = window;
+    }
+}
+
+impl TokenBudget for UsageTracker {
+    // Context occupancy = every input-side token of the most recent turn.
+    // Cache reads/creations occupy the window exactly like fresh input does.
+    //
+    // Deliberately the LATEST turn, not `cumulative`: the Anthropic API
+    // re-sends the entire conversation every turn, so the latest turn's input
+    // side *is* how full the context currently is. Summing every turn instead
+    // would make `context_usage_pct()` exceed 100% after a handful of turns in
+    // any long conversation, regardless of real occupancy.
+    fn input_tokens_used(&self) -> u32 {
+        self.latest_turn
+            .input_tokens
+            .saturating_add(self.latest_turn.cache_creation_input_tokens)
+            .saturating_add(self.latest_turn.cache_read_input_tokens)
+    }
+
+    fn output_tokens_used(&self) -> u32 {
+        self.latest_turn.output_tokens
+    }
+
+    fn context_window_size(&self) -> u32 {
+        self.context_window
+    }
+
+    /// Percent, `0.0..=100.0+`. Returns `0.0` when the window is `0` (no divide by zero).
+    fn context_usage_pct(&self) -> f32 {
+        if self.context_window == 0 {
+            return 0.0;
+        }
+        (f64::from(self.input_tokens_used()) / f64::from(self.context_window) * 100.0) as f32
+    }
+
+    /// True when occupancy is STRICTLY above 80%.
+    fn should_compact(&self) -> bool {
+        self.context_usage_pct() > 80.0
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_usd, pricing_for_model, TokenUsage, UsageTracker};
+    use super::{
+        format_usd, pricing_for_model, TokenBudget, TokenUsage, UsageTracker,
+        DEFAULT_CONTEXT_WINDOW,
+    };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
     #[test]
@@ -306,5 +413,146 @@ mod tests {
         let tracker = UsageTracker::from_session(&session);
         assert_eq!(tracker.turns(), 1);
         assert_eq!(tracker.cumulative_usage().total_tokens(), 8);
+    }
+
+    #[test]
+    fn default_window_is_the_documented_constant() {
+        // Guards the manual-`Default` trap: the derive would silently give 0.
+        let tracker = UsageTracker::new();
+        assert_eq!(tracker.context_window_size(), DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn context_usage_pct_tracks_latest_turn_not_cumulative() {
+        let mut tracker = UsageTracker::new().with_context_window(1_000);
+        tracker.record(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        tracker.record(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        tracker.record(TokenUsage {
+            input_tokens: 300,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+
+        // Cumulative input would be 500/1000 = 50%. Latest-turn-only is 300/1000 = 30%.
+        assert_eq!(tracker.cumulative_usage().input_tokens, 500);
+        assert_eq!(tracker.context_usage_pct(), 30.0);
+    }
+
+    #[test]
+    fn should_compact_is_false_at_79_pct_and_true_at_81_pct() {
+        let mut low = UsageTracker::new().with_context_window(100);
+        low.record(TokenUsage {
+            input_tokens: 79,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        assert!(!low.should_compact());
+
+        let mut high = UsageTracker::new().with_context_window(100);
+        high.record(TokenUsage {
+            input_tokens: 81,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        assert!(high.should_compact());
+    }
+
+    #[test]
+    fn should_compact_is_false_exactly_at_80_pct_boundary() {
+        let mut tracker = UsageTracker::new().with_context_window(100);
+        tracker.record(TokenUsage {
+            input_tokens: 80,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        assert_eq!(tracker.context_usage_pct(), 80.0);
+        assert!(!tracker.should_compact());
+    }
+
+    #[test]
+    fn zero_context_window_yields_zero_pct_no_panic() {
+        let mut tracker = UsageTracker::new().with_context_window(0);
+        tracker.record(TokenUsage {
+            input_tokens: 500,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        let pct = tracker.context_usage_pct();
+        assert_eq!(pct, 0.0);
+        assert!(!pct.is_nan());
+        assert!(pct.is_finite());
+        assert!(!tracker.should_compact());
+    }
+
+    #[test]
+    fn input_tokens_used_includes_cache_creation_and_cache_read() {
+        let mut tracker = UsageTracker::new();
+        tracker.record(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 5,
+            cache_creation_input_tokens: 20,
+            cache_read_input_tokens: 30,
+        });
+        assert_eq!(tracker.input_tokens_used(), 150);
+        assert_eq!(tracker.output_tokens_used(), 5);
+    }
+
+    #[test]
+    fn set_context_window_updates_in_place() {
+        let mut tracker = UsageTracker::new();
+        tracker.set_context_window(42);
+        assert_eq!(tracker.context_window_size(), 42);
+    }
+
+    #[test]
+    fn input_tokens_used_saturates_instead_of_overflowing() {
+        let mut tracker = UsageTracker::new();
+        tracker.record(TokenUsage {
+            input_tokens: u32::MAX,
+            output_tokens: 0,
+            cache_creation_input_tokens: 1,
+            cache_read_input_tokens: 1,
+        });
+        assert_eq!(tracker.input_tokens_used(), u32::MAX);
+    }
+
+    #[test]
+    fn should_compact_boundary_holds_at_realistic_context_window_scale() {
+        // The 79/80/81 boundary tests above use window=100, where the f64->f32
+        // cast in context_usage_pct() is a no-op. Prove the cast is still exact
+        // at the DEFAULT_CONTEXT_WINDOW scale this substrate actually ships with.
+        let mut at_boundary = UsageTracker::new().with_context_window(DEFAULT_CONTEXT_WINDOW);
+        at_boundary.record(TokenUsage {
+            input_tokens: DEFAULT_CONTEXT_WINDOW * 80 / 100,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        assert_eq!(at_boundary.context_usage_pct(), 80.0);
+        assert!(!at_boundary.should_compact());
+
+        let mut just_over = UsageTracker::new().with_context_window(DEFAULT_CONTEXT_WINDOW);
+        just_over.record(TokenUsage {
+            input_tokens: DEFAULT_CONTEXT_WINDOW * 80 / 100 + 1,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        });
+        assert!(just_over.should_compact());
     }
 }
