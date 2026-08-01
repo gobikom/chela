@@ -1673,6 +1673,22 @@ the actual question — whether v1 flips the default, or whether the credential 
 being same-UID-readable at all (a broker or keyring process, after which no filesystem
 confinement is needed to protect it).
 
+**Ruling (chela#73, 2026-08-01):** option 1 (flip the default) is rejected — it re-creates
+the nested-isolation tension with the external `bwrap` wrapper the `enabled: false` default
+exists to avoid. Option 2 (broker/keyring) is the direction for v1, filed as chela#101 and
+coupled with chela#24 (v1 policy engine). It is epic-sized and out of scope for the batch
+that added this note. `bash::tests::default_unconfined_bash_can_read_the_credential_store`
+(`crates/chela-tools/src/bash.rs`) pins the exposure described above as a known, deliberate,
+CI-verified fact rather than an assumption.
+
+Said precisely, because an earlier version of this note overclaimed it (caught in review):
+the test's fixture is entirely self-contained under a temp directory and never touches
+`chela-providers::oauth` or the real `$CHELA_HOME`, so it reacts ONLY to `enabled`'s
+default itself flipping to `true` — the rejected option 1 — not to chela#101 landing.
+A credential broker changes how the real store is protected; it has no effect on this
+test's synthetic fixture. Closing #73/#101 means deliberately deleting this test (its own
+doc comment says so), not waiting for it to go red on its own.
+
 Because item 1 lands partial, issue #31's own checkbox for it stays unchecked and #31 stays
 open.
 
@@ -2180,7 +2196,10 @@ config only, so the source-side finding above is not reachable from a tool call 
   through the workspace bind while the status reports confinement.
 - `BashCommandInput` still accepts fields the advertised tool spec does not list; unrelated
   to this issue.
-- The `bash` default path (`enabled: false`) is still unconfined; tracked as chela#73.
+- The `bash` default path (`enabled: false`) is still unconfined; tracked as chela#73,
+  pinned by `bash::tests::default_unconfined_bash_can_read_the_credential_store` (which
+  detects only `enabled`'s default flipping, not chela#101 landing — see the chela#31
+  residual above). Closes when the credential broker/keyring, chela#101, ships.
 - `CONFINEMENT_PROBE_SCRIPT` was not extended to exercise `build_minimal_dev` or
   `stage_allowed_mount`/`relocate_staged_mounts` (pr-test-analyzer, round 1): a host that
   passes the cheap tmpfs+`pivot_root`+nested-`unshare` probe but fails at, say,

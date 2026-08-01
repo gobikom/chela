@@ -925,6 +925,164 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------- default-path credential exposure (chela#73)
+
+    /// Best-effort, logged cleanup of a fixture directory, run on `Drop` so it fires on
+    /// the panic path too — a plain `let _ = remove_dir_all(...)` placed after a
+    /// `.expect()`-able call never runs if that call panics (review finding, this PR: a
+    /// failed `execute_bash` left a `credentials.json`-named file under `temp_dir()`
+    /// permanently). Logs anything other than "already gone" instead of discarding it
+    /// silently, so a real cleanup failure (e.g. a permission race) is observable rather
+    /// than compounding invisibly across CI runs.
+    struct FixtureCleanup(std::path::PathBuf);
+    impl Drop for FixtureCleanup {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("fixture cleanup failed for {:?}: {error}", self.0);
+                }
+            }
+        }
+    }
+
+    /// Pins the CONSEQUENCE of `SandboxConfig::default()` having `enabled: None` (→
+    /// `false`, per `sandbox::tests::defaults_to_no_self_sandboxing`, which pins the
+    /// premise): a `bash` child launched with every override left `None` — the literal
+    /// default a caller gets by supplying nothing, not this module's `input()` helper,
+    /// which explicitly requests `WorkspaceOnly` confinement and would prove nothing
+    /// about the default — runs as the same UID as the harness and can read a `0600`
+    /// file under a fixture `$CHELA_HOME`, the shape the real credential store
+    /// (`chela-providers::oauth::create_private`/`create_private_dir`) is written with.
+    ///
+    /// This is a KNOWN, DELIBERATE, and documented exposure (`sandbox.rs`'s module doc,
+    /// "The default path is not confined"; chela#73; `PATCHES.md`), not a property this
+    /// test wants kept. It exists so a future change that silently closes or widens the
+    /// gap says so loudly instead of drifting unnoticed.
+    ///
+    /// **What this test can and cannot detect (security review, this PR — the first
+    /// version overclaimed this):** the fixture is entirely self-contained under
+    /// `temp_dir()` and never calls into `chela-providers::oauth` or reads `$CHELA_HOME`.
+    /// It therefore reacts ONLY to the sandbox default itself changing (option 1 —
+    /// flipping `enabled`, which #73's ruling REJECTED) and — despite an earlier version
+    /// of this comment and of `PATCHES.md` claiming otherwise — a credential broker
+    /// landing (chela#101, option 2, the direction actually chosen) will NOT turn this
+    /// test red: a broker changes how the real store is protected, not this fixture's
+    /// reachability. Closing #73/#101 means deliberately deleting this test, not waiting
+    /// for it to fail.
+    ///
+    /// - Goes red because `enabled`'s default flipped to `true`: that specific closure
+    ///   path is real — update `sandbox.rs` / `PATCHES.md` / #73 together.
+    /// - Goes red because the CONTROL assertion below fails (see its own comment): an
+    ///   environment problem unrelated to the exposure, not evidence of anything closing.
+    /// - Goes red for any other reason is a real regression in the harness and must be
+    ///   investigated, not silenced.
+    ///
+    /// Never reads the operator's real `~/.chela` — the fixture lives under
+    /// `std::env::temp_dir()`, standing in for `$CHELA_HOME`.
+    ///
+    /// Perturbation that must turn this red: `SandboxConfig::default()`'s effective
+    /// `enabled` flipping to `true` (`resolve_request`'s `self.enabled.unwrap_or(false)`
+    /// → `unwrap_or(true)`) confines the default path to the workspace, and the fixture
+    /// — outside it — becomes unreadable. Verified by hand; see PR body for the captured
+    /// failure output.
+    #[test]
+    fn default_unconfined_bash_can_read_the_credential_store() {
+        let unique = format!("{}-{:?}", std::process::id(), std::thread::current().id())
+            .replace(['(', ')'], "-");
+        let chela_home = std::env::temp_dir().join(format!("chela73-cred-fixture-{unique}"));
+        let _ = std::fs::remove_dir_all(&chela_home);
+        let _cleanup = FixtureCleanup(chela_home.clone());
+
+        // Mode set AT creation throughout (`DirBuilder::mode`, `OpenOptions::mode` +
+        // `create_new`), never create-then-`set_permissions`: the real store
+        // (`oauth::create_private_dir`/`create_private`) is hardened this way precisely
+        // because a path-based chmod after the fact leaves a window where a symlink
+        // planted at the target is followed instead (security review, this PR).
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&chela_home)
+            .unwrap_or_else(|error| panic!("failed to create fixture dir {chela_home:?}: {error}"));
+
+        let write_private = |path: &std::path::Path, contents: &[u8]| {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut file| file.write_all(contents))
+                .unwrap_or_else(|error| panic!("failed to write fixture file {path:?}: {error}"));
+        };
+
+        let store = chela_home.join("credentials.json");
+        write_private(
+            &store,
+            br#"{"claudeAiOauth":{"accessToken":"chela73-fixture-secret-not-a-real-credential"}}"#,
+        );
+
+        // A CONTROL file, read in the same command as the secret. Its content appearing
+        // in stdout is the "the child ran, resolved the fixture directory, and `cat`
+        // behaves normally here" signal that `confined_child_cannot_read_outside_the_
+        // workspace` (sandbox.rs) already learned it needs — asserting only "the secret
+        // was unreadable" cannot tell a genuinely closed gap apart from an unrelated
+        // environment failure (stale fixture ownership, a hardened `/tmp`, a permission
+        // race under parallel test threads); both look identical without this (test
+        // analysis, this PR).
+        let control = chela_home.join("control");
+        std::fs::write(&control, b"CHELA73_CONTROL_OK")
+            .unwrap_or_else(|error| panic!("failed to write fixture control {control:?}: {error}"));
+
+        let request = BashCommandInput {
+            command: format!(
+                "cat {} 2>&1; printf '|'; cat {} 2>&1",
+                control.display(),
+                store.display()
+            ),
+            timeout: Some(10_000),
+            description: None,
+            run_in_background: None,
+            dangerously_disable_sandbox: None,
+            namespace_restrictions: None,
+            isolate_network: None,
+            filesystem_mode: None,
+            allowed_mounts: None,
+        };
+
+        let output = execute_bash(request).expect("bash command should execute");
+
+        assert!(
+            !output
+                .sandbox_status
+                .as_ref()
+                .expect("sandbox status")
+                .enabled,
+            "this test pins the DEFAULT path — sandbox reported enabled=true, so the \
+             production default changed and this test is no longer exercising chela#73's \
+             exposure; update it rather than trusting the assertions below"
+        );
+        assert!(
+            output.stdout.contains("CHELA73_CONTROL_OK"),
+            "the CONTROL file was not read back — this is an environment problem (stale \
+             fixture, a restricted temp dir, a permission race), NOT evidence the \
+             exposure closed; investigate before touching this test — stdout {:?}, \
+             stderr {:?}",
+            output.stdout,
+            output.stderr
+        );
+        assert!(
+            output
+                .stdout
+                .contains("chela73-fixture-secret-not-a-real-credential"),
+            "chela#73: the default (unconfined) bash path could not read the fixture \
+             credential store, and the control file above WAS readable — this looks like \
+             the real thing, not an environment fluke; see this test's doc comment for \
+             what a genuine closure here can and cannot mean — stdout {:?}, stderr {:?}",
+            output.stdout,
+            output.stderr
+        );
+    }
+
     // ------------------------------------------------- background path (chela#78)
 
     /// `run_in_background: true` bypasses every bound the first three sentences of the
