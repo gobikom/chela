@@ -4,9 +4,12 @@
 //! tool-output rendering, and re-exports the pieces its own API surfaces so
 //! downstream crates need only one `use`.
 //!
-//! v0 stubs live here rather than in `chela-policy`/a compaction crate because
-//! the loop is their only consumer: `permissions` is allow-all and `compact` is
-//! a no-op until v1. See PATCHES.md for both verdicts.
+//! `compact` is a v0 no-op stub, kept here rather than in a dedicated crate
+//! because the loop is its only consumer, until v1. `permissions` was the v0
+//! allow-all policy `ConversationRuntime` enforced directly; as of chela#103 M1a
+//! it is superseded by `chela-policy`'s `PolicyEngine` (see that module's docs)
+//! and kept only so existing `PermissionPolicy::allow_all()` call sites keep
+//! compiling. See PATCHES.md for both verdicts.
 
 pub mod compact;
 pub mod config;

@@ -12,8 +12,9 @@ use chela_context::{
     ContentBlock, ConversationMessage, Session, TokenBudget, TokenUsage, UsageTracker,
 };
 
+use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+
 use crate::compact::{compact_session, estimate_session_tokens, CompactionConfig};
-use crate::permissions::{PermissionOutcome, PermissionPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -141,6 +142,10 @@ pub trait TurnObserver {
     fn on_assistant_text(&mut self, _text: &str) {}
     fn on_tool_call(&mut self, _id: &str, _name: &str, _input: &str) {}
     fn on_tool_result(&mut self, _id: &str, _output: &str, _is_error: bool) {}
+    /// A tool call was denied by the active [`PolicyEngine`], alongside the
+    /// `is_error` tool_result the model receives. This is the operator/stream
+    /// signal; the tool_result is the model-facing one — both fire on a denial.
+    fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
 }
 
 /// Observer that discards everything, for callers that do not stream.
@@ -151,7 +156,8 @@ pub struct ConversationRuntime<C, T> {
     session: Session,
     api_client: C,
     tool_executor: T,
-    permission_policy: PermissionPolicy,
+    policy_engine: Box<dyn PolicyEngine>,
+    policy_context: PolicyContext,
     system_prompt: Vec<String>,
     max_iterations: usize,
     usage_tracker: UsageTracker,
@@ -164,12 +170,17 @@ where
     C: ApiClient,
     T: ToolExecutor,
 {
+    /// `policy_engine` accepts anything that converts into `Box<dyn PolicyEngine>` —
+    /// a `Box<dyn PolicyEngine>` itself, or the legacy [`crate::permissions::PermissionPolicy`]
+    /// stub, so existing call sites passing `PermissionPolicy::allow_all()` keep compiling
+    /// unchanged. `PolicyContext` defaults to [`PolicyContext::default`]; use
+    /// [`Self::with_policy_context`] to supply the real one.
     #[must_use]
     pub fn new(
         session: Session,
         api_client: C,
         tool_executor: T,
-        permission_policy: PermissionPolicy,
+        policy_engine: impl Into<Box<dyn PolicyEngine>>,
         system_prompt: Vec<String>,
     ) -> Self {
         let usage_tracker = UsageTracker::from_session(&session);
@@ -177,13 +188,28 @@ where
             session,
             api_client,
             tool_executor,
-            permission_policy,
+            policy_engine: policy_engine.into(),
+            policy_context: PolicyContext::default(),
             system_prompt,
             max_iterations: usize::MAX,
             usage_tracker,
             compaction_config: CompactionConfig::default(),
             observer: Box::new(NoopObserver),
         }
+    }
+
+    /// Replace the policy engine wholesale.
+    #[must_use]
+    pub fn with_policy_engine(mut self, policy_engine: Box<dyn PolicyEngine>) -> Self {
+        self.policy_engine = policy_engine;
+        self
+    }
+
+    /// Supply the [`PolicyContext`] the policy engine checks tool calls against.
+    #[must_use]
+    pub fn with_policy_context(mut self, policy_context: PolicyContext) -> Self {
+        self.policy_context = policy_context;
+        self
     }
 
     /// Stream turn progress to `observer` as it happens.
@@ -290,8 +316,14 @@ where
 
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
-                let result_message = match self.permission_policy.authorize(&tool_name, &input) {
-                    PermissionOutcome::Allow => {
+                let decision = evaluate_policy(
+                    self.policy_engine.as_ref(),
+                    &tool_name,
+                    &input,
+                    &self.policy_context,
+                );
+                let result_message = match decision {
+                    PolicyDecision::Allow => {
                         let (output, is_error) =
                             match self.tool_executor.execute(&tool_name, &input) {
                                 Ok(output) => (output, false),
@@ -302,7 +334,9 @@ where
                             };
                         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
                     }
-                    PermissionOutcome::Deny { reason } => {
+                    PolicyDecision::Deny { reason } => {
+                        self.observer
+                            .on_policy_block(self.policy_engine.policy_id(), &reason);
                         ConversationMessage::tool_result(tool_use_id, tool_name, reason, true)
                     }
                 };
@@ -372,6 +406,46 @@ where
     #[must_use]
     pub fn into_session(self) -> Session {
         self.session
+    }
+}
+
+/// Parse `input` and hand it to `engine`, denying rather than allowing or panicking
+/// when it does not parse as a JSON object.
+///
+/// A policy engine's contract is to reason about the tool call's *structure*
+/// (`&serde_json::Value`); input the runtime cannot even parse is input the engine
+/// cannot see, and waving it through unseen would defeat every engine that checks
+/// argument shape (e.g. a future headless engine inspecting `bash`'s `command`
+/// field). Fail closed instead.
+///
+/// Requires a JSON *object* specifically, not merely valid JSON: `"null"`, `"[1,2]"` and
+/// `"\"x\""` all parse, and an engine doing `input["command"].as_str()` against one of
+/// those gets `None` — indistinguishable from "no `command` field to object to" — which
+/// could read as nothing to deny. Every real tool call is an object (`ChelaToolExecutor`
+/// deserialises into a typed struct and rejects anything else too), so this tightens the
+/// gate to match what it already implicitly promised.
+fn evaluate_policy(
+    engine: &dyn PolicyEngine,
+    tool_name: &str,
+    input: &str,
+    ctx: &PolicyContext,
+) -> PolicyDecision {
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(parsed @ serde_json::Value::Object(_)) => engine.check(tool_name, &parsed, ctx),
+        Ok(_) => PolicyDecision::Deny {
+            reason: format!(
+                "tool input for `{tool_name}` is not a JSON object, so policy `{}` cannot \
+                 evaluate it structurally; denying rather than guessing",
+                engine.policy_id()
+            ),
+        },
+        Err(error) => PolicyDecision::Deny {
+            reason: format!(
+                "tool input for `{tool_name}` is not valid JSON, so policy `{}` cannot \
+                 evaluate it; denying rather than guessing ({error})",
+                engine.policy_id()
+            ),
+        },
     }
 }
 
@@ -467,6 +541,7 @@ mod tests {
         ContentBlock, ConversationMessage, MessageRole, Session, TokenUsage, UsageTracker,
         DEFAULT_CONTEXT_WINDOW,
     };
+    use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
     use std::path::PathBuf;
 
     struct ScriptedApiClient {
@@ -487,7 +562,7 @@ mod tests {
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "add".to_string(),
-                            input: "2,2".to_string(),
+                            input: r#"{"a":2,"b":2}"#.to_string(),
                         },
                         AssistantEvent::Usage(TokenUsage {
                             input_tokens: 20,
@@ -534,10 +609,10 @@ mod tests {
     fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
         let api_client = ScriptedApiClient { call_count: 0 };
         let tool_executor = StaticToolExecutor::new().register("add", |input| {
-            let total = input
-                .split(',')
-                .map(|part| part.parse::<i32>().expect("input must be valid integer"))
-                .sum::<i32>();
+            // JSON, not "2,2": the runtime now parses tool input as JSON before a policy
+            // engine ever sees it, and denies anything that does not parse.
+            let parsed: serde_json::Value = serde_json::from_str(input).expect("valid JSON");
+            let total = parsed["a"].as_i64().expect("a") + parsed["b"].as_i64().expect("b");
             Ok(total.to_string())
         });
         let system_prompt = SystemPromptBuilder::new()
@@ -650,6 +725,251 @@ mod tests {
             &summary.tool_results[0].blocks[0],
             ContentBlock::ToolResult { is_error: true, output, .. } if output == "no such file"
         ));
+    }
+
+    /// Denies every tool call, for exercising the runtime's denial path.
+    struct DenyAllPolicy;
+    impl PolicyEngine for DenyAllPolicy {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: &PolicyContext,
+        ) -> PolicyDecision {
+            PolicyDecision::Deny {
+                reason: format!("policy denies {tool_name}"),
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "deny-all-test"
+        }
+    }
+
+    #[test]
+    fn a_denied_tool_becomes_an_is_error_tool_result_and_the_turn_continues() {
+        struct ToolThenText {
+            calls: usize,
+        }
+        impl ApiClient for ToolThenText {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "work".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                Ok(vec![
+                    AssistantEvent::TextDelta("recovered".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ToolThenText { calls: 0 },
+            StaticToolExecutor::new().register("work", |_input| {
+                panic!("the tool executor must never run when the policy engine denies the call")
+            }),
+            Box::new(DenyAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime
+            .run_turn("use work")
+            .expect("a denial must not abort the turn — the loop keeps going");
+
+        assert_eq!(summary.iterations, 2, "denial is not terminal");
+        assert!(matches!(
+            &summary.tool_results[0].blocks[0],
+            ContentBlock::ToolResult { is_error: true, output, .. }
+                if output.contains("policy denies work")
+        ));
+    }
+
+    #[test]
+    fn non_json_tool_input_is_denied_not_allowed_and_never_panics() {
+        struct GarbageInput {
+            calls: usize,
+        }
+        impl ApiClient for GarbageInput {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "work".to_string(),
+                            input: "not json at all".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                // The denial is never terminal on its own — the loop asks again, and a
+                // client script that never stops offering the same call would hang this
+                // test forever rather than prove the denial happened.
+                Ok(vec![
+                    AssistantEvent::TextDelta("giving up".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        // Even the allow-all engine must not see this call: a policy engine that cannot
+        // parse the input cannot be trusted to wave it through.
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            GarbageInput { calls: 0 },
+            StaticToolExecutor::new().register("work", |_input| {
+                panic!("the tool executor must never run on unparsable input")
+            }),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime
+            .run_turn("use work")
+            .expect("fail-closed denial must not abort the turn");
+
+        assert!(matches!(
+            &summary.tool_results[0].blocks[0],
+            ContentBlock::ToolResult { is_error: true, output, .. }
+                if output.contains("not valid JSON")
+        ));
+    }
+
+    #[test]
+    fn valid_json_that_is_not_an_object_is_also_denied() {
+        // "null", "[1,2]", "\"x\"" all PARSE, but a policy engine doing
+        // `input["command"].as_str()` against one of those gets None — indistinguishable
+        // from "no command field to object to". The gate must reject the shape, not just
+        // the syntax.
+        struct NonObjectInput {
+            calls: usize,
+        }
+        impl ApiClient for NonObjectInput {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "work".to_string(),
+                            input: "[1,2,3]".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                Ok(vec![
+                    AssistantEvent::TextDelta("giving up".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NonObjectInput { calls: 0 },
+            StaticToolExecutor::new().register("work", |_input| {
+                panic!("the tool executor must never run on a non-object JSON input")
+            }),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime
+            .run_turn("use work")
+            .expect("fail-closed denial must not abort the turn");
+
+        assert!(matches!(
+            &summary.tool_results[0].blocks[0],
+            ContentBlock::ToolResult { is_error: true, output, .. }
+                if output.contains("not a JSON object")
+        ));
+    }
+
+    #[test]
+    fn a_denial_notifies_the_observer_with_the_policy_id_and_reason() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // `with_observer` takes ownership, so the assertion below reads through a shared
+        // handle rather than the (moved) observer itself.
+        struct RecordingObserver(Rc<RefCell<Vec<(String, String)>>>);
+        impl super::TurnObserver for RecordingObserver {
+            fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+                self.0
+                    .borrow_mut()
+                    .push((policy_id.to_string(), reason.to_string()));
+            }
+        }
+
+        struct OneToolUse {
+            calls: usize,
+        }
+        impl ApiClient for OneToolUse {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "work".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                // A denial is not terminal — the loop asks again. Without this arm the
+                // scripted client would offer the same call forever.
+                Ok(vec![
+                    AssistantEvent::TextDelta("giving up".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let blocks = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolUse { calls: 0 },
+            StaticToolExecutor::new().register("work", |_input| Ok(String::new())),
+            Box::new(DenyAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(RecordingObserver(blocks.clone())));
+
+        runtime
+            .run_turn("go")
+            .expect("denial must not abort the turn");
+
+        // The event is for the operator/stream consumer, the tool_result is for the model —
+        // both fire on a denial; this checks the observer side of that pair.
+        assert_eq!(
+            blocks.borrow().as_slice(),
+            [(
+                "deny-all-test".to_string(),
+                "policy denies work".to_string()
+            )]
+        );
     }
 
     /// Emits every tool in `batch` as ONE assistant message, then text forever after.

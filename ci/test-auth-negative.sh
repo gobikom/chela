@@ -34,13 +34,20 @@ checked=0
 
 # Run chela with a controlled credential environment. Stdout and stderr are captured
 # separately, because "no token in output or logs" covers both.
+#
+# --policy allow-all is pinned explicitly (chela#103 M1a): policy selection is ORTHOGONAL
+# to the auth-failure path this test exists to prove — several cases below plant a
+# credentials.json (expired/corrupt/unreachable) to exercise auth failure, and M1a's
+# auto-detect would otherwise see that file, select `headless`, and hit the M1a hard-error
+# path (headless is not implemented yet) instead of the exit-3 auth failure under test. Do
+# NOT weaken any assertion below to route around that — pin the policy instead.
 run_case() { # $1 = case name, $2 = CHELA_HOME
   local name=$1 home=$2
   local out="$SCRATCH/$name.out" err="$SCRATCH/$name.err" rc=0
   env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
       CHELA_HOME="$home" \
       CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store" \
-      "$BIN" -p "reply exactly OK" --output-format stream-json \
+      "$BIN" -p "reply exactly OK" --output-format stream-json --policy allow-all \
       > "$out" 2> "$err" || rc=$?
   printf '%s' "$rc"
 }
@@ -154,7 +161,7 @@ env -u ANTHROPIC_AUTH_TOKEN \
     CHELA_HOME="$HOME_BADENV" \
     CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store" \
     "ANTHROPIC_API_KEY=$(printf '%s\xff' "$SENTINEL")" \
-    "$BIN" -p "reply exactly OK" --output-format stream-json \
+    "$BIN" -p "reply exactly OK" --output-format stream-json --policy allow-all \
     > "$SCRATCH/badenv.out" 2> "$SCRATCH/badenv.err" || rc=$?
 assert_case badenv "$rc" credential_unreadable \
   "non-UTF8 credential env var → exit 3, credential_unreadable, value withheld"

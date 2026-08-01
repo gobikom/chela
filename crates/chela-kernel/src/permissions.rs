@@ -9,6 +9,13 @@
 //! The `authorize` signature and the `PermissionMode` variants are kept so the
 //! v1 engine drops in without touching call sites.
 //!
+//! # Superseded by `chela-policy`
+//! [`crate::conversation::ConversationRuntime`] now holds a `Box<dyn
+//! chela_policy::PolicyEngine>`, not a [`PermissionPolicy`]. This type is kept only
+//! so existing `ConversationRuntime::new(..., PermissionPolicy::allow_all(),
+//! ...)` call sites keep compiling unchanged, via the [`From`] impl below that
+//! converts one into [`chela_policy::AllowAllPolicy`].
+//!
 //! # Safety
 //! This grants every tool call, including `bash`. Do not run chela v0 outside a
 //! sandbox you already trust — the harness is not the boundary.
@@ -54,6 +61,12 @@ impl PermissionPolicy {
     #[allow(clippy::unused_self)]
     pub fn authorize(&self, _tool_name: &str, _input: &str) -> PermissionOutcome {
         PermissionOutcome::Allow
+    }
+}
+
+impl From<PermissionPolicy> for Box<dyn chela_policy::PolicyEngine> {
+    fn from(_: PermissionPolicy) -> Self {
+        Box::new(chela_policy::AllowAllPolicy)
     }
 }
 

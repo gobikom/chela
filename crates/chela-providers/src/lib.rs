@@ -34,8 +34,8 @@ pub use login::{
     LoginError, CALLBACK_TIMEOUT,
 };
 pub use oauth::{
-    clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
-    generate_state, load_oauth_credentials, load_oauth_credentials_with_source,
+    claude_code_credential_paths, clear_oauth_credentials, code_challenge_s256, credentials_path,
+    generate_pkce_pair, generate_state, load_oauth_credentials, load_oauth_credentials_with_source,
     loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
     save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
     OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,

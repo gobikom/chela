@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 chela-context = { workspace = true }
+chela-policy = { workspace = true }
 serde_json = { workspace = true }

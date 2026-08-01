@@ -19,6 +19,7 @@ libc = "0.2"
 url = "2"
 chela-context = { path = "crates/chela-context" }
 chela-kernel = { path = "crates/chela-kernel" }
+chela-policy = { path = "crates/chela-policy" }
 chela-providers = { path = "crates/chela-providers" }
 chela-tools = { path = "crates/chela-tools" }
 chela-transport = { path = "crates/chela-transport" }

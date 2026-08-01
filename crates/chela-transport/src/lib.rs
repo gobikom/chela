@@ -52,6 +52,19 @@ pub enum Event {
         output: String,
         is_error: bool,
     },
+    /// A tool call was denied by the active policy engine (design §7).
+    ///
+    /// Emitted alongside the `tool_result` the denial also produces: this event is for the
+    /// operator/stream consumer, the `tool_result` is for the model. The two are not
+    /// redundant — a consumer that only reads `tool_result` cannot tell "the tool failed"
+    /// from "the policy engine refused to run it" without also parsing `output` as prose.
+    PolicyBlock {
+        /// Stable identifier of the engine that denied the call, e.g. `"allow-all"`,
+        /// `"headless"` — `chela_policy::PolicyEngine::policy_id`. Not an intra-doc link:
+        /// this crate does not depend on `chela-policy`.
+        policy_id: String,
+        reason: String,
+    },
     Message {
         text: String,
     },
@@ -88,13 +101,19 @@ pub enum Event {
 
 /// Process exit codes, per design §7.
 ///
-/// 2 (policy fail-closed) and 4 (context exhausted after compact) are deliberately absent:
-/// they arrive with the policy engine and compaction in v1. A code defined but never
-/// reachable is a claim of support that does not exist.
+/// `PolicyBlock = 2` arrives with M1a's policy engine substrate (chela-policy). It is
+/// **not wired as a process outcome yet** — no code in this crate or its callers returns
+/// it. Whether a denial should terminate the run with exit 2, rather than feed the model
+/// an error result and continue, is exactly the semantics question M1b is blocked on
+/// (chela#103/chela#24); wiring it here ahead of that ruling would be a guess. `4`
+/// (context exhausted after compact) remains absent for the same reason this comment gave
+/// before: a code defined but never reachable is a claim of support that does not exist,
+/// and compaction is unrelated to this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     Clean = 0,
     TaskFailed = 1,
+    PolicyBlock = 2,
     ProviderAuth = 3,
     Internal = 10,
 }
@@ -323,6 +342,10 @@ mod tests {
                 output: "contents".to_string(),
                 is_error: false,
             },
+            Event::PolicyBlock {
+                policy_id: "headless".to_string(),
+                reason: "bash is not permitted".to_string(),
+            },
             Event::Message {
                 text: "hi".to_string(),
             },
@@ -361,12 +384,30 @@ mod tests {
                 "turn_start",
                 "tool_call",
                 "tool_result",
+                "policy_block",
                 "message",
                 "heartbeat",
                 "turn_end",
                 "error"
             ]
         );
+    }
+
+    #[test]
+    fn policy_block_serialises_with_the_expected_shape() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::PolicyBlock {
+                policy_id: "headless".to_string(),
+                reason: "bash is not permitted".to_string(),
+            })
+            .expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "policy_block");
+        assert_eq!(value["policy_id"], "headless");
+        assert_eq!(value["reason"], "bash is not permitted");
     }
 
     #[test]
@@ -540,6 +581,7 @@ mod tests {
     fn exit_codes_match_the_ari_spec() {
         assert_eq!(ExitCode::Clean.code(), 0);
         assert_eq!(ExitCode::TaskFailed.code(), 1);
+        assert_eq!(ExitCode::PolicyBlock.code(), 2);
         assert_eq!(ExitCode::ProviderAuth.code(), 3);
         assert_eq!(ExitCode::Internal.code(), 10);
     }

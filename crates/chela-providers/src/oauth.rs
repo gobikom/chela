@@ -653,7 +653,14 @@ fn credentials_home_dir() -> io::Result<PathBuf> {
 /// v0 scope allows reusing an existing valid Claude Code credential rather than
 /// forcing a fresh login. Reads only — a refreshed or newly issued token is
 /// always written to chela's own store.
-fn claude_code_credential_paths() -> Vec<PathBuf> {
+///
+/// `pub` (chela#103 M1a) so a caller reporting "does a credential exist that this
+/// process can actually use" — e.g. `chela_policy::PolicyContext` — can include this
+/// fallback alongside [`credentials_path`], not just chela's own store. Do NOT use this
+/// to decide `--policy` auto-detect's *default*: that selection is deliberately keyed on
+/// chela's own store only, so a bench sandbox that ro-binds this path (and not
+/// `$CHELA_HOME`) does not auto-select a policy engine that does not exist yet.
+pub fn claude_code_credential_paths() -> Vec<PathBuf> {
     let home = if let Some(path) = std::env::var_os("CLAUDE_CONFIG_HOME") {
         PathBuf::from(path)
     } else {

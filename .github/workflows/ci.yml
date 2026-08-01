@@ -200,6 +200,8 @@ jobs:
         run: ci/test-vendor-ordering-redproof.sh
       - name: auth negative test (AC4)
         run: ci/test-auth-negative.sh
+      - name: policy headless hard-error test (chela#103 M1a)
+        run: ci/test-policy-headless-hard-error.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.

@@ -74,6 +74,8 @@ EXTERNAL_TOOLS="jq yq"
 #                                below reported it as hard-failing on a missing dependency —
 #                                which was true only on a host without cargo, and for that
 #                                reason instead. See the indeterminate branch below.
+#   test-policy-headless-hard-error.sh   bash + cargo + grep only, no python at all. Same
+#                                shape as test-auth-negative.sh above (chela#103 M1a).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -83,6 +85,7 @@ ci/test-bench-separation.sh
 scripts/claim-drift-gate.sh
 ci/test-claim-drift.sh
 ci/test-auth-negative.sh
+ci/test-policy-headless-hard-error.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so

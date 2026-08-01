@@ -1005,6 +1005,14 @@ fn a_truncated_tool_block_surfaces_as_an_error_rather_than_vanishing() {
     // A `content_block_stop` that never arrives used to drop the tool call entirely: the
     // model asked for something and nothing anywhere said it did not happen. Emitting the
     // partial call instead makes the incomplete JSON a visible `is_error` result.
+    //
+    // chela#103 M1a: the truncated JSON is now caught one layer earlier than it used to be.
+    // `ConversationRuntime` parses tool input itself before handing it to a policy engine
+    // (fail-closed on unparsable input, chela-policy), so `ChelaToolExecutor`'s own "invalid
+    // tool input JSON" parse — still exercised directly by
+    // `chela_tools::tests::executor_rejects_invalid_json_input` — never runs for this path
+    // anymore. The outcome this test cares about (visible is_error naming the cause, run
+    // continues) is unchanged; only which layer names it moved.
     let outcome = run_scripted_task(
         "truncated-block",
         vec![TURN_TRUNCATED_TOOL_BLOCK, TURN_DONE],
@@ -1021,7 +1029,7 @@ fn a_truncated_tool_block_surfaces_as_an_error_rather_than_vanishing() {
         "a half-received tool call must not read as success: {output}"
     );
     assert!(
-        output.contains("invalid tool input JSON"),
+        output.contains("not valid JSON"),
         "the error must name the cause: {output}"
     );
 }
