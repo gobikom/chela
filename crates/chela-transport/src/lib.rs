@@ -101,14 +101,14 @@ pub enum Event {
 
 /// Process exit codes, per design §7.
 ///
-/// `PolicyBlock = 2` arrives with M1a's policy engine substrate (chela-policy). It is
-/// **not wired as a process outcome yet** — no code in this crate or its callers returns
-/// it. Whether a denial should terminate the run with exit 2, rather than feed the model
-/// an error result and continue, is exactly the semantics question M1b is blocked on
-/// (chela#103/chela#24); wiring it here ahead of that ruling would be a guess. `4`
-/// (context exhausted after compact) remains absent for the same reason this comment gave
-/// before: a code defined but never reachable is a claim of support that does not exist,
-/// and compaction is unrelated to this milestone.
+/// `PolicyBlock = 2` arrived with M1a's policy engine substrate (chela-policy) and is wired
+/// as a real process outcome as of M1b (chela#103/chela#24): `crates/chela/src/main.rs`
+/// returns it for a terminal L1 capability denial (`chela_kernel::RuntimeError::policy_id()`
+/// is `Some`) and nothing else — a per-invocation L2 denial stays an `is_error` tool_result
+/// and the turn continues, so it never reaches this code. `4` (context exhausted after
+/// compact) remains absent for the reason this comment gave before: a code defined but
+/// never reachable is a claim of support that does not exist, and compaction is unrelated
+/// to this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     Clean = 0,

@@ -67,6 +67,8 @@ impl std::error::Error for ToolError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError {
     message: String,
+    /// `Some` only for a terminal L1 policy-capability denial. See [`Self::policy_blocked`].
+    policy_id: Option<String>,
 }
 
 impl RuntimeError {
@@ -74,7 +76,31 @@ impl RuntimeError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            policy_id: None,
         }
+    }
+
+    /// A terminal L1 policy-capability denial (chela#103 M1b), distinct from every other
+    /// `RuntimeError`: a caller uses [`Self::policy_id`] to map this specifically onto
+    /// `ExitCode::PolicyBlock` rather than the generic failure code every other variant of
+    /// this error maps to.
+    ///
+    /// `pub` (not `pub(crate)`) so a downstream crate's own tests — e.g. `chela`'s exit-code
+    /// mapping — can construct one directly rather than driving a whole `run_turn` to
+    /// produce it.
+    #[must_use]
+    pub fn policy_blocked(policy_id: &str, reason: &str) -> Self {
+        Self {
+            message: reason.to_string(),
+            policy_id: Some(policy_id.to_string()),
+        }
+    }
+
+    /// `Some` only for a terminal L1 policy-capability denial. Every other `RuntimeError`
+    /// (a stream fault, an iteration ceiling, a provider error) is `None`.
+    #[must_use]
+    pub fn policy_id(&self) -> Option<&str> {
+        self.policy_id.as_deref()
     }
 }
 
@@ -157,7 +183,10 @@ pub struct ConversationRuntime<C, T> {
     api_client: C,
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
-    policy_context: PolicyContext,
+    /// `None` means never measured — distinct from `Some(PolicyContext::default())`, which
+    /// an explicit `.with_policy_context(..)` call chose. See the [`PolicyEngine::check`]
+    /// trait doc for why a credential-aware engine must be able to tell the two apart.
+    policy_context: Option<PolicyContext>,
     system_prompt: Vec<String>,
     max_iterations: usize,
     usage_tracker: UsageTracker,
@@ -173,8 +202,10 @@ where
     /// `policy_engine` accepts anything that converts into `Box<dyn PolicyEngine>` —
     /// a `Box<dyn PolicyEngine>` itself, or the legacy [`crate::permissions::PermissionPolicy`]
     /// stub, so existing call sites passing `PermissionPolicy::allow_all()` keep compiling
-    /// unchanged. `PolicyContext` defaults to [`PolicyContext::default`]; use
-    /// [`Self::with_policy_context`] to supply the real one.
+    /// unchanged. The policy context starts unmeasured (`None`); use
+    /// [`Self::with_policy_context`] to supply one. A credential-aware engine (chela-policy's
+    /// `HeadlessPolicy`) denies `bash` against `None` rather than guess it is safe — see
+    /// that engine's doc for why this must not default to `PolicyContext::default()` here.
     #[must_use]
     pub fn new(
         session: Session,
@@ -189,7 +220,7 @@ where
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
-            policy_context: PolicyContext::default(),
+            policy_context: None,
             system_prompt,
             max_iterations: usize::MAX,
             usage_tracker,
@@ -205,10 +236,11 @@ where
         self
     }
 
-    /// Supply the [`PolicyContext`] the policy engine checks tool calls against.
+    /// Supply the [`PolicyContext`] the policy engine checks tool calls against. Marks it
+    /// measured — see the `policy_context` field doc for what leaving this uncalled means.
     #[must_use]
     pub fn with_policy_context(mut self, policy_context: PolicyContext) -> Self {
-        self.policy_context = policy_context;
+        self.policy_context = Some(policy_context);
         self
     }
 
@@ -320,7 +352,7 @@ where
                     self.policy_engine.as_ref(),
                     &tool_name,
                     &input,
-                    &self.policy_context,
+                    self.policy_context.as_ref(),
                 );
                 let result_message = match decision {
                     PolicyDecision::Allow => {
@@ -334,10 +366,17 @@ where
                             };
                         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
                     }
-                    PolicyDecision::Deny { reason } => {
-                        self.observer
-                            .on_policy_block(self.policy_engine.policy_id(), &reason);
+                    PolicyDecision::Deny { policy_id, reason } => {
+                        self.observer.on_policy_block(&policy_id, &reason);
                         ConversationMessage::tool_result(tool_use_id, tool_name, reason, true)
+                    }
+                    // The CAPABILITY is denied, not this one call — the turn cannot
+                    // continue (design §7; chela#103 M1b). Unlike `Deny` above, no
+                    // `tool_result` is pushed: the process is about to exit, and there is
+                    // no next turn in which the model could read one.
+                    PolicyDecision::DenyTerminal { policy_id, reason } => {
+                        self.observer.on_policy_block(&policy_id, &reason);
+                        return Err(RuntimeError::policy_blocked(&policy_id, &reason));
                     }
                 };
                 if let Some(ContentBlock::ToolResult {
@@ -428,11 +467,12 @@ fn evaluate_policy(
     engine: &dyn PolicyEngine,
     tool_name: &str,
     input: &str,
-    ctx: &PolicyContext,
+    ctx: Option<&PolicyContext>,
 ) -> PolicyDecision {
     match serde_json::from_str::<serde_json::Value>(input) {
         Ok(parsed @ serde_json::Value::Object(_)) => engine.check(tool_name, &parsed, ctx),
         Ok(_) => PolicyDecision::Deny {
+            policy_id: engine.policy_id().to_string(),
             reason: format!(
                 "tool input for `{tool_name}` is not a JSON object, so policy `{}` cannot \
                  evaluate it structurally; denying rather than guessing",
@@ -440,6 +480,7 @@ fn evaluate_policy(
             ),
         },
         Err(error) => PolicyDecision::Deny {
+            policy_id: engine.policy_id().to_string(),
             reason: format!(
                 "tool input for `{tool_name}` is not valid JSON, so policy `{}` cannot \
                  evaluate it; denying rather than guessing ({error})",
@@ -734,9 +775,10 @@ mod tests {
             &self,
             tool_name: &str,
             _input: &serde_json::Value,
-            _ctx: &PolicyContext,
+            _ctx: Option<&PolicyContext>,
         ) -> PolicyDecision {
             PolicyDecision::Deny {
+                policy_id: "deny-all-test".to_string(),
                 reason: format!("policy denies {tool_name}"),
             }
         }
@@ -969,6 +1011,180 @@ mod tests {
                 "deny-all-test".to_string(),
                 "policy denies work".to_string()
             )]
+        );
+    }
+
+    /// Denies the capability outright — the M1b L1 shape, terminal rather than per-call.
+    struct DenyTerminalPolicy;
+    impl PolicyEngine for DenyTerminalPolicy {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            PolicyDecision::DenyTerminal {
+                policy_id: "deny-terminal-test".to_string(),
+                reason: format!("capability denied: {tool_name}"),
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "deny-terminal-test"
+        }
+    }
+
+    #[test]
+    fn a_terminal_denial_aborts_the_turn_and_notifies_the_observer() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct RecordingObserver(Rc<RefCell<Vec<(String, String)>>>);
+        impl super::TurnObserver for RecordingObserver {
+            fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+                self.0
+                    .borrow_mut()
+                    .push((policy_id.to_string(), reason.to_string()));
+            }
+        }
+
+        struct OneToolUse;
+        impl ApiClient for OneToolUse {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                // The proof that the loop does not ask for a second turn is structural, not
+                // behavioural: `DenyTerminalPolicy` denies this very call, and `run_turn`
+                // returns `Err` from inside the SAME iteration, before it would ever loop
+                // back to call `stream` again — so this mock has only one arm to begin with,
+                // not a guard against a second call.
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "work".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let blocks = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolUse,
+            StaticToolExecutor::new().register("work", |_input| {
+                panic!(
+                    "the tool executor must never run when the policy engine denies the capability"
+                )
+            }),
+            Box::new(DenyTerminalPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(RecordingObserver(blocks.clone())));
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("a terminal denial must abort the turn, not continue it");
+
+        assert_eq!(error.policy_id(), Some("deny-terminal-test"));
+        assert_eq!(
+            blocks.borrow().as_slice(),
+            [(
+                "deny-terminal-test".to_string(),
+                "capability denied: work".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_generic_runtime_error_has_no_policy_id() {
+        // The distinction main.rs keys `ExitCode::PolicyBlock` on: an ordinary failure
+        // (e.g. the iteration ceiling) must not be mistaken for a policy denial.
+        assert_eq!(RuntimeError::new("boom").policy_id(), None);
+    }
+
+    /// Allows every tool except `danger`, which it denies terminally — for proving the
+    /// per-position behaviour of a terminal denial arriving alongside an already-allowed
+    /// call in the same batch, not just as the sole or first call.
+    struct DenyTerminalForDanger;
+    impl PolicyEngine for DenyTerminalForDanger {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == "danger" {
+                PolicyDecision::DenyTerminal {
+                    policy_id: "deny-terminal-mid-batch-test".to_string(),
+                    reason: "danger is denied".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "deny-terminal-mid-batch-test"
+        }
+    }
+
+    #[test]
+    fn a_terminal_denial_mid_batch_still_lets_the_prior_allowed_call_run_but_aborts_before_the_next(
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct BatchOnce;
+        impl ApiClient for BatchOnce {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "work".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "tool-2".to_string(),
+                        name: "danger".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let executed = Rc::new(RefCell::new(Vec::new()));
+        let executed_for_handler = Rc::clone(&executed);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BatchOnce,
+            StaticToolExecutor::new()
+                .register("work", move |_input| {
+                    executed_for_handler.borrow_mut().push("work".to_string());
+                    Ok(String::new())
+                })
+                .register("danger", |_input| {
+                    panic!("danger must never execute — it was denied before dispatch")
+                }),
+            Box::new(DenyTerminalForDanger) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("a terminal denial anywhere in the batch must abort the turn");
+
+        assert_eq!(error.policy_id(), Some("deny-terminal-mid-batch-test"));
+        assert_eq!(
+            executed.borrow().as_slice(),
+            ["work".to_string()],
+            "the earlier allowed call in the same batch must still have run"
         );
     }
 

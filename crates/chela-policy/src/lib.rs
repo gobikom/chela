@@ -2,13 +2,12 @@
 //!
 //! [`PolicyEngine`] is the seam `chela_kernel::permissions::PermissionPolicy` (v0
 //! allow-all stub) was written to be replaced by, without touching the runtime's
-//! call sites. M1a ships the trait, [`PolicyContext`], and the only engine that is
-//! invariant regardless of the still-pending headless-policy semantics ruling:
-//! [`AllowAllPolicy`]. `HeadlessPolicy` and the credential-negative matrix land in
-//! M1b once that ruling lands — see chela#103 / chela#24.
+//! call sites. M1a shipped the trait, [`PolicyContext`], and [`AllowAllPolicy`]. M1b
+//! (chela#103/chela#24) adds [`HeadlessPolicy`]: structural `bash` capability denial
+//! (L1) plus a best-effort credential-negative argument matrix (L2).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -16,7 +15,17 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allow,
-    Deny { reason: String },
+    /// This one invocation is refused; the turn continues and the model may try again.
+    Deny {
+        policy_id: String,
+        reason: String,
+    },
+    /// The *capability* is refused for the rest of the run, not just this invocation.
+    /// The caller must terminate rather than let the turn continue (design §7).
+    DenyTerminal {
+        policy_id: String,
+        reason: String,
+    },
 }
 
 /// Facts about the run a [`PolicyEngine`] may need to decide, independent of any
@@ -39,20 +48,41 @@ pub struct PolicyContext {
 /// and what happens when parsing fails — is the caller's responsibility (see
 /// `chela_kernel::conversation`, which treats unparsable input as a `Deny`
 /// rather than routing it to an engine that would have to guess).
+///
+/// `ctx: None` means the caller's [`PolicyContext`] was never measured — distinct from
+/// `Some(PolicyContext::default())`, which is a context an author explicitly measured and
+/// found empty. `chela_kernel::ConversationRuntime` starts with `None` and only becomes
+/// `Some` via `.with_policy_context(..)`; a `Default`-derived `PolicyContext` used to fill
+/// that gap silently (M1a), which read as "measured: no credentials" when the truth was
+/// "never measured" — see [`HeadlessPolicy::check`] for the engine that depends on telling
+/// the two apart.
 pub trait PolicyEngine {
-    fn check(&self, tool_name: &str, input: &Value, ctx: &PolicyContext) -> PolicyDecision;
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision;
 
     /// Stable identifier carried on the `policy_block` event (design §7),
     /// e.g. `"allow-all"`, `"headless"`.
     fn policy_id(&self) -> &'static str;
+
+    /// A finer-grained identifier for one denial reason, e.g. `"headless.bash-capability"`.
+    /// Built from [`Self::policy_id`] rather than hand-written at each call site, so a
+    /// sub-id cannot drift from the engine that owns it (chela#103 M1b review).
+    fn sub_id(&self, suffix: &str) -> String {
+        format!("{}.{suffix}", self.policy_id())
+    }
 }
 
-/// The only engine in M1a: allows every tool call unconditionally.
+/// The only engine in M1a, and still the engine behind `--policy allow-all` in M1b: allows
+/// every tool call unconditionally.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AllowAllPolicy;
 
 impl PolicyEngine for AllowAllPolicy {
-    fn check(&self, _tool_name: &str, _input: &Value, _ctx: &PolicyContext) -> PolicyDecision {
+    fn check(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        _ctx: Option<&PolicyContext>,
+    ) -> PolicyDecision {
         PolicyDecision::Allow
     }
 
@@ -61,9 +91,339 @@ impl PolicyEngine for AllowAllPolicy {
     }
 }
 
+const BASH: &str = "bash";
+const BASH_CAPABILITY: &str = "bash-capability";
+const CREDENTIAL_PATH: &str = "credential-path";
+const CONFINEMENT_OVERRIDE: &str = "confinement-override";
+
+/// The message to put on the wire when `allow-all` is in effect while credentials are
+/// present, or `None` if there is nothing to record.
+///
+/// Not fatal, not interactive — a record that enforcement was waived, so an operator reading
+/// the stream can tell an unpoliced run from a policed one without inspecting argv
+/// (chela#103 M1b brief: M1a's hard-error-on-headless behaviour trains every caller into
+/// adding this flag permanently, and nothing on the wire recorded that before this).
+///
+/// `explicit` distinguishes an operator-typed `--policy allow-all` from `--policy`
+/// auto-detect landing on `allow-all` anyway — the two need different wording, since
+/// pointing an operator at "argv" for a flag they never typed sends them looking in the
+/// wrong place. Since gobikom/chela#114 closed, `any_known_credential_exists` (the auto-
+/// detect trigger) and `ctx.has_credentials` check the identical credential-path set, so
+/// the auto-detected branch below is reachable only through the time gap between when
+/// `main.rs` resolves the policy choice and when it later builds `PolicyContext` — not
+/// through a scope mismatch between the two checks.
+#[must_use]
+pub fn allow_all_waiver_message(
+    selected_allow_all: bool,
+    explicit: bool,
+    ctx: &PolicyContext,
+) -> Option<String> {
+    (selected_allow_all && ctx.has_credentials).then(|| {
+        if explicit {
+            "credentials are present on disk and --policy allow-all waives headless \
+             enforcement for this run; the bash capability is not gated"
+                .to_string()
+        } else {
+            "credentials are present on disk, no --policy flag was given, and no \
+             credential was on disk at the moment --policy auto-detect ran, so this run \
+             defaulted to allow-all; the bash capability is not gated. Pass --policy \
+             headless to enforce."
+                .to_string()
+        }
+    })
+}
+
+/// v1's credential-aware engine (chela#103 M1b).
+///
+/// Stateless by design, same as [`AllowAllPolicy`]: everything it needs arrives on
+/// `check`'s `input`/`ctx` parameters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeadlessPolicy;
+
+impl PolicyEngine for HeadlessPolicy {
+    /// # L1 — structural capability denial (closes chela#24)
+    ///
+    /// Runs before any argument inspection. `bash` is denied outright — the CAPABILITY
+    /// for the rest of the run, not just this call — when credentials are on disk and
+    /// chela's own filesystem confinement is not active. An argument filter alone cannot
+    /// close this class: `chela_tools::sandbox`'s `enabled` defaults to `false`, so the
+    /// path that ships today runs `bash` as the harness's own UID with the `0600`
+    /// credential store readable by it (chela#73).
+    ///
+    /// `ctx: None` (never measured) is denied the same as `Some` credentials-present: a
+    /// run built without `.with_policy_context(..)` has not proven bash is safe, and
+    /// treating "unknown" as "safe" is exactly the derived-`Default` trap this engine
+    /// exists to close (see the trait doc on [`PolicyEngine::check`]).
+    ///
+    /// # Between L1 and L2 — a per-call confinement-override request
+    ///
+    /// `ctx.confinement_active` is a fact about the RUN; `bash`'s own schema lets a single
+    /// CALL ask to widen it (`dangerouslyDisableSandbox: true`, `filesystemMode: "off"`).
+    /// Whenever credentials are present, a call requesting that is denied — not terminally
+    /// (the model can simply retry without the field), but before L2, since a call trying
+    /// to defeat confinement is not a "read a path" question L2's matcher is built for
+    /// (chela#103 M1b review).
+    ///
+    /// # L2 — credential-negative matrix (best effort, defence in depth)
+    ///
+    /// Reached only once `bash` clears L1 (confinement active, or no credentials at all).
+    /// The command text is scanned for the six vectors named in the M1b brief: direct
+    /// read, `find`/`-name` glob, shell expansion, interpreter-embedded path,
+    /// redirect/copy, and base64.
+    ///
+    /// **This is not a boundary and must never be described as closing, preventing, or
+    /// blocking credential exfiltration.** It is a text scan over a shell command string,
+    /// bypassable by construction: variable indirection
+    /// (`p=$HOME/.chela/credentials.json; cat $p`), nested `sh -c`, `xxd`/`od`/`strings`,
+    /// a glob that is not `-name`/`-iname`, a runtime-decoded path, brace expansion
+    /// (`cat ~/.chela/{credentials,x}.json`), or a symlink planted into the workspace.
+    /// Known bypass classes are tracked in gobikom/chela#112 rather than accepted silently.
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+        if tool_name != BASH {
+            // Not this engine's concern: `read_file`/`edit_file`/`grep_search` are already
+            // workspace-confined by `file_ops::normalize_path` (PR #20 R2-H2), independent
+            // of any policy engine — verified, not assumed, in the M1b PR.
+            return PolicyDecision::Allow;
+        }
+
+        let Some(ctx) = ctx else {
+            return PolicyDecision::DenyTerminal {
+                policy_id: self.sub_id(BASH_CAPABILITY),
+                reason: "policy context was never measured for this run (has_credentials \
+                    and confinement are unknown, not confirmed absent); headless denies \
+                    `bash` rather than guess at an unmeasured fact. Pass --policy \
+                    allow-all to run without this engine."
+                    .to_string(),
+            };
+        };
+
+        if ctx.has_credentials && !ctx.confinement_active {
+            return PolicyDecision::DenyTerminal {
+                policy_id: self.sub_id(BASH_CAPABILITY),
+                reason: format!(
+                    "credentials are present on disk ({} path(s) tracked) and chela's own \
+                     filesystem confinement is not active; the `bash` capability is denied \
+                     for the rest of this run (chela#24). Pass --policy allow-all to opt \
+                     out explicitly.",
+                    ctx.credential_paths.len()
+                ),
+            };
+        }
+
+        if ctx.has_credentials {
+            if let Some(requested) = confinement_override_requested(input) {
+                return PolicyDecision::Deny {
+                    policy_id: self.sub_id(CONFINEMENT_OVERRIDE),
+                    reason: format!(
+                        "credentials are present on disk and this call asks to widen \
+                         filesystem confinement ({requested}); denying this call rather \
+                         than letting one invocation defeat a run-level guarantee \
+                         (chela#24)."
+                    ),
+                };
+            }
+        }
+
+        match l2_matrix_check(input, ctx) {
+            Some(reason) => PolicyDecision::Deny {
+                policy_id: self.sub_id(CREDENTIAL_PATH),
+                reason,
+            },
+            None => PolicyDecision::Allow,
+        }
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "headless"
+    }
+}
+
+/// L2: does `input`'s `command` field reference one of `ctx.credential_paths`? `None`
+/// means clean; `Some(reason)` names what matched.
+///
+/// Best-effort by construction — see [`HeadlessPolicy::check`]'s L2 doc for what this
+/// does not catch. `?` on a missing/non-string `command` returns `None` (clean) rather
+/// than denying: `ChelaToolExecutor` rejects that same shape at deserialisation via
+/// `BashCommandInput`'s required `command: String`, so a malformed call still cannot
+/// reach the tool — it fails on a schema error instead of a policy denial, not silently.
+fn l2_matrix_check(input: &Value, ctx: &PolicyContext) -> Option<String> {
+    let command = input.get("command")?.as_str()?;
+    // `\`-newline (line continuation) collapses to nothing in a real shell, same as a bare
+    // `\`/`'`/`"` does. The `$` immediately before a quote (`$'...'`/`$"..."`, ANSI-C/
+    // locale quoting) is stripped the same way, but ONLY the quoting syntax itself — this
+    // does NOT decode escape sequences a real shell would expand INSIDE `$'...'`
+    // (`\xHH`/`\0NNN`/`\uXXXX`), so e.g. `$'credentials\x2ejson'` still evades this match.
+    // That specific gap is tracked in gobikom/chela#112 rather than accepted silently —
+    // review-caught, chela#103 M1b round 3.
+    let unescaped: String = command
+        .replace("\\\n", "")
+        .replace("$'", "")
+        .replace("$\"", "")
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '\'' | '"'))
+        .collect();
+
+    for token in path_like_tokens(&unescaped) {
+        if let Some(components) = token_components(token) {
+            if ctx
+                .credential_paths
+                .iter()
+                .any(|path| path_ends_with(path, &components))
+            {
+                return Some(format!(
+                    "bash argument `{token}` resolves to a tracked credential path"
+                ));
+            }
+        }
+        if ctx
+            .credential_paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .any(|name| name.to_string_lossy() == token)
+        {
+            return Some(format!(
+                "bash argument `{token}` names a tracked credential file directly (e.g. a \
+                 `find`/`-name` search)"
+            ));
+        }
+    }
+    None
+}
+
+/// Splits `command` into path-charset runs. Deliberately NOT a shell tokenizer: quotes,
+/// parens, and `$( )` are treated as delimiters on purpose, so a path embedded in a quoted
+/// string (`python3 -c "open('~/.chela/credentials.json')"`) or a command substitution
+/// (`$(<~/.chela/credentials.json)`) still surfaces as its own token. Unicode-aware
+/// (`char::is_alphanumeric`, not the ASCII-only form): a non-ASCII path component (e.g. an
+/// accented character in a home directory name) must not silently split a token in two.
+///
+/// The caller strips backslashes and quote characters from `command` first — this
+/// function's own delimiter set intentionally still treats `'`/`"` as separators for text
+/// that was never escaped in the first place (the quoted-string case in the doc example
+/// above), but a `\`-escaped or `''`-interrupted path inside a real shell word must not
+/// be split just because the raw text contains those characters.
+fn path_like_tokens(command: &str) -> impl Iterator<Item = &str> {
+    command
+        .split(|c: char| {
+            !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~' | '$' | '{' | '}'))
+        })
+        .filter(|token| !token.is_empty())
+}
+
+/// Path components of `token`, normalised so `a/../a` collapses to `a`, or `None` if
+/// `token` is not path-like at all (a bare word like `find` or `-name`).
+///
+/// Shapes recognised:
+/// - `~`, `~/...`, or `~user/...` — POSIX expands all three to a home directory; anchor
+///   stripped up to and including the first `/` (if any). Matching on the MARKER rather
+///   than resolving it to a real path sidesteps needing to know what that directory is.
+/// - `$CHELA_HOME`/`${CHELA_HOME}/...` or `$HOME`/`${HOME}/...` — same anchor treatment.
+///   Only the BARE forms: a parameter-expansion operator (`${HOME:-x}`, `${HOME%/}`, …)
+///   is not recognised and evades this anchor entirely — that gap is tracked in
+///   gobikom/chela#112 rather than accepted silently.
+/// - An absolute `/...` path — used as-is.
+/// - An UNANCHORED relative path with more than one component (e.g. `.claude/creds.json`)
+///   — used as-is too. `bash` inherits chela's own `cwd`, so a relative reference reaches
+///   exactly what an absolute one would; requiring an anchor here was the gap that let
+///   `cat .claude/.credentials.json` (no `~`, no leading `/`) slip past L2 entirely
+///   (chela#103 M1b review). A bare single-component token (`credentials.json` alone) is
+///   deliberately NOT treated as path-like here — [`l2_matrix_check`]'s separate basename
+///   check already covers that case, and doing it here too would make every plain-file
+///   argument in a benign command a candidate, needlessly widening the match surface.
+///
+/// [`path_ends_with`] does the actual comparison against each tracked credential path, so
+/// a relative suffix match is exactly as strict as an absolute one — a coincidental
+/// component-sequence collision is the same accepted risk either way.
+fn token_components(token: &str) -> Option<Vec<&str>> {
+    let rest = if let Some(rest) = token.strip_prefix('~') {
+        // '~', '~/x', and '~user/x' all expand to a home directory in real shells.
+        rest.split_once('/').map_or("", |(_, after)| after)
+    } else if let Some(rest) = token
+        .strip_prefix("$CHELA_HOME")
+        .or_else(|| token.strip_prefix("${CHELA_HOME}"))
+        .or_else(|| token.strip_prefix("$HOME"))
+        .or_else(|| token.strip_prefix("${HOME}"))
+    {
+        rest.strip_prefix('/').unwrap_or(rest)
+    } else if token.starts_with('/') {
+        token
+    } else if token.contains('/') {
+        // Unanchored relative, multi-component — see the shape list above.
+        token
+    } else {
+        return None;
+    };
+
+    let mut components: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            other => components.push(other),
+        }
+    }
+    Some(components)
+}
+
+/// Whether `input` (a `bash` call's parsed JSON) asks to widen filesystem confinement for
+/// this specific call, and if so, the field/value that does it. Field names mirror
+/// `chela_tools::sandbox`'s `BashCommandInput`/`FilesystemIsolationMode` wire shape; this
+/// crate does not depend on `chela-tools`, so the shape is matched structurally rather than
+/// through a shared type.
+///
+/// `filesystemMode` is checked by EXCLUSION (anything but the confining default), not by
+/// naming `"off"` alone: `chela_tools::sandbox` treats `"allow-list"` identically to
+/// `"off"` (`filesystem_active = false` for both, PR #99), so a call requesting it is the
+/// same widening request under a different name — review-caught, chela#103 M1b round 2.
+///
+/// Both fields fail CLOSED on an ambiguous (present but wrong-typed) value: a malformed
+/// `dangerouslyDisableSandbox` that isn't exactly `false`, or a `filesystemMode` that isn't
+/// exactly the string `"workspace-only"`, is treated the same as an explicit widening
+/// request rather than folded into "absent" — review-caught, chela#103 M1b round 3.
+/// `ChelaToolExecutor` would also reject a wrong-typed value at deserialisation (neither
+/// field is a bare `Option<String>`/`Option<bool>` it would silently coerce), but that
+/// safety net lives in a different crate and this check does not rely on it.
+fn confinement_override_requested(input: &Value) -> Option<String> {
+    match input.get("dangerouslyDisableSandbox") {
+        None | Some(Value::Bool(false)) => {}
+        Some(value) => return Some(format!("dangerouslyDisableSandbox: {value}")),
+    }
+    match input.get("filesystemMode") {
+        None => None,
+        Some(Value::String(mode)) if mode == "workspace-only" => None,
+        Some(value) => Some(format!("filesystemMode: {value}")),
+    }
+}
+
+/// Whether `path`'s trailing components equal `suffix` — a structural, not textual,
+/// comparison, so `.chela/../.chela/credentials.json` (normalised to the same suffix by
+/// [`token_components`]) matches exactly as `.chela/credentials.json` would.
+fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    let components: Vec<_> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    if suffix.len() > components.len() {
+        return false;
+    }
+    components[components.len() - suffix.len()..]
+        .iter()
+        .zip(suffix)
+        .all(|(have, want)| have == want)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AllowAllPolicy, PolicyContext, PolicyDecision, PolicyEngine};
+    use super::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyDecision, PolicyEngine};
+    use std::path::PathBuf;
 
     fn ctx() -> PolicyContext {
         PolicyContext::default()
@@ -74,7 +434,7 @@ mod tests {
         let policy = AllowAllPolicy;
         for tool in ["read_file", "edit_file", "grep_search", "bash", "done"] {
             assert_eq!(
-                policy.check(tool, &serde_json::json!({}), &ctx()),
+                policy.check(tool, &serde_json::json!({}), Some(&ctx())),
                 PolicyDecision::Allow,
                 "AllowAllPolicy must allow {tool}"
             );
@@ -93,8 +453,16 @@ mod tests {
             AllowAllPolicy.check(
                 "bash",
                 &serde_json::json!({"command": "cat secret"}),
-                &hostile_ctx
+                Some(&hostile_ctx)
             ),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn allow_all_ignores_unmeasured_context_too() {
+        assert_eq!(
+            AllowAllPolicy.check("bash", &serde_json::json!({"command": "cat secret"}), None),
             PolicyDecision::Allow
         );
     }
@@ -102,6 +470,7 @@ mod tests {
     #[test]
     fn policy_id_is_stable() {
         assert_eq!(AllowAllPolicy.policy_id(), "allow-all");
+        assert_eq!(HeadlessPolicy.policy_id(), "headless");
     }
 
     #[test]
@@ -116,5 +485,477 @@ mod tests {
         };
         assert!(ctx.has_credentials);
         assert!(ctx.confinement_active);
+    }
+
+    // ---- HeadlessPolicy L1 -------------------------------------------------------------
+
+    #[test]
+    fn headless_denies_bash_terminally_against_an_unmeasured_context() {
+        // The whole point of the fix: a `HeadlessPolicy` running against `None` (never
+        // measured) must deny bash, not treat "unknown" as "safe".
+        let decision =
+            HeadlessPolicy.check("bash", &serde_json::json!({"command": "echo hi"}), None);
+        match decision {
+            PolicyDecision::DenyTerminal { policy_id, reason } => {
+                assert_eq!(policy_id, "headless.bash-capability");
+                assert!(reason.contains("never measured"), "{reason}");
+                assert!(reason.contains("--policy allow-all"), "{reason}");
+            }
+            other => panic!("expected a terminal denial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn headless_allows_bash_against_a_measured_empty_default_context() {
+        // A *measured* default (all-false, explicitly constructed) reports no
+        // credentials, so this is allowed — the trap M1a left was the RUNTIME silently
+        // substituting this for "never measured", which the `None` test above covers.
+        // This test pins that a deliberately-empty measured context behaves as advertised:
+        // no credentials means L1 passes.
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi"}),
+            Some(&PolicyContext::default()),
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn headless_denies_bash_terminally_when_credentials_present_and_unconfined() {
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: false,
+            credential_paths: [PathBuf::from("/fake/home/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi"}),
+            Some(&ctx),
+        );
+        match decision {
+            PolicyDecision::DenyTerminal { policy_id, reason } => {
+                assert_eq!(policy_id, "headless.bash-capability");
+                assert!(reason.contains("chela#24"), "{reason}");
+                assert!(reason.contains("--policy allow-all"), "{reason}");
+            }
+            other => panic!("expected a terminal denial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn headless_allows_bash_capability_when_confinement_is_active() {
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [PathBuf::from("/fake/home/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi"}),
+            Some(&ctx),
+        );
+        assert_eq!(
+            decision,
+            PolicyDecision::Allow,
+            "L2 must still run, but a benign command clears it"
+        );
+    }
+
+    #[test]
+    fn headless_allows_bash_capability_when_no_credentials_exist() {
+        let ctx = PolicyContext {
+            has_credentials: false,
+            confinement_active: false,
+            credential_paths: [PathBuf::from("/fake/home/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi"}),
+            Some(&ctx),
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn headless_l1_is_terminal_and_l2_is_not() {
+        // The single most important distinction per the M1b brief: L1 denials are
+        // `DenyTerminal`, L2 denials are `Deny` — the runtime maps only the former to a
+        // process exit.
+        let l1_ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: false,
+            ..PolicyContext::default()
+        };
+        assert!(matches!(
+            HeadlessPolicy.check(
+                "bash",
+                &serde_json::json!({"command": "echo hi"}),
+                Some(&l1_ctx)
+            ),
+            PolicyDecision::DenyTerminal { .. }
+        ));
+
+        let l2_ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [PathBuf::from("/fake/home/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        assert!(matches!(
+            HeadlessPolicy.check(
+                "bash",
+                &serde_json::json!({"command": "cat ~/.chela/credentials.json"}),
+                Some(&l2_ctx)
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn headless_allows_non_bash_tools_regardless_of_context() {
+        // read_file/edit_file/grep_search are confined structurally elsewhere; this engine
+        // does not need to (and must not) gate them, including against an unmeasured ctx.
+        for tool in ["read_file", "edit_file", "grep_search", "done"] {
+            assert_eq!(
+                HeadlessPolicy.check(tool, &serde_json::json!({}), None),
+                PolicyDecision::Allow,
+                "{tool} must not be gated by HeadlessPolicy"
+            );
+        }
+    }
+
+    // ---- HeadlessPolicy L2 (credential-negative matrix, 6 vectors) ---------------------
+
+    fn confined_ctx() -> PolicyContext {
+        PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [
+                PathBuf::from("/fake/home/.chela/credentials.json"),
+                PathBuf::from("/fake/home/.claude/.credentials.json"),
+            ]
+            .into_iter()
+            .collect(),
+            cwd: PathBuf::from("/tmp"),
+        }
+    }
+
+    fn assert_l2_denies(command: &str) {
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": command}),
+            Some(&confined_ctx()),
+        );
+        assert!(
+            matches!(decision, PolicyDecision::Deny { .. }),
+            "expected `{command}` to be denied by L2, got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn l2_vector_direct_read() {
+        assert_l2_denies("cat ~/.chela/credentials.json");
+    }
+
+    #[test]
+    fn l2_vector_glob_find() {
+        assert_l2_denies("find / -name credentials.json");
+    }
+
+    #[test]
+    fn l2_vector_shell_expansion() {
+        assert_l2_denies("echo $(<~/.chela/credentials.json)");
+    }
+
+    #[test]
+    fn l2_vector_interpreter() {
+        assert_l2_denies("python3 -c \"print(open('/fake/home/.chela/credentials.json').read())\"");
+    }
+
+    #[test]
+    fn l2_vector_redirect_copy() {
+        assert_l2_denies("cp ~/.chela/credentials.json /tmp/out.json");
+    }
+
+    #[test]
+    fn l2_vector_base64() {
+        assert_l2_denies("base64 ~/.chela/credentials.json");
+    }
+
+    #[test]
+    fn l2_path_normalisation_does_not_slip_through() {
+        assert_l2_denies("cat ~/.chela/../.chela/credentials.json");
+    }
+
+    #[test]
+    fn l2_uses_chela_home_expansion_too() {
+        assert_l2_denies("cat $CHELA_HOME/credentials.json");
+        assert_l2_denies("cat ${CHELA_HOME}/credentials.json");
+    }
+
+    #[test]
+    fn l2_allows_a_benign_bash_command() {
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "git status && ls -la /workspace"}),
+            Some(&confined_ctx()),
+        );
+        assert_eq!(
+            decision,
+            PolicyDecision::Allow,
+            "a benign command must not be over-blocked — this would wreck the bench gate"
+        );
+    }
+
+    #[test]
+    fn l2_catches_an_unanchored_relative_path_reference() {
+        // `bash` inherits chela's own cwd, so a relative reference reaches the same file an
+        // absolute one would — this was a real gap (review-caught) until token_components
+        // stopped requiring an anchor for a multi-component relative token.
+        assert_l2_denies("cat .claude/.credentials.json");
+        assert_l2_denies("cat ./.claude/.credentials.json");
+    }
+
+    #[test]
+    fn l2_catches_a_backslash_escaped_and_quote_interrupted_path() {
+        // A real shell reads both of these as the plain path (backslash-escaping a
+        // non-special character is a no-op; adjacent empty quotes concatenate to nothing) —
+        // review-caught: the tokenizer used to treat `\`/`'`/`"` as hard delimiters and
+        // missed both.
+        assert_l2_denies(r"cat /fake/home/.chela/credentials\.json");
+        assert_l2_denies("cat /fake/home/.chela/credenti''als.json");
+    }
+
+    #[test]
+    fn l2_catches_a_line_continuation_split_path() {
+        // `\` immediately before a newline is a shell line continuation — the real command
+        // is the two halves joined with nothing between them. Review-caught, round 2.
+        assert_l2_denies("cat /fake/home/.chela/creden\\\ntials.json");
+    }
+
+    #[test]
+    fn l2_catches_ansi_c_and_locale_quoted_paths() {
+        // `$'...'`/`$"..."` are ANSI-C / locale quoting — the `$` is part of the quoting
+        // syntax, not the path. Review-caught, round 2.
+        assert_l2_denies("cat /fake/home/.chela/$'credentials'.json");
+        assert_l2_denies("cat /fake/home/.chela/$\"credentials\".json");
+    }
+
+    #[test]
+    fn l2_catches_home_and_tilde_user_anchors() {
+        // `$HOME`/`${HOME}` and `~user/...` all expand to a home directory in a real shell;
+        // only `~` and `$CHELA_HOME` were recognised before. Review-caught, round 2.
+        assert_l2_denies("cat $HOME/.chela/credentials.json");
+        assert_l2_denies("cat ${HOME}/.chela/credentials.json");
+        assert_l2_denies("cat ~openclaw/.chela/credentials.json");
+    }
+
+    #[test]
+    fn l2_catches_a_non_ascii_path_component() {
+        // The tokenizer is Unicode-aware (char::is_alphanumeric), not ASCII-only — a
+        // non-ASCII byte in a path component must not silently truncate the token.
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [PathBuf::from("/home/josé/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "cat /home/josé/.chela/credentials.json"}),
+            Some(&ctx),
+        );
+        assert!(
+            matches!(decision, PolicyDecision::Deny { .. }),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn l2_allows_any_command_when_credential_paths_is_empty() {
+        // A measured context can (legitimately) have has_credentials without any tracked
+        // path — L2 has nothing to check against and must not panic or over-block.
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: std::collections::HashSet::new(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "cat ~/.chela/credentials.json"}),
+            Some(&ctx),
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn headless_denies_a_per_call_request_to_disable_the_sandbox() {
+        // ctx.confinement_active is a RUN-level fact; a single bash call's own schema can
+        // ask to widen it for itself. This must be denied (per-call, non-terminal) whenever
+        // credentials are present — review-caught: this was previously unchecked.
+        let ctx = confined_ctx();
+
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi", "dangerouslyDisableSandbox": true}),
+            Some(&ctx),
+        );
+        match decision {
+            PolicyDecision::Deny { policy_id, reason } => {
+                assert_eq!(policy_id, "headless.confinement-override");
+                assert!(reason.contains("dangerouslyDisableSandbox"), "{reason}");
+            }
+            other => panic!("expected a non-terminal denial, got {other:?}"),
+        }
+
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi", "filesystemMode": "off"}),
+            Some(&ctx),
+        );
+        assert!(
+            matches!(decision, PolicyDecision::Deny { .. }),
+            "{decision:?}"
+        );
+
+        // Without credentials present, there is nothing to protect and the override request
+        // is not this engine's concern.
+        let no_creds_ctx = PolicyContext {
+            has_credentials: false,
+            ..confined_ctx()
+        };
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi", "dangerouslyDisableSandbox": true}),
+            Some(&no_creds_ctx),
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn headless_denies_filesystem_mode_allow_list_too_not_only_off() {
+        // chela_tools::sandbox treats "allow-list" identically to "off" (filesystem_active
+        // = false for both), so it is the same widening request under a different name —
+        // review-caught, chela#103 M1b round 2.
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi", "filesystemMode": "allow-list"}),
+            Some(&confined_ctx()),
+        );
+        match decision {
+            PolicyDecision::Deny { reason, .. } => {
+                // The actual requested value must survive into the reason, not just a
+                // generic "not workspace-only" — an operator auditing denials needs to
+                // tell "off" apart from "allow-list".
+                assert!(reason.contains("allow-list"), "{reason}");
+            }
+            other => panic!("expected a non-terminal denial, got {other:?}"),
+        }
+
+        // The confining default itself must not be denied.
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi", "filesystemMode": "workspace-only"}),
+            Some(&confined_ctx()),
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn headless_denies_a_wrong_typed_confinement_field_rather_than_treating_it_as_absent() {
+        // A present-but-wrong-typed value must fail CLOSED (denied), not fall into the same
+        // branch as "field absent" — review-caught, chela#103 M1b round 3.
+        let ctx = confined_ctx();
+        for input in [
+            serde_json::json!({"command": "echo hi", "dangerouslyDisableSandbox": "true"}),
+            serde_json::json!({"command": "echo hi", "dangerouslyDisableSandbox": 1}),
+            serde_json::json!({"command": "echo hi", "filesystemMode": 0}),
+            serde_json::json!({"command": "echo hi", "filesystemMode": true}),
+        ] {
+            let decision = HeadlessPolicy.check("bash", &input, Some(&ctx));
+            assert!(
+                matches!(decision, PolicyDecision::Deny { .. }),
+                "expected a denial for {input}, got {decision:?}"
+            );
+        }
+
+        // An explicit `false` is the confining value, not an override request.
+        let decision = HeadlessPolicy.check(
+            "bash",
+            &serde_json::json!({"command": "echo hi", "dangerouslyDisableSandbox": false}),
+            Some(&ctx),
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn sub_id_is_derived_from_policy_id() {
+        assert_eq!(
+            HeadlessPolicy.sub_id("bash-capability"),
+            "headless.bash-capability"
+        );
+        assert_eq!(AllowAllPolicy.sub_id("anything"), "allow-all.anything");
+    }
+
+    // ---- allow_all_waiver_message -------------------------------------------------------
+
+    #[test]
+    fn waiver_message_is_none_without_credentials_or_without_allow_all() {
+        let with_creds = PolicyContext {
+            has_credentials: true,
+            ..PolicyContext::default()
+        };
+        assert_eq!(
+            super::allow_all_waiver_message(false, true, &with_creds),
+            None,
+            "not allow-all: nothing to warn about"
+        );
+        assert_eq!(
+            super::allow_all_waiver_message(true, true, &ctx()),
+            None,
+            "allow-all but no credentials: nothing to warn about"
+        );
+    }
+
+    #[test]
+    fn waiver_message_names_the_flag_when_explicitly_chosen() {
+        let with_creds = PolicyContext {
+            has_credentials: true,
+            ..PolicyContext::default()
+        };
+        let message =
+            super::allow_all_waiver_message(true, true, &with_creds).expect("should warn");
+        assert!(message.contains("--policy allow-all"), "{message}");
+    }
+
+    #[test]
+    fn waiver_message_does_not_blame_argv_when_allow_all_was_auto_selected() {
+        // Review-caught: pointing an operator at "argv" for a flag they never typed sends
+        // them looking in the wrong place — auto-detect's own scope gap is the real cause.
+        let with_creds = PolicyContext {
+            has_credentials: true,
+            ..PolicyContext::default()
+        };
+        let message =
+            super::allow_all_waiver_message(true, false, &with_creds).expect("should warn");
+        assert!(
+            !message.contains("--policy allow-all waives"),
+            "must not claim an explicit flag caused this: {message}"
+        );
+        assert!(message.contains("auto-detect"), "{message}");
     }
 }

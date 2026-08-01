@@ -617,7 +617,7 @@ rm -rf "$ALLTEST_TREE"
 DELTA_TREE=$(fixture_tree)
 {
   printf 'const REAL: u8 = 0;\n#[cfg(test)]\nmod t {\n'
-  # Must EXCEED the recorded baseline for chela (347), or the delta is a decrease and this
+  # Must EXCEED the recorded baseline for chela (389), or the delta is a decrease and this
   # fixture asserts the wrong direction — which is how it was first written.
   seq 1 400 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
   printf '}\n'
@@ -626,7 +626,7 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # THE EXACT NUMBER. Required in round 2, reported done, and not applied — this line was
 # byte-identical across both commits while the report said otherwise. A substring match here
 # passes with the delta hardcoded to +1 against a true difference of 200.
-if ! grep -q "test LOC +56 vs baseline 347" <<<"$delta_output"; then
+if ! grep -q "test LOC +14 vs baseline 389" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -663,14 +663,14 @@ expect_line() {
   fi
 }
 expect_line "chela-context = 1138 / 3500 (excluded 396 test LOC)"
-expect_line "chela-kernel = 1350 / 6000 (excluded 1249 test LOC)"
-expect_line "chela-policy = 53 / 2500 (excluded 52 test LOC)"
-expect_line "chela-providers = 3501 / 4000 (excluded 3481 test LOC)"
+expect_line "chela-kernel = 1389 / 6000 (excluded 1408 test LOC)"
+expect_line "chela-policy = 395 / 2500 (excluded 492 test LOC)"
+expect_line "chela-providers = 3504 / 4000 (excluded 3481 test LOC)"
 expect_line "chela-rpc = 1 / 1500 (excluded 0 test LOC)"
 expect_line "chela-tools = 2722 / 4000 (excluded 2439 test LOC)"
 expect_line "chela-transport = 258 / 1500 (excluded 327 test LOC)"
-expect_line "chela = 496 / 500 (excluded 347 test LOC)"
-expect_line "total = 9519 / 25000 (excluded 8291 test LOC)"
+expect_line "chela = 500 / 500 (excluded 389 test LOC)"
+expect_line "total = 9907 / 25000 (excluded 8932 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

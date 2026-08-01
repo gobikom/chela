@@ -787,21 +787,47 @@ their own store over ours, substituting a token without ever reading the one the
 |---|---|---|---|
 | 2026-07-26 | crates/chela-providers/src/oauth.rs | New `create_private_dir`: `DirBuilder` with mode 0700 for a fresh directory, and **repairs** the mode when the directory already exists | Repairing matters as much as creating — the common case is a store left by an earlier run under a different umask. Test covers both paths |
 
-#### M2-5 — tracking item, deliberately NOT patched: **gobikom/chela#24**
+#### M2-5 — **gobikom/chela#24: closed by chela#103 M1b's `HeadlessPolicy`**
 
 `allow_all` plus unsandboxed `bash` was a documented v0 residual from M1. It was bounded then
-because nothing was on disk to lose. **M2 is where it becomes reachable:** a real token now
-sits in `$CHELA_HOME`, `chela -p` is non-interactive, no `bwrap` wraps a direct invocation, and
-the token is readable by absolute path — so `harden_env!` does not help, because scrubbing
+because nothing was on disk to lose. M2 is where it became reachable: a real token sits in
+`$CHELA_HOME`, `chela -p` is non-interactive, no `bwrap` wraps a direct invocation, and the
+token is readable by absolute path — so `harden_env!` does not help, because scrubbing
 environment variables and pinning `HOME` does not prevent `cat <abs path>`.
 
-Filed against the v1 policy engine with acceptance criteria, including that `chela -p` must
-refuse unsandboxed `bash` once that engine exists, surfacing `policy_block` and exit 2 (both
-reserved in §7 and deliberately unimplemented in v0).
+M1b (`crates/chela-policy/src/lib.rs`) closes this with two layered controls:
+
+- **L1 — structural capability denial (this is what discharges #24):** `HeadlessPolicy`
+  denies the `bash` capability outright — terminating the run with `ExitCode::PolicyBlock`
+  (2) — whenever credentials are present and chela's own filesystem confinement
+  (`chela_tools::sandbox`) is not active. It also fails closed against a `PolicyContext`
+  that was never measured — treated the same as one that measured credentials present, NOT
+  the same as one that measured none. `--policy allow-all` is the auditable opt-out #24 AC1
+  asks for; selecting it bypasses this engine entirely, and doing so while credentials are
+  present now emits a `policy_waived` record on the wire.
+- **L2 — credential-negative matrix (defence in depth, NOT a boundary):** once `bash`
+  clears L1, a best-effort argument scan denies six enumerated vectors (direct read,
+  `find`/`-name`, shell expansion, interpreter-embedded path, redirect/copy, base64), plus a
+  per-call request to widen filesystem confinement (`dangerouslyDisableSandbox`,
+  `filesystemMode: "off"`) while credentials are present. This is bypassable by construction
+  (variable indirection, nested `sh -c`, byte-dump tools, runtime-decoded paths, a planted
+  symlink — tracked in gobikom/chela#112) and must never be described as closing or
+  preventing credential exfiltration on its own.
+
+**gobikom/chela#114, found and closed within this PR:** `--policy` auto-detect originally
+triggered only on chela's own `$CHELA_HOME/credentials.json` (M1a, deliberately — keying it
+on the read-only Claude Code fallback store too would have made every bench run, which
+ro-binds that path, auto-select `headless`). PR #109 (merged before this one) made the bench
+harness pass `--policy allow-all` explicitly, so auto-detect no longer runs for it at all —
+the narrower trigger was protecting nothing while leaving a run authenticating purely via the
+fallback store unpoliced. `any_known_credential_exists` (`crates/chela/src/main.rs`,
+formerly `chela_own_credentials_exist`) now checks every store `PolicyContext` already did,
+closing that gap. Verified before widening: `origin/main`'s `bench/run.py` passes
+`--policy allow-all` explicitly, and no other invoker of the `chela` binary was found.
 
 **AC4 does not cover this** and must not be read as doing so: AC4 is about the auth *failure*
 path not leaking a token into output or logs. It says nothing about a successful run's tool
-surface being able to read the credential file.
+surface being able to read the credential file — that is what L1/L2 above address.
 
 #### Verified clean by the same review (recorded so the evidence is not lost)
 

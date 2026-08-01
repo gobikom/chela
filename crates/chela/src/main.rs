@@ -5,12 +5,12 @@
 //! chela login
 //! ```
 //!
-//! Exit codes per design §7: 0 clean, 1 task failed, 3 provider auth failure, 10 internal.
-//! `chela_transport::ExitCode::PolicyBlock` (2) exists but this binary never returns it —
-//! a policy denial becomes an `is_error` tool_result and the turn continues; whether a
-//! denial should instead terminate the run with exit 2 is what M1b's headless-policy
-//! ruling decides (chela#103/chela#24). 4 (context exhausted after compact) remains
-//! entirely unimplemented — compaction is unrelated to this milestone.
+//! Exit codes per design §7: 0 clean, 1 task failed, 2 policy capability denied (L1,
+//! chela#103 M1b), 3 provider auth failure, 10 internal. A PER-CALL policy denial (L2)
+//! stays an `is_error` tool_result and the turn continues; only an L1 capability denial
+//! returns exit 2 — see `chela_policy::PolicyDecision` for the distinction. 4 (context
+//! exhausted after compact) remains entirely unimplemented — compaction is unrelated to
+//! this milestone.
 
 use std::collections::{BTreeSet, HashSet};
 use std::process::ExitCode as ProcessExitCode;
@@ -18,7 +18,7 @@ use std::process::ExitCode as ProcessExitCode;
 use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
 };
-use chela_policy::{AllowAllPolicy, PolicyContext, PolicyEngine};
+use chela_policy::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyEngine};
 use chela_providers::{classify_auth_failure, resolve_startup_auth_source};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::{Event, ExitCode, StreamEmitter};
@@ -39,7 +39,7 @@ OPTIONS:
                           (e.g. --model agent/claude-sonnet-5)
         --cwd <dir>           Run with this working directory
         --policy <p>          Policy engine: allow-all | headless.
-                          Default: headless if chela's own credential store
+                          Default: headless if a known credential store
                           exists, allow-all otherwise.
     -h, --help                Print this help
     -V, --version             Print the version
@@ -47,6 +47,7 @@ OPTIONS:
 EXIT CODES:
     0   clean
     1   task failed
+    2   policy capability denied (L1)
     3   provider auth failure
     10  internal error
 ";
@@ -276,48 +277,42 @@ fn path_might_hold_credentials(path: &std::path::Path) -> bool {
     }
 }
 
-/// Chela's own credential store — `$CHELA_HOME/credentials.json`.
+/// Every credential store the auth resolver can read from — chela's own
+/// (`$CHELA_HOME/credentials.json`) AND the read-only Claude Code fallback. Widened
+/// chela#103 M1b round 2 (gobikom/chela#114): bench passes `--policy allow-all` explicitly
+/// (PR #109), so the narrower chela-only set this replaced was protecting nothing while
+/// leaving a fallback-only auth configuration unpoliced.
 ///
-/// Deliberately NOT `~/.claude/.credentials.json` (the Claude CLI token bench ro-binds
-/// into the sandbox): keying the `--policy` auto-detect TRIGGER on that path would make
-/// every bench run auto-select `headless`, wrecking the bench gate. `PolicyContext` below
-/// is a different question ("does a credential exist at all") and does include it.
-///
-/// `unwrap_or(false)` on an unresolvable `$CHELA_HOME`/`HOME` is safe only because
-/// `run_one_shot` calls `ChelaConfig::load()` moments later, which fails on that exact
-/// precondition — this function does not independently guard against it.
-fn chela_own_credentials_exist() -> bool {
-    chela_providers::credentials_path()
-        .map(|path| path_might_hold_credentials(&path))
-        .unwrap_or(false)
+/// `credentials_path()`'s `Err` (unresolvable `$CHELA_HOME`/`HOME`) is folded into "no path
+/// here" via `.into_iter()`, not propagated — safe only because `run_one_shot` calls
+/// `ChelaConfig::load()` moments later, which fails on that exact precondition. This
+/// function does not independently guard against it.
+fn known_credential_paths() -> HashSet<std::path::PathBuf> {
+    let mut paths: HashSet<_> = chela_providers::credentials_path().into_iter().collect();
+    paths.extend(chela_providers::claude_code_credential_paths());
+    paths
 }
 
-/// `--policy` absent → `headless` if chela's own credential store exists, else
-/// `allow-all`. Explicit `--policy` always wins.
-fn resolve_policy_choice(explicit: Option<PolicyChoice>) -> PolicyChoice {
-    explicit.unwrap_or_else(|| {
-        if chela_own_credentials_exist() {
-            PolicyChoice::Headless
-        } else {
-            PolicyChoice::AllowAll
-        }
+/// `--policy` absent → `headless` if `has_credentials`, else `allow-all`. Explicit
+/// `--policy` always wins. `has_credentials` is measured ONCE by the caller (not
+/// re-measured here) and reused for `PolicyContext` too — two separate stat()-driven
+/// measurements moments apart would open both a TOCTOU window and a divergence risk if a
+/// relative `$CHELA_HOME`/`HOME` resolved differently before and after `--cwd` is applied.
+fn resolve_policy_choice(explicit: Option<PolicyChoice>, has_credentials: bool) -> PolicyChoice {
+    explicit.unwrap_or(if has_credentials {
+        PolicyChoice::Headless
+    } else {
+        PolicyChoice::AllowAll
     })
 }
 
-/// Facts a policy engine may need, gathered once per run.
-///
-/// Unlike `chela_own_credentials_exist`'s narrower auto-detect trigger, this covers every
-/// store the auth resolver can read from — chela's own AND the read-only Claude Code
-/// fallback — so a run authenticating purely via the fallback (bench's own shape) still
-/// reports `has_credentials: true` instead of "nothing to protect". Like that function,
-/// this assumes `ChelaConfig::load()` already ruled out an unresolvable `$CHELA_HOME`.
-fn build_policy_context(cwd: &std::path::Path) -> PolicyContext {
-    let mut credential_paths: HashSet<_> =
-        chela_providers::credentials_path().into_iter().collect();
-    credential_paths.extend(chela_providers::claude_code_credential_paths());
-    let has_credentials = credential_paths
-        .iter()
-        .any(|path| path_might_hold_credentials(path));
+/// Facts a policy engine may need. `credential_paths`/`has_credentials` are the single
+/// measurement taken in `run_one_shot`, not re-measured here — see `resolve_policy_choice`.
+fn build_policy_context(
+    cwd: &std::path::Path,
+    credential_paths: HashSet<std::path::PathBuf>,
+    has_credentials: bool,
+) -> PolicyContext {
     PolicyContext {
         has_credentials,
         credential_paths,
@@ -334,25 +329,17 @@ fn build_policy_context(cwd: &std::path::Path) -> PolicyContext {
 fn run_one_shot(options: OneShotOptions) -> ExitCode {
     let emitter = StreamEmitter::stdout();
 
-    // Resolved before any auth/provider setup: a headless run this build cannot actually
-    // enforce must not proceed far enough to touch a real credential.
-    let policy_choice = resolve_policy_choice(options.policy);
+    // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
+    // and this single measurement is reused for PolicyContext below rather than re-stat-ing
+    // (see resolve_policy_choice's doc).
+    let credential_paths = known_credential_paths();
+    let has_credentials = credential_paths
+        .iter()
+        .any(|path| path_might_hold_credentials(path));
+    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
     let policy_engine: Box<dyn PolicyEngine> = match policy_choice {
         PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-        PolicyChoice::Headless => {
-            // Hard error rather than a warn-and-degrade-to-allow-all: this is precisely the
-            // branch credential auto-detect exists to route real, credentialed runs into, so
-            // silently substituting allow-all here would defeat the entire auto-detect —
-            // both branches would end up allow-all, with only one of them saying so. M1a
-            // brief Task 4 offers this as the acceptable alternative to a warned degrade.
-            return fail(
-                &emitter,
-                ExitCode::Internal,
-                "policy_not_implemented",
-                "the headless policy engine is not implemented yet (chela#103 M1b); pass \
-                 --policy allow-all to run without it once M1b lands headless enforcement",
-            );
-        }
+        PolicyChoice::Headless => Box::new(HeadlessPolicy),
     };
 
     if let Some(dir) = &options.cwd {
@@ -405,6 +392,19 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
     };
 
+    let policy_context = build_policy_context(&cwd, credential_paths, has_credentials);
+    if let Some(message) = chela_policy::allow_all_waiver_message(
+        policy_choice == PolicyChoice::AllowAll,
+        options.policy.is_some(),
+        &policy_context,
+    ) {
+        emitter.emit_lossy(&Event::Error {
+            code: "policy_waived".to_string(),
+            fatal: false,
+            message,
+        });
+    }
+
     let mut runtime = ConversationRuntime::new(
         Session::new(),
         api_client,
@@ -412,7 +412,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         policy_engine,
         system_prompt,
     )
-    .with_policy_context(build_policy_context(&cwd))
+    .with_policy_context(policy_context)
     .with_max_iterations(config.loop_config().max_iterations)
     .with_observer(Box::new(StreamObserver {
         emitter: emitter.clone(),
@@ -458,12 +458,18 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 ExitCode::Clean
             }
         }
-        Err(error) => fail(
-            &emitter,
-            ExitCode::TaskFailed,
-            "turn_failed",
-            &error.to_string(),
-        ),
+        Err(error) => {
+            let (code, error_code) = exit_outcome_for_turn_error(&error);
+            fail(&emitter, code, error_code, &error.to_string())
+        }
+    }
+}
+
+/// Maps a failed turn onto its exit code and `error.code` (see the module doc for the L1/L2 split).
+fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode, &'static str) {
+    match error.policy_id() {
+        Some(_) => (ExitCode::PolicyBlock, "policy_capability_denied"),
+        None => (ExitCode::TaskFailed, "turn_failed"),
     }
 }
 
@@ -540,13 +546,43 @@ fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_policy_context, path_might_hold_credentials, resolve_policy_choice, stop_reason_for,
-        today, Cli, OneShotOptions, PolicyChoice, TurnEnd,
+        build_policy_context, exit_outcome_for_turn_error, known_credential_paths,
+        path_might_hold_credentials, resolve_policy_choice, stop_reason_for, today, Cli,
+        OneShotOptions, PolicyChoice, TurnEnd,
     };
-    use chela_kernel::{TokenUsage, TurnSummary};
+    use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
+    use chela_transport::ExitCode;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Mirrors `run_one_shot`'s single-measurement pattern: `resolve_policy_choice` and
+    /// `build_policy_context` both take an already-measured `has_credentials`/
+    /// `credential_paths` rather than measuring independently (chela#103 M1b round 3).
+    fn measure_credentials() -> (std::collections::HashSet<std::path::PathBuf>, bool) {
+        let paths = known_credential_paths();
+        let has_credentials = paths.iter().any(|path| path_might_hold_credentials(path));
+        (paths, has_credentials)
+    }
+
+    #[test]
+    fn exit_outcome_maps_a_policy_capability_denial_to_exit_2() {
+        // chela#24's literal deliverable: this is the mapping that turns a terminal L1
+        // denial into the process's actual exit code, and it had no direct test before —
+        // only the pieces either side of it (RuntimeError::policy_id, run_turn aborting).
+        let error = RuntimeError::policy_blocked("headless.bash-capability", "denied");
+        let (code, error_code) = exit_outcome_for_turn_error(&error);
+        assert_eq!(code, ExitCode::PolicyBlock);
+        assert_eq!(error_code, "policy_capability_denied");
+    }
+
+    #[test]
+    fn exit_outcome_maps_every_other_runtime_error_to_task_failed() {
+        let error = RuntimeError::new("boom");
+        let (code, error_code) = exit_outcome_for_turn_error(&error);
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(error_code, "turn_failed");
     }
 
     /// Serialises tests that mutate `CHELA_HOME`, which credential auto-detect reads.
@@ -707,46 +743,58 @@ mod tests {
 
     #[test]
     fn auto_detect_keys_on_chelas_own_credential_store() {
-        // Never the real `~/.chela`: CHELA_HOME is redirected to a throwaway temp dir for
-        // the duration of this test and restored afterwards (even on panic, via the RAII
-        // guard), under a lock shared with any other test that mutates it.
+        // Never the real `~/.chela` OR `~/.claude`: both CHELA_HOME and CLAUDE_CONFIG_HOME
+        // are redirected to throwaway temp dirs for the duration of this test and restored
+        // afterwards (even on panic, via the RAII guard), under a lock shared with any other
+        // test that mutates them. Isolating only CHELA_HOME would leak this MACHINE's real
+        // `~/.claude/.credentials.json` (if any) into `any_known_credential_exists`, which
+        // now checks the fallback store too (gobikom/chela#114).
         let _guard = test_env_lock();
         let dir = std::env::temp_dir().join(format!(
             "chela-policy-autodetect-test-{}",
             std::process::id()
         ));
+        let claude_home = std::env::temp_dir().join(format!(
+            "chela-policy-autodetect-test-claude-home-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::create_dir_all(&claude_home).expect("create claude home");
         let _env = EnvVarGuard::set("CHELA_HOME", &dir);
+        let _claude_env = EnvVarGuard::set("CLAUDE_CONFIG_HOME", &claude_home);
 
+        let (_, has_credentials) = measure_credentials();
         assert_eq!(
-            resolve_policy_choice(None),
+            resolve_policy_choice(None, has_credentials),
             PolicyChoice::AllowAll,
             "no credentials.json yet — allow-all"
         );
 
         std::fs::write(dir.join("credentials.json"), "{}").expect("write credentials.json");
+        let (_, has_credentials) = measure_credentials();
         assert_eq!(
-            resolve_policy_choice(None),
+            resolve_policy_choice(None, has_credentials),
             PolicyChoice::Headless,
             "credentials.json now exists — headless"
         );
 
         // An explicit --policy always wins over auto-detect, even with credentials present.
         assert_eq!(
-            resolve_policy_choice(Some(PolicyChoice::AllowAll)),
+            resolve_policy_choice(Some(PolicyChoice::AllowAll), has_credentials),
             PolicyChoice::AllowAll
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&claude_home);
     }
 
     #[test]
-    fn policy_context_reports_credentials_from_the_claude_code_fallback_too() {
-        // The `--policy` auto-detect TRIGGER stays keyed on chela's own store only (bench
-        // safety — see `chela_own_credentials_exist`'s doc comment). But `PolicyContext`
-        // must not undercount a credential the auth resolver will actually use: a run
-        // authenticating purely via the Claude Code fallback (bench's own shape — it
-        // ro-binds that path, not `$CHELA_HOME`) must still report `has_credentials: true`.
+    fn auto_detect_and_context_both_see_the_claude_code_fallback_credential() {
+        // Widened chela#103 M1b round 2 (gobikom/chela#114): the `--policy` auto-detect
+        // TRIGGER now covers the same stores `PolicyContext` already did, not only chela's
+        // own — bench passes `--policy allow-all` explicitly (PR #109), so auto-detect
+        // never runs for it regardless, and the narrower trigger this replaces was
+        // protecting nothing while leaving a fallback-only auth configuration unpoliced.
         let _guard = test_env_lock();
         let chela_home = std::env::temp_dir().join(format!(
             "chela-policy-fallback-test-chela-home-{}",
@@ -762,21 +810,25 @@ mod tests {
         let _claude_env = EnvVarGuard::set("CLAUDE_CONFIG_HOME", &claude_home);
 
         // Neither store has a file yet.
-        assert_eq!(resolve_policy_choice(None), PolicyChoice::AllowAll);
-        let ctx = build_policy_context(std::path::Path::new("/tmp"));
+        let (paths, has_credentials) = measure_credentials();
+        assert_eq!(
+            resolve_policy_choice(None, has_credentials),
+            PolicyChoice::AllowAll
+        );
+        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials);
         assert!(!ctx.has_credentials, "nothing written yet: {ctx:?}");
 
         // Only the Claude Code fallback gets a credential.
         std::fs::write(claude_home.join(".credentials.json"), "{}").expect("write fallback cred");
 
-        // The auto-detect TRIGGER is unaffected — still allow-all.
+        // The auto-detect TRIGGER now fires on the fallback store too.
+        let (paths, has_credentials) = measure_credentials();
         assert_eq!(
-            resolve_policy_choice(None),
-            PolicyChoice::AllowAll,
-            "trigger must stay keyed on chela's own store only"
+            resolve_policy_choice(None, has_credentials),
+            PolicyChoice::Headless,
+            "trigger must cover the fallback store, not only chela's own"
         );
-        // But the CONTEXT now correctly reports a credential exists.
-        let ctx = build_policy_context(std::path::Path::new("/tmp"));
+        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials);
         assert!(
             ctx.has_credentials,
             "the fallback credential must be visible to the policy context: {ctx:?}"
@@ -790,11 +842,10 @@ mod tests {
     }
 
     #[test]
-    fn both_credential_stores_present_are_both_reported_and_the_trigger_stays_on_chelas_own() {
+    fn both_credential_stores_present_are_both_reported_and_trigger_headless() {
         // The combined case neither of the two tests above exercises alone: with BOTH
-        // chela's own store and the Claude Code fallback present, the auto-detect trigger
-        // must still key on chela's own store only (not "does any store exist"), while the
-        // context must report both paths.
+        // chela's own store and the Claude Code fallback present, auto-detect selects
+        // headless and the context reports both paths.
         let _guard = test_env_lock();
         let chela_home = std::env::temp_dir().join(format!(
             "chela-policy-both-test-chela-home-{}",
@@ -812,12 +863,12 @@ mod tests {
         std::fs::write(chela_home.join("credentials.json"), "{}").expect("write chela cred");
         std::fs::write(claude_home.join(".credentials.json"), "{}").expect("write fallback cred");
 
+        let (paths, has_credentials) = measure_credentials();
         assert_eq!(
-            resolve_policy_choice(None),
-            PolicyChoice::Headless,
-            "trigger keys on chela's own store, which is present here too"
+            resolve_policy_choice(None, has_credentials),
+            PolicyChoice::Headless
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"));
+        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials);
         assert!(ctx.has_credentials);
         assert!(ctx
             .credential_paths

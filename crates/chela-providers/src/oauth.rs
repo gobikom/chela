@@ -656,10 +656,13 @@ fn credentials_home_dir() -> io::Result<PathBuf> {
 ///
 /// `pub` (chela#103 M1a) so a caller reporting "does a credential exist that this
 /// process can actually use" — e.g. `chela_policy::PolicyContext` — can include this
-/// fallback alongside [`credentials_path`], not just chela's own store. Do NOT use this
-/// to decide `--policy` auto-detect's *default*: that selection is deliberately keyed on
-/// chela's own store only, so a bench sandbox that ro-binds this path (and not
-/// `$CHELA_HOME`) does not auto-select a policy engine that does not exist yet.
+/// fallback alongside [`credentials_path`], not just chela's own store.
+///
+/// As of chela#103 M1b round 2 (gobikom/chela#114), `crates/chela/src/main.rs`'s
+/// `known_credential_paths` DOES also use this for the `--policy` auto-detect *trigger*,
+/// not only for `PolicyContext`: the narrower chela-own-store-only trigger this comment
+/// used to describe was closed once `bench/run.py` (PR #109) started passing `--policy
+/// allow-all` explicitly, making that narrower trigger's bench-compatibility reason moot.
 pub fn claude_code_credential_paths() -> Vec<PathBuf> {
     let home = if let Some(path) = std::env::var_os("CLAUDE_CONFIG_HOME") {
         PathBuf::from(path)
