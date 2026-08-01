@@ -18,11 +18,15 @@ is deliberate rather than an oversight.
     See vendor/MANIFEST.md for the per-file mapping and PATCHES.md for every change.
 
 - thClaws (native-Rust agent workspace)
-  Pinned: d18302216022bb0dbf3af18a8f99d337be0b4f40
+  Pinned: 2f7e253b4b71a854c581532a58fca9e16717a93e
   Licence: MIT OR Apache-2.0 (upstream ships both LICENSE-MIT and LICENSE-APACHE)
-    NOT IN USE as of v0: no thclaws code is vendored. Recorded here because v1 pins
-    exist in vendor/MANIFEST.md. See the F1 note there for why its claude-sub provider
-    is never vendored.
+    IN USE as of M3 (chela#108): crates/chela-context/src/compaction.rs and
+    crates/chela-kernel/src/compact.rs contain code derived from thclaws
+    crates/core/src/compaction.rs. Both licence files are present upstream at this
+    pin, so no text is preserved on its behalf the way claw-code's is.
+    Re-pinned from d18302216022bb0dbf3af18a8f99d337be0b4f40, which is not obtainable
+    from any reachable remote — see the F2 note in vendor/MANIFEST.md. See F1 there
+    for why its claude-sub provider is never vendored.
 
 MIT-only vendored portions are compatible with chela's own MIT OR Apache-2.0 offer;
 recipients choosing Apache-2.0 for chela still receive the claw-code-derived portions

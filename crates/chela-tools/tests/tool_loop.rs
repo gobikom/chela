@@ -1047,7 +1047,9 @@ fn the_kernels_reading_of_success_and_the_tools_echo_of_it_cannot_disagree() {
         let ended_says_success = match ended {
             TurnEnd::Done => true,
             TurnEnd::DoneFailed => false,
-            TurnEnd::AssistantStopped => panic!("a done call must end the turn via done"),
+            TurnEnd::AssistantStopped | TurnEnd::ContextExhausted => {
+                panic!("a done call must end the turn via done, got {ended:?}")
+            }
         };
         assert_eq!(
             ended_says_success, expected,
@@ -1711,4 +1713,101 @@ fn saw_stop_reports_the_wire_not_the_synthesis() {
         "a SYNTHESISED stop must not report as the provider finishing — that is the \
          conflation that skipped the retry"
     );
+}
+
+/// A turn whose occupancy lives almost entirely in the cache counters, followed by a
+/// `message_delta` that restates only the output side — which is the real Anthropic shape,
+/// not a contrived one. `message_start` carries `input_tokens` plus both cache counts with
+/// `output_tokens` still 1; `message_delta` carries the final `output_tokens` with
+/// `input_tokens` back at 0, because it is not restating the input.
+const TURN_CACHE_HEAVY: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"msg_cache","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5000,"cache_creation_input_tokens":12000,"cache_read_input_tokens":150000,"output_tokens":1}}}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"that is everything."}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_delta\n",
+    r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":240}}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// AC9 / HC-2. The occupancy the compaction trigger reads must survive the whole path —
+/// wire bytes → `SseParser` → `assistant_events_from_stream` → `build_assistant_message` →
+/// `UsageTracker` — with the cache counters intact.
+///
+/// Asserted end to end rather than on the mapper alone, because the defect was never in one
+/// function: `build_assistant_message` keeps the LAST `Usage` event it sees, so a mapper that
+/// emitted one per frame let `message_delta`'s zeroed input side erase `message_start`'s real
+/// numbers two crates away from where it looked wrong. A mapper-level test asserting "a Usage
+/// event carries the cache read" passes against exactly that shape.
+#[test]
+fn cache_tokens_from_message_start_survive_the_message_delta() {
+    let log = Arc::new(Mutex::new(ProviderLog::default()));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        ScriptedProvider::new(vec![TURN_CACHE_HEAVY], Arc::clone(&log)),
+        ChelaToolExecutor::new(),
+        PermissionPolicy::allow_all(),
+        vec!["integration test".to_string()],
+    )
+    .with_max_iterations(2);
+
+    let summary = runtime.run_turn("wrap up").expect("the turn completes");
+
+    assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+    // 5000 input + 12000 cache_creation + 150000 cache_read. Zero is what the bug reported,
+    // and 5000 is what reading only `input_tokens` would report.
+    assert_eq!(
+        runtime.budget().input_tokens_used(),
+        167_000,
+        "context occupancy lost its cache counters between the wire and the tracker"
+    );
+    // The delta's own contribution is not lost either: taking `message_start` wholesale and
+    // ignoring `message_delta` would report 1 here, which is the same bug facing the other way.
+    assert_eq!(runtime.budget().output_tokens_used(), 240);
+    // ...and that occupancy is over the 80% trigger on the default 200K window, so the signal
+    // this fix exists to feed actually fires on it.
+    assert!(runtime.should_compact_by_budget());
+}
+
+/// Exactly ONE `Usage` event per assistant message, asserted at the mapper.
+///
+/// The end-to-end test above cannot see this: `build_assistant_message` keeps the last one,
+/// so two events whose merge happens to be right still pass it. This is the invariant that
+/// makes the merge the only place the answer is decided.
+#[test]
+fn the_mapper_emits_exactly_one_usage_event() {
+    let mut parser = SseParser::new();
+    let stream_events = parser
+        .push(TURN_CACHE_HEAVY.as_bytes())
+        .expect("fixture is valid SSE");
+    let (events, _) = assistant_events_from_stream(stream_events);
+
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AssistantEvent::Usage(usage) => Some(*usage),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        usage.len(),
+        1,
+        "expected one merged Usage event: {events:?}"
+    );
+    assert_eq!(usage[0].cache_read_input_tokens, 150_000);
+    assert_eq!(usage[0].cache_creation_input_tokens, 12_000);
+    assert_eq!(usage[0].input_tokens, 5_000);
+    assert_eq!(usage[0].output_tokens, 240);
 }

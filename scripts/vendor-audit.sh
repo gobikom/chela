@@ -371,7 +371,12 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 
 # NOTICE must name both upstreams with their verified licences.
 grep -q 'f77886a712461a464bec546c0edf9ef46821d146' NOTICE || fail "NOTICE missing claw-code pin"
-grep -q 'd18302216022bb0dbf3af18a8f99d337be0b4f40' NOTICE || fail "NOTICE missing thclaws pin"
+# Both pins are literals here rather than read from the MANIFEST, so that editing the
+# MANIFEST alone cannot make NOTICE agree with it. Re-pinning therefore means changing this
+# line in the same commit — which is the intended cost, not an obstacle. Bumped for M3
+# (chela#108): the previous thclaws pin d1830221… is not obtainable from any reachable
+# remote, so it could not be what NOTICE attributed the vendored code to. See MANIFEST F2.
+grep -q '2f7e253b4b71a854c581532a58fca9e16717a93e' NOTICE || fail "NOTICE missing thclaws pin"
 grep -q 'MIT OR Apache-2.0' NOTICE || fail "NOTICE missing thclaws licence"
 if grep -qE 'claw-code.*MIT (OR|/) Apache' NOTICE; then
   fail "NOTICE claims a dual licence for claw-code, which upstream never granted (MIT only)"

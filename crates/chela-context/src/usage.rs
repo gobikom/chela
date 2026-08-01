@@ -226,8 +226,32 @@ impl UsageTracker {
         tracker
     }
 
+    /// Record a CONVERSATION turn: its tokens land in the cumulative total and its
+    /// input side becomes the context-occupancy measure.
     pub fn record(&mut self, usage: TokenUsage) {
         self.latest_turn = usage;
+        self.turns = self.turns.saturating_add(1);
+        self.add_to_cumulative(usage);
+    }
+
+    /// Record a SIDE CALL — a provider round-trip that is not a conversation turn,
+    /// today only compaction's summarisation request.
+    ///
+    /// Its tokens are folded into the cumulative total, because it costs real money
+    /// and the reported cost has to stay honest. It deliberately does NOT touch
+    /// `latest_turn` or the turn count.
+    ///
+    /// Routing it through [`Self::record`] instead is the chela#108 trap: `latest_turn`
+    /// is what [`TokenBudget::input_tokens_used`] reads, so the summariser's own small
+    /// numbers would BECOME the measured occupancy. Occupancy would read near-zero
+    /// immediately after every compaction, [`TokenBudget::should_compact`] would go
+    /// quiet, and the loop would believe it had unlimited room — right up to the
+    /// provider's context-length error.
+    pub fn record_side_call(&mut self, usage: TokenUsage) {
+        self.add_to_cumulative(usage);
+    }
+
+    fn add_to_cumulative(&mut self, usage: TokenUsage) {
         self.cumulative.input_tokens = self
             .cumulative
             .input_tokens
@@ -244,7 +268,6 @@ impl UsageTracker {
             .cumulative
             .cache_read_input_tokens
             .saturating_add(usage.cache_read_input_tokens);
-        self.turns = self.turns.saturating_add(1);
     }
 
     #[must_use]

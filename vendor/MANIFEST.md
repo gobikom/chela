@@ -24,7 +24,39 @@ value, and record the pin bump in PATCHES.md.
 | Source | Repo | Pinned SHA | License | Copied files |
 |---|---|---|---|---|
 | claw-code | instructkr claw-code (local: ~/repos/agents/claw-code) | `f77886a712461a464bec546c0edf9ef46821d146` | **MIT** (see licence note below) | 20 mapped files → `crates/`; 25 files snapshotted in `vendor/claw-code-f77886a/` |
-| thclaws | thClaws/thClaws (local: ~/repos/agents/thclaws) | `d18302216022bb0dbf3af18a8f99d337be0b4f40` | MIT OR Apache-2.0 | **v0: none (F1); v1 pins:** `compaction.rs` (1111), `confine.rs` (1068), `hooks.rs` (740) |
+| thclaws | thClaws/thClaws (local: ~/repos/agents/thclaws) | `2f7e253b4b71a854c581532a58fca9e16717a93e` | MIT OR Apache-2.0 | **v0: none (F1); M3: `crates/core/src/compaction.rs` (962), PARTIAL → chela-context + chela-kernel.** Later candidates: `confine.rs`, `hooks.rs` |
+
+### F2 — the thclaws pin was re-pointed in M3, because the old one does not exist
+
+Until 2026-08-01 this row pinned `d18302216022bb0dbf3af18a8f99d337be0b4f40` and recorded
+`compaction.rs (1111)`. **That object cannot be obtained from anywhere**, so neither the SHA
+nor the line count was verifiable when M3 came to use the file:
+
+```
+git -C ~/repos/agents/thclaws cat-file -t d1830221…          → could not get object info
+git fetch origin d1830221…            (gobikom/thClaws)      → upload-pack: not our ref
+git fetch https://github.com/thClaws/thClaws.git d1830221…   → upload-pack: not our ref
+```
+
+Re-pinned to `2f7e253b4b71a854c581532a58fca9e16717a93e`, which resolves and is fetchable: it
+is `refs/heads/main` on gobikom/thClaws and is also tagged `thclaws-recovered-v0.100.0`. That
+tag name is the likely explanation — thclaws was recovered after the 2026-07-27 loss of
+`~/repos/agents`, and the pre-recovery history the old pin belonged to did not survive.
+
+`compaction.rs` is **962** lines at the new pin, not 1111. The old figure is not carried
+forward and is recorded here only as the number that could not be reproduced. Claiming a blob
+SHA for an object nobody can fetch would be worse than saying so.
+
+**This row is enforced by nothing.** `scripts/vendor-audit.sh` has a single hardcoded upstream
+(`CLAW_SHA`, `VENDOR_DIR=vendor/claw-code-f77886a`), so no gate compares this pin to anything —
+which is how it came to be unreachable without any run going red. Tracked separately; not
+fixed here.
+
+No `vendor/thclaws-<sha>/` pristine snapshot is created, for the same reason. The audit's
+snapshot-presence check (`scripts/vendor-audit.sh`) only considers source paths matching
+`^rust/|^rusty-`, so a thclaws path is outside it by construction; a second snapshot would
+additionally need its own `BLOBS.sha`, an extension to the single-read `vendor verify` step in
+`.github/workflows/ci.yml`, and a new repo variable — repo-admin work, and not M3.
 
 ### F1 — why thclaws contributes nothing to v0
 
@@ -71,7 +103,7 @@ DELETE (not brought over at all).
 | rust/crates/runtime/src/conversation.rs | `f7a774103e9655be02095e2cb926d79e685a2a7a` | crates/chela-kernel/src/conversation.rs | SLIM | hooks deleted; compaction re-pointed at the v0 stub; prompter arg dropped |
 | rust/crates/runtime/src/prompt.rs | `6cfda445e444923988aa785ac12cffe9a354a9ac` | crates/chela-kernel/src/prompt.rs | SLIM | output-style + runtime-config sections dropped (headless) |
 | rust/crates/runtime/src/config.rs | `368e7c5793c8f3ecb76975023a72cd3f373ea3d4` | crates/chela-kernel/src/config.rs | REWRITE | 1058 LOC Claude-Code settings hierarchy NOT copied; ~200 LOC chela config written fresh |
-| rust/crates/runtime/src/compact.rs | `e227019c7b3f809f4cff9999fee17df5f3db247d` | crates/chela-kernel/src/compact.rs | STUB | compaction is v1; stub reports exhaustion, never rewrites |
+| rust/crates/runtime/src/compact.rs | `e227019c7b3f809f4cff9999fee17df5f3db247d` | crates/chela-kernel/src/compact.rs | REWRITE | Was STUB ("compaction is v1") until M3. The v1 file is written fresh against chela's own `TokenBudget` trigger and `ApiClient`; claw-code's 485-LOC summariser is still not copied. The thclaws row below covers what M3 did port |
 | rust/crates/runtime/src/permissions.rs | `bed2eab03cd1d710cf0d11ef92f8d33638b7d53b` | crates/chela-kernel/src/permissions.rs | STUB | allow-all in v0 headless; policy engine is v1 (chela-policy) |
 | rust/crates/runtime/src/hooks.rs | `36756a0c25476d53f1c30e344c100cc9644cc8f9` | — | DELETE | hooks are v2; call sites stripped from conversation.rs |
 | rust/crates/runtime/src/lib.rs | `—` | crates/chela-kernel/src/lib.rs | PARTIAL | only `test_env_lock()` copied; the re-export block is chela-specific |
@@ -87,6 +119,22 @@ DELETE (not brought over at all).
 | rust/crates/runtime/src/bash.rs | `a159ec64d55952051df0509982c91bef4f147097` | crates/chela-tools/src/bash.rs | MODIFIED | sandbox profile from `SandboxConfig::default()` instead of `ConfigLoader` (breaks a crate cycle); chela#31 item 3 added a default timeout, a 10 MiB capture cap that kills the child, and the `outputTruncated` field; the child runs in its own process group so the kill reaches a PID-namespace init — upstream has none of these |
 | rust/crates/runtime/src/file_ops.rs | `a647b852a89581c3fc6be7b05fb827ffd7bfb58e` | crates/chela-tools/src/file_ops.rs | SLIM | `write_file` + `glob_search` deleted (not v0 tools) |
 | rust/crates/runtime/src/sandbox.rs | `3d834eda9bb8734b148de21b80f2132d5df2a28e` | crates/chela-tools/src/sandbox.rs | MODIFIED | container detection + profile machinery stripped; defaults to off (bench uses external bwrap). Was SLIM until 2026-07-30: chela#31 items 1 & 2 added real mount-namespace confinement (`CONFINEMENT_PRELUDE`, `pivot_root`) and re-derived `filesystem_active` from what the launcher emits. Upstream has neither |
+
+## Per-file mapping — thclaws @ `2f7e253`
+
+Treatment keywords and column shape are the same as the claw-code table above; the audit
+parses mapping rows by treatment keyword wherever they appear, so a separate table is fine.
+
+**Blob SHA is the object at the pin in gobikom/thClaws** — recorded so the source can be
+retrieved exactly, even though no gate checks it (see F2). Treatment is **PARTIAL**, not
+COPY: named blocks were ported and adapted, and the destinations are not byte-identical to
+anything. The source path is written as the real thclaws path and is deliberately NOT
+prefixed `rust/`, which would make the audit demand it in the claw-code snapshot.
+
+| Source path (upstream) | Blob SHA | Dest (chela) | Treatment | Notes |
+|---|---|---|---|---|
+| crates/core/src/compaction.rs | `298715025139fa4c3ad3e806e114af97259a9dc2` | crates/chela-context/src/compaction.rs | PARTIAL | The pure algorithm: `compact` (drop-oldest, tool_use/tool_result pairing), `truncate_oversized_message`, `char_safe_head`, `render_for_summary`. Adapted to chela's three-variant `ContentBlock` and given a `keep_recent` floor. Divergences enumerated in PATCHES.md |
+| crates/core/src/compaction.rs | `298715025139fa4c3ad3e806e114af97259a9dc2` | crates/chela-kernel/src/compact.rs | PARTIAL | The shape of `compact_with_summary` only — split, summarise, fall back on any error. Rewritten sync (chela's `ApiClient` is sync), against chela's `ApiRequest`, with a local system prompt instead of upstream's `prompts` registry. `PLAN_PRESERVE_TOOLS` / `STEP_BOUNDARY_PREFIXES` and the step-boundary compactor are NOT ported — chela has neither plan mode nor a step driver |
 
 ### Placement deviation from the approved extraction map
 

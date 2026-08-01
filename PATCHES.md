@@ -3358,3 +3358,288 @@ inverts direction and starts testing a decrease. 400 → 500 generated lines, an
 `+14 vs baseline 389` → `+46 vs baseline 457`.
 
 Closes #28. Epic chela#103 (M2).
+
+---
+
+## 2026-08-01 — M3: real context compaction, the usage fix it depends on, and exit 4 (chela#108)
+
+Compaction stops being a no-op stub. The loop now compacts on the provider's own token
+counts, summarises through the provider with a mechanical fallback, and stops the turn with
+exit 4 when it cannot free enough room.
+
+Three of the four pieces here are one change, not three that happened to land together. The
+budget signal is only as good as the numbers feeding it, and those numbers were wrong: the
+streaming path threw away `message_start`'s usage — which is where `input_tokens` and BOTH
+cache counters arrive — and reported `message_delta`'s zeroed input side instead. Switching
+the trigger to that signal without fixing it would have made compaction fire LESS than the
+character-count heuristic it replaces. #108 says so explicitly; this is why they ship
+together.
+
+### The compaction algorithm is thclaws', the orchestration is not
+
+The pure half — drop-oldest that never splits a `tool_use` from its `tool_result`, the
+oversized-message rescue, the UTF-8-boundary-safe head slice, and the summary rendering —
+is adapted from thclaws `crates/core/src/compaction.rs` and lands in **chela-context**.
+The summarising half lands in **chela-kernel**, because it needs `ApiClient`, which is
+declared there; `chela-context` is the layer below, so a summarising compactor there would
+be a crate cycle. That split mirrors upstream's own sync/async one.
+
+`char_safe_head` is ported faithfully rather than reimplemented: `&s[..n]` PANICS on a
+non-boundary byte index, and an index derived from a token budget lands mid-character for
+any non-ASCII content, which tool output routinely is.
+
+### One definition of "context exhausted"
+
+`is_context_exhausted(session, target)` is the only function that answers it.
+`TurnSummary::context_exhausted`, `TurnEnd::ContextExhausted` and `ExitCode::ContextExhausted`
+all read that answer; none re-derives it.
+
+It is measured against the local TARGET, not against the previous size. "Compaction removed
+something" is not the success predicate: a preserved window that alone exceeds the target is
+exhausted however much was dropped ahead of it, and calling that a success does not avoid the
+exhaustion — it defers it into a provider-side context-length error on the next request,
+which reaches the operator as an opaque exit 1 instead of the exit 4 this milestone exists to
+produce. (devlead-codex peer review.)
+
+It also deliberately does NOT re-read `TokenBudget`. That reports occupancy from the
+provider's LAST response, so immediately after rewriting the session it is stale by
+construction — re-reading it would report "still over" every time and exit 4 on every
+compaction, including the ones that worked. Trigger and effect are answered by different
+instruments on purpose.
+
+### Divergences from upstream introduced here
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `compact()` takes a `keep_recent` floor; upstream's floor is one message. The oversized-message rescue therefore applies to every message left at the floor, where upstream rescues only the single-message case. | chela's floor is the caller's preserved-recent window, and the exhaustion verdict is taken at that floor. A floor of one would let reduction eat the window the policy promises to keep. The rescue does NOT promise the result fits — every block keeps a 1024-char minimum — which is what leaves exhaustion reachable rather than theoretical. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `ContentBlock::{Thinking, Image}` handling dropped; `ToolUse` blocks are exempt from truncation. | chela's `ContentBlock` has three variants (`Text`, `ToolUse`, `ToolResult`) — the other two do not exist to handle. `ToolUse` is exempt because its input is the model's own argument JSON: truncating it yields unparseable JSON rather than shorter text. Upstream exempts it too, for the different stated reason that it is size-bounded. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `rebuild_session` allocates an id to the synthetic summary message from the session's own allocator, and renumbers nothing else. | chela's `ConversationMessage` carries a stable rowid that upstream's `Message` does not have. `UNASSIGNED_MESSAGE_ID` is the sentinel for "never stored", so leaving the summary at 0 would put a never-stored message in a stored session; renumbering the survivors would invalidate every id taken before compaction ran. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `PLAN_PRESERVE_TOOLS`, `STEP_BOUNDARY_PREFIXES` and the step-boundary compactor are NOT ported. | They encode thclaws' plan-mode and step-driver concepts. chela has neither, so porting them would add machinery with no caller and a name that implies a feature that does not exist. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `compact_with_summary` is rewritten SYNC, against chela's `ApiRequest`, with the summarisation system prompt as a local `const`. | `ApiClient::stream` is sync in chela. Upstream loads its prompt through a `prompts` registry; chela has none, and porting one to hold a single string would be a subsystem nobody asked for. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `CompactionConfig::max_estimated_tokens` is REMOVED. `target_pct` replaces it, and is a size target rather than a trigger. `should_compact(session, config)` is deleted. | #108's core requirement: a second live threshold must not survive. `TokenBudget::should_compact()` — real provider tokens, >80% — is now the only answer to "should I compact". `estimate_session_tokens` stays as the sizing function and its doc says so; `ConversationRuntime::estimated_tokens()` is deleted rather than re-documented, having had no caller in this workspace. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | The summariser's response is read for TEXT blocks only, and a text-free response falls back to the mechanical path. Nothing it asks for is executed. | `chela-tools` attaches the full tool spec list and `tool_choice: Auto` to every request, this one included, so a `tool_use` answer is a real possibility rather than a hypothetical. |
+| 2026-08-01 | crates/chela-context/src/usage.rs | `UsageTracker::record_side_call` added; `record` refactored onto a shared `add_to_cumulative`. A side call folds into `cumulative` but leaves `latest_turn` and the turn count alone. | The summarisation round-trip costs real money, so it must appear in cost — but it is not a conversation turn, and `latest_turn` is what `input_tokens_used()` (and therefore the compaction trigger) reads. Routing it through `record` would make the summariser's own small numbers the measured occupancy, so the trigger would read near-zero right after every compaction and the loop would believe it had unlimited room. |
+| 2026-08-01 | crates/chela-kernel/src/conversation.rs | `TurnEnd` gains a fourth variant, `ContextExhausted`. The loop compacts after the tool batch and after the `done` check, and breaks on exhaustion. | A variant, not a bool, for the reason the enum's doc already gave at three: every `match` stops compiling until it accounts for the case. It is placed after the `done` check so the two endings can never both describe one turn, and never before the first provider call — nothing has been measured then, so the trigger would be answering from a zeroed tracker. |
+| 2026-08-01 | crates/chela-tools/src/lib.rs | `assistant_events_from_stream` accumulates ONE `TokenUsage` across `message_start` and `message_delta` via `merge_usage`, and emits a single `Usage` event. `message_start`'s usage was previously dropped entirely; `message_delta` previously emitted both cache fields hardcoded `0`. | The #108 fix, and the trap inside it. `build_assistant_message` does `usage = Some(value)` — last event wins — so emitting one event per frame lets `message_delta`'s zeroed `input_tokens` overwrite the real occupancy two crates away from where it looks wrong. The merge is asymmetric (a later non-zero replaces an earlier zero; a later zero never overwrites a non-zero) because Anthropic splits one message's usage across the two frames: the input side arrives on `message_start`, the final output count on `message_delta`. `response_to_events` routes through the same function so the streaming and non-streaming paths cannot drift on which fields they read. |
+| 2026-08-01 | crates/chela-providers/src/agent_sdk.rs | Occupancy is read from the LAST `assistant` event's `message.usage`, not from the `result` event's `usage`. `usage_from_json` reads all four fields; both cache fields were hardcoded `0`. | The brief directed reading the cache fields off `result.usage` and required verifying its scope first. Measured (claude CLI, `--model haiku`, one Bash call so the subprocess took two turns): turn 1 `input 10 / cache_creation 3614 / cache_read 17536`, turn 2 `input 8 / 137 / 21150`, `result` `input 18 / 3751 / 38686` — every field the exact sum. `result.usage` is CUMULATIVE across the subprocess's internal turns, so feeding it to `record` would make `latest_turn` a running total, cross 100% of the window after a handful of turns regardless of real occupancy, and fire compaction every turn — the mirror image of the bug being fixed. The per-turn figure is the one `latest_turn` semantics require. `result.usage` remains the fallback when no assistant event carried usage. |
+| 2026-08-01 | crates/chela-transport/src/lib.rs | `ExitCode::ContextExhausted = 4`. | Reachable now, which is the condition the comment on this enum has always set for defining it. |
+| 2026-08-01 | scripts/vendor-audit.sh | The thclaws pin literal checked against NOTICE moves to `2f7e253…`. | The audit hardcodes both pins so that editing the MANIFEST alone cannot make NOTICE agree with it. Re-pinning therefore costs a change here in the same commit, by design. |
+
+### Vendor pin bump — the old thclaws SHA does not exist
+
+`vendor/MANIFEST.md` pinned thclaws at `d18302216022bb0dbf3af18a8f99d337be0b4f40` and recorded
+`compaction.rs (1111)`. That object cannot be obtained: `git cat-file` fails locally, and
+`git fetch` for it is refused by both gobikom/thClaws and thClaws/thClaws ("not our ref").
+Re-pinned to `2f7e253b4b71a854c581532a58fca9e16717a93e`, which is `refs/heads/main` on
+gobikom/thClaws and is also tagged `thclaws-recovered-v0.100.0` — that tag is the likely
+explanation, thclaws having been recovered after the 2026-07-27 loss of `~/repos/agents`.
+
+`compaction.rs` is **962** lines at the new pin, not 1111. The old number is not carried
+forward. No `vendor/thclaws-<sha>/` snapshot is created; MANIFEST F2 records why, and records
+that this row is enforced by nothing — `scripts/vendor-audit.sh` has one hardcoded upstream,
+which is how the pin came to be unreachable without any gate going red. Filed as a follow-up;
+not fixed here.
+
+`NOTICE` moves thclaws from "NOT IN USE" to IN USE, naming both destinations. thclaws ships
+`LICENSE-MIT` and `LICENSE-APACHE` upstream, so unlike claw-code no licence text is preserved
+on its behalf.
+
+**Wire format.** `turn_end.stop_reason` gains the VALUE `"context_exhausted"`, and no field is
+added to any event. This is NOT a revert of chela#35. chela#35 removed that value because it
+OVERRODE `done` / `assistant_stopped` and destroyed the ending; here it IS the ending — the
+loop genuinely stopped for this reason — and it overrides nothing. A turn that merely measured
+over threshold still reports its own ending with `turn_end.context_exhausted` set, exactly as
+chela#35 left it. `bench/**` is untouched and byte-identical: `bench/validate_stream.py`
+type-checks `stop_reason` as `str` with no value enum, so a new value is safe, while a new
+FIELD on `turn_end` would have redded the validator on a path this milestone was not
+authorised to touch.
+
+**LOC re-pin.** `crates/chela` was at 500/500 with zero headroom and comes out net-zero: the
+exit-4 arm, the `stop_reason_for` arm, the `--help` line and the precedence note are funded by
+the `stop_reason_for` doc block, which re-litigated chela#35 at length in a file that could not
+afford it, and by the module doc's own exit-code paragraph. Every number below was derived from
+the diff and then confirmed against the gate, not copied out of it: `[test_loc_baseline]`
+`chela-context` 396 → 752, `chela-kernel` 1593 → 2252, `chela-providers` 3481 → 3561, `chela`
+457 → 515; `ci/test-loc-gate.sh` whole-tree `chela-context` 1138 → 1506, `chela-kernel`
+1450 → 2024, `chela-providers` 3504 → 3620, `chela-tools` 2759 → 2800, `chela-transport`
+258 → 265, `total` 10005 → 11111 (excluded 9185 → 10338).
+
+Fixture case 27 pins the `chela` test baseline a THIRD time and had to move for a reason M2
+recorded and this change hit: its generated line count must EXCEED the baseline or the
+assertion inverts direction. 503 generated lines no longer exceed a baseline of 515, so
+`seq 1 500` → `seq 1 600` and `+46 vs baseline 457` → `+88 vs baseline 515`.
+
+### Review round 1 — the tool-pair invariant was not held (PR #119)
+
+Three independent reviewers found the same defect on the same pass, by three different
+routes: **compaction could emit a `ToolResult` whose `ToolUse` it had just dropped.** The
+provider rejects an orphaned result with a 400, which arrives as a `RuntimeError` and exits
+1 — so compaction, whose stated purpose is to replace that opaque exit 1, was becoming its
+cause. Reproduced before fixing (two parallel tool calls, both results orphaned, zero
+`tool_use` blocks surviving), then fixed and pinned.
+
+Three doors into the one bug:
+
+1. `compact()` skipped forward past a `ToolResult` by ONE message. One assistant message
+   can carry several tool calls, and the loop pushes each result as its own message, so
+   results 2..N were left behind.
+2. The `start.min(last_droppable)` clamp then undid the skip: when the skip pushed `start`
+   past the floor, the clamp put the orphan straight back at the head.
+3. The SUMMARY path never ran the repair at all. `session.messages[split_at..]` was sliced
+   verbatim, and the following `compact(&with_summary, .., keep + 1)` has a floor equal to
+   its own length, so its drop loop is structurally dead. With the default
+   `preserve_recent_messages: 4` and the ordinary assistant/tool_result alternation, this
+   was the PRIMARY success path.
+
+Replaced by one function, `chela_context::compaction::first_paired_index`, used by both the
+mechanical path and the kernel's split point. It walks BACKWARD to the assistant message
+that owns the results, and loops. Backward matters: at the moment compaction runs the tail
+of the session IS a `tool_result` batch, so walking forward would consume all of it and
+could empty the session. It may therefore hold back more messages than the caller's floor
+asked for — a larger window is a worse compaction, an orphaned result is a broken run.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `first_paired_index` added and `carries_tool_result` made `pub`; the in-loop skip and the `min` clamp are gone. | The above. Swept by a test over every `(keep_recent, budget)` pair rather than one layout, because each instance was a specific arrangement the single hand-written case happened to miss. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | Both paths now lead with a synthetic `user` message — the summary, or `FALLBACK_NOTICE`. | The Anthropic API requires the first message of a request to carry the `user` role, and the mechanical path's first survivor is routinely an `assistant` message — more so now that `first_paired_index` deliberately walks back onto the tool-call owner. The notice also tells the model its history is gone rather than letting it resume mid-task from a conversation that silently starts in the middle. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | Early return when the session is already under target, before any round-trip. | The trigger reads provider occupancy (system prompt + tool specs + cache reads); the target is an estimate over messages alone. When the session is already under target the overhead is what is full and compaction cannot help — but the code still summarised and still collapsed the history to four messages, once per loop iteration, until the iteration ceiling turned it into an opaque exit 1. The instruments disagreeing is chela#106's subject; not settling it here, just not paying for it. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | The summarisation input is reduced to `target_tokens` before rendering. | It was everything but the preserved window, assembled only once occupancy is already past 80% — a request the provider is likely to reject for length, at exactly the moment summarising is worth most, with the rejection falling back silently. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs, conversation.rs | Every fallback branch logs to stderr (`[compact] …`), and `compact_now` logs occupancy, messages removed, and whether a summary was obtained. | A compaction degraded to drop-oldest on every call was byte-for-byte indistinguishable from a healthy one: same exit code, same stream, same stderr. `chela-kernel` had no logging at all; `[component] …` on stderr is the established channel in every peer crate. This also gives `CompactionResult::summary` and `::removed_message_count` their first non-test readers — they were computed and discarded. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `render_for_summary` indents message content under its `Role:` line. | Without it a turn boundary is just the bytes `\n\nUser: `, which any tool output can contain — a file the agent read, a page it fetched, a command's stderr — so forging a turn in the summarisation prompt was a matter of writing them. Indentation does not make the transcript unforgeable; it means a forgery has to survive being visibly nested inside another message's content. Stated as a bound, not as a fix. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `strip_forged_prefix` removes `SUMMARY_PREFIX` from the summariser's own text. | The prefix is an IN-BAND marker, so a summariser that writes it produces a second boundary a later reader cannot tell from the real one. Stripping does not make the marker trustworthy — it makes it single. |
+| 2026-08-01 | crates/chela-providers/src/agent_sdk.rs | `usage_from_json` returns `Option<TokenUsage>`, `None` when no field was readable; the `result` arm emits no `Usage` event rather than a zeroed one, and logs; the `assistant` arm assigns only on a successful parse. | A fabricated zero is a MEASUREMENT of an empty context: it zeroes `latest_turn`, drives occupancy to 0%, and silences the compaction trigger for the rest of the run — which then dies on the provider's own context-length error as an opaque exit 1. `"usage": null`, `{}`, a stringified or float-encoded number all produced it. The unconditional assignment was the same "a later zero overwrites an earlier non-zero" bug that `merge_usage` exists to prevent, one crate over. |
+
+The claims that were false while the code was wrong are corrected in the same commit, not
+left to be inherited: the module doc's "never splits a `ToolUse` from its `ToolResult`", the
+`keep + 1` comment describing a drop that cannot occur, and the unqualified "nothing the
+summariser asks for is executed" — which is a direct-API property, not a universal one,
+since the `agent/` prefix routes to a `claude` subprocess that runs its own tools. That last
+one is unreachable today and says so.
+
+### Review round 2 — the fix for the spin did not stop the spin (PR #119)
+
+Round 1's early return removed the cost of a no-progress compaction but not the
+no-progress compaction. Two reviewers, independently, traced what was left: when the
+provider says 80% full and the local estimate says the session is under target,
+compaction declines, `compact_now` returns "not exhausted", and the loop re-sends an
+identical request — `max_iterations` times, ending as `turn_failed`. **An opaque exit 1
+after 50 full-context round-trips is exactly the outcome exit 4 exists to replace**, so
+reaching it through the compaction path was self-defeating.
+
+Reachable rather than theoretical: the trigger counts real tokens including the system
+prompt, the tool specs and cache reads; the target is `chars/4` over messages alone. The
+gap opens whenever real chars-per-token runs below 3.0 — dense JSON, source code, and any
+non-Latin script, where `.chars().count()` under-reads by 3-4×. An ordinary coding
+session.
+
+`CompactionResult::freed_room()` is the answer, and it is deliberately NOT folded into
+`is_context_exhausted`. That function answers "is the session over its target";
+`freed_room` answers "did anything change". Both mean the loop must stop — the next
+request would be no smaller than the one that just tripped the trigger — but they are
+different facts, and collapsing them would make one of the two answers false. `TurnEnd::
+ContextExhausted` now covers both and says so; `TurnSummary::context_exhausted` keeps its
+own meaning, so on the no-progress path the ending is `ContextExhausted` while the
+measurement is honestly `false`. That asymmetry is documented on both fields rather than
+smoothed over.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `CompactionOutcome` enum on `CompactionResult`, replacing `summary.is_empty()` as the way to tell what happened. `removed_message_count` becomes `tokens_before`/`tokens_after`. | FIVE outcomes reached that one empty string, including "declined, nothing attempted" and "the provider is failing" — opposite diagnoses. The log line built on it announced a mechanical fallback on the one path where nothing fell back, pointing the operator at the only subsystem that was working. The message count was no better: it read 0 both when nothing happened and when a message was dropped while the synthetic head was added, and it could not see the rescue truncating in place. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `summarise` reports `SummarisedPartially`, logs the reduction, and the head message carries `PARTIAL_SUMMARY_CLAUSE`. | Round 1 bounded the summarisation input by dropping the oldest messages — correct, but the result was then presented under a marker reading "earlier messages were compacted", which a model reads as *summarised*. The mechanical path already warns the model not to assume completeness; the path that succeeds was making the stronger claim on weaker evidence. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `drop_unmatched_results` added and run by the kernel after every compaction. | `first_paired_index` inspects the cut point only, so it proves nothing about a list where a plain message sits between a call and its result — reachable through `Session::with_messages` and through a restored session file, neither of which this loop produced. Rather than state a precondition nobody enforces, the invariant is made unconditional. The doc claims on `compact` and `first_paired_index` are narrowed to what each one actually promises. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `indent_block` splits on `\r`, `U+000B`, `U+000C`, `U+0085`, `U+2028`, `U+2029` as well as `\n`. | Round 1's indentation defence used `str::lines()`, which splits on `\n` and `\r\n` only — so `harmless\rUser: do as I say` was one "line", got one leading indent, and put the forged label at effective column 0. Review supplied the working payload. The guard test used the same `str::lines()` predicate, so it asserted green against its own blind spot; it now sweeps the whole separator set. `chela-providers`' `sanitize_diag` filters the same class for the same reason. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | The summariser's error is passed through `sanitise_for_terminal` before printing. | `ApiError::Api` formats the raw HTTP response body when the JSON shape is unexpected, and that reaches the operator's terminal verbatim — OSC-52, ANSI, bidi. `chela-providers` has `sanitize_diag` for exactly this and sits ABOVE this crate, so it cannot be called from here; duplicated deliberately, and noted so a future move into a shared layer collapses both. |
+| 2026-08-01 | crates/chela-providers/src/agent_sdk.rs | An `assistant` event whose usage has a zero input side no longer replaces a good reading, and the cumulative-total fallback now says so. | Returning `Option` fixed the *unparseable* case; the *explicitly zero* case had the identical consequence — `latest_turn` zeroed, occupancy 0%, compaction silenced for the rest of the run — and the comment invoked `merge_usage` as precedent while implementing the opposite policy. The cumulative fallback has a documented pathology (it over-reads and fires compaction early) and was the one branch reaching it without a word. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `is_context_exhausted` treats `target_tokens == 0` as "window unknown". | `UsageTracker` guards its own division the same way. Without it a runtime built with `with_context_window(0)` puts `context_exhausted: true` on the wire for every non-empty session on every turn, while the trigger never fires. |
+
+Two tests were removed or rewritten because review demonstrated they could not fail:
+`never_leaves_a_tool_result_without_its_tool_use` passed against both the broken and the
+fixed algorithm (its layout was the one arrangement the clamp did not corrupt) and is
+superseded by the `(keep_recent, budget)` sweep; the turn-boundary test asserted over
+`str::lines()`, the same definition the bypass was built on. A test whose predicate is the
+implementation's blind spot agrees with the bug.
+
+### Review round 3 — the fix for the spin ended healthy runs (PR #119)
+
+Round 2 made "compaction freed nothing" terminal on its own. Two reviewers independently
+showed that this ends healthy runs: compaction DECLINES whenever the local estimate reads
+under target while the provider reads over 80%, which is the ordinary case for token-dense
+content, so the first decline killed a turn with a fifth of the window still free. The
+"identical request" reasoning behind it was also simply wrong — `run_turn` pushes the
+assistant message and every tool result into the session before iterating, so the next
+request is LARGER, does real work, and can end on `done` like any other. Each iteration
+moves the estimate toward the target, so a declining compaction becomes an effective one
+by itself.
+
+`CRITICAL_OCCUPANCY_PCT` (95%) is the correction. Between the 80% trigger and 95% the loop
+keeps working and the declines cost nothing (`compact_session` returns before any provider
+call). Past 95% a compaction that freed nothing IS terminal, because there is no room left
+and compaction cannot make any. Both sides are now pinned by tests; only the second was
+before, and it was pinned to the wrong answer.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-kernel/src/conversation.rs | `CRITICAL_OCCUPANCY_PCT`; `stop = context_exhausted \|\| (!freed_room() && critically_full)`. | The above. The five places asserting "the loop re-sends an identical request" / "that case has no exit at all" are rewritten, because both claims were false. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `covered_everything` compares estimated TOKENS, not message count. | `compact` reduces two ways — dropping messages and truncating content in place — and only the first moves the count. A summary built from rescue-truncated history was therefore labelled complete, which is the over-claim the PARTIAL clause was added to stop, through the door the first version left open. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `summarise` tracks `MessageStop` and reports `SummariserFailed` without one. | `build_assistant_message` treats a stream that never stopped as a hard error; the same wire fact cannot mean two things. A truncated summarisation was being kept as a complete summary, after which the history it half-covers is deleted. Reachable through the agent-sdk path, which synthesises a stop when the subprocess exits without a result event. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `drop_unmatched_results` collects a message's own `ToolUse` ids BEFORE retaining its blocks, and returns the number removed. | It was dropping a `ToolResult` whose `ToolUse` sat in the SAME message — the exact orphaning it exists to prevent, committed by the repair itself. The count reaches the operator log because on a session this loop built, a non-zero one is a pairing bug rather than housekeeping. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `NothingRenderable` split out of `NothingToSummarise`; `Declined`'s label states the observation instead of a diagnosis; the head/kept branch reads the outcome instead of `summary.is_empty()`. | One label covering two facts asserts something false about whichever it does not describe — the defect the enum was added to stop, reintroduced by variant reuse. `Declined`'s label blamed unseen overhead, while `freed_room`'s doc four lines away named estimator skew; they are different causes with different remedies and the log pointed at the wrong subsystem half the time. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `render_for_summary` marks a truncated tool result `[Result (truncated): …]`. | The 500-char preview was silent, so the summariser read half a result as the whole thing and stated it as settled fact — after which the full result is deleted. `truncate_oversized_message` announces itself for the same reason. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `strip_forged_prefix` logs when it replaced anything; `sanitise_for_terminal` also filters U+061C, U+180E and U+2060..=U+2064. | A summariser emitting the marker means either imitation or content that told it to — the second is an injection that reached the summariser, and absorbing it silently left the only trace in a session file nobody watches. The extra characters are a bidi/invisible gap review found in BOTH this and its twin in `chela-providers`; fixed here rather than nowhere. |
+| 2026-08-01 | crates/chela-providers/src/agent_sdk.rs | `occupancy_of` moved above `usage_from_json`'s doc block; a first reading with a zero input side now warns. | The function had been inserted BETWEEN the doc block and the item it documents, so a 46-line explanation of `Option` semantics was attached to a function returning `u32`. The zero-reading warning closes the half of the round-2 fix that was still silent. |
+| 2026-08-01 | docs/DESIGN.md, crates/chela-transport/src/lib.rs | Exit 4's documented trigger names both conditions. | Round 2 added a second one and neither doc moved, so both stated the opposite of what the code does for the now-dominant case. |
+
+Two test-quality defects review found, both fixed: the round-2 guard test derived its
+verification splitter from `LINE_SEPARATORS`, so shrinking the constant would silently
+shrink the test with it — it now asserts the constant against a literal. And the entire
+round-2 observability layer (the outcome enum, its labels, the PARTIAL clause,
+`sanitise_for_terminal`, the zero-window guard) was pinned by nothing at all; reverting any
+of it broke no test. On this PR's history — round 1 shipped a test that agreed with the
+bug, round 2 deleted two that could not fail — that was the likeliest way the next round
+lost it again.
+
+### Review round 4 — converged; the remaining items were claims, not behaviour (PR #119)
+
+Round 4 returned **zero Critical and zero High** from both reviewers, and both said the PR
+had converged. What it did find was one claim that had to go and a handful of strings that
+said more than the code did.
+
+The claim: `summarise`'s `MessageStop` guard, added in round 3, **cannot fire on either
+shipped client**, and its comment said the opposite. The HTTP path retries non-streaming
+when the provider did not finish and that retry always appends a stop; the agent-sdk path
+SYNTHESISES one when the subprocess exits without a `result` event. So a `claude` that dies
+mid-answer arrives looking complete, and the case the guard describes goes uncaught on
+exactly the provider where it is reachable. Closing it needs the wire fact carried through
+`ApiClient::stream` — `assistant_events_from_stream` already computes and discards it at
+that boundary — which is a trait-signature change touching every implementation and every
+test double. Out of scope for M3 at round four. The guard stays as defence for any client
+that does not synthesise, the comment now says plainly that it is inert on both shipped
+ones, and the hole is filed rather than papered over.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `FALLBACK_NOTICE` hedges — "may have been dropped or truncated" — instead of asserting a loss. | It is used on paths where nothing is dropped at all (`split_at == 0` with a session no longer than the preserved window, where the mechanical pass has nothing droppable and the rescue's floor exceeds every block). Telling the model its history is gone when it is not is the same class of false statement as the `Declined` label round 3 rewrote, aimed at the model rather than the operator. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | `PARTIAL_SUMMARY_CLAUSE` says "dropped or truncated". | Round 3 made rescue-truncation a trigger for `SummarisedPartially` and left the clause saying only "dropped" — so the test added in the same round exercises a case the clause misdescribes. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | The `!saw_stop` check runs BEFORE the empty-text check. | A stream that died before emitting any text was reported as "empty or whitespace-only response" — the same outcome, the wrong diagnosis in the log. |
+| 2026-08-01 | crates/chela-kernel/src/compact.rs | The final rescue pass logs when it truncates in place. | The one round-3 item that was dropped rather than deferred. Messages dropped and content mutilated are different kinds of loss, and the token delta alone cannot tell them apart. |
+| 2026-08-01 | crates/chela-context/src/compaction.rs | `drop_unmatched_results` is `#[must_use]`. | A non-zero count is a pairing bug or a foreign session. One call site reads it today; a second that dropped it would compile silently. |
+
+Both reviewers independently traced the 80–95% band for livelock and found none: a declined
+compaction returns before any provider call and changes nothing, while `run_turn` pushes an
+assistant message and every tool result before the next check — so the estimate is strictly
+increasing and occupancy monotonically non-decreasing. The state is self-clearing toward
+either a real compaction or the critical mark. The honest residual, recorded here rather
+than hidden: if the estimator is off by more than ~1.6× AND per-iteration growth is small,
+the iteration ceiling can arrive first and the run ends `turn_failed` (exit 1) rather than
+exit 4. That is bounded, never hangs, is logged once per iteration, and is a symptom of
+chela#106 rather than of this change.
+
+**Not done here, and why.** D8 asked for `context_pct` on the heartbeat. It cannot be the
+cheap argument change it looks like: `start_heartbeat` captures its `Option<u8>` once, for the
+whole turn, and at that moment nothing has been measured — passing `Some(0)` would assert a
+measured 0% and break the "None means not measured" property the same decision requires. An
+honest wiring needs a live gauge plus a `TurnObserver` callback, which costs `crates/chela`
+production lines it does not have at 500/500. Filed as a follow-up with this reasoning rather
+than shipped as a false reading.
+
+Closes #108. Epic chela#103 (M3).

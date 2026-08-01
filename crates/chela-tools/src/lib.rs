@@ -31,7 +31,7 @@ use chela_kernel::{
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
     MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent, ToolChoice,
-    ToolDefinition,
+    ToolDefinition, Usage,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -555,10 +555,19 @@ pub fn assistant_events_from_stream(
     // BTreeMap, not HashMap: the flush below must be deterministic in index order.
     let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut saw_stop = false;
+    // ONE usage figure per assistant message, accumulated across the frames that carry
+    // pieces of it and emitted once at the end. See `merge_usage` for why, and for what
+    // emitting two of these would do.
+    let mut usage: Option<TokenUsage> = None;
 
     for event in stream_events {
         match event {
             ApiStreamEvent::MessageStart(start) => {
+                // The occupancy numbers live HERE — `input_tokens` and both cache counts
+                // arrive on message_start and never again. Dropping this frame's usage,
+                // as this branch used to, left `cache_read_input_tokens` reading 0 on
+                // every cached turn, which is most of them (chela#108).
+                usage = Some(merge_usage(usage, &start.message.usage));
                 // `message_start.content` is a list, not indexed events; position is the only
                 // index it has. Normally empty — a tool call here would be unusual.
                 for (position, block) in start.message.content.into_iter().enumerate() {
@@ -591,12 +600,8 @@ pub fn assistant_events_from_stream(
                 }
             }
             ApiStreamEvent::MessageDelta(delta) => {
-                events.push(AssistantEvent::Usage(TokenUsage {
-                    input_tokens: delta.usage.input_tokens,
-                    output_tokens: delta.usage.output_tokens,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                }));
+                // The final `output_tokens` arrives here. Merged, not emitted: see below.
+                usage = Some(merge_usage(usage, &delta.usage));
             }
             ApiStreamEvent::MessageStop(_) => {
                 saw_stop = true;
@@ -613,6 +618,16 @@ pub fn assistant_events_from_stream(
         events.push(AssistantEvent::ToolUse { id, name, input });
     }
 
+    // EXACTLY ONE Usage event, and that is not tidiness. `build_assistant_message` in
+    // the kernel does `usage = Some(value)` — last event wins — so emitting one from
+    // message_start and another from message_delta would let the delta's zeroed
+    // `input_tokens` overwrite the real occupancy, and the compaction trigger that
+    // reads it would never fire. Merging first and emitting once is what makes the two
+    // frames add up instead of one erasing the other (chela#108).
+    if let Some(usage) = usage {
+        events.push(AssistantEvent::Usage(usage));
+    }
+
     if !saw_stop
         && events.iter().any(|event| {
             matches!(event, AssistantEvent::TextDelta(text) if !text.is_empty())
@@ -626,6 +641,36 @@ pub fn assistant_events_from_stream(
     // pushes one without setting the flag, and that difference is the whole point of
     // returning it — see the doc comment.
     (events, saw_stop)
+}
+
+/// Fold one wire `usage` object into the figure accumulated so far, field by field.
+///
+/// A later NON-ZERO value replaces an earlier one; a later ZERO never overwrites a
+/// non-zero. That asymmetry is the whole function, and it is dictated by the wire
+/// rather than chosen: Anthropic splits one message's usage across two frames.
+/// `message_start` carries the input side — `input_tokens`, `cache_creation_input_tokens`,
+/// `cache_read_input_tokens` — with `output_tokens` still at 1, because none has been
+/// produced yet. `message_delta` carries the final `output_tokens` with `input_tokens`
+/// at 0, because it is not restating the input. Taking whichever frame came last would
+/// therefore zero out half the answer whichever way round it is done.
+///
+/// Stated at length because a reader who does not know that shape sees two branches
+/// doing "almost the same thing" and simplifies it back into the bug.
+fn merge_usage(accumulated: Option<TokenUsage>, incoming: &Usage) -> TokenUsage {
+    let previous = accumulated.unwrap_or_default();
+    let later_non_zero = |new: u32, old: u32| if new == 0 { old } else { new };
+    TokenUsage {
+        input_tokens: later_non_zero(incoming.input_tokens, previous.input_tokens),
+        output_tokens: later_non_zero(incoming.output_tokens, previous.output_tokens),
+        cache_creation_input_tokens: later_non_zero(
+            incoming.cache_creation_input_tokens,
+            previous.cache_creation_input_tokens,
+        ),
+        cache_read_input_tokens: later_non_zero(
+            incoming.cache_read_input_tokens,
+            previous.cache_read_input_tokens,
+        ),
+    }
 }
 
 fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
@@ -709,12 +754,10 @@ fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
         }
     }
 
-    events.push(AssistantEvent::Usage(TokenUsage {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        cache_creation_input_tokens: response.usage.cache_creation_input_tokens,
-        cache_read_input_tokens: response.usage.cache_read_input_tokens,
-    }));
+    // A non-streaming response states the whole usage in one object, so there is nothing
+    // to accumulate — but it goes through the same conversion so the two paths cannot
+    // drift on which fields they read.
+    events.push(AssistantEvent::Usage(merge_usage(None, &response.usage)));
     events.push(AssistantEvent::MessageStop);
     events
 }

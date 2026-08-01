@@ -105,16 +105,23 @@ pub enum Event {
 /// as a real process outcome as of M1b (chela#103/chela#24): `crates/chela/src/main.rs`
 /// returns it for a terminal L1 capability denial (`chela_kernel::RuntimeError::policy_id()`
 /// is `Some`) and nothing else — a per-invocation L2 denial stays an `is_error` tool_result
-/// and the turn continues, so it never reaches this code. `4` (context exhausted after
-/// compact) remains absent for the reason this comment gave before: a code defined but
-/// never reachable is a claim of support that does not exist, and compaction is unrelated
-/// to this milestone.
+/// and the turn continues, so it never reaches this code.
+///
+/// `ContextExhausted = 4` arrived with M3 (chela#108) and is reachable. The loop compacts
+/// when the token budget says the context is full, and returns `TurnEnd::ContextExhausted`
+/// on either of two conditions: the compacted session is still over its local size target,
+/// or the window is nearly gone and compaction freed nothing at all. The second covers the
+/// case where the provider's count and the local estimate disagree, so the session looks
+/// small while the context is full. It was deliberately absent until M3, on the rule this
+/// comment has carried throughout — a code defined but never produced is a claim of support
+/// that does not exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     Clean = 0,
     TaskFailed = 1,
     PolicyBlock = 2,
     ProviderAuth = 3,
+    ContextExhausted = 4,
     Internal = 10,
 }
 

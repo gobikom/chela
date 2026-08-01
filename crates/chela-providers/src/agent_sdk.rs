@@ -66,6 +66,75 @@ fn credential_env_keys_to_scrub() -> Vec<std::ffi::OsString> {
         .collect()
 }
 
+/// The input side of `usage` — what actually occupies the context window.
+fn occupancy_of(usage: TokenUsage) -> u32 {
+    usage
+        .input_tokens
+        .saturating_add(usage.cache_creation_input_tokens)
+        .saturating_add(usage.cache_read_input_tokens)
+}
+
+/// Read one `usage` object off the claude CLI's stream-json wire.
+///
+/// # Which `usage` object, and why it is not the obvious one
+///
+/// The stream carries two. Each `assistant` event has `message.usage` for THAT turn;
+/// the terminal `result` event has a `usage` that is the whole run's running total.
+/// Occupancy must come from the former, and this is measured rather than assumed
+/// (chela#108, `--model haiku`, one Bash call so the subprocess took two turns):
+///
+/// ```text
+/// assistant #1  input 10  cache_creation 3614  cache_read 17536
+/// assistant #2  input  8  cache_creation  137  cache_read 21150
+/// result        input 18  cache_creation 3751  cache_read 38686   <- exactly the sums
+/// ```
+///
+/// The API re-sends the whole conversation every turn, so occupancy is the LATEST
+/// turn's input side — 21295 above, not 42455. Feeding the `result` total to
+/// `UsageTracker::record` would make `latest_turn` a running total, cross 100% of the
+/// window after a handful of subprocess turns regardless of real occupancy, and fire
+/// compaction on every turn. That is the mirror image of the bug chela#108 is about,
+/// and it is no better.
+///
+/// COST is the trade this makes: `result.usage` is the honest figure for what the run
+/// SPENT, and the last turn under-reports it. Occupancy wins because it drives a
+/// control decision while cost drives a report — and today's code reports neither
+/// (both cache fields are hardcoded 0, and cache dominates the bill). Tracked
+/// separately rather than fixed here; folding a second usage channel into the loop is
+/// its own change.
+///
+/// # `None` when nothing was readable, and why that is not the same as zero
+///
+/// Returns `None` for `"usage": null`, `{}`, or an object whose every field is missing
+/// or unparseable (a float, a string, a negative, an overflow). Zero would be a
+/// MEASUREMENT — and a measured zero here means "the context is empty", which sets
+/// `latest_turn` to zeros, drives `context_usage_pct()` to 0.0, and silences the
+/// compaction trigger for the rest of the run. The run then dies on the provider's own
+/// context-length error as an opaque exit 1: the exact outcome exit 4 exists to replace.
+/// `None` means "not measured", the caller emits no `Usage` event, and the previous
+/// occupancy stands — which is the honest reading of "we could not tell".
+fn usage_from_json(usage: &Value) -> Option<TokenUsage> {
+    let mut any_readable = false;
+    let mut field = |name: &str| match usage
+        .get(name)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        Some(value) => {
+            any_readable = true;
+            value
+        }
+        None => 0,
+    };
+    let parsed = TokenUsage {
+        input_tokens: field("input_tokens"),
+        output_tokens: field("output_tokens"),
+        cache_creation_input_tokens: field("cache_creation_input_tokens"),
+        cache_read_input_tokens: field("cache_read_input_tokens"),
+    };
+    any_readable.then_some(parsed)
+}
+
 /// Invoke the `claude` CLI as an LLM backend and return assistant events.
 ///
 /// Accepts the full model string including any `agent/` prefix (e.g.
@@ -277,6 +346,7 @@ pub async fn stream(
 
     // Phase 4: stream stdout events until `result` or EOF (300 s timeout per line).
     let mut events: Vec<AssistantEvent> = Vec::new();
+    let mut latest_turn_usage: Option<TokenUsage> = None;
     loop {
         line_buf.clear();
         let n = tokio::time::timeout(
@@ -316,6 +386,36 @@ pub async fn stream(
 
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "assistant" => {
+                // Occupancy is read HERE, from the per-turn usage, and NOT from the
+                // `result` event below. See `latest_turn_usage` for the measurement
+                // that settled it.
+                // Assign only when something parsed AND the reading has an input side. A
+                // bare `= Some(usage_from_json(..))` lets a later event erase a good
+                // earlier reading — the same "a later zero overwrites a non-zero" bug
+                // `merge_usage` exists to prevent one crate over, and an all-zero
+                // occupancy is a MEASUREMENT of an empty context: it silences the
+                // compaction trigger for the rest of the run just as effectively as a
+                // fabricated one would. Refusing it keeps the last real reading.
+                if let Some(parsed) = v.pointer("/message/usage").and_then(usage_from_json) {
+                    if occupancy_of(parsed) > 0 {
+                        latest_turn_usage = Some(parsed);
+                    } else if latest_turn_usage.is_some() {
+                        eprintln!(
+                            "[agent_sdk] warning: an assistant event reported zero input-side \
+                             usage — keeping the previous occupancy reading"
+                        );
+                    } else {
+                        // No previous reading to keep, so this is the best available —
+                        // but an all-zero input side reads as an empty context and will
+                        // silence the compaction trigger until a real reading arrives.
+                        eprintln!(
+                            "[agent_sdk] warning: the first assistant event reported zero \
+                             input-side usage — occupancy will read 0% until a later turn \
+                             reports one"
+                        );
+                        latest_turn_usage = Some(parsed);
+                    }
+                }
                 let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
                     continue;
                 };
@@ -338,22 +438,34 @@ pub async fn stream(
                 }
             }
             "result" => {
-                let input_tokens = v
-                    .pointer("/usage/input_tokens")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u32)
-                    .unwrap_or(0);
-                let output_tokens = v
-                    .pointer("/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u32)
-                    .unwrap_or(0);
-                events.push(AssistantEvent::Usage(TokenUsage {
-                    input_tokens,
-                    output_tokens,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                }));
+                // The run's own total is the fallback, NOT the preference — it is
+                // cumulative (see `usage_from_json`). Used only when no `assistant`
+                // event carried usage, where an inflated figure still beats none.
+                //
+                // When NEITHER is readable, emit no `Usage` event at all rather than a
+                // zeroed one. A zero here is recorded as occupancy and silences
+                // compaction for the rest of the run; emitting nothing leaves the last
+                // real measurement standing. The EOF path below already had this shape.
+                let fallback = latest_turn_usage.take().or_else(|| {
+                    let cumulative = v.pointer("/usage").and_then(usage_from_json);
+                    if cumulative.is_some() {
+                        // Named, because this figure has a documented pathology: it is the
+                        // whole run's total, so as occupancy it over-reads and fires
+                        // compaction early. Better than nothing, worse than a turn.
+                        eprintln!(
+                            "[agent_sdk] warning: no assistant event carried usage — falling \
+                             back to the run's CUMULATIVE total as occupancy, which over-reads"
+                        );
+                    }
+                    cumulative
+                });
+                match fallback {
+                    Some(usage) => events.push(AssistantEvent::Usage(usage)),
+                    None => eprintln!(
+                        "[agent_sdk] warning: result event carried no readable usage — \
+                         context occupancy not updated for this turn"
+                    ),
+                }
                 events.push(AssistantEvent::MessageStop);
                 break;
             }
@@ -371,6 +483,13 @@ pub async fn stream(
             }
             _ => {}
         }
+    }
+
+    // A stream that ended without a `result` event still measured something, if any
+    // assistant turn arrived. Reporting it keeps the occupancy signal alive on a
+    // truncated run, where it matters most.
+    if let Some(usage) = latest_turn_usage.take() {
+        events.push(AssistantEvent::Usage(usage));
     }
 
     // If the stream ended without a result event (zero-exit clean EOF), synthesise
@@ -412,6 +531,92 @@ mod tests {
         let output = v.pointer("/usage/output_tokens").unwrap().as_u64().unwrap();
         assert_eq!(input, 100);
         assert_eq!(output, 50);
+    }
+
+    #[test]
+    fn usage_from_json_reads_all_four_fields_and_defaults_the_absent_ones() {
+        // Both cache fields were hardcoded 0 here until chela#108, which made every
+        // agent-sdk turn report near-zero occupancy — cache is where the tokens are.
+        let full: Value = serde_json::from_str(
+            r#"{"input_tokens":8,"output_tokens":47,"cache_creation_input_tokens":137,"cache_read_input_tokens":21150}"#,
+        )
+        .unwrap();
+        let usage = super::usage_from_json(&full).expect("a full object is readable");
+        assert_eq!(usage.input_tokens, 8);
+        assert_eq!(usage.output_tokens, 47);
+        assert_eq!(usage.cache_creation_input_tokens, 137);
+        assert_eq!(usage.cache_read_input_tokens, 21150);
+
+        // An older CLI that omits the cache fields must not panic or read garbage. One
+        // readable field is still a measurement, so this is `Some` with zeros beside it.
+        let sparse: Value = serde_json::from_str(r#"{"input_tokens":8}"#).unwrap();
+        let usage = super::usage_from_json(&sparse).expect("one readable field is a reading");
+        assert_eq!(usage.input_tokens, 8);
+        assert_eq!(usage.cache_read_input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
+    }
+
+    #[test]
+    fn an_unreadable_usage_object_is_not_measured_as_zero() {
+        // The distinction this test exists for: a measured zero means "the context is
+        // empty", which zeroes `latest_turn`, drives occupancy to 0% and silences the
+        // compaction trigger for the rest of the run. Nothing-readable must be `None` so
+        // the caller emits no event and the last real measurement stands.
+        for raw in [
+            "null",                    // "usage": null
+            "{}",                      // present but empty
+            r#"{"input_tokens":"8"}"#, // stringified by a proxy
+            r#"{"input_tokens":8.0}"#, // re-serialised as a float
+            r#"{"input_tokens":-1}"#,  // negative
+            r#"{"unrelated":1}"#,      // no field we know
+        ] {
+            let value: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                super::usage_from_json(&value),
+                None,
+                "{raw} was read as a measurement"
+            );
+        }
+
+        // ...and a single good field among bad ones still counts as measured.
+        let mixed: Value =
+            serde_json::from_str(r#"{"input_tokens":"8","output_tokens":47}"#).expect("valid json");
+        let usage = super::usage_from_json(&mixed).expect("one good field is a reading");
+        assert_eq!(usage.output_tokens, 47);
+        assert_eq!(usage.input_tokens, 0);
+    }
+
+    #[test]
+    fn a_result_total_is_not_a_turns_occupancy() {
+        // The measurement recorded on `usage_from_json`, as a fixture: `result.usage` is the
+        // per-turn figures SUMMED. Occupancy is the last turn's input side (21_295 here),
+        // not the total (42_455) — this test exists so that a future change reading the
+        // result total for occupancy has to argue with a number rather than with a comment.
+        let turn_one: Value = serde_json::from_str(
+            r#"{"input_tokens":10,"output_tokens":3,"cache_creation_input_tokens":3614,"cache_read_input_tokens":17536}"#,
+        ).unwrap();
+        let turn_two: Value = serde_json::from_str(
+            r#"{"input_tokens":8,"output_tokens":47,"cache_creation_input_tokens":137,"cache_read_input_tokens":21150}"#,
+        ).unwrap();
+        let result_total: Value = serde_json::from_str(
+            r#"{"input_tokens":18,"output_tokens":158,"cache_creation_input_tokens":3751,"cache_read_input_tokens":38686}"#,
+        ).unwrap();
+
+        let (one, two, total) = (
+            super::usage_from_json(&turn_one).expect("readable"),
+            super::usage_from_json(&turn_two).expect("readable"),
+            super::usage_from_json(&result_total).expect("readable"),
+        );
+        let occupancy = |u: chela_kernel::TokenUsage| {
+            u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens
+        };
+        assert_eq!(
+            one.input_tokens + two.input_tokens,
+            total.input_tokens,
+            "the result total is not the sum of the turns — re-measure before trusting it"
+        );
+        assert_eq!(occupancy(two), 21_295);
+        assert_eq!(occupancy(total), 42_455);
     }
 
     #[test]

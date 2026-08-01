@@ -1,5 +1,5 @@
-//! chela-context — session store, JSON plumbing, usage accounting, and the
-//! single home for tool-output rendering.
+//! chela-context — session store, JSON plumbing, usage accounting, the single
+//! home for tool-output rendering, and the pure half of context compaction.
 //!
 //! This is the base layer of the workspace: it depends on no other chela crate.
 //! `session` and `usage` are mutually recursive upstream (a message carries
@@ -7,11 +7,16 @@
 //! through `json`, so all three live here together — see PATCHES.md for the
 //! placement deviation from the extraction map (PSak ruling 2026-07-25).
 
+pub mod compaction;
 pub mod json;
 pub mod render;
 pub mod session;
 pub mod usage;
 
+pub use compaction::{
+    compact, drop_unmatched_results, estimate_message_tokens, estimate_messages_tokens,
+    first_paired_index, rebuild_session, render_for_summary, SUMMARY_PREFIX,
+};
 pub use json::{JsonError, JsonValue};
 pub use render::{
     render_tool_output, render_tool_output_with_limit, truncate_output, RenderedOutput,

@@ -4,8 +4,10 @@
 //! tool-output rendering, and re-exports the pieces its own API surfaces so
 //! downstream crates need only one `use`.
 //!
-//! `compact` is a v0 no-op stub, kept here rather than in a dedicated crate
-//! because the loop is its only consumer, until v1. `permissions` was the v0
+//! `compact` holds compaction's orchestration half — the trigger, the provider
+//! summarisation round-trip and the exhaustion verdict — and lives here rather
+//! than in a dedicated crate because the loop is its only consumer. The pure
+//! algorithm it drives is `chela_context::compaction`. `permissions` was the v0
 //! allow-all policy `ConversationRuntime` enforced directly; as of chela#103 M1a
 //! it is superseded by `chela-policy`'s `PolicyEngine` (see that module's docs)
 //! and kept only so existing `PermissionPolicy::allow_all()` call sites keep
@@ -18,7 +20,8 @@ pub mod permissions;
 pub mod prompt;
 
 pub use compact::{
-    compact_session, estimate_session_tokens, should_compact, CompactionConfig, CompactionResult,
+    compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
+    CompactionResult,
 };
 pub use config::{default_home, ChelaConfig, ConfigError, LoopConfig, OAuthConfig, CHELA_HOME_ENV};
 pub use conversation::{

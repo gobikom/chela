@@ -1,3 +1,17 @@
 target/
 __pycache__/
 *.pyc
+
+# PRP review scratch, regenerated per run and per round.
+#
+# `.reviewed-head` is an internal marker whose content is stale the moment the
+# branch moves — committing it publishes a wrong claim.
+#
+# `pr-context-*.md` is the INPUT handed to the review agents, not a deliverable:
+# it carries the full branch diff, so regenerating it once per review round grew
+# this PR's copy to 3 MB against a 123 KB precedent before anyone noticed. The
+# copies already tracked on main are unaffected — .gitignore does not untrack —
+# and the consolidated `pr-<N>-agents-review.md`, which IS the deliverable, is
+# deliberately not matched here.
+.prp-output/reviews/.reviewed-head
+.prp-output/reviews/pr-context-*.md

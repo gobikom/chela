@@ -621,15 +621,16 @@ DELTA_TREE=$(fixture_tree)
   # fixture asserts the wrong direction — which is how it was first written. This count is a
   # THIRD pin on that baseline, after loc-budget.toml and the whole-tree assertions below:
   # raising the baseline past it turns the fixture green-side-up and silently inverts what it
-  # tests, so it moves in the same commit as the other two (chela#28 raised 389 → 457).
-  seq 1 500 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
+  # tests, so it moves in the same commit as the other two (chela#28 raised 389 → 457;
+  # chela#108 raised 457 → 515, which 500 generated lines no longer exceeded — hence 600).
+  seq 1 600 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
   printf '}\n'
 } > "$DELTA_TREE/crates/chela/src/lib.rs"
 delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # THE EXACT NUMBER. Required in round 2, reported done, and not applied — this line was
 # byte-identical across both commits while the report said otherwise. A substring match here
 # passes with the delta hardcoded to +1 against a true difference of 200.
-if ! grep -q "test LOC +46 vs baseline 457" <<<"$delta_output"; then
+if ! grep -q "test LOC +88 vs baseline 515" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -665,15 +666,15 @@ expect_line() {
     exit 1
   fi
 }
-expect_line "chela-context = 1138 / 3500 (excluded 396 test LOC)"
-expect_line "chela-kernel = 1450 / 6000 (excluded 1593 test LOC)"
+expect_line "chela-context = 1506 / 3500 (excluded 752 test LOC)"
+expect_line "chela-kernel = 2024 / 6000 (excluded 2252 test LOC)"
 expect_line "chela-policy = 395 / 2500 (excluded 492 test LOC)"
-expect_line "chela-providers = 3504 / 4000 (excluded 3481 test LOC)"
+expect_line "chela-providers = 3620 / 4000 (excluded 3561 test LOC)"
 expect_line "chela-rpc = 1 / 1500 (excluded 0 test LOC)"
-expect_line "chela-tools = 2759 / 4000 (excluded 2439 test LOC)"
-expect_line "chela-transport = 258 / 1500 (excluded 327 test LOC)"
-expect_line "chela = 500 / 500 (excluded 457 test LOC)"
-expect_line "total = 10005 / 25000 (excluded 9185 test LOC)"
+expect_line "chela-tools = 2800 / 4000 (excluded 2439 test LOC)"
+expect_line "chela-transport = 265 / 1500 (excluded 327 test LOC)"
+expect_line "chela = 500 / 500 (excluded 515 test LOC)"
+expect_line "total = 11111 / 25000 (excluded 10338 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

@@ -1,9 +1,9 @@
 //! The agentic loop: user input → assistant turn → tool dispatch → repeat.
 //!
 //! Derived from claw-code `runtime/conversation.rs` (972 LOC). Slimmed for v0:
-//! the `HookRunner` pre/post-tool machinery is DELETED (hooks are v2) and
-//! auto-compaction now consults the v0 compaction stub, which never rewrites
-//! the session — it only reports exhaustion. See PATCHES.md.
+//! the `HookRunner` pre/post-tool machinery is DELETED (hooks are v2). As of M3
+//! the loop compacts for real, on the provider's own token counts rather than a
+//! character estimate — see [`crate::compact`]. See PATCHES.md.
 
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
@@ -14,7 +14,7 @@ use chela_context::{
 
 use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
 
-use crate::compact::{compact_session, estimate_session_tokens, CompactionConfig};
+use crate::compact::{compact_session, is_context_exhausted, CompactionConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -112,6 +112,15 @@ impl Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Occupancy above which a compaction that freed nothing ends the turn.
+///
+/// Well above the 80% compaction TRIGGER on purpose. Between the two the loop keeps
+/// working: it has real room left, each iteration grows the session and moves the local
+/// estimate toward its target, and a compaction that declines today becomes an effective
+/// one a turn or two later. Stopping at the trigger instead would end healthy runs with a
+/// fifth of the window unused, which is what an earlier version of this did.
+const CRITICAL_OCCUPANCY_PCT: f32 = 95.0;
+
 /// Name of the tool whose successful call ends the turn.
 ///
 /// Defined here rather than in `chela-tools` because the loop is what gives it meaning;
@@ -187,6 +196,22 @@ pub enum TurnEnd {
     DoneFailed,
     /// The assistant produced a turn with no tool calls, without ever calling `done`.
     AssistantStopped,
+    /// The budget said the context was full and compaction could not give the loop room
+    /// to continue (chela#108). The one ending that is a property of the harness rather
+    /// than a report from the model.
+    ///
+    /// TWO conditions reach it. Either the compacted session is still over its local
+    /// target ([`crate::compact::is_context_exhausted`]), or the window is past
+    /// [`CRITICAL_OCCUPANCY_PCT`] and compaction freed nothing
+    /// ([`crate::compact::CompactionResult::freed_room`]). The second is not a
+    /// restatement of the first: it covers the case where the provider's count and the
+    /// local estimate disagree, so the session looks small while the window is nearly
+    /// gone. Merely freeing nothing is NOT enough — see `compact_now`.
+    ///
+    /// A variant rather than a bool for the same reason [`Self::DoneFailed`] is one:
+    /// every `match` stops compiling until it accounts for the case, where a flag
+    /// would let an unconsidered reader fall into the success arm.
+    ContextExhausted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,13 +220,20 @@ pub struct TurnSummary {
     pub tool_results: Vec<ConversationMessage>,
     pub iterations: usize,
     pub usage: TokenUsage,
-    /// Set when the session crossed the compaction threshold. v0 does not
-    /// compact — the caller reports exhaustion rather than silently growing.
+    /// [`crate::compact::is_context_exhausted`] measured against the session this turn
+    /// left behind — the same one answer [`TurnEnd::ContextExhausted`] and exit 4 read.
     ///
-    /// Independent of [`Self::ended`]: exhaustion is a property of the session measured
-    /// after the loop, not a reason the loop stopped. Every combination with every
-    /// [`TurnEnd`] variant is real — stated without a count so that adding a variant
-    /// cannot quietly falsify this line, as chela#28's third one would have.
+    /// Still independent of [`Self::ended`], and still measured after the loop rather
+    /// than being a reason the loop stopped: a turn can end on `done` with the session
+    /// over target, and one that never crossed the compaction trigger can be over it
+    /// too, because this is a local estimate and the trigger is the provider's count.
+    ///
+    /// The converse does NOT hold, and the direction matters: `ended ==
+    /// ContextExhausted` does not imply this is true. That ending also covers the case
+    /// where compaction freed nothing while the budget read full — the session is then
+    /// UNDER its local target and this field is `false`, which is the honest answer to
+    /// the question this field asks. Read [`TurnEnd::ContextExhausted`] for why the turn
+    /// stopped; read this for whether the session measured over its target.
     pub context_exhausted: bool,
     /// Which terminal condition ended the loop.
     pub ended: TurnEnd,
@@ -336,10 +368,84 @@ where
         &self.usage_tracker
     }
 
-    /// M3 hook — real compaction lands in M3; M0 only exposes the decision.
+    /// Whether the context is full enough to compact — **the** compaction trigger.
+    ///
+    /// Reads the provider's reported token counts, not an estimate over the session
+    /// text. chela#108 retired the character-count threshold rather than keeping both:
+    /// two live signals disagreeing about the same question is how the old one came to
+    /// fire on sessions the provider was perfectly happy with.
     #[must_use]
     pub fn should_compact_by_budget(&self) -> bool {
         self.usage_tracker.should_compact()
+    }
+
+    /// The estimated-token size a compacted session has to fit under.
+    fn compaction_target_tokens(&self) -> usize {
+        self.compaction_config
+            .target_tokens(self.usage_tracker.context_window_size())
+    }
+
+    /// Compact the session in place. Returns whether compaction failed to free
+    /// enough room, which is the loop's terminal exhaustion condition.
+    ///
+    /// Logs what it did on the way through. Compaction has no wire event and no
+    /// observer callback, so without this line a run whose summariser fails on every
+    /// call — losing all summarised context, every time — is indistinguishable from a
+    /// healthy one on stdout, on the stream, and in the exit code.
+    fn compact_now(&mut self) -> bool {
+        let target = self.compaction_target_tokens();
+        let result = compact_session(
+            &self.session,
+            self.compaction_config,
+            target,
+            &mut self.api_client,
+        );
+        if let Some(usage) = result.summariser_usage {
+            // `record_side_call`, NOT `record`: see that method for why routing a
+            // summarisation through `record` blinds the trigger above (chela#108).
+            self.usage_tracker.record_side_call(usage);
+        }
+        // Reports the OUTCOME, not a guess derived from an empty summary string. The
+        // string could not tell "declined, nothing was attempted" from "the provider is
+        // failing" — opposite diagnoses — and the line built on it announced a mechanical
+        // fallback on the one path where nothing fell back at all.
+        eprintln!(
+            "[compact] occupancy {:.0}%: {} — {} -> {} est. tokens, exhausted={}",
+            self.usage_tracker.context_usage_pct(),
+            result.outcome.label(),
+            result.tokens_before,
+            result.tokens_after,
+            result.context_exhausted,
+        );
+        // NO PROGRESS is terminal only once the window is nearly gone.
+        //
+        // The naive rule — stop whenever compaction freed nothing — was a regression, and
+        // the reason is worth stating because it is not obvious. Compaction DECLINES
+        // whenever the local estimate reads under target while the provider reads over
+        // 80%, which is the ordinary case for token-dense content (`chars/4` under-reads
+        // source and JSON, and badly under-reads any non-Latin script). Stopping there
+        // abandons a healthy run with a fifth of the window still free.
+        //
+        // And the loop is not stuck: `run_turn` pushes the assistant message and every
+        // tool result into the session before iterating, so the next request is LARGER,
+        // does real work, and can end on `done` like any other. Each iteration moves the
+        // estimate toward the target, so a declining compaction becomes an effective one
+        // by itself. The declines cost nothing — `compact_session` returns before any
+        // provider call.
+        //
+        // What is genuinely terminal is being nearly out of room with compaction unable
+        // to free any. That is what this checks, and it is the only condition under which
+        // continuing is worse than stopping.
+        let critically_full = self.usage_tracker.context_usage_pct() > CRITICAL_OCCUPANCY_PCT;
+        let stop = result.context_exhausted || (!result.freed_room() && critically_full);
+        if stop && !result.context_exhausted {
+            eprintln!(
+                "[compact] occupancy is past {CRITICAL_OCCUPANCY_PCT:.0}% and compaction freed \
+                 nothing — ending the turn rather than sending a request that cannot fit"
+            );
+        }
+        self.session = result.compacted_session;
+        stop
     }
 
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
@@ -353,6 +459,9 @@ where
         // still running. Not a `bool` plus a second flag: the two facts — that the turn ended
         // via `done` at all, and what that `done` reported — can never be read apart.
         let mut done_outcome: Option<bool> = None;
+        // Set only by the compaction check below, which is unreachable once `done_outcome`
+        // is set — so the two can never both describe the ending.
+        let mut exhausted_ending = false;
 
         loop {
             iterations += 1;
@@ -467,10 +576,19 @@ where
             if done_outcome.is_some() {
                 break;
             }
+
+            // HERE, and not earlier: the loop is about to build the next request from
+            // this session, and the trigger reads the usage the call above just
+            // reported. Before the first provider call nothing has been measured, so
+            // the trigger would be answering from a zeroed tracker.
+            if self.should_compact_by_budget() && self.compact_now() {
+                exhausted_ending = true;
+                break;
+            }
         }
 
         let context_exhausted =
-            compact_session(&self.session, self.compaction_config).context_exhausted;
+            is_context_exhausted(&self.session, self.compaction_target_tokens());
 
         Ok(TurnSummary {
             assistant_messages,
@@ -478,17 +596,18 @@ where
             iterations,
             usage: self.usage_tracker.cumulative_usage(),
             context_exhausted,
-            ended: match done_outcome {
-                Some(true) => TurnEnd::Done,
-                Some(false) => TurnEnd::DoneFailed,
-                None => TurnEnd::AssistantStopped,
+            // Exhaustion outranks nothing: the loop breaks on `done` first, so this
+            // ending is only reached when the turn had not otherwise finished.
+            ended: if exhausted_ending {
+                TurnEnd::ContextExhausted
+            } else {
+                match done_outcome {
+                    Some(true) => TurnEnd::Done,
+                    Some(false) => TurnEnd::DoneFailed,
+                    None => TurnEnd::AssistantStopped,
+                }
             },
         })
-    }
-
-    #[must_use]
-    pub fn estimated_tokens(&self) -> usize {
-        estimate_session_tokens(&self.session)
     }
 
     /// The full concrete tracker. Prefer [`Self::budget`] for anything that
@@ -1573,25 +1692,244 @@ mod tests {
         assert_eq!(runtime.usage().cumulative_usage().total_tokens(), 21);
     }
 
+    /// Answers a summarisation request with prose and every other request with a tool
+    /// call, so a real compaction round-trip runs INSIDE the loop rather than being
+    /// mocked out of it. Turn 2 goes quiet, which is what ends the turn.
+    struct CompactingApi {
+        turns: usize,
+        turn_usage: TokenUsage,
+    }
+
+    impl ApiClient for CompactingApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if request.messages[0]
+                .plain_text()
+                .starts_with("Summarise this conversation:")
+            {
+                return Ok(vec![
+                    AssistantEvent::TextDelta("they did some work".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 3,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            self.turns += 1;
+            if self.turns > 1 {
+                return Ok(vec![
+                    AssistantEvent::TextDelta("nothing more to do".to_string()),
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            Ok(vec![
+                AssistantEvent::ToolUse {
+                    id: "tool-1".to_string(),
+                    name: "noop".to_string(),
+                    input: "{}".to_string(),
+                },
+                AssistantEvent::Usage(self.turn_usage),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    fn runtime_over_budget(
+        message_count: usize,
+        message_len: usize,
+    ) -> ConversationRuntime<CompactingApi, StaticToolExecutor> {
+        runtime_at_occupancy(message_count, message_len, 900)
+    }
+
+    /// `input_tokens` against a 1000-token window, so the number IS the occupancy percent.
+    fn runtime_at_occupancy(
+        message_count: usize,
+        message_len: usize,
+        input_tokens: u32,
+    ) -> ConversationRuntime<CompactingApi, StaticToolExecutor> {
+        let mut session = Session::new();
+        for _ in 0..message_count {
+            session.push(ConversationMessage::user_text("x".repeat(message_len)));
+        }
+        ConversationRuntime::new(
+            session,
+            CompactingApi {
+                turns: 0,
+                turn_usage: TokenUsage {
+                    input_tokens,
+                    output_tokens: 10,
+                    ..TokenUsage::default()
+                },
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000)
+    }
+
     #[test]
-    fn reports_context_exhaustion_without_rewriting_the_session() {
+    fn compacts_inside_the_loop_when_the_budget_says_the_context_is_full() {
+        // 20 x ~1000 estimated tokens against a 600-token target (60% of 1000).
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let before = runtime.session().messages.len();
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert!(
+            runtime.session().messages.len() < before,
+            "compaction did not reduce the session: {} messages",
+            runtime.session().messages.len()
+        );
+        let head = runtime.session().messages[0].plain_text();
+        assert!(head.contains("they did some work"), "no summary: {head}");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        assert!(!summary.context_exhausted);
+    }
+
+    // HC-3 / AC10. The summarisation round-trip reports 5 input tokens. If it went
+    // through `record` it would BECOME the occupancy measure, `should_compact` would
+    // read 0.5% straight after every compaction, and the loop would believe it had
+    // unlimited room.
+    #[test]
+    fn a_summarisation_round_trip_does_not_become_the_occupancy_measure() {
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(
+            runtime.budget().input_tokens_used(),
+            900,
+            "the summariser's own usage replaced the conversation's occupancy"
+        );
+        assert!(runtime.should_compact_by_budget());
+        // Cost still counts it: 900 + 10 from the turn, 5 + 3 from the summariser.
+        assert_eq!(summary.usage.total_tokens(), 918);
+        // ...and it was not counted as a conversation turn.
+        assert_eq!(runtime.usage().turns(), 1);
+    }
+
+    // AC7 / AC15 / D3. Compaction drops most of the session and the preserved window is
+    // STILL over the 600-token target even after the truncation rescue, so there is
+    // nothing left to give. That ends the turn, and says so — rather than reporting
+    // success because messages were removed and dying on the provider's own
+    // context-length error one request later.
+    #[test]
+    fn exhaustion_ends_the_turn_with_its_own_ending() {
+        let mut runtime =
+            runtime_over_budget(20, 40_000).with_compaction_config(CompactionConfig {
+                preserve_recent_messages: 8,
+                ..CompactionConfig::default()
+            });
+        let before = runtime.session().messages.len();
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert!(summary.context_exhausted);
+        assert_eq!(summary.iterations, 1, "the loop kept going past exhaustion");
+        assert!(
+            runtime.session().messages.len() < before,
+            "nothing was dropped, so this proves nothing about the predicate"
+        );
+    }
+
+    // THE divergence case: the provider reads the context full, the local estimate reads
+    // the session comfortably under target — because `chars/4` under-reads dense content,
+    // or because what is full is overhead the estimate cannot see. Compaction correctly
+    // declines. The question is what the loop does next, and round 2 got it wrong in both
+    // directions before settling here.
+    //
+    // BELOW the critical mark the loop must KEEP GOING. There is real room left, the
+    // session grows every iteration, and the estimate climbs toward its target — so a
+    // compaction that declines now becomes an effective one shortly. Stopping here ended
+    // healthy runs at 80% occupancy with a fifth of the window unused.
+    #[test]
+    fn a_declined_compaction_below_the_critical_mark_does_not_end_the_turn() {
+        // 90% occupancy, tiny messages (20 x ~1 token) against a 600-token target.
+        let mut runtime = runtime_over_budget(20, 4);
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(
+            summary.ended,
+            TurnEnd::AssistantStopped,
+            "the turn ended on exhaustion with 10% of the window still free"
+        );
+        assert_eq!(summary.iterations, 2, "the loop stopped early");
+    }
+
+    // ABOVE it, the same declined compaction IS terminal: there is no room left and
+    // compaction cannot make any, so the next request would not fit. Without this the
+    // divergence case has no exit but the iteration ceiling and an opaque exit 1.
+    #[test]
+    fn a_declined_compaction_past_the_critical_mark_ends_the_turn() {
+        // 97% occupancy, same session that declines compaction.
+        let mut runtime = runtime_at_occupancy(20, 4, 970);
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert_eq!(
+            summary.iterations, 1,
+            "the loop re-sent a request that cannot fit"
+        );
+        // Honestly false: the session is UNDER its local target. The turn ended because
+        // compaction could not help, not because the session measured over — two facts,
+        // reported separately, both true.
+        assert!(!summary.context_exhausted);
+    }
+
+    #[test]
+    fn a_declining_compaction_never_spends_a_round_trip() {
+        // Declining costs nothing and destroys nothing: no summarisation request, no
+        // synthetic head, no history collapsed to the preserved window.
+        let mut runtime = runtime_over_budget(20, 4);
+        let _ = runtime.run_turn("go").expect("turn should succeed");
+
+        // 20 preloaded + user + assistant + tool_result + the second iteration's
+        // assistant turn. Nothing was summarised away and nothing was prepended.
+        assert_eq!(
+            runtime.session().messages.len(),
+            24,
+            "a declining compaction rewrote the session"
+        );
+        assert!(!runtime.session().messages[0]
+            .plain_text()
+            .contains("Conversation summary"));
+    }
+
+    #[test]
+    fn compaction_never_runs_before_the_first_provider_call() {
+        // A fresh tracker reports 0% occupancy, so the trigger is silent and the
+        // provider is asked exactly once — never a summarisation on an empty session.
         let mut runtime = ConversationRuntime::new(
             Session::new(),
             SimpleApi,
             StaticToolExecutor::new(),
             PermissionPolicy::allow_all(),
             vec!["system".to_string()],
-        )
-        .with_compaction_config(CompactionConfig {
-            preserve_recent_messages: 1,
-            max_estimated_tokens: 1,
-        });
+        );
 
         let summary = runtime.run_turn("trigger").expect("turn should succeed");
 
-        assert!(summary.context_exhausted);
-        // v0 never drops messages: user + assistant are both still there.
+        assert_eq!(summary.iterations, 1);
         assert_eq!(runtime.session().messages.len(), 2);
+        assert!(!summary.context_exhausted);
+    }
+
+    #[test]
+    fn a_configured_compaction_target_is_what_exhaustion_is_measured_against() {
+        let mut runtime = runtime_over_budget(20, 4_000).with_compaction_config(CompactionConfig {
+            preserve_recent_messages: 4,
+            // 1% of 1000 = 10 tokens. Nothing survivable fits, so the same session that
+            // compacts cleanly above is exhausted here.
+            target_pct: 1,
+        });
+
+        let summary = runtime.run_turn("go").expect("turn should succeed");
+
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
     }
 
     #[test]

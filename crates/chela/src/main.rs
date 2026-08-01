@@ -6,11 +6,11 @@
 //! ```
 //!
 //! Exit codes per design §7: 0 clean, 1 task failed, 2 policy capability denied (L1, chela#103
-//! M1b), 3 credential or login failure, 10 internal. Exit 1 has TWO unlike producers: the agent
-//! REPORTING failure via `done`'s `success` (its own claim, unverified), and the turn erroring
-//! before completion — `exit_code_for_completed_turn` and `exit_outcome_for_turn_error`. A
-//! PER-CALL policy denial (L2) stays an `is_error` tool_result and the turn continues; only an
-//! L1 capability denial returns exit 2. 4 (context exhausted after compact) is unimplemented.
+//! M1b), 3 credential or login failure, 4 context exhausted after compaction (chela#108), 10
+//! internal. Exit 1 has TWO unlike producers: the agent REPORTING failure via `done`'s
+//! `success` (its own claim, unverified), and the turn erroring before completion —
+//! `exit_code_for_completed_turn` and `exit_outcome_for_turn_error`. A PER-CALL policy denial
+//! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
 use std::collections::{BTreeSet, HashSet};
 use std::process::ExitCode as ProcessExitCode;
@@ -49,6 +49,7 @@ EXIT CODES:
     1   task failed: the agent reported it via done, or the turn errored
     2   policy capability denied (L1)
     3   credential unresolved at startup, or login failed; mid-run auth exits 1
+    4   context exhausted: compaction could not free enough room to continue
     10  internal error
 ";
 
@@ -465,37 +466,36 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
 /// that report, so this code relays a claim rather than a measurement; a caller that needs
 /// evidence still has to grade the run. `AssistantStopped` stays clean — a model that went
 /// quiet claimed nothing either way, and reading silence as failure is a separate question
-/// (chela#28).
+/// (chela#28). `ContextExhausted` is the one arm that is a measurement rather than a claim:
+/// the harness ran out of room, and the model reported nothing at all.
+///
+/// PRECEDENCE, highest first, so the ordering is a property rather than an accident of control
+/// flow: `delivery_failed()` → 10 (applied by the caller), `ContextExhausted` → 4, `DoneFailed`
+/// → 1, `Done` / `AssistantStopped` → 0. The middle two are mutually exclusive by construction:
+/// a turn that ended on `done` breaks before the compaction check ever runs.
 fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
     match ended {
         TurnEnd::Done | TurnEnd::AssistantStopped => ExitCode::Clean,
+        TurnEnd::ContextExhausted => ExitCode::ContextExhausted,
         TurnEnd::DoneFailed => ExitCode::TaskFailed,
     }
 }
 
-/// The `turn_end.stop_reason` for a turn that completed.
+/// The `turn_end.stop_reason` for a turn that completed: one field, one question — how did
+/// the turn end — answered in every case. Whether the context was over threshold is a
+/// separate fact and travels separately, as `turn_end.context_exhausted` (chela#35; the
+/// reasoning is in PATCHES.md).
 ///
-/// `"done"` used to be emitted for EVERY non-exhausted turn, so a run where the agent simply
-/// stopped talking was labelled identically to one where it called `done`. That is the
-/// completed-versus-abandoned conflation this whole milestone is about, arriving on the wire
-/// as a false claim — and M4 grades runs from exactly this field.
-///
-/// Exhaustion no longer takes precedence here, and no longer needs to (chela#35). It used to:
-/// both endings arrived as `"context_exhausted"` and the `TurnEnd` fact was dropped, which was
-/// lossy on purpose because one string could carry only one of the two facts. It now travels
-/// as `turn_end.context_exhausted`, so this field answers one question — how did the turn end —
-/// and answers it in every case.
-///
-/// WIRE CHANGE, stated because it is not additive: an exhausted turn now reports `"done"` or
-/// `"assistant_stopped"` where it previously reported `"context_exhausted"`. A consumer that
-/// tested `stop_reason == "context_exhausted"` must read the new field instead. Nothing is
-/// lost — the urgency the old precedence protected is still on the wire, and now beside the
-/// ending rather than on top of it.
+/// `"context_exhausted"` is a value here again as of M3, and this is NOT a revert of
+/// chela#35. That removed it because it OVERRODE `done` / `assistant_stopped` and destroyed
+/// the ending. Here it IS the ending — the loop genuinely stopped for this reason — and it
+/// overrides nothing.
 fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
     match summary.ended {
         TurnEnd::Done => "done",
         TurnEnd::DoneFailed => "done_failure",
         TurnEnd::AssistantStopped => "assistant_stopped",
+        TurnEnd::ContextExhausted => "context_exhausted",
     }
 }
 
@@ -620,6 +620,30 @@ mod tests {
         }
     }
 
+    /// Every `TurnEnd` variant, with the compiler enforcing that it IS every one.
+    ///
+    /// The `match` is what does that. A comment on the array literals this replaces claimed
+    /// they stopped compiling when a variant was added — they did not, array literals are not
+    /// exhaustiveness-checked, and chela#108's fourth variant is the change that would have
+    /// slipped through. Adding a fifth now fails to compile until it is listed here.
+    fn all_endings() -> Vec<TurnEnd> {
+        let all = vec![
+            TurnEnd::Done,
+            TurnEnd::DoneFailed,
+            TurnEnd::AssistantStopped,
+            TurnEnd::ContextExhausted,
+        ];
+        for ended in &all {
+            match ended {
+                TurnEnd::Done
+                | TurnEnd::DoneFailed
+                | TurnEnd::AssistantStopped
+                | TurnEnd::ContextExhausted => {}
+            }
+        }
+        all
+    }
+
     fn summary(ended: TurnEnd, context_exhausted: bool) -> TurnSummary {
         TurnSummary {
             assistant_messages: Vec::new(),
@@ -683,27 +707,64 @@ mod tests {
         );
     }
 
+    // AC5 / AC7. Exit 4 was defined-but-unreachable until M3; this is the mapping that makes
+    // it a real process outcome, and the module doc no longer says otherwise.
+    #[test]
+    fn an_exhausted_context_exits_four() {
+        assert_eq!(
+            exit_code_for_completed_turn(TurnEnd::ContextExhausted),
+            ExitCode::ContextExhausted
+        );
+        assert_eq!(ExitCode::ContextExhausted.code(), 4);
+        assert_eq!(
+            stop_reason_for(&summary(TurnEnd::ContextExhausted, true)),
+            "context_exhausted"
+        );
+    }
+
+    #[test]
+    fn every_exit_code_is_a_distinct_number() {
+        // 4 was added between 3 and 10, where a typo lands on a code that already means
+        // something else — and `ExitCode` carries explicit discriminants, so the compiler
+        // would not object to two of them being equal.
+        let codes: Vec<i32> = [
+            ExitCode::Clean,
+            ExitCode::TaskFailed,
+            ExitCode::PolicyBlock,
+            ExitCode::ProviderAuth,
+            ExitCode::ContextExhausted,
+            ExitCode::Internal,
+        ]
+        .iter()
+        .map(|code| code.code())
+        .collect();
+        let mut unique = codes.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(codes, vec![0, 1, 2, 3, 4, 10]);
+        assert_eq!(codes.len(), unique.len(), "two exit codes share a number");
+    }
+
     #[test]
     fn the_wire_label_and_the_exit_code_never_disagree_about_a_turn() {
         // The two halves of what a caller is told — `turn_end.stop_reason` for a reader of the
         // stream, the exit code for a shell — are computed by SEPARATE functions from the same
-        // ending. Nothing but this test makes them agree: adding a fourth `TurnEnd` variant
-        // and mapping it to "done_failure" in one and `Clean` in the other compiles fine, and
-        // a run would then report failure on stdout while telling `&&` it succeeded.
+        // ending. Nothing but this test makes them agree: adding a variant and mapping it to a
+        // failure label in one and `Clean` in the other compiles fine, and a run would then
+        // report failure on stdout while telling `&&` it succeeded.
         //
-        // Written as an equivalence over the whole variant set rather than as rows, so a new
-        // variant is covered the moment it is added to the array — and, being exhaustive, the
-        // array itself stops compiling if a variant is added without touching this test.
-        for ended in [
-            TurnEnd::Done,
-            TurnEnd::DoneFailed,
-            TurnEnd::AssistantStopped,
-        ] {
-            let reported_failure = stop_reason_for(&summary(ended, false)) == "done_failure";
-            let exited_nonzero = exit_code_for_completed_turn(ended) != ExitCode::Clean;
+        // The equivalence is over CLEANLINESS, not over the "done_failure" string: exit 4
+        // joined the non-clean exits with a label of its own, so keying on one label would
+        // make this test agree with itself rather than with the mapping.
+        for ended in all_endings() {
+            let clean_label = matches!(
+                stop_reason_for(&summary(ended, false)),
+                "done" | "assistant_stopped"
+            );
+            let clean_exit = exit_code_for_completed_turn(ended) == ExitCode::Clean;
             assert_eq!(
-                reported_failure, exited_nonzero,
-                "{ended:?}: stop_reason and exit code disagree about whether this turn failed"
+                clean_label, clean_exit,
+                "{ended:?}: stop_reason and exit code disagree about whether this turn is clean"
             );
         }
     }
@@ -727,11 +788,11 @@ mod tests {
         // this field for ANY ending, which is a claim about the whole cross-product rather
         // than about two rows of it. A precedence rule reintroduced for one variant would
         // slip past a two-case test.
-        for ended in [
-            TurnEnd::Done,
-            TurnEnd::DoneFailed,
-            TurnEnd::AssistantStopped,
-        ] {
+        //
+        // Covers `ContextExhausted` too, and that row is the interesting one: its label IS
+        // "context_exhausted", but it is that because of how the turn ENDED, not because the
+        // bool is set — so the bool still changes nothing.
+        for ended in all_endings() {
             assert_eq!(
                 stop_reason_for(&summary(ended, true)),
                 stop_reason_for(&summary(ended, false)),
