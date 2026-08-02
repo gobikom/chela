@@ -291,6 +291,24 @@ impl Default for ToolOutputBudgets {
 }
 
 impl ToolOutputBudgets {
+    /// This table's own budget for `tool`, or `None` if it has no entry.
+    ///
+    /// The distinction [`Self::for_tool`] cannot express. `for_tool` answers "what
+    /// ceiling applies", which is all a caller needs, and it deliberately answers
+    /// for an unlisted tool too. But that makes a returned value ambiguous about
+    /// its own PROVENANCE: `DEFAULT_MAX_OUTPUT_CHARS` may be this table's answer
+    /// for a tool it lists, or the fallback for one it does not.
+    ///
+    /// That ambiguity was harmless while no listed tool took the fallback value,
+    /// and stopped being harmless the moment one did (chela#131 capped `edit_file`
+    /// at exactly `DEFAULT_MAX_OUTPUT_CHARS`, chela#140). Anything asking "is this
+    /// tool actually in the table?" — the spelling-drift guard in `chela-tools`
+    /// above all — has to ask here, not infer it from a value.
+    #[must_use]
+    pub fn configured_budget(&self, tool: &str) -> Option<usize> {
+        self.per_tool.get(tool).copied()
+    }
+
     /// Budget for `tool`, or [`DEFAULT_MAX_OUTPUT_CHARS`] if it has none.
     ///
     /// The fallback is emphatically NOT 0. A `usize` default of 0 reads as "no
@@ -298,10 +316,7 @@ impl ToolOutputBudgets {
     /// by the most idiomatic lookup line available, so it is spelled out here.
     #[must_use]
     pub fn for_tool(&self, tool: &str) -> usize {
-        self.per_tool
-            .get(tool)
-            .copied()
-            .unwrap_or(self.unknown_tool)
+        self.configured_budget(tool).unwrap_or(self.unknown_tool)
     }
 
     /// Override one tool's budget.
@@ -703,6 +718,42 @@ mod tests {
         let rendered = truncate_output(huge, budgets.for_tool("edit_file"));
         assert!(rendered.was_truncated());
         assert!(rendered.text.chars().count() <= DEFAULT_MAX_OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn configured_budget_separates_a_listed_tool_from_a_fallthrough() {
+        // The distinction `for_tool` cannot express, and the reason this method
+        // exists. `edit_file` is LISTED at exactly the fallback value (chela#131),
+        // so a caller reading only `for_tool` sees the same number for a tool in
+        // the table and a tool absent from it. That ambiguity is what made the
+        // spelling-drift guard in chela-tools fire on a correct table (chela#140).
+        let budgets = ToolOutputBudgets::default();
+
+        assert_eq!(budgets.for_tool("edit_file"), DEFAULT_MAX_OUTPUT_CHARS);
+        assert_eq!(budgets.for_tool("not_a_tool"), DEFAULT_MAX_OUTPUT_CHARS);
+        assert_eq!(
+            budgets.for_tool("edit_file"),
+            budgets.for_tool("not_a_tool"),
+            "fixture: these must be indistinguishable through `for_tool`, or this \
+             test is not exercising the ambiguity it exists for"
+        );
+
+        assert_eq!(
+            budgets.configured_budget("edit_file"),
+            Some(DEFAULT_MAX_OUTPUT_CHARS),
+            "a listed tool must report its own budget, fallback-valued or not"
+        );
+        assert_eq!(
+            budgets.configured_budget("not_a_tool"),
+            None,
+            "an unlisted tool must report absence, not the fallback value"
+        );
+    }
+
+    #[test]
+    fn an_override_becomes_a_configured_entry() {
+        let budgets = ToolOutputBudgets::default().with_budget("brand_new_tool", 7);
+        assert_eq!(budgets.configured_budget("brand_new_tool"), Some(7));
     }
 
     #[test]

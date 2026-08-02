@@ -937,10 +937,7 @@ mod tests {
         chela_tool_specs, convert_messages, execute_tool, tool_specs_for_allowed_tools,
         ChelaToolExecutor, DONE_TOOL,
     };
-    use chela_context::{
-        ContentBlock, ConversationMessage, ToolOutputBudgets, DEFAULT_MAX_OUTPUT_CHARS,
-        NO_TRUNCATION,
-    };
+    use chela_context::{ContentBlock, ConversationMessage, ToolOutputBudgets, NO_TRUNCATION};
     use chela_kernel::ToolExecutor;
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -1056,13 +1053,22 @@ mod tests {
         // so it is where a spelling drift gets caught: an unknown key is not an
         // error there, it silently falls back to the default ceiling — so `grep`
         // instead of `grep_search` would quietly restore the pre-M5 30k cap.
+        //
+        // Asserted on KEY PRESENCE, which is what that paragraph actually claims.
+        // This used to assert `for_tool(name) != DEFAULT_MAX_OUTPUT_CHARS`, reading
+        // the fallback VALUE as evidence of a fallthrough. That was a proxy, sound
+        // only while no listed tool legitimately took the fallback value — and
+        // chela#131 then capped `edit_file` at exactly that value, so a correct
+        // table tripped a guard whose premise was that only drift produces it
+        // (chela#140). A proxy that a legitimate change can falsify is not a guard;
+        // `configured_budget` answers the question directly.
         let budgets = ToolOutputBudgets::default();
         for spec in chela_tool_specs() {
-            assert_ne!(
-                budgets.for_tool(spec.name),
-                DEFAULT_MAX_OUTPUT_CHARS,
-                "`{}` fell through to the unknown-tool fallback — the budget table \
-                 spells its name differently from the tool surface",
+            assert!(
+                budgets.configured_budget(spec.name).is_some(),
+                "`{}` has no entry in the budget table — the table spells its name \
+                 differently from the tool surface, so it would silently fall back to \
+                 the unknown-tool ceiling",
                 spec.name
             );
         }
