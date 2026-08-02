@@ -279,7 +279,7 @@ impl Default for ToolOutputBudgets {
                 ("bash", 50_000),
                 ("read_file", 100_000),
                 ("grep_search", 20_000),
-                ("edit_file", NO_TRUNCATION),
+                ("edit_file", DEFAULT_MAX_OUTPUT_CHARS),
                 ("done", NO_TRUNCATION),
             ]
             .into_iter()
@@ -683,20 +683,26 @@ mod tests {
         assert_eq!(budgets.for_tool("bash"), 50_000);
         assert_eq!(budgets.for_tool("read_file"), 100_000);
         assert_eq!(budgets.for_tool("grep_search"), 20_000);
-        assert_eq!(budgets.for_tool("edit_file"), NO_TRUNCATION);
+        assert_eq!(budgets.for_tool("edit_file"), DEFAULT_MAX_OUTPUT_CHARS);
         assert_eq!(budgets.for_tool("done"), NO_TRUNCATION);
     }
 
     #[test]
-    fn edit_file_and_done_are_never_truncated() {
+    fn done_is_never_truncated() {
         let budgets = ToolOutputBudgets::default();
         let huge = "x".repeat(200_000);
+        let rendered = truncate_output(huge, budgets.for_tool("done"));
+        assert!(!rendered.was_truncated());
+        assert_eq!(rendered.text.chars().count(), 200_000);
+    }
 
-        for tool in ["edit_file", "done"] {
-            let rendered = truncate_output(huge.clone(), budgets.for_tool(tool));
-            assert!(!rendered.was_truncated(), "{tool} was truncated");
-            assert_eq!(rendered.text.chars().count(), 200_000);
-        }
+    #[test]
+    fn edit_file_is_truncated_at_default_ceiling() {
+        let budgets = ToolOutputBudgets::default();
+        let huge = "x".repeat(200_000);
+        let rendered = truncate_output(huge, budgets.for_tool("edit_file"));
+        assert!(rendered.was_truncated());
+        assert!(rendered.text.chars().count() <= DEFAULT_MAX_OUTPUT_CHARS);
     }
 
     #[test]
@@ -727,12 +733,16 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_budget_stays_disabled_under_quartering() {
+    fn done_stays_untruncated_under_quartering() {
         let quartered = ToolOutputBudgets::default().tightened(u8::MAX);
-
-        // 0 means "never truncate", so dividing it must not produce a real ceiling.
-        assert_eq!(quartered.for_tool("edit_file"), NO_TRUNCATION);
         assert_eq!(quartered.for_tool("done"), NO_TRUNCATION);
+    }
+
+    #[test]
+    fn edit_file_tightens_under_quartering() {
+        let quartered = ToolOutputBudgets::default().tightened(u8::MAX);
+        assert!(quartered.for_tool("edit_file") < DEFAULT_MAX_OUTPUT_CHARS);
+        assert!(quartered.for_tool("edit_file") > 0);
     }
 
     #[test]
