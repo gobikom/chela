@@ -1811,3 +1811,494 @@ fn the_mapper_emits_exactly_one_usage_event() {
     assert_eq!(usage[0].input_tokens, 5_000);
     assert_eq!(usage[0].output_tokens, 240);
 }
+
+// ---------------------------------------------------------------------------
+// M6 — per-run tool-result cache (chela#103). Executor level, real files.
+//
+// The economic claim under test: a repeat call must cost a SENTENCE, not the
+// result again. Every assertion about a hit is therefore an assertion about
+// LENGTH, not merely about a marker being present.
+// ---------------------------------------------------------------------------
+
+/// A file big enough that a stub standing in for it is unmistakably shorter.
+fn seed_big(workspace: &Path, name: &str) -> usize {
+    let body = "fn a() {}\n".repeat(400);
+    std::fs::write(workspace.join(name), &body).expect("seed");
+    body.len()
+}
+
+#[test]
+fn m6_a_repeated_read_file_returns_a_short_stub_not_the_content() {
+    with_workspace("m6-read-hit", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        let first = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        let second = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("second read");
+
+        assert!(first.contains("fn a() {}"), "first read should be content");
+        assert!(
+            !second.contains("fn a() {}"),
+            "the repeat must NOT replay content — that is the whole milestone"
+        );
+        assert!(
+            second.chars().count() * 10 < first.chars().count(),
+            "stub is {} chars against a {}-char result; a hit that costs as much as \
+             a re-read moves no number",
+            second.chars().count(),
+            first.chars().count()
+        );
+        assert!(
+            second.contains("big.rs"),
+            "stub must name the call: {second}"
+        );
+
+        let stats = executor.cache_stats();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+    });
+}
+
+#[test]
+fn m6_a_repeated_grep_search_returns_a_short_stub() {
+    with_workspace("m6-grep-hit", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+        let call = r#"{"pattern": "fn a", "path": ".", "output_mode": "content"}"#;
+
+        let first = executor.execute("grep_search", call).expect("first grep");
+        let second = executor.execute("grep_search", call).expect("second grep");
+
+        assert!(
+            second.chars().count() < first.chars().count(),
+            "repeat grep must be shorter"
+        );
+        assert!(second.contains("grep_search"), "{second}");
+        assert_eq!(executor.cache_stats().hits, 1);
+    });
+}
+
+#[test]
+fn m6_an_edit_between_two_reads_returns_full_content_again() {
+    with_workspace("m6-edit-invalidates", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        executor
+            .execute(
+                "edit_file",
+                r#"{"path": "big.rs", "old_string": "fn a() {}", "new_string": "fn b() {}"}"#,
+            )
+            .expect("edit");
+        let after = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("read after edit");
+
+        assert!(
+            after.contains("fn b() {}"),
+            "a read after an edit must return the NEW content, not a stub: {}",
+            &after[..after.len().min(200)]
+        );
+        assert!(executor.cache_stats().epoch_bumps >= 1);
+    });
+}
+
+#[test]
+fn m6_a_repeated_identical_edit_file_reaches_the_tool_and_is_allowed_to_fail() {
+    with_workspace("m6-edit-not-served", |workspace| {
+        std::fs::write(workspace.join("a.txt"), "hello world\n").expect("seed");
+        let mut executor = ChelaToolExecutor::new();
+        let edit = r#"{"path": "a.txt", "old_string": "hello", "new_string": "goodbye"}"#;
+
+        executor.execute("edit_file", edit).expect("first edit");
+
+        // The second identical edit is NOT a no-op: `old_string` no longer matches,
+        // so it must FAIL. Serving the first call's success from cache would
+        // manufacture a success out of a real error and leave the model believing a
+        // change landed twice — the worst outcome available in this milestone.
+        let repeat = executor.execute("edit_file", edit);
+
+        assert!(
+            repeat.is_err(),
+            "a repeated identical edit must reach the tool and fail, got: {repeat:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("a.txt")).expect("read back"),
+            "goodbye world\n"
+        );
+    });
+}
+
+#[test]
+fn m6_a_bash_between_two_reads_returns_full_content_even_when_it_touched_nothing() {
+    with_workspace("m6-bash-invalidates", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        let first = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        executor
+            .execute("bash", r#"{"command": "true"}"#)
+            .expect("bash");
+        let after = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("read after bash");
+
+        // `true` changes nothing, and that is exactly the point: chela cannot know
+        // what a shell command touched, so every bash retires the cache.
+        assert!(
+            after.contains("fn a() {}"),
+            "a read after ANY bash must return full content"
+        );
+        assert_eq!(after.chars().count(), first.chars().count());
+    });
+}
+
+#[test]
+fn m6_an_edit_to_one_file_invalidates_a_cached_read_of_an_unrelated_file() {
+    with_workspace("m6-over-evict", |workspace| {
+        seed_big(workspace, "a.rs");
+        std::fs::write(workspace.join("b.txt"), "unrelated\n").expect("seed");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute("read_file", r#"{"path": "a.rs"}"#)
+            .expect("read a");
+        executor
+            .execute(
+                "edit_file",
+                r#"{"path": "b.txt", "old_string": "unrelated", "new_string": "touched"}"#,
+            )
+            .expect("edit b");
+        let after = executor
+            .execute("read_file", r#"{"path": "a.rs"}"#)
+            .expect("re-read a");
+
+        // Deliberate over-eviction. Asserted so a later "optimisation" to per-path
+        // eviction has to delete a test that says why the epoch exists.
+        assert!(
+            after.contains("fn a() {}"),
+            "the epoch retires unrelated entries too — that is the trade"
+        );
+    });
+}
+
+#[test]
+fn m6_a_truncated_result_is_never_cached() {
+    with_workspace("m6-truncated", |workspace| {
+        seed_big(workspace, "big.rs");
+        // A ceiling far below the file, so the first read comes back truncated.
+        let mut executor = ChelaToolExecutor::new().with_budgets(
+            chela_context::ToolOutputBudgets::default().with_budget("read_file", 600),
+        );
+
+        let first = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        assert!(
+            first.contains("tool output truncated"),
+            "fixture is wrong — the first read was not truncated: {first}"
+        );
+
+        let second = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("second read");
+
+        // A stub would tell the model N chars are in its history when only the
+        // ceiling's worth were ever written, and the rest is not retrievable by
+        // scrolling back because it was never there.
+        assert_eq!(
+            second, first,
+            "a truncated result must not be cached — the stub would overclaim"
+        );
+        assert_eq!(executor.cache_stats().hits, 0);
+    });
+}
+
+#[test]
+fn m6_a_failing_read_is_not_cached() {
+    with_workspace("m6-error", |_workspace| {
+        let mut executor = ChelaToolExecutor::new();
+        let call = r#"{"path": "missing.txt"}"#;
+
+        assert!(executor.execute("read_file", call).is_err(), "should fail");
+
+        std::fs::write("missing.txt", "now it exists\n").expect("seed late");
+        let after = executor.execute("read_file", call).expect("now succeeds");
+
+        // "This failed before so it fails now" is a claim we cannot support — a
+        // failure is often transient: a file mid-write, a lock, a race.
+        assert!(after.contains("now it exists"), "{after}");
+    });
+}
+
+#[test]
+fn m6_done_is_never_cached() {
+    with_workspace("m6-done", |_workspace| {
+        let mut executor = ChelaToolExecutor::new();
+        let call = r#"{"summary": "finished"}"#;
+
+        let first = executor.execute("done", call).expect("first done");
+        let second = executor.execute("done", call).expect("second done");
+
+        assert_eq!(first, second, "done must not be stubbed");
+        assert!(second.contains("finished"));
+        let stats = executor.cache_stats();
+        assert_eq!(
+            (stats.hits, stats.misses),
+            (0, 0),
+            "done is not a cache question"
+        );
+    });
+}
+
+#[test]
+fn m6_every_tool_in_the_surface_has_an_explicit_cache_policy() {
+    // chela-context spells the tool names as literals because it is the base crate
+    // and cannot import the tool surface. This crate can see both, so it is where a
+    // spelling drift gets caught — and here the drift is DANGEROUS in only one
+    // direction: an unrecognised name falls through to Inert (never cached), which
+    // is safe, so the failure would be a silently useless cache rather than an
+    // unsound one. Pinned anyway, because "the cache never hits" is a bug too.
+    use chela_context::{cache_policy_for, CachePolicy};
+
+    for spec in chela_tool_specs() {
+        let policy = cache_policy_for(spec.name);
+        let expected = match spec.name {
+            "read_file" | "grep_search" => CachePolicy::Cacheable,
+            "edit_file" | "bash" => CachePolicy::Mutates,
+            _ => CachePolicy::Inert,
+        };
+        assert_eq!(policy, expected, "`{}` is misclassified", spec.name);
+    }
+}
+
+#[test]
+fn m6_the_cache_writes_nothing_to_disk() {
+    with_workspace("m6-no-disk", |workspace| {
+        seed_big(workspace, "big.rs");
+        let before = std::fs::read_dir(workspace).expect("list").count();
+
+        let mut executor = ChelaToolExecutor::new();
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("read");
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("repeat read");
+
+        // Ephemeral by ruling: a file that outlives the process is the v2 session
+        // store psak explicitly deferred.
+        assert_eq!(
+            std::fs::read_dir(workspace).expect("list").count(),
+            before,
+            "the cache must not create files"
+        );
+    });
+}
+
+#[test]
+fn m6_a_backgrounded_bash_stops_the_cache_answering_for_the_rest_of_the_run() {
+    with_workspace("m6-bg-bash", |workspace| {
+        std::fs::write(workspace.join("f.txt"), "original").expect("seed");
+        let mut executor = ChelaToolExecutor::new();
+
+        // Returns at SPAWN. The epoch bump lands before the detached child has done
+        // anything, so without the disable a read cached now stays "valid" while the
+        // child rewrites the file underneath it — and nothing can bump again,
+        // because the v0 surface has no reap or poll.
+        executor
+            .execute(
+                "bash",
+                r#"{"command":"sleep 0.4; printf MUTATED > f.txt","run_in_background":true}"#,
+            )
+            .expect("background bash");
+
+        let first = executor
+            .execute("read_file", r#"{"path": "f.txt"}"#)
+            .expect("read while the job is still running");
+        assert!(first.contains("original"), "fixture: {first}");
+
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("f.txt")).expect("read back"),
+            "MUTATED",
+            "fixture: the background job did not land"
+        );
+
+        let second = executor
+            .execute("read_file", r#"{"path": "f.txt"}"#)
+            .expect("re-read after the job landed");
+
+        assert!(
+            !second.contains("identical to an earlier"),
+            "STALE STUB: the file changed via a tool call in this run, but the model \
+             was told nothing had modified it"
+        );
+        assert!(
+            second.contains("MUTATED"),
+            "must re-read the real content: {second}"
+        );
+    });
+}
+
+#[test]
+fn m6_invalidating_the_real_executors_cache_forces_a_full_re_read() {
+    with_workspace("m6-real-invalidate", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        let cached = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("second read");
+        assert!(
+            cached.contains("identical to an earlier"),
+            "fixture: not a hit"
+        );
+
+        // The kernel test proves the RUNTIME calls this on compaction, against a
+        // recording fake. This proves the real executor's one-line delegation
+        // actually clears anything — without it, that line is untested and stubbing
+        // it out leaves the whole suite green.
+        executor.invalidate_tool_cache();
+
+        let after = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("read after invalidation");
+        assert!(
+            after.contains("fn a() {}"),
+            "invalidation must force a full re-read, got: {}",
+            &after[..after.len().min(160)]
+        );
+    });
+}
+
+#[test]
+fn m6_a_disallowed_tool_is_never_served_from_the_cache() {
+    with_workspace("m6-allowlist", |workspace| {
+        seed_big(workspace, "big.rs");
+
+        // Populate under a permissive executor.
+        let mut open = ChelaToolExecutor::new();
+        open.execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("seed the cache");
+
+        // A restricted executor must reject the call outright — the allow-list is
+        // checked BEFORE the cache is consulted. Pinned because moving the lookup
+        // earlier is a plausible "optimisation" that would turn a denial into a
+        // served stub from when the tool was permitted.
+        let mut restricted =
+            ChelaToolExecutor::new().with_allowed_tools(BTreeSet::from(["done".to_string()]));
+        let denied = restricted.execute("read_file", r#"{"path": "big.rs"}"#);
+
+        assert!(
+            denied.is_err(),
+            "a disallowed tool must not run: {denied:?}"
+        );
+        assert!(denied.unwrap_err().to_string().contains("is not enabled"));
+        let stats = restricted.cache_stats();
+        assert_eq!(
+            (stats.hits, stats.misses),
+            (0, 0),
+            "a denied call must not even reach the cache"
+        );
+    });
+}
+
+#[test]
+fn m6_after_a_shell_command_a_stub_stops_claiming_nothing_changed() {
+    with_workspace("m6-shell-caveat", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        // Before any shell command chela HAS observed every mutation, so the strong
+        // claim is earned.
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("read");
+        let clean = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("hit");
+        assert!(
+            clean.contains("No tool call since has modified anything."),
+            "the strong claim is correct before any shell ran: {clean}"
+        );
+
+        // A shell command can detach a grandchild and redirect its stdio away from
+        // the pipes chela reads — `nohup … >log 2>&1 &` returns in milliseconds
+        // while the job keeps writing. Measured at 6-11ms against a job that
+        // mutates a second later. chela cannot see that, so it must stop saying it.
+        executor
+            .execute("bash", r#"{"command": "true"}"#)
+            .expect("bash");
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("re-read");
+        let after = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("hit after shell");
+
+        assert!(
+            !after.contains("No tool call since has modified anything."),
+            "the strong claim is no longer earned once a shell command has run: {after}"
+        );
+        assert!(
+            after.contains("shell command can leave work running after it returns"),
+            "the stub must name the gap: {after}"
+        );
+    });
+}
+
+#[test]
+fn m6_a_self_daemonising_shell_command_does_not_produce_a_false_assurance() {
+    with_workspace("m6-daemonise", |workspace| {
+        std::fs::write(workspace.join("f.txt"), "original").expect("seed");
+        let mut executor = ChelaToolExecutor::new();
+
+        // The idiom that escapes: backgrounded AND stdio redirected away from the
+        // captured pipes, so chela reaches EOF and returns immediately. Without the
+        // redirection the grandchild holds the pipe and chela blocks — which is why
+        // a naive `&` test passes and proves nothing.
+        executor
+            .execute(
+                "bash",
+                r#"{"command": "nohup sh -c 'sleep 1; printf MUTATED > f.txt' >/dev/null 2>&1 &"}"#,
+            )
+            .expect("bash");
+
+        let first = executor
+            .execute("read_file", r#"{"path": "f.txt"}"#)
+            .expect("read before the job lands");
+        assert!(first.contains("original"), "fixture: {first}");
+
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("f.txt")).expect("read back"),
+            "MUTATED",
+            "fixture: the detached job did not land"
+        );
+
+        let second = executor
+            .execute("read_file", r#"{"path": "f.txt"}"#)
+            .expect("re-read");
+
+        // chela cannot re-read the file for the model here, and cannot detect the
+        // daemon. What it CAN do is not assert something false: the stub must not
+        // tell the model nothing has modified this.
+        assert!(
+            !second.contains("No tool call since has modified anything."),
+            "FALSE ASSURANCE: the file changed via a detached job this run spawned, \
+             and the model was told nothing had modified it: {second}"
+        );
+    });
+}

@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod json;
 pub mod render;
 pub mod session;
+pub mod tool_cache;
 pub mod usage;
 
 pub use compaction::{
@@ -26,6 +27,7 @@ pub use render::{
 pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionError, UNASSIGNED_MESSAGE_ID,
 };
+pub use tool_cache::{cache_policy_for, CachePolicy, CacheStats, ToolResultCache};
 pub use usage::{
     format_usd, pricing_for_model, ModelPricing, TokenBudget, TokenUsage, UsageCostEstimate,
     UsageTracker, DEFAULT_CONTEXT_WINDOW,

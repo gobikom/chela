@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chela_context::{
-    render_tool_output_with_limit, ContentBlock, ConversationMessage, MessageRole,
-    ToolOutputBudgets,
+    cache_policy_for, render_tool_output_with_limit, CachePolicy, CacheStats, ContentBlock,
+    ConversationMessage, MessageRole, RenderedOutput, ToolOutputBudgets, ToolResultCache,
 };
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, TokenUsage,
@@ -191,7 +191,7 @@ pub(crate) fn execute_tool(
     name: &str,
     input: &Value,
     budgets: &ToolOutputBudgets,
-) -> Result<String, String> {
+) -> Result<RenderedOutput, String> {
     let max_chars = budgets.for_tool(name);
     match name {
         "bash" => from_value::<BashCommandInput>(input).and_then(|i| run_bash(i, max_chars)),
@@ -209,12 +209,12 @@ fn from_value<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, String> 
     serde_json::from_value(input.clone()).map_err(|error| error.to_string())
 }
 
-fn run_bash(input: BashCommandInput, max_chars: usize) -> Result<String, String> {
+fn run_bash(input: BashCommandInput, max_chars: usize) -> Result<RenderedOutput, String> {
     render(&execute_bash(input).map_err(io_to_string)?, max_chars)
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_read_file(input: ReadFileInput, max_chars: usize) -> Result<String, String> {
+fn run_read_file(input: ReadFileInput, max_chars: usize) -> Result<RenderedOutput, String> {
     render(
         &read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?,
         max_chars,
@@ -222,7 +222,7 @@ fn run_read_file(input: ReadFileInput, max_chars: usize) -> Result<String, Strin
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_edit_file(input: EditFileInput, max_chars: usize) -> Result<String, String> {
+fn run_edit_file(input: EditFileInput, max_chars: usize) -> Result<RenderedOutput, String> {
     render(
         &edit_file(
             &input.path,
@@ -236,7 +236,7 @@ fn run_edit_file(input: EditFileInput, max_chars: usize) -> Result<String, Strin
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<String, String> {
+fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<RenderedOutput, String> {
     if input.head_limit == Some(0) {
         return Err("head_limit must be >= 1".to_string());
     }
@@ -244,7 +244,7 @@ fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<String, S
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_done(input: DoneInput, max_chars: usize) -> Result<String, String> {
+fn run_done(input: DoneInput, max_chars: usize) -> Result<RenderedOutput, String> {
     render(
         &DoneOutput {
             done: true,
@@ -264,13 +264,21 @@ fn run_done(input: DoneInput, max_chars: usize) -> Result<String, String> {
 /// them off this path. See `chela-providers`' `secret.rs` module doc. `max_chars`
 /// rides alongside it and does not relax it.
 ///
-/// `truncated_chars` is still discarded here. That is not an oversight: the
-/// notice is in-band, so the model learns of the cut by reading it, and the
-/// `tool_result` wire event has no field to carry the number — `bench`'s stream
-/// validator gives that event an empty optional-field set and errors on any
-/// extra. Tracked in chela#132.
-fn render<T: serde::Serialize>(value: &T, max_chars: usize) -> Result<String, String> {
-    render_tool_output_with_limit(value, max_chars).map(|rendered| rendered.text)
+/// Returns the whole [`RenderedOutput`] rather than just its text: M6's cache
+/// must know whether the result was truncated, because a truncated result is
+/// never cached. A stub standing in for a cut result would tell the model that N
+/// chars are in its history when only the ceiling's worth were ever written, and
+/// the remainder is not retrievable by scrolling back — it was never there.
+///
+/// Detecting that by searching the text for the truncation notice would be
+/// wrong: tool output is attacker-influenced, and a file containing that phrase
+/// would be misread as truncated. `truncated_chars` is the real signal.
+///
+/// It still does not reach the wire — the `tool_result` event has no field for
+/// it, `bench`'s stream validator errors on unknown fields, and that gap is
+/// tracked in chela#132.
+fn render<T: serde::Serialize>(value: &T, max_chars: usize) -> Result<RenderedOutput, String> {
+    render_tool_output_with_limit(value, max_chars)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -341,7 +349,14 @@ struct DoneOutput {
 }
 
 /// [`ToolExecutor`] over the five v0 tools.
-#[derive(Debug, Clone, Default)]
+///
+/// Deliberately NOT `Clone`. It owns the run's tool cache and reports that
+/// cache's tallies on `Drop`, so a clone would silently fork the invalidation
+/// state — two epochs, two entry maps, neither retiring the other — and print
+/// two unlabelled `[tool-cache]` lines that look like two runs. The `Drop` doc
+/// below claims this is the per-run object; removing `Clone` is what makes the
+/// compiler enforce that rather than leaving it true only by habit.
+#[derive(Debug, Default)]
 pub struct ChelaToolExecutor {
     allowed_tools: Option<BTreeSet<String>>,
     budgets: ToolOutputBudgets,
@@ -353,6 +368,9 @@ pub struct ChelaToolExecutor {
     /// pre-M5 ceiling — the v1 table deliberately raises `bash` and `read_file`
     /// above the flat 30k that preceded it. Only the tightening is inert at 0.
     context_pct: u8,
+    /// Per-run tool-result cache. In-memory and ephemeral by ruling — nothing
+    /// here reaches the filesystem, and it does not survive the process.
+    cache: ToolResultCache,
 }
 
 impl ChelaToolExecutor {
@@ -374,6 +392,52 @@ impl ChelaToolExecutor {
         self.budgets = budgets;
         self
     }
+
+    /// Hit / miss / epoch-bump tallies for this run's tool cache.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+}
+
+/// Whether this call spawns a detached job whose effects land after it returns.
+///
+/// Read from the parsed input rather than the typed `BashCommandInput`, because
+/// the decision is made before dispatch — and because the field name is the
+/// contract either way (`bash`'s spec declares `run_in_background`).
+fn is_backgrounded_bash(tool_name: &str, input: &Value) -> bool {
+    tool_name == "bash"
+        && input
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// Report the run's cache tallies on the way out.
+///
+/// On `Drop` because the executor IS the per-run object — it is created once per
+/// run and dies with it — and because there is no other hook: printing from
+/// `crates/chela`'s `main` would need a line in a crate pinned at 500/500 with
+/// net-zero required. Stderr, not the stream: `bench`'s validator rejects unknown
+/// fields on known event types, which is what killed M5's wire metadata (chela#132),
+/// and `bench/**` is off-limits. Compaction already reports itself the same way.
+///
+/// Silent when nothing was looked up, so runs with no cacheable tool call — and
+/// the workspace's many executor-constructing tests — stay quiet.
+impl Drop for ChelaToolExecutor {
+    fn drop(&mut self) {
+        let stats = self.cache.stats();
+        if stats.hits + stats.misses == 0 {
+            return;
+        }
+        eprintln!(
+            "[tool-cache] {} hits / {} lookups ({:.0}% hit rate), {} invalidations",
+            stats.hits,
+            stats.hits + stats.misses,
+            stats.hit_rate_pct(),
+            stats.epoch_bumps,
+        );
+    }
 }
 
 impl ToolExecutor for ChelaToolExecutor {
@@ -383,14 +447,75 @@ impl ToolExecutor for ChelaToolExecutor {
                 return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
             }
         }
-        let value = serde_json::from_str(input)
+        let value: Value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        execute_tool(tool_name, &value, &self.budgets.tightened(self.context_pct))
-            .map_err(ToolError::new)
+
+        // Served from cache only for read-only tools whose exact call was already
+        // made and not invalidated since. The stub is SHORT — the point of M6 is
+        // that the repeat call costs a sentence instead of the whole result.
+        if let Some(stub) = self.cache.lookup(tool_name, &value) {
+            return Ok(stub);
+        }
+
+        let outcome = execute_tool(tool_name, &value, &self.budgets.tightened(self.context_pct));
+
+        // Bump AFTER the call and REGARDLESS of its outcome. A failed `bash` may
+        // still have written half a file before it died, and a failed `edit_file`
+        // tells us the caller's picture of the workspace is already wrong — in
+        // both cases the safe reading is that something moved. This is also why
+        // it is not inside the `Ok` arm.
+        if cache_policy_for(tool_name) == CachePolicy::Mutates {
+            self.cache.bump_epoch();
+        }
+
+        // A backgrounded `bash` is not bounded by the bump above: it returns at
+        // SPAWN, so the epoch moves before the detached child has done anything,
+        // and a read cached afterwards stays live while the child rewrites the
+        // file underneath it. Nothing can bump again when the job lands — the v0
+        // surface has no reap or poll. So the cache stops answering for the rest
+        // of the run rather than making a claim it can no longer support.
+        if tool_name == "bash" {
+            // Any shell command can leave work running after it returns — the
+            // standard daemonise idiom (`nohup … >log 2>&1 &`) detaches a
+            // grandchild and redirects its stdio away from the pipes chela reads,
+            // so the call returns in milliseconds. chela cannot detect that, so
+            // from here on a stub says less rather than saying it less truthfully.
+            //
+            // Keyed on the tool NAME, not on the call succeeding: a `bash` whose
+            // input fails schema validation never spawns anything, and this still
+            // flips. That over-caution is the direction to err in, and cheaper
+            // than a second rule about which failures could have run something.
+            self.cache.note_shell_ran();
+        }
+        if is_backgrounded_bash(tool_name, &value) {
+            // Declared detachment is the case chela CAN see, and it is unbounded
+            // by construction — so the cache stops answering rather than merely
+            // qualifying.
+            self.cache.disable_for_run();
+        }
+
+        let rendered = outcome.map_err(ToolError::new)?;
+
+        // Errors never reach here, so they are never cached: a failure is often
+        // transient (a file mid-write, a lock, a race) and "this failed before"
+        // is not a claim we can support.
+        //
+        // Nor is a TRUNCATED result cached. Its stub would say N chars are in the
+        // history when only the ceiling's worth were ever written, and the rest is
+        // not retrievable by scrolling back because it was never there.
+        if !rendered.was_truncated() {
+            self.cache
+                .remember(tool_name, &value, rendered.text.chars().count());
+        }
+        Ok(rendered.text)
     }
 
     fn set_context_pct(&mut self, pct: u8) {
         self.context_pct = pct;
+    }
+
+    fn invalidate_tool_cache(&mut self) {
+        self.cache.bump_epoch();
     }
 }
 
@@ -909,8 +1034,8 @@ mod tests {
         )
         .expect("done should succeed");
 
-        assert!(output.contains("\"done\": true"));
-        assert!(output.contains("fixed the parser"));
+        assert!(output.text.contains("\"done\": true"));
+        assert!(output.text.contains("fixed the parser"));
     }
 
     #[test]

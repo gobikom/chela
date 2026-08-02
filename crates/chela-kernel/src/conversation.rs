@@ -52,6 +52,26 @@ pub trait ToolExecutor {
     /// precision is not meaningful here: nothing terminates on this number, it
     /// only selects a wider or narrower ceiling for one tool result.
     fn set_context_pct(&mut self, _pct: u8) {}
+
+    /// Drop any cached tool results, because the session has been rewritten
+    /// beneath the executor.
+    ///
+    /// A cache entry stands for a result the model can still see in its history.
+    /// Compaction can summarise that message away, drop it, or — subtler — leave
+    /// it in place with its body cut down by `truncate_oversized_message`. In
+    /// every one of those cases a stub served afterwards would point at content
+    /// that is no longer there.
+    ///
+    /// This stops NEW stubs being served. It cannot reach a stub already written
+    /// into the history — that one carries its own caveat instead, telling the
+    /// model to re-read if the earlier result "is no longer visible above"
+    /// (`chela_context::tool_cache`). The two are complementary: this prevents the
+    /// dangling pointer, the caveat handles the one that already exists.
+    ///
+    /// Additive with a default body, for the same reason as
+    /// [`Self::set_context_pct`]: the workspace is full of `ToolExecutor` impls
+    /// in tests, and an executor with no cache has nothing to drop.
+    fn invalidate_tool_cache(&mut self) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,6 +477,16 @@ where
             );
         }
         self.session = result.compacted_session;
+        // Unconditional, and deliberately on the same statement as the rewrite it
+        // guards rather than under a match on the outcome. Several outcomes remove
+        // content — the summarise paths, the drop-oldest fallback, and the
+        // in-place oversized-message rescue — and one (`Declined`) does not, but
+        // telling them apart here means a second model of what compaction did,
+        // kept in step by hand, drifting the first time an outcome is added.
+        //
+        // The asymmetry decides it: a needless flush costs one repeated read, a
+        // missed flush costs correctness.
+        self.tool_executor.invalidate_tool_cache();
         stop
     }
 
@@ -1522,6 +1552,127 @@ mod tests {
         );
 
         runtime.run_turn("go").expect("turn should complete");
+    }
+
+    /// Records cache-invalidation calls alongside executions, so a test can assert
+    /// that compaction reached the executor rather than merely that it ran.
+    #[derive(Default)]
+    struct CacheEventRecorder {
+        events: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl ToolExecutor for CacheEventRecorder {
+        fn execute(&mut self, tool_name: &str, _input: &str) -> Result<String, ToolError> {
+            self.events
+                .borrow_mut()
+                .push(format!("execute:{tool_name}"));
+            Ok("ok".to_string())
+        }
+
+        fn invalidate_tool_cache(&mut self) {
+            self.events.borrow_mut().push("invalidate".to_string());
+        }
+    }
+
+    #[test]
+    fn compaction_invalidates_the_tool_cache() {
+        // THE correctness AC for M6. Compaction rewrites the session under the
+        // executor: it summarises messages away, drops the oldest, and cuts oversized
+        // bodies in place. A cache entry stands for a result the model can still SEE,
+        // so every one of those makes a surviving stub a pointer to nothing — and a
+        // model cannot tell that from a pointer to something. It will state
+        // conclusions about a file it can no longer read as settled fact.
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        let mut runtime = ConversationRuntime::new(
+            session,
+            CompactingApi {
+                turns: 0,
+                turn_usage: TokenUsage {
+                    input_tokens: 900,
+                    output_tokens: 10,
+                    ..TokenUsage::default()
+                },
+            },
+            CacheEventRecorder {
+                events: std::rc::Rc::clone(&events),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000);
+
+        runtime.run_turn("go").expect("turn should complete");
+
+        assert!(
+            events.borrow().iter().any(|e| e == "invalidate"),
+            "compaction ran without invalidating the tool cache: {:?}",
+            events.borrow()
+        );
+    }
+
+    #[test]
+    fn a_tool_executor_that_ignores_cache_invalidation_still_runs_a_whole_turn() {
+        // `StaticToolExecutor` does not override `invalidate_tool_cache`. That this
+        // compiles and passes IS the assertion: the method is additive with a default
+        // body, so the workspace's many executor impls keep working without being
+        // taught about a cache they do not have.
+        let mut runtime = runtime_over_budget(20, 4_000);
+        runtime.run_turn("go").expect("turn should complete");
+    }
+
+    #[test]
+    fn a_policy_denied_call_never_reaches_the_executor() {
+        // A denial produces a `tool_result` without executing, so it can neither
+        // populate the cache nor be satisfied by it. Pinned at the executor boundary
+        // because that is where the property actually lives — the cache is only
+        // reachable through `execute`.
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneDangerCall { calls: 0 },
+            CacheEventRecorder {
+                events: std::rc::Rc::clone(&events),
+            },
+            Box::new(DenyTerminalForDanger) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+
+        let _ = runtime.run_turn("go");
+
+        assert!(
+            !events.borrow().iter().any(|e| e.starts_with("execute:")),
+            "a denied call reached the executor: {:?}",
+            events.borrow()
+        );
+    }
+
+    /// Emits ONE `danger` call, then text — for driving the denial path.
+    struct OneDangerCall {
+        calls: usize,
+    }
+
+    impl ApiClient for OneDangerCall {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "danger".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            Ok(vec![
+                AssistantEvent::TextDelta("done".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
     }
 
     /// Emits ONE `done` call carrying `input`, then text forever after — for driving the
