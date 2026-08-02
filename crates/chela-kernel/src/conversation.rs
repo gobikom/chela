@@ -40,6 +40,18 @@ pub trait ApiClient {
 
 pub trait ToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
+
+    /// Context occupancy, in whole percent, at the start of this turn.
+    ///
+    /// Additive with a default body on purpose: many `ToolExecutor` impls exist
+    /// across the workspace's tests, and a required method would break every one
+    /// of them to tell most of them something they do not use. Ignoring occupancy
+    /// is a valid implementation — it means "never tighten".
+    ///
+    /// The value is floored to a whole percent by the caller. Sub-percent
+    /// precision is not meaningful here: nothing terminates on this number, it
+    /// only selects a wider or narrower ceiling for one tool result.
+    fn set_context_pct(&mut self, _pct: u8) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,6 +523,19 @@ where
                 break;
             }
 
+            // ONCE per turn, before the loop — not once per tool. Occupancy is a
+            // property of the turn: it comes from the provider's usage on the
+            // response that requested these tools, and nothing between two tool
+            // calls in the same turn can move it. Setting it per iteration would
+            // be arithmetically identical and wrong as a claim, telling a reader
+            // the number tracks each call when it cannot.
+            //
+            // `as u8` saturates (Rust 1.45+), which matters: occupancy can exceed
+            // 100% and a wrapping cast would turn a full context into a low one.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            self.tool_executor
+                .set_context_pct(self.usage_tracker.context_usage_pct() as u8);
+
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
                 let decision = evaluate_policy(
@@ -754,7 +779,8 @@ impl ToolExecutor for StaticToolExecutor {
 mod tests {
     use super::{
         done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
-        ConversationRuntime, RuntimeError, StaticToolExecutor, ToolError, TurnEnd, DONE_TOOL,
+        ConversationRuntime, RuntimeError, StaticToolExecutor, ToolError, ToolExecutor, TurnEnd,
+        DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -1367,6 +1393,135 @@ mod tests {
             ["work".to_string()],
             "the earlier allowed call in the same batch must still have run"
         );
+    }
+
+    /// Records the ORDER of `set_context_pct` and `execute` calls, so a test can
+    /// assert not merely how often occupancy was read but where in the turn.
+    #[derive(Default)]
+    struct RecordingExecutor {
+        events: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl ToolExecutor for RecordingExecutor {
+        fn execute(&mut self, tool_name: &str, _input: &str) -> Result<String, ToolError> {
+            self.events
+                .borrow_mut()
+                .push(format!("execute:{tool_name}"));
+            Ok(String::new())
+        }
+
+        fn set_context_pct(&mut self, pct: u8) {
+            self.events.borrow_mut().push(format!("set_pct:{pct}"));
+        }
+    }
+
+    #[test]
+    fn occupancy_is_read_once_per_turn_before_the_tool_loop_not_once_per_tool() {
+        // Two tool calls in ONE turn. Occupancy is a property of the turn — it comes
+        // from the usage on the response that requested both of these — so reading
+        // it per iteration would claim a precision the number does not have.
+        struct TwoToolsOnce {
+            calls: usize,
+        }
+        impl ApiClient for TwoToolsOnce {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "alpha".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::ToolUse {
+                            id: "tool-2".to_string(),
+                            name: "beta".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoToolsOnce { calls: 0 },
+            RecordingExecutor {
+                events: std::rc::Rc::clone(&events),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        runtime.run_turn("go").expect("turn should complete");
+
+        let events = events.borrow();
+        let reads = events.iter().filter(|e| e.starts_with("set_pct:")).count();
+        assert_eq!(
+            reads, 1,
+            "occupancy read {reads} times in one turn: {events:?}"
+        );
+        assert!(
+            events[0].starts_with("set_pct:"),
+            "occupancy must be set BEFORE the first tool runs: {events:?}"
+        );
+        assert_eq!(
+            events[1..],
+            ["execute:alpha".to_string(), "execute:beta".to_string()],
+            "both tools should run after the single occupancy read: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_tool_executor_that_ignores_occupancy_still_runs_a_whole_turn() {
+        // `StaticToolExecutor` does not override `set_context_pct`. That this test
+        // compiles and passes IS the assertion: the trait method is additive with a
+        // default body, so the many executor impls across the workspace keep
+        // working without being taught about a signal they do not use.
+        struct WorkThenText {
+            calls: usize,
+        }
+        impl ApiClient for WorkThenText {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "work".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            WorkThenText { calls: 0 },
+            StaticToolExecutor::new().register("work", |_input| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+
+        runtime.run_turn("go").expect("turn should complete");
     }
 
     /// Emits ONE `done` call carrying `input`, then text forever after — for driving the

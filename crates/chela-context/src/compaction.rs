@@ -204,6 +204,17 @@ pub fn first_paired_index(messages: &[ConversationMessage], candidate: usize) ->
     index
 }
 
+/// Opening of the notice this truncator leaves behind.
+///
+/// There are two truncators in this crate and they are not interchangeable:
+/// `render`'s caps what ENTERS the session, this one caps what SURVIVES
+/// compaction. Both will fire in a long session, so their notices have to read
+/// differently or an operator cannot tell from a transcript which one ran.
+/// `render::tests::truncation_notices_are_distinguishable_from_compactions`
+/// pins that.
+pub(crate) const COMPACTION_TRUNCATION_NOTICE: &str =
+    "\n\n[...truncated by chela: content exceeded";
+
 /// Truncate every `Text` and `ToolResult` block in `message` to a per-block
 /// allowance. `ToolUse` blocks are left alone: their input is the model's own
 /// argument JSON, and a truncated one is unparseable rather than merely shorter.
@@ -211,8 +222,7 @@ fn truncate_oversized_message(message: &mut ConversationMessage, budget_tokens: 
     let target_chars = budget_tokens
         .saturating_mul(RESCUE_CHARS_PER_TOKEN)
         .max(RESCUE_MIN_CHARS);
-    let notice =
-        format!("\n\n[...truncated by chela: content exceeded the {budget_tokens} token budget]");
+    let notice = format!("{COMPACTION_TRUNCATION_NOTICE} the {budget_tokens} token budget]");
     for block in &mut message.blocks {
         match block {
             ContentBlock::Text { text } => {

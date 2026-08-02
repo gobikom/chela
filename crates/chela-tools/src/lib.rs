@@ -23,7 +23,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chela_context::{render_tool_output, ContentBlock, ConversationMessage, MessageRole};
+use chela_context::{
+    render_tool_output_with_limit, ContentBlock, ConversationMessage, MessageRole,
+    ToolOutputBudgets,
+};
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, TokenUsage,
     ToolError, ToolExecutor,
@@ -181,13 +184,23 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
 /// Returns a message describing an unknown tool, malformed input, or a tool
 /// failure. The caller turns that into a `tool_result {is_error:true}` — a
 /// failing tool is data for the model, not a crash.
-pub(crate) fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
+/// `budgets` is already tightened for this turn's occupancy; the ceiling is
+/// resolved here because this is the last point at which the tool's NAME and its
+/// output are both in scope. `render` itself sees only a number.
+pub(crate) fn execute_tool(
+    name: &str,
+    input: &Value,
+    budgets: &ToolOutputBudgets,
+) -> Result<String, String> {
+    let max_chars = budgets.for_tool(name);
     match name {
-        "bash" => from_value::<BashCommandInput>(input).and_then(run_bash),
-        "read_file" => from_value::<ReadFileInput>(input).and_then(run_read_file),
-        "edit_file" => from_value::<EditFileInput>(input).and_then(run_edit_file),
-        "grep_search" => from_value::<GrepSearchInput>(input).and_then(run_grep_search),
-        DONE_TOOL => from_value::<DoneInput>(input).and_then(run_done),
+        "bash" => from_value::<BashCommandInput>(input).and_then(|i| run_bash(i, max_chars)),
+        "read_file" => from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars)),
+        "edit_file" => from_value::<EditFileInput>(input).and_then(|i| run_edit_file(i, max_chars)),
+        "grep_search" => {
+            from_value::<GrepSearchInput>(input).and_then(|i| run_grep_search(i, max_chars))
+        }
+        DONE_TOOL => from_value::<DoneInput>(input).and_then(|i| run_done(i, max_chars)),
         _ => Err(format!("unsupported tool: {name}")),
     }
 }
@@ -196,17 +209,20 @@ fn from_value<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, String> 
     serde_json::from_value(input.clone()).map_err(|error| error.to_string())
 }
 
-fn run_bash(input: BashCommandInput) -> Result<String, String> {
-    render(&execute_bash(input).map_err(io_to_string)?)
+fn run_bash(input: BashCommandInput, max_chars: usize) -> Result<String, String> {
+    render(&execute_bash(input).map_err(io_to_string)?, max_chars)
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_read_file(input: ReadFileInput) -> Result<String, String> {
-    render(&read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?)
+fn run_read_file(input: ReadFileInput, max_chars: usize) -> Result<String, String> {
+    render(
+        &read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?,
+        max_chars,
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_edit_file(input: EditFileInput) -> Result<String, String> {
+fn run_edit_file(input: EditFileInput, max_chars: usize) -> Result<String, String> {
     render(
         &edit_file(
             &input.path,
@@ -215,31 +231,46 @@ fn run_edit_file(input: EditFileInput) -> Result<String, String> {
             input.replace_all.unwrap_or(false),
         )
         .map_err(io_to_string)?,
+        max_chars,
     )
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_grep_search(input: GrepSearchInput) -> Result<String, String> {
+fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<String, String> {
     if input.head_limit == Some(0) {
         return Err("head_limit must be >= 1".to_string());
     }
-    render(&grep_search(&input).map_err(io_to_string)?)
+    render(&grep_search(&input).map_err(io_to_string)?, max_chars)
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_done(input: DoneInput) -> Result<String, String> {
-    render(&DoneOutput {
-        done: true,
-        success: chela_kernel::done_reported_success(input.success),
-        summary: input.summary,
-    })
+fn run_done(input: DoneInput, max_chars: usize) -> Result<String, String> {
+    render(
+        &DoneOutput {
+            done: true,
+            success: chela_kernel::done_reported_success(input.success),
+            summary: input.summary,
+        },
+        max_chars,
+    )
 }
 
 /// Every tool result goes through chela-context's renderer — the one place
 /// output is serialised and capped (approved plan, "v0 non-foreclosure
 /// requirements" §2). Do not add a local `to_string_pretty` here.
-fn render<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    render_tool_output(value).map(|rendered| rendered.text)
+///
+/// The `T: Serialize` bound is a security control, not merely an API choice:
+/// credential-bearing types deliberately cannot satisfy it, which is what keeps
+/// them off this path. See `chela-providers`' `secret.rs` module doc. `max_chars`
+/// rides alongside it and does not relax it.
+///
+/// `truncated_chars` is still discarded here. That is not an oversight: the
+/// notice is in-band, so the model learns of the cut by reading it, and the
+/// `tool_result` wire event has no field to carry the number — `bench`'s stream
+/// validator gives that event an empty optional-field set and errors on any
+/// extra. Tracked in chela#132.
+fn render<T: serde::Serialize>(value: &T, max_chars: usize) -> Result<String, String> {
+    render_tool_output_with_limit(value, max_chars).map(|rendered| rendered.text)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -313,6 +344,15 @@ struct DoneOutput {
 #[derive(Debug, Clone, Default)]
 pub struct ChelaToolExecutor {
     allowed_tools: Option<BTreeSet<String>>,
+    budgets: ToolOutputBudgets,
+    /// Context occupancy at the start of the current turn, in whole percent.
+    ///
+    /// Defaults to 0, which selects the per-tool table at full strength: an
+    /// executor nobody tells about occupancy applies no tightening rather than
+    /// tightening on a number it never received. Note "full strength" is NOT the
+    /// pre-M5 ceiling — the v1 table deliberately raises `bash` and `read_file`
+    /// above the flat 30k that preceded it. Only the tightening is inert at 0.
+    context_pct: u8,
 }
 
 impl ChelaToolExecutor {
@@ -327,6 +367,13 @@ impl ChelaToolExecutor {
         self.allowed_tools = Some(allowed_tools);
         self
     }
+
+    /// Replace the per-tool output ceilings.
+    #[must_use]
+    pub fn with_budgets(mut self, budgets: ToolOutputBudgets) -> Self {
+        self.budgets = budgets;
+        self
+    }
 }
 
 impl ToolExecutor for ChelaToolExecutor {
@@ -338,7 +385,12 @@ impl ToolExecutor for ChelaToolExecutor {
         }
         let value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        execute_tool(tool_name, &value).map_err(ToolError::new)
+        execute_tool(tool_name, &value, &self.budgets.tightened(self.context_pct))
+            .map_err(ToolError::new)
+    }
+
+    fn set_context_pct(&mut self, pct: u8) {
+        self.context_pct = pct;
     }
 }
 
@@ -760,7 +812,10 @@ mod tests {
         chela_tool_specs, convert_messages, execute_tool, tool_specs_for_allowed_tools,
         ChelaToolExecutor, DONE_TOOL,
     };
-    use chela_context::{ContentBlock, ConversationMessage};
+    use chela_context::{
+        ContentBlock, ConversationMessage, ToolOutputBudgets, DEFAULT_MAX_OUTPUT_CHARS,
+        NO_TRUNCATION,
+    };
     use chela_kernel::ToolExecutor;
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -839,7 +894,7 @@ mod tests {
             "REPL",
             "PowerShell",
         ] {
-            let error = execute_tool(dropped, &json!({}))
+            let error = execute_tool(dropped, &json!({}), &ToolOutputBudgets::default())
                 .expect_err("dropped tools must not be dispatchable");
             assert!(error.contains("unsupported tool"), "{dropped}: {error}");
         }
@@ -847,8 +902,12 @@ mod tests {
 
     #[test]
     fn done_tool_reports_completion() {
-        let output = execute_tool(DONE_TOOL, &json!({ "summary": "fixed the parser" }))
-            .expect("done should succeed");
+        let output = execute_tool(
+            DONE_TOOL,
+            &json!({ "summary": "fixed the parser" }),
+            &ToolOutputBudgets::default(),
+        )
+        .expect("done should succeed");
 
         assert!(output.contains("\"done\": true"));
         assert!(output.contains("fixed the parser"));
@@ -856,9 +915,75 @@ mod tests {
 
     #[test]
     fn malformed_input_is_an_error_not_a_panic() {
-        let error = execute_tool("read_file", &json!({ "wrong_field": 1 }))
-            .expect_err("missing path must be rejected");
+        let error = execute_tool(
+            "read_file",
+            &json!({ "wrong_field": 1 }),
+            &ToolOutputBudgets::default(),
+        )
+        .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
+    }
+
+    #[test]
+    fn every_tool_in_the_surface_has_its_own_budget() {
+        // chela-context spells the budget keys as string literals because it is the
+        // base crate and cannot import the tool surface. This crate can see both,
+        // so it is where a spelling drift gets caught: an unknown key is not an
+        // error there, it silently falls back to the default ceiling — so `grep`
+        // instead of `grep_search` would quietly restore the pre-M5 30k cap.
+        let budgets = ToolOutputBudgets::default();
+        for spec in chela_tool_specs() {
+            assert_ne!(
+                budgets.for_tool(spec.name),
+                DEFAULT_MAX_OUTPUT_CHARS,
+                "`{}` fell through to the unknown-tool fallback — the budget table \
+                 spells its name differently from the tool surface",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_executor_tightens_its_budgets_from_the_reported_occupancy() {
+        // 20k of payload, so the rendered size is dominated by the output rather
+        // than by the JSON envelope around it — 60_000 stays clear of it at full
+        // budget and 60_000/4 lands well under it once quartered. Calibrating
+        // against the envelope instead would make this test's meaning depend on
+        // how many fields `BashOutput` happens to carry.
+        let command = json!({ "command": "head -c 20000 /dev/zero | tr '\\0' 'x'" }).to_string();
+        let mut executor = ChelaToolExecutor::new()
+            .with_budgets(ToolOutputBudgets::default().with_budget("bash", 60_000));
+
+        executor.set_context_pct(0);
+        let roomy = executor.execute("bash", &command).expect("bash should run");
+        assert!(
+            !roomy.contains("tool output truncated"),
+            "full budget should not have truncated"
+        );
+
+        // Same executor, same command, same budget — only the reported occupancy
+        // changed. That is the whole mechanism.
+        executor.set_context_pct(95);
+        let tight = executor.execute("bash", &command).expect("bash should run");
+        assert!(
+            tight.contains("chars dropped from the middle"),
+            "quartered budget should have truncated: {tight}"
+        );
+    }
+
+    #[test]
+    fn a_no_truncation_tool_is_unaffected_by_occupancy() {
+        let mut executor = ChelaToolExecutor::new();
+        executor.set_context_pct(u8::MAX);
+
+        assert_eq!(ToolOutputBudgets::default().for_tool("done"), NO_TRUNCATION);
+        let output = executor
+            .execute(
+                DONE_TOOL,
+                &json!({ "summary": "x".repeat(80_000) }).to_string(),
+            )
+            .expect("done should succeed");
+        assert!(!output.contains("tool output truncated"));
     }
 
     #[test]

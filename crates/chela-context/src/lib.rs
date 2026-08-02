@@ -20,7 +20,8 @@ pub use compaction::{
 pub use json::{JsonError, JsonValue};
 pub use render::{
     render_tool_output, render_tool_output_with_limit, truncate_output, RenderedOutput,
-    DEFAULT_MAX_OUTPUT_CHARS,
+    ToolOutputBudgets, DEFAULT_MAX_OUTPUT_CHARS, HALVE_AT_PCT, HEAD_PERCENT, NO_TRUNCATION,
+    QUARTER_ABOVE_PCT,
 };
 pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionError, UNASSIGNED_MESSAGE_ID,
