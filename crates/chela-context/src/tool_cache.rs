@@ -81,6 +81,109 @@ pub fn cache_policy_for(tool: &str) -> CachePolicy {
     }
 }
 
+/// A file's state as the filesystem reported it, at the moment it was read.
+///
+/// Deliberately NOT a content hash: hashing reads the whole file to answer a
+/// question about whether the whole file needs reading.
+///
+/// # What escapes it, measured rather than estimated
+///
+/// * A rewrite that PRESERVES the timestamp — `cp -p`, `rsync -a`, `touch -r`,
+///   editors that restore metadata on save — collides **deterministically**. Same
+///   inode, same length, same mtime, different bytes.
+/// * Two same-length writes landing in one timestamp tick: measured at **0.6% to
+///   1.8%** of consecutive same-length rewrites on ext4 here, depending on write
+///   pattern and load — and near 0% when each write is `fsync`ed. The rate is not
+///   a constant, but none of those figures is the vanishing race that "same mtime
+///   granularity" suggests.
+/// * A delete-and-recreate that reuses the inode inside that same window.
+///
+/// So this narrows the window the epoch alone leaves open; it does not close it.
+/// The stub's wording is built on that: it reports what the filesystem reports
+/// and names this gap, rather than asserting the bytes are unchanged. Widening
+/// the claim without widening the instrument is the one change to refuse here.
+/// Tracked for a stronger mechanism in chela#143.
+///
+/// Constructed by `chela-tools` from an already-open handle; production code here
+/// only ever compares two of them (this crate's own tests build them directly, as
+/// fixtures). See [`ContentWitness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    modified_nanos: u128,
+    len: u64,
+    /// The platform's file identity (inode on Unix), or 0 where there is none.
+    /// Catches the path being swapped for a different file of identical size and
+    /// mtime — rare, but free to detect and not free to miss.
+    identity: u64,
+}
+
+impl FileFingerprint {
+    #[must_use]
+    pub const fn new(modified_nanos: u128, len: u64, identity: u64) -> Self {
+        Self {
+            modified_nanos,
+            len,
+            identity,
+        }
+    }
+}
+
+/// What, if anything, a cached result's freshness can be checked against.
+///
+/// Three states, not two, because "this tool has no single file" and "this call
+/// has a file but we could not stat it" are opposite situations that a
+/// `Option<Fingerprint>` would collapse into one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentWitness {
+    /// No single file's state can stand for this result — `grep_search` walks a
+    /// glob, and there is no one `stat` that speaks for the set. Such entries are
+    /// still cached and still guarded by the epoch; they simply cannot earn the
+    /// strong claim.
+    NotFileScoped,
+    /// The file's state when it was read.
+    Fingerprint(FileFingerprint),
+    /// A fingerprint applies to this call but could not be taken — deleted,
+    /// replaced, unreadable, I/O error. Never stored, never served.
+    Unavailable,
+}
+
+/// Whether an entry may be served, and how strong a claim it has earned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitKind {
+    /// Do not serve. Re-run the tool.
+    Miss,
+    /// Serve, but the claim is only as strong as the epoch — see
+    /// [`ToolResultCache::note_shell_ran`].
+    Graded,
+    /// Serve, and the filesystem says this specific file is unchanged.
+    Verified,
+}
+
+impl ContentWitness {
+    /// Match an entry's witness (`self`) against the one presented now.
+    ///
+    /// Hit decisions are made HERE, by this match, and never by the derived `==`
+    /// on this type. The derive exists (it is useful in tests and for `Copy`
+    /// ergonomics) and that is exactly the hazard: derived equality makes
+    /// `Unavailable == Unavailable` TRUE, so a lookup written as
+    /// `entry.witness == now` would read two FAILED stats as "unchanged" and serve
+    /// a strong-looking hit precisely when the filesystem refused to answer. The
+    /// first arm below intercepts both `Unavailable` orderings before any equality
+    /// is consulted. That is the single most likely way to get this feature
+    /// backwards, so both failure directions are spelled out and tested by name.
+    #[must_use]
+    pub fn hit_kind(self, now: Self) -> HitKind {
+        match (self, now) {
+            (Self::Unavailable, _) | (_, Self::Unavailable) => HitKind::Miss,
+            (Self::NotFileScoped, Self::NotFileScoped) => HitKind::Graded,
+            (Self::Fingerprint(then), Self::Fingerprint(now)) if then == now => HitKind::Verified,
+            // A changed fingerprint, or a call that changed shape between the two
+            // (file-scoped one time, not the next) — neither can be served.
+            _ => HitKind::Miss,
+        }
+    }
+}
+
 /// What a cached entry remembers. Deliberately not the content: see the module
 /// doc — replaying content is the thing this cache exists not to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +191,8 @@ struct CacheEntry {
     epoch: u64,
     /// Characters in the result that is sitting in the session history.
     result_chars: usize,
+    /// The file state this entry stands for, if any. See [`ContentWitness`].
+    witness: ContentWitness,
 }
 
 /// Hit / miss / epoch-bump tallies for one run.
@@ -214,8 +319,10 @@ impl ToolResultCache {
     /// [`CachePolicy::Cacheable`] WITHOUT counting it — a `bash` call is not a
     /// cache miss, it is not a cache question at all, and counting it would bury
     /// the hit rate the milestone exists to measure.
+    /// `now` is the file state the CALLER just observed, taken alongside the read
+    /// it is about to make — never stat'd here. See the module doc and chela#137.
     #[must_use]
-    pub fn lookup(&mut self, tool: &str, input: &Value) -> Option<String> {
+    pub fn lookup(&mut self, tool: &str, input: &Value, now: ContentWitness) -> Option<String> {
         if cache_policy_for(tool) != CachePolicy::Cacheable {
             return None;
         }
@@ -226,12 +333,30 @@ impl ToolResultCache {
             return None;
         }
         let key = (tool.to_string(), canonical_input(input));
-        match self.entries.get(&key) {
-            Some(entry) if entry.epoch == self.current_epoch => {
+        let hit = match self.entries.get(&key) {
+            Some(entry) if entry.epoch == self.current_epoch => match entry.witness.hit_kind(now) {
+                HitKind::Miss => None,
+                kind => Some((entry.result_chars, kind)),
+            },
+            _ => None,
+        };
+        match hit {
+            Some((result_chars, kind)) => {
                 self.stats.hits += 1;
-                Some(stub_for(tool, input, entry.result_chars, self.shell_ran))
+                // A verified fingerprint earns the strong claim REGARDLESS of
+                // `shell_ran`: the hedge exists because a detached job may have
+                // written something chela cannot see, and an unchanged stat is
+                // direct evidence that this particular file was not one of them.
+                let verified = kind == HitKind::Verified;
+                Some(stub_for(
+                    tool,
+                    input,
+                    result_chars,
+                    self.shell_ran,
+                    verified,
+                ))
             }
-            _ => {
+            None => {
                 self.stats.misses += 1;
                 None
             }
@@ -242,8 +367,20 @@ impl ToolResultCache {
     ///
     /// The caller decides eligibility, because the caller is what knows whether
     /// the result errored or was truncated. This only enforces the tool policy.
-    pub fn remember(&mut self, tool: &str, input: &Value, result_chars: usize) {
+    pub fn remember(
+        &mut self,
+        tool: &str,
+        input: &Value,
+        result_chars: usize,
+        witness: ContentWitness,
+    ) {
         if cache_policy_for(tool) != CachePolicy::Cacheable || self.disabled_for_run {
+            return;
+        }
+        // An entry whose freshness can never be checked is an entry that can never
+        // be served, so storing it would only cost memory and invite a future
+        // reader to "fix" the lookup into serving it.
+        if witness == ContentWitness::Unavailable {
             return;
         }
         self.entries.insert(
@@ -251,6 +388,7 @@ impl ToolResultCache {
             CacheEntry {
                 epoch: self.current_epoch,
                 result_chars,
+                witness,
             },
         );
     }
@@ -310,17 +448,46 @@ fn canonical_input(input: &Value) -> String {
 /// key, so it cannot describe more than the call it replaces — the guarantee is
 /// structural rather than a list of parameters someone has to remember to
 /// extend when a tool gains one.
-fn stub_for(tool: &str, input: &Value, result_chars: usize, shell_ran: bool) -> String {
-    // Graded, because the two situations are genuinely different. With no shell
-    // command in the run, chela HAS observed every mutation and may say so. Once
-    // one has run, it may not — so it says less, rather than saying the same thing
-    // less truthfully.
-    let currency = if shell_ran {
+fn stub_for(
+    tool: &str,
+    input: &Value,
+    result_chars: usize,
+    shell_ran: bool,
+    verified: bool,
+) -> String {
+    // Three tiers, because there are three genuinely different states of knowledge.
+    //
+    // `verified` outranks `shell_ran`: the hedge exists because a detached job may
+    // have written something chela never saw, and an unchanged fingerprint is
+    // direct evidence that THIS file was not one of them. It is deliberately
+    // phrased as what the filesystem REPORTS rather than as fact — a stat is not a
+    // content hash, and two writes inside one mtime granularity that also preserve
+    // the length would slip past it. Narrower than the gap it closes, but not zero,
+    // and the wording must not outrun it (chela#137).
+    // The instrument is named only where it exists. `identity` is a real inode on
+    // Unix and a hardcoded 0 everywhere else, so off-Unix the clause "and inode"
+    // would be trivially true for ANY two files — telling the model an
+    // identity-level check happened when none did. That is the same overclaim
+    // class this tier's wording was rewritten to remove; naming one fewer
+    // instrument is the honest side to err on.
+    #[cfg(unix)]
+    let instruments = "same size, mtime and inode";
+    #[cfg(not(unix))]
+    let instruments = "same size and mtime";
+
+    let currency = if verified {
+        format!(
+            "The filesystem reports it unchanged since that read — {instruments}. That is what \
+             `stat` sees, not proof the bytes are identical: a timestamp-preserving rewrite \
+             (`cp -p`, `rsync -a`) is invisible to it."
+        )
+    } else if shell_ran {
         "No tool call since has modified it, but this run has executed shell commands, and a \
          shell command can leave work running after it returns — re-read if you need this to be \
          current."
+            .to_string()
     } else {
-        "No tool call since has modified anything."
+        "No tool call since has modified anything.".to_string()
     };
     format!(
         "[chela: identical to an earlier `{tool}` call in this run ({}). \
@@ -350,7 +517,12 @@ fn describe_params(input: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_policy_for, CachePolicy, ToolResultCache};
+    use super::{cache_policy_for, CachePolicy, ContentWitness, FileFingerprint, ToolResultCache};
+
+    /// A stable stat-guard witness for the tests that are not about the guard
+    /// itself. Named so a reader can see at a glance which calls are
+    /// fingerprint-scoped; the guard's own behaviour is tested separately below.
+    const FP: ContentWitness = ContentWitness::Fingerprint(FileFingerprint::new(7, 7, 7));
     use serde_json::json;
 
     fn read(path: &str) -> serde_json::Value {
@@ -377,17 +549,17 @@ mod tests {
         assert_eq!(cache_policy_for(""), CachePolicy::Inert);
 
         let mut cache = ToolResultCache::new();
-        cache.remember("not_a_tool", &read("a.rs"), 5_000);
-        assert!(cache.lookup("not_a_tool", &read("a.rs")).is_none());
+        cache.remember("not_a_tool", &read("a.rs"), 5_000, FP);
+        assert!(cache.lookup("not_a_tool", &read("a.rs"), FP).is_none());
     }
 
     #[test]
     fn a_repeated_call_hits_and_a_first_call_misses() {
         let mut cache = ToolResultCache::new();
 
-        assert!(cache.lookup("read_file", &read("a.rs")).is_none());
-        cache.remember("read_file", &read("a.rs"), 5_000);
-        assert!(cache.lookup("read_file", &read("a.rs")).is_some());
+        assert!(cache.lookup("read_file", &read("a.rs"), FP).is_none());
+        cache.remember("read_file", &read("a.rs"), 5_000, FP);
+        assert!(cache.lookup("read_file", &read("a.rs"), FP).is_some());
 
         let stats = cache.stats();
         assert_eq!((stats.hits, stats.misses), (1, 1));
@@ -407,9 +579,9 @@ mod tests {
         let other: serde_json::Value =
             serde_json::from_str(r#"{ "limit" : 10 , "path" : "a.rs" }"#).expect("parses");
 
-        cache.remember("read_file", &one, 5_000);
+        cache.remember("read_file", &one, 5_000, FP);
         assert!(
-            cache.lookup("read_file", &other).is_some(),
+            cache.lookup("read_file", &other, FP).is_some(),
             "the same call spelled differently must be one entry"
         );
     }
@@ -420,9 +592,9 @@ mod tests {
         let first = json!({ "path": "a.rs", "offset": 0, "limit": 20 });
         let second = json!({ "path": "a.rs", "offset": 200, "limit": 20 });
 
-        cache.remember("read_file", &first, 5_000);
+        cache.remember("read_file", &first, 5_000, FP);
         assert!(
-            cache.lookup("read_file", &second).is_none(),
+            cache.lookup("read_file", &second, FP).is_none(),
             "a different range must not be served from another range's entry"
         );
     }
@@ -434,14 +606,14 @@ mod tests {
         // exists: per-key rules make a false HIT the default failure mode, an epoch
         // makes a MISS the default failure mode.
         let mut cache = ToolResultCache::new();
-        cache.remember("read_file", &read("a.rs"), 5_000);
-        cache.remember("read_file", &read("b.rs"), 5_000);
+        cache.remember("read_file", &read("a.rs"), 5_000, FP);
+        cache.remember("read_file", &read("b.rs"), 5_000, FP);
 
         cache.bump_epoch();
 
-        assert!(cache.lookup("read_file", &read("a.rs")).is_none());
+        assert!(cache.lookup("read_file", &read("a.rs"), FP).is_none());
         assert!(
-            cache.lookup("read_file", &read("b.rs")).is_none(),
+            cache.lookup("read_file", &read("b.rs"), FP).is_none(),
             "an unrelated file's entry must be retired too — that is the trade"
         );
         assert_eq!(cache.stats().epoch_bumps, 1);
@@ -451,9 +623,9 @@ mod tests {
     fn a_stub_names_the_exact_slice_and_never_more() {
         let mut cache = ToolResultCache::new();
         let sliced = json!({ "path": "src/big.rs", "offset": 200, "limit": 60 });
-        cache.remember("read_file", &sliced, 51_204);
+        cache.remember("read_file", &sliced, 51_204, FP);
 
-        let stub = cache.lookup("read_file", &sliced).expect("hit");
+        let stub = cache.lookup("read_file", &sliced, FP).expect("hit");
 
         assert!(stub.contains("read_file"));
         assert!(stub.contains("src/big.rs"));
@@ -473,9 +645,11 @@ mod tests {
             "glob": "*.rs",
             "output_mode": "content"
         });
-        cache.remember("grep_search", &search, 900);
+        cache.remember("grep_search", &search, 900, ContentWitness::NotFileScoped);
 
-        let stub = cache.lookup("grep_search", &search).expect("hit");
+        let stub = cache
+            .lookup("grep_search", &search, ContentWitness::NotFileScoped)
+            .expect("hit");
 
         for expected in ["TODO", "crates/", "*.rs", "content"] {
             assert!(
@@ -492,9 +666,17 @@ mod tests {
         // touch the workspace without going through chela. A stub asserting
         // "nothing has modified this file" would be a claim about the world that
         // this cache has no instrument for.
+        //
+        // Exercised through `grep_search`, because since chela#137 that is the only
+        // tool this tier can reach: a `read_file` hit REQUIRES matching
+        // fingerprints, and matching fingerprints earn the stronger claim. The
+        // epoch-only wording survives for the tool no single `stat` speaks for.
         let mut cache = ToolResultCache::new();
-        cache.remember("read_file", &read("a.rs"), 100);
-        let stub = cache.lookup("read_file", &read("a.rs")).expect("hit");
+        let call = json!({ "pattern": "TODO" });
+        cache.remember("grep_search", &call, 100, ContentWitness::NotFileScoped);
+        let stub = cache
+            .lookup("grep_search", &call, ContentWitness::NotFileScoped)
+            .expect("hit");
 
         assert!(stub.contains("No tool call since has modified anything"));
         assert!(
@@ -513,18 +695,18 @@ mod tests {
     #[test]
     fn a_disabled_cache_never_hits_again_and_still_counts_the_lookup() {
         let mut cache = ToolResultCache::new();
-        cache.remember("read_file", &read("a.rs"), 5_000);
-        assert!(cache.lookup("read_file", &read("a.rs")).is_some());
+        cache.remember("read_file", &read("a.rs"), 5_000, FP);
+        assert!(cache.lookup("read_file", &read("a.rs"), FP).is_some());
 
         cache.disable_for_run();
 
         assert!(
-            cache.lookup("read_file", &read("a.rs")).is_none(),
+            cache.lookup("read_file", &read("a.rs"), FP).is_none(),
             "a disabled cache must not serve"
         );
-        cache.remember("read_file", &read("b.rs"), 5_000);
+        cache.remember("read_file", &read("b.rs"), 5_000, FP);
         assert!(
-            cache.lookup("read_file", &read("b.rs")).is_none(),
+            cache.lookup("read_file", &read("b.rs"), FP).is_none(),
             "a disabled cache must not repopulate"
         );
         // Counted, not hidden: burying these would flatter the reported hit rate by
@@ -538,8 +720,10 @@ mod tests {
         // shorter, a hit would cost the session as much as a re-read and the
         // milestone would move no number at all.
         let mut cache = ToolResultCache::new();
-        cache.remember("read_file", &read("src/big.rs"), 51_204);
-        let stub = cache.lookup("read_file", &read("src/big.rs")).expect("hit");
+        cache.remember("read_file", &read("src/big.rs"), 51_204, FP);
+        let stub = cache
+            .lookup("read_file", &read("src/big.rs"), FP)
+            .expect("hit");
 
         assert!(
             stub.chars().count() < 51_204 / 50,
@@ -554,11 +738,132 @@ mod tests {
         // bury the hit rate this milestone exists to measure under traffic that was
         // never eligible.
         let mut cache = ToolResultCache::new();
-        assert!(cache.lookup("bash", &json!({ "command": "ls" })).is_none());
-        assert!(cache.lookup("done", &json!({ "summary": "x" })).is_none());
+        assert!(cache
+            .lookup("bash", &json!({ "command": "ls" }), FP)
+            .is_none());
+        assert!(cache
+            .lookup("done", &json!({ "summary": "x" }), FP)
+            .is_none());
 
         let stats = cache.stats();
         assert_eq!((stats.hits, stats.misses), (0, 0));
+    }
+
+    #[test]
+    fn two_unavailable_fingerprints_never_compare_equal() {
+        // HC-1, and the single most likely way to get this feature backwards. The
+        // idiomatic `Option`-and-`==` makes `None == None` TRUE, so two FAILED
+        // stats would read as "unchanged" and serve a confident hit at exactly the
+        // moment the filesystem refused to answer. Both directions asserted.
+        use super::{ContentWitness::*, HitKind};
+
+        assert_eq!(Unavailable.hit_kind(Unavailable), HitKind::Miss);
+        assert_eq!(Unavailable.hit_kind(FP), HitKind::Miss);
+        assert_eq!(FP.hit_kind(Unavailable), HitKind::Miss);
+
+        // And it must not be servable through the cache either, not merely through
+        // the comparison.
+        let mut cache = ToolResultCache::new();
+        cache.remember("read_file", &read("a.rs"), 5_000, Unavailable);
+        assert!(
+            cache
+                .lookup("read_file", &read("a.rs"), Unavailable)
+                .is_none(),
+            "an unavailable fingerprint must never serve a hit"
+        );
+    }
+
+    #[test]
+    fn a_changed_fingerprint_is_a_miss() {
+        let mut cache = ToolResultCache::new();
+        let later = ContentWitness::Fingerprint(FileFingerprint::new(8, 8, 7));
+        cache.remember("read_file", &read("a.rs"), 5_000, FP);
+
+        assert!(
+            cache.lookup("read_file", &read("a.rs"), later).is_none(),
+            "a file whose stat moved must be re-read, not stubbed"
+        );
+    }
+
+    #[test]
+    fn a_matching_fingerprint_earns_the_strong_claim_even_after_a_shell_command() {
+        // The whole point of chela#137. The hedge exists because a detached job may
+        // have written something chela never saw; an unchanged fingerprint is direct
+        // evidence that THIS file was not one of them.
+        let mut cache = ToolResultCache::new();
+        cache.note_shell_ran();
+        cache.remember("read_file", &read("a.rs"), 5_000, FP);
+
+        let stub = cache.lookup("read_file", &read("a.rs"), FP).expect("hit");
+
+        assert!(
+            stub.contains("filesystem reports it unchanged"),
+            "a verified hit must earn the strong claim: {stub}"
+        );
+        assert!(
+            !stub.contains("shell command can leave work running"),
+            "the hedge must not survive a verified fingerprint: {stub}"
+        );
+    }
+
+    #[test]
+    fn the_strong_claim_says_what_the_filesystem_reports_not_what_is_true() {
+        // AC7. A stat is not a content hash — two writes inside one mtime
+        // granularity that also preserve length slip past it. The wording must not
+        // outrun the instrument.
+        let mut cache = ToolResultCache::new();
+        cache.remember("read_file", &read("a.rs"), 5_000, FP);
+        let stub = cache.lookup("read_file", &read("a.rs"), FP).expect("hit");
+
+        assert!(stub.contains("The filesystem reports"));
+        assert!(
+            stub.contains("same size, mtime and inode"),
+            "the claim must name the instrument it rests on: {stub}"
+        );
+        // The part AC7 actually turns on. An earlier wording ended "so its contents
+        // still stand", which asserts byte identity — and a timestamp-preserving
+        // rewrite (`cp -p`, `rsync -a`, `touch -r`) falsifies that deterministically,
+        // while ordinary same-length rewrites collided 12/2000 on ext4 here. The
+        // claim must stop at what `stat` saw and name the gap.
+        assert!(
+            !stub.contains("contents still stand"),
+            "the claim must not assert byte identity, only what stat reports: {stub}"
+        );
+        assert!(
+            stub.contains("not proof the bytes are identical"),
+            "the claim must name its own limit: {stub}"
+        );
+    }
+
+    #[test]
+    fn a_grep_search_hit_is_never_upgraded_by_the_stat_guard() {
+        // AC4. No single stat speaks for a glob, so grep_search keeps the graded
+        // stub. Asserted so a later "the guard works, generalise it" change has to
+        // delete a test that says why it must not.
+        let mut cache = ToolResultCache::new();
+        cache.note_shell_ran();
+        let call = json!({ "pattern": "TODO", "path": "crates/" });
+        cache.remember("grep_search", &call, 900, ContentWitness::NotFileScoped);
+
+        let stub = cache
+            .lookup("grep_search", &call, ContentWitness::NotFileScoped)
+            .expect("hit");
+
+        assert!(
+            stub.contains("shell command can leave work running"),
+            "grep_search must keep the hedge: {stub}"
+        );
+        assert!(
+            !stub.contains("filesystem reports it unchanged"),
+            "no single stat speaks for a glob: {stub}"
+        );
+    }
+
+    #[test]
+    fn a_call_that_changes_shape_between_read_and_lookup_is_a_miss() {
+        use super::{ContentWitness::*, HitKind};
+        assert_eq!(NotFileScoped.hit_kind(FP), HitKind::Miss);
+        assert_eq!(FP.hit_kind(NotFileScoped), HitKind::Miss);
     }
 
     #[test]

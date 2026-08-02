@@ -5,6 +5,7 @@
 //! and neither is one of them. Everything kept is byte-identical to upstream
 //! apart from the deletions. See PATCHES.md.
 
+use chela_context::{ContentWitness, FileFingerprint};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -109,12 +110,90 @@ pub struct GrepSearchOutput {
     pub applied_offset: Option<usize>,
 }
 
-pub fn read_file(
+/// A file's state as the filesystem reports it, for the cache's stat-guard.
+///
+/// Both failures this function can see — no mtime, a pre-epoch mtime — yield
+/// [`ContentWitness::Unavailable`], never a default or a zero. The third,
+/// `metadata()` itself failing, cannot be seen from here because this takes an
+/// already-obtained `&Metadata`; each of the two callers maps that `Err` to
+/// `Unavailable` too, so the guarantee holds across the pair rather than in this
+/// function alone.
+///
+/// A default would be a value that could COMPARE EQUAL to another default and
+/// serve a hit precisely when the filesystem refused to answer (chela#137 HC-1).
+///
+/// The inode is included where the platform has one, so replacing the path with
+/// a different file of identical size and mtime is still detected. It is
+/// `cfg`-gated rather than required, and the non-Unix build degrades to
+/// (mtime, len) instead of failing to compile.
+fn fingerprint_of(metadata: &std::fs::Metadata) -> ContentWitness {
+    let Ok(modified) = metadata.modified() else {
+        return ContentWitness::Unavailable;
+    };
+    let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return ContentWitness::Unavailable;
+    };
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ino()
+    };
+    #[cfg(not(unix))]
+    let identity = 0u64;
+    ContentWitness::Fingerprint(FileFingerprint::new(
+        since_epoch.as_nanos(),
+        metadata.len(),
+        identity,
+    ))
+}
+
+/// The current state of `path`, for a cache LOOKUP.
+///
+/// Necessarily a separate stat — at lookup time there is no read to ride along
+/// with, because the whole point is to decide whether a read is needed. That is
+/// the one place a window is unavoidable, and it is bounded by re-using
+/// `open_confined`, so this can never report on a path outside the workspace and
+/// the metadata comes from the handle actually opened rather than from a path
+/// that could resolve elsewhere a moment later.
+///
+/// The INSERT side is different and stricter — see [`read_file_fingerprinted`].
+#[must_use]
+pub fn fingerprint_confined(path: &str) -> ContentWitness {
+    match open_confined(path) {
+        Ok((file, _)) => match file.metadata() {
+            Ok(metadata) => fingerprint_of(&metadata),
+            Err(_) => ContentWitness::Unavailable,
+        },
+        Err(_) => ContentWitness::Unavailable,
+    }
+}
+
+/// Read a file AND fingerprint it through the SAME open handle.
+///
+/// The fingerprint is taken from the handle the content is read from, not from a
+/// second stat by path. A separate stat opens a window between the bytes this
+/// returned and the state recorded for them, and a write inside that window
+/// produces an entry certifying content the cache never held — the guard would
+/// manufacture the false assurance it exists to remove (chela#137 §2).
+///
+/// It is taken BEFORE the read rather than after, which is the safer of the two
+/// orderings and not obviously so. If a write lands mid-read, a fingerprint taken
+/// AFTER would record the post-write state next to torn content, and a later
+/// matching stat would then certify bytes that were never coherent. Taken first,
+/// that same write changes the file's state and the later comparison MISSES.
+///
+/// A residual window remains — unavoidable without file locking — but it is as
+/// narrow as the read itself.
+pub fn read_file_fingerprinted(
     path: &str,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> io::Result<ReadFileOutput> {
+) -> io::Result<(ReadFileOutput, ContentWitness)> {
     let (mut file, absolute_path) = open_confined(path)?;
+    let witness = match file.metadata() {
+        Ok(metadata) => fingerprint_of(&metadata),
+        Err(_) => ContentWitness::Unavailable,
+    };
     let mut content = String::new();
     file.read_to_string(&mut content)?;
     let lines: Vec<&str> = content.lines().collect();
@@ -124,16 +203,32 @@ pub fn read_file(
     });
     let selected = lines[start_index..end_index].join("\n");
 
-    Ok(ReadFileOutput {
-        kind: String::from("text"),
-        file: TextFilePayload {
-            file_path: absolute_path.to_string_lossy().into_owned(),
-            content: selected,
-            num_lines: end_index.saturating_sub(start_index),
-            start_line: start_index.saturating_add(1),
-            total_lines: lines.len(),
+    Ok((
+        ReadFileOutput {
+            kind: String::from("text"),
+            file: TextFilePayload {
+                file_path: absolute_path.to_string_lossy().into_owned(),
+                content: selected,
+                num_lines: end_index.saturating_sub(start_index),
+                start_line: start_index.saturating_add(1),
+                total_lines: lines.len(),
+            },
         },
-    })
+        witness,
+    ))
+}
+
+/// Read a file, discarding the fingerprint.
+///
+/// Kept so the many callers that do not care about cache freshness read the same
+/// way the cached path does — one implementation, one open handle, no second
+/// code path to drift.
+pub fn read_file(
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> io::Result<ReadFileOutput> {
+    read_file_fingerprinted(path, offset, limit).map(|(output, _)| output)
 }
 
 pub fn edit_file(

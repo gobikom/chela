@@ -25,7 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chela_context::{
     cache_policy_for, render_tool_output_with_limit, CachePolicy, CacheStats, ContentBlock,
-    ConversationMessage, MessageRole, RenderedOutput, ToolOutputBudgets, ToolResultCache,
+    ContentWitness, ConversationMessage, MessageRole, RenderedOutput, ToolOutputBudgets,
+    ToolResultCache,
 };
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, TokenUsage,
@@ -40,7 +41,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bash::{execute_bash, BashCommandInput};
-use crate::file_ops::{edit_file, grep_search, read_file, GrepSearchInput};
+use crate::file_ops::{
+    edit_file, fingerprint_confined, grep_search, read_file_fingerprinted, GrepSearchInput,
+};
 
 pub mod bash;
 pub mod file_ops;
@@ -191,18 +194,52 @@ pub(crate) fn execute_tool(
     name: &str,
     input: &Value,
     budgets: &ToolOutputBudgets,
-) -> Result<RenderedOutput, String> {
+) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
     match name {
-        "bash" => from_value::<BashCommandInput>(input).and_then(|i| run_bash(i, max_chars)),
+        "bash" => from_value::<BashCommandInput>(input)
+            .and_then(|i| run_bash(i, max_chars))
+            .map(not_file_scoped),
         "read_file" => from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars)),
-        "edit_file" => from_value::<EditFileInput>(input).and_then(|i| run_edit_file(i, max_chars)),
-        "grep_search" => {
-            from_value::<GrepSearchInput>(input).and_then(|i| run_grep_search(i, max_chars))
-        }
-        DONE_TOOL => from_value::<DoneInput>(input).and_then(|i| run_done(i, max_chars)),
+        "edit_file" => from_value::<EditFileInput>(input)
+            .and_then(|i| run_edit_file(i, max_chars))
+            .map(not_file_scoped),
+        "grep_search" => from_value::<GrepSearchInput>(input)
+            .and_then(|i| run_grep_search(i, max_chars))
+            .map(not_file_scoped),
+        DONE_TOOL => from_value::<DoneInput>(input)
+            .and_then(|i| run_done(i, max_chars))
+            .map(not_file_scoped),
         _ => Err(format!("unsupported tool: {name}")),
     }
+}
+
+/// The file state to compare a cached entry against, for THIS call.
+///
+/// `read_file` is the only tool a single `stat` can speak for. `grep_search`
+/// walks a glob, so it presents [`ContentWitness::NotFileScoped`] and keeps the
+/// graded stub — deliberately not upgraded here (chela#137 AC4).
+///
+/// A missing or non-string `path` yields `Unavailable`, which is a MISS: a call
+/// whose input will not deserialise is not one to serve from cache.
+fn witness_for_lookup(tool_name: &str, input: &Value) -> ContentWitness {
+    if tool_name != "read_file" {
+        return ContentWitness::NotFileScoped;
+    }
+    match input.get("path").and_then(Value::as_str) {
+        Some(path) => fingerprint_confined(path),
+        None => ContentWitness::Unavailable,
+    }
+}
+
+/// Pair a result with [`ContentWitness::NotFileScoped`].
+///
+/// `grep_search` walks a glob and no single `stat` speaks for the set, so it
+/// keeps the graded stub rather than being given a guarantee it cannot support.
+/// The mutating tools and `done` are never cached at all; they take this value
+/// because the signature is uniform, not because it means anything for them.
+fn not_file_scoped(rendered: RenderedOutput) -> (RenderedOutput, ContentWitness) {
+    (rendered, ContentWitness::NotFileScoped)
 }
 
 fn from_value<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, String> {
@@ -214,11 +251,17 @@ fn run_bash(input: BashCommandInput, max_chars: usize) -> Result<RenderedOutput,
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_read_file(input: ReadFileInput, max_chars: usize) -> Result<RenderedOutput, String> {
-    render(
-        &read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?,
-        max_chars,
-    )
+fn run_read_file(
+    input: ReadFileInput,
+    max_chars: usize,
+) -> Result<(RenderedOutput, ContentWitness), String> {
+    // The fingerprint rides with the read — same open handle, taken before the
+    // bytes — so the state recorded for this entry describes the content this
+    // call actually returned. See `read_file_fingerprinted` for why a separate
+    // stat here would manufacture the assurance the guard exists to remove.
+    let (output, witness) =
+        read_file_fingerprinted(&input.path, input.offset, input.limit).map_err(io_to_string)?;
+    render(&output, max_chars).map(|rendered| (rendered, witness))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -453,7 +496,14 @@ impl ToolExecutor for ChelaToolExecutor {
         // Served from cache only for read-only tools whose exact call was already
         // made and not invalidated since. The stub is SHORT — the point of M6 is
         // that the repeat call costs a sentence instead of the whole result.
-        if let Some(stub) = self.cache.lookup(tool_name, &value) {
+        // The file's state RIGHT NOW, for comparison against what the entry
+        // recorded. Necessarily a separate stat: at lookup time there is no read
+        // to ride along with, since deciding whether a read is needed is the whole
+        // question. It is computed here rather than inside the cache so that
+        // `tool_cache.rs` performs no filesystem access — its module doc says so,
+        // and the value it receives is opaque to it (chela#137 §2, AC6).
+        let now = witness_for_lookup(tool_name, &value);
+        if let Some(stub) = self.cache.lookup(tool_name, &value, now) {
             return Ok(stub);
         }
 
@@ -494,7 +544,7 @@ impl ToolExecutor for ChelaToolExecutor {
             self.cache.disable_for_run();
         }
 
-        let rendered = outcome.map_err(ToolError::new)?;
+        let (rendered, witness) = outcome.map_err(ToolError::new)?;
 
         // Errors never reach here, so they are never cached: a failure is often
         // transient (a file mid-write, a lock, a race) and "this failed before"
@@ -505,7 +555,7 @@ impl ToolExecutor for ChelaToolExecutor {
         // not retrievable by scrolling back because it was never there.
         if !rendered.was_truncated() {
             self.cache
-                .remember(tool_name, &value, rendered.text.chars().count());
+                .remember(tool_name, &value, rendered.text.chars().count(), witness);
         }
         Ok(rendered.text)
     }
@@ -1031,8 +1081,8 @@ mod tests {
         )
         .expect("done should succeed");
 
-        assert!(output.text.contains("\"done\": true"));
-        assert!(output.text.contains("fixed the parser"));
+        assert!(output.0.text.contains("\"done\": true"));
+        assert!(output.0.text.contains("fixed the parser"));
     }
 
     #[test]

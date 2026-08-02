@@ -27,7 +27,10 @@ pub use render::{
 pub use session::{
     ContentBlock, ConversationMessage, MessageRole, Session, SessionError, UNASSIGNED_MESSAGE_ID,
 };
-pub use tool_cache::{cache_policy_for, CachePolicy, CacheStats, ToolResultCache};
+pub use tool_cache::{
+    cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,
+    ToolResultCache,
+};
 pub use usage::{
     format_usd, pricing_for_model, ModelPricing, TokenBudget, TokenUsage, UsageCostEstimate,
     UsageTracker, DEFAULT_CONTEXT_WINDOW,

@@ -1845,12 +1845,31 @@ fn m6_a_repeated_read_file_returns_a_short_stub_not_the_content() {
             !second.contains("fn a() {}"),
             "the repeat must NOT replay content — that is the whole milestone"
         );
+        // Bounded in ABSOLUTE size, not as a ratio of the result. The stub is O(1)
+        // — the same few sentences whatever the file's size — while the result it
+        // replaces is O(n), so a cap states the economic property directly. A ratio
+        // states it only accidentally: 10x would wave through a 100 KB stub for a
+        // 1 MB file, and would fail a perfectly good stub for a small one.
+        //
+        // 700 by chela#137: the verified tier says more, because it now has more to
+        // say that is true — what `stat` saw AND that a timestamp-preserving rewrite
+        // escapes it. Measured on this scenario, the stub went 359 -> 533 chars.
+        //
+        // The cap is what is ENFORCED, so it is the number to reason from: against
+        // the 13,943-char result in M6's real live run, 700 still bounds the saving
+        // at ~20x (the current 533-char stub happens to give ~26x, but nothing holds
+        // it there). "O(1)" above means in the RESULT's size — `describe_params`
+        // renders the whole input, so an unusually large tool call inflates the stub
+        // independently, and the cap is what catches that too.
         assert!(
-            second.chars().count() * 10 < first.chars().count(),
-            "stub is {} chars against a {}-char result; a hit that costs as much as \
-             a re-read moves no number",
-            second.chars().count(),
-            first.chars().count()
+            second.chars().count() < 700,
+            "stub is {} chars — it must stay a few sentences regardless of the \
+             result's size, or a hit costs as much as a re-read",
+            second.chars().count()
+        );
+        assert!(
+            second.chars().count() < first.chars().count(),
+            "a stub must never be longer than the result it replaces"
         );
         assert!(
             second.contains("big.rs"),
@@ -2221,31 +2240,35 @@ fn m6_after_a_shell_command_a_stub_stops_claiming_nothing_changed() {
         seed_big(workspace, "big.rs");
         let mut executor = ChelaToolExecutor::new();
 
-        // Before any shell command chela HAS observed every mutation, so the strong
-        // claim is earned.
-        executor
-            .execute("read_file", r#"{"path": "big.rs"}"#)
-            .expect("read");
-        let clean = executor
-            .execute("read_file", r#"{"path": "big.rs"}"#)
-            .expect("hit");
+        // Before any shell command chela HAS observed every mutation, so the
+        // epoch-only claim is earned. Exercised through `grep_search` throughout,
+        // for the reason given below the next paragraph.
+        let grep = r#"{"pattern": "fn a", "path": ".", "output_mode": "content"}"#;
+        executor.execute("grep_search", grep).expect("grep");
+        let clean = executor.execute("grep_search", grep).expect("hit");
         assert!(
             clean.contains("No tool call since has modified anything."),
-            "the strong claim is correct before any shell ran: {clean}"
+            "the epoch-only claim is correct before any shell ran: {clean}"
         );
 
         // A shell command can detach a grandchild and redirect its stdio away from
         // the pipes chela reads — `nohup … >log 2>&1 &` returns in milliseconds
         // while the job keeps writing. Measured at 6-11ms against a job that
         // mutates a second later. chela cannot see that, so it must stop saying it.
+        //
+        // Asserted through `grep_search` since chela#137. The property is unchanged
+        // and still worth guarding; what changed is which tool can reach the tier.
+        // A `read_file` hit now requires a matching fingerprint, and that is direct
+        // evidence about the one file, so it earns a STRONGER claim than this —
+        // covered by `m137_an_unchanged_file_earns_the_strong_claim_even_after_a_shell_command`.
+        // No single stat speaks for a glob, so `grep_search` still has only the
+        // epoch, and this is the wording it must keep.
         executor
             .execute("bash", r#"{"command": "true"}"#)
             .expect("bash");
-        executor
-            .execute("read_file", r#"{"path": "big.rs"}"#)
-            .expect("re-read");
+        executor.execute("grep_search", grep).expect("re-run");
         let after = executor
-            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .execute("grep_search", grep)
             .expect("hit after shell");
 
         assert!(
@@ -2300,5 +2323,157 @@ fn m6_a_self_daemonising_shell_command_does_not_produce_a_false_assurance() {
             "FALSE ASSURANCE: the file changed via a detached job this run spawned, \
              and the model was told nothing had modified it: {second}"
         );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// chela#137 — stat-guard for cached `read_file`, end to end through the real
+// executor and the real filesystem.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m137_an_unchanged_file_earns_the_strong_claim_even_after_a_shell_command() {
+    with_workspace("m137-verified", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        // A shell command would normally drop the stub to the hedged wording,
+        // because a detached job can keep writing after bash returns.
+        executor
+            .execute("bash", r#"{"command": "true"}"#)
+            .expect("bash");
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("re-read after the epoch bump");
+
+        let stub = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("cache hit");
+
+        assert!(
+            stub.contains("filesystem reports it unchanged"),
+            "an unchanged stat is direct evidence this file was not written: {stub}"
+        );
+        assert!(
+            !stub.contains("shell command can leave work running"),
+            "the hedge must not survive a verified fingerprint: {stub}"
+        );
+    });
+}
+
+#[test]
+fn m137_a_file_changed_between_reads_is_re_read_not_stubbed() {
+    with_workspace("m137-changed", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+
+        // Written from OUTSIDE the tool surface, which is exactly the case the
+        // epoch cannot see — no edit_file, no bash, so no invalidation fires.
+        // Sleep past mtime granularity so the change is visible to stat at all.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        std::fs::write(workspace.join("big.rs"), "fn changed() {}\n").expect("external write");
+
+        let after = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("read after external write");
+
+        assert!(
+            !after.contains("identical to an earlier"),
+            "a changed file must not be served from cache at all: {after}"
+        );
+        assert!(
+            after.contains("fn changed()"),
+            "must return the NEW content: {}",
+            &after[..after.len().min(200)]
+        );
+    });
+}
+
+#[test]
+fn m137_a_deleted_file_is_a_miss_not_an_assumption_of_unchanged() {
+    with_workspace("m137-deleted", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+
+        std::fs::remove_file(workspace.join("big.rs")).expect("delete");
+
+        // HC-1: the stat now fails. That must be a MISS — the tool runs and
+        // reports the real error — never a stub asserting the file is unchanged.
+        let after = executor.execute("read_file", r#"{"path": "big.rs"}"#);
+
+        assert!(
+            after.is_err(),
+            "a deleted file must surface its error, not a cached stub: {after:?}"
+        );
+    });
+}
+
+#[test]
+fn m137_grep_search_keeps_the_hedge_after_a_shell_command() {
+    with_workspace("m137-grep-hedge", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+        let call = r#"{"pattern": "fn a", "path": ".", "output_mode": "content"}"#;
+
+        executor.execute("grep_search", call).expect("first grep");
+        executor
+            .execute("bash", r#"{"command": "true"}"#)
+            .expect("bash");
+        executor.execute("grep_search", call).expect("re-run");
+
+        let stub = executor.execute("grep_search", call).expect("cache hit");
+
+        // AC4: no single stat speaks for a glob, so the stat-guard must not reach
+        // grep_search. A later "generalise the guard" change has to delete this.
+        assert!(
+            stub.contains("shell command can leave work running"),
+            "grep_search must keep the graded hedge: {stub}"
+        );
+        assert!(
+            !stub.contains("filesystem reports it unchanged"),
+            "the stat-guard must not be extended to a glob: {stub}"
+        );
+    });
+}
+
+#[test]
+fn m137_a_backgrounded_bash_still_disables_the_cache_entirely() {
+    with_workspace("m137-bg-still-off", |workspace| {
+        seed_big(workspace, "big.rs");
+        let mut executor = ChelaToolExecutor::new();
+
+        executor
+            .execute(
+                "bash",
+                r#"{"command": "sleep 0.2; true", "run_in_background": true}"#,
+            )
+            .expect("background bash");
+
+        executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("first read");
+        let second = executor
+            .execute("read_file", r#"{"path": "big.rs"}"#)
+            .expect("second read");
+
+        // AC8. The stat-guard does NOT re-enable the cache here: a detached job
+        // plus a write inside one mtime granularity is exactly what stat cannot
+        // see, and that path already had the stronger answer — stop answering.
+        assert!(
+            !second.contains("identical to an earlier"),
+            "a backgrounded bash must still disable the cache outright: {second}"
+        );
+        assert!(second.contains("fn a() {}"), "must be a real re-read");
     });
 }
