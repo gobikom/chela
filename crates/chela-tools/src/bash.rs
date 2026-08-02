@@ -1504,19 +1504,116 @@ mod tests {
         assert_eq!(output.stdout, "done");
     }
 
+    /// Deadline for the partial-output test, in milliseconds.
+    ///
+    /// Measured, not guessed (chela#111). Time from `execute_bash` entry to the child
+    /// having produced output, 25 samples per row, on an 8-core box. Two independent
+    /// measurement sessions, because the first was taken while the machine was quiet and
+    /// the second while it was not — the ambient rows differ by ~2.8x at the median and
+    /// ~4.2x at p90/max for that reason alone, which is itself the point:
+    ///
+    /// | session | condition | min | p50 | p90 | max |
+    /// |---|---|---|---|---|---|
+    /// | A | low ambient load | 106 | 133 | 157 | 169 |
+    /// | A | 16 spinners on 8 cores | 290 | 387 | 482 | 628 |
+    /// | B | busy ambient load | 307 | 369 | 660 | 717 |
+    /// | B | 16 spinners on 8 cores | 365 | 683 | 935 | 1020 |
+    ///
+    /// The old bound was 400 ms. Session A's loaded MEDIAN was 387 ms — within 13 ms of
+    /// missing the window — and session B's loaded median (683 ms) exceeded it outright,
+    /// as did every p90 and max under load. So this was never a narrow race: loaded, the
+    /// premise failed more often than it held, which is why it surfaced in CI and not on
+    /// a quiet developer machine. Under the same saturation the OLD test failed 3 of 10
+    /// runs.
+    ///
+    /// 5 s is ~5x the worst startup observed across both sessions (1020 ms). The margin is
+    /// sized against a CI runner being worse again — smaller, shared, running other test
+    /// binaries in parallel — because the two sessions' loaded maxima already differ by
+    /// 1.6x (628 -> 1020) from nothing but ambient load, so a single measurement is not a
+    /// bound on anything.
+    ///
+    /// The cost: the command is killed AT the deadline, so this test takes ~5 s of wall
+    /// clock. Measured on the `chela-tools` lib suite at default parallelism, with and
+    /// without this test: **9.0 s vs 7.2 s, so ~1.8 s marginal.**
+    ///
+    /// Not the full 5 s, because other tests keep running alongside it — but not free
+    /// either, and the reason is the cwd lock the test body takes: while it is held, the
+    /// `file_ops` tests that also need a stable cwd cannot run. That is the price of the
+    /// diagnostic being trustworthy, and it is paid here rather than hidden.
+    const PARTIAL_OUTPUT_TIMEOUT_MS: u64 = 5_000;
+
     /// Partial output survives the deadline. Discarding it would be the same silent
     /// truncation the byte cap exists to prevent, on the bound a real command is likelier
     /// to hit.
+    ///
+    /// # Why there is a marker file, and why there is no retry
+    ///
+    /// The deadline is absolute from spawn, while child startup is unbounded — fork, exec
+    /// and shell init are all at the scheduler's mercy. When startup outruns the deadline
+    /// the child never writes, and the test's PREMISE ("output was produced before the
+    /// deadline") is false. That is an environment failure wearing the costume of a
+    /// product failure.
+    ///
+    /// The tempting fix is to retry when `stdout` is empty — premise-conditional, so it
+    /// looks more principled than a blind retry. **It is unsound.** A genuine regression,
+    /// `execute_bash` dropping pre-deadline output, produces the IDENTICAL observable:
+    /// empty stdout with `interrupted: true`. The condition cannot tell "the child never
+    /// ran" from "the bug this test exists to catch has appeared", so a real regression
+    /// would be retried until it passed by luck. That converts a test that can fail for
+    /// the right reason into one that cannot. Do not reintroduce it.
+    ///
+    /// The marker separates them on evidence instead. It is touched BEFORE the write, so
+    /// on failure: absent means the child never ran (environment); present with empty
+    /// stdout means output really was produced and dropped (the regression).
+    ///
+    /// The marker lives in the workspace, NOT in `std::env::temp_dir()`. Under
+    /// `FilesystemIsolationMode::WorkspaceOnly` a child's write to `/tmp` lands in a
+    /// private view the parent cannot see — measured: the command reports success and the
+    /// file does not exist afterwards. A `/tmp` marker would therefore read as absent on
+    /// every failure and confidently misdiagnose every regression as CI load.
     #[test]
     fn a_timeout_returns_the_output_produced_before_it_fired() {
-        let mut request = input("printf 'PARTIAL'; sleep 60");
-        request.timeout = Some(400);
+        // The cwd is process-global and this test depends on it TWICE: once to build the
+        // marker path, and again inside `execute_bash`, which reads it to set the child's
+        // sandbox workspace root. `file_ops`'s `in_workspace` helper moves the cwd for the
+        // duration of its own tests and serialises on this same lock precisely because of
+        // that, and `cargo test` runs the whole lib target in ONE process across several
+        // threads. Without the lock an interleaving would send the child's marker to a
+        // different directory than the one checked here, and the failure would then read
+        // as "the child never ran" when it ran perfectly well — a diagnostic naming the
+        // wrong branch is worse than no diagnostic.
+        let _cwd_guard = crate::test_env_lock();
+
+        // Unique per process, and cleared first: a marker left behind by a crashed run
+        // would make the next failure diagnose itself backwards.
+        let marker_name = format!("chela111-startup-marker-{}", std::process::id());
+        let marker = std::env::current_dir().expect("cwd").join(&marker_name);
+        let _ = std::fs::remove_file(&marker);
+
+        // `;` not `&&` — if `touch` itself fails, `printf` must still run so the real
+        // assertion below still gets its chance to pass.
+        let mut request = input(&format!(
+            "touch './{marker_name}'; printf 'PARTIAL'; sleep 60"
+        ));
+        request.timeout = Some(PARTIAL_OUTPUT_TIMEOUT_MS);
         let output = execute_bash(request).expect("bash command should execute");
+
+        let child_started = marker.exists();
+        let _ = std::fs::remove_file(&marker);
 
         assert!(output.interrupted);
         assert_eq!(
-            output.stdout, "PARTIAL",
-            "output produced before the deadline must be returned, not dropped"
+            output.stdout,
+            "PARTIAL",
+            "output produced before the deadline must be returned, not dropped — {}",
+            if child_started {
+                "the marker EXISTS, so the child ran and reached the write. This is the \
+                 regression this test exists to catch: pre-deadline output was DROPPED."
+            } else {
+                "the marker is ABSENT, so the child never ran inside the deadline. The test's \
+                 premise did not hold; this is scheduler pressure, not a code defect. If it \
+                 recurs, raise PARTIAL_OUTPUT_TIMEOUT_MS — see its measurements (chela#111)."
+            }
         );
         assert_eq!(output.output_truncated, Some(true));
         assert!(output.stderr.contains("exceeded timeout"));

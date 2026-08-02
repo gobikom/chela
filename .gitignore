@@ -15,3 +15,9 @@ __pycache__/
 # deliberately not matched here.
 .prp-output/reviews/.reviewed-head
 .prp-output/reviews/pr-context-*.md
+
+# Test marker for chela#111. Cleanup runs before the assertions, so a normal pass or
+# a normal failure both remove it; it survives only if the process dies before that
+# line — an external kill (CI cancel, OOM, a harness timeout). PID-scoped, so a stale
+# one can never be misread by a later run; ignored so it cannot be swept into a commit.
+chela111-startup-marker-*
