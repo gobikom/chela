@@ -87,6 +87,7 @@ dependencies = [
 name = "chela"
 version = "0.1.0"
 dependencies = [
+ "chela-context",
  "chela-kernel",
  "chela-policy",
  "chela-providers",

@@ -54,11 +54,18 @@ pub const QUARTER_ABOVE_PCT: u8 = 80;
 /// one because output that never identifies itself is harder to act on.
 pub const HEAD_PERCENT: usize = 60;
 
-/// Smallest split worth making: one character each side.
+/// Smallest split worth making — must be large enough that the handover from
+/// head-only to middle-split does not collapse kept content.
 ///
-/// Below this the notice would be the entire result, so [`truncate_output`]
-/// takes the head-only path instead. See its "degenerate budget" branch.
-const MIN_SPLIT_CHARS: usize = 2;
+/// Head-only keeps `max_chars` characters (notice rides on top). Middle-split
+/// keeps `max_chars - notice_len` characters (notice is reserved). At the
+/// boundary, head-only keeps ~`notice_len` more than middle-split would. Setting
+/// this at or above `notice_len` (~140 chars) ensures the middle path keeps at
+/// least as much content as the head-only path did one budget step below.
+///
+/// 200 gives comfortable margin above the notice length and is still far below
+/// the smallest shipped budget (grep_search quartered at 5,000).
+const MIN_SPLIT_CHARS: usize = 200;
 
 /// Notice for a middle cut — the head+tail case.
 ///
@@ -616,6 +623,19 @@ mod tests {
                 "budget {max_chars} produced {len} chars, over the {ceiling}-char allowance"
             );
         }
+    }
+
+    #[test]
+    fn handover_does_not_collapse_kept_content() {
+        const TOTAL: usize = 20_000;
+        let reserve = middle_notice(TOTAL, TOTAL).chars().count();
+        let handover = reserve + MIN_SPLIT_CHARS;
+        let before = TOTAL - truncate_output("x".repeat(TOTAL), handover - 1).truncated_chars;
+        let after = TOTAL - truncate_output("x".repeat(TOTAL), handover).truncated_chars;
+        assert!(
+            after * 2 >= before,
+            "crossing the handover at {handover} collapsed kept content: {before} -> {after}"
+        );
     }
 
     #[test]
