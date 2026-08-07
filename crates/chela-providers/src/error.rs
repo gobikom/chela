@@ -230,6 +230,10 @@ pub const CODE_PROVIDER_AUTH: &str = "provider_auth";
 pub const CODE_CREDENTIAL_UNREADABLE: &str = "credential_unreadable";
 
 /// The provider could not be REACHED. Neither obtain-a-credential nor repair-one: the
+///
+/// NOTE (chela#127): unreachable from `run_one_shot` since M4 — startup resolves from
+/// the environment only and makes no network call, so `Http` and `InvalidBaseUrl`
+/// cannot arise there. Kept because `resolve_saved_oauth_token` still produces them.
 /// operator action is restore connectivity and retry, which no auth code communicates.
 pub const CODE_PROVIDER_UNREACHABLE: &str = "provider_unreachable";
 
