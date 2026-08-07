@@ -330,6 +330,7 @@ fn io_to_string(error: std::io::Error) -> String {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadFileInput {
     path: String,
     offset: Option<usize>,
@@ -337,6 +338,7 @@ struct ReadFileInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EditFileInput {
     path: String,
     old_string: String,
@@ -1128,6 +1130,39 @@ mod tests {
         )
         .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
+    }
+
+    #[test]
+    fn read_file_rejects_unknown_fields() {
+        let error = execute_tool(
+            "read_file",
+            &json!({ "path": "/tmp/x", "bogus": true }),
+            &ToolOutputBudgets::default(),
+        )
+        .expect_err("unknown field must be rejected");
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn edit_file_rejects_unknown_fields() {
+        let error = execute_tool(
+            "edit_file",
+            &json!({ "path": "/tmp/x", "old_string": "a", "new_string": "b", "bogus": 1 }),
+            &ToolOutputBudgets::default(),
+        )
+        .expect_err("unknown field must be rejected");
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn grep_search_rejects_unknown_fields() {
+        let error = execute_tool(
+            "grep_search",
+            &json!({ "pattern": "x", "bogus": 1 }),
+            &ToolOutputBudgets::default(),
+        )
+        .expect_err("unknown field must be rejected");
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]

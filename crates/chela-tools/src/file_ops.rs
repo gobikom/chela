@@ -69,6 +69,7 @@ pub struct EditFileOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct GrepSearchInput {
     pub pattern: String,
     pub path: Option<String>,
