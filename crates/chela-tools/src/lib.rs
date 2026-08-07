@@ -609,12 +609,26 @@ impl AnthropicRuntimeClient {
         loop_config: LoopConfig,
         allowed_tools: BTreeSet<String>,
     ) -> Result<Self, String> {
-        let client = AnthropicClient::from_auth(auth)
-            .with_base_url(read_base_url().map_err(|error| error.to_string())?);
+        let model = model.into();
+        let client = AnthropicClient::from_auth(auth);
+        // agent/ models route to agent_sdk::stream, never touch the HTTP client.
+        // Skip base-URL validation so a stale ANTHROPIC_BASE_URL cannot break
+        // the subscription path (chela#128).
+        let client = if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+            if std::env::var("ANTHROPIC_BASE_URL").is_ok() {
+                eprintln!(
+                    "note: ANTHROPIC_BASE_URL is set but ignored for agent/ models \
+                     (subscription auth scrubs ANTHROPIC_* from the subprocess env)"
+                );
+            }
+            client
+        } else {
+            client.with_base_url(read_base_url().map_err(|error| error.to_string())?)
+        };
         Ok(Self {
             runtime: tokio::runtime::Runtime::new().map_err(|error| error.to_string())?,
             client,
-            model: model.into(),
+            model,
             loop_config,
             allowed_tools,
         })
@@ -993,10 +1007,11 @@ fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
 mod tests {
     use super::{
         chela_tool_specs, convert_messages, execute_tool, tool_specs_for_allowed_tools,
-        ChelaToolExecutor, DONE_TOOL,
+        AnthropicRuntimeClient, ChelaToolExecutor, DONE_TOOL,
     };
     use chela_context::{ContentBlock, ConversationMessage, ToolOutputBudgets, NO_TRUNCATION};
-    use chela_kernel::ToolExecutor;
+    use chela_kernel::{LoopConfig, ToolExecutor};
+    use chela_providers::AuthSource;
     use serde_json::json;
     use std::collections::BTreeSet;
 
@@ -1204,6 +1219,72 @@ mod tests {
         assert_eq!(specs.len(), 2);
         assert!(specs.iter().all(|spec| allowed.contains(spec.name)));
         assert_eq!(tool_specs_for_allowed_tools(None).len(), 5);
+    }
+
+    struct RestoreBaseUrl(Option<String>);
+
+    impl RestoreBaseUrl {
+        fn set(value: &str) -> Self {
+            let prev = std::env::var("ANTHROPIC_BASE_URL").ok();
+            std::env::set_var("ANTHROPIC_BASE_URL", value);
+            Self(prev)
+        }
+    }
+
+    impl Drop for RestoreBaseUrl {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(val) => std::env::set_var("ANTHROPIC_BASE_URL", val),
+                None => std::env::remove_var("ANTHROPIC_BASE_URL"),
+            }
+        }
+    }
+
+    /// chela#128: an invalid ANTHROPIC_BASE_URL must not prevent constructing a
+    /// client for an agent/ model, because that path never touches the HTTP client.
+    #[test]
+    fn with_auth_skips_base_url_validation_for_agent_model() {
+        let _lock = super::test_env_lock();
+        let _env = RestoreBaseUrl::set("not-a-url");
+
+        let result = AnthropicRuntimeClient::with_auth(
+            AuthSource::None,
+            "agent/claude-sonnet-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        );
+
+        assert!(result.is_ok(), "agent/ model should ignore invalid base URL");
+    }
+
+    #[test]
+    fn with_auth_rejects_bad_base_url_for_http_model() {
+        let _lock = super::test_env_lock();
+        let _env = RestoreBaseUrl::set("not-a-url");
+
+        let result = AnthropicRuntimeClient::with_auth(
+            AuthSource::ApiKey(chela_providers::Credential::new("test-key")),
+            "claude-opus-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        );
+
+        assert!(result.is_err(), "HTTP model must reject invalid base URL");
+    }
+
+    #[test]
+    fn with_auth_applies_base_url_for_http_model() {
+        let _lock = super::test_env_lock();
+        let _env = RestoreBaseUrl::set("https://proxy.example.com");
+
+        let result = AnthropicRuntimeClient::with_auth(
+            AuthSource::ApiKey(chela_providers::Credential::new("test-key")),
+            "claude-opus-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        );
+
+        assert!(result.is_ok(), "valid base URL should succeed for HTTP model");
     }
 
     #[test]
