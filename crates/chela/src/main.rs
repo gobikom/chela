@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::process::ExitCode as ProcessExitCode;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
@@ -232,6 +234,7 @@ fn run_login_command() -> Result<(), ExitCode> {
 /// than reconstructed from the summary afterwards.
 struct StreamObserver {
     emitter: StreamEmitter,
+    context_gauge: Arc<AtomicU8>,
 }
 
 impl TurnObserver for StreamObserver {
@@ -267,6 +270,12 @@ impl TurnObserver for StreamObserver {
             policy_id: policy_id.to_string(),
             reason: reason.to_string(),
         });
+    }
+    fn on_context_usage(&mut self, pct: u8) {
+        self.context_gauge.store(pct.max(1), Ordering::Relaxed);
+    }
+    fn on_compact(&mut self, before: usize, after: usize) {
+        eprintln!("[compact-event] before={before} after={after}");
     }
 }
 
@@ -422,15 +431,15 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         system_prompt,
     )
     .with_policy_context(policy_context)
-    .with_max_iterations(config.loop_config().max_iterations)
-    .with_observer(Box::new(StreamObserver {
+    .with_max_iterations(config.loop_config().max_iterations);
+    let context_gauge = Arc::new(AtomicU8::new(0));
+    runtime = runtime.with_observer(Box::new(StreamObserver {
         emitter: emitter.clone(),
+        context_gauge: context_gauge.clone(),
     }));
 
-    // Heartbeats run for the whole turn, which is where the provider call blocks and where
-    // a stall would otherwise be invisible to the bench stall detector.
     let outcome = {
-        let _heartbeat = emitter.start_heartbeat(None);
+        let _heartbeat = emitter.start_heartbeat(context_gauge);
         runtime.run_turn(options.prompt)
     };
 
@@ -465,7 +474,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
 /// Maps a failed turn onto its exit code and `error.code` (see the module doc for the L1/L2 split).
 fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode, &'static str) {
-    if let Some(_) = error.policy_id() {
+    if error.policy_id().is_some() {
         (ExitCode::PolicyBlock, "policy_capability_denied")
     } else if error.is_auth_failure() {
         (ExitCode::ProviderAuth, "provider_auth")

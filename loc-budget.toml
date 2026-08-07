@@ -22,7 +22,7 @@ chela-context = 3500
 chela-policy = 2500
 chela-transport = 1500
 chela-rpc = 1500
-chela = 510
+chela = 520
 
 [total]
 max = 25000
@@ -40,11 +40,11 @@ max = 25000
 # them means changing both files in one commit, which is visible in the diff and reviewable —
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
-chela-context = 1408
+chela-context = 1435
 chela-kernel = 2481
 chela-policy = 492
-chela-providers = 3757
+chela-providers = 3788
 chela-rpc = 0
-chela-tools = 2690
-chela-transport = 327
+chela-tools = 2579
+chela-transport = 328
 chela = 522

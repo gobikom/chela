@@ -310,6 +310,8 @@ pub trait TurnObserver {
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
+    fn on_context_usage(&mut self, _pct: u8) {}
+    fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
 }
 
 /// Observer that discards everything, for callers that do not stream.
@@ -507,6 +509,7 @@ where
         //
         // The asymmetry decides it: a needless flush costs one repeated read, a
         // missed flush costs correctness.
+        self.observer.on_compact(result.tokens_before, result.tokens_after);
         self.tool_executor.invalidate_tool_cache();
         stop
     }
@@ -545,6 +548,8 @@ where
             let (assistant_message, usage, cost_tail) = build_assistant_message(events)?;
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                self.observer.on_context_usage(self.usage_tracker.context_usage_pct() as u8);
             }
             if let Some(tail) = cost_tail {
                 self.usage_tracker.record_side_call(tail);

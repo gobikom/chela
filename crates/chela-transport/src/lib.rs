@@ -12,7 +12,7 @@
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -220,14 +220,12 @@ impl StreamEmitter {
     /// Held across the provider call, which is where a turn spends most of its wall clock
     /// and where a stall would otherwise be invisible.
     #[must_use]
-    pub fn start_heartbeat(&self, context_pct: Option<u8>) -> HeartbeatGuard {
+    pub fn start_heartbeat(&self, gauge: Arc<AtomicU8>) -> HeartbeatGuard {
         let emitter = self.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
 
         let handle = thread::spawn(move || {
-            // Poll the stop flag rather than sleeping the full interval, so dropping the
-            // guard does not block for up to 30s waiting for a sleep to finish.
             let tick = Duration::from_millis(100);
             let mut waited = Duration::ZERO;
             while !thread_stop.load(Ordering::Relaxed) {
@@ -235,6 +233,8 @@ impl StreamEmitter {
                 waited += tick;
                 if waited >= HEARTBEAT_INTERVAL {
                     waited = Duration::ZERO;
+                    let raw = gauge.load(Ordering::Relaxed);
+                    let context_pct = if raw == 0 { None } else { Some(raw) };
                     emitter.emit_lossy(&Event::Heartbeat {
                         ts: unix_now(),
                         context_pct,
@@ -288,6 +288,7 @@ pub fn unix_now() -> u64 {
 mod tests {
     use super::{Event, ExitCode, StreamEmitter, HEARTBEAT_INTERVAL};
     use std::io::Write;
+    use std::sync::atomic::AtomicU8;
     use std::sync::{Arc, Mutex};
 
     /// Sink that records what was written, so tests assert on the wire bytes.
@@ -598,7 +599,7 @@ mod tests {
         let (emitter, recorder) = emitter();
         let started = std::time::Instant::now();
         {
-            let _guard = emitter.start_heartbeat(None);
+            let _guard = emitter.start_heartbeat(Arc::new(AtomicU8::new(0)));
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let elapsed = started.elapsed();

@@ -707,6 +707,7 @@ pub(crate) fn sandbox_status_for_test(
     sandbox_status_for_input(&input, std::path::Path::new("/workspace"))
 }
 
+#[allow(dead_code)]
 fn prepare_command(
     command: &str,
     cwd: &std::path::Path,
