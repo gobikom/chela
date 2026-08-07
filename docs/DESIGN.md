@@ -252,7 +252,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     boolean set, exactly as chela#35 left it.
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
   3 = credential could not be resolved at startup, 4 = context exhausted after compaction,
-  10 = internal error. Documented in the ARI spec file, versioned.
+  10 = internal error.
   - Two of these are narrower than this list once read as a promise, and are stated as they
     are rather than as they were planned. **3** has two producers: a credential that could
     not be resolved before the run started, and a failed `chela login`. An auth failure that lands

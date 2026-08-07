@@ -16,7 +16,14 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 | Smoke (B1/B2, real claude-code, sandboxed) | ✅ both passed |
 | Benchmark suite (15 source-pinned tasks + spoof library) | ✅ complete (#9-#12) |
 | Baseline campaign (135 runs, 3 arms, 0 stalls) | ✅ complete — [results](bench/results/2026-07-25/REPORT.md) |
-| v0 kernel (Plan B) | ⏳ next — targets: v0 ≥60%, v1 ≥73.3% (thclaws bar), parity 80.0% |
+| M0 — Token Accounting Substrate | ✅ shipped (#105) |
+| M1a — Policy Engine Substrate | ✅ shipped (#110) |
+| M1b — Headless Policy Enforcement | ✅ shipped (#113) |
+| M2 — Exit Codes (done + exit 1) | ✅ shipped (#115) |
+| M3 — Context Compaction + exit 4 | ✅ shipped (#119) |
+| M4 — Provider Selection (env-only) | ✅ shipped (#124) |
+| M5 — Per-tool Output Truncation | ✅ shipped (#130) |
+| M6 — Tool-result Cache | ✅ shipped (#135) |
 
 ## Layout
 
