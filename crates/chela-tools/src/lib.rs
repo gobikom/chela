@@ -1003,6 +1003,17 @@ fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
     events
 }
 
+/// Serialises tests that mutate process-wide environment variables — the `bash`
+/// hardening tests set credential vars to sentinels. Copied from claw-code
+/// `runtime/lib.rs`.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1307,15 +1318,5 @@ mod tests {
         // The API has no `tool` role: results ride back as user content.
         assert_eq!(converted[2].role, "user");
     }
-}
 
-/// Serialises tests that mutate process-wide environment variables — the `bash`
-/// hardening tests set credential vars to sentinels. Copied from claw-code
-/// `runtime/lib.rs`.
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

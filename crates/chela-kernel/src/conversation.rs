@@ -216,10 +216,9 @@ pub fn done_reported_success(success: Option<bool>) -> bool {
 /// every time the format changed.
 fn reported_success_field(input: &str) -> Option<bool> {
     let input = serde_json::from_str::<serde_json::Value>(input).ok()?;
-    match input.get("success") {
-        None => None,
-        Some(value) => Some(value.as_bool().unwrap_or(false)),
-    }
+    input
+        .get("success")
+        .map(|value| value.as_bool().unwrap_or(false))
 }
 
 /// Why the loop stopped.

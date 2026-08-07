@@ -114,13 +114,14 @@ impl SystemPromptBuilder {
 
     #[must_use]
     pub fn build(&self) -> Vec<String> {
-        let mut sections = Vec::new();
-        sections.push(get_simple_intro_section());
-        sections.push(get_simple_system_section());
-        sections.push(get_simple_doing_tasks_section());
-        sections.push(get_actions_section());
-        sections.push(SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string());
-        sections.push(self.environment_section());
+        let mut sections = vec![
+            get_simple_intro_section(),
+            get_simple_system_section(),
+            get_simple_doing_tasks_section(),
+            get_actions_section(),
+            SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            self.environment_section(),
+        ];
         if let Some(project_context) = &self.project_context {
             sections.push(render_project_context(project_context));
             if !project_context.instruction_files.is_empty() {

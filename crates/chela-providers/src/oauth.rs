@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -870,7 +870,7 @@ fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
 
 /// A temp path unique to this process, so two chela instances sharing a `$CHELA_HOME`
 /// cannot collide on `create_new` and clobber each other's write.
-fn temp_credentials_path(path: &PathBuf) -> io::Result<PathBuf> {
+fn temp_credentials_path(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| {

@@ -10,7 +10,7 @@
 //! → environment variables.
 
 use std::fmt::{Display, Formatter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -143,9 +143,9 @@ impl ChelaConfig {
         Ok(config)
     }
 
-    fn apply_file(&mut self, value: &Value, path: &PathBuf) -> Result<(), ConfigError> {
+    fn apply_file(&mut self, value: &Value, path: &Path) -> Result<(), ConfigError> {
         let object = value.as_object().ok_or_else(|| ConfigError::Parse {
-            path: path.clone(),
+            path: path.to_path_buf(),
             message: "config root must be a JSON object".to_string(),
         })?;
 

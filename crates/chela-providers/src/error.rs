@@ -222,42 +222,6 @@ impl From<VarError> for ApiError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ApiError, EnvVarProblem};
-    use std::env::VarError;
-    use std::ffi::OsString;
-
-    #[test]
-    fn non_unicode_env_value_is_never_echoed() {
-        // Regression for PR #20 review R2-L1: VarError::NotUnicode carries the raw value
-        // and both its Display and Debug print it, so a token with non-UTF-8 bytes leaked
-        // through the error path.
-        const SECRET: &str = "sk-ant-SUPERSECRET-do-not-print";
-        let error = ApiError::from(VarError::NotUnicode(OsString::from(SECRET)));
-
-        let displayed = error.to_string();
-        let debugged = format!("{error:?}");
-
-        assert!(
-            !displayed.contains(SECRET),
-            "leaked via Display: {displayed}"
-        );
-        assert!(!debugged.contains(SECRET), "leaked via Debug: {debugged}");
-        assert!(displayed.contains("value withheld"), "{displayed}");
-        assert!(matches!(
-            error,
-            ApiError::InvalidApiKeyEnv(EnvVarProblem::NotUnicode)
-        ));
-    }
-
-    #[test]
-    fn missing_env_var_still_reports_usefully() {
-        let error = ApiError::from(VarError::NotPresent);
-        assert!(error.to_string().contains("not set"), "{error}");
-    }
-}
-
 /// Machine-readable `code` for an auth failure that needs a credential obtained.
 pub const CODE_PROVIDER_AUTH: &str = "provider_auth";
 
@@ -367,5 +331,41 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
             format!("could not reach the provider: {error} — check connectivity and retry"),
         ),
         other => (CODE_PROVIDER_AUTH, format!("provider auth failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiError, EnvVarProblem};
+    use std::env::VarError;
+    use std::ffi::OsString;
+
+    #[test]
+    fn non_unicode_env_value_is_never_echoed() {
+        // Regression for PR #20 review R2-L1: VarError::NotUnicode carries the raw value
+        // and both its Display and Debug print it, so a token with non-UTF-8 bytes leaked
+        // through the error path.
+        const SECRET: &str = "sk-ant-SUPERSECRET-do-not-print";
+        let error = ApiError::from(VarError::NotUnicode(OsString::from(SECRET)));
+
+        let displayed = error.to_string();
+        let debugged = format!("{error:?}");
+
+        assert!(
+            !displayed.contains(SECRET),
+            "leaked via Display: {displayed}"
+        );
+        assert!(!debugged.contains(SECRET), "leaked via Debug: {debugged}");
+        assert!(displayed.contains("value withheld"), "{displayed}");
+        assert!(matches!(
+            error,
+            ApiError::InvalidApiKeyEnv(EnvVarProblem::NotUnicode)
+        ));
+    }
+
+    #[test]
+    fn missing_env_var_still_reports_usefully() {
+        let error = ApiError::from(VarError::NotPresent);
+        assert!(error.to_string().contains("not set"), "{error}");
     }
 }

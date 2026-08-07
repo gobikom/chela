@@ -77,6 +77,8 @@ jobs:
       # back within weeks (chela#30).
       - name: cargo fmt
         run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo check
         run: cargo check --workspace --all-targets
       - name: cargo test
