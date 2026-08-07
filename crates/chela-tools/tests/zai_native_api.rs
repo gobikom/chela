@@ -101,7 +101,7 @@ fn a_live_zai_turn_streams_text_and_reports_usage() {
         })
         .collect();
     let usage = events.events.iter().find_map(|event| match event {
-        AssistantEvent::Usage(usage) => Some(usage.clone()),
+        AssistantEvent::Usage(usage) => Some(usage),
         _ => None,
     });
 

@@ -3659,3 +3659,13 @@ were spawned tracked-nowhere with no timeout, no output cap, and no reap — the
 Supersedes the chela#78 PATCHES entry above: that was Option 1 (say so in the spec); this
 is Option 4 (remove it). The tests from #78 are replaced with rejection tests that verify
 the feature is actually blocked.
+
+## chela#107 + chela#121 — types.rs diverges from upstream (2026-08-08)
+
+`crates/chela-providers/src/types.rs` was byte-identical to upstream (COPY) until the
+issue sweep. Two changes make it MODIFIED:
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-08 | crates/chela-providers/src/types.rs | `total_tokens()` uses `saturating_add` instead of raw `+` | chela#107: prevents u32 overflow on large token counts. Upstream has the overflow class. |
+| 2026-08-08 | crates/chela-providers/src/types.rs | `CostTail` variant added to `StreamEvent` enum | chela#121: carries subprocess cost data through the event stream for agent-sdk accounting. |

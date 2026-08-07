@@ -914,13 +914,9 @@ mod tests {
         let mtime = 1_000_000_000_000u128;
         let fp = FileFingerprint::new(mtime, 100, 1);
         let stored = ContentWitness::Fingerprint(fp);
-        let close_lookup = ContentWitness::Fingerprint(
-            fp.with_read_time(mtime + 500_000_000),
-        );
+        let close_lookup = ContentWitness::Fingerprint(fp.with_read_time(mtime + 500_000_000));
         assert_eq!(stored.hit_kind(close_lookup), HitKind::Graded);
-        let distant_lookup = ContentWitness::Fingerprint(
-            fp.with_read_time(mtime + 2_000_000_000),
-        );
+        let distant_lookup = ContentWitness::Fingerprint(fp.with_read_time(mtime + 2_000_000_000));
         assert_eq!(stored.hit_kind(distant_lookup), HitKind::Verified);
     }
 }

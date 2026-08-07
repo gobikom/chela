@@ -515,7 +515,8 @@ where
         //
         // The asymmetry decides it: a needless flush costs one repeated read, a
         // missed flush costs correctness.
-        self.observer.on_compact(result.tokens_before, result.tokens_after);
+        self.observer
+            .on_compact(result.tokens_before, result.tokens_after);
         self.tool_executor.invalidate_tool_cache();
         stop
     }
@@ -555,7 +556,8 @@ where
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                self.observer.on_context_usage(self.usage_tracker.context_usage_pct() as u8);
+                self.observer
+                    .on_context_usage(self.usage_tracker.context_usage_pct() as u8);
             }
             if let Some(tail) = cost_tail {
                 self.usage_tracker.record_side_call(tail);
@@ -847,8 +849,8 @@ impl ToolExecutor for StaticToolExecutor {
 mod tests {
     use super::{
         done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
-        ConversationRuntime, RuntimeError, StreamOutcome, StaticToolExecutor, ToolError, ToolExecutor, TurnEnd,
-        DONE_TOOL,
+        ConversationRuntime, RuntimeError, StaticToolExecutor, StreamOutcome, ToolError,
+        ToolExecutor, TurnEnd, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -860,7 +862,10 @@ mod tests {
     use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
 
     fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
-        StreamOutcome { events, provider_finished: true }
+        StreamOutcome {
+            events,
+            provider_finished: true,
+        }
     }
     use std::path::PathBuf;
 
@@ -892,7 +897,6 @@ mod tests {
                         }),
                         AssistantEvent::MessageStop,
                     ]))
-
                 }
                 2 => {
                     let last_message = request
@@ -910,7 +914,6 @@ mod tests {
                         }),
                         AssistantEvent::MessageStop,
                     ]))
-
                 }
                 _ => Err(RuntimeError::new("unexpected extra API call")),
             }
@@ -924,7 +927,6 @@ mod tests {
                 AssistantEvent::TextDelta("done".to_string()),
                 AssistantEvent::MessageStop,
             ]))
-
         }
     }
 
@@ -1010,10 +1012,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for ToolThenText {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1024,13 +1023,11 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 Ok(finished(vec![
                     AssistantEvent::TextDelta("recovered".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1078,10 +1075,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for ToolThenText {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1092,13 +1086,11 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 Ok(finished(vec![
                     AssistantEvent::TextDelta("recovered".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1130,10 +1122,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for GarbageInput {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1144,7 +1133,6 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 // The denial is never terminal on its own — the loop asks again, and a
                 // client script that never stops offering the same call would hang this
@@ -1153,7 +1141,6 @@ mod tests {
                     AssistantEvent::TextDelta("giving up".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1190,10 +1177,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for NonObjectInput {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1204,13 +1188,11 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 Ok(finished(vec![
                     AssistantEvent::TextDelta("giving up".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1255,10 +1237,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for OneToolUse {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1269,7 +1248,6 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 // A denial is not terminal — the loop asks again. Without this arm the
                 // scripted client would offer the same call forever.
@@ -1277,7 +1255,6 @@ mod tests {
                     AssistantEvent::TextDelta("giving up".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1342,10 +1319,7 @@ mod tests {
 
         struct OneToolUse;
         impl ApiClient for OneToolUse {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 // The proof that the loop does not ask for a second turn is structural, not
                 // behavioural: `DenyTerminalPolicy` denies this very call, and `run_turn`
                 // returns `Err` from inside the SAME iteration, before it would ever loop
@@ -1359,7 +1333,6 @@ mod tests {
                     },
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1432,10 +1405,7 @@ mod tests {
 
         struct BatchOnce;
         impl ApiClient for BatchOnce {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
@@ -1449,7 +1419,6 @@ mod tests {
                     },
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1511,10 +1480,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for TwoToolsOnce {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1530,13 +1496,11 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 Ok(finished(vec![
                     AssistantEvent::TextDelta("done".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1580,10 +1544,7 @@ mod tests {
             calls: usize,
         }
         impl ApiClient for WorkThenText {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
                     return Ok(finished(vec![
@@ -1594,13 +1555,11 @@ mod tests {
                         },
                         AssistantEvent::MessageStop,
                     ]));
-
                 }
                 Ok(finished(vec![
                     AssistantEvent::TextDelta("done".to_string()),
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -1728,13 +1687,11 @@ mod tests {
                     },
                     AssistantEvent::MessageStop,
                 ]));
-
             }
             Ok(finished(vec![
                 AssistantEvent::TextDelta("done".to_string()),
                 AssistantEvent::MessageStop,
             ]))
-
         }
     }
 
@@ -1757,13 +1714,11 @@ mod tests {
                     },
                     AssistantEvent::MessageStop,
                 ]));
-
             }
             Ok(finished(vec![
                 AssistantEvent::TextDelta("still going".to_string()),
                 AssistantEvent::MessageStop,
             ]))
-
         }
     }
 
@@ -1922,7 +1877,6 @@ mod tests {
                 AssistantEvent::TextDelta("still going".to_string()),
                 AssistantEvent::MessageStop,
             ]))
-
         }
     }
 
@@ -2087,7 +2041,6 @@ mod tests {
                     }),
                     AssistantEvent::MessageStop,
                 ]));
-
             }
             self.turns += 1;
             if self.turns > 1 {
@@ -2095,7 +2048,6 @@ mod tests {
                     AssistantEvent::TextDelta("nothing more to do".to_string()),
                     AssistantEvent::MessageStop,
                 ]));
-
             }
             Ok(finished(vec![
                 AssistantEvent::ToolUse {
@@ -2106,7 +2058,6 @@ mod tests {
                 AssistantEvent::Usage(self.turn_usage),
                 AssistantEvent::MessageStop,
             ]))
-
         }
     }
 
@@ -2311,10 +2262,7 @@ mod tests {
     fn enforces_the_iteration_ceiling() {
         struct AlwaysToolUse;
         impl ApiClient for AlwaysToolUse {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
@@ -2323,7 +2271,6 @@ mod tests {
                     },
                     AssistantEvent::MessageStop,
                 ]))
-
             }
         }
 
@@ -2346,12 +2293,10 @@ mod tests {
     fn rejects_a_stream_that_never_stops() {
         struct NoStop;
         impl ApiClient for NoStop {
-            fn stream(
-                &mut self,
-                _request: ApiRequest,
-            ) -> Result<StreamOutcome, RuntimeError> {
-                Ok(finished(vec![AssistantEvent::TextDelta("partial".to_string())]))
-
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![AssistantEvent::TextDelta(
+                    "partial".to_string(),
+                )]))
             }
         }
 

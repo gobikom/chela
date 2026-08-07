@@ -388,7 +388,7 @@ clean_output=$(scripts/vendor-audit.sh)
 if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then
   scripts/vendor-blobs-digest.sh "$PINNED"
 fi
-if ! grep -q "copy:.*3/3 COPY rows verified" <<<"$clean_output"; then
+if ! grep -q "copy:.*2/2 COPY rows verified" <<<"$clean_output"; then
   echo "SELF-TEST FAIL: clean tree did not report the COPY check's positive result, got:"
   printf '%s\n' "$clean_output"; exit 1
 fi

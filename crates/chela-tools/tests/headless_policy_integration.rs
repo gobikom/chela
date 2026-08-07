@@ -76,20 +76,26 @@ struct OneShotToolCall {
 impl ApiClient for OneShotToolCall {
     fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.asked {
-            return Ok(StreamOutcome { events: vec![
-                AssistantEvent::TextDelta("stop".to_string()),
-                AssistantEvent::MessageStop,
-            ], provider_finished: true });
+            return Ok(StreamOutcome {
+                events: vec![
+                    AssistantEvent::TextDelta("stop".to_string()),
+                    AssistantEvent::MessageStop,
+                ],
+                provider_finished: true,
+            });
         }
         self.asked = true;
-        Ok(StreamOutcome { events: vec![
-            AssistantEvent::ToolUse {
-                id: "tool-1".to_string(),
-                name: self.tool_name.to_string(),
-                input: self.input.clone(),
-            },
-            AssistantEvent::MessageStop,
-        ], provider_finished: true })
+        Ok(StreamOutcome {
+            events: vec![
+                AssistantEvent::ToolUse {
+                    id: "tool-1".to_string(),
+                    name: self.tool_name.to_string(),
+                    input: self.input.clone(),
+                },
+                AssistantEvent::MessageStop,
+            ],
+            provider_finished: true,
+        })
     }
 }
 

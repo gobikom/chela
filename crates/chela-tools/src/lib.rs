@@ -699,11 +699,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 .map_err(to_runtime_error)?;
             let mut stream_events = Vec::new();
 
-            while let Some(event) = stream
-                .next_event()
-                .await
-                .map_err(to_runtime_error)?
-            {
+            while let Some(event) = stream.next_event().await.map_err(to_runtime_error)? {
                 stream_events.push(event);
             }
 
@@ -726,7 +722,10 @@ impl ApiClient for AnthropicRuntimeClient {
                 assistant_events_from_stream(stream_events);
 
             if provider_finished_the_stream {
-                return Ok(StreamOutcome { events, provider_finished: true });
+                return Ok(StreamOutcome {
+                    events,
+                    provider_finished: true,
+                });
             }
 
             let response = self
@@ -737,7 +736,10 @@ impl ApiClient for AnthropicRuntimeClient {
                 })
                 .await
                 .map_err(&to_runtime_error)?;
-            Ok(StreamOutcome { events: response_to_events(response), provider_finished: true })
+            Ok(StreamOutcome {
+                events: response_to_events(response),
+                provider_finished: true,
+            })
         })
     }
 }
@@ -1282,7 +1284,10 @@ mod tests {
             BTreeSet::new(),
         );
 
-        assert!(result.is_ok(), "agent/ model should ignore invalid base URL");
+        assert!(
+            result.is_ok(),
+            "agent/ model should ignore invalid base URL"
+        );
     }
 
     #[test]
@@ -1312,7 +1317,10 @@ mod tests {
             BTreeSet::new(),
         );
 
-        assert!(result.is_ok(), "valid base URL should succeed for HTTP model");
+        assert!(
+            result.is_ok(),
+            "valid base URL should succeed for HTTP model"
+        );
     }
 
     #[test]
@@ -1335,5 +1343,4 @@ mod tests {
         // The API has no `tool` role: results ride back as user content.
         assert_eq!(converted[2].role, "user");
     }
-
 }

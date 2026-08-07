@@ -40,11 +40,11 @@ max = 25000
 # them means changing both files in one commit, which is visible in the diff and reviewable —
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
-chela-context = 1435
-chela-kernel = 2487
+chela-context = 1431
+chela-kernel = 2462
 chela-policy = 492
-chela-providers = 3808
+chela-providers = 3812
 chela-rpc = 0
-chela-tools = 2582
+chela-tools = 2588
 chela-transport = 328
-chela = 538
+chela = 541

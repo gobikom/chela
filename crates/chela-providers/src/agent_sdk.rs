@@ -340,10 +340,7 @@ pub async fn stream(
             // so the auth flag reflects all lines. Same pattern as Phase 4 EOF.
             let _ = child.wait().await;
             if let Some(task) = stderr_task.take() {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    task,
-                ).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
             }
             let msg = "agent_sdk: claude exited before initialize response";
             return Err(if stderr_had_auth.load(Ordering::Acquire) {
@@ -423,10 +420,7 @@ pub async fn stream(
             // is closed (process exited), so the drain loop terminates promptly.
             // Mirrors HeartbeatGuard's join-before-read pattern (chela-transport).
             if let Some(task) = stderr_task.take() {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    task,
-                ).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
             }
             if !status.success() {
                 let msg = format!(
@@ -751,8 +745,12 @@ mod tests {
             cache_read_input_tokens: 38686,
         };
         let tail = TokenUsage {
-            input_tokens: cumulative.input_tokens.saturating_sub(last_turn.input_tokens),
-            output_tokens: cumulative.output_tokens.saturating_sub(last_turn.output_tokens),
+            input_tokens: cumulative
+                .input_tokens
+                .saturating_sub(last_turn.input_tokens),
+            output_tokens: cumulative
+                .output_tokens
+                .saturating_sub(last_turn.output_tokens),
             cache_creation_input_tokens: cumulative
                 .cache_creation_input_tokens
                 .saturating_sub(last_turn.cache_creation_input_tokens),

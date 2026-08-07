@@ -469,7 +469,10 @@ impl ApiClient for ScriptedProvider {
         );
 
         let (events, provider_finished) = assistant_events_from_stream(stream_events);
-        Ok(StreamOutcome { events, provider_finished })
+        Ok(StreamOutcome {
+            events,
+            provider_finished,
+        })
     }
 }
 
@@ -2128,10 +2131,7 @@ fn m6_backgrounded_bash_is_rejected() {
     with_workspace("m6-bg-bash", |_workspace| {
         let mut executor = ChelaToolExecutor::new();
         let error = executor
-            .execute(
-                "bash",
-                r#"{"command":"true","run_in_background":true}"#,
-            )
+            .execute("bash", r#"{"command":"true","run_in_background":true}"#)
             .expect_err("run_in_background must be rejected (chela#97)");
         assert!(error.to_string().contains("not supported"), "{error}");
     });
@@ -2424,10 +2424,7 @@ fn m137_backgrounded_bash_is_rejected() {
     with_workspace("m137-bg-still-off", |_workspace| {
         let mut executor = ChelaToolExecutor::new();
         let error = executor
-            .execute(
-                "bash",
-                r#"{"command": "true", "run_in_background": true}"#,
-            )
+            .execute("bash", r#"{"command": "true", "run_in_background": true}"#)
             .expect_err("run_in_background must be rejected (chela#97)");
         assert!(error.to_string().contains("not supported"), "{error}");
     });

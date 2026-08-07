@@ -17,11 +17,11 @@ use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+use chela_context::pricing_for_model;
 use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
 };
 use chela_policy::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyEngine};
-use chela_context::pricing_for_model;
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::{Event, ExitCode, StreamEmitter};
@@ -447,8 +447,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         Ok(summary) => {
             // Omit cost_usd when pricing is unknown rather than emitting a wrong
             // number at default Sonnet rates (chela#126). Token counts are unaffected.
-            let cost = pricing_for_model(&model_for_pricing)
-                .map(|p| summary.usage.estimate_cost_usd_with_pricing(p).total_cost_usd());
+            let cost = pricing_for_model(&model_for_pricing).map(|p| {
+                summary
+                    .usage
+                    .estimate_cost_usd_with_pricing(p)
+                    .total_cost_usd()
+            });
             let stop_reason = stop_reason_for(&summary);
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
@@ -626,7 +630,10 @@ mod tests {
         let _guard_key = EnvVarGuard::set_str("ANTHROPIC_API_KEY", "sk-test");
         let _guard_home = EnvVarGuard::set("CHELA_HOME", std::path::Path::new("/nonexistent"));
         let (_, has) = measure_credentials();
-        assert!(has, "ANTHROPIC_API_KEY in env must be detected as credentials");
+        assert!(
+            has,
+            "ANTHROPIC_API_KEY in env must be detected as credentials"
+        );
     }
 
     /// Serialises tests that mutate `CHELA_HOME`, which credential auto-detect reads.

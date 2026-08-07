@@ -13,7 +13,7 @@
 
 use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
 
-use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, StreamOutcome};
+use crate::conversation::{ApiClient, ApiRequest, AssistantEvent};
 
 /// Policy knobs for compaction. Note what is NOT here: a token threshold.
 /// Whether to compact is [`chela_context::TokenBudget::should_compact`]'s answer.
@@ -588,7 +588,10 @@ mod tests {
 
         fn events(events: Vec<AssistantEvent>) -> Self {
             Self {
-                response: Ok(StreamOutcome { events, provider_finished: true }),
+                response: Ok(StreamOutcome {
+                    events,
+                    provider_finished: true,
+                }),
                 seen: Vec::new(),
             }
         }
