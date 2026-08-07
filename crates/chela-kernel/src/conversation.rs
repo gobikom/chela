@@ -31,6 +31,9 @@ pub enum AssistantEvent {
         input: String,
     },
     Usage(TokenUsage),
+    /// Tokens spent in earlier subprocess turns that `Usage` does not cover.
+    /// Folded into cumulative cost via `record_side_call`, not into occupancy.
+    CostTail(TokenUsage),
     MessageStop,
 }
 
@@ -539,9 +542,12 @@ where
                 messages: self.session.messages.clone(),
             };
             let events = self.api_client.stream(request)?;
-            let (assistant_message, usage) = build_assistant_message(events)?;
+            let (assistant_message, usage, cost_tail) = build_assistant_message(events)?;
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
+            }
+            if let Some(tail) = cost_tail {
+                self.usage_tracker.record_side_call(tail);
             }
             let pending_tool_uses = assistant_message
                 .blocks
@@ -746,11 +752,12 @@ fn evaluate_policy(
 
 fn build_assistant_message(
     events: Vec<AssistantEvent>,
-) -> Result<(ConversationMessage, Option<TokenUsage>), RuntimeError> {
+) -> Result<(ConversationMessage, Option<TokenUsage>, Option<TokenUsage>), RuntimeError> {
     let mut text = String::new();
     let mut blocks = Vec::new();
     let mut finished = false;
     let mut usage = None;
+    let mut cost_tail = None;
 
     for event in events {
         match event {
@@ -760,6 +767,7 @@ fn build_assistant_message(
                 blocks.push(ContentBlock::ToolUse { id, name, input });
             }
             AssistantEvent::Usage(value) => usage = Some(value),
+            AssistantEvent::CostTail(value) => cost_tail = Some(value),
             AssistantEvent::MessageStop => {
                 finished = true;
             }
@@ -780,6 +788,7 @@ fn build_assistant_message(
     Ok((
         ConversationMessage::assistant_with_usage(blocks, usage),
         usage,
+        cost_tail,
     ))
 }
 

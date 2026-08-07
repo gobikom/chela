@@ -446,6 +446,7 @@ fn summarise<C: ApiClient>(
         match event {
             AssistantEvent::TextDelta(delta) => text.push_str(&delta),
             AssistantEvent::Usage(value) => usage = Some(value),
+            AssistantEvent::CostTail(_) => {}
             // TEXT ONLY, and a tool call is a real possibility rather than a
             // hypothetical: the shipped HTTP client attaches the full tool spec list and
             // `tool_choice: Auto` to EVERY request, this one included. chela never

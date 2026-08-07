@@ -443,33 +443,37 @@ pub async fn stream(
                 }
             }
             "result" => {
-                // The run's own total is the fallback, NOT the preference — it is
-                // cumulative (see `usage_from_json`). Used only when no `assistant`
-                // event carried usage, where an inflated figure still beats none.
-                //
-                // When NEITHER is readable, emit no `Usage` event at all rather than a
-                // zeroed one. A zero here is recorded as occupancy and silences
-                // compaction for the rest of the run; emitting nothing leaves the last
-                // real measurement standing. The EOF path below already had this shape.
-                let fallback = latest_turn_usage.take().or_else(|| {
-                    let cumulative = v.pointer("/usage").and_then(usage_from_json);
-                    if cumulative.is_some() {
-                        // Named, because this figure has a documented pathology: it is the
-                        // whole run's total, so as occupancy it over-reads and fires
-                        // compaction early. Better than nothing, worse than a turn.
-                        eprintln!(
-                            "[agent_sdk] warning: no assistant event carried usage — falling \
-                             back to the run's CUMULATIVE total as occupancy, which over-reads"
-                        );
+                let result_cumulative = v.pointer("/usage").and_then(usage_from_json);
+                let last_turn = latest_turn_usage.take();
+
+                if let Some(turn) = last_turn {
+                    events.push(AssistantEvent::Usage(turn));
+                    if let Some(cum) = result_cumulative {
+                        let tail = TokenUsage {
+                            input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
+                            output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
+                            cache_creation_input_tokens: cum
+                                .cache_creation_input_tokens
+                                .saturating_sub(turn.cache_creation_input_tokens),
+                            cache_read_input_tokens: cum
+                                .cache_read_input_tokens
+                                .saturating_sub(turn.cache_read_input_tokens),
+                        };
+                        if tail.total_tokens() > 0 {
+                            events.push(AssistantEvent::CostTail(tail));
+                        }
                     }
-                    cumulative
-                });
-                match fallback {
-                    Some(usage) => events.push(AssistantEvent::Usage(usage)),
-                    None => eprintln!(
+                } else if let Some(cum) = result_cumulative {
+                    eprintln!(
+                        "[agent_sdk] warning: no assistant event carried usage — falling \
+                         back to the run's CUMULATIVE total as occupancy, which over-reads"
+                    );
+                    events.push(AssistantEvent::Usage(cum));
+                } else {
+                    eprintln!(
                         "[agent_sdk] warning: result event carried no readable usage — \
                          context occupancy not updated for this turn"
-                    ),
+                    );
                 }
                 events.push(AssistantEvent::MessageStop);
                 break;
@@ -630,5 +634,37 @@ mod tests {
         let v: Value = serde_json::from_str(raw).unwrap();
         let msg = v["error"]["message"].as_str().unwrap();
         assert_eq!(msg, "rate limited");
+    }
+
+    #[test]
+    fn cost_tail_is_cumulative_minus_last_turn() {
+        use chela_kernel::TokenUsage;
+        let last_turn = TokenUsage {
+            input_tokens: 8,
+            output_tokens: 47,
+            cache_creation_input_tokens: 137,
+            cache_read_input_tokens: 21150,
+        };
+        let cumulative = TokenUsage {
+            input_tokens: 18,
+            output_tokens: 97,
+            cache_creation_input_tokens: 3751,
+            cache_read_input_tokens: 38686,
+        };
+        let tail = TokenUsage {
+            input_tokens: cumulative.input_tokens.saturating_sub(last_turn.input_tokens),
+            output_tokens: cumulative.output_tokens.saturating_sub(last_turn.output_tokens),
+            cache_creation_input_tokens: cumulative
+                .cache_creation_input_tokens
+                .saturating_sub(last_turn.cache_creation_input_tokens),
+            cache_read_input_tokens: cumulative
+                .cache_read_input_tokens
+                .saturating_sub(last_turn.cache_read_input_tokens),
+        };
+        assert_eq!(tail.input_tokens, 10);
+        assert_eq!(tail.output_tokens, 50);
+        assert_eq!(tail.cache_creation_input_tokens, 3614);
+        assert_eq!(tail.cache_read_input_tokens, 17536);
+        assert!(tail.total_tokens() > 0);
     }
 }
