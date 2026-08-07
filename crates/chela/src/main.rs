@@ -337,9 +337,13 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
     // (see resolve_policy_choice's doc).
     let credential_paths = known_credential_paths();
+    // Credentials may live on disk (chela login) OR in the environment (API key).
+    // Policy must activate for either channel (chela#125).
     let has_credentials = credential_paths
         .iter()
-        .any(|path| path_might_hold_credentials(path));
+        .any(|path| path_might_hold_credentials(path))
+        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
     let policy_choice = resolve_policy_choice(options.policy, has_credentials);
     let policy_engine: Box<dyn PolicyEngine> = match policy_choice {
         PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
@@ -573,7 +577,9 @@ mod tests {
     /// `credential_paths` rather than measuring independently (chela#103 M1b round 3).
     fn measure_credentials() -> (std::collections::HashSet<std::path::PathBuf>, bool) {
         let paths = known_credential_paths();
-        let has_credentials = paths.iter().any(|path| path_might_hold_credentials(path));
+        let has_credentials = paths.iter().any(|path| path_might_hold_credentials(path))
+            || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
         (paths, has_credentials)
     }
 
@@ -604,6 +610,16 @@ mod tests {
         assert_eq!(error_code, "turn_failed");
     }
 
+    /// chela#125: env-based credentials must trigger policy activation.
+    #[test]
+    fn has_credentials_detects_api_key_in_env() {
+        let _lock = test_env_lock();
+        let _guard_key = EnvVarGuard::set_str("ANTHROPIC_API_KEY", "sk-test");
+        let _guard_home = EnvVarGuard::set("CHELA_HOME", std::path::Path::new("/nonexistent"));
+        let (_, has) = measure_credentials();
+        assert!(has, "ANTHROPIC_API_KEY in env must be detected as credentials");
+    }
+
     /// Serialises tests that mutate `CHELA_HOME`, which credential auto-detect reads.
     fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -623,6 +639,12 @@ mod tests {
 
     impl EnvVarGuard {
         fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn set_str(key: &'static str, value: &str) -> Self {
             let previous = std::env::var_os(key);
             std::env::set_var(key, value);
             Self { key, previous }
