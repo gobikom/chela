@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chela-context = { workspace = true }
 chela-kernel = { workspace = true }
 chela-policy = { workspace = true }
 chela-providers = { workspace = true }

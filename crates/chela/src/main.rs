@@ -19,6 +19,7 @@ use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
 };
 use chela_policy::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyEngine};
+use chela_context::pricing_for_model;
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::{Event, ExitCode, StreamEmitter};
@@ -385,6 +386,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         .iter()
         .map(|spec| spec.name.to_string())
         .collect();
+    let model_for_pricing = model.clone();
     let api_client = match AnthropicRuntimeClient::with_auth(
         auth,
         model,
@@ -430,11 +432,14 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     match outcome {
         Ok(summary) => {
-            let cost = summary.usage.estimate_cost_usd().total_cost_usd();
+            // Omit cost_usd when pricing is unknown rather than emitting a wrong
+            // number at default Sonnet rates (chela#126). Token counts are unaffected.
+            let cost = pricing_for_model(&model_for_pricing)
+                .map(|p| summary.usage.estimate_cost_usd_with_pricing(p).total_cost_usd());
             let stop_reason = stop_reason_for(&summary);
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
-                cost_usd: Some(cost),
+                cost_usd: cost,
                 context_exhausted: summary.context_exhausted,
             });
             // Delivery outranks the reported outcome. Exit 0 must mean the stream ARRIVED,
