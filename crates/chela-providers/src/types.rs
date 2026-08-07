@@ -150,7 +150,7 @@ pub struct Usage {
 impl Usage {
     #[must_use]
     pub const fn total_tokens(&self) -> u32 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens.saturating_add(self.output_tokens)
     }
 }
 
@@ -209,4 +209,31 @@ pub enum StreamEvent {
     ContentBlockDelta(ContentBlockDeltaEvent),
     ContentBlockStop(ContentBlockStopEvent),
     MessageStop(MessageStopEvent),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Usage;
+
+    #[test]
+    fn total_tokens_saturates_instead_of_overflowing() {
+        let usage = Usage {
+            input_tokens: u32::MAX,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 1,
+        };
+        assert_eq!(usage.total_tokens(), u32::MAX);
+    }
+
+    #[test]
+    fn total_tokens_normal_case() {
+        let usage = Usage {
+            input_tokens: 100,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 50,
+        };
+        assert_eq!(usage.total_tokens(), 150);
+    }
 }
