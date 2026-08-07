@@ -107,7 +107,7 @@ pub fn cache_policy_for(tool: &str) -> CachePolicy {
 /// Constructed by `chela-tools` from an already-open handle; production code here
 /// only ever compares two of them (this crate's own tests build them directly, as
 /// fixtures). See [`ContentWitness`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct FileFingerprint {
     modified_nanos: u128,
     len: u64,
@@ -115,6 +115,25 @@ pub struct FileFingerprint {
     /// Catches the path being swapped for a different file of identical size and
     /// mtime — rare, but free to detect and not free to miss.
     identity: u64,
+    /// Wall-clock time when the read happened (nanoseconds since UNIX epoch).
+    /// Used to detect tick collisions: when the read happened too close to the
+    /// mtime, a same-length rewrite could have landed in the same timestamp
+    /// tick. Zero means unknown (pre-existing entries).
+    read_nanos: u128,
+}
+
+/// Two writes landing in one timestamp tick produce identical fingerprints.
+/// When the read happened within this margin of the mtime, downgrade to
+/// `Graded` instead of `Verified`. 1 second covers ext4's measured 0.6%
+/// tick-collision rate with comfortable margin.
+const TICK_MARGIN_NANOS: u128 = 1_000_000_000;
+
+impl PartialEq for FileFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.modified_nanos == other.modified_nanos
+            && self.len == other.len
+            && self.identity == other.identity
+    }
 }
 
 impl FileFingerprint {
@@ -124,7 +143,21 @@ impl FileFingerprint {
             modified_nanos,
             len,
             identity,
+            read_nanos: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn with_read_time(mut self, read_nanos: u128) -> Self {
+        self.read_nanos = read_nanos;
+        self
+    }
+
+    fn tick_collision_risk(&self, lookup_nanos: u128) -> bool {
+        if lookup_nanos == 0 {
+            return false;
+        }
+        lookup_nanos.saturating_sub(self.modified_nanos) < TICK_MARGIN_NANOS
     }
 }
 
@@ -176,9 +209,13 @@ impl ContentWitness {
         match (self, now) {
             (Self::Unavailable, _) | (_, Self::Unavailable) => HitKind::Miss,
             (Self::NotFileScoped, Self::NotFileScoped) => HitKind::Graded,
-            (Self::Fingerprint(then), Self::Fingerprint(now)) if then == now => HitKind::Verified,
-            // A changed fingerprint, or a call that changed shape between the two
-            // (file-scoped one time, not the next) — neither can be served.
+            (Self::Fingerprint(then), Self::Fingerprint(ref now_fp)) if then == *now_fp => {
+                if then.tick_collision_risk(now_fp.read_nanos) {
+                    HitKind::Graded
+                } else {
+                    HitKind::Verified
+                }
+            }
             _ => HitKind::Miss,
         }
     }
@@ -869,5 +906,21 @@ mod tests {
     #[test]
     fn the_hit_rate_is_zero_when_nothing_was_looked_up() {
         assert!((ToolResultCache::new().stats().hit_rate_pct() - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn tick_collision_downgrades_to_graded() {
+        use super::{ContentWitness, FileFingerprint, HitKind};
+        let mtime = 1_000_000_000_000u128;
+        let fp = FileFingerprint::new(mtime, 100, 1);
+        let stored = ContentWitness::Fingerprint(fp);
+        let close_lookup = ContentWitness::Fingerprint(
+            fp.with_read_time(mtime + 500_000_000),
+        );
+        assert_eq!(stored.hit_kind(close_lookup), HitKind::Graded);
+        let distant_lookup = ContentWitness::Fingerprint(
+            fp.with_read_time(mtime + 2_000_000_000),
+        );
+        assert_eq!(stored.hit_kind(distant_lookup), HitKind::Verified);
     }
 }

@@ -2335,6 +2335,9 @@ fn m6_a_self_daemonising_shell_command_does_not_produce_a_false_assurance() {
 fn m137_an_unchanged_file_earns_the_strong_claim_even_after_a_shell_command() {
     with_workspace("m137-verified", |workspace| {
         seed_big(workspace, "big.rs");
+        // Sleep past the tick-collision margin so the fingerprint comparison
+        // sees enough elapsed time to grant Verified (chela#143).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
         let mut executor = ChelaToolExecutor::new();
 
         executor

@@ -160,9 +160,17 @@ fn fingerprint_of(metadata: &std::fs::Metadata) -> ContentWitness {
 /// The INSERT side is different and stricter — see [`read_file_fingerprinted`].
 #[must_use]
 pub fn fingerprint_confined(path: &str) -> ContentWitness {
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     match open_confined(path) {
         Ok((file, _)) => match file.metadata() {
-            Ok(metadata) => fingerprint_of(&metadata),
+            Ok(metadata) => match fingerprint_of(&metadata) {
+                ContentWitness::Fingerprint(fp) => {
+                    ContentWitness::Fingerprint(fp.with_read_time(now_nanos))
+                }
+                other => other,
+            },
             Err(_) => ContentWitness::Unavailable,
         },
         Err(_) => ContentWitness::Unavailable,
@@ -191,8 +199,16 @@ pub fn read_file_fingerprinted(
     limit: Option<usize>,
 ) -> io::Result<(ReadFileOutput, ContentWitness)> {
     let (mut file, absolute_path) = open_confined(path)?;
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let witness = match file.metadata() {
-        Ok(metadata) => fingerprint_of(&metadata),
+        Ok(metadata) => match fingerprint_of(&metadata) {
+            ContentWitness::Fingerprint(fp) => {
+                ContentWitness::Fingerprint(fp.with_read_time(now_nanos))
+            }
+            other => other,
+        },
         Err(_) => ContentWitness::Unavailable,
     };
     let mut content = String::new();
