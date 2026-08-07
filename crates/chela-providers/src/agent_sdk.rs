@@ -11,6 +11,8 @@
 use chela_context::{ContentBlock, ConversationMessage};
 use chela_kernel::{AssistantEvent, RuntimeError, TokenUsage};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -64,6 +66,28 @@ fn credential_env_keys_to_scrub() -> Vec<std::ffi::OsString> {
             EXACT.contains(&name.as_ref()) || PREFIXES.iter().any(|pfx| name.starts_with(pfx))
         })
         .collect()
+}
+
+/// Whether a subprocess message indicates an authentication/authorization failure.
+///
+/// Checked against error-event messages and stderr lines from the `claude` subprocess.
+/// The patterns cover Anthropic API errors (401/403, `authentication_error`,
+/// `permission_error`) and Claude CLI diagnostics (`login required`, `API key`).
+///
+/// Case-insensitive. Deliberately conservative: a false negative exits 1 instead of 3,
+/// which is wrong but survivable. A false positive exits 3 for a non-auth failure,
+/// which sends an operator down the wrong remediation path.
+fn is_auth_signal(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication_error")
+        || lower.contains("permission_error")
+        || lower.contains("api key")
+        || lower.contains("api_key")
+        || lower.contains("login required")
+        || lower.contains("not authenticated")
+        || (lower.contains("expired") && lower.contains("token"))
 }
 
 /// The input side of `usage` — what actually occupies the context window.
@@ -251,14 +275,21 @@ pub async fn stream(
         .ok_or_else(|| RuntimeError::new("agent_sdk: no stdout handle"))?;
 
     // Drain stderr in a background task so the subprocess never blocks on a full pipe.
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
+    // The flag is shared so the main loop can detect auth failures from stderr when
+    // the subprocess exits non-zero without emitting a structured error event (chela#151).
+    let stderr_had_auth = Arc::new(AtomicBool::new(false));
+    let mut stderr_task = if let Some(stderr) = child.stderr.take() {
+        let flag = Arc::clone(&stderr_had_auth);
+        Some(tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
             loop {
                 match reader.read_line(&mut line).await {
                     Ok(0) => break,
                     Ok(_) => {
+                        if is_auth_signal(&line) {
+                            flag.store(true, Ordering::Release);
+                        }
                         eprint!("[claude] {}", sanitize_diag(&line));
                         line.clear();
                     }
@@ -268,8 +299,10 @@ pub async fn stream(
                     }
                 }
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     let mut reader = BufReader::new(stdout);
     let mut line_buf = String::new();
@@ -301,9 +334,23 @@ pub async fn stream(
         .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
 
         if n == 0 {
-            return Err(RuntimeError::new(
-                "agent_sdk: claude exited before initialize response",
-            ));
+            // Subprocess died before answering initialize — the most likely real
+            // trigger for an auth failure (bad/expired/revoked token). Wait for
+            // the child to exit (closes stderr pipe), then join the drain task
+            // so the auth flag reflects all lines. Same pattern as Phase 4 EOF.
+            let _ = child.wait().await;
+            if let Some(task) = stderr_task.take() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    task,
+                ).await;
+            }
+            let msg = "agent_sdk: claude exited before initialize response";
+            return Err(if stderr_had_auth.load(Ordering::Acquire) {
+                RuntimeError::auth(msg.to_string())
+            } else {
+                RuntimeError::new(msg)
+            });
         }
         let trimmed = line_buf.trim();
         if trimmed.is_empty() {
@@ -317,16 +364,18 @@ pub async fn stream(
             continue;
         };
         if v.get("type").and_then(Value::as_str) == Some("control_response") {
-            // Check that initialization succeeded before proceeding.
             let success = v.get("success").and_then(Value::as_bool).unwrap_or(true);
             if !success {
                 let err_msg = v
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("initialization failed");
-                return Err(RuntimeError::new(format!(
-                    "agent_sdk: claude initialize failed: {err_msg}"
-                )));
+                let full_msg = format!("agent_sdk: claude initialize failed: {err_msg}");
+                return Err(if is_auth_signal(err_msg) {
+                    RuntimeError::auth(full_msg)
+                } else {
+                    RuntimeError::new(full_msg)
+                });
             }
             break;
         }
@@ -370,11 +419,25 @@ pub async fn stream(
                 .wait()
                 .await
                 .map_err(|e| RuntimeError::new(format!("agent_sdk: wait after EOF: {e}")))?;
+            // Join the stderr drain so the auth flag reflects all lines. The pipe
+            // is closed (process exited), so the drain loop terminates promptly.
+            // Mirrors HeartbeatGuard's join-before-read pattern (chela-transport).
+            if let Some(task) = stderr_task.take() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    task,
+                ).await;
+            }
             if !status.success() {
-                return Err(RuntimeError::new(format!(
+                let msg = format!(
                     "agent_sdk: claude subprocess exited with {} before emitting result event",
                     status
-                )));
+                );
+                return Err(if stderr_had_auth.load(Ordering::Acquire) {
+                    RuntimeError::auth(msg)
+                } else {
+                    RuntimeError::new(msg)
+                });
             }
             break;
         }
@@ -481,8 +544,12 @@ pub async fn stream(
                 break;
             }
             "error" => {
-                let msg = v
-                    .get("error")
+                let error_obj = v.get("error");
+                let error_type = error_obj
+                    .and_then(|e| e.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = error_obj
                     .map(|e| {
                         e.get("message")
                             .and_then(Value::as_str)
@@ -490,7 +557,12 @@ pub async fn stream(
                             .unwrap_or_else(|| e.to_string())
                     })
                     .unwrap_or_else(|| "unknown error from claude subprocess".to_string());
-                return Err(RuntimeError::new(format!("agent_sdk: {msg}")));
+                let full_msg = format!("agent_sdk: {msg}");
+                return Err(if is_auth_signal(error_type) || is_auth_signal(&msg) {
+                    RuntimeError::auth(full_msg)
+                } else {
+                    RuntimeError::new(full_msg)
+                });
             }
             _ => {}
         }
@@ -639,6 +711,28 @@ mod tests {
         let v: Value = serde_json::from_str(raw).unwrap();
         let msg = v["error"]["message"].as_str().unwrap();
         assert_eq!(msg, "rate limited");
+    }
+
+    #[test]
+    fn is_auth_signal_detects_api_error_types() {
+        assert!(super::is_auth_signal("authentication_error"));
+        assert!(super::is_auth_signal("permission_error"));
+        assert!(super::is_auth_signal("Unauthorized"));
+        assert!(super::is_auth_signal("403 Forbidden"));
+        assert!(super::is_auth_signal("invalid API key"));
+        assert!(super::is_auth_signal("invalid api_key header"));
+        assert!(super::is_auth_signal("login required"));
+        assert!(super::is_auth_signal("not authenticated"));
+        assert!(super::is_auth_signal("expired OAuth token"));
+    }
+
+    #[test]
+    fn is_auth_signal_rejects_non_auth() {
+        assert!(!super::is_auth_signal("rate limited"));
+        assert!(!super::is_auth_signal("internal server error"));
+        assert!(!super::is_auth_signal("context window exceeded"));
+        assert!(!super::is_auth_signal("timeout"));
+        assert!(!super::is_auth_signal(""));
     }
 
     #[test]
