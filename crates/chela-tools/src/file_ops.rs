@@ -641,7 +641,10 @@ mod tests {
         let outcome = body(&root);
 
         std::env::set_current_dir(previous).expect("restore cwd");
-        std::fs::remove_dir_all(&root).expect("cleanup workspace");
+        if std::fs::remove_dir_all(&root).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = std::fs::remove_dir_all(&root);
+        }
         outcome
     }
 
