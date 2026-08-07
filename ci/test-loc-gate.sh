@@ -667,14 +667,14 @@ expect_line() {
   fi
 }
 expect_line "chela-context = 2313 / 3500 (excluded 1435 test LOC)"
-expect_line "chela-kernel = 2108 / 6000 (excluded 2481 test LOC)"
+expect_line "chela-kernel = 2113 / 6000 (excluded 2487 test LOC)"
 expect_line "chela-policy = 395 / 2500 (excluded 492 test LOC)"
-expect_line "chela-providers = 3682 / 4000 (excluded 3788 test LOC)"
+expect_line "chela-providers = 3758 / 4000 (excluded 3808 test LOC)"
 expect_line "chela-rpc = 1 / 1500 (excluded 0 test LOC)"
-expect_line "chela-tools = 3123 / 4000 (excluded 2579 test LOC)"
+expect_line "chela-tools = 3120 / 4000 (excluded 2582 test LOC)"
 expect_line "chela-transport = 265 / 1500 (excluded 328 test LOC)"
 expect_line "chela = 522 / 530 (excluded 538 test LOC)"
-expect_line "total = 12409 / 25000 (excluded 11641 test LOC)"
+expect_line "total = 12487 / 25000 (excluded 11670 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line
@@ -771,14 +771,14 @@ rm -rf "$LOOP_TREE"
 #     AND NEVER WRITTEN.
 NUMERIC_TREE=$(fixture_tree)
 printf 'const A: u8 = 0;\n' > "$NUMERIC_TREE/crates/chela/src/lib.rs"
-sed -i 's/^chela = 520$/chela = 520 # inline comment/' "$NUMERIC_TREE/loc-budget.toml"
+sed -i 's/^chela = 530$/chela = 530 # inline comment/' "$NUMERIC_TREE/loc-budget.toml"
 inline_output=$(cd "$NUMERIC_TREE" && scripts/loc-gate.sh 2>&1 || true)
 if ! grep -q "chela = 1 / 530" <<<"$inline_output"; then
   rm -rf "$NUMERIC_TREE"
-  echo "SELF-TEST FAIL: an inline comment after a budget must still parse as 520, got:"
+  echo "SELF-TEST FAIL: an inline comment after a budget must still parse as 530, got:"
   printf '%s\n' "$inline_output"; exit 1
 fi
-sed -i 's/^chela = 520 # inline comment$/chela = notanumber/' "$NUMERIC_TREE/loc-budget.toml"
+sed -i 's/^chela = 530 # inline comment$/chela = notanumber/' "$NUMERIC_TREE/loc-budget.toml"
 if (cd "$NUMERIC_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
   rm -rf "$NUMERIC_TREE"
   echo "SELF-TEST FAIL: gate passed with a non-numeric budget — silently disabled"; exit 1
