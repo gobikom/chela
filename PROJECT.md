@@ -2,8 +2,8 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — Phase 0 + eval suite + baselines COMPLETE (2026-07-25); next: Plan B (v0 kernel)
-**Owner:** นุด (decisions) / PSak (architect+orchestrator) / window-5 Opus (executor, from Plan B)
+**Status:** active — v0 kernel SHIPPED (M1-M4+AC3, 2026-07-29); v1 Plan C M0-M6 SHIPPED (2026-08-02); pre-M7 issue sweep DONE (23/28 closed, 2026-08-08); next: M7 exit campaign
+**Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
 - Pool agents depend on closed harnesses (Claude Code/Codex) we cannot extend or instrument
