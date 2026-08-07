@@ -150,7 +150,7 @@ pub async fn stream(
     model: &str,
     system_prompt: Option<&str>,
     messages: &[ConversationMessage],
-) -> Result<Vec<AssistantEvent>, RuntimeError> {
+) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
     let user_text = messages
         .last()
         .map(|msg| {
@@ -352,6 +352,7 @@ pub async fn stream(
     // Phase 4: stream stdout events until `result` or EOF (300 s timeout per line).
     let mut events: Vec<AssistantEvent> = Vec::new();
     let mut latest_turn_usage: Option<TokenUsage> = None;
+    let mut saw_result = false;
     loop {
         line_buf.clear();
         let n = tokio::time::timeout(
@@ -476,6 +477,7 @@ pub async fn stream(
                     );
                 }
                 events.push(AssistantEvent::MessageStop);
+                saw_result = true;
                 break;
             }
             "error" => {
@@ -516,7 +518,10 @@ pub async fn stream(
         events.push(AssistantEvent::MessageStop);
     }
 
-    Ok(events)
+    Ok(chela_kernel::StreamOutcome {
+        events,
+        provider_finished: saw_result,
+    })
 }
 
 #[cfg(test)]

@@ -37,8 +37,14 @@ pub enum AssistantEvent {
     MessageStop,
 }
 
+#[derive(Clone, Debug)]
+pub struct StreamOutcome {
+    pub events: Vec<AssistantEvent>,
+    pub provider_finished: bool,
+}
+
 pub trait ApiClient {
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError>;
+    fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
 }
 
 pub trait ToolExecutor {
@@ -544,8 +550,8 @@ where
                 system_prompt: self.system_prompt.clone(),
                 messages: self.session.messages.clone(),
             };
-            let events = self.api_client.stream(request)?;
-            let (assistant_message, usage, cost_tail) = build_assistant_message(events)?;
+            let outcome = self.api_client.stream(request)?;
+            let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)?;
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -841,7 +847,7 @@ impl ToolExecutor for StaticToolExecutor {
 mod tests {
     use super::{
         done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
-        ConversationRuntime, RuntimeError, StaticToolExecutor, ToolError, ToolExecutor, TurnEnd,
+        ConversationRuntime, RuntimeError, StreamOutcome, StaticToolExecutor, ToolError, ToolExecutor, TurnEnd,
         DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
@@ -852,6 +858,10 @@ mod tests {
         DEFAULT_CONTEXT_WINDOW,
     };
     use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+
+    fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+        StreamOutcome { events, provider_finished: true }
+    }
     use std::path::PathBuf;
 
     struct ScriptedApiClient {
@@ -859,7 +869,7 @@ mod tests {
     }
 
     impl ApiClient for ScriptedApiClient {
-        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.call_count += 1;
             match self.call_count {
                 1 => {
@@ -867,7 +877,7 @@ mod tests {
                         .messages
                         .iter()
                         .any(|message| message.role == MessageRole::User));
-                    Ok(vec![
+                    Ok(finished(vec![
                         AssistantEvent::TextDelta("Let me calculate that.".to_string()),
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
@@ -881,7 +891,8 @@ mod tests {
                             cache_read_input_tokens: 2,
                         }),
                         AssistantEvent::MessageStop,
-                    ])
+                    ]))
+
                 }
                 2 => {
                     let last_message = request
@@ -889,7 +900,7 @@ mod tests {
                         .last()
                         .expect("tool result should be present");
                     assert_eq!(last_message.role, MessageRole::Tool);
-                    Ok(vec![
+                    Ok(finished(vec![
                         AssistantEvent::TextDelta("The answer is 4.".to_string()),
                         AssistantEvent::Usage(TokenUsage {
                             input_tokens: 24,
@@ -898,7 +909,8 @@ mod tests {
                             cache_read_input_tokens: 3,
                         }),
                         AssistantEvent::MessageStop,
-                    ])
+                    ]))
+
                 }
                 _ => Err(RuntimeError::new("unexpected extra API call")),
             }
@@ -907,11 +919,12 @@ mod tests {
 
     struct SimpleApi;
     impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Ok(finished(vec![
                 AssistantEvent::TextDelta("done".to_string()),
                 AssistantEvent::MessageStop,
-            ])
+            ]))
+
         }
     }
 
@@ -1000,22 +1013,24 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "boom".to_string(),
                             input: "{}".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("recovered".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1066,22 +1081,24 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "work".to_string(),
                             input: "{}".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("recovered".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1116,25 +1133,27 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "work".to_string(),
                             input: "not json at all".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
                 // The denial is never terminal on its own — the loop asks again, and a
                 // client script that never stops offering the same call would hang this
                 // test forever rather than prove the denial happened.
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("giving up".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1174,22 +1193,24 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "work".to_string(),
                             input: "[1,2,3]".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("giving up".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1237,24 +1258,26 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "work".to_string(),
                             input: "{}".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
                 // A denial is not terminal — the loop asks again. Without this arm the
                 // scripted client would offer the same call forever.
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("giving up".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1322,20 +1345,21 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 // The proof that the loop does not ask for a second turn is structural, not
                 // behavioural: `DenyTerminalPolicy` denies this very call, and `run_turn`
                 // returns `Err` from inside the SAME iteration, before it would ever loop
                 // back to call `stream` again — so this mock has only one arm to begin with,
                 // not a guard against a second call.
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
                         name: "work".to_string(),
                         input: "{}".to_string(),
                     },
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1411,8 +1435,8 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![
+            ) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
                         name: "work".to_string(),
@@ -1424,7 +1448,8 @@ mod tests {
                         input: "{}".to_string(),
                     },
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1489,10 +1514,10 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "alpha".to_string(),
@@ -1504,12 +1529,14 @@ mod tests {
                             input: "{}".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("done".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1556,22 +1583,24 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            ) -> Result<StreamOutcome, RuntimeError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    return Ok(vec![
+                    return Ok(finished(vec![
                         AssistantEvent::ToolUse {
                             id: "tool-1".to_string(),
                             name: "work".to_string(),
                             input: "{}".to_string(),
                         },
                         AssistantEvent::MessageStop,
-                    ]);
+                    ]));
+
                 }
-                Ok(vec![
+                Ok(finished(vec![
                     AssistantEvent::TextDelta("done".to_string()),
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -1688,22 +1717,24 @@ mod tests {
     }
 
     impl ApiClient for OneDangerCall {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.calls += 1;
             if self.calls == 1 {
-                return Ok(vec![
+                return Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
                         name: "danger".to_string(),
                         input: "{}".to_string(),
                     },
                     AssistantEvent::MessageStop,
-                ]);
+                ]));
+
             }
-            Ok(vec![
+            Ok(finished(vec![
                 AssistantEvent::TextDelta("done".to_string()),
                 AssistantEvent::MessageStop,
-            ])
+            ]))
+
         }
     }
 
@@ -1715,22 +1746,24 @@ mod tests {
     }
 
     impl ApiClient for DoneWithInput {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.calls += 1;
             if self.calls == 1 {
-                return Ok(vec![
+                return Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-done".to_string(),
                         name: DONE_TOOL.to_string(),
                         input: self.input.to_string(),
                     },
                     AssistantEvent::MessageStop,
-                ]);
+                ]));
+
             }
-            Ok(vec![
+            Ok(finished(vec![
                 AssistantEvent::TextDelta("still going".to_string()),
                 AssistantEvent::MessageStop,
-            ])
+            ]))
+
         }
     }
 
@@ -1869,7 +1902,7 @@ mod tests {
     }
 
     impl ApiClient for BatchThenText {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.calls += 1;
             if self.calls == 1 {
                 let mut events = self
@@ -1883,12 +1916,13 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 events.push(AssistantEvent::MessageStop);
-                return Ok(events);
+                return Ok(finished(events));
             }
-            Ok(vec![
+            Ok(finished(vec![
                 AssistantEvent::TextDelta("still going".to_string()),
                 AssistantEvent::MessageStop,
-            ])
+            ]))
+
         }
     }
 
@@ -2039,12 +2073,12 @@ mod tests {
     }
 
     impl ApiClient for CompactingApi {
-        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             if request.messages[0]
                 .plain_text()
                 .starts_with("Summarise this conversation:")
             {
-                return Ok(vec![
+                return Ok(finished(vec![
                     AssistantEvent::TextDelta("they did some work".to_string()),
                     AssistantEvent::Usage(TokenUsage {
                         input_tokens: 5,
@@ -2052,16 +2086,18 @@ mod tests {
                         ..TokenUsage::default()
                     }),
                     AssistantEvent::MessageStop,
-                ]);
+                ]));
+
             }
             self.turns += 1;
             if self.turns > 1 {
-                return Ok(vec![
+                return Ok(finished(vec![
                     AssistantEvent::TextDelta("nothing more to do".to_string()),
                     AssistantEvent::MessageStop,
-                ]);
+                ]));
+
             }
-            Ok(vec![
+            Ok(finished(vec![
                 AssistantEvent::ToolUse {
                     id: "tool-1".to_string(),
                     name: "noop".to_string(),
@@ -2069,7 +2105,8 @@ mod tests {
                 },
                 AssistantEvent::Usage(self.turn_usage),
                 AssistantEvent::MessageStop,
-            ])
+            ]))
+
         }
     }
 
@@ -2277,15 +2314,16 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![
+            ) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
                         name: "noop".to_string(),
                         input: "{}".to_string(),
                     },
                     AssistantEvent::MessageStop,
-                ])
+                ]))
+
             }
         }
 
@@ -2311,8 +2349,9 @@ mod tests {
             fn stream(
                 &mut self,
                 _request: ApiRequest,
-            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![AssistantEvent::TextDelta("partial".to_string())])
+            ) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![AssistantEvent::TextDelta("partial".to_string())]))
+
             }
         }
 

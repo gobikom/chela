@@ -93,20 +93,22 @@ fn a_live_zai_turn_streams_text_and_reports_usage() {
         .expect("a live turn against z.ai must succeed");
 
     let text: String = events
+        .events
         .iter()
         .filter_map(|event| match event {
             AssistantEvent::TextDelta(delta) => Some(delta.as_str()),
             _ => None,
         })
         .collect();
-    let usage = events.iter().find_map(|event| match event {
-        AssistantEvent::Usage(usage) => Some(*usage),
+    let usage = events.events.iter().find_map(|event| match event {
+        AssistantEvent::Usage(usage) => Some(usage.clone()),
         _ => None,
     });
 
     assert!(
         text.contains("OK")
             || events
+                .events
                 .iter()
                 .any(|e| matches!(e, AssistantEvent::ToolUse { .. })),
         "the turn produced neither text nor a tool call: {events:?}"

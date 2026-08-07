@@ -29,8 +29,8 @@ use chela_context::{
     ToolResultCache,
 };
 use chela_kernel::{
-    ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, TokenUsage,
-    ToolError, ToolExecutor,
+    ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, StreamOutcome,
+    TokenUsage, ToolError, ToolExecutor,
 };
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
@@ -654,10 +654,7 @@ impl AnthropicRuntimeClient {
 }
 
 impl ApiClient for AnthropicRuntimeClient {
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        // Agent SDK path: model prefix "agent/" → spawn claude subprocess instead of HTTP.
-        // Same constant `resolve_startup_auth` routes on, so the credential decision taken at
-        // startup and the transport decision taken here cannot disagree (chela#103 M4 review).
+    fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             let system =
                 (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
@@ -729,7 +726,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 assistant_events_from_stream(stream_events);
 
             if provider_finished_the_stream {
-                return Ok(events);
+                return Ok(StreamOutcome { events, provider_finished: true });
             }
 
             let response = self
@@ -740,7 +737,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 })
                 .await
                 .map_err(&to_runtime_error)?;
-            Ok(response_to_events(response))
+            Ok(StreamOutcome { events: response_to_events(response), provider_finished: true })
         })
     }
 }

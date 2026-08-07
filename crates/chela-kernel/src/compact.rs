@@ -13,7 +13,7 @@
 
 use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
 
-use crate::conversation::{ApiClient, ApiRequest, AssistantEvent};
+use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, StreamOutcome};
 
 /// Policy knobs for compaction. Note what is NOT here: a token threshold.
 /// Whether to compact is [`chela_context::TokenBudget::should_compact`]'s answer.
@@ -424,8 +424,8 @@ fn summarise<C: ApiClient>(
             "Summarise this conversation:\n\n{rendered}"
         ))],
     };
-    let events = match client.stream(request) {
-        Ok(events) => events,
+    let (events, provider_finished) = match client.stream(request) {
+        Ok(outcome) => (outcome.events, outcome.provider_finished),
         Err(error) => {
             // Sanitised: the message can carry a provider response body verbatim
             // (`chela-providers`' `ApiError::Api` formats one when the JSON shape is
@@ -484,7 +484,7 @@ fn summarise<C: ApiClient>(
             AssistantEvent::MessageStop => saw_stop = true,
         }
     }
-    if !saw_stop {
+    if !saw_stop || !provider_finished {
         eprintln!(
             "[compact] the summarisation stream ended without a stop event — treating the \
              partial summary as unusable and dropping oldest instead"
@@ -548,30 +548,33 @@ mod tests {
         compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
         CompactionOutcome, SUMMARY_SYSTEM,
     };
-    use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError};
+    use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
     use chela_context::{
         compaction, ContentBlock, ConversationMessage, MessageRole, Session, TokenUsage,
     };
 
     /// Replays one scripted response, and records what it was asked.
     struct ScriptedClient {
-        response: Result<Vec<AssistantEvent>, RuntimeError>,
+        response: Result<StreamOutcome, RuntimeError>,
         seen: Vec<ApiRequest>,
     }
 
     impl ScriptedClient {
         fn text(summary: &str) -> Self {
             Self {
-                response: Ok(vec![
-                    AssistantEvent::TextDelta(summary.to_string()),
-                    AssistantEvent::Usage(TokenUsage {
-                        input_tokens: 900,
-                        output_tokens: 100,
-                        cache_creation_input_tokens: 0,
-                        cache_read_input_tokens: 0,
-                    }),
-                    AssistantEvent::MessageStop,
-                ]),
+                response: Ok(StreamOutcome {
+                    events: vec![
+                        AssistantEvent::TextDelta(summary.to_string()),
+                        AssistantEvent::Usage(TokenUsage {
+                            input_tokens: 900,
+                            output_tokens: 100,
+                            cache_creation_input_tokens: 0,
+                            cache_read_input_tokens: 0,
+                        }),
+                        AssistantEvent::MessageStop,
+                    ],
+                    provider_finished: true,
+                }),
                 seen: Vec::new(),
             }
         }
@@ -585,14 +588,14 @@ mod tests {
 
         fn events(events: Vec<AssistantEvent>) -> Self {
             Self {
-                response: Ok(events),
+                response: Ok(StreamOutcome { events, provider_finished: true }),
                 seen: Vec::new(),
             }
         }
     }
 
     impl ApiClient for ScriptedClient {
-        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.seen.push(request);
             self.response.clone()
         }

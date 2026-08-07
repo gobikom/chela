@@ -371,7 +371,7 @@ fn a_truncated_stream_falls_back_to_a_non_streaming_request() {
     // The decisive assertion: the tool call we keep is the COMPLETE one from the retry, not the
     // half-received `toolu_cut` the truncated stream produced. Before the gate was fixed this
     // returned `toolu_cut` with input `{"path": "greet` — permanently, into session history.
-    let calls = tool_uses(&events);
+    let calls = tool_uses(&events.events);
     assert_eq!(calls.len(), 1, "exactly one tool call survives: {calls:?}");
     assert_eq!(calls[0].0, "toolu_whole", "kept the truncated call instead");
     assert_eq!(calls[0].1, r#"{"path":"greeting.txt"}"#);
@@ -404,7 +404,7 @@ fn a_stream_that_finishes_does_not_pay_for_a_second_request() {
         1,
         "a finished stream must not trigger the non-streaming retry"
     );
-    let calls = tool_uses(&events);
+    let calls = tool_uses(&events.events);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "toolu_ok");
     assert_eq!(calls[0].1, r#"{"path": "greeting.txt"}"#);

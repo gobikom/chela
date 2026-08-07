@@ -25,7 +25,7 @@ pub use compact::{
 };
 pub use config::{default_home, ChelaConfig, ConfigError, LoopConfig, OAuthConfig, CHELA_HOME_ENV};
 pub use conversation::{
-    done_reported_success, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
+    done_reported_success, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, StreamOutcome,
     NoopObserver, RuntimeError, StaticToolExecutor, ToolError, ToolExecutor, TurnEnd, TurnObserver,
     TurnSummary, DONE_TOOL,
 };

@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chela_context::ContentBlock;
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, Session,
+    StreamOutcome,
 };
 use chela_policy::{HeadlessPolicy, PolicyContext, PolicyEngine};
 use chela_tools::{chela_tool_specs, ChelaToolExecutor};
@@ -73,22 +74,22 @@ struct OneShotToolCall {
 }
 
 impl ApiClient for OneShotToolCall {
-    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+    fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.asked {
-            return Ok(vec![
+            return Ok(StreamOutcome { events: vec![
                 AssistantEvent::TextDelta("stop".to_string()),
                 AssistantEvent::MessageStop,
-            ]);
+            ], provider_finished: true });
         }
         self.asked = true;
-        Ok(vec![
+        Ok(StreamOutcome { events: vec![
             AssistantEvent::ToolUse {
                 id: "tool-1".to_string(),
                 name: self.tool_name.to_string(),
                 input: self.input.clone(),
             },
             AssistantEvent::MessageStop,
-        ])
+        ], provider_finished: true })
     }
 }
 

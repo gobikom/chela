@@ -44,8 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, ConversationRuntime,
-    MessageRole, PermissionPolicy, RuntimeError, Session, ToolExecutor, TurnEnd, TurnObserver,
-    TurnSummary,
+    MessageRole, PermissionPolicy, RuntimeError, Session, StreamOutcome, ToolExecutor, TurnEnd,
+    TurnObserver, TurnSummary,
 };
 use chela_providers::SseParser;
 use chela_tools::{assistant_events_from_stream, chela_tool_specs, ChelaToolExecutor};
@@ -446,7 +446,7 @@ impl ScriptedProvider {
 }
 
 impl ApiClient for ScriptedProvider {
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+    fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         lock(&self.log).requests.push(request.messages);
 
         let Some(raw) = self.turns.get(self.next) else {
@@ -468,8 +468,8 @@ impl ApiClient for ScriptedProvider {
                 .map_err(|error| RuntimeError::new(format!("fixture tail: {error}")))?,
         );
 
-        let (events, _) = assistant_events_from_stream(stream_events);
-        Ok(events)
+        let (events, provider_finished) = assistant_events_from_stream(stream_events);
+        Ok(StreamOutcome { events, provider_finished })
     }
 }
 
