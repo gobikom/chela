@@ -383,6 +383,37 @@ if grep -qE 'claw-code.*MIT (OR|/) Apache' NOTICE; then
 fi
 ok "notice: both pins present, claw-code recorded as MIT only"
 
+# -------------------------------------------------- 6. PIN RESOLUTION (chela#120)
+# Every SHA in the MANIFEST "Upstream pins" table must resolve against its
+# declared local repo, when that repo is present. This is the cheap intermediate
+# that would have caught the d1830221 ghost pin: no snapshot, no BLOBS.sha, just
+# "does this commit exist?"
+pin_checked=0
+pin_resolved=0
+while IFS='|' read -r _ name repo sha _ _; do
+  name=$(echo "$name" | xargs)
+  sha=$(echo "$sha" | sed 's/`//g' | xargs)
+  [ ${#sha} -ge 40 ] || continue
+  local_hint=$(echo "$repo" | grep -oP 'local: [^)]+' | sed 's/local: //' | xargs)
+  [ -n "$local_hint" ] || continue
+  local_repo=$(eval echo "$local_hint")
+  pin_checked=$((pin_checked + 1))
+  if [ ! -d "$local_repo/.git" ]; then
+    echo "VENDOR-AUDIT note:  pin check skipped for $name — $local_repo not present"
+  elif git -C "$local_repo" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    pin_resolved=$((pin_resolved + 1))
+  else
+    fail "MANIFEST pin for $name ($sha) does not resolve at $local_repo"
+  fi
+done < <(awk '/^\| *[a-z]/ && /`[0-9a-f]{40}`/ && /local:/' "$MANIFEST")
+if [ "$pin_checked" -gt 0 ]; then
+  if [ "$pin_resolved" -eq "$pin_checked" ]; then
+    ok "pins:   $pin_resolved/$pin_checked MANIFEST pins resolve at their declared repos"
+  elif [ "$pin_resolved" -gt 0 ]; then
+    ok "pins:   $pin_resolved/$pin_checked MANIFEST pins resolved (see notes/failures above)"
+  fi
+fi
+
 if [ "$FAIL" -eq 0 ]; then
   echo "VENDOR-AUDIT PASS"
 else
