@@ -555,7 +555,14 @@ impl ToolExecutor for ChelaToolExecutor {
         // Nor is a TRUNCATED result cached. Its stub would say N chars are in the
         // history when only the ceiling's worth were ever written, and the rest is
         // not retrievable by scrolling back because it was never there.
-        if !rendered.was_truncated() {
+        if rendered.was_truncated() {
+            let kept = rendered.text.chars().count();
+            eprintln!(
+                "[tool_result] truncated: tool={tool_name} original_chars={} kept_chars={kept} dropped_chars={}",
+                kept + rendered.truncated_chars,
+                rendered.truncated_chars,
+            );
+        } else {
             self.cache
                 .remember(tool_name, &value, rendered.text.chars().count(), witness);
         }
