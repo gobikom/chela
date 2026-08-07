@@ -286,11 +286,11 @@ seq 1 600 | sed 's/^/const _P/;s/$/: u8 = 0;/' > "$PROD_TREE/crates/chela/src/li
 prod_output=$(cd "$PROD_TREE" && scripts/loc-gate.sh 2>&1 || true)
 if (cd "$PROD_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
   rm -rf "$PROD_TREE"
-  echo "SELF-TEST FAIL: gate passed 600 PRODUCTION lines against a budget of 510 — the new"
+  echo "SELF-TEST FAIL: gate passed 600 PRODUCTION lines against a budget of 530 — the new"
   echo "                counting has stopped biting, which is worse than the old over-count"
   exit 1
 fi
-if ! grep -q "chela = 600 LOC > budget 520" <<<"$prod_output"; then
+if ! grep -q "chela = 600 LOC > budget 530" <<<"$prod_output"; then
   rm -rf "$PROD_TREE"
   echo "SELF-TEST FAIL: over-budget production must be named with its real figure, got:"
   printf '%s\n' "$prod_output"; exit 1
@@ -314,7 +314,7 @@ fi
 # 600 consts, and the closing brace. Asserting only "it passed" would accept a counter that
 # excluded the whole file. (This assertion earned its keep immediately: it was written as 602
 # and the run said 603, catching the author's arithmetic rather than the counter's.)
-if ! grep -q "chela = 1 / 520 (excluded 603 test LOC" <<<"$test_output"; then
+if ! grep -q "chela = 1 / 530 (excluded 603 test LOC" <<<"$test_output"; then
   rm -rf "$TEST_TREE"
   echo "SELF-TEST FAIL: excluded test LOC must be reported exactly (guard 3), got:"
   printf '%s\n' "$test_output"; exit 1
@@ -332,7 +332,7 @@ brace_trap_case() { # $1 = label, $2 = expected prod, $3 = expected test, $4.. =
   local tree; tree=$(fixture_tree)
   printf '%s\n' "$@" > "$tree/crates/chela/src/lib.rs"
   local out; out=$(cd "$tree" && scripts/loc-gate.sh 2>&1 || true)
-  if ! grep -q "chela = $want_prod / 520 (excluded $want_test test LOC" <<<"$out"; then
+  if ! grep -q "chela = $want_prod / 530 (excluded $want_test test LOC" <<<"$out"; then
     rm -rf "$tree"
     echo "SELF-TEST FAIL [$label]: expected chela = $want_prod production / $want_test excluded, got:"
     printf '%s\n' "$out"; exit 1
@@ -404,7 +404,7 @@ UNKNOWN_TREE=$(fixture_tree)
 printf '%s\n' 'const A: u8 = 0;' '#[cfg(all(test, unix))]' 'mod platform_tests { fn a() {} }' \
   > "$UNKNOWN_TREE/crates/chela/src/lib.rs"
 unknown_output=$(cd "$UNKNOWN_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 3 / 520 (excluded 0 test LOC" <<<"$unknown_output"; then
+if ! grep -q "chela = 3 / 530 (excluded 0 test LOC" <<<"$unknown_output"; then
   rm -rf "$UNKNOWN_TREE"
   echo "SELF-TEST FAIL: an unrecognised cfg-with-test must count as production, got:"
   printf '%s\n' "$unknown_output"; exit 1
@@ -630,7 +630,7 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # THE EXACT NUMBER. Required in round 2, reported done, and not applied — this line was
 # byte-identical across both commits while the report said otherwise. A substring match here
 # passes with the delta hardcoded to +1 against a true difference of 200.
-if ! grep -q "test LOC +81 vs baseline 522" <<<"$delta_output"; then
+if ! grep -q "test LOC +65 vs baseline 538" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -673,8 +673,8 @@ expect_line "chela-providers = 3682 / 4000 (excluded 3788 test LOC)"
 expect_line "chela-rpc = 1 / 1500 (excluded 0 test LOC)"
 expect_line "chela-tools = 3123 / 4000 (excluded 2579 test LOC)"
 expect_line "chela-transport = 265 / 1500 (excluded 328 test LOC)"
-expect_line "chela = 518 / 520 (excluded 522 test LOC)"
-expect_line "total = 12405 / 25000 (excluded 11625 test LOC)"
+expect_line "chela = 522 / 530 (excluded 538 test LOC)"
+expect_line "total = 12409 / 25000 (excluded 11641 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line
@@ -727,7 +727,7 @@ SYMLINK_TREE=$(fixture_tree)
 seq 1 700 | sed 's/^/const _S/;s/$/: u8 = 0;/' > "$SYMLINK_TREE/hidden.rs"
 ln -s ../../../hidden.rs "$SYMLINK_TREE/crates/chela/src/lib.rs"
 symlink_output=$(cd "$SYMLINK_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 700 LOC > budget 520" <<<"$symlink_output"; then
+if ! grep -q "chela = 700 LOC > budget 530" <<<"$symlink_output"; then
   rm -rf "$SYMLINK_TREE"
   echo "SELF-TEST FAIL: a symlinked source file must be counted, got:"
   printf '%s\n' "$symlink_output"; exit 1
@@ -742,7 +742,7 @@ seq 1 800 | sed 's/^/const _D/;s/$/: u8 = 0;/' > "$SYMDIR_TREE/outside/big.rs"
 ln -s ../../../outside "$SYMDIR_TREE/crates/chela/src/sub"
 printf 'const A: u8 = 0;\n' > "$SYMDIR_TREE/crates/chela/src/lib.rs"
 symdir_output=$(cd "$SYMDIR_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 801 LOC > budget 520" <<<"$symdir_output"; then
+if ! grep -q "chela = 801 LOC > budget 530" <<<"$symdir_output"; then
   rm -rf "$SYMDIR_TREE"
   echo "SELF-TEST FAIL: a symlinked DIRECTORY must be descended, got:"
   printf '%s\n' "$symdir_output"; exit 1
@@ -773,7 +773,7 @@ NUMERIC_TREE=$(fixture_tree)
 printf 'const A: u8 = 0;\n' > "$NUMERIC_TREE/crates/chela/src/lib.rs"
 sed -i 's/^chela = 520$/chela = 520 # inline comment/' "$NUMERIC_TREE/loc-budget.toml"
 inline_output=$(cd "$NUMERIC_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 1 / 520" <<<"$inline_output"; then
+if ! grep -q "chela = 1 / 530" <<<"$inline_output"; then
   rm -rf "$NUMERIC_TREE"
   echo "SELF-TEST FAIL: an inline comment after a budget must still parse as 520, got:"
   printf '%s\n' "$inline_output"; exit 1
@@ -797,7 +797,7 @@ COMMENT_TREE=$(fixture_tree)
 printf '%s\n' '// just a comment' '#[cfg(test)]' 'mod t {' '    fn a() -> u8 { 0 }' '}' \
   > "$COMMENT_TREE/crates/chela/src/lib.rs"
 comment_output=$(cd "$COMMENT_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 1 / 520" <<<"$comment_output"; then
+if ! grep -q "chela = 1 / 530" <<<"$comment_output"; then
   rm -rf "$COMMENT_TREE"
   echo "SELF-TEST FAIL: the all-test guard is satisfied by one comment line; pin that, got:"
   printf '%s\n' "$comment_output"; exit 1

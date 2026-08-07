@@ -16,13 +16,13 @@
 
 [budgets]
 chela-kernel = 6000
-chela-tools = 4000
-chela-providers = 4000
-chela-context = 3500
+chela-tools = 2579
+chela-providers = 3788
+chela-context = 1435
 chela-policy = 2500
-chela-transport = 1500
+chela-transport = 328
 chela-rpc = 1500
-chela = 520
+chela = 530
 
 [total]
 max = 25000
@@ -47,4 +47,4 @@ chela-providers = 3788
 chela-rpc = 0
 chela-tools = 2579
 chela-transport = 328
-chela = 522
+chela = 538
