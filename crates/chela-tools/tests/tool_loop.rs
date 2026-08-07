@@ -2124,47 +2124,16 @@ fn m6_the_cache_writes_nothing_to_disk() {
 }
 
 #[test]
-fn m6_a_backgrounded_bash_stops_the_cache_answering_for_the_rest_of_the_run() {
-    with_workspace("m6-bg-bash", |workspace| {
-        std::fs::write(workspace.join("f.txt"), "original").expect("seed");
+fn m6_backgrounded_bash_is_rejected() {
+    with_workspace("m6-bg-bash", |_workspace| {
         let mut executor = ChelaToolExecutor::new();
-
-        // Returns at SPAWN. The epoch bump lands before the detached child has done
-        // anything, so without the disable a read cached now stays "valid" while the
-        // child rewrites the file underneath it — and nothing can bump again,
-        // because the v0 surface has no reap or poll.
-        executor
+        let error = executor
             .execute(
                 "bash",
-                r#"{"command":"sleep 0.4; printf MUTATED > f.txt","run_in_background":true}"#,
+                r#"{"command":"true","run_in_background":true}"#,
             )
-            .expect("background bash");
-
-        let first = executor
-            .execute("read_file", r#"{"path": "f.txt"}"#)
-            .expect("read while the job is still running");
-        assert!(first.contains("original"), "fixture: {first}");
-
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("f.txt")).expect("read back"),
-            "MUTATED",
-            "fixture: the background job did not land"
-        );
-
-        let second = executor
-            .execute("read_file", r#"{"path": "f.txt"}"#)
-            .expect("re-read after the job landed");
-
-        assert!(
-            !second.contains("identical to an earlier"),
-            "STALE STUB: the file changed via a tool call in this run, but the model \
-             was told nothing had modified it"
-        );
-        assert!(
-            second.contains("MUTATED"),
-            "must re-read the real content: {second}"
-        );
+            .expect_err("run_in_background must be rejected (chela#97)");
+        assert!(error.to_string().contains("not supported"), "{error}");
     });
 }
 
@@ -2451,32 +2420,15 @@ fn m137_grep_search_keeps_the_hedge_after_a_shell_command() {
 }
 
 #[test]
-fn m137_a_backgrounded_bash_still_disables_the_cache_entirely() {
-    with_workspace("m137-bg-still-off", |workspace| {
-        seed_big(workspace, "big.rs");
+fn m137_backgrounded_bash_is_rejected() {
+    with_workspace("m137-bg-still-off", |_workspace| {
         let mut executor = ChelaToolExecutor::new();
-
-        executor
+        let error = executor
             .execute(
                 "bash",
-                r#"{"command": "sleep 0.2; true", "run_in_background": true}"#,
+                r#"{"command": "true", "run_in_background": true}"#,
             )
-            .expect("background bash");
-
-        executor
-            .execute("read_file", r#"{"path": "big.rs"}"#)
-            .expect("first read");
-        let second = executor
-            .execute("read_file", r#"{"path": "big.rs"}"#)
-            .expect("second read");
-
-        // AC8. The stat-guard does NOT re-enable the cache here: a detached job
-        // plus a write inside one mtime granularity is exactly what stat cannot
-        // see, and that path already had the stronger answer — stop answering.
-        assert!(
-            !second.contains("identical to an earlier"),
-            "a backgrounded bash must still disable the cache outright: {second}"
-        );
-        assert!(second.contains("fn a() {}"), "must be a real re-read");
+            .expect_err("run_in_background must be rejected (chela#97)");
+        assert!(error.to_string().contains("not supported"), "{error}");
     });
 }

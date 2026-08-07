@@ -199,31 +199,12 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
 
     if input.run_in_background.unwrap_or(false) {
-        let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
-        let child = child
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        return Ok(BashCommandOutput {
-            stdout: String::new(),
-            stderr: String::new(),
-            raw_output_path: None,
-            interrupted: false,
-            is_image: None,
-            background_task_id: Some(child.id().to_string()),
-            backgrounded_by_user: Some(false),
-            assistant_auto_backgrounded: Some(false),
-            dangerously_disable_sandbox: input.dangerously_disable_sandbox,
-            return_code_interpretation: None,
-            no_output_expected: Some(true),
-            structured_content: None,
-            persisted_output_path: None,
-            persisted_output_size: None,
-            sandbox_status: Some(sandbox_status),
-            output_truncated: None,
-        });
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "run_in_background is not supported in v0 — background children are \
+             spawned tracked-nowhere with no timeout, no output cap, and no reap \
+             (chela#97). Removed until the policy engine (v1) can govern it.",
+        ));
     }
 
     let runtime = Builder::new_current_thread().enable_all().build()?;
@@ -1083,7 +1064,7 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------- background path (chela#78)
+    // ------------------------------------------ background path rejected (chela#97)
 
     /// `run_in_background: true` bypasses every bound the first three sentences of the
     /// `bash` spec claim: no timeout, no output cap, no reap. That is the reality
@@ -1102,115 +1083,15 @@ mod tests {
     /// under any elapsed bound loose enough not to flake, so that reroute would return
     /// in time to pass an elapsed check of almost any width):
     ///
-    /// - `output.background_task_id.expect(...)` catches a regression that folds
-    ///   `run_in_background` into the foreground bounded pipeline (deleting the early
-    ///   `return` so it falls through to `execute_bash_async`). That path never sets
-    ///   `background_task_id`, so THIS is the assertion that fires — VERIFIED by
-    ///   deleting the `return` and running the test: it panicked on "the caller needs
-    ///   a pid to find this process later", not on elapsed time.
-    /// - `elapsed < 2s` catches a different shape: the background branch stays
-    ///   structurally intact (still sets `background_task_id`) but gains a wait before
-    ///   returning — e.g. an inserted sleep, or awaiting the spawned child directly.
-    ///   VERIFIED by inserting `thread::sleep(Duration::from_secs(6))` at the top of
-    ///   the branch: the elapsed assertion panicked with the 6 s figure in the
-    ///   message, while the pid assertion would still have passed. 2 s, not the
-    ///   original 5 s: loose enough not to flake on a fast return, but this bound's
-    ///   job is only "did something make it wait," not "did it wait exactly as long
-    ///   as the foreground timeout would" — that distinction is the pid assertion's
-    ///   job, not this one's.
-    /// - The liveness probe below catches the shape neither of the above can: an
-    ///   out-of-band watchdog that lets the call return immediately (so the pid
-    ///   assertion and the elapsed check both pass) but kills the child later, on the
-    ///   requested `timeout`. Proving "no timeout" from the call's return latency
-    ///   alone is proving the wrong thing — the claim is about the CHILD's lifetime,
-    ///   so this sleeps past `timeout + REAP_GRACE_MS` (the foreground path's own
-    ///   worst case) and confirms the process is still alive before this test kills
-    ///   it itself.
     #[test]
-    fn background_commands_bypass_every_bound_the_spec_names() {
-        let mut request = input("sleep 300");
+    fn run_in_background_is_rejected() {
+        let mut request = input("true");
         request.run_in_background = Some(true);
-        request.timeout = Some(200);
-
-        let started = std::time::Instant::now();
-        // Hang-safety, matching this file's own pattern: if a regression makes the
-        // background path block for the full child lifetime, this fails in 10 s
-        // rather than the test hanging for up to 300 s.
-        let output = execute_bash_within(request, std::time::Duration::from_secs(10));
-        let elapsed = started.elapsed();
-
-        let pid_string = output
-            .background_task_id
-            .clone()
-            .expect("the caller needs a pid to find this process later");
-        let pid: i32 = pid_string
-            .parse()
-            .expect("execute_bash returns a numeric pid");
-
+        let error = execute_bash(request).expect_err("run_in_background must be rejected");
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "a backgrounded command waited {elapsed:?} for a 300 s child — something \
-             made the background path wait before returning, which the spec says it \
-             does not do"
+            error.to_string().contains("not supported"),
+            "error should name the removal: {error}"
         );
-        assert_eq!(output.stdout, "", "the background path captures no output");
-        assert_eq!(output.stderr, "");
-        assert!(
-            !output.interrupted,
-            "nothing has run long enough yet to have been interrupted"
-        );
-        assert_eq!(
-            output.output_truncated, None,
-            "no cap applies because no capture ran"
-        );
-        assert_eq!(
-            output.return_code_interpretation, None,
-            "the call returned before the child could exit or be killed"
-        );
-        assert_eq!(output.backgrounded_by_user, Some(false));
-        assert_eq!(output.assistant_auto_backgrounded, Some(false));
-        assert_eq!(output.no_output_expected, Some(true));
-        assert!(output.sandbox_status.is_some());
-
-        // The requested `timeout` (200 ms) plus the foreground path's own worst-case
-        // reap grace (`REAP_GRACE_MS`, 2 000 ms): the window inside which a
-        // regressed-but-still-async background path could have killed this child
-        // without ever blocking the return above.
-        std::thread::sleep(std::time::Duration::from_millis(
-            200 + super::REAP_GRACE_MS + 300, // +300ms scheduling slack
-        ));
-        // SAFETY: signal 0 sends nothing and only probes whether `pid` exists and is
-        // signalable — the standard liveness-check idiom for `kill(2)`.
-        let still_alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(
-            still_alive,
-            "pid {pid} was gone after its requested `timeout` (200 ms) plus \
-             REAP_GRACE_MS elapsed — something is killing background children on a \
-             deadline the spec says does not apply to them"
-        );
-
-        // This call intentionally does not track or reap what it spawns — that is the
-        // defect chela#78 files a follow-up to close (options 2/3/4 on the issue). The
-        // test kills the child directly so a 300 s `sleep` does not outlive the run; it
-        // stays a zombie under this test binary until the process exits, which is the
-        // same "unreaped" property being pinned, not a workaround for it.
-        //
-        // A direct `libc::kill`, not a shelled-out `kill -9`: matches this file's own
-        // idiom for "must actually kill" (`kill_process_group`, above) instead of
-        // depending on an external binary being on PATH, and the failure is reported
-        // rather than discarded (`prepare_sandbox_dirs` sets the same bar) — silently
-        // losing this cleanup is exactly the kind of orphan chela#78/#97 are about.
-        //
-        // SAFETY: `kill(2)` on a pid this test just captured from `execute_bash`'s own
-        // return value, with SIGKILL. Failure (already exited, permission) is expected
-        // and reported, not treated as fatal to the test.
-        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-            let error = std::io::Error::last_os_error();
-            eprintln!(
-                "chela: test cleanup could not kill pid {pid}: {error} — a `sleep 300` \
-                 may be left running for up to 5 minutes"
-            );
-        }
     }
 
     // ------------------------------------- timeout + output cap (chela#31 item 3)

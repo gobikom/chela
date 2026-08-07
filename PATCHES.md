@@ -3643,3 +3643,19 @@ production lines it does not have at 500/500. Filed as a follow-up with this rea
 than shipped as a false reading.
 
 Closes #108. Epic chela#103 (M3).
+
+## chela#97 — `run_in_background` removed from v0 surface (2026-08-08)
+
+Option 4 of the four listed on chela#78/#97: drop `run_in_background` from the v0 tool
+surface until the policy engine (v1, `chela-policy`) can govern it. Background children
+were spawned tracked-nowhere with no timeout, no output cap, and no reap — the exact
+"uncontrolled spawn" shape chela#31 exists to close.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-08 | crates/chela-tools/src/bash.rs | `execute_bash` returns `Err(Unsupported)` when `run_in_background: true` | chela#97. The field stays in the serde struct (deny_unknown_fields would break callers), but the code path is rejected before spawn. |
+| 2026-08-08 | crates/chela-tools/src/lib.rs | `bash` spec description no longer names `run_in_background` as an exception | The sentence added by chela#78 described a feature that no longer ships. |
+
+Supersedes the chela#78 PATCHES entry above: that was Option 1 (say so in the spec); this
+is Option 4 (remove it). The tests from #78 are replaced with rejection tests that verify
+the feature is actually blocked.

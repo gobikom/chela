@@ -78,19 +78,14 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             // `cargo build` legitimately runs past two minutes, and the model can only know
             // to ask for longer if the spec says so.
             //
-            // The `run_in_background` sentence is chela#78: every bound the first three
-            // sentences claim is enforced only on the foreground path
-            // (`execute_bash`/`run_capped` in bash.rs). The background path returns as soon
-            // as the child is spawned, so none of those bounds have run yet when the caller
-            // gets its result back — stating the timeout without this exception would be
-            // exactly the kind of claim outrunning its check this file exists to avoid.
+            // chela#97: `run_in_background` removed from v0 — background children were
+            // spawned tracked-nowhere with no timeout, cap, or reap. The field is still
+            // accepted by serde (deny_unknown_fields would break callers that send it)
+            // but `execute_bash` returns an error when it is true.
             description: "Execute a shell command in the current workspace. Commands are \
                           killed after 120000 ms unless `timeout` is given; `timeout` is \
                           capped at 600000 ms. Output beyond 10 MiB is truncated and the \
-                          command killed. None of that applies when `run_in_background` is \
-                          true: the command is spawned detached and this call returns \
-                          immediately with its pid — no timeout, no output cap, and no \
-                          reaping.",
+                          command killed.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1048,36 +1043,19 @@ mod tests {
         );
     }
 
-    /// chela#78: the first three sentences of the `bash` description claim a timeout, an
-    /// output cap, and (by omission) a reap — none of which the background path
-    /// (`run_in_background: true`) honours. A spec that asserts them without exception is
-    /// exactly the "claim outrunning its check" pattern chela#31 item 3 corrected for the
-    /// foreground path, reintroduced from the other side.
-    ///
-    /// Perturbation: delete the added sentence and this goes red — the description would
-    /// once again claim commands are killed after 120000 ms with no stated exception, which
-    /// is false for `run_in_background: true` (pinned at the runtime level by
-    /// `bash::tests::background_commands_bypass_every_bound_the_spec_names`).
+    /// chela#97: run_in_background removed from v0. The spec must no longer
+    /// name it as an exception to the bounds it claims.
     #[test]
-    fn bash_spec_names_the_bound_background_commands_escape() {
+    fn bash_spec_does_not_advertise_removed_background_feature() {
         let bash = chela_tool_specs()
             .into_iter()
             .find(|spec| spec.name == "bash")
             .expect("bash tool spec must exist");
-
         assert!(
-            bash.description.contains("run_in_background"),
-            "the spec claims a timeout and an output cap but never names the field that \
-             escapes both: {:?}",
+            !bash.description.contains("run_in_background"),
+            "the spec still names a removed feature: {:?}",
             bash.description
         );
-        for exception in ["no timeout", "no output cap", "no reaping"] {
-            assert!(
-                bash.description.contains(exception),
-                "the spec must say background commands get {exception:?}, got: {:?}",
-                bash.description
-            );
-        }
     }
 
     #[test]
