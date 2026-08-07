@@ -286,11 +286,11 @@ seq 1 600 | sed 's/^/const _P/;s/$/: u8 = 0;/' > "$PROD_TREE/crates/chela/src/li
 prod_output=$(cd "$PROD_TREE" && scripts/loc-gate.sh 2>&1 || true)
 if (cd "$PROD_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
   rm -rf "$PROD_TREE"
-  echo "SELF-TEST FAIL: gate passed 600 PRODUCTION lines against a budget of 500 — the new"
+  echo "SELF-TEST FAIL: gate passed 600 PRODUCTION lines against a budget of 510 — the new"
   echo "                counting has stopped biting, which is worse than the old over-count"
   exit 1
 fi
-if ! grep -q "chela = 600 LOC > budget 500" <<<"$prod_output"; then
+if ! grep -q "chela = 600 LOC > budget 510" <<<"$prod_output"; then
   rm -rf "$PROD_TREE"
   echo "SELF-TEST FAIL: over-budget production must be named with its real figure, got:"
   printf '%s\n' "$prod_output"; exit 1
@@ -622,7 +622,7 @@ DELTA_TREE=$(fixture_tree)
   # THIRD pin on that baseline, after loc-budget.toml and the whole-tree assertions below:
   # raising the baseline past it turns the fixture green-side-up and silently inverts what it
   # tests, so it moves in the same commit as the other two (chela#28 raised 389 → 457;
-  # chela#108 raised 457 → 515, which 500 generated lines no longer exceeded — hence 600).
+  # chela#108 raised 457 → 515; issue sweep raised 515 → 522).
   seq 1 600 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
   printf '}\n'
 } > "$DELTA_TREE/crates/chela/src/lib.rs"
@@ -630,7 +630,7 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # THE EXACT NUMBER. Required in round 2, reported done, and not applied — this line was
 # byte-identical across both commits while the report said otherwise. A substring match here
 # passes with the delta hardcoded to +1 against a true difference of 200.
-if ! grep -q "test LOC +88 vs baseline 515" <<<"$delta_output"; then
+if ! grep -q "test LOC +81 vs baseline 522" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -669,12 +669,12 @@ expect_line() {
 expect_line "chela-context = 2273 / 3500 (excluded 1408 test LOC)"
 expect_line "chela-kernel = 2093 / 6000 (excluded 2481 test LOC)"
 expect_line "chela-policy = 395 / 2500 (excluded 492 test LOC)"
-expect_line "chela-providers = 3675 / 4000 (excluded 3733 test LOC)"
+expect_line "chela-providers = 3675 / 4000 (excluded 3757 test LOC)"
 expect_line "chela-rpc = 1 / 1500 (excluded 0 test LOC)"
-expect_line "chela-tools = 3119 / 4000 (excluded 2660 test LOC)"
+expect_line "chela-tools = 3129 / 4000 (excluded 2690 test LOC)"
 expect_line "chela-transport = 265 / 1500 (excluded 327 test LOC)"
-expect_line "chela = 504 / 510 (excluded 522 test LOC)"
-expect_line "total = 12325 / 25000 (excluded 11623 test LOC)"
+expect_line "chela = 509 / 510 (excluded 522 test LOC)"
+expect_line "total = 12340 / 25000 (excluded 11677 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line
@@ -727,7 +727,7 @@ SYMLINK_TREE=$(fixture_tree)
 seq 1 700 | sed 's/^/const _S/;s/$/: u8 = 0;/' > "$SYMLINK_TREE/hidden.rs"
 ln -s ../../../hidden.rs "$SYMLINK_TREE/crates/chela/src/lib.rs"
 symlink_output=$(cd "$SYMLINK_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 700 LOC > budget 500" <<<"$symlink_output"; then
+if ! grep -q "chela = 700 LOC > budget 510" <<<"$symlink_output"; then
   rm -rf "$SYMLINK_TREE"
   echo "SELF-TEST FAIL: a symlinked source file must be counted, got:"
   printf '%s\n' "$symlink_output"; exit 1
@@ -742,7 +742,7 @@ seq 1 800 | sed 's/^/const _D/;s/$/: u8 = 0;/' > "$SYMDIR_TREE/outside/big.rs"
 ln -s ../../../outside "$SYMDIR_TREE/crates/chela/src/sub"
 printf 'const A: u8 = 0;\n' > "$SYMDIR_TREE/crates/chela/src/lib.rs"
 symdir_output=$(cd "$SYMDIR_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 801 LOC > budget 500" <<<"$symdir_output"; then
+if ! grep -q "chela = 801 LOC > budget 510" <<<"$symdir_output"; then
   rm -rf "$SYMDIR_TREE"
   echo "SELF-TEST FAIL: a symlinked DIRECTORY must be descended, got:"
   printf '%s\n' "$symdir_output"; exit 1
@@ -771,14 +771,14 @@ rm -rf "$LOOP_TREE"
 #     AND NEVER WRITTEN.
 NUMERIC_TREE=$(fixture_tree)
 printf 'const A: u8 = 0;\n' > "$NUMERIC_TREE/crates/chela/src/lib.rs"
-sed -i 's/^chela = 500$/chela = 500 # inline comment/' "$NUMERIC_TREE/loc-budget.toml"
+sed -i 's/^chela = 510$/chela = 510 # inline comment/' "$NUMERIC_TREE/loc-budget.toml"
 inline_output=$(cd "$NUMERIC_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = 1 / 500" <<<"$inline_output"; then
+if ! grep -q "chela = 1 / 510" <<<"$inline_output"; then
   rm -rf "$NUMERIC_TREE"
-  echo "SELF-TEST FAIL: an inline comment after a budget must still parse as 500, got:"
+  echo "SELF-TEST FAIL: an inline comment after a budget must still parse as 510, got:"
   printf '%s\n' "$inline_output"; exit 1
 fi
-sed -i 's/^chela = 500 # inline comment$/chela = notanumber/' "$NUMERIC_TREE/loc-budget.toml"
+sed -i 's/^chela = 510 # inline comment$/chela = notanumber/' "$NUMERIC_TREE/loc-budget.toml"
 if (cd "$NUMERIC_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
   rm -rf "$NUMERIC_TREE"
   echo "SELF-TEST FAIL: gate passed with a non-numeric budget — silently disabled"; exit 1
