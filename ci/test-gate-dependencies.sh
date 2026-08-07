@@ -319,7 +319,8 @@ for script in $ALL_SCRIPTS; do
   fi
 
   checked=$((checked + 1))
-  if PYTHONPATH="$SHIM" PATH="$TOOL_SHIM:$PATH" "$REPO/$script" > /dev/null 2>&1; then
+  script_out=$(PYTHONPATH="$SHIM" PATH="$TOOL_SHIM:$PATH" "$REPO/$script" 2>&1) && script_ec=0 || script_ec=$?
+  if [ "$script_ec" -eq 0 ]; then
     if allowlisted "$script"; then
       echo "GATE-DEPS ok:   $script passes without third-party modules (allowlisted)"
       allowed=$((allowed + 1))
@@ -341,6 +342,9 @@ for script in $ALL_SCRIPTS; do
     echo "  under the shim, so nothing was learned about its dependency behaviour. Either"
     echo "  its environment is incomplete (it may need a tool this harness does not shim),"
     echo "  or the allowlist entry is wrong. Both are answers this run cannot pick between."
+    echo "  --- script output (last 30 lines) ---"
+    printf '%s\n' "$script_out" | tail -30
+    echo "  --- end ---"
     exit 2
   else
     echo "GATE-DEPS ok:   $script hard-fails when a dependency is missing"
