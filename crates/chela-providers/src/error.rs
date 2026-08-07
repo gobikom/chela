@@ -93,6 +93,24 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// Whether this error represents an authentication/authorization failure.
+    ///
+    /// Used by chela-tools to propagate the auth distinction through RuntimeError
+    /// so the exit-code mapper can produce exit 3 (ProviderAuth) instead of exit 1
+    /// (TaskFailed) for mid-run auth failures (chela#116).
+    #[must_use]
+    pub fn is_auth_failure(&self) -> bool {
+        match self {
+            Self::MissingApiKey | Self::ExpiredOAuthToken | Self::Auth(_) => true,
+            Self::Api { status, .. } => {
+                status == &reqwest::StatusCode::UNAUTHORIZED
+                    || status == &reqwest::StatusCode::FORBIDDEN
+            }
+            Self::RetriesExhausted { last_error, .. } => last_error.is_auth_failure(),
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {

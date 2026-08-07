@@ -101,6 +101,8 @@ pub struct RuntimeError {
     message: String,
     /// `Some` only for a terminal L1 policy-capability denial. See [`Self::policy_blocked`].
     policy_id: Option<String>,
+    /// Mid-run authentication/authorization failure (chela#116 item 1).
+    auth_failure: bool,
 }
 
 impl RuntimeError {
@@ -109,6 +111,17 @@ impl RuntimeError {
         Self {
             message: message.into(),
             policy_id: None,
+            auth_failure: false,
+        }
+    }
+
+    /// A mid-run authentication failure (401/403 during a turn, not at startup).
+    #[must_use]
+    pub fn auth(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            policy_id: None,
+            auth_failure: true,
         }
     }
 
@@ -125,6 +138,7 @@ impl RuntimeError {
         Self {
             message: reason.to_string(),
             policy_id: Some(policy_id.to_string()),
+            auth_failure: false,
         }
     }
 
@@ -133,6 +147,11 @@ impl RuntimeError {
     #[must_use]
     pub fn policy_id(&self) -> Option<&str> {
         self.policy_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_auth_failure(&self) -> bool {
+        self.auth_failure
     }
 }
 

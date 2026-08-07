@@ -669,17 +669,25 @@ impl ApiClient for AnthropicRuntimeClient {
         };
 
         self.runtime.block_on(async {
+            let to_runtime_error = |error: chela_providers::ApiError| {
+                if error.is_auth_failure() {
+                    RuntimeError::auth(error.to_string())
+                } else {
+                    RuntimeError::new(error.to_string())
+                }
+            };
+
             let mut stream = self
                 .client
                 .stream_message(&message_request)
                 .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                .map_err(to_runtime_error)?;
             let mut stream_events = Vec::new();
 
             while let Some(event) = stream
                 .next_event()
                 .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?
+                .map_err(to_runtime_error)?
             {
                 stream_events.push(event);
             }
@@ -713,7 +721,7 @@ impl ApiClient for AnthropicRuntimeClient {
                     ..message_request.clone()
                 })
                 .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+                .map_err(&to_runtime_error)?;
             Ok(response_to_events(response))
         })
     }

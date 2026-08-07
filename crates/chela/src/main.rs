@@ -50,7 +50,7 @@ EXIT CODES:
     0   clean
     1   task failed: the agent reported it via done, or the turn errored
     2   policy capability denied (L1)
-    3   credential unresolved at startup, or login failed; mid-run auth exits 1
+    3   credential unresolved at startup or mid-run (401/403), or login failed
     4   context exhausted: compaction could not free enough room to continue
     10  internal error
 ";
@@ -73,11 +73,12 @@ fn main() -> ProcessExitCode {
         },
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Err(message) => {
-            // Usage errors go to stderr so they never pollute the event stream on stdout —
-            // a consumer parsing stdout as NDJSON must not receive prose.
             eprintln!("chela: {message}\n");
             eprint!("{USAGE}");
-            exit(ExitCode::Internal)
+            // Emit a terminal error event so a stream-parsing consumer gets a
+            // structured signal rather than an empty stdout + exit code (chela#116 item 2).
+            let emitter = StreamEmitter::stdout();
+            exit(fail(&emitter, ExitCode::Internal, "usage", &message))
         }
     }
 }
@@ -455,9 +456,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
 /// Maps a failed turn onto its exit code and `error.code` (see the module doc for the L1/L2 split).
 fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode, &'static str) {
-    match error.policy_id() {
-        Some(_) => (ExitCode::PolicyBlock, "policy_capability_denied"),
-        None => (ExitCode::TaskFailed, "turn_failed"),
+    if let Some(_) = error.policy_id() {
+        (ExitCode::PolicyBlock, "policy_capability_denied")
+    } else if error.is_auth_failure() {
+        (ExitCode::ProviderAuth, "provider_auth")
+    } else {
+        (ExitCode::TaskFailed, "turn_failed")
     }
 }
 
@@ -577,6 +581,14 @@ mod tests {
         let (code, error_code) = exit_outcome_for_turn_error(&error);
         assert_eq!(code, ExitCode::PolicyBlock);
         assert_eq!(error_code, "policy_capability_denied");
+    }
+
+    #[test]
+    fn exit_outcome_maps_auth_failure_to_provider_auth() {
+        let error = RuntimeError::auth("401 Unauthorized");
+        let (code, error_code) = exit_outcome_for_turn_error(&error);
+        assert_eq!(code, ExitCode::ProviderAuth);
+        assert_eq!(error_code, "provider_auth");
     }
 
     #[test]

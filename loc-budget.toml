@@ -22,7 +22,7 @@ chela-context = 3500
 chela-policy = 2500
 chela-transport = 1500
 chela-rpc = 1500
-chela = 500
+chela = 510
 
 [total]
 max = 25000
@@ -47,4 +47,4 @@ chela-providers = 3733
 chela-rpc = 0
 chela-tools = 2605
 chela-transport = 327
-chela = 515
+chela = 522
