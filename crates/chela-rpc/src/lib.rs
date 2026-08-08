@@ -1,1 +1,13 @@
-//! chela-rpc — Phase 0 stub. See design doc §4.
+//! MCP client for chela — stdio transport, JSON-RPC 2.0.
+//!
+//! Provides [`McpClient`] for connecting to a single MCP server and
+//! [`McpRegistry`] for managing multiple servers with tool name prefixing.
+
+pub mod jsonrpc;
+pub mod mcp;
+pub mod names;
+pub mod registry;
+
+pub use mcp::{McpClient, McpError, McpToolDef};
+pub use names::ToolNameMap;
+pub use registry::McpRegistry;
