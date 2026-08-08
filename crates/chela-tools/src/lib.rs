@@ -720,8 +720,13 @@ impl ApiClient for AnthropicRuntimeClient {
                 input_schema: mcp_def.input_schema.clone(),
             });
         }
+        let api_model = self
+            .model
+            .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+            .unwrap_or(&self.model)
+            .to_string();
         let message_request = MessageRequest {
-            model: self.model.clone(),
+            model: api_model,
             max_tokens: self.loop_config.max_output_tokens,
             messages: convert_messages(&request.messages),
             system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n")),

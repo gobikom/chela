@@ -89,6 +89,7 @@ pub enum AuthSource {
 /// site still hardcoded, so this doc named two when there were three — the same class of
 /// divergence, in a comment about preventing it.
 pub const AGENT_MODEL_PREFIX: &str = "agent/";
+pub const CHELA_MODEL_PREFIX: &str = "chela/";
 
 /// Resolve the credential a run should start with, given the model it will use.
 ///

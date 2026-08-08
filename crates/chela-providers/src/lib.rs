@@ -23,7 +23,7 @@ pub use anthropic::{
 };
 pub use client::{
     oauth_token_is_expired, read_base_url, resolve_saved_oauth_token, resolve_startup_auth,
-    AnthropicClient, AuthSource, MessageStream, AGENT_MODEL_PREFIX,
+    AnthropicClient, AuthSource, MessageStream, AGENT_MODEL_PREFIX, CHELA_MODEL_PREFIX,
 };
 pub use error::{
     classify_auth_failure, ApiError, BaseUrlProblem, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
