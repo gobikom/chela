@@ -80,7 +80,7 @@ fn main() -> ProcessExitCode {
             eprint!("{USAGE}");
             // Emit a terminal error event so a stream-parsing consumer gets a
             // structured signal rather than an empty stdout + exit code (chela#116 item 2).
-            let emitter = StreamEmitter::stdout();
+            let emitter = build_emitter();
             exit(fail(&emitter, ExitCode::Internal, "usage", &message))
         }
     }
@@ -275,7 +275,10 @@ impl TurnObserver for StreamObserver {
         self.context_gauge.store(pct.max(1), Ordering::Relaxed);
     }
     fn on_compact(&mut self, before: usize, after: usize) {
-        eprintln!("[compact-event] before={before} after={after}");
+        self.emitter.emit_lossy(&Event::Compact {
+            before_tokens: before,
+            after_tokens: after,
+        });
     }
 }
 
@@ -340,7 +343,7 @@ fn build_policy_context(
 }
 
 fn run_one_shot(options: OneShotOptions) -> ExitCode {
-    let emitter = StreamEmitter::stdout();
+    let emitter = build_emitter();
 
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
@@ -571,12 +574,22 @@ fn today() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Stdout, optionally teed to a JSONL log file (`CHELA_EVENT_LOG=1`, chela#181).
+fn build_emitter() -> StreamEmitter {
+    let now = chela_transport::unix_now();
+    let path = chela_kernel::event_log_path_if_enabled(now).unwrap_or_else(|error| {
+        eprintln!("chela: bad CHELA_EVENT_LOG path ({error}); stdout only");
+        None
+    });
+    StreamEmitter::stdout_or_logged(path.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_policy_context, exit_code_for_completed_turn, exit_outcome_for_turn_error,
-        known_credential_paths, path_might_hold_credentials, resolve_policy_choice,
-        stop_reason_for, today, Cli, OneShotOptions, PolicyChoice, TurnEnd,
+        build_emitter, build_policy_context, exit_code_for_completed_turn,
+        exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
+        resolve_policy_choice, stop_reason_for, today, Cli, OneShotOptions, PolicyChoice, TurnEnd,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
@@ -1161,5 +1174,44 @@ mod tests {
         assert!(year >= 2026, "{rendered}");
         assert!((1..=12).contains(&month), "{rendered}");
         assert!((1..=31).contains(&day), "{rendered}");
+    }
+
+    // --- chela#181: CHELA_EVENT_LOG wiring --------------------------------------------------
+    // Path/timestamp construction is `chela_kernel::event_log_path` and tested there
+    // (crates/chela-kernel/src/config.rs) — only the CLI-level gate is tested here.
+
+    #[test]
+    fn build_emitter_only_creates_a_log_file_when_chela_event_log_is_1() {
+        // AC1 + AC4 together: unset must cost zero file I/O, `=1` must produce exactly one
+        // JSONL file named with the session.
+        let _guard = test_env_lock();
+        let home =
+            std::env::temp_dir().join(format!("chela-build-emitter-test-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("create temp home");
+        let _home_env = EnvVarGuard::set("CHELA_HOME", &home);
+        let _session_env = EnvVarGuard::set_str("CHELA_SESSION_NAME", "build-emitter-test");
+        std::env::remove_var("CHELA_EVENT_LOG");
+
+        let _disabled = build_emitter();
+        assert!(
+            !home.join("logs").exists(),
+            "CHELA_EVENT_LOG unset must not create ~/.chela/logs"
+        );
+
+        let _log_env = EnvVarGuard::set_str("CHELA_EVENT_LOG", "1");
+        let _enabled = build_emitter();
+        let entries: Vec<_> = std::fs::read_dir(home.join("logs"))
+            .expect("read logs dir")
+            .filter_map(std::result::Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one log file must be created");
+        let file_name = entries[0].file_name();
+        let file_name = file_name.to_str().expect("utf8 file name");
+        assert!(
+            file_name.starts_with("events-build-emitter-test-"),
+            "{file_name}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

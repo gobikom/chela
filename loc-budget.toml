@@ -22,7 +22,11 @@ chela-context = 3500
 chela-policy = 2500
 chela-transport = 1500
 chela-rpc = 1500
-chela = 530
+# 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
+# in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
+# the emitter tee in chela-transport, both far under budget — this is only the CLI glue that
+# necessarily stays in the binary crate.
+chela = 545
 
 [total]
 max = 25000
@@ -41,10 +45,10 @@ max = 25000
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
 chela-context = 1431
-chela-kernel = 2462
+chela-kernel = 2554
 chela-policy = 492
 chela-providers = 3812
 chela-rpc = 0
 chela-tools = 2588
-chela-transport = 328
-chela = 541
+chela-transport = 674
+chela = 575

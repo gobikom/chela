@@ -41,6 +41,30 @@ python3 bench/run.py --tasks bench/tasks/smoke --max-runs 2 --harness claude-cod
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
 
+## Event log (JSONL)
+
+chela always streams NDJSON events to stdout. Set `CHELA_EVENT_LOG=1` to also tee every
+event to a log file, so an operator can inspect what a run did after the fact without
+having captured stdout live:
+
+```bash
+CHELA_EVENT_LOG=1 chela -p "<task>"
+# writes: ~/.chela/logs/events-{session}-{timestamp}-{pid}.jsonl
+#   session   — $CHELA_SESSION_NAME, else "chela" (sanitized to [A-Za-z0-9_-])
+#   timestamp — UTC, YYYYMMDDTHHMMSS
+#   pid       — process ID (prevents same-second collision between concurrent runs)
+```
+
+Off by default — zero file I/O when the env var is unset. A log-write failure (full disk,
+permissions) degrades to a stderr warning and never affects the run or its exit code; only
+a failure to reach stdout is treated as a delivery failure.
+
+Tail a log human-readably with `jq`:
+
+```bash
+tail -f ~/.chela/logs/events-*.jsonl | jq -r '"\(.type) \(.text // .name // .message // "")"'
+```
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

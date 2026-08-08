@@ -11,7 +11,9 @@
 //! discipline (approved plan, "v0 non-foreclosure requirements" §2). If you find yourself
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -27,13 +29,14 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// ARI stream events.
 ///
 /// `#[non_exhaustive]`: additive variants must not break consumers (binding requirement
-/// from the plan's "v1/v2 design inputs" §1). v1/v2 add `thinking`, `policy_block`,
-/// `approval_request`, `compact`, and `message_in`; a consumer matching on this enum must
-/// carry a wildcard arm, and a consumer *parsing* the wire format must tolerate an
-/// unrecognised `type` rather than failing the stream.
+/// from the plan's "v1/v2 design inputs" §1). v1/v2 add `thinking`, `approval_request`,
+/// and `message_in`; a consumer matching on this enum must carry a wildcard arm, and a
+/// consumer *parsing* the wire format must tolerate an unrecognised `type` rather than
+/// failing the stream.
 ///
-/// v0 emits the seven variants below. The others are named in design §7 and are absent
-/// here rather than stubbed, so nothing claims support it does not have.
+/// v0 emitted seven variants; `policy_block` (M1b) and `compact` (chela#181) followed.
+/// The remaining ones are named in design §7 and are absent here rather than stubbed, so
+/// nothing claims support it does not have.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -97,6 +100,33 @@ pub enum Event {
         fatal: bool,
         message: String,
     },
+    /// Compaction ran on the session. Wired from `TurnObserver::on_compact` (chela#181) —
+    /// previously that callback only `eprintln!`ed, so an operator watching the NDJSON
+    /// stream (or its optional log-file tee) had no structured signal that a compaction
+    /// happened at all.
+    Compact {
+        before_tokens: usize,
+        after_tokens: usize,
+    },
+}
+
+impl Event {
+    /// The wire `type` tag, matching this enum's `#[serde(rename_all = "snake_case")]`.
+    /// Used to name the event in the event-log circuit breaker's one-time error message
+    /// (chela#181 review, PR #184) — a bare `{error}` did not say WHICH write failed.
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::TurnStart { .. } => "turn_start",
+            Self::ToolCall { .. } => "tool_call",
+            Self::ToolResult { .. } => "tool_result",
+            Self::PolicyBlock { .. } => "policy_block",
+            Self::Message { .. } => "message",
+            Self::Heartbeat { .. } => "heartbeat",
+            Self::TurnEnd { .. } => "turn_end",
+            Self::Error { .. } => "error",
+            Self::Compact { .. } => "compact",
+        }
+    }
 }
 
 /// Process exit codes, per design §7.
@@ -132,29 +162,56 @@ impl ExitCode {
     }
 }
 
-/// Serialises events as newline-delimited JSON to a shared sink.
+/// The two sinks a [`StreamEmitter`] may write to, behind one lock.
+///
+/// A single mutex wraps both `stdout` and `log_file` — not one lock each — so the
+/// heartbeat thread and the main turn thread can never interleave such that stdout and
+/// the log file disagree on event order (chela#181, peer-review round 2).
+struct EmitterInner {
+    stdout: Box<dyn Write + Send>,
+    /// Optional tee target. `None` when `CHELA_EVENT_LOG` is unset — the ordinary case —
+    /// so a disabled log costs one `Option` check per emit, no file I/O.
+    log_file: Option<BufWriter<File>>,
+}
+
+/// Serialises events as newline-delimited JSON to a shared sink, with an optional
+/// second sink (a JSONL log file) tee'd alongside it.
 ///
 /// Cloneable and thread-safe so the heartbeat thread and the main turn can write to the
-/// same stdout without interleaving a partial line.
+/// same stdout (and log file) without interleaving a partial line.
 #[derive(Clone)]
 pub struct StreamEmitter {
-    sink: Arc<Mutex<Box<dyn Write + Send>>>,
-    /// Set when any emit failed for a reason other than the consumer going away.
+    inner: Arc<Mutex<EmitterInner>>,
+    /// Set when any *stdout* emit failed for a reason other than the consumer going away.
     ///
     /// Exists because `emit_lossy` used to discard the `Result` while the caller derived its
     /// exit code purely from the logical outcome — so a genuinely completed turn could exit 0
     /// with the consumer's stdout never having received `turn_end`. For a binary whose entire
     /// contract is NDJSON on stdout, exit 0 has to mean the stream was DELIVERED, not that the
     /// turn logically succeeded.
+    ///
+    /// A log-file write failure never sets this flag — the log is best-effort observability,
+    /// not the delivery contract (chela#181).
     delivery_failed: Arc<AtomicBool>,
+    /// Set on the FIRST failed write/flush to the log file. Once set, `emit` skips even
+    /// attempting the log write on every later call — a circuit breaker so a log file that
+    /// goes bad mid-run (disk full, permissions changed underneath it) does not spam stderr
+    /// once per event for the rest of the session (review finding, chela#181 PR #184).
+    /// Independent of `delivery_failed`: a broken log file is still not a delivery failure —
+    /// see that field's doc.
+    log_failed: Arc<AtomicBool>,
 }
 
 impl StreamEmitter {
     #[must_use]
     pub fn new(sink: Box<dyn Write + Send>) -> Self {
         Self {
-            sink: Arc::new(Mutex::new(sink)),
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: sink,
+                log_file: None,
+            })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -163,24 +220,105 @@ impl StreamEmitter {
         Self::new(Box::new(io::stdout()))
     }
 
-    /// Write one event as a single line and flush.
+    /// Like [`Self::stdout`], but also tees every emitted event into `path` as a JSONL
+    /// log file (chela#181). `path`'s parent directories are created if missing; the file
+    /// itself is created (truncated), not appended — each run gets a fresh file, so the
+    /// caller is expected to pass a timestamp-unique path.
+    ///
+    /// A failure to write or flush the log file afterwards is reported to stderr and does
+    /// NOT affect [`Self::delivery_failed`] or the `Result` of `emit` — see [`EmitterInner`].
     ///
     /// # Errors
-    /// Returns the underlying I/O error. Flushing per line is required, not an
+    /// Returns the I/O error from creating the parent directory or the log file itself.
+    /// This constructor-time failure is the one case that IS propagated: if the operator
+    /// asked for a log and the path cannot even be created, that is worth failing loudly
+    /// at startup rather than silently degrading into "logging never worked this run".
+    pub fn with_log_file(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            create_log_dir(parent)?;
+        }
+        let file = create_log_file(path)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(io::stdout()),
+                log_file: Some(BufWriter::new(file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// `stdout()` when `path` is `None`; otherwise `with_log_file(path)`, degraded to
+    /// `stdout()` with a stderr warning if that fails. The CLI entrypoint's single
+    /// constructor call for an optional log path (chela#181) — a log is observability, so
+    /// its own open failure must not be able to fail the caller.
+    #[must_use]
+    pub fn stdout_or_logged(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::stdout();
+        };
+        Self::with_log_file(path).unwrap_or_else(|error| {
+            eprintln!(
+                "chela: could not open event log {}: {error}; continuing with stdout only",
+                path.display()
+            );
+            Self::stdout()
+        })
+    }
+
+    /// Write one event as a single line and flush, to stdout and (if configured and not
+    /// yet tripped — see [`Self::log_failed`]) the log file.
+    ///
+    /// # Errors
+    /// Returns the underlying stdout I/O error. Flushing per line is required, not an
     /// optimisation choice: a consumer tailing the stream to detect a stall cannot
-    /// distinguish "no events yet" from "events buffered in our process".
+    /// distinguish "no events yet" from "events buffered in our process". The log file,
+    /// if present, is written and flushed under the same lock (preserving total order
+    /// with stdout) but its errors are swallowed to stderr rather than returned — see
+    /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
         // Serialise before taking the lock so a serialisation failure cannot poison it.
         let mut line = serde_json::to_string(event)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         line.push('\n');
 
-        let mut sink = self
-            .sink
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sink.write_all(line.as_bytes())?;
-        sink.flush()
+
+        // stdout first, under the same lock as the log write below — this is what keeps
+        // the two sinks in the same order when multiple threads (main turn + heartbeat)
+        // call emit concurrently.
+        let stdout_result = inner
+            .stdout
+            .write_all(line.as_bytes())
+            .and_then(|()| inner.stdout.flush());
+
+        if let Some(log_file) = inner.log_file.as_mut() {
+            // Circuit breaker (chela#181 review, PR #184): once a log write has failed
+            // once, stop even TRYING for the rest of the session — a run with thousands of
+            // events must not print thousands of identical stderr lines for a disk that is
+            // never coming back.
+            if !self.log_failed.load(Ordering::Relaxed) {
+                if let Err(error) = log_file
+                    .write_all(line.as_bytes())
+                    .and_then(|()| log_file.flush())
+                {
+                    // Best-effort: the event log is observability, not the delivery
+                    // contract. Never escalate this into `delivery_failed` or the
+                    // returned `Result` — only trip the breaker and warn once.
+                    self.log_failed.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "chela: event log write failed ({}): {error} — log disabled for \
+                         remainder of session",
+                        event.type_name()
+                    );
+                }
+            }
+        }
+
+        stdout_result
     }
 
     /// Emit, recording any failure that is not the consumer going away.
@@ -213,6 +351,14 @@ impl StreamEmitter {
     /// Record an internal failure that is not itself an emit error.
     pub fn note_delivery_failure(&self) {
         self.delivery_failed.store(true, Ordering::Relaxed);
+    }
+
+    /// True once a log-file write has failed and the circuit breaker (see
+    /// [`Self::log_failed`]) has disabled further log writes for the rest of the session.
+    /// Independent of [`Self::delivery_failed`] — a broken log never fails delivery.
+    #[must_use]
+    pub fn log_disabled(&self) -> bool {
+        self.log_failed.load(Ordering::Relaxed)
     }
 
     /// Start emitting heartbeats until the returned guard is dropped.
@@ -284,12 +430,63 @@ pub fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Create the event-log directory at `0o700` (owner read/write/execute only) on unix.
+///
+/// The event log is a transcript — `tool_call`/`tool_result` events carry prompts and tool
+/// output verbatim — so it must not inherit the process umask on a lax host and end up
+/// group- or world-readable by default (review finding, chela#181 PR #184). Matches the
+/// simpler of the two patterns in `chela-providers/src/oauth.rs` (that crate's
+/// `create_private_dir` additionally re-chmods an EXISTING directory and defends against
+/// symlink substitution for a credential store; this is disposable observability output,
+/// not a credential, so the lighter create-time-only mode is sufficient here).
+#[cfg(unix)]
+fn create_log_dir(dir: &Path) -> io::Result<()> {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+    DirBuilder::new().mode(0o700).recursive(true).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_log_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Create (truncating) the event-log file at `0o600` (owner read/write only) on unix — same
+/// reasoning as [`create_log_dir`].
+#[cfg(unix)]
+fn create_log_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_log_file(path: &Path) -> io::Result<File> {
+    File::create(path)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Event, ExitCode, StreamEmitter, HEARTBEAT_INTERVAL};
-    use std::io::Write;
-    use std::sync::atomic::AtomicU8;
+    use super::{EmitterInner, Event, ExitCode, StreamEmitter, HEARTBEAT_INTERVAL};
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+    use std::sync::atomic::{AtomicBool, AtomicU8};
     use std::sync::{Arc, Mutex};
+
+    /// Unique path for a test-owned log file. `process::id()` keeps separate `cargo test`
+    /// invocations from colliding; the literal `name` keeps concurrently-running tests
+    /// within one process from colliding with each other (same pattern as
+    /// `crates/chela/src/main.rs`'s `chela_home` test helper).
+    fn temp_log_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "chela-transport-test-{name}-{}.jsonl",
+            std::process::id()
+        ))
+    }
 
     /// Sink that records what was written, so tests assert on the wire bytes.
     #[derive(Clone, Default)]
@@ -639,5 +836,387 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(line)
                 .unwrap_or_else(|error| panic!("interleaved line ({error}): {line}"));
         }
+    }
+
+    // --- chela#181: optional JSONL event-log file sink -----------------------------------
+
+    #[test]
+    fn disabled_log_writes_only_to_stdout_and_allocates_no_file_sink() {
+        // `new()` (used by every test above and by `StreamEmitter::stdout()`) must leave
+        // `log_file` unset — this is what makes the disabled path zero-overhead (AC4).
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::Message {
+                text: "hi".to_string(),
+            })
+            .expect("emit");
+
+        assert!(
+            emitter.inner.lock().expect("lock").log_file.is_none(),
+            "log_file must be None when no log path was configured"
+        );
+        assert!(recorder.text().contains(r#""type":"message""#));
+    }
+
+    #[test]
+    fn enabled_log_tees_identical_jsonl_to_stdout_and_file() {
+        let path = temp_log_path("tee");
+        let file = File::create(&path).expect("create log file");
+        let recorder = Recorder::default();
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(recorder.clone()),
+                log_file: Some(BufWriter::new(file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        };
+
+        emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
+        emitter
+            .emit(&Event::Message {
+                text: "hi".to_string(),
+            })
+            .expect("emit");
+
+        let file_text = std::fs::read_to_string(&path).expect("read log file");
+        assert_eq!(
+            recorder.text(),
+            file_text,
+            "stdout and the log file must carry byte-identical NDJSON"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn log_write_failure_does_not_set_delivery_failed_and_the_stream_continues() {
+        // A file opened read-only fails on write with EBADF — a real, deterministic I/O
+        // error, not a mock — so the log-file arm of `emit()` genuinely exercises its
+        // error path instead of one contrived for a `Write` impl that never appears in
+        // production (the field's type is `BufWriter<File>`, not `Box<dyn Write>`).
+        let path = temp_log_path("readonly");
+        std::fs::write(&path, "").expect("create log file");
+        let readonly_file = File::open(&path).expect("reopen log file read-only");
+        let recorder = Recorder::default();
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(recorder.clone()),
+                log_file: Some(BufWriter::new(readonly_file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        };
+
+        emitter.emit_lossy(&Event::Message {
+            text: "ok".to_string(),
+        });
+
+        assert!(
+            !emitter.delivery_failed(),
+            "a log-file write failure must never be reported as a delivery failure"
+        );
+        assert!(
+            recorder.text().contains(r#""type":"message""#),
+            "stdout must still receive the event even though the log write failed"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stdout_failure_still_sets_delivery_failed_even_with_a_working_log_file() {
+        // Existing behaviour (an_undeliverable_event_is_recorded_not_swallowed) must be
+        // preserved once a log file is also attached — the log must not mask a stdout
+        // delivery failure.
+        let path = temp_log_path("stdout-fail");
+        let file = File::create(&path).expect("create log file");
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(FullSink),
+                log_file: Some(BufWriter::new(file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        };
+
+        emitter.emit_lossy(&Event::Message {
+            text: "x".to_string(),
+        });
+
+        assert!(
+            emitter.delivery_failed(),
+            "an ENOSPC stdout write must still be recorded even though the log file succeeded"
+        );
+        let logged = std::fs::read_to_string(&path).expect("read log file");
+        assert!(
+            logged.contains(r#""type":"message""#),
+            "the log file must still receive the event despite the stdout failure"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_emits_keep_stdout_and_log_file_in_identical_total_order() {
+        // The single-mutex design (chela#181 peer review) exists specifically so the
+        // heartbeat thread and the main turn thread cannot produce a stdout order that
+        // differs from the log-file order.
+        let path = temp_log_path("ordering");
+        let file = File::create(&path).expect("create log file");
+        let recorder = Recorder::default();
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(recorder.clone()),
+                log_file: Some(BufWriter::new(file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        };
+
+        let handles: Vec<_> = (0..8)
+            .map(|n| {
+                let emitter = emitter.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        emitter
+                            .emit(&Event::Message {
+                                text: format!("thread-{n}-{i}"),
+                            })
+                            .expect("emit");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("thread");
+        }
+
+        let stdout_text = recorder.text();
+        let file_text = std::fs::read_to_string(&path).expect("read log file");
+        assert_eq!(
+            stdout_text, file_text,
+            "single mutex must keep stdout and the log file in identical total order"
+        );
+        assert_eq!(stdout_text.lines().count(), 400);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compact_serialises_with_the_expected_shape() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::Compact {
+                before_tokens: 100,
+                after_tokens: 50,
+            })
+            .expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "compact");
+        assert_eq!(value["before_tokens"], 100);
+        assert_eq!(value["after_tokens"], 50);
+    }
+
+    #[test]
+    fn each_event_is_flushed_to_the_log_file_immediately() {
+        // `BufWriter` alone is not sufficient (plan §"Flush Semantics") — without an
+        // explicit `flush()` per event, a later line would still be sitting in the 8KB
+        // buffer, invisible to a second, independent file handle. Reading through a
+        // fresh handle after every write is what actually exercises that.
+        let path = temp_log_path("flush-each");
+        let file = File::create(&path).expect("create log file");
+        let recorder = Recorder::default();
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(recorder),
+                log_file: Some(BufWriter::new(file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        };
+
+        for turn in 0..5u32 {
+            emitter.emit(&Event::TurnStart { turn }).expect("emit");
+            let seen = std::fs::read_to_string(&path).expect("read log file");
+            assert_eq!(
+                seen.lines().count(),
+                (turn + 1) as usize,
+                "event {turn} must be on disk immediately, not buffered"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn with_log_file_creates_parent_directories_and_the_file() {
+        let base = std::env::temp_dir().join(format!(
+            "chela-transport-test-with-log-file-{}",
+            std::process::id()
+        ));
+        let path = base.join("nested").join("events.jsonl");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let emitter = StreamEmitter::with_log_file(&path).expect("with_log_file");
+        emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
+
+        assert!(
+            path.exists(),
+            "with_log_file must create missing parent directories and the log file"
+        );
+        let logged = std::fs::read_to_string(&path).expect("read log file");
+        assert!(logged.contains(r#""type":"turn_start""#));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- chela#181 review (PR #184): log-file permissions + write circuit breaker --------
+
+    #[test]
+    #[cfg(unix)]
+    fn with_log_file_restricts_directory_and_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("chela-transport-test-perms-{}", std::process::id()));
+        let path = base.join("nested").join("events.jsonl");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let _emitter = StreamEmitter::with_log_file(&path).expect("with_log_file");
+
+        let dir_mode = std::fs::metadata(path.parent().expect("parent"))
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "the event-log directory must be owner-only (got {dir_mode:o})"
+        );
+
+        let file_mode = std::fs::metadata(&path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            file_mode, 0o600,
+            "the event-log file must be owner-only (got {file_mode:o})"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_log_write_failure_trips_the_circuit_breaker() {
+        // Mirrors `log_write_failure_does_not_set_delivery_failed_and_the_stream_continues`'s
+        // read-only-file trick (a real EBADF, not a mock), but asserts the OTHER field the
+        // same failure must now flip.
+        let path = temp_log_path("trip-on-failure");
+        std::fs::write(&path, "").expect("create log file");
+        let readonly_file = File::open(&path).expect("reopen log file read-only");
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(Recorder::default()),
+                log_file: Some(BufWriter::new(readonly_file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(!emitter.log_disabled(), "clean before any emit");
+        emitter.emit_lossy(&Event::Message {
+            text: "x".to_string(),
+        });
+        assert!(
+            emitter.log_disabled(),
+            "a log-file write failure must trip the circuit breaker"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_tripped_circuit_breaker_skips_the_log_write_even_when_it_would_now_succeed() {
+        // Primes `log_failed` directly rather than forcing a real failure first — that
+        // isolates exactly the behaviour under test ("skip once tripped", the thing that
+        // stops the once-per-event stderr spam) from how the flag gets SET, which the test
+        // above already covers. The log file here is an ordinary writable file: if the
+        // breaker did not skip the write, this event would land in it and the assertion
+        // below would fail.
+        let path = temp_log_path("tripped");
+        let file = File::create(&path).expect("create log file");
+        let recorder = Recorder::default();
+        let emitter = StreamEmitter {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(recorder.clone()),
+                log_file: Some(BufWriter::new(file)),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(true)),
+        };
+
+        emitter.emit_lossy(&Event::Message {
+            text: "should not reach the log".to_string(),
+        });
+
+        let logged = std::fs::read_to_string(&path).expect("read log file");
+        assert_eq!(
+            logged, "",
+            "a tripped breaker must skip the log write entirely, not just fail it again"
+        );
+        assert!(
+            recorder.text().contains(r#""type":"message""#),
+            "stdout must be unaffected by the log breaker"
+        );
+        assert!(emitter.log_disabled(), "breaker must stay tripped");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stdout_or_logged_degrades_to_stdout_on_uncreatable_path() {
+        // Forces with_log_file to fail by pointing at a path whose parent is a regular
+        // file (not a directory), so create_log_dir fails with ENOTDIR. The returned
+        // emitter must still deliver to stdout — a log is observability, so its own open
+        // failure must not be able to fail the caller.
+        let base = std::env::temp_dir().join(format!(
+            "chela-transport-test-degrade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        // Create a regular file where we need a directory
+        std::fs::write(&base, "not-a-directory").expect("create blocker file");
+        let impossible_path = base.join("nested").join("events.jsonl");
+
+        let emitter = StreamEmitter::stdout_or_logged(Some(&impossible_path));
+
+        // Should have fallen back to stdout-only (no panic, no error propagation)
+        // Verify it can still emit successfully
+        let result = emitter.emit(&Event::Message {
+            text: "fallback works".to_string(),
+        });
+        assert!(
+            result.is_ok(),
+            "stdout_or_logged must return a working stdout emitter even when log path is uncreatable"
+        );
+        assert!(
+            !emitter.delivery_failed(),
+            "delivery_failed must not be set by a log-open failure"
+        );
+
+        let _ = std::fs::remove_file(&base);
+    }
+
+    #[test]
+    fn stdout_or_logged_with_none_returns_stdout_only() {
+        let emitter = StreamEmitter::stdout_or_logged(None);
+        let result = emitter.emit(&Event::Message {
+            text: "no log".to_string(),
+        });
+        assert!(result.is_ok(), "stdout-only emitter must work");
     }
 }

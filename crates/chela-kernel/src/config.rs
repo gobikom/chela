@@ -260,6 +260,92 @@ pub fn default_home() -> Result<PathBuf, ConfigError> {
         })
 }
 
+/// `~/.chela/logs/events-{session}-{timestamp}-{pid}.jsonl` — `$CHELA_HOME` resolution
+/// shared with [`default_home`]; `timestamp` is a compact UTC stamp, `pid` is
+/// `std::process::id()` (chela#181, the CLI's optional `CHELA_EVENT_LOG` file-sink path).
+///
+/// The pid is load-bearing, not decorative: `timestamp` alone is only second-resolution, so
+/// two runs of the same session started within the same second previously raced on the
+/// IDENTICAL filename — `StreamEmitter::with_log_file` creates and truncates rather than
+/// appending, so the second run silently clobbered the first run's log with no error either
+/// side could see (review finding, chela#181 PR #184).
+///
+/// `session` is untrusted: it comes straight from the `CHELA_SESSION_NAME` env var at the
+/// CLI layer (`chela/src/main.rs::build_emitter`), with no validation before it reaches here.
+/// [`sanitize_session_name`] is applied before it is ever interpolated into a path, so a
+/// caller-controlled `../../etc/cron.d/evil` (or an absolute path, or a bare `..`) cannot
+/// walk `event_log_path`'s result out of `~/.chela/logs/`.
+///
+/// # Errors
+/// See [`default_home`].
+pub fn event_log_path(session: &str, unix_secs: u64) -> Result<PathBuf, ConfigError> {
+    let home = default_home()?;
+    let session = sanitize_session_name(session);
+    let file_name = format!(
+        "events-{session}-{}-{}.jsonl",
+        event_log_timestamp(unix_secs),
+        std::process::id()
+    );
+    Ok(home.join("logs").join(file_name))
+}
+
+/// Restrict a caller-supplied session name to a safe filename component.
+///
+/// Only ASCII `[A-Za-z0-9_-]` is allowed; anything else — empty, `.`, `..`, containing `/`
+/// or `\`, or any other byte — falls back to `"chela"` rather than erroring, because the
+/// event log is optional observability and must never abort an otherwise-clean run over a
+/// malformed `CHELA_SESSION_NAME`. The whitelist alone already rejects `.`/`..`/`/`/`\`
+/// (none of those bytes are in the allowed set), so there is no separate case to special
+/// case for them.
+fn sanitize_session_name(session: &str) -> &str {
+    let is_safe = !session.is_empty()
+        && session
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if is_safe {
+        session
+    } else {
+        "chela"
+    }
+}
+
+/// `YYYYMMDDTHHMMSS`, UTC. Civil-from-days (Hinnant) rather than a date crate: one call site
+/// does not justify a dependency.
+fn event_log_timestamp(unix_secs: u64) -> String {
+    let days = i64::try_from(unix_secs / 86_400).unwrap_or(0);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    let secs_of_day = unix_secs % 86_400;
+    let (hour, minute, second) = (
+        secs_of_day / 3600,
+        secs_of_day % 3600 / 60,
+        secs_of_day % 60,
+    );
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}")
+}
+
+/// `event_log_path` if `CHELA_EVENT_LOG=1`, else `None` — folds the CLI's on/off switch and
+/// its `CHELA_SESSION_NAME` in with path resolution, so the caller is a single match arm
+/// (chela#181).
+///
+/// # Errors
+/// See [`default_home`].
+pub fn event_log_path_if_enabled(unix_secs: u64) -> Result<Option<PathBuf>, ConfigError> {
+    if std::env::var("CHELA_EVENT_LOG").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    let session = std::env::var("CHELA_SESSION_NAME").unwrap_or_else(|_| "chela".to_string());
+    event_log_path(&session, unix_secs).map(Some)
+}
+
 fn parse_oauth(value: &Value) -> Result<OAuthConfig, ConfigError> {
     let object = value.as_object().ok_or_else(|| ConfigError::Field {
         key: "oauth",
@@ -367,9 +453,9 @@ fn non_empty_env(key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_home, ChelaConfig, ConfigError, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS,
-        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
-        MODEL_ENV,
+        default_home, event_log_path, ChelaConfig, ConfigError, CHELA_HOME_ENV,
+        DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, MAX_ITERATIONS_ENV,
+        MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -702,6 +788,108 @@ mod tests {
         }
 
         let error = outcome.expect_err("must refuse to guess a credential directory");
+        assert!(error.to_string().contains("refusing to guess"), "{error}");
+    }
+
+    // ---------------------------------------------------------- event_log_path (chela#181)
+
+    #[test]
+    fn event_log_path_places_the_session_and_timestamp_under_chela_home_logs() {
+        let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
+            event_log_path("bench-run", 1_786_178_220).expect("event_log_path")
+        });
+        let pid = std::process::id();
+        assert_eq!(
+            resolved,
+            PathBuf::from(format!(
+                "/tmp/explicit-chela/logs/events-bench-run-20260808T083700-{pid}.jsonl"
+            ))
+        );
+    }
+
+    #[test]
+    fn event_log_path_includes_the_pid_so_same_second_runs_do_not_collide() {
+        // Two calls in the same test (same process, same second) must still land on the
+        // SAME filename here (pid is constant within a process) — the collision this guards
+        // against is across DIFFERENT processes started in the same second, which this test
+        // cannot simulate directly. What it does prove: the pid is actually IN the filename,
+        // not decorative text in a doc comment that the code never reads.
+        let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
+            event_log_path("bench-run", 1_786_178_220).expect("event_log_path")
+        });
+        let file_name = resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("file name");
+        assert!(
+            file_name.ends_with(&format!("-{}.jsonl", std::process::id())),
+            "{file_name}"
+        );
+    }
+
+    // ---------------------------------------------------- sanitize_session_name (chela#181)
+
+    #[test]
+    fn event_log_path_rejects_a_path_traversal_session_name() {
+        let pid = std::process::id();
+        for attempt in [
+            "../../../etc/cron.d/evil",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "a\\b",
+            "/etc/passwd",
+        ] {
+            let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
+                event_log_path(attempt, 1_786_178_220).expect("event_log_path")
+            });
+            assert_eq!(
+                resolved,
+                PathBuf::from(format!(
+                    "/tmp/explicit-chela/logs/events-chela-20260808T083700-{pid}.jsonl"
+                )),
+                "session name {attempt:?} must fall back to the safe default, not escape \
+                 ~/.chela/logs"
+            );
+        }
+    }
+
+    #[test]
+    fn event_log_path_keeps_an_ordinary_session_name_unchanged() {
+        let pid = std::process::id();
+        let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
+            event_log_path("bench-run_2", 1_786_178_220).expect("event_log_path")
+        });
+        assert_eq!(
+            resolved,
+            PathBuf::from(format!(
+                "/tmp/explicit-chela/logs/events-bench-run_2-20260808T083700-{pid}.jsonl"
+            )),
+            "a session name that is already safe must pass through untouched"
+        );
+    }
+
+    #[test]
+    fn event_log_path_propagates_a_missing_home_like_default_home() {
+        // Mirrors `default_home_fails_closed_without_home` exactly: this must fail the same
+        // way `default_home` does, not invent a relative fallback of its own.
+        let _guard = crate::test_env_lock();
+        let saved_home = std::env::var("HOME").ok();
+        let saved_chela = std::env::var(CHELA_HOME_ENV).ok();
+        std::env::remove_var(CHELA_HOME_ENV);
+        std::env::remove_var("HOME");
+
+        let outcome = event_log_path("chela", 0);
+
+        if let Some(value) = saved_home {
+            std::env::set_var("HOME", value);
+        }
+        if let Some(value) = saved_chela {
+            std::env::set_var(CHELA_HOME_ENV, value);
+        }
+
+        let error = outcome.expect_err("must refuse to guess like default_home");
         assert!(error.to_string().contains("refusing to guess"), "{error}");
     }
 }

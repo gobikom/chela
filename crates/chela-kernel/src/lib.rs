@@ -23,7 +23,10 @@ pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
     CompactionResult,
 };
-pub use config::{default_home, ChelaConfig, ConfigError, LoopConfig, OAuthConfig, CHELA_HOME_ENV};
+pub use config::{
+    default_home, event_log_path, event_log_path_if_enabled, ChelaConfig, ConfigError, LoopConfig,
+    OAuthConfig, CHELA_HOME_ENV,
+};
 pub use conversation::{
     done_reported_success, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
     NoopObserver, RuntimeError, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor,
