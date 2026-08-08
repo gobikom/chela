@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # trial-scorecard.sh — Parse bench results JSONL and produce daily M7 trial scorecard
-# Usage: ./scripts/trial-scorecard.sh [date]  (default: today)
-# Post to issue: ./scripts/trial-scorecard.sh | gh issue comment 104 -R gobikom/chela --body-file -
+# Usage: ./tools/trial-scorecard.sh [date]  (default: today)
+# Post to issue: ./tools/trial-scorecard.sh | gh issue comment 104 -R gobikom/chela --body-file -
 
 set -euo pipefail
 
