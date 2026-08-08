@@ -377,7 +377,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         Ok(config) => config,
         Err(error) => return fail(&emitter, ExitCode::Internal, "config", &error.to_string()),
     };
-    let model = options.model.unwrap_or_else(|| config.model().to_string());
+    let model = {
+        let raw = options.model.unwrap_or_else(|| config.model().to_string());
+        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+            .map(ToOwned::to_owned)
+            .unwrap_or(raw)
+    };
 
     // Resolved separately from every other startup step so an auth failure is exit 3, not a
     // generic internal error. Model-aware: an `agent/` run authenticates via the subprocess.
