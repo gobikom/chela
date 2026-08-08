@@ -9,6 +9,7 @@
 //! Precedence, lowest to highest: built-in defaults → `$CHELA_HOME/config.json`
 //! → environment variables.
 
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
 
@@ -90,6 +91,20 @@ pub struct ChelaConfig {
     model: String,
     loop_config: LoopConfig,
     oauth: Option<OAuthConfig>,
+    mcp_servers: HashMap<String, McpServerEntry>,
+}
+
+/// Raw MCP server config entry as parsed from `config.json`.
+///
+/// Converted to `chela_rpc::McpServerConfig` at startup in the binary crate.
+/// Lives here (not in chela-rpc) to avoid a kernel→rpc dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerEntry {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub cwd: Option<String>,
+    pub timeout_secs: Option<u64>,
 }
 
 impl ChelaConfig {
@@ -101,6 +116,7 @@ impl ChelaConfig {
             model: DEFAULT_MODEL.to_string(),
             loop_config: LoopConfig::default(),
             oauth: None,
+            mcp_servers: HashMap::new(),
         }
     }
 
@@ -173,6 +189,9 @@ impl ChelaConfig {
         if let Some(oauth) = object.get("oauth") {
             self.oauth = Some(parse_oauth(oauth)?);
         }
+        if let Some(mcp) = object.get("mcp_servers") {
+            self.mcp_servers = parse_mcp_servers(mcp)?;
+        }
         Ok(())
     }
 
@@ -218,6 +237,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn oauth(&self) -> Option<&OAuthConfig> {
         self.oauth.as_ref()
+    }
+
+    #[must_use]
+    pub fn mcp_servers(&self) -> &HashMap<String, McpServerEntry> {
+        &self.mcp_servers
     }
 
     #[must_use]
@@ -344,6 +368,69 @@ pub fn event_log_path_if_enabled(unix_secs: u64) -> Result<Option<PathBuf>, Conf
     }
     let session = std::env::var("CHELA_SESSION_NAME").unwrap_or_else(|_| "chela".to_string());
     event_log_path(&session, unix_secs).map(Some)
+}
+
+fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, ConfigError> {
+    let object = value.as_object().ok_or_else(|| ConfigError::Field {
+        key: "mcp_servers",
+        message: "expected an object".to_string(),
+    })?;
+    let mut servers = HashMap::new();
+    for (name, entry) in object {
+        let entry_obj = entry.as_object().ok_or_else(|| ConfigError::Field {
+            key: "mcp_servers",
+            message: format!("server '{name}' must be an object"),
+        })?;
+        let command = entry_obj
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ConfigError::Field {
+                key: "mcp_servers",
+                message: format!("server '{name}' missing 'command' string"),
+            })?
+            .to_string();
+        let args = entry_obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env = entry_obj
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwd = entry_obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let timeout_secs = match entry_obj.get("timeout_secs") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| ConfigError::Field {
+                key: "mcp_servers",
+                message: format!("server '{name}' timeout_secs must be a positive integer"),
+            })?),
+        };
+        servers.insert(
+            name.clone(),
+            McpServerEntry {
+                command,
+                args,
+                env,
+                cwd,
+                timeout_secs,
+            },
+        );
+    }
+    Ok(servers)
 }
 
 fn parse_oauth(value: &Value) -> Result<OAuthConfig, ConfigError> {
@@ -891,5 +978,111 @@ mod tests {
 
         let error = outcome.expect_err("must refuse to guess like default_home");
         assert!(error.to_string().contains("refusing to guess"), "{error}");
+    }
+
+    // --------------------------------------------------------- mcp_servers (chela#186)
+
+    #[test]
+    fn applies_mcp_servers_from_config_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "mcp_servers": {
+                        "oracle-v3": {
+                            "command": "npx",
+                            "args": ["-y", "mcp-remote", "https://example.test/oracle"],
+                            "env": {"API_KEY": "test123"},
+                            "cwd": "/tmp/oracle",
+                            "timeout_secs": 60
+                        },
+                        "ck": {
+                            "command": "ck",
+                            "args": ["stdio"]
+                        }
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("mcp_servers config should apply");
+
+        assert_eq!(config.mcp_servers().len(), 2);
+
+        let oracle = &config.mcp_servers()["oracle-v3"];
+        assert_eq!(oracle.command, "npx");
+        assert_eq!(
+            oracle.args,
+            vec!["-y", "mcp-remote", "https://example.test/oracle"]
+        );
+        assert_eq!(oracle.env.get("API_KEY").unwrap(), "test123");
+        assert_eq!(oracle.cwd.as_deref(), Some("/tmp/oracle"));
+        assert_eq!(oracle.timeout_secs, Some(60));
+
+        let ck = &config.mcp_servers()["ck"];
+        assert_eq!(ck.command, "ck");
+        assert_eq!(ck.args, vec!["stdio"]);
+        assert!(ck.env.is_empty());
+        assert!(ck.cwd.is_none());
+        assert!(ck.timeout_secs.is_none());
+    }
+
+    #[test]
+    fn mcp_servers_defaults_to_empty() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        assert!(config.mcp_servers().is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_absent_in_file_stays_empty() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(&json!({"model": "test"}), &PathBuf::from("config.json"))
+            .expect("config without mcp_servers should apply");
+        assert!(config.mcp_servers().is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_empty_object_produces_empty_map() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(&json!({"mcp_servers": {}}), &PathBuf::from("config.json"))
+            .expect("empty mcp_servers should apply");
+        assert!(config.mcp_servers().is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_rejects_missing_command() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"mcp_servers": {"bad": {"args": ["test"]}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("missing command must be rejected");
+        assert!(error.to_string().contains("command"));
+    }
+
+    #[test]
+    fn mcp_servers_rejects_non_object_entry() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"mcp_servers": {"bad": "not-an-object"}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("non-object entry must be rejected");
+        assert!(error.to_string().contains("must be an object"));
+    }
+
+    #[test]
+    fn mcp_servers_rejects_non_numeric_timeout() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"mcp_servers": {"srv": {"command": "test", "timeout_secs": "thirty"}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("string timeout_secs must be rejected");
+        assert!(error.to_string().contains("timeout_secs"));
     }
 }

@@ -1,12 +1,11 @@
 //! Multi-server MCP registry.
 //!
-//! `McpRegistry::from_config()` will be added in PR 2 when config parsing
-//! lands in chela-kernel. For now, `from_clients()` accepts pre-connected
-//! clients.
+//! `from_config()` spawns servers from a config map; `from_clients()` accepts
+//! pre-connected clients (used by tests).
 
 use std::collections::HashMap;
 
-use crate::mcp::{McpClient, McpError, McpToolDef};
+use crate::mcp::{McpClient, McpError, McpServerConfig, McpToolDef};
 use crate::names::ToolNameMap;
 
 /// Manages multiple MCP server connections.
@@ -57,6 +56,33 @@ impl McpRegistry {
             name_map,
             tool_defs,
         })
+    }
+
+    /// Spawn servers from a config map, connect, discover tools.
+    ///
+    /// Servers that fail to start are logged and skipped — a single broken
+    /// server does not block the rest.
+    pub async fn from_config(servers: &HashMap<String, McpServerConfig>) -> Result<Self, McpError> {
+        let total = servers.len();
+        let mut clients = Vec::new();
+        let mut failed = 0usize;
+        for (name, config) in servers {
+            match McpClient::connect(name, config).await {
+                Ok(client) => clients.push(client),
+                Err(e) => {
+                    eprintln!("[mcp] server '{name}' failed to start: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        if failed > 0 {
+            eprintln!(
+                "[mcp] {}/{total} configured servers failed to start — {} MCP tools available",
+                failed,
+                clients.iter().map(|c| c.tools().len()).sum::<usize>()
+            );
+        }
+        Self::from_clients(clients)
     }
 
     /// Static snapshot of all discovered tool definitions (prefixed names).
@@ -251,5 +277,31 @@ for line in sys.stdin:
 
         std::fs::remove_dir_all(path1.parent().unwrap()).ok();
         std::fs::remove_dir_all(path2.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn from_config_skips_failed_servers() {
+        let script = mock_server_script();
+        let path = write_mock(&script);
+
+        let mut servers = HashMap::new();
+        servers.insert("good-srv".to_string(), mock_config(&path));
+        servers.insert(
+            "bad-srv".to_string(),
+            McpServerConfig {
+                command: "/nonexistent/binary".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+                cwd: None,
+                timeout_secs: None,
+            },
+        );
+
+        let registry = McpRegistry::from_config(&servers).await.unwrap();
+        assert_eq!(registry.server_count(), 1);
+        assert_eq!(registry.tool_defs().len(), 1);
+        assert!(registry.tool_defs()[0].name.contains("good-srv"));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
