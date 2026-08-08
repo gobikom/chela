@@ -396,21 +396,27 @@ struct DoneOutput {
 /// two unlabelled `[tool-cache]` lines that look like two runs. The `Drop` doc
 /// below claims this is the per-run object; removing `Clone` is what makes the
 /// compiler enforce that rather than leaving it true only by habit.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ChelaToolExecutor {
     allowed_tools: Option<BTreeSet<String>>,
     budgets: ToolOutputBudgets,
-    /// Context occupancy at the start of the current turn, in whole percent.
-    ///
-    /// Defaults to 0, which selects the per-tool table at full strength: an
-    /// executor nobody tells about occupancy applies no tightening rather than
-    /// tightening on a number it never received. Note "full strength" is NOT the
-    /// pre-M5 ceiling — the v1 table deliberately raises `bash` and `read_file`
-    /// above the flat 30k that preceded it. Only the tightening is inert at 0.
     context_pct: u8,
-    /// Per-run tool-result cache. In-memory and ephemeral by ruling — nothing
-    /// here reaches the filesystem, and it does not survive the process.
     cache: ToolResultCache,
+    mcp_registry: Option<chela_rpc::McpRegistry>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl std::fmt::Debug for ChelaToolExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChelaToolExecutor")
+            .field("allowed_tools", &self.allowed_tools)
+            .field("context_pct", &self.context_pct)
+            .field(
+                "mcp_servers",
+                &self.mcp_registry.as_ref().map(|r| r.server_count()),
+            )
+            .finish()
+    }
 }
 
 impl ChelaToolExecutor {
@@ -437,6 +443,17 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    #[must_use]
+    pub fn with_mcp_registry(
+        mut self,
+        registry: chela_rpc::McpRegistry,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        self.mcp_registry = Some(registry);
+        self.runtime = Some(runtime);
+        self
     }
 }
 
@@ -487,6 +504,20 @@ impl ToolExecutor for ChelaToolExecutor {
                 return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
             }
         }
+        if tool_name.starts_with("mcp__") {
+            if let (Some(registry), Some(rt)) = (&mut self.mcp_registry, self.runtime.as_ref()) {
+                let raw = rt
+                    .block_on(registry.call(tool_name, input))
+                    .map_err(|e| ToolError::new(e.to_string()))?;
+                let max_chars = self.budgets.for_tool(tool_name);
+                let rendered = chela_context::truncate_output(raw, max_chars);
+                return Ok(rendered.text);
+            }
+            return Err(ToolError::new(format!(
+                "MCP tool `{tool_name}` called but no MCP registry configured"
+            )));
+        }
+
         let value: Value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
 
@@ -591,6 +622,7 @@ pub struct AnthropicRuntimeClient {
     model: String,
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
+    extra_tools: Vec<chela_rpc::McpToolDef>,
 }
 
 impl AnthropicRuntimeClient {
@@ -635,7 +667,14 @@ impl AnthropicRuntimeClient {
             model,
             loop_config,
             allowed_tools,
+            extra_tools: Vec::new(),
         })
+    }
+
+    #[must_use]
+    pub fn with_extra_tools(mut self, tools: Vec<chela_rpc::McpToolDef>) -> Self {
+        self.extra_tools = tools;
+        self
     }
 
     /// Point this client at a different endpoint, overriding [`read_base_url`].
@@ -665,14 +704,22 @@ impl ApiClient for AnthropicRuntimeClient {
             ));
         }
 
-        let tools = tool_specs_for_allowed_tools(Some(&self.allowed_tools))
-            .into_iter()
-            .map(|spec| ToolDefinition {
-                name: spec.name.to_string(),
-                description: Some(spec.description.to_string()),
-                input_schema: spec.input_schema,
-            })
-            .collect::<Vec<_>>();
+        let mut tools: Vec<ToolDefinition> =
+            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
+                .into_iter()
+                .map(|spec| ToolDefinition {
+                    name: spec.name.to_string(),
+                    description: Some(spec.description.to_string()),
+                    input_schema: spec.input_schema,
+                })
+                .collect();
+        for mcp_def in &self.extra_tools {
+            tools.push(ToolDefinition {
+                name: mcp_def.name.clone(),
+                description: Some(mcp_def.description.clone()),
+                input_schema: mcp_def.input_schema.clone(),
+            });
+        }
         let message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: self.loop_config.max_output_tokens,

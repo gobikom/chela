@@ -8,6 +8,6 @@ pub mod mcp;
 pub mod names;
 pub mod registry;
 
-pub use mcp::{McpClient, McpError, McpToolDef};
+pub use mcp::{McpClient, McpError, McpServerConfig, McpToolDef};
 pub use names::ToolNameMap;
 pub use registry::McpRegistry;

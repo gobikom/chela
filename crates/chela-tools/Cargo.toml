@@ -8,6 +8,7 @@ license.workspace = true
 chela-context = { workspace = true }
 chela-kernel = { workspace = true }
 chela-providers = { workspace = true }
+chela-rpc = { workspace = true }
 glob = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }

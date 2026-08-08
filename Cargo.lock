@@ -91,8 +91,10 @@ dependencies = [
  "chela-kernel",
  "chela-policy",
  "chela-providers",
+ "chela-rpc",
  "chela-tools",
  "chela-transport",
+ "tokio",
 ]
 
 [[package]]
@@ -152,6 +154,7 @@ dependencies = [
  "chela-kernel",
  "chela-policy",
  "chela-providers",
+ "chela-rpc",
  "glob",
  "libc",
  "regex",

@@ -398,10 +398,65 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         Err(error) => return fail(&emitter, ExitCode::Internal, "prompt", &error.to_string()),
     };
 
-    let allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
         .iter()
         .map(|spec| spec.name.to_string())
         .collect();
+
+    // MCP server startup
+    let mcp_servers = config.mcp_servers();
+    let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
+        if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+            emitter.emit_lossy(&Event::Error {
+                code: "mcp_agent_model".to_string(),
+                fatal: false,
+                message: "agent/ models delegate tools to subprocess \
+                          — MCP tools will not be available; \
+                          use a direct-API model for MCP support"
+                    .to_string(),
+            });
+        }
+        let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
+            mcp_servers
+                .iter()
+                .map(|(name, entry)| {
+                    (
+                        name.clone(),
+                        chela_rpc::McpServerConfig {
+                            command: entry.command.clone(),
+                            args: entry.args.clone(),
+                            env: entry.env.clone(),
+                            cwd: entry.cwd.clone(),
+                            timeout_secs: entry.timeout_secs,
+                        },
+                    )
+                })
+                .collect();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime for MCP");
+        match rt.block_on(chela_rpc::McpRegistry::from_config(&mcp_configs)) {
+            Ok(registry) => {
+                let n_servers = registry.server_count();
+                let tools = registry.tool_defs().to_vec();
+                let n_tools = tools.len();
+                for def in &tools {
+                    allowed.insert(def.name.clone());
+                }
+                eprintln!("[mcp] connected to {n_servers} servers, {n_tools} tools discovered");
+                (Some((registry, rt)), tools)
+            }
+            Err(e) => {
+                emitter.emit_lossy(&Event::Error {
+                    code: "mcp_init_failed".to_string(),
+                    fatal: false,
+                    message: format!("MCP failed to initialize: {e}"),
+                });
+                (None, Vec::new())
+            }
+        }
+    } else {
+        (None, Vec::new())
+    };
+
     let model_for_pricing = model.clone();
     let api_client = match AnthropicRuntimeClient::with_auth(
         auth,
@@ -409,7 +464,13 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         config.loop_config().clone(),
         allowed.clone(),
     ) {
-        Ok(client) => client,
+        Ok(client) => {
+            if extra_tools.is_empty() {
+                client
+            } else {
+                client.with_extra_tools(extra_tools)
+            }
+        }
         Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
     };
 
@@ -426,10 +487,21 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         });
     }
 
+    let mut _mcp_runtime_guard = None;
+    let executor = if let Some((registry, rt)) = mcp_registry {
+        let handle = rt.handle().clone();
+        _mcp_runtime_guard = Some(rt);
+        ChelaToolExecutor::new()
+            .with_allowed_tools(allowed)
+            .with_mcp_registry(registry, handle)
+    } else {
+        ChelaToolExecutor::new().with_allowed_tools(allowed)
+    };
+
     let mut runtime = ConversationRuntime::new(
         Session::new(),
         api_client,
-        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        executor,
         policy_engine,
         system_prompt,
     )
