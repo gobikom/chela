@@ -482,6 +482,7 @@ fn summarise<C: ApiClient>(
             // Tracked separately. The arm stays as defence for any client that does not
             // synthesise, and because an empty arm here would read as an oversight.
             AssistantEvent::MessageStop => saw_stop = true,
+            AssistantEvent::SubprocessToolCall { .. } => {}
         }
     }
     if !saw_stop || !provider_finished {

@@ -480,6 +480,10 @@ pub async fn stream(
                     }
                 }
                 let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
+                    eprintln!(
+                        "[agent_sdk] warning: assistant event has no readable \
+                         content array — skipping"
+                    );
                     continue;
                 };
                 for block in blocks {
@@ -492,9 +496,21 @@ pub async fn stream(
                             }
                         }
                         Some("tool_use") => {
-                            // In agent-sdk mode, the subprocess executes tools itself.
-                            // tool_use blocks are informational — the subprocess will
-                            // follow up with tool_result. No action needed from chela.
+                            if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                let input = block
+                                    .get("input")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default();
+                                events.push(AssistantEvent::SubprocessToolCall {
+                                    name: name.to_string(),
+                                    input,
+                                });
+                            } else {
+                                eprintln!(
+                                    "[agent_sdk] warning: tool_use block missing/non-string \
+                                     name — dropping"
+                                );
+                            }
                         }
                         _ => {}
                     }

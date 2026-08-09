@@ -35,6 +35,12 @@ pub enum AssistantEvent {
     /// Folded into cumulative cost via `record_side_call`, not into occupancy.
     CostTail(TokenUsage),
     MessageStop,
+    /// Tool call already executed by a subprocess (agent/ mode).
+    /// Telemetry only — must NOT become ContentBlock::ToolUse.
+    SubprocessToolCall {
+        name: String,
+        input: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -552,6 +558,73 @@ where
                 messages: self.session.messages.clone(),
             };
             let outcome = self.api_client.stream(request)?;
+
+            let has_subprocess_tools = outcome
+                .events
+                .iter()
+                .any(|e| matches!(e, AssistantEvent::SubprocessToolCall { .. }));
+
+            if has_subprocess_tools {
+                // Agent SDK path: emit observer calls in event order,
+                // build text-only session message, skip executor loop.
+                let mut text_buf = String::new();
+                let mut full_text = String::new();
+                let mut usage = None;
+                let mut cost_tail = None;
+
+                for event in &outcome.events {
+                    match event {
+                        AssistantEvent::TextDelta(delta) => {
+                            text_buf.push_str(delta);
+                            full_text.push_str(delta);
+                        }
+                        AssistantEvent::SubprocessToolCall { name, input } => {
+                            if !text_buf.is_empty() {
+                                self.observer.on_assistant_text(&text_buf);
+                                text_buf.clear();
+                            }
+                            self.observer.on_tool_call("subprocess", name, input);
+                        }
+                        AssistantEvent::Usage(u) => usage = Some(*u),
+                        AssistantEvent::CostTail(u) => cost_tail = Some(*u),
+                        _ => {}
+                    }
+                }
+                if !text_buf.is_empty() {
+                    self.observer.on_assistant_text(&text_buf);
+                }
+
+                if let Some(usage) = usage {
+                    self.usage_tracker.record(usage);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    self.observer
+                        .on_context_usage(self.usage_tracker.context_usage_pct() as u8);
+                }
+                if let Some(tail) = cost_tail {
+                    self.usage_tracker.record_side_call(tail);
+                }
+
+                let blocks = if full_text.is_empty() {
+                    vec![ContentBlock::Text {
+                        text: String::new(),
+                    }]
+                } else {
+                    vec![ContentBlock::Text { text: full_text }]
+                };
+                if !outcome.provider_finished {
+                    eprintln!(
+                        "[run_turn] warning: subprocess stream ended without \
+                         provider_finished — response may be truncated"
+                    );
+                }
+
+                let assistant_message = ConversationMessage::assistant(blocks);
+                self.session.push(assistant_message.clone());
+                assistant_messages.push(assistant_message);
+                break;
+            }
+
+            // Direct API path (unchanged)
             let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)?;
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
@@ -784,6 +857,7 @@ fn build_assistant_message(
             AssistantEvent::MessageStop => {
                 finished = true;
             }
+            AssistantEvent::SubprocessToolCall { .. } => {}
         }
     }
 
@@ -850,7 +924,7 @@ mod tests {
     use super::{
         done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
         ConversationRuntime, RuntimeError, StaticToolExecutor, StreamOutcome, ToolError,
-        ToolExecutor, TurnEnd, DONE_TOOL,
+        ToolExecutor, TurnEnd, TurnObserver, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -2366,5 +2440,148 @@ mod tests {
             runtime.budget().context_window_size(),
             DEFAULT_CONTEXT_WINDOW
         );
+    }
+
+    // ---- subprocess tool call telemetry tests (chela#182) ----
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum ObserverCall {
+        Text(String),
+        ToolCall { id: String, name: String },
+    }
+
+    struct RecordingObserver {
+        calls: std::cell::RefCell<Vec<ObserverCall>>,
+    }
+
+    impl RecordingObserver {
+        fn new() -> Self {
+            Self {
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<ObserverCall> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl TurnObserver for RecordingObserver {
+        fn on_assistant_text(&mut self, text: &str) {
+            self.calls
+                .borrow_mut()
+                .push(ObserverCall::Text(text.to_string()));
+        }
+        fn on_tool_call(&mut self, id: &str, name: &str, _input: &str) {
+            self.calls.borrow_mut().push(ObserverCall::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    struct SubprocessClient {
+        events: Option<Vec<AssistantEvent>>,
+    }
+
+    impl ApiClient for SubprocessClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Ok(finished(self.events.take().unwrap_or_default()))
+        }
+    }
+
+    fn subprocess_runtime(
+        events: Vec<AssistantEvent>,
+    ) -> (
+        ConversationRuntime<SubprocessClient, StaticToolExecutor>,
+        *mut RecordingObserver,
+    ) {
+        let observer = Box::new(RecordingObserver::new());
+        let observer_ptr = &*observer as *const RecordingObserver as *mut RecordingObserver;
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SubprocessClient {
+                events: Some(events),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime = runtime.with_observer(observer);
+        (runtime, observer_ptr)
+    }
+
+    #[test]
+    fn subprocess_tool_call_preserves_order() {
+        let events = vec![
+            AssistantEvent::TextDelta("a".to_string()),
+            AssistantEvent::SubprocessToolCall {
+                name: "bash".to_string(),
+                input: r#"{"command":"ls"}"#.to_string(),
+            },
+            AssistantEvent::TextDelta("b".to_string()),
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let _ = runtime.run_turn("test".to_string());
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(
+            calls,
+            vec![
+                ObserverCall::Text("a".to_string()),
+                ObserverCall::ToolCall {
+                    id: "subprocess".to_string(),
+                    name: "bash".to_string(),
+                },
+                ObserverCall::Text("b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn subprocess_tool_only_turn_no_error() {
+        let events = vec![
+            AssistantEvent::SubprocessToolCall {
+                name: "read_file".to_string(),
+                input: "{}".to_string(),
+            },
+            AssistantEvent::SubprocessToolCall {
+                name: "edit_file".to_string(),
+                input: "{}".to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let result = runtime.run_turn("test".to_string());
+        assert!(result.is_ok(), "tool-only subprocess turn should not error");
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, ObserverCall::Text(t) if t.is_empty())),
+            "empty text should not be emitted to observer"
+        );
+    }
+
+    #[test]
+    fn direct_api_path_unaffected_by_subprocess_variant() {
+        let events = vec![
+            AssistantEvent::TextDelta("hello".to_string()),
+            AssistantEvent::Usage(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+            }),
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let result = runtime.run_turn("test".to_string());
+        assert!(result.is_ok());
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(calls, vec![ObserverCall::Text("hello".to_string())]);
     }
 }
