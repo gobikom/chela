@@ -506,9 +506,16 @@ impl ToolExecutor for ChelaToolExecutor {
         }
         if tool_name.starts_with("mcp__") {
             if let (Some(registry), Some(rt)) = (&mut self.mcp_registry, self.runtime.as_ref()) {
-                let raw = rt
-                    .block_on(registry.call(tool_name, input))
-                    .map_err(|e| ToolError::new(e.to_string()))?;
+                // `block_in_place` allows a nested `block_on` when this executor
+                // is called from within an async context (e.g. the MCP bridge
+                // path in `stream_with_bridge`). Without it, a direct
+                // `rt.block_on()` panics with "Cannot start a runtime from
+                // within a runtime". The direct-API path (non-bridge) calls
+                // `execute` from sync code where this is a no-op.
+                let raw = tokio::task::block_in_place(|| {
+                    rt.block_on(registry.call(tool_name, input))
+                })
+                .map_err(|e| ToolError::new(e.to_string()))?;
                 let max_chars = self.budgets.for_tool(tool_name);
                 let rendered = chela_context::truncate_output(raw, max_chars);
                 return Ok(rendered.text);

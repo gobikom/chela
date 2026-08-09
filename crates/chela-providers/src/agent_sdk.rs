@@ -663,7 +663,7 @@ pub async fn stream_with_bridge(
         .arg("bypassPermissions")
         .arg("--strict-mcp-config")
         .arg("--mcp-config")
-        .arg(json!({"mcpServers": {"chela": {"type": "sdk"}}}).to_string());
+        .arg(json!({"mcpServers": {"chela": {"type": "sdk", "name": "chela"}}}).to_string());
 
     if !allowed_tools.is_empty() {
         cmd.arg("--allowedTools")
@@ -921,23 +921,55 @@ pub async fn stream_with_bridge(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let subtype = v
+                    .pointer("/request/subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
 
-                if let Some(mcp_msg) = v.pointer("/request/mcp_message") {
+                if subtype == "mcp_message" {
+                    // Claude Code sends MCP JSON-RPC messages via
+                    // control_request { request.subtype: "mcp_message",
+                    //   request.server_name: "chela", request.message: {...} }
+                    let mcp_msg = v
+                        .pointer("/request/message")
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     let method = mcp_msg
                         .get("method")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let mcp_id = mcp_msg.get("id").cloned().unwrap_or(Value::Null);
 
-                    let mcp_result = match method {
+                    let mcp_response = match method {
+                        "initialize" => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "protocolVersion": "2024-11-05",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": {
+                                        "name": "chela",
+                                        "version": env!("CARGO_PKG_VERSION"),
+                                    },
+                                },
+                            })
+                        }
+                        "notifications/initialized" => {
+                            json!({ "jsonrpc": "2.0", "id": mcp_id, "result": {} })
+                        }
                         "tools/list" => {
                             let tools = bridge.list_tools();
                             json!({
-                                "tools": tools.iter().map(|t| json!({
-                                    "name": t.bridge_name,
-                                    "description": t.description,
-                                    "inputSchema": t.input_schema,
-                                })).collect::<Vec<_>>()
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "tools": tools.iter().map(|t| json!({
+                                        "name": t.bridge_name,
+                                        "description": t.description,
+                                        "inputSchema": t.input_schema,
+                                    })).collect::<Vec<_>>()
+                                }
                             })
                         }
                         "tools/call" => {
@@ -957,44 +989,52 @@ pub async fn stream_with_bridge(
                             match bridge.call_tool(tool_name, &arguments) {
                                 chela_kernel::BridgeCallResult::Ok(output) => {
                                     json!({
-                                        "content": [{"type": "text", "text": output}],
-                                        "isError": false,
+                                        "jsonrpc": "2.0",
+                                        "id": mcp_id,
+                                        "result": {
+                                            "content": [{"type": "text", "text": output}],
+                                            "isError": false,
+                                        }
                                     })
                                 }
                                 chela_kernel::BridgeCallResult::ToolError(msg) => {
                                     json!({
-                                        "content": [{"type": "text", "text": msg}],
-                                        "isError": true,
+                                        "jsonrpc": "2.0",
+                                        "id": mcp_id,
+                                        "result": {
+                                            "content": [{"type": "text", "text": msg}],
+                                            "isError": true,
+                                        }
                                     })
                                 }
                                 chela_kernel::BridgeCallResult::PolicyDenied { reason } => {
                                     json!({
-                                        "content": [{"type": "text", "text": reason}],
-                                        "isError": true,
+                                        "jsonrpc": "2.0",
+                                        "id": mcp_id,
+                                        "result": {
+                                            "content": [{"type": "text", "text": reason}],
+                                            "isError": true,
+                                        }
                                     })
                                 }
                                 chela_kernel::BridgeCallResult::PolicyDeniedTerminal { reason } => {
-                                    // Send the error response so the subprocess
-                                    // isn't left hanging, then terminate the run.
-                                    let deny_result = json!({
-                                        "content": [{"type": "text", "text": reason}],
-                                        "isError": true,
-                                    });
-                                    let deny_response = json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "subtype": "success",
-                                            "request_id": request_id,
-                                            "response": {
-                                                "mcp_response": {
-                                                    "jsonrpc": "2.0",
-                                                    "id": mcp_id,
-                                                    "result": deny_result,
-                                                }
-                                            }
+                                    let deny_resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": mcp_id,
+                                        "result": {
+                                            "content": [{"type": "text", "text": reason}],
+                                            "isError": true,
                                         }
                                     });
-                                    let _ = stdin.write_all(deny_response.to_string().as_bytes()).await;
+                                    let response = json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "request_id": request_id,
+                                            "subtype": "success",
+                                            "response": { "mcp_response": deny_resp }
+                                        }
+                                    });
+                                    let _ = stdin.write_all(response.to_string().as_bytes()).await;
                                     let _ = stdin.write_all(b"\n").await;
                                     drop(stdin);
                                     return Err(RuntimeError::new(format!(
@@ -1004,38 +1044,23 @@ pub async fn stream_with_bridge(
                             }
                         }
                         _ => {
-                            eprintln!(
-                                "[agent_sdk] unknown MCP method: {method} — sending error"
-                            );
-                            json!({"error": {"code": -32601, "message": format!("unknown method: {method}")}})
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("unsupported method '{method}'"),
+                                }
+                            })
                         }
                     };
 
-                    // Build the response — use `error` field for JSON-RPC errors,
-                    // `result` field for successful responses.
-                    let is_jsonrpc_error = mcp_result.get("error").is_some()
-                        && !mcp_result.get("content").is_some();
-                    let mcp_response = if is_jsonrpc_error {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": mcp_id,
-                            "error": mcp_result["error"],
-                        })
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": mcp_id,
-                            "result": mcp_result,
-                        })
-                    };
                     let response = json!({
                         "type": "control_response",
                         "response": {
-                            "subtype": "success",
                             "request_id": request_id,
-                            "response": {
-                                "mcp_response": mcp_response,
-                            }
+                            "subtype": "success",
+                            "response": { "mcp_response": mcp_response }
                         }
                     });
                     if let Err(e) = stdin
@@ -1052,9 +1077,8 @@ pub async fn stream_with_bridge(
                         )));
                     }
                 } else {
-                    // Fix 3: always respond to control_request, even without mcp_message
                     eprintln!(
-                        "[agent_sdk] control_request without mcp_message — sending error response"
+                        "[agent_sdk] unsupported control_request subtype: {subtype} — sending error"
                     );
                     let error_response = json!({
                         "type": "control_response",
@@ -1063,7 +1087,7 @@ pub async fn stream_with_bridge(
                             "request_id": request_id,
                             "error": {
                                 "code": -32601,
-                                "message": "unsupported control_request subtype (no mcp_message)"
+                                "message": format!("unsupported control_request subtype: {subtype}")
                             }
                         }
                     });
