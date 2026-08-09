@@ -19,10 +19,10 @@ impl ToolNameMap {
         let mut forward = HashMap::new();
 
         for (server_name, tools) in servers {
-            validate_component(server_name, "server")?;
+            validate_component(server_name, "server", true)?;
 
             for tool in tools {
-                validate_component(&tool.name, "tool")?;
+                validate_component(&tool.name, "tool", false)?;
 
                 let exposed = format!("mcp__{server_name}__{}", tool.name);
 
@@ -58,11 +58,15 @@ impl ToolNameMap {
     }
 }
 
-fn validate_component(name: &str, kind: &str) -> Result<(), McpError> {
+fn validate_component(
+    name: &str,
+    kind: &str,
+    reject_double_underscore: bool,
+) -> Result<(), McpError> {
     if name.is_empty() {
         return Err(McpError::ToolName(format!("{kind} name is empty")));
     }
-    if name.contains("__") {
+    if reject_double_underscore && name.contains("__") {
         return Err(McpError::ToolName(format!(
             "{kind} name '{name}' contains '__' — breaks prefix parsing"
         )));
@@ -132,13 +136,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_double_underscore_in_tool() {
+    fn allows_double_underscore_in_tool() {
         let servers = vec![("srv".to_string(), vec![tool("my__tool")])];
-        let err = ToolNameMap::build(&servers).unwrap_err();
-        match &err {
-            McpError::ToolName(msg) => assert!(msg.contains("__")),
-            _ => panic!("expected ToolName error"),
-        }
+        assert!(ToolNameMap::build(&servers).is_ok());
     }
 
     #[test]
