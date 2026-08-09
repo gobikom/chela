@@ -69,6 +69,8 @@ SEARCH_PATHS=(
 #                 planted there could not be maintained by the party this gate governs; and
 #                 bench/fixtures + bench/results hold an external corpus and captured model
 #                 output, which may quote anything at all.
+#   tools         bench-analysis utilities (report generators); format captured
+#                 benchmark data rather than assert properties about the codebase.
 #   .claude .codex .serena .prp
 #                 agent-harness configuration, not claims about this code.
 #   target Cargo.lock
@@ -83,6 +85,7 @@ NOT_SCANNED=(
   .prp-output
   .serena
   bench
+  tools
   target
   Cargo.lock
   LICENSE-APACHE
