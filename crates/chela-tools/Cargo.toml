@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 chela-context = { workspace = true }
 chela-kernel = { workspace = true }
+chela-policy = { workspace = true }
 chela-providers = { workspace = true }
 chela-rpc = { workspace = true }
 glob = { workspace = true }
@@ -18,4 +19,3 @@ tokio = { workspace = true }
 walkdir = { workspace = true }
 
 [dev-dependencies]
-chela-policy = { workspace = true }

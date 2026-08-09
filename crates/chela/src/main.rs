@@ -468,17 +468,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     // MCP server startup
     let mcp_servers = config.mcp_servers();
+    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
     let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
-        if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
-            emitter.emit_lossy(&Event::Error {
-                code: "mcp_agent_model".to_string(),
-                fatal: false,
-                message: "agent/ models delegate tools to subprocess \
-                          — MCP tools will not be available; \
-                          use a direct-API model for MCP support"
-                    .to_string(),
-            });
-        }
         let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
             mcp_servers
                 .iter()
@@ -504,7 +495,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 for def in &tools {
                     allowed.insert(def.name.clone());
                 }
-                eprintln!("[mcp] connected to {n_servers} servers, {n_tools} tools discovered");
+                let mode = if is_agent_model { "bridge" } else { "direct" };
+                eprintln!(
+                    "[mcp] connected to {n_servers} servers, {n_tools} tools discovered (mode: {mode})"
+                );
                 (Some((registry, rt)), tools)
             }
             Err(e) => {
@@ -520,8 +514,55 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         (None, Vec::new())
     };
 
+    let policy_context = build_policy_context(&cwd, credential_paths.clone(), has_credentials);
+    if let Some(message) = chela_policy::allow_all_waiver_message(
+        policy_choice == PolicyChoice::AllowAll,
+        options.policy.is_some(),
+        &policy_context,
+    ) {
+        emitter.emit_lossy(&Event::Error {
+            code: "policy_waived".to_string(),
+            fatal: false,
+            message,
+        });
+    }
+
     let model_for_pricing = model.clone();
     let provider_kind = chela_providers::ProviderKind::detect(&model);
+
+    // Build the bridge for agent/ + MCP: the bridge owns the executor + policy
+    // so it can dispatch tool calls from the subprocess. The ConversationRuntime
+    // gets a plain executor (unused in agent/ mode).
+    let mut _mcp_runtime_guard = None;
+    let (bridge, executor) = if is_agent_model && mcp_registry.is_some() {
+        let (registry, rt) = mcp_registry.unwrap();
+        let handle = rt.handle().clone();
+        _mcp_runtime_guard = Some(rt);
+        let bridge_executor = ChelaToolExecutor::new()
+            .with_allowed_tools(allowed.clone())
+            .with_mcp_registry(registry, handle);
+        let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
+            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+            PolicyChoice::Headless => Box::new(HeadlessPolicy),
+        };
+        let bridge = chela_tools::PolicyAwareBridge::new(
+            bridge_executor,
+            bridge_policy,
+            Some(policy_context.clone()),
+        );
+        (Some(bridge), ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+    } else if let Some((registry, rt)) = mcp_registry {
+        let handle = rt.handle().clone();
+        _mcp_runtime_guard = Some(rt);
+        (
+            None,
+            ChelaToolExecutor::new()
+                .with_allowed_tools(allowed.clone())
+                .with_mcp_registry(registry, handle),
+        )
+    } else {
+        (None, ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+    };
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
         chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
@@ -567,7 +608,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 allowed.clone(),
             ) {
                 Ok(client) => {
-                    let client = if extra_tools.is_empty() {
+                    let client = if let Some(bridge) = bridge {
+                        client.with_bridge(bridge)
+                    } else if extra_tools.is_empty() {
                         client
                     } else {
                         client.with_extra_tools(extra_tools)
@@ -577,30 +620,6 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
             }
         }
-    };
-
-    let policy_context = build_policy_context(&cwd, credential_paths, has_credentials);
-    if let Some(message) = chela_policy::allow_all_waiver_message(
-        policy_choice == PolicyChoice::AllowAll,
-        options.policy.is_some(),
-        &policy_context,
-    ) {
-        emitter.emit_lossy(&Event::Error {
-            code: "policy_waived".to_string(),
-            fatal: false,
-            message,
-        });
-    }
-
-    let mut _mcp_runtime_guard = None;
-    let executor = if let Some((registry, rt)) = mcp_registry {
-        let handle = rt.handle().clone();
-        _mcp_runtime_guard = Some(rt);
-        ChelaToolExecutor::new()
-            .with_allowed_tools(allowed)
-            .with_mcp_registry(registry, handle)
-    } else {
-        ChelaToolExecutor::new().with_allowed_tools(allowed)
     };
 
     let mut runtime = ConversationRuntime::new(

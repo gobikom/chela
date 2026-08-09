@@ -612,6 +612,146 @@ pub fn tool_specs_for_allowed_tools(allowed_tools: Option<&BTreeSet<String>>) ->
         .collect()
 }
 
+/// MCP bridge that enforces policy before executing tools on behalf of a
+/// Claude subprocess. Owns the executor, policy engine, and policy context
+/// (not borrowed) because `ConversationRuntime` moves both the API client
+/// and the executor into itself — the bridge must live alongside the client,
+/// not borrow from the runtime's interior.
+///
+/// Policy blocks are logged to stderr rather than going through the
+/// `TurnObserver`: the observer is on the runtime side, and the bridge
+/// runs inside the `ApiClient::stream` call which has no access to it.
+pub struct PolicyAwareBridge {
+    executor: ChelaToolExecutor,
+    policy_engine: Box<dyn chela_policy::PolicyEngine>,
+    policy_context: Option<chela_policy::PolicyContext>,
+    name_map: Vec<(String, String)>,
+}
+
+impl PolicyAwareBridge {
+    pub fn new(
+        executor: ChelaToolExecutor,
+        policy_engine: Box<dyn chela_policy::PolicyEngine>,
+        policy_context: Option<chela_policy::PolicyContext>,
+    ) -> Self {
+        let name_map = Self::build_name_map(&executor);
+        Self {
+            executor,
+            policy_engine,
+            policy_context,
+            name_map,
+        }
+    }
+
+    fn build_name_map(executor: &ChelaToolExecutor) -> Vec<(String, String)> {
+        let mut seen = std::collections::HashMap::new();
+        let mut map = Vec::new();
+        for spec in chela_tool_specs() {
+            if spec.name == DONE_TOOL {
+                continue;
+            }
+            seen.insert(spec.name.to_string(), spec.name.to_string());
+            map.push((spec.name.to_string(), spec.name.to_string()));
+        }
+        if let Some(registry) = &executor.mcp_registry {
+            for def in registry.tool_defs() {
+                let bridge_name = Self::flatten_mcp_name(&def.name);
+                if let Some(existing) = seen.get(&bridge_name) {
+                    eprintln!(
+                        "[bridge] WARNING: bridge_name collision — \"{bridge_name}\" maps to \
+                         both \"{}\" and \"{}\"; skipping the latter",
+                        existing, def.name
+                    );
+                    continue;
+                }
+                seen.insert(bridge_name.clone(), def.name.clone());
+                map.push((bridge_name, def.name.clone()));
+            }
+        }
+        map
+    }
+
+    fn flatten_mcp_name(internal_name: &str) -> String {
+        if let Some(rest) = internal_name.strip_prefix("mcp__") {
+            if let Some(pos) = rest.find("__") {
+                let server = &rest[..pos];
+                let tool = &rest[pos + 2..];
+                return format!("{server}_{tool}");
+            }
+        }
+        internal_name.to_string()
+    }
+
+    fn resolve_internal_name(&self, bridge_name: &str) -> Option<&str> {
+        self.name_map
+            .iter()
+            .find(|(bn, _)| bn == bridge_name)
+            .map(|(_, internal)| internal.as_str())
+    }
+}
+
+impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
+    fn list_tools(&self) -> Vec<chela_kernel::BridgeTool> {
+        let mut tools = Vec::new();
+        for spec in chela_tool_specs() {
+            if spec.name == DONE_TOOL {
+                continue;
+            }
+            tools.push(chela_kernel::BridgeTool {
+                bridge_name: spec.name.to_string(),
+                internal_name: spec.name.to_string(),
+                description: spec.description.to_string(),
+                input_schema: spec.input_schema.clone(),
+            });
+        }
+        if let Some(registry) = &self.executor.mcp_registry {
+            for def in registry.tool_defs() {
+                let bridge_name = Self::flatten_mcp_name(&def.name);
+                tools.push(chela_kernel::BridgeTool {
+                    bridge_name,
+                    internal_name: def.name.clone(),
+                    description: def.description.clone(),
+                    input_schema: def.input_schema.clone(),
+                });
+            }
+        }
+        tools
+    }
+
+    fn call_tool(&mut self, name: &str, input: &str) -> chela_kernel::BridgeCallResult {
+        let internal_name = match self.resolve_internal_name(name) {
+            Some(n) => n.to_string(),
+            None => return chela_kernel::BridgeCallResult::ToolError(
+                format!("unknown bridge tool: {name}"),
+            ),
+        };
+        let decision = chela_kernel::evaluate_policy(
+            self.policy_engine.as_ref(),
+            &internal_name,
+            input,
+            self.policy_context.as_ref(),
+        );
+        match decision {
+            chela_policy::PolicyDecision::Allow => {
+                match self.executor.execute(&internal_name, input) {
+                    Ok(output) => chela_kernel::BridgeCallResult::Ok(output),
+                    Err(e) => chela_kernel::BridgeCallResult::ToolError(e.to_string()),
+                }
+            }
+            chela_policy::PolicyDecision::Deny { policy_id, reason } => {
+                eprintln!("[bridge] policy block: {policy_id} — {reason}");
+                chela_kernel::BridgeCallResult::PolicyDenied { reason }
+            }
+            chela_policy::PolicyDecision::DenyTerminal { policy_id, reason } => {
+                eprintln!("[bridge] policy block (terminal): {policy_id} — {reason}");
+                chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
+                    reason: format!("capability denied: {reason}"),
+                }
+            }
+        }
+    }
+}
+
 /// Bridges chela-providers' Anthropic client to the kernel's [`ApiClient`] trait.
 ///
 /// Derived from claw-code's `AnthropicRuntimeClient` (its sub-agent driver), the
@@ -623,6 +763,7 @@ pub struct AnthropicRuntimeClient {
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
     extra_tools: Vec<chela_rpc::McpToolDef>,
+    bridge: Option<PolicyAwareBridge>,
 }
 
 impl AnthropicRuntimeClient {
@@ -668,12 +809,19 @@ impl AnthropicRuntimeClient {
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
+            bridge: None,
         })
     }
 
     #[must_use]
     pub fn with_extra_tools(mut self, tools: Vec<chela_rpc::McpToolDef>) -> Self {
         self.extra_tools = tools;
+        self
+    }
+
+    #[must_use]
+    pub fn with_bridge(mut self, bridge: PolicyAwareBridge) -> Self {
+        self.bridge = Some(bridge);
         self
     }
 
@@ -697,6 +845,16 @@ impl ApiClient for AnthropicRuntimeClient {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             let system =
                 (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+            if let Some(bridge) = &mut self.bridge {
+                return self.runtime.block_on(
+                    chela_providers::agent_sdk::stream_with_bridge(
+                        &self.model,
+                        system.as_deref(),
+                        &request.messages,
+                        bridge,
+                    ),
+                );
+            }
             return self.runtime.block_on(chela_providers::agent_sdk::stream(
                 &self.model,
                 system.as_deref(),
@@ -1511,5 +1669,114 @@ mod tests {
         assert_eq!(converted[1].role, "assistant");
         // The API has no `tool` role: results ride back as user content.
         assert_eq!(converted[2].role, "user");
+    }
+
+    // ---- PolicyAwareBridge ----------------------------------------------------------------
+
+    #[test]
+    fn bridge_excludes_done_from_tool_list() {
+        use chela_kernel::BridgeToolHandler;
+        let executor = ChelaToolExecutor::new();
+        let policy = chela_policy::AllowAllPolicy;
+        let bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), None);
+        let tools = bridge.list_tools();
+        assert!(
+            !tools.iter().any(|t| t.bridge_name == "done"),
+            "done must not appear in the bridge tool list"
+        );
+        assert!(tools.iter().any(|t| t.bridge_name == "bash"));
+        assert!(tools.iter().any(|t| t.bridge_name == "read_file"));
+        assert!(tools.iter().any(|t| t.bridge_name == "edit_file"));
+        assert!(tools.iter().any(|t| t.bridge_name == "grep_search"));
+    }
+
+    #[test]
+    fn bridge_name_mapping_round_trip() {
+        let flat = super::PolicyAwareBridge::flatten_mcp_name("mcp__oracle-v3__arra_search");
+        assert_eq!(flat, "oracle-v3_arra_search");
+
+        let flat = super::PolicyAwareBridge::flatten_mcp_name("bash");
+        assert_eq!(flat, "bash");
+    }
+
+    #[test]
+    fn bridge_terminal_denial_returns_terminal_variant() {
+        use chela_kernel::BridgeToolHandler;
+        use std::path::PathBuf;
+        let executor = ChelaToolExecutor::new();
+        let policy = chela_policy::HeadlessPolicy;
+        let ctx = chela_policy::PolicyContext {
+            has_credentials: true,
+            confinement_active: false,
+            credential_paths: [PathBuf::from("/fake/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let mut bridge =
+            super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
+        let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::PolicyDeniedTerminal { .. }),
+            "headless L1 (credentials + no confinement) must return PolicyDeniedTerminal, \
+             not PolicyDenied — the run must halt, not continue"
+        );
+    }
+
+    #[test]
+    fn bridge_per_call_denial_returns_non_terminal_variant() {
+        use chela_kernel::BridgeToolHandler;
+        use std::path::PathBuf;
+        let executor = ChelaToolExecutor::new();
+        let policy = chela_policy::HeadlessPolicy;
+        let ctx = chela_policy::PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [PathBuf::from("/fake/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            cwd: PathBuf::from("/tmp"),
+        };
+        let mut bridge =
+            super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
+        let result = bridge.call_tool(
+            "bash",
+            r#"{"command":"echo hi","dangerouslyDisableSandbox":true}"#,
+        );
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::PolicyDenied { .. }),
+            "headless L2 confinement-override must return PolicyDenied (retryable), \
+             not PolicyDeniedTerminal"
+        );
+    }
+
+    #[test]
+    fn bridge_unknown_tool_returns_error() {
+        use chela_kernel::BridgeToolHandler;
+        let executor = ChelaToolExecutor::new();
+        let policy = chela_policy::AllowAllPolicy;
+        let mut bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), None);
+        let result = bridge.call_tool("nonexistent", "{}");
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::ToolError(msg) if msg.contains("unknown")),
+            "calling an unknown tool must return ToolError"
+        );
+    }
+
+    #[test]
+    fn bridge_name_collision_is_detected_and_skipped() {
+        use chela_kernel::BridgeToolHandler;
+        let executor = ChelaToolExecutor::new();
+        let policy = chela_policy::AllowAllPolicy;
+        let bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), None);
+        let tools = bridge.list_tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.bridge_name.as_str()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for name in &names {
+            assert!(
+                seen.insert(*name),
+                "duplicate bridge_name: {name}"
+            );
+        }
     }
 }

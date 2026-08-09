@@ -800,6 +800,38 @@ where
     }
 }
 
+/// One tool the bridge exposes to the subprocess.
+#[derive(Debug, Clone)]
+pub struct BridgeTool {
+    /// Name the subprocess sees (flat, no `mcp__` prefix).
+    pub bridge_name: String,
+    /// Name the executor knows (e.g. `mcp__oracle-v3__arra_search`).
+    pub internal_name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// What a bridge call returned.
+#[derive(Debug)]
+pub enum BridgeCallResult {
+    Ok(String),
+    ToolError(String),
+    PolicyDenied { reason: String },
+    /// The *capability* is denied for the rest of the run. The caller must
+    /// terminate the subprocess rather than let the turn continue — mirrors
+    /// [`PolicyDecision::DenyTerminal`] from the direct-API path.
+    PolicyDeniedTerminal { reason: String },
+}
+
+/// Trait for the MCP bridge that sits between a Claude subprocess and chela's
+/// tool executor + policy engine. Lives in the kernel to avoid a crate cycle
+/// (the kernel defines the loop; the bridge plugs into it; chela-tools provides
+/// the concrete impl).
+pub trait BridgeToolHandler {
+    fn list_tools(&self) -> Vec<BridgeTool>;
+    fn call_tool(&mut self, name: &str, input: &str) -> BridgeCallResult;
+}
+
 /// Parse `input` and hand it to `engine`, denying rather than allowing or panicking
 /// when it does not parse as a JSON object.
 ///
@@ -815,7 +847,7 @@ where
 /// could read as nothing to deny. Every real tool call is an object (`ChelaToolExecutor`
 /// deserialises into a typed struct and rejects anything else too), so this tightens the
 /// gate to match what it already implicitly promised.
-fn evaluate_policy(
+pub fn evaluate_policy(
     engine: &dyn PolicyEngine,
     tool_name: &str,
     input: &str,
