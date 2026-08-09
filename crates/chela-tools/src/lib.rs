@@ -746,14 +746,10 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 }
             }
             chela_policy::PolicyDecision::Deny { policy_id, reason } => {
-                eprintln!("[bridge] policy block: {policy_id} — {reason}");
-                chela_kernel::BridgeCallResult::PolicyDenied { reason }
+                chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason }
             }
             chela_policy::PolicyDecision::DenyTerminal { policy_id, reason } => {
-                eprintln!("[bridge] policy block (terminal): {policy_id} — {reason}");
-                chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
-                    reason: format!("capability denied: {reason}"),
-                }
+                chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, reason }
             }
         }
     }
@@ -1723,15 +1719,21 @@ mod tests {
         let mut bridge =
             super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
         let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
-        assert!(
-            matches!(result, chela_kernel::BridgeCallResult::PolicyDeniedTerminal { .. }),
-            "headless L1 (credentials + no confinement) must return PolicyDeniedTerminal, \
-             not PolicyDenied — the run must halt, not continue"
-        );
+        match result {
+            chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, .. } => {
+                assert_eq!(
+                    policy_id, "headless.bash-capability",
+                    "terminal denial must carry the policy engine's sub-id"
+                );
+            }
+            other => panic!(
+                "headless L1 must return PolicyDeniedTerminal, got {other:?}"
+            ),
+        }
     }
 
     #[test]
-    fn bridge_per_call_denial_returns_non_terminal_variant() {
+    fn bridge_per_call_denial_carries_policy_id() {
         use chela_kernel::BridgeToolHandler;
         use std::path::PathBuf;
         let executor = ChelaToolExecutor::new();
@@ -1750,11 +1752,17 @@ mod tests {
             "bash",
             r#"{"command":"echo hi","dangerouslyDisableSandbox":true}"#,
         );
-        assert!(
-            matches!(result, chela_kernel::BridgeCallResult::PolicyDenied { .. }),
-            "headless L2 confinement-override must return PolicyDenied (retryable), \
-             not PolicyDeniedTerminal"
-        );
+        match result {
+            chela_kernel::BridgeCallResult::PolicyDenied { policy_id, .. } => {
+                assert_eq!(
+                    policy_id, "headless.confinement-override",
+                    "per-call denial must carry the specific policy sub-id"
+                );
+            }
+            other => panic!(
+                "headless L2 confinement-override must return PolicyDenied, got {other:?}"
+            ),
+        }
     }
 
     #[test]

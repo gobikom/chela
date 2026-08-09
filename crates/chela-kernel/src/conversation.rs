@@ -41,6 +41,13 @@ pub enum AssistantEvent {
         name: String,
         input: String,
     },
+    /// A tool call was denied by the bridge's policy engine (agent/ mode).
+    /// Mapped to `TurnObserver::on_policy_block` in the subprocess branch
+    /// of `run_turn`, same as `SubprocessToolCall` maps to `on_tool_call`.
+    SubprocessPolicyBlock {
+        policy_id: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -591,6 +598,9 @@ where
                             }
                             self.observer.on_tool_call("subprocess", name, input);
                         }
+                        AssistantEvent::SubprocessPolicyBlock { policy_id, reason } => {
+                            self.observer.on_policy_block(policy_id, reason);
+                        }
                         AssistantEvent::Usage(u) => usage = Some(*u),
                         AssistantEvent::CostTail(u) => cost_tail = Some(*u),
                         _ => {}
@@ -816,11 +826,11 @@ pub struct BridgeTool {
 pub enum BridgeCallResult {
     Ok(String),
     ToolError(String),
-    PolicyDenied { reason: String },
+    PolicyDenied { policy_id: String, reason: String },
     /// The *capability* is denied for the rest of the run. The caller must
     /// terminate the subprocess rather than let the turn continue — mirrors
     /// [`PolicyDecision::DenyTerminal`] from the direct-API path.
-    PolicyDeniedTerminal { reason: String },
+    PolicyDeniedTerminal { policy_id: String, reason: String },
 }
 
 /// Trait for the MCP bridge that sits between a Claude subprocess and chela's
@@ -896,6 +906,7 @@ fn build_assistant_message(
                 finished = true;
             }
             AssistantEvent::SubprocessToolCall { .. } => {}
+            AssistantEvent::SubprocessPolicyBlock { .. } => {}
         }
     }
 

@@ -483,6 +483,7 @@ fn summarise<C: ApiClient>(
             // synthesise, and because an empty arm here would read as an oversight.
             AssistantEvent::MessageStop => saw_stop = true,
             AssistantEvent::SubprocessToolCall { .. } => {}
+            AssistantEvent::SubprocessPolicyBlock { .. } => {}
         }
     }
     if !saw_stop || !provider_finished {

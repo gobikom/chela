@@ -1007,7 +1007,11 @@ pub async fn stream_with_bridge(
                                         }
                                     })
                                 }
-                                chela_kernel::BridgeCallResult::PolicyDenied { reason } => {
+                                chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason } => {
+                                    events.push(AssistantEvent::SubprocessPolicyBlock {
+                                        policy_id,
+                                        reason: reason.clone(),
+                                    });
                                     json!({
                                         "jsonrpc": "2.0",
                                         "id": mcp_id,
@@ -1017,7 +1021,11 @@ pub async fn stream_with_bridge(
                                         }
                                     })
                                 }
-                                chela_kernel::BridgeCallResult::PolicyDeniedTerminal { reason } => {
+                                chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, reason } => {
+                                    events.push(AssistantEvent::SubprocessPolicyBlock {
+                                        policy_id: policy_id.clone(),
+                                        reason: reason.clone(),
+                                    });
                                     let deny_resp = json!({
                                         "jsonrpc": "2.0",
                                         "id": mcp_id,
@@ -1037,9 +1045,9 @@ pub async fn stream_with_bridge(
                                     let _ = stdin.write_all(response.to_string().as_bytes()).await;
                                     let _ = stdin.write_all(b"\n").await;
                                     drop(stdin);
-                                    return Err(RuntimeError::new(format!(
-                                        "agent_sdk: bridge policy terminal denial: {reason}"
-                                    )));
+                                    return Err(RuntimeError::policy_blocked(
+                                        &policy_id, &reason,
+                                    ));
                                 }
                             }
                         }
