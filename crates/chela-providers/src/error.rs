@@ -62,6 +62,9 @@ impl Display for BaseUrlProblem {
 #[derive(Debug)]
 pub enum ApiError {
     MissingApiKey,
+    MissingProviderKey {
+        env_hint: String,
+    },
     ExpiredOAuthToken,
     Auth(String),
     InvalidApiKeyEnv(EnvVarProblem),
@@ -101,7 +104,10 @@ impl ApiError {
     #[must_use]
     pub fn is_auth_failure(&self) -> bool {
         match self {
-            Self::MissingApiKey | Self::ExpiredOAuthToken | Self::Auth(_) => true,
+            Self::MissingApiKey
+            | Self::MissingProviderKey { .. }
+            | Self::ExpiredOAuthToken
+            | Self::Auth(_) => true,
             Self::Api { status, .. } => {
                 status == &reqwest::StatusCode::UNAUTHORIZED
                     || status == &reqwest::StatusCode::FORBIDDEN
@@ -118,6 +124,7 @@ impl ApiError {
             Self::Api { retryable, .. } => *retryable,
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
             Self::MissingApiKey
+            | Self::MissingProviderKey { .. }
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
             | Self::InvalidApiKeyEnv(_)
@@ -138,6 +145,9 @@ impl Display for ApiError {
                     f,
                     "ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY is not set; export one before calling the Anthropic API"
                 )
+            }
+            Self::MissingProviderKey { env_hint } => {
+                write!(f, "no credential available — set {env_hint}")
             }
             Self::ExpiredOAuthToken => {
                 write!(
@@ -281,6 +291,10 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         ApiError::MissingApiKey => (
             CODE_PROVIDER_AUTH,
             "no credential available — set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN".to_string(),
+        ),
+        ApiError::MissingProviderKey { env_hint } => (
+            CODE_PROVIDER_AUTH,
+            format!("no credential available — set {env_hint}"),
         ),
         // Unreachable from `run_one_shot` since chela#103 M4: startup resolves from the
         // environment only, so no stored token is loaded and none can be found expired. Kept

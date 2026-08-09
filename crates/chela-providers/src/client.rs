@@ -112,7 +112,32 @@ pub fn resolve_startup_auth(model: &str) -> Result<AuthSource, ApiError> {
     if model.starts_with(AGENT_MODEL_PREFIX) {
         return Ok(AuthSource::None);
     }
-    AuthSource::from_env()
+
+    let kind = crate::provider::ProviderKind::detect(model);
+
+    // Non-Anthropic providers have auth resolution but no transport yet (Phase 3+).
+    // Fail fast rather than silently sending their credential to api.anthropic.com.
+    if kind != crate::provider::ProviderKind::Anthropic {
+        return Err(ApiError::Auth(format!(
+            "model '{}' detected as {:?} provider — not yet supported. \
+             OpenAI/GLM transport is planned for v1.2 (chela#199/#200)",
+            model, kind
+        )));
+    }
+
+    match crate::provider::resolve_provider_auth(kind) {
+        Ok(crate::provider::ProviderAuth::None) => Ok(AuthSource::None),
+        Ok(crate::provider::ProviderAuth::ApiKey(key)) => Ok(AuthSource::ApiKey(key)),
+        Ok(crate::provider::ProviderAuth::BearerToken(token)) => Ok(AuthSource::BearerToken(token)),
+        Ok(crate::provider::ProviderAuth::ApiKeyAndBearer {
+            api_key,
+            bearer_token,
+        }) => Ok(AuthSource::ApiKeyAndBearer {
+            api_key,
+            bearer_token,
+        }),
+        Err(e) => Err(e),
+    }
 }
 
 impl AuthSource {
@@ -1090,7 +1115,11 @@ mod tests {
         let _guard = env_lock();
         let _pinned = PinnedCredentialSources::new();
         let error = expect_auth_error(super::read_api_key(), "missing key should error");
-        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+        assert!(matches!(
+            error,
+            crate::error::ApiError::MissingApiKey
+                | crate::error::ApiError::MissingProviderKey { .. }
+        ));
     }
 
     #[test]
@@ -1101,7 +1130,11 @@ mod tests {
         let _pinned = PinnedCredentialSources::new();
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "");
         let error = expect_auth_error(super::read_api_key(), "empty key should error");
-        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+        assert!(matches!(
+            error,
+            crate::error::ApiError::MissingApiKey
+                | crate::error::ApiError::MissingProviderKey { .. }
+        ));
     }
 
     #[test]
@@ -1414,7 +1447,11 @@ mod tests {
             AuthSource::from_env(),
             "Claude Code's credential store must not authenticate a chela run",
         );
-        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+        assert!(matches!(
+            error,
+            crate::error::ApiError::MissingApiKey
+                | crate::error::ApiError::MissingProviderKey { .. }
+        ));
 
         PinnedCredentialSources::pin(&base);
         std::fs::remove_dir_all(base).expect("cleanup temp dir");
@@ -1517,14 +1554,22 @@ mod tests {
             super::resolve_startup_auth("claude-sonnet-5"),
             "a non-agent model with no credential must still fail",
         );
-        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+        assert!(matches!(
+            error,
+            crate::error::ApiError::MissingApiKey
+                | crate::error::ApiError::MissingProviderKey { .. }
+        ));
 
         // A model merely CONTAINING the prefix is not an agent model.
         let error = expect_auth_error(
             super::resolve_startup_auth("not-agent/claude-sonnet-5"),
             "the prefix must anchor at the start",
         );
-        assert!(matches!(error, crate::error::ApiError::MissingApiKey));
+        assert!(matches!(
+            error,
+            crate::error::ApiError::MissingApiKey
+                | crate::error::ApiError::MissingProviderKey { .. }
+        ));
     }
 
     /// Every site that decides "is this an agent model" must key on the SAME prefix, or a run

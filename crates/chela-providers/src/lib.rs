@@ -13,6 +13,7 @@ pub mod client;
 pub mod error;
 pub mod login;
 pub mod oauth;
+pub mod provider;
 pub mod secret;
 pub mod sse;
 pub mod types;
@@ -40,6 +41,9 @@ pub use oauth::{
     save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
     OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
     PkceChallengeMethod, PkceCodePair,
+};
+pub use provider::{
+    resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind, ProviderKind,
 };
 pub use secret::Credential;
 pub use sse::{parse_frame, SseParser};

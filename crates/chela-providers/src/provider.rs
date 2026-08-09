@@ -1,0 +1,305 @@
+//! Provider abstraction for multi-model support.
+//!
+//! Each LLM provider (Anthropic, OpenAI, GLM) implements [`ProviderKind`]
+//! detection and auth resolution. The agent loop uses provider-agnostic
+//! types; wire-format translation lives inside each provider.
+
+use crate::error::ApiError;
+use crate::Credential;
+
+/// Known LLM provider families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    Anthropic,
+    OpenAI,
+    GLM,
+}
+
+impl ProviderKind {
+    /// Detect provider from model string prefix.
+    ///
+    /// Order matters — most specific first. Patterns follow thClaws conventions
+    /// for soul-orchestra compatibility.
+    pub fn detect(model: &str) -> Self {
+        if model.starts_with("gpt-")
+            || model.starts_with("o1-")
+            || model.starts_with("o3-")
+            || model.starts_with("o4-")
+        {
+            Self::OpenAI
+        } else if model.starts_with("glm-") {
+            Self::GLM
+        } else {
+            Self::Anthropic
+        }
+    }
+
+    /// Environment variable name for this provider's API key.
+    pub fn api_key_env(self) -> &'static str {
+        match self {
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::OpenAI => "OPENAI_API_KEY",
+            Self::GLM => "GLM_API_KEY",
+        }
+    }
+
+    /// Secondary auth token env var (if any).
+    pub fn auth_token_env(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some("ANTHROPIC_AUTH_TOKEN"),
+            _ => None,
+        }
+    }
+
+    /// Base URL env var override (if any).
+    pub fn base_url_env(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some("ANTHROPIC_BASE_URL"),
+            Self::OpenAI => Some("OPENAI_BASE_URL"),
+            Self::GLM => None,
+        }
+    }
+
+    /// Default base URL for this provider.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::OpenAI => "https://api.openai.com",
+            Self::GLM => "https://open.bigmodel.cn/api/paas/v4",
+        }
+    }
+}
+
+/// Auth source resolved for a specific provider.
+#[derive(Debug, Clone)]
+pub enum ProviderAuth {
+    /// No auth needed (e.g., agent/ subprocess handles its own).
+    None,
+    /// API key from environment.
+    ApiKey(Credential),
+    /// Bearer token (Anthropic subscription via ANTHROPIC_AUTH_TOKEN).
+    BearerToken(Credential),
+    /// Both API key and bearer token (Anthropic).
+    ApiKeyAndBearer {
+        api_key: Credential,
+        bearer_token: Credential,
+    },
+}
+
+/// Resolve auth for a specific provider from environment variables.
+///
+/// Each provider reads its own env vars — `gpt-*` reads `OPENAI_API_KEY`,
+/// not `ANTHROPIC_API_KEY`.
+///
+/// # Errors
+/// [`ApiError::MissingApiKey`] when no credential is found.
+pub fn resolve_provider_auth(kind: ProviderKind) -> Result<ProviderAuth, ApiError> {
+    let api_key = read_env_credential(kind.api_key_env())?;
+
+    if let Some(token_env) = kind.auth_token_env() {
+        let auth_token = read_env_credential(token_env)?;
+        match (api_key, auth_token) {
+            (Some(key), Some(token)) => {
+                return Ok(ProviderAuth::ApiKeyAndBearer {
+                    api_key: key,
+                    bearer_token: token,
+                });
+            }
+            (Some(key), None) => return Ok(ProviderAuth::ApiKey(key)),
+            (None, Some(token)) => return Ok(ProviderAuth::BearerToken(token)),
+            (None, None) => {}
+        }
+    } else if let Some(key) = api_key {
+        return Ok(ProviderAuth::ApiKey(key));
+    }
+
+    let env_hint = match kind.auth_token_env() {
+        Some(token_env) => format!("{} or {}", kind.api_key_env(), token_env),
+        None => kind.api_key_env().to_string(),
+    };
+    Err(ApiError::MissingProviderKey { env_hint })
+}
+
+/// Read an env var as a credential, returning `None` if unset or empty.
+fn read_env_credential(key: &str) -> Result<Option<Credential>, ApiError> {
+    match std::env::var(key) {
+        Ok(value) if value.trim().is_empty() => Ok(None),
+        Ok(value) => Ok(Some(Credential::new(value))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ApiError::InvalidApiKeyEnv(
+            crate::error::EnvVarProblem::NotUnicode,
+        )),
+    }
+}
+
+/// Structured provider error with classification.
+#[derive(Debug)]
+pub struct ProviderError {
+    pub kind: ProviderErrorKind,
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderErrorKind {
+    AuthFailed,
+    RateLimited,
+    ModelNotFound,
+    Transient,
+    StreamTimeout,
+    Protocol,
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = self.status {
+            write!(f, "[{:?} {}] {}", self.kind, status, self.message)
+        } else {
+            write!(f, "[{:?}] {}", self.kind, self.message)
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+impl ProviderError {
+    pub fn auth(message: impl Into<String>) -> Self {
+        Self {
+            kind: ProviderErrorKind::AuthFailed,
+            message: message.into(),
+            status: Some(401),
+        }
+    }
+
+    pub fn from_status(status: u16, message: impl Into<String>) -> Self {
+        let kind = match status {
+            401 | 403 => ProviderErrorKind::AuthFailed,
+            404 => ProviderErrorKind::ModelNotFound,
+            429 => ProviderErrorKind::RateLimited,
+            500..=599 => ProviderErrorKind::Transient,
+            _ => ProviderErrorKind::Protocol,
+        };
+        Self {
+            kind,
+            message: message.into(),
+            status: Some(status),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_anthropic_models() {
+        assert_eq!(
+            ProviderKind::detect("claude-sonnet-5"),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(
+            ProviderKind::detect("claude-opus-4-6"),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(
+            ProviderKind::detect("claude-haiku-4-5"),
+            ProviderKind::Anthropic
+        );
+    }
+
+    #[test]
+    fn detect_openai_models() {
+        assert_eq!(ProviderKind::detect("gpt-5.5"), ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::detect("gpt-5.4-mini"), ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::detect("o1-preview"), ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::detect("o3-mini"), ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::detect("o4-mini"), ProviderKind::OpenAI);
+    }
+
+    #[test]
+    fn detect_glm_models() {
+        assert_eq!(ProviderKind::detect("glm-5.2"), ProviderKind::GLM);
+        assert_eq!(ProviderKind::detect("glm-4.6"), ProviderKind::GLM);
+    }
+
+    #[test]
+    fn detect_unknown_defaults_to_anthropic() {
+        assert_eq!(
+            ProviderKind::detect("unknown-model"),
+            ProviderKind::Anthropic
+        );
+    }
+
+    #[test]
+    fn api_key_env_per_provider() {
+        assert_eq!(ProviderKind::Anthropic.api_key_env(), "ANTHROPIC_API_KEY");
+        assert_eq!(ProviderKind::OpenAI.api_key_env(), "OPENAI_API_KEY");
+        assert_eq!(ProviderKind::GLM.api_key_env(), "GLM_API_KEY");
+    }
+
+    #[test]
+    fn resolve_auth_reads_correct_env() {
+        // Clear all provider env vars
+        let _guard = crate::test_env_lock();
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "GLM_API_KEY",
+        ] {
+            std::env::remove_var(var);
+        }
+
+        // OpenAI with only OPENAI_API_KEY set — should NOT require ANTHROPIC_API_KEY
+        std::env::set_var("OPENAI_API_KEY", "sk-test-openai");
+        let result = resolve_provider_auth(ProviderKind::OpenAI);
+        assert!(
+            result.is_ok(),
+            "OpenAI auth should succeed with OPENAI_API_KEY"
+        );
+        matches!(result.unwrap(), ProviderAuth::ApiKey(_));
+
+        // Anthropic should fail — no ANTHROPIC_API_KEY set
+        let result = resolve_provider_auth(ProviderKind::Anthropic);
+        assert!(
+            result.is_err(),
+            "Anthropic auth should fail without ANTHROPIC_API_KEY"
+        );
+
+        // Cleanup
+        std::env::remove_var("OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn resolve_auth_anthropic_with_bearer() {
+        let _guard = crate::test_env_lock();
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "GLM_API_KEY",
+        ] {
+            std::env::remove_var(var);
+        }
+
+        std::env::set_var("ANTHROPIC_AUTH_TOKEN", "bearer-test");
+        let result = resolve_provider_auth(ProviderKind::Anthropic);
+        assert!(result.is_ok());
+        assert!(matches!(result.unwrap(), ProviderAuth::BearerToken(_)));
+
+        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+    }
+
+    #[test]
+    fn provider_error_from_status() {
+        let err = ProviderError::from_status(429, "rate limited");
+        assert_eq!(err.kind, ProviderErrorKind::RateLimited);
+        assert_eq!(err.status, Some(429));
+
+        let err = ProviderError::from_status(401, "bad key");
+        assert_eq!(err.kind, ProviderErrorKind::AuthFailed);
+
+        let err = ProviderError::from_status(500, "server error");
+        assert_eq!(err.kind, ProviderErrorKind::Transient);
+    }
+}
