@@ -1,0 +1,409 @@
+//! OpenAI Chat Completions provider — streaming client for GPT models.
+//!
+//! Wire format: POST /v1/chat/completions with SSE streaming.
+//! Tool calls use the function-calling envelope.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chela_kernel::{AssistantEvent, TokenUsage};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::ApiError;
+use crate::secret::Credential;
+use crate::types::ToolDefinition;
+
+const DEFAULT_BASE_URL: &str = "https://api.openai.com";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// OpenAI Chat Completions API client.
+pub struct OpenAIClient {
+    http: reqwest::Client,
+    api_key: Credential,
+    base_url: String,
+}
+
+impl OpenAIClient {
+    pub fn new(api_key: Credential) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .build()
+            .unwrap_or_else(|e| panic!("could not build HTTP client: {e}"));
+        Self {
+            http,
+            api_key,
+            base_url: DEFAULT_BASE_URL.to_string(),
+        }
+    }
+
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = url.into();
+        self
+    }
+
+    /// Stream a chat completion, collecting all chunks into AssistantEvents.
+    pub async fn stream_chat(
+        &self,
+        request: &OpenAIChatRequest,
+    ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
+        let url = format!("{}/v1/chat/completions", self.base_url);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut auth_value =
+            HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose_secret())).map_err(
+                |_| {
+                    ApiError::Auth(
+                        "the credential for the Authorization header cannot be sent as \
+                         an HTTP header value (its value is deliberately not reported)"
+                            .to_string(),
+                    )
+                },
+            )?;
+        auth_value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_value);
+
+        let body = serde_json::to_string(request).map_err(ApiError::Json)?;
+
+        let response = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(ApiError::Http)?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            return Err(ApiError::Api {
+                status,
+                error_type: None,
+                message: Some(body_text.clone()),
+                body: body_text,
+                retryable: status.is_server_error(),
+            });
+        }
+
+        // Read SSE stream — byte-buffer at event boundaries (thClaws pattern)
+        let mut buffer = Vec::new();
+        let mut chunks = Vec::new();
+        let mut stream = response.bytes_stream();
+
+        use futures_util::StreamExt;
+        while let Some(result) = stream.next().await {
+            let bytes = result.map_err(ApiError::Http)?;
+            buffer.extend_from_slice(&bytes);
+
+            while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
+                let frame: Vec<u8> = buffer.drain(..pos + 2).collect();
+                let frame_str = String::from_utf8_lossy(&frame);
+
+                for line in frame_str.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let data = data.trim();
+                        if data == "[DONE]" {
+                            break;
+                        }
+                        if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(data) {
+                            chunks.push(chunk);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(openai_chunks_to_events(chunks))
+    }
+}
+
+// ---- Request types ----
+
+#[derive(Debug, Serialize)]
+pub struct OpenAIChatRequest {
+    pub model: String,
+    pub messages: Vec<OpenAIMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<OpenAITool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAIMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<OpenAIToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAIToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: OpenAIFunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenAIFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenAITool {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: OpenAIFunctionDef,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenAIFunctionDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+// ---- Response types ----
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIStreamChunk {
+    pub choices: Vec<OpenAIChoice>,
+    #[serde(default)]
+    pub usage: Option<OpenAIUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIChoice {
+    pub delta: OpenAIDelta,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIDelta {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<OpenAIToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIToolCallDelta {
+    pub index: u32,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub function: Option<OpenAIFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIFunctionDelta {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    #[allow(dead_code)]
+    pub total_tokens: u32,
+}
+
+// ---- Conversion helpers ----
+
+/// Convert chela ToolDefinitions to OpenAI function-calling format.
+pub fn tools_to_openai(tools: &[ToolDefinition]) -> Vec<OpenAITool> {
+    tools
+        .iter()
+        .map(|t| OpenAITool {
+            tool_type: "function".to_string(),
+            function: OpenAIFunctionDef {
+                name: t.name.clone(),
+                description: t.description.clone().unwrap_or_default(),
+                parameters: t.input_schema.clone(),
+            },
+        })
+        .collect()
+}
+
+/// Convert chela conversation messages to OpenAI format.
+pub fn messages_to_openai(
+    system: Option<&str>,
+    messages: &[chela_context::ConversationMessage],
+) -> Vec<OpenAIMessage> {
+    let mut result = Vec::new();
+
+    if let Some(sys) = system {
+        result.push(OpenAIMessage {
+            role: "system".to_string(),
+            content: Some(Value::String(sys.to_string())),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    for msg in messages {
+        match msg.role {
+            chela_context::MessageRole::User => {
+                let text: String = msg
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        chela_context::ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                result.push(OpenAIMessage {
+                    role: "user".to_string(),
+                    content: Some(Value::String(text)),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+            chela_context::MessageRole::Assistant => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+
+                for block in &msg.blocks {
+                    match block {
+                        chela_context::ContentBlock::Text { text } => {
+                            text_parts.push(text.as_str());
+                        }
+                        chela_context::ContentBlock::ToolUse { id, name, input } => {
+                            tool_calls.push(OpenAIToolCall {
+                                id: id.clone(),
+                                call_type: "function".to_string(),
+                                function: OpenAIFunctionCall {
+                                    name: name.clone(),
+                                    arguments: input.clone(),
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+
+                result.push(OpenAIMessage {
+                    role: "assistant".to_string(),
+                    content: if text_parts.is_empty() {
+                        None
+                    } else {
+                        Some(Value::String(text_parts.join("\n")))
+                    },
+                    tool_calls: if tool_calls.is_empty() {
+                        None
+                    } else {
+                        Some(tool_calls)
+                    },
+                    tool_call_id: None,
+                });
+            }
+            chela_context::MessageRole::System => {}
+            chela_context::MessageRole::Tool => {
+                for block in &msg.blocks {
+                    if let chela_context::ContentBlock::ToolResult {
+                        tool_use_id,
+                        output,
+                        ..
+                    } = block
+                    {
+                        result.push(OpenAIMessage {
+                            role: "tool".to_string(),
+                            content: Some(Value::String(output.clone())),
+                            tool_calls: None,
+                            tool_call_id: Some(tool_use_id.clone()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Convert OpenAI stream chunks to AssistantEvents.
+fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEvent>, bool) {
+    let mut events = Vec::new();
+    let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
+    let mut saw_stop = false;
+    let mut usage: Option<TokenUsage> = None;
+
+    for chunk in chunks {
+        if let Some(u) = chunk.usage {
+            usage = Some(TokenUsage {
+                input_tokens: u.prompt_tokens,
+                output_tokens: u.completion_tokens,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+            });
+        }
+
+        for choice in chunk.choices {
+            if let Some(content) = choice.delta.content {
+                if !content.is_empty() {
+                    events.push(AssistantEvent::TextDelta(content));
+                }
+            }
+
+            if let Some(tool_calls) = choice.delta.tool_calls {
+                for tc in tool_calls {
+                    if let Some(id) = tc.id {
+                        let name = tc
+                            .function
+                            .as_ref()
+                            .and_then(|f| f.name.clone())
+                            .unwrap_or_default();
+                        pending_tools.insert(tc.index, (id, name, String::new()));
+                    }
+                    if let Some(func) = tc.function {
+                        if let Some(args) = func.arguments {
+                            if let Some((_, _, input)) = pending_tools.get_mut(&tc.index) {
+                                input.push_str(&args);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if choice.finish_reason.is_some() {
+                saw_stop = true;
+            }
+        }
+    }
+
+    for (_, (id, name, input)) in pending_tools {
+        events.push(AssistantEvent::ToolUse { id, name, input });
+    }
+
+    if let Some(usage) = usage {
+        events.push(AssistantEvent::Usage(usage));
+    }
+    events.push(AssistantEvent::MessageStop);
+
+    (events, saw_stop)
+}

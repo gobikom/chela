@@ -1291,6 +1291,8 @@ mod tests {
         const KNOWN_CALL_SITES: &[(&str, usize)] = &[
             ("crates/chela-providers/src/client.rs", 4),
             ("crates/chela-providers/src/oauth.rs", 9),
+            // openai.rs:59 — sends API key as Bearer token in Authorization header
+            ("crates/chela-providers/src/openai.rs", 1),
             ("crates/chela-providers/src/secret.rs", 1),
         ];
 

@@ -114,17 +114,6 @@ pub fn resolve_startup_auth(model: &str) -> Result<AuthSource, ApiError> {
     }
 
     let kind = crate::provider::ProviderKind::detect(model);
-
-    // Non-Anthropic providers have auth resolution but no transport yet (Phase 3+).
-    // Fail fast rather than silently sending their credential to api.anthropic.com.
-    if kind != crate::provider::ProviderKind::Anthropic {
-        return Err(ApiError::Auth(format!(
-            "model '{}' detected as {:?} provider — not yet supported. \
-             OpenAI/GLM transport is planned for v1.2 (chela#199/#200)",
-            model, kind
-        )));
-    }
-
     match crate::provider::resolve_provider_auth(kind) {
         Ok(crate::provider::ProviderAuth::None) => Ok(AuthSource::None),
         Ok(crate::provider::ProviderAuth::ApiKey(key)) => Ok(AuthSource::ApiKey(key)),

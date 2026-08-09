@@ -463,20 +463,62 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     };
 
     let model_for_pricing = model.clone();
-    let api_client = match AnthropicRuntimeClient::with_auth(
-        auth,
-        model,
-        config.loop_config().clone(),
-        allowed.clone(),
-    ) {
-        Ok(client) => {
-            if extra_tools.is_empty() {
-                client
-            } else {
-                client.with_extra_tools(extra_tools)
+    let provider_kind = chela_providers::ProviderKind::detect(&model);
+
+    let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
+        chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
+            let api_key = match &auth {
+                chela_providers::AuthSource::ApiKey(key) => key.clone(),
+                _ => {
+                    return fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        &format!("{:?} provider requires API key auth", provider_kind),
+                    );
+                }
+            };
+            let mut client = chela_providers::openai::OpenAIClient::new(api_key);
+            if provider_kind == chela_providers::ProviderKind::GLM {
+                client = client.with_base_url("https://open.bigmodel.cn/api/paas/v4");
+            } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
+                client = client.with_base_url(url);
+            }
+            match chela_tools::OpenAIRuntimeClient::new_from_client(
+                client,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(c) => {
+                    let c = if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools)
+                    };
+                    Box::new(c)
+                }
+                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
             }
         }
-        Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
+        chela_providers::ProviderKind::Anthropic => {
+            match AnthropicRuntimeClient::with_auth(
+                auth,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(client) => {
+                    let client = if extra_tools.is_empty() {
+                        client
+                    } else {
+                        client.with_extra_tools(extra_tools)
+                    };
+                    Box::new(client)
+                }
+                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
+            }
+        }
     };
 
     let policy_context = build_policy_context(&cwd, credential_paths, has_credentials);

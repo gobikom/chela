@@ -1058,6 +1058,123 @@ fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
     events
 }
 
+// ---- OpenAI Runtime Client ----
+
+/// Runtime client for OpenAI Chat Completions API.
+///
+/// Mirrors `AnthropicRuntimeClient` but uses the OpenAI wire format.
+pub struct OpenAIRuntimeClient {
+    runtime: tokio::runtime::Runtime,
+    client: chela_providers::openai::OpenAIClient,
+    model: String,
+    loop_config: LoopConfig,
+    allowed_tools: BTreeSet<String>,
+    extra_tools: Vec<chela_rpc::McpToolDef>,
+}
+
+impl OpenAIRuntimeClient {
+    pub fn new_from_client(
+        client: chela_providers::openai::OpenAIClient,
+        model: impl Into<String>,
+        loop_config: LoopConfig,
+        allowed_tools: BTreeSet<String>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            runtime: tokio::runtime::Runtime::new().map_err(|e| e.to_string())?,
+            client,
+            model: model.into(),
+            loop_config,
+            allowed_tools,
+            extra_tools: Vec::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn with_extra_tools(mut self, tools: Vec<chela_rpc::McpToolDef>) -> Self {
+        self.extra_tools = tools;
+        self
+    }
+}
+
+impl ApiClient for OpenAIRuntimeClient {
+    fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        let system =
+            (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+
+        let mut tools: Vec<ToolDefinition> =
+            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
+                .into_iter()
+                .map(|spec| ToolDefinition {
+                    name: spec.name.to_string(),
+                    description: Some(spec.description.to_string()),
+                    input_schema: spec.input_schema,
+                })
+                .collect();
+        for mcp_def in &self.extra_tools {
+            tools.push(ToolDefinition {
+                name: mcp_def.name.clone(),
+                description: Some(mcp_def.description.clone()),
+                input_schema: mcp_def.input_schema.clone(),
+            });
+        }
+
+        let openai_tools = chela_providers::openai::tools_to_openai(&tools);
+        let openai_messages =
+            chela_providers::openai::messages_to_openai(system.as_deref(), &request.messages);
+
+        let is_reasoning = self.model.starts_with("o1-")
+            || self.model.starts_with("o3-")
+            || self.model.starts_with("o4-");
+
+        let chat_request = chela_providers::openai::OpenAIChatRequest {
+            model: self.model.clone(),
+            messages: openai_messages,
+            tools: if openai_tools.is_empty() {
+                None
+            } else {
+                Some(openai_tools)
+            },
+            max_tokens: if is_reasoning {
+                None
+            } else {
+                Some(self.loop_config.max_output_tokens)
+            },
+            max_completion_tokens: if is_reasoning {
+                Some(self.loop_config.max_output_tokens)
+            } else {
+                None
+            },
+            stream: true,
+            stream_options: Some(chela_providers::openai::StreamOptions {
+                include_usage: true,
+            }),
+        };
+
+        let (events, provider_finished) = self
+            .runtime
+            .block_on(self.client.stream_chat(&chat_request))
+            .map_err(|e| {
+                if e.is_auth_failure() {
+                    RuntimeError::auth(e.to_string())
+                } else {
+                    RuntimeError::new(e.to_string())
+                }
+            })?;
+
+        if !provider_finished {
+            eprintln!(
+                "[openai] warning: stream ended without finish_reason — \
+                 response may be truncated"
+            );
+        }
+
+        Ok(StreamOutcome {
+            events,
+            provider_finished,
+        })
+    }
+}
+
 /// Serialises tests that mutate process-wide environment variables — the `bash`
 /// hardening tests set credential vars to sentinels. Copied from claw-code
 /// `runtime/lib.rs`.

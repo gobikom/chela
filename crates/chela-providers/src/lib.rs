@@ -13,6 +13,7 @@ pub mod client;
 pub mod error;
 pub mod login;
 pub mod oauth;
+pub mod openai;
 pub mod provider;
 pub mod secret;
 pub mod sse;
