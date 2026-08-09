@@ -99,12 +99,18 @@ enum PolicyChoice {
     Headless,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthChoice {
+    Subscription,
+}
+
 #[derive(Debug, PartialEq)]
 struct OneShotOptions {
     prompt: String,
     model: Option<String>,
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
+    auth: Option<AuthChoice>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -142,6 +148,7 @@ impl Cli {
         let mut cwd = None;
         let mut output_format = None;
         let mut policy = None;
+        let mut auth = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -182,6 +189,18 @@ impl Cli {
                     });
                     index += 2;
                 }
+                "--auth" => {
+                    let raw = value("--auth")?;
+                    auth = Some(match raw.as_str() {
+                        "subscription" => AuthChoice::Subscription,
+                        other => {
+                            return Err(format!(
+                                "unsupported --auth {other:?}; supported: subscription"
+                            ))
+                        }
+                    });
+                    index += 2;
+                }
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
@@ -204,6 +223,7 @@ impl Cli {
             model,
             cwd,
             policy,
+            auth,
         }))
     }
 }
@@ -386,11 +406,49 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     // Resolved separately from every other startup step so an auth failure is exit 3, not a
     // generic internal error. Model-aware: an `agent/` run authenticates via the subprocess.
-    let auth = match resolve_startup_auth(&model) {
-        Ok(auth) => auth,
-        Err(error) => {
-            let (code, message) = classify_auth_failure(&error);
-            return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+    // --auth subscription: explicit opt-in to stored OAuth token (chela#103 M4 invariant).
+    let auth = if options.auth == Some(AuthChoice::Subscription) {
+        let oauth_config = config
+            .oauth()
+            .cloned()
+            .unwrap_or_else(|| chela_providers::anthropic_oauth_config());
+        match chela_providers::resolve_saved_oauth_token(&oauth_config) {
+            Ok(Some(tokens)) => {
+                if chela_providers::oauth_token_is_expired(&tokens) {
+                    eprintln!(
+                        "[auth] stored OAuth token is expired — run `chela login` to refresh"
+                    );
+                    return fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        "stored OAuth token is expired — run `chela login` to refresh",
+                    );
+                }
+                chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+                    tokens.access_token,
+                ))
+            }
+            Ok(None) => {
+                return fail(
+                    &emitter,
+                    ExitCode::ProviderAuth,
+                    "provider_auth",
+                    "no stored OAuth token found — run `chela login` first",
+                );
+            }
+            Err(error) => {
+                let (code, message) = classify_auth_failure(&error);
+                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+            }
+        }
+    } else {
+        match resolve_startup_auth(&model) {
+            Ok(auth) => auth,
+            Err(error) => {
+                let (code, message) = classify_auth_failure(&error);
+                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+            }
         }
     };
 
@@ -1004,6 +1062,7 @@ mod tests {
                 model: None,
                 cwd: None,
                 policy: None,
+                auth: None,
             })
         );
     }
@@ -1026,6 +1085,7 @@ mod tests {
                 model: Some("claude-opus-5".to_string()),
                 cwd: Some("/tmp/work".to_string()),
                 policy: None,
+                auth: None,
             })
         );
     }
@@ -1040,6 +1100,7 @@ mod tests {
                 model: None,
                 cwd: None,
                 policy: Some(PolicyChoice::AllowAll),
+                auth: None,
             })
         );
 
@@ -1051,6 +1112,7 @@ mod tests {
                 model: None,
                 cwd: None,
                 policy: Some(PolicyChoice::Headless),
+                auth: None,
             })
         );
     }
