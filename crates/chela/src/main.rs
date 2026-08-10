@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! chela -p "<task>" --output-format stream-json [--model <m>] [--cwd <dir>]
+//! chela --interactive [--model <m>] [--cwd <dir>]
 //! chela login
 //! ```
 //!
@@ -31,11 +32,14 @@ chela — the lean, learning agent harness
 
 USAGE:
     chela -p <task> [--output-format stream-json] [--model <model>] [--cwd <dir>]
+    chela --interactive [--model <model>] [--cwd <dir>]
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela --help | --version
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
+        --interactive         Multi-turn mode: read prompts from stdin, one per line.
+                          Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
         --output-format <f>   Output format. v0 supports: stream-json (default)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5)
@@ -75,6 +79,7 @@ fn main() -> ProcessExitCode {
             Err(code) => exit(code),
         },
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
+        Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
         Err(message) => {
             eprintln!("chela: {message}\n");
             eprint!("{USAGE}");
@@ -114,11 +119,20 @@ struct OneShotOptions {
 }
 
 #[derive(Debug, PartialEq)]
+struct InteractiveOptions {
+    model: Option<String>,
+    cwd: Option<String>,
+    policy: Option<PolicyChoice>,
+    auth: Option<AuthChoice>,
+}
+
+#[derive(Debug, PartialEq)]
 enum Cli {
     Help,
     Version,
     Login,
     OneShot(OneShotOptions),
+    Interactive(InteractiveOptions),
 }
 
 impl Cli {
@@ -149,6 +163,7 @@ impl Cli {
         let mut output_format = None;
         let mut policy = None;
         let mut auth = None;
+        let mut interactive = false;
 
         let mut index = 0;
         while index < args.len() {
@@ -163,6 +178,10 @@ impl Cli {
                 "-p" | "--prompt" => {
                     prompt = Some(value("--prompt")?);
                     index += 2;
+                }
+                "--interactive" => {
+                    interactive = true;
+                    index += 1;
                 }
                 "--model" => {
                     model = Some(value("--model")?);
@@ -211,6 +230,19 @@ impl Cli {
                     "unsupported --output-format {format:?}; v0 supports stream-json"
                 ));
             }
+        }
+
+        if interactive && prompt.is_some() {
+            return Err("--interactive and -p/--prompt are mutually exclusive".to_string());
+        }
+
+        if interactive {
+            return Ok(Self::Interactive(InteractiveOptions {
+                model,
+                cwd,
+                policy,
+                auth,
+            }));
         }
 
         let prompt = prompt.ok_or_else(|| "-p/--prompt is required".to_string())?;
@@ -411,7 +443,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         let oauth_config = config
             .oauth()
             .cloned()
-            .unwrap_or_else(|| chela_providers::anthropic_oauth_config());
+            .unwrap_or_else(chela_providers::anthropic_oauth_config);
         match chela_providers::resolve_saved_oauth_token(&oauth_config) {
             Ok(Some(tokens)) => {
                 if chela_providers::oauth_token_is_expired(&tokens) {
@@ -534,34 +566,35 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     // so it can dispatch tool calls from the subprocess. The ConversationRuntime
     // gets a plain executor (unused in agent/ mode).
     let mut _mcp_runtime_guard = None;
-    let (bridge, executor) = if is_agent_model && mcp_registry.is_some() {
-        let (registry, rt) = mcp_registry.unwrap();
-        let handle = rt.handle().clone();
-        _mcp_runtime_guard = Some(rt);
-        let bridge_executor = ChelaToolExecutor::new()
-            .with_allowed_tools(allowed.clone())
-            .with_mcp_registry(registry, handle);
-        let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
-            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-            PolicyChoice::Headless => Box::new(HeadlessPolicy),
-        };
-        let bridge = chela_tools::PolicyAwareBridge::new(
-            bridge_executor,
-            bridge_policy,
-            Some(policy_context.clone()),
-        );
-        (Some(bridge), ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
-    } else if let Some((registry, rt)) = mcp_registry {
-        let handle = rt.handle().clone();
-        _mcp_runtime_guard = Some(rt);
-        (
-            None,
-            ChelaToolExecutor::new()
+    let (bridge, executor) = match mcp_registry {
+        Some((registry, rt)) if is_agent_model => {
+            let handle = rt.handle().clone();
+            _mcp_runtime_guard = Some(rt);
+            let bridge_executor = ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
-                .with_mcp_registry(registry, handle),
-        )
-    } else {
-        (None, ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+                .with_mcp_registry(registry, handle);
+            let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
+                PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                PolicyChoice::Headless => Box::new(HeadlessPolicy),
+            };
+            let bridge = chela_tools::PolicyAwareBridge::new(
+                bridge_executor,
+                bridge_policy,
+                Some(policy_context.clone()),
+            );
+            (Some(bridge), ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+        }
+        Some((registry, rt)) => {
+            let handle = rt.handle().clone();
+            _mcp_runtime_guard = Some(rt);
+            (
+                None,
+                ChelaToolExecutor::new()
+                    .with_allowed_tools(allowed.clone())
+                    .with_mcp_registry(registry, handle),
+            )
+        }
+        None => (None, ChelaToolExecutor::new().with_allowed_tools(allowed.clone())),
     };
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
@@ -675,6 +708,341 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     }
 }
 
+fn run_interactive(options: InteractiveOptions) -> ExitCode {
+    let emitter = build_emitter();
+
+    let credential_paths = known_credential_paths();
+    let has_credentials = credential_paths
+        .iter()
+        .any(|path| path_might_hold_credentials(path))
+        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
+    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
+    let policy_engine: Box<dyn PolicyEngine> = match policy_choice {
+        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+        PolicyChoice::Headless => Box::new(HeadlessPolicy),
+    };
+
+    if let Some(dir) = &options.cwd {
+        if let Err(error) = std::env::set_current_dir(dir) {
+            return fail(
+                &emitter,
+                ExitCode::Internal,
+                "bad_cwd",
+                &format!("--cwd {dir}: {error}"),
+            );
+        }
+    }
+
+    let config = match ChelaConfig::load() {
+        Ok(config) => config,
+        Err(error) => return fail(&emitter, ExitCode::Internal, "config", &error.to_string()),
+    };
+    let model = {
+        let raw = options.model.unwrap_or_else(|| config.model().to_string());
+        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+            .map(ToOwned::to_owned)
+            .unwrap_or(raw)
+    };
+
+    let auth = if options.auth == Some(AuthChoice::Subscription) {
+        let oauth_config = config
+            .oauth()
+            .cloned()
+            .unwrap_or_else(chela_providers::anthropic_oauth_config);
+        match chela_providers::resolve_saved_oauth_token(&oauth_config) {
+            Ok(Some(tokens)) => {
+                if chela_providers::oauth_token_is_expired(&tokens) {
+                    eprintln!(
+                        "[auth] stored OAuth token is expired — run `chela login` to refresh"
+                    );
+                    return fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        "stored OAuth token is expired — run `chela login` to refresh",
+                    );
+                }
+                chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+                    tokens.access_token,
+                ))
+            }
+            Ok(None) => {
+                return fail(
+                    &emitter,
+                    ExitCode::ProviderAuth,
+                    "provider_auth",
+                    "no stored OAuth token found — run `chela login` first",
+                );
+            }
+            Err(error) => {
+                let (code, message) = classify_auth_failure(&error);
+                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+            }
+        }
+    } else {
+        match resolve_startup_auth(&model) {
+            Ok(auth) => auth,
+            Err(error) => {
+                let (code, message) = classify_auth_failure(&error);
+                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+            }
+        }
+    };
+
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => return fail(&emitter, ExitCode::Internal, "cwd", &error.to_string()),
+    };
+    let system_prompt = match load_system_prompt(&cwd, today(), std::env::consts::OS, "") {
+        Ok(prompt) => prompt,
+        Err(error) => return fail(&emitter, ExitCode::Internal, "prompt", &error.to_string()),
+    };
+
+    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+        .iter()
+        .map(|spec| spec.name.to_string())
+        .collect();
+
+    let mcp_servers = config.mcp_servers();
+    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
+    let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
+        let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
+            mcp_servers
+                .iter()
+                .map(|(name, entry)| {
+                    (
+                        name.clone(),
+                        chela_rpc::McpServerConfig {
+                            command: entry.command.clone(),
+                            args: entry.args.clone(),
+                            env: entry.env.clone(),
+                            cwd: entry.cwd.clone(),
+                            timeout_secs: entry.timeout_secs,
+                        },
+                    )
+                })
+                .collect();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime for MCP");
+        match rt.block_on(chela_rpc::McpRegistry::from_config(&mcp_configs)) {
+            Ok(registry) => {
+                let n_servers = registry.server_count();
+                let tools = registry.tool_defs().to_vec();
+                let n_tools = tools.len();
+                for def in &tools {
+                    allowed.insert(def.name.clone());
+                }
+                let mode = if is_agent_model { "bridge" } else { "direct" };
+                eprintln!(
+                    "[mcp] connected to {n_servers} servers, {n_tools} tools discovered (mode: {mode})"
+                );
+                (Some((registry, rt)), tools)
+            }
+            Err(e) => {
+                emitter.emit_lossy(&Event::Error {
+                    code: "mcp_init_failed".to_string(),
+                    fatal: false,
+                    message: format!("MCP failed to initialize: {e}"),
+                });
+                (None, Vec::new())
+            }
+        }
+    } else {
+        (None, Vec::new())
+    };
+
+    let policy_context = build_policy_context(&cwd, credential_paths.clone(), has_credentials);
+    if let Some(message) = chela_policy::allow_all_waiver_message(
+        policy_choice == PolicyChoice::AllowAll,
+        options.policy.is_some(),
+        &policy_context,
+    ) {
+        emitter.emit_lossy(&Event::Error {
+            code: "policy_waived".to_string(),
+            fatal: false,
+            message,
+        });
+    }
+
+    let model_for_pricing = model.clone();
+    let provider_kind = chela_providers::ProviderKind::detect(&model);
+
+    let mut _mcp_runtime_guard = None;
+    let (bridge, executor) = match mcp_registry {
+        Some((registry, rt)) if is_agent_model => {
+            let handle = rt.handle().clone();
+            _mcp_runtime_guard = Some(rt);
+            let bridge_executor = ChelaToolExecutor::new()
+                .with_allowed_tools(allowed.clone())
+                .with_mcp_registry(registry, handle);
+            let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
+                PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                PolicyChoice::Headless => Box::new(HeadlessPolicy),
+            };
+            let bridge = chela_tools::PolicyAwareBridge::new(
+                bridge_executor,
+                bridge_policy,
+                Some(policy_context.clone()),
+            );
+            (Some(bridge), ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+        }
+        Some((registry, rt)) => {
+            let handle = rt.handle().clone();
+            _mcp_runtime_guard = Some(rt);
+            (
+                None,
+                ChelaToolExecutor::new()
+                    .with_allowed_tools(allowed.clone())
+                    .with_mcp_registry(registry, handle),
+            )
+        }
+        None => (None, ChelaToolExecutor::new().with_allowed_tools(allowed.clone())),
+    };
+
+    let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
+        chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
+            let api_key = match &auth {
+                chela_providers::AuthSource::ApiKey(key) => key.clone(),
+                _ => {
+                    return fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        &format!("{:?} provider requires API key auth", provider_kind),
+                    );
+                }
+            };
+            let mut client = chela_providers::openai::OpenAIClient::new(api_key);
+            if provider_kind == chela_providers::ProviderKind::GLM {
+                client = client.with_base_url("https://open.bigmodel.cn/api/paas/v4");
+            } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
+                client = client.with_base_url(url);
+            }
+            match chela_tools::OpenAIRuntimeClient::new_from_client(
+                client,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(c) => {
+                    let c = if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools)
+                    };
+                    Box::new(c)
+                }
+                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
+            }
+        }
+        chela_providers::ProviderKind::Anthropic => {
+            match AnthropicRuntimeClient::with_auth(
+                auth,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(client) => {
+                    let client = if let Some(bridge) = bridge {
+                        client.with_bridge(bridge)
+                    } else if extra_tools.is_empty() {
+                        client
+                    } else {
+                        client.with_extra_tools(extra_tools)
+                    };
+                    Box::new(client)
+                }
+                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
+            }
+        }
+    };
+
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        api_client,
+        executor,
+        policy_engine,
+        system_prompt,
+    )
+    .with_policy_context(policy_context)
+    .with_max_iterations(config.loop_config().max_iterations);
+    let context_gauge = Arc::new(AtomicU8::new(0));
+    runtime = runtime.with_observer(Box::new(StreamObserver {
+        emitter: emitter.clone(),
+        context_gauge: context_gauge.clone(),
+    }));
+
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    let mut final_code = ExitCode::Clean;
+
+    loop {
+        line.clear();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                final_code = fail(&emitter, ExitCode::Internal, "stdin", &e.to_string());
+                break;
+            }
+        }
+        let prompt = match classify_line(&line) {
+            LineAction::Skip => continue,
+            LineAction::Quit => break,
+            LineAction::Send(s) => s,
+        };
+
+        let outcome = {
+            let _heartbeat = emitter.start_heartbeat(context_gauge.clone());
+            runtime.run_turn(&prompt)
+        };
+
+        match outcome {
+            Ok(summary) => {
+                let cost = pricing_for_model(&model_for_pricing)
+                    .map(|p| summary.usage.estimate_cost_usd_with_pricing(p).total_cost_usd());
+                emitter.emit_lossy(&Event::TurnEnd {
+                    stop_reason: stop_reason_for(&summary).to_string(),
+                    cost_usd: cost,
+                    context_exhausted: summary.context_exhausted,
+                });
+                if emitter.delivery_failed() {
+                    final_code = ExitCode::Internal;
+                    break;
+                }
+                if !matches!(summary.ended, TurnEnd::AssistantStopped) {
+                    final_code = exit_code_for_completed_turn(summary.ended);
+                    break;
+                }
+            }
+            Err(error) => {
+                let (code, error_code) = exit_outcome_for_turn_error(&error);
+                final_code = fail(&emitter, code, error_code, &error.to_string());
+                break;
+            }
+        }
+    }
+    final_code
+}
+
+#[derive(Debug, PartialEq)]
+enum LineAction {
+    Skip,
+    Quit,
+    Send(String),
+}
+
+fn classify_line(raw: &str) -> LineAction {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        LineAction::Skip
+    } else if trimmed == "/exit" || trimmed == "/quit" {
+        LineAction::Quit
+    } else {
+        LineAction::Send(trimmed.to_string())
+    }
+}
+
 /// Maps a failed turn onto its exit code and `error.code` (see the module doc for the L1/L2 split).
 fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode, &'static str) {
     if error.policy_id().is_some() {
@@ -783,9 +1151,10 @@ fn build_emitter() -> StreamEmitter {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_emitter, build_policy_context, exit_code_for_completed_turn,
+        build_emitter, build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_policy_choice, stop_reason_for, today, Cli, OneShotOptions, PolicyChoice, TurnEnd,
+        resolve_policy_choice, stop_reason_for, today, Cli, InteractiveOptions, LineAction,
+        OneShotOptions, PolicyChoice, TurnEnd,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
@@ -1356,6 +1725,103 @@ mod tests {
     fn login_takes_no_arguments() {
         assert_eq!(Cli::parse(&args(&["login"])), Ok(Cli::Login));
         assert!(Cli::parse(&args(&["login", "--model", "m"])).is_err());
+    }
+
+    #[test]
+    fn parses_interactive_mode() {
+        let parsed =
+            Cli::parse(&args(&["--interactive", "--model", "claude-sonnet-5"])).expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::Interactive(InteractiveOptions {
+                model: Some("claude-sonnet-5".to_string()),
+                cwd: None,
+                policy: None,
+                auth: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_bare_interactive() {
+        let parsed = Cli::parse(&args(&["--interactive"])).expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::Interactive(InteractiveOptions {
+                model: None,
+                cwd: None,
+                policy: None,
+                auth: None,
+            })
+        );
+    }
+
+    #[test]
+    fn interactive_and_prompt_are_mutually_exclusive() {
+        let error =
+            Cli::parse(&args(&["--interactive", "-p", "task"])).expect_err("reject");
+        assert!(error.contains("mutually exclusive"), "{error}");
+    }
+
+    #[test]
+    fn interactive_with_cwd_and_policy() {
+        let parsed = Cli::parse(&args(&[
+            "--interactive",
+            "--cwd",
+            "/tmp/work",
+            "--policy",
+            "headless",
+        ]))
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::Interactive(InteractiveOptions {
+                model: None,
+                cwd: Some("/tmp/work".to_string()),
+                policy: Some(PolicyChoice::Headless),
+                auth: None,
+            })
+        );
+    }
+
+    #[test]
+    fn classify_line_skips_empty_and_whitespace() {
+        assert_eq!(classify_line(""), LineAction::Skip);
+        assert_eq!(classify_line("   "), LineAction::Skip);
+        assert_eq!(classify_line("\n"), LineAction::Skip);
+        assert_eq!(classify_line("  \t\n  "), LineAction::Skip);
+    }
+
+    #[test]
+    fn classify_line_quits_on_exit_and_quit() {
+        assert_eq!(classify_line("/exit"), LineAction::Quit);
+        assert_eq!(classify_line("/quit"), LineAction::Quit);
+        assert_eq!(classify_line("  /exit  "), LineAction::Quit);
+        assert_eq!(classify_line("/quit\n"), LineAction::Quit);
+    }
+
+    #[test]
+    fn classify_line_sends_normal_input() {
+        assert_eq!(
+            classify_line("hello world\n"),
+            LineAction::Send("hello world".to_string())
+        );
+        assert_eq!(
+            classify_line("  say hi  \n"),
+            LineAction::Send("say hi".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_line_does_not_quit_on_partial_match() {
+        assert_eq!(
+            classify_line("/exit now"),
+            LineAction::Send("/exit now".to_string())
+        );
+        assert_eq!(
+            classify_line("/quitting"),
+            LineAction::Send("/quitting".to_string())
+        );
     }
 
     #[test]

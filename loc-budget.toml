@@ -27,7 +27,8 @@ chela-rpc = 1500
 # the emitter tee in chela-transport, both far under budget — this is only the CLI glue that
 # necessarily stays in the binary crate.
 # 545 -> 800: v1.2.0 bridge additions (CLI entry-points, config wiring, provider dispatch).
-chela = 800
+# 800 -> 1200: v1.3.0 interactive mode (run_interactive duplicates run_one_shot setup + stdin loop).
+chela = 1200
 
 [total]
 max = 25000
@@ -52,4 +53,4 @@ chela-providers = 3935
 chela-rpc = 614
 chela-tools = 2701
 chela-transport = 674
-chela = 579
+chela = 669
