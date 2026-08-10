@@ -64,7 +64,7 @@ impl ProviderKind {
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Anthropic => "https://api.anthropic.com",
-            Self::OpenAI => "https://api.openai.com",
+            Self::OpenAI => "https://api.openai.com/v1",
             Self::GLM => "https://open.bigmodel.cn/api/paas/v4",
         }
     }

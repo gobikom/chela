@@ -1,6 +1,6 @@
 //! OpenAI Chat Completions provider — streaming client for GPT models.
 //!
-//! Wire format: POST /v1/chat/completions with SSE streaming.
+//! Wire format: POST {base_url}/chat/completions with SSE streaming.
 //! Tool calls use the function-calling envelope.
 
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ use crate::error::ApiError;
 use crate::secret::Credential;
 use crate::types::ToolDefinition;
 
-const DEFAULT_BASE_URL: &str = "https://api.openai.com";
+const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -50,7 +50,7 @@ impl OpenAIClient {
         &self,
         request: &OpenAIChatRequest,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
-        let url = format!("{}/v1/chat/completions", self.base_url);
+        let url = format!("{}/chat/completions", self.base_url);
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
