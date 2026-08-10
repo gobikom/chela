@@ -612,7 +612,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             };
             let mut client = chela_providers::openai::OpenAIClient::new(api_key);
             if provider_kind == chela_providers::ProviderKind::GLM {
-                client = client.with_base_url("https://open.bigmodel.cn/api/paas/v4");
+                let glm_url = std::env::var("GLM_BASE_URL")
+                    .unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".to_string());
+                client = client.with_base_url(glm_url);
             } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
                 client = client.with_base_url(url);
             }
@@ -914,7 +916,9 @@ fn run_interactive(options: InteractiveOptions) -> ExitCode {
             };
             let mut client = chela_providers::openai::OpenAIClient::new(api_key);
             if provider_kind == chela_providers::ProviderKind::GLM {
-                client = client.with_base_url("https://open.bigmodel.cn/api/paas/v4");
+                let glm_url = std::env::var("GLM_BASE_URL")
+                    .unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".to_string());
+                client = client.with_base_url(glm_url);
             } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
                 client = client.with_base_url(url);
             }
