@@ -110,8 +110,7 @@ enum AuthChoice {
 }
 
 #[derive(Debug, PartialEq)]
-struct OneShotOptions {
-    prompt: String,
+struct CommonOptions {
     model: Option<String>,
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
@@ -119,7 +118,8 @@ struct OneShotOptions {
 }
 
 #[derive(Debug, PartialEq)]
-struct InteractiveOptions {
+struct OneShotOptions {
+    prompt: String,
     model: Option<String>,
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
@@ -132,7 +132,7 @@ enum Cli {
     Version,
     Login,
     OneShot(OneShotOptions),
-    Interactive(InteractiveOptions),
+    Interactive(CommonOptions),
 }
 
 impl Cli {
@@ -237,7 +237,7 @@ impl Cli {
         }
 
         if interactive {
-            return Ok(Self::Interactive(InteractiveOptions {
+            return Ok(Self::Interactive(CommonOptions {
                 model,
                 cwd,
                 policy,
@@ -394,7 +394,15 @@ fn build_policy_context(
     }
 }
 
-fn run_one_shot(options: OneShotOptions) -> ExitCode {
+struct RuntimeBundle {
+    runtime: ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+    emitter: StreamEmitter,
+    context_gauge: Arc<AtomicU8>,
+    model_for_pricing: String,
+    _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
+}
+
+fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     let emitter = build_emitter();
 
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
@@ -408,6 +416,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         .any(|path| path_might_hold_credentials(path))
         || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
+    let policy_was_explicit = options.policy.is_some();
     let policy_choice = resolve_policy_choice(options.policy, has_credentials);
     let policy_engine: Box<dyn PolicyEngine> = match policy_choice {
         PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
@@ -416,18 +425,25 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     if let Some(dir) = &options.cwd {
         if let Err(error) = std::env::set_current_dir(dir) {
-            return fail(
+            return Err(fail(
                 &emitter,
                 ExitCode::Internal,
                 "bad_cwd",
                 &format!("--cwd {dir}: {error}"),
-            );
+            ));
         }
     }
 
     let config = match ChelaConfig::load() {
         Ok(config) => config,
-        Err(error) => return fail(&emitter, ExitCode::Internal, "config", &error.to_string()),
+        Err(error) => {
+            return Err(fail(
+                &emitter,
+                ExitCode::Internal,
+                "config",
+                &error.to_string(),
+            ))
+        }
     };
     let model = {
         let raw = options.model.unwrap_or_else(|| config.model().to_string());
@@ -450,28 +466,28 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     eprintln!(
                         "[auth] stored OAuth token is expired — run `chela login` to refresh"
                     );
-                    return fail(
+                    return Err(fail(
                         &emitter,
                         ExitCode::ProviderAuth,
                         "provider_auth",
                         "stored OAuth token is expired — run `chela login` to refresh",
-                    );
+                    ));
                 }
                 chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
                     tokens.access_token,
                 ))
             }
             Ok(None) => {
-                return fail(
+                return Err(fail(
                     &emitter,
                     ExitCode::ProviderAuth,
                     "provider_auth",
                     "no stored OAuth token found — run `chela login` first",
-                );
+                ));
             }
             Err(error) => {
                 let (code, message) = classify_auth_failure(&error);
-                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+                return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
             }
         }
     } else {
@@ -479,18 +495,32 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             Ok(auth) => auth,
             Err(error) => {
                 let (code, message) = classify_auth_failure(&error);
-                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
+                return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
             }
         }
     };
 
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(error) => return fail(&emitter, ExitCode::Internal, "cwd", &error.to_string()),
+        Err(error) => {
+            return Err(fail(
+                &emitter,
+                ExitCode::Internal,
+                "cwd",
+                &error.to_string(),
+            ))
+        }
     };
     let system_prompt = match load_system_prompt(&cwd, today(), std::env::consts::OS, "") {
         Ok(prompt) => prompt,
-        Err(error) => return fail(&emitter, ExitCode::Internal, "prompt", &error.to_string()),
+        Err(error) => {
+            return Err(fail(
+                &emitter,
+                ExitCode::Internal,
+                "prompt",
+                &error.to_string(),
+            ))
+        }
     };
 
     let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
@@ -549,7 +579,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     let policy_context = build_policy_context(&cwd, credential_paths.clone(), has_credentials);
     if let Some(message) = chela_policy::allow_all_waiver_message(
         policy_choice == PolicyChoice::AllowAll,
-        options.policy.is_some(),
+        policy_was_explicit,
         &policy_context,
     ) {
         emitter.emit_lossy(&Event::Error {
@@ -608,12 +638,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             let api_key = match &auth {
                 chela_providers::AuthSource::ApiKey(key) => key.clone(),
                 _ => {
-                    return fail(
+                    return Err(fail(
                         &emitter,
                         ExitCode::ProviderAuth,
                         "provider_auth",
                         &format!("{:?} provider requires API key auth", provider_kind),
-                    );
+                    ));
                 }
             };
             let mut client = chela_providers::openai::OpenAIClient::new(api_key);
@@ -638,7 +668,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     };
                     Box::new(c)
                 }
-                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
+                Err(error) => {
+                    return Err(fail(&emitter, ExitCode::Internal, "provider_init", &error))
+                }
             }
         }
         chela_providers::ProviderKind::Anthropic => {
@@ -658,7 +690,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     };
                     Box::new(client)
                 }
-                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
+                Err(error) => {
+                    return Err(fail(&emitter, ExitCode::Internal, "provider_init", &error))
+                }
             }
         }
     };
@@ -677,6 +711,33 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         emitter: emitter.clone(),
         context_gauge: context_gauge.clone(),
     }));
+
+    Ok(RuntimeBundle {
+        runtime,
+        emitter,
+        context_gauge,
+        model_for_pricing,
+        _mcp_runtime_guard,
+    })
+}
+
+fn run_one_shot(options: OneShotOptions) -> ExitCode {
+    let bundle = match build_runtime(CommonOptions {
+        model: options.model,
+        cwd: options.cwd,
+        policy: options.policy,
+        auth: options.auth,
+    }) {
+        Ok(b) => b,
+        Err(code) => return code,
+    };
+    let RuntimeBundle {
+        mut runtime,
+        emitter,
+        context_gauge,
+        model_for_pricing,
+        _mcp_runtime_guard,
+    } = bundle;
 
     let outcome = {
         let _heartbeat = emitter.start_heartbeat(context_gauge);
@@ -716,277 +777,18 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     }
 }
 
-fn run_interactive(options: InteractiveOptions) -> ExitCode {
-    let emitter = build_emitter();
-
-    let credential_paths = known_credential_paths();
-    let has_credentials = credential_paths
-        .iter()
-        .any(|path| path_might_hold_credentials(path))
-        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
-    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
-    let policy_engine: Box<dyn PolicyEngine> = match policy_choice {
-        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-        PolicyChoice::Headless => Box::new(HeadlessPolicy),
+fn run_interactive(options: CommonOptions) -> ExitCode {
+    let bundle = match build_runtime(options) {
+        Ok(b) => b,
+        Err(code) => return code,
     };
-
-    if let Some(dir) = &options.cwd {
-        if let Err(error) = std::env::set_current_dir(dir) {
-            return fail(
-                &emitter,
-                ExitCode::Internal,
-                "bad_cwd",
-                &format!("--cwd {dir}: {error}"),
-            );
-        }
-    }
-
-    let config = match ChelaConfig::load() {
-        Ok(config) => config,
-        Err(error) => return fail(&emitter, ExitCode::Internal, "config", &error.to_string()),
-    };
-    let model = {
-        let raw = options.model.unwrap_or_else(|| config.model().to_string());
-        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
-            .map(ToOwned::to_owned)
-            .unwrap_or(raw)
-    };
-
-    let auth = if options.auth == Some(AuthChoice::Subscription) {
-        let oauth_config = config
-            .oauth()
-            .cloned()
-            .unwrap_or_else(chela_providers::anthropic_oauth_config);
-        match chela_providers::resolve_saved_oauth_token(&oauth_config) {
-            Ok(Some(tokens)) => {
-                if chela_providers::oauth_token_is_expired(&tokens) {
-                    eprintln!(
-                        "[auth] stored OAuth token is expired — run `chela login` to refresh"
-                    );
-                    return fail(
-                        &emitter,
-                        ExitCode::ProviderAuth,
-                        "provider_auth",
-                        "stored OAuth token is expired — run `chela login` to refresh",
-                    );
-                }
-                chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
-                    tokens.access_token,
-                ))
-            }
-            Ok(None) => {
-                return fail(
-                    &emitter,
-                    ExitCode::ProviderAuth,
-                    "provider_auth",
-                    "no stored OAuth token found — run `chela login` first",
-                );
-            }
-            Err(error) => {
-                let (code, message) = classify_auth_failure(&error);
-                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
-            }
-        }
-    } else {
-        match resolve_startup_auth(&model) {
-            Ok(auth) => auth,
-            Err(error) => {
-                let (code, message) = classify_auth_failure(&error);
-                return fail(&emitter, ExitCode::ProviderAuth, code, &message);
-            }
-        }
-    };
-
-    let cwd = match std::env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(error) => return fail(&emitter, ExitCode::Internal, "cwd", &error.to_string()),
-    };
-    let system_prompt = match load_system_prompt(&cwd, today(), std::env::consts::OS, "") {
-        Ok(prompt) => prompt,
-        Err(error) => return fail(&emitter, ExitCode::Internal, "prompt", &error.to_string()),
-    };
-
-    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
-        .iter()
-        .map(|spec| spec.name.to_string())
-        .collect();
-
-    let mcp_servers = config.mcp_servers();
-    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
-    let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
-        let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
-            mcp_servers
-                .iter()
-                .map(|(name, entry)| {
-                    (
-                        name.clone(),
-                        chela_rpc::McpServerConfig {
-                            command: entry.command.clone(),
-                            args: entry.args.clone(),
-                            env: entry.env.clone(),
-                            cwd: entry.cwd.clone(),
-                            timeout_secs: entry.timeout_secs,
-                        },
-                    )
-                })
-                .collect();
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime for MCP");
-        match rt.block_on(chela_rpc::McpRegistry::from_config(&mcp_configs)) {
-            Ok(registry) => {
-                let n_servers = registry.server_count();
-                let tools = registry.tool_defs().to_vec();
-                let n_tools = tools.len();
-                for def in &tools {
-                    allowed.insert(def.name.clone());
-                }
-                let mode = if is_agent_model { "bridge" } else { "direct" };
-                eprintln!(
-                    "[mcp] connected to {n_servers} servers, {n_tools} tools discovered (mode: {mode})"
-                );
-                (Some((registry, rt)), tools)
-            }
-            Err(e) => {
-                emitter.emit_lossy(&Event::Error {
-                    code: "mcp_init_failed".to_string(),
-                    fatal: false,
-                    message: format!("MCP failed to initialize: {e}"),
-                });
-                (None, Vec::new())
-            }
-        }
-    } else {
-        (None, Vec::new())
-    };
-
-    let policy_context = build_policy_context(&cwd, credential_paths.clone(), has_credentials);
-    if let Some(message) = chela_policy::allow_all_waiver_message(
-        policy_choice == PolicyChoice::AllowAll,
-        options.policy.is_some(),
-        &policy_context,
-    ) {
-        emitter.emit_lossy(&Event::Error {
-            code: "policy_waived".to_string(),
-            fatal: false,
-            message,
-        });
-    }
-
-    let model_for_pricing = model.clone();
-    let provider_kind = chela_providers::ProviderKind::detect(&model);
-
-    let mut _mcp_runtime_guard = None;
-    let (bridge, executor) = match mcp_registry {
-        Some((registry, rt)) if is_agent_model => {
-            let handle = rt.handle().clone();
-            _mcp_runtime_guard = Some(rt);
-            let bridge_executor = ChelaToolExecutor::new()
-                .with_allowed_tools(allowed.clone())
-                .with_mcp_registry(registry, handle);
-            let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
-                PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-                PolicyChoice::Headless => Box::new(HeadlessPolicy),
-            };
-            let bridge = chela_tools::PolicyAwareBridge::new(
-                bridge_executor,
-                bridge_policy,
-                Some(policy_context.clone()),
-            );
-            (
-                Some(bridge),
-                ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
-            )
-        }
-        Some((registry, rt)) => {
-            let handle = rt.handle().clone();
-            _mcp_runtime_guard = Some(rt);
-            (
-                None,
-                ChelaToolExecutor::new()
-                    .with_allowed_tools(allowed.clone())
-                    .with_mcp_registry(registry, handle),
-            )
-        }
-        None => (
-            None,
-            ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
-        ),
-    };
-
-    let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
-        chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
-            let api_key = match &auth {
-                chela_providers::AuthSource::ApiKey(key) => key.clone(),
-                _ => {
-                    return fail(
-                        &emitter,
-                        ExitCode::ProviderAuth,
-                        "provider_auth",
-                        &format!("{:?} provider requires API key auth", provider_kind),
-                    );
-                }
-            };
-            let mut client = chela_providers::openai::OpenAIClient::new(api_key);
-            if provider_kind == chela_providers::ProviderKind::GLM {
-                let glm_url = std::env::var("GLM_BASE_URL")
-                    .unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".to_string());
-                client = client.with_base_url(glm_url);
-            } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
-                client = client.with_base_url(url);
-            }
-            match chela_tools::OpenAIRuntimeClient::new_from_client(
-                client,
-                model,
-                config.loop_config().clone(),
-                allowed.clone(),
-            ) {
-                Ok(c) => {
-                    let c = if extra_tools.is_empty() {
-                        c
-                    } else {
-                        c.with_extra_tools(extra_tools)
-                    };
-                    Box::new(c)
-                }
-                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
-            }
-        }
-        chela_providers::ProviderKind::Anthropic => {
-            match AnthropicRuntimeClient::with_auth(
-                auth,
-                model,
-                config.loop_config().clone(),
-                allowed.clone(),
-            ) {
-                Ok(client) => {
-                    let client = if let Some(bridge) = bridge {
-                        client.with_bridge(bridge)
-                    } else if extra_tools.is_empty() {
-                        client
-                    } else {
-                        client.with_extra_tools(extra_tools)
-                    };
-                    Box::new(client)
-                }
-                Err(error) => return fail(&emitter, ExitCode::Internal, "provider_init", &error),
-            }
-        }
-    };
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        api_client,
-        executor,
-        policy_engine,
-        system_prompt,
-    )
-    .with_policy_context(policy_context)
-    .with_max_iterations(config.loop_config().max_iterations);
-    let context_gauge = Arc::new(AtomicU8::new(0));
-    runtime = runtime.with_observer(Box::new(StreamObserver {
-        emitter: emitter.clone(),
-        context_gauge: context_gauge.clone(),
-    }));
+    let RuntimeBundle {
+        mut runtime,
+        emitter,
+        context_gauge,
+        model_for_pricing,
+        _mcp_runtime_guard,
+    } = bundle;
 
     let stdin = std::io::stdin();
     let mut line = String::new();
@@ -1173,7 +975,7 @@ mod tests {
     use super::{
         build_emitter, build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_policy_choice, stop_reason_for, today, Cli, InteractiveOptions, LineAction,
+        resolve_policy_choice, stop_reason_for, today, Cli, CommonOptions, LineAction,
         OneShotOptions, PolicyChoice, TurnEnd,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
@@ -1753,7 +1555,7 @@ mod tests {
             Cli::parse(&args(&["--interactive", "--model", "claude-sonnet-5"])).expect("parse");
         assert_eq!(
             parsed,
-            Cli::Interactive(InteractiveOptions {
+            Cli::Interactive(CommonOptions {
                 model: Some("claude-sonnet-5".to_string()),
                 cwd: None,
                 policy: None,
@@ -1767,7 +1569,7 @@ mod tests {
         let parsed = Cli::parse(&args(&["--interactive"])).expect("parse");
         assert_eq!(
             parsed,
-            Cli::Interactive(InteractiveOptions {
+            Cli::Interactive(CommonOptions {
                 model: None,
                 cwd: None,
                 policy: None,
@@ -1794,7 +1596,7 @@ mod tests {
         .expect("parse");
         assert_eq!(
             parsed,
-            Cli::Interactive(InteractiveOptions {
+            Cli::Interactive(CommonOptions {
                 model: None,
                 cwd: Some("/tmp/work".to_string()),
                 policy: Some(PolicyChoice::Headless),
