@@ -582,7 +582,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 bridge_policy,
                 Some(policy_context.clone()),
             );
-            (Some(bridge), ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+            (
+                Some(bridge),
+                ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+            )
         }
         Some((registry, rt)) => {
             let handle = rt.handle().clone();
@@ -594,7 +597,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     .with_mcp_registry(registry, handle),
             )
         }
-        None => (None, ChelaToolExecutor::new().with_allowed_tools(allowed.clone())),
+        None => (
+            None,
+            ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+        ),
     };
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
@@ -886,7 +892,10 @@ fn run_interactive(options: InteractiveOptions) -> ExitCode {
                 bridge_policy,
                 Some(policy_context.clone()),
             );
-            (Some(bridge), ChelaToolExecutor::new().with_allowed_tools(allowed.clone()))
+            (
+                Some(bridge),
+                ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+            )
         }
         Some((registry, rt)) => {
             let handle = rt.handle().clone();
@@ -898,7 +907,10 @@ fn run_interactive(options: InteractiveOptions) -> ExitCode {
                     .with_mcp_registry(registry, handle),
             )
         }
-        None => (None, ChelaToolExecutor::new().with_allowed_tools(allowed.clone())),
+        None => (
+            None,
+            ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+        ),
     };
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
@@ -1003,8 +1015,12 @@ fn run_interactive(options: InteractiveOptions) -> ExitCode {
 
         match outcome {
             Ok(summary) => {
-                let cost = pricing_for_model(&model_for_pricing)
-                    .map(|p| summary.usage.estimate_cost_usd_with_pricing(p).total_cost_usd());
+                let cost = pricing_for_model(&model_for_pricing).map(|p| {
+                    summary
+                        .usage
+                        .estimate_cost_usd_with_pricing(p)
+                        .total_cost_usd()
+                });
                 emitter.emit_lossy(&Event::TurnEnd {
                     stop_reason: stop_reason_for(&summary).to_string(),
                     cost_usd: cost,
@@ -1762,8 +1778,7 @@ mod tests {
 
     #[test]
     fn interactive_and_prompt_are_mutually_exclusive() {
-        let error =
-            Cli::parse(&args(&["--interactive", "-p", "task"])).expect_err("reject");
+        let error = Cli::parse(&args(&["--interactive", "-p", "task"])).expect_err("reject");
         assert!(error.contains("mutually exclusive"), "{error}");
     }
 

@@ -163,6 +163,12 @@ traceability.
 | crates/chela-providers/src/secret.rs | `Credential` — the redacted newtype every API key and bearer token is carried in, with `expose_secret` as the one audited exit point (chela#42). No claw-code counterpart: upstream carries credentials as bare `String`, which is the defect this replaces |
 | crates/chela-context/src/tool_cache.rs | per-run tool-result cache — epoch-invalidated, in-memory, returns a short stub for a repeat call rather than replaying content (M6, #103). No claw-code counterpart: upstream re-executes every tool call and has no notion of standing in for an earlier result |
 | crates/chela-providers/src/agent_sdk.rs | Agent SDK subprocess provider — spawns the `claude` binary with stream-json in/out for `agent/*` models, so Claude Code subscription tokens work without a raw API key (M5, #57/#60). No claw-code counterpart: claw-code is a client of the Anthropic HTTP API, not of the Claude Code CLI protocol |
+| crates/chela-providers/src/openai.rs | OpenAI Chat Completions streaming client — GPT/GLM models via OpenAI-compatible API (v1.1, #196). No claw-code counterpart |
+| crates/chela-providers/src/provider.rs | Provider abstraction — ProviderKind enum (Anthropic/OpenAI/GLM), provider-aware auth resolution (v1.1, #196). No claw-code counterpart |
+| crates/chela-rpc/src/jsonrpc.rs | JSON-RPC 2.0 request/response types for MCP communication (v1.1, #186). No claw-code counterpart |
+| crates/chela-rpc/src/mcp.rs | MCP client — stdio transport, tool discovery, tool call dispatch (v1.1, #186). No claw-code counterpart |
+| crates/chela-rpc/src/names.rs | Tool name prefixing, validation, and reverse mapping for MCP server namespacing (v1.1, #186). No claw-code counterpart |
+| crates/chela-rpc/src/registry.rs | Multi-server MCP registry — manages multiple MCP server connections, aggregates tool lists (v1.2, #207). No claw-code counterpart |
 
 ## Rules
 

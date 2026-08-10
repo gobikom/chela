@@ -666,8 +666,7 @@ pub async fn stream_with_bridge(
         .arg(json!({"mcpServers": {"chela": {"type": "sdk", "name": "chela"}}}).to_string());
 
     if !allowed_tools.is_empty() {
-        cmd.arg("--allowedTools")
-            .arg(allowed_tools.join(","));
+        cmd.arg("--allowedTools").arg(allowed_tools.join(","));
     }
 
     if let Some(sys) = system_prompt {
@@ -934,10 +933,7 @@ pub async fn stream_with_bridge(
                         .pointer("/request/message")
                         .cloned()
                         .unwrap_or(Value::Null);
-                    let method = mcp_msg
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let method = mcp_msg.get("method").and_then(Value::as_str).unwrap_or("");
                     let mcp_id = mcp_msg.get("id").cloned().unwrap_or(Value::Null);
 
                     let mcp_response = match method {
@@ -973,14 +969,9 @@ pub async fn stream_with_bridge(
                             })
                         }
                         "tools/call" => {
-                            let params = mcp_msg
-                                .get("params")
-                                .cloned()
-                                .unwrap_or(Value::Null);
-                            let tool_name = params
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
+                            let tool_name =
+                                params.get("name").and_then(Value::as_str).unwrap_or("");
                             let arguments = params
                                 .get("arguments")
                                 .map(|v| v.to_string())
@@ -1007,7 +998,10 @@ pub async fn stream_with_bridge(
                                         }
                                     })
                                 }
-                                chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason } => {
+                                chela_kernel::BridgeCallResult::PolicyDenied {
+                                    policy_id,
+                                    reason,
+                                } => {
                                     events.push(AssistantEvent::SubprocessPolicyBlock {
                                         policy_id,
                                         reason: reason.clone(),
@@ -1021,7 +1015,10 @@ pub async fn stream_with_bridge(
                                         }
                                     })
                                 }
-                                chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, reason } => {
+                                chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
+                                    policy_id,
+                                    reason,
+                                } => {
                                     events.push(AssistantEvent::SubprocessPolicyBlock {
                                         policy_id: policy_id.clone(),
                                         reason: reason.clone(),
@@ -1045,9 +1042,7 @@ pub async fn stream_with_bridge(
                                     let _ = stdin.write_all(response.to_string().as_bytes()).await;
                                     let _ = stdin.write_all(b"\n").await;
                                     drop(stdin);
-                                    return Err(RuntimeError::policy_blocked(
-                                        &policy_id, &reason,
-                                    ));
+                                    return Err(RuntimeError::policy_blocked(&policy_id, &reason));
                                 }
                             }
                         }
@@ -1071,10 +1066,7 @@ pub async fn stream_with_bridge(
                             "response": { "mcp_response": mcp_response }
                         }
                     });
-                    if let Err(e) = stdin
-                        .write_all(response.to_string().as_bytes())
-                        .await
-                    {
+                    if let Err(e) = stdin.write_all(response.to_string().as_bytes()).await {
                         return Err(RuntimeError::new(format!(
                             "agent_sdk: failed to write control_response: {e}"
                         )));
@@ -1112,9 +1104,7 @@ pub async fn stream_with_bridge(
                     if let Some(cum) = result_cumulative {
                         let tail = TokenUsage {
                             input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
-                            output_tokens: cum
-                                .output_tokens
-                                .saturating_sub(turn.output_tokens),
+                            output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
                             cache_creation_input_tokens: cum
                                 .cache_creation_input_tokens
                                 .saturating_sub(turn.cache_creation_input_tokens),

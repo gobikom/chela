@@ -826,11 +826,17 @@ pub struct BridgeTool {
 pub enum BridgeCallResult {
     Ok(String),
     ToolError(String),
-    PolicyDenied { policy_id: String, reason: String },
+    PolicyDenied {
+        policy_id: String,
+        reason: String,
+    },
     /// The *capability* is denied for the rest of the run. The caller must
     /// terminate the subprocess rather than let the turn continue — mirrors
     /// [`PolicyDecision::DenyTerminal`] from the direct-API path.
-    PolicyDeniedTerminal { policy_id: String, reason: String },
+    PolicyDeniedTerminal {
+        policy_id: String,
+        reason: String,
+    },
 }
 
 /// Trait for the MCP bridge that sits between a Claude subprocess and chela's

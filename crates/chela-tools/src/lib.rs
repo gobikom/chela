@@ -512,10 +512,9 @@ impl ToolExecutor for ChelaToolExecutor {
                 // `rt.block_on()` panics with "Cannot start a runtime from
                 // within a runtime". The direct-API path (non-bridge) calls
                 // `execute` from sync code where this is a no-op.
-                let raw = tokio::task::block_in_place(|| {
-                    rt.block_on(registry.call(tool_name, input))
-                })
-                .map_err(|e| ToolError::new(e.to_string()))?;
+                let raw =
+                    tokio::task::block_in_place(|| rt.block_on(registry.call(tool_name, input)))
+                        .map_err(|e| ToolError::new(e.to_string()))?;
                 let max_chars = self.budgets.for_tool(tool_name);
                 let rendered = chela_context::truncate_output(raw, max_chars);
                 return Ok(rendered.text);
@@ -728,9 +727,11 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
     fn call_tool(&mut self, name: &str, input: &str) -> chela_kernel::BridgeCallResult {
         let internal_name = match self.resolve_internal_name(name) {
             Some(n) => n.to_string(),
-            None => return chela_kernel::BridgeCallResult::ToolError(
-                format!("unknown bridge tool: {name}"),
-            ),
+            None => {
+                return chela_kernel::BridgeCallResult::ToolError(format!(
+                    "unknown bridge tool: {name}"
+                ))
+            }
         };
         let decision = chela_kernel::evaluate_policy(
             self.policy_engine.as_ref(),
@@ -849,14 +850,14 @@ impl ApiClient for AnthropicRuntimeClient {
             let system =
                 (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
             if let Some(bridge) = &mut self.bridge {
-                return self.runtime.block_on(
-                    chela_providers::agent_sdk::stream_with_bridge(
+                return self
+                    .runtime
+                    .block_on(chela_providers::agent_sdk::stream_with_bridge(
                         &self.model,
                         system.as_deref(),
                         &request.messages,
                         bridge,
-                    ),
-                );
+                    ));
             }
             return self.runtime.block_on(chela_providers::agent_sdk::stream(
                 &self.model,
@@ -1716,8 +1717,7 @@ mod tests {
                 .collect(),
             cwd: PathBuf::from("/tmp"),
         };
-        let mut bridge =
-            super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
+        let mut bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
         let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
         match result {
             chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, .. } => {
@@ -1726,9 +1726,7 @@ mod tests {
                     "terminal denial must carry the policy engine's sub-id"
                 );
             }
-            other => panic!(
-                "headless L1 must return PolicyDeniedTerminal, got {other:?}"
-            ),
+            other => panic!("headless L1 must return PolicyDeniedTerminal, got {other:?}"),
         }
     }
 
@@ -1746,8 +1744,7 @@ mod tests {
                 .collect(),
             cwd: PathBuf::from("/tmp"),
         };
-        let mut bridge =
-            super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
+        let mut bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
         let result = bridge.call_tool(
             "bash",
             r#"{"command":"echo hi","dangerouslyDisableSandbox":true}"#,
@@ -1759,9 +1756,9 @@ mod tests {
                     "per-call denial must carry the specific policy sub-id"
                 );
             }
-            other => panic!(
-                "headless L2 confinement-override must return PolicyDenied, got {other:?}"
-            ),
+            other => {
+                panic!("headless L2 confinement-override must return PolicyDenied, got {other:?}")
+            }
         }
     }
 
@@ -1788,10 +1785,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.bridge_name.as_str()).collect();
         let mut seen = std::collections::HashSet::new();
         for name in &names {
-            assert!(
-                seen.insert(*name),
-                "duplicate bridge_name: {name}"
-            );
+            assert!(seen.insert(*name), "duplicate bridge_name: {name}");
         }
     }
 }
