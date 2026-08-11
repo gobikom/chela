@@ -47,7 +47,7 @@ max = 25000
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
 chela-context = 1431
-chela-kernel = 2778
+chela-kernel = 2874
 chela-policy = 492
 chela-providers = 3935
 chela-rpc = 614

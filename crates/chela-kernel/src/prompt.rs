@@ -177,26 +177,38 @@ fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
 
     let mut files = Vec::new();
     for dir in directories {
+        let mut has_baseline = false;
+
+        for candidate in [dir.join("CLAUDE.md"), dir.join(".claude").join("CLAUDE.md")] {
+            if push_context_file(&mut files, candidate)? {
+                has_baseline = true;
+            }
+        }
+
         for candidate in [
-            dir.join("CLAUDE.md"),
             dir.join("CLAUDE.local.md"),
-            dir.join(".claude").join("CLAUDE.md"),
             dir.join(".claude").join("instructions.md"),
         ] {
             push_context_file(&mut files, candidate)?;
+        }
+
+        if !has_baseline {
+            for candidate in [dir.join("AGENTS.md"), dir.join(".claude").join("AGENTS.md")] {
+                push_context_file(&mut files, candidate)?;
+            }
         }
     }
     Ok(dedupe_instruction_files(files))
 }
 
-fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Result<()> {
+fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Result<bool> {
     match fs::read_to_string(&path) {
         Ok(content) if !content.trim().is_empty() => {
             files.push(ContextFile { path, content });
-            Ok(())
+            Ok(true)
         }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -711,5 +723,107 @@ mod tests {
         assert!(rendered.contains("# Claude instructions"));
         assert!(rendered.contains("scope: /tmp/project"));
         assert!(rendered.contains("Project rules"));
+    }
+
+    #[test]
+    fn agents_md_used_when_no_claude_md() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("AGENTS.md"), "agent instructions").expect("write");
+        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let contents: Vec<&str> = context
+            .instruction_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["agent instructions"]);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn claude_md_suppresses_agents_md_same_dir() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("CLAUDE.md"), "claude rules").expect("write claude");
+        fs::write(root.join("AGENTS.md"), "agent rules").expect("write agents");
+        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let contents: Vec<&str> = context
+            .instruction_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["claude rules"]);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn additive_files_do_not_suppress_agents_md() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("CLAUDE.local.md"), "local additions").expect("write local");
+        fs::write(root.join("AGENTS.md"), "agent rules").expect("write agents");
+        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let contents: Vec<&str> = context
+            .instruction_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert!(
+            contents.contains(&"local additions"),
+            "local must be included"
+        );
+        assert!(
+            contents.contains(&"agent rules"),
+            "agents must be included when no baseline"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn nested_parent_claude_child_agents() {
+        let root = temp_dir();
+        let child = root.join("sub");
+        fs::create_dir_all(&child).expect("mkdir");
+        fs::write(root.join("CLAUDE.md"), "parent claude").expect("write parent");
+        fs::write(child.join("AGENTS.md"), "child agents").expect("write child");
+        let context = ProjectContext::discover(&child, "2026-01-01").expect("discover");
+        let contents: Vec<&str> = context
+            .instruction_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert!(
+            contents.contains(&"parent claude"),
+            "parent baseline included"
+        );
+        assert!(
+            contents.contains(&"child agents"),
+            "child agents included (independent per-dir)"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn dot_claude_agents_md_fallback() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".claude")).expect("mkdir");
+        fs::write(root.join(".claude").join("AGENTS.md"), "dot-claude agents").expect("write");
+        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let contents: Vec<&str> = context
+            .instruction_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["dot-claude agents"]);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn neither_claude_nor_agents_produces_empty() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("mkdir");
+        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        assert!(context.instruction_files.is_empty());
+        fs::remove_dir_all(root).expect("cleanup");
     }
 }
