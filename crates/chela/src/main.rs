@@ -511,17 +511,18 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ))
         }
     };
-    let mut system_prompt = match load_system_prompt(&cwd, today(), std::env::consts::OS, "") {
-        Ok(prompt) => prompt,
-        Err(error) => {
-            return Err(fail(
-                &emitter,
-                ExitCode::Internal,
-                "prompt",
-                &error.to_string(),
-            ))
-        }
-    };
+    let mut system_prompt =
+        match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                return Err(fail(
+                    &emitter,
+                    ExitCode::Internal,
+                    "prompt",
+                    &error.to_string(),
+                ))
+            }
+        };
 
     // Skill/slash-command discovery (chela#187).
     // agent/ models handle skills via the Claude Code subprocess — only inject

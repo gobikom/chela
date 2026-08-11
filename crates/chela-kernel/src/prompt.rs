@@ -33,7 +33,6 @@ impl From<std::io::Error> for PromptBuildError {
 }
 
 pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
-pub const FRONTIER_MODEL_NAME: &str = "Claude Opus 4.6";
 const MAX_INSTRUCTION_FILE_CHARS: usize = 4_000;
 const MAX_TOTAL_INSTRUCTION_CHARS: usize = 12_000;
 
@@ -81,6 +80,7 @@ impl ProjectContext {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemPromptBuilder {
+    model_name: Option<String>,
     os_name: Option<String>,
     os_version: Option<String>,
     append_sections: Vec<String>,
@@ -91,6 +91,12 @@ impl SystemPromptBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_model_name(mut self, model_name: impl Into<String>) -> Self {
+        self.model_name = Some(model_name.into());
+        self
     }
 
     #[must_use]
@@ -148,7 +154,7 @@ impl SystemPromptBuilder {
         );
         let mut lines = vec!["# Environment context".to_string()];
         lines.extend(prepend_bullets(vec![
-            format!("Model family: {FRONTIER_MODEL_NAME}"),
+            format!("Model: {}", self.model_name.as_deref().unwrap_or("unknown")),
             format!("Working directory: {cwd}"),
             format!("Date: {date}"),
             format!(
@@ -395,10 +401,12 @@ pub fn load_system_prompt(
     current_date: impl Into<String>,
     os_name: impl Into<String>,
     os_version: impl Into<String>,
+    model_name: impl Into<String>,
 ) -> Result<Vec<String>, PromptBuildError> {
     let cwd = cwd.into();
     let project_context = ProjectContext::discover_with_git(&cwd, current_date.into())?;
     Ok(SystemPromptBuilder::new()
+        .with_model_name(model_name)
         .with_os(os_name, os_version)
         .with_project_context(project_context)
         .build())
@@ -635,7 +643,7 @@ mod tests {
         std::env::set_var("HOME", &root);
         std::env::set_var("CLAUDE_CONFIG_HOME", root.join("missing-home"));
         std::env::set_current_dir(&root).expect("change cwd");
-        let prompt = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8")
+        let prompt = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8", "test-model")
             .expect("system prompt should load")
             .join(
                 "
@@ -676,11 +684,28 @@ mod tests {
         assert!(prompt.contains("# Claude instructions"));
         assert!(prompt.contains("Project rules"));
         assert!(prompt.contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+        assert!(
+            prompt.contains("Model: unknown"),
+            "no model_name set → unknown"
+        );
         // v0 is headless: no output-style section, no runtime-config section.
         assert!(!prompt.contains("# Output Style"));
         assert!(!prompt.contains("# Runtime config"));
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn environment_section_renders_dynamic_model_name() {
+        let prompt = SystemPromptBuilder::new()
+            .with_model_name("glm-5.2")
+            .with_os("linux", "6.8")
+            .render();
+        assert!(
+            prompt.contains("Model: glm-5.2"),
+            "model name must appear in environment section"
+        );
+        assert!(!prompt.contains("Opus"), "hardcoded Opus must not appear");
     }
 
     #[test]
