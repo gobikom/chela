@@ -18,6 +18,7 @@ pub mod config;
 pub mod conversation;
 pub mod permissions;
 pub mod prompt;
+pub mod skills;
 
 pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
@@ -38,6 +39,7 @@ pub use prompt::{
     load_system_prompt, prepend_bullets, ContextFile, ProjectContext, PromptBuildError,
     SystemPromptBuilder, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
+pub use skills::{SkillDef, SkillRegistry};
 
 // Re-exported so `chela-tools` / `chela-providers` can depend on the kernel
 // alone for the shared context types.

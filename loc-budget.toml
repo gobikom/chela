@@ -47,7 +47,8 @@ max = 25000
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
 chela-context = 1431
-chela-kernel = 2874
+# 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
+chela-kernel = 3034
 chela-policy = 492
 chela-providers = 3935
 chela-rpc = 614

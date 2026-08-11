@@ -511,7 +511,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ))
         }
     };
-    let system_prompt = match load_system_prompt(&cwd, today(), std::env::consts::OS, "") {
+    let mut system_prompt = match load_system_prompt(&cwd, today(), std::env::consts::OS, "") {
         Ok(prompt) => prompt,
         Err(error) => {
             return Err(fail(
@@ -523,14 +523,39 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         }
     };
 
+    // Skill/slash-command discovery (chela#187).
+    // agent/ models handle skills via the Claude Code subprocess — only inject
+    // the skill tool + prompt instruction for direct-API models.
+    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
+    let skill_registry = chela_kernel::SkillRegistry::discover(&cwd);
+    let skill_spec = if is_agent_model {
+        None
+    } else {
+        chela_tools::skill_tool_spec(&skill_registry)
+    };
+    if !is_agent_model && !skill_registry.is_empty() {
+        let names = skill_registry.skill_names().join(", ");
+        eprintln!(
+            "[skills] discovered {} skills: {names}",
+            skill_registry.len()
+        );
+        system_prompt.push(format!(
+            "\nWhen user input starts with /<skill-name> (e.g. /recap), invoke the \
+             skill tool with {{ \"skill\": \"<skill-name>\", \"args\": \"<rest of input>\" }} \
+             before responding. Available skills: {names}."
+        ));
+    }
+
     let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
         .iter()
-        .map(|spec| spec.name.to_string())
+        .map(|spec| spec.name.clone())
         .collect();
+    if skill_spec.is_some() {
+        allowed.insert("skill".to_string());
+    }
 
     // MCP server startup
     let mcp_servers = config.mcp_servers();
-    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
     let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
         let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
             mcp_servers
@@ -632,6 +657,21 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
         ),
     };
+    // Attach skill registry to the executor (chela#187).
+    let executor = if !skill_registry.is_empty() {
+        executor.with_skill_registry(skill_registry)
+    } else {
+        executor
+    };
+    // Add skill tool spec to extra_tools so the provider sends it to the model.
+    let mut extra_tools = extra_tools;
+    if let Some(spec) = skill_spec {
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
         chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {

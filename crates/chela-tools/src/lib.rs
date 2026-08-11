@@ -29,8 +29,8 @@ use chela_context::{
     ToolResultCache,
 };
 use chela_kernel::{
-    ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, StreamOutcome,
-    TokenUsage, ToolError, ToolExecutor,
+    ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, SkillRegistry,
+    StreamOutcome, TokenUsage, ToolError, ToolExecutor,
 };
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
@@ -58,8 +58,8 @@ pub use chela_kernel::DONE_TOOL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub input_schema: Value,
     /// Retained from upstream for the v1 policy engine; the v0 permission stub
     /// allows everything.
@@ -71,7 +71,7 @@ pub struct ToolSpec {
 pub fn chela_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "bash",
+            name: "bash".to_string(),
             // Diverges from the vendored spec text (chela#31 item 3, PATCHES.md). The
             // upstream description says nothing about a timeout because upstream has no
             // default; chela does, and a default the caller is never told about is a trap —
@@ -85,7 +85,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             description: "Execute a shell command in the current workspace. Commands are \
                           killed after 120000 ms unless `timeout` is given; `timeout` is \
                           capped at 600000 ms. Output beyond 10 MiB is truncated and the \
-                          command killed.",
+                          command killed.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -101,8 +101,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::DangerFullAccess,
         },
         ToolSpec {
-            name: "read_file",
-            description: "Read a text file from the workspace.",
+            name: "read_file".to_string(),
+            description: "Read a text file from the workspace.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -116,8 +116,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
-            name: "edit_file",
-            description: "Replace text in a workspace file.",
+            name: "edit_file".to_string(),
+            description: "Replace text in a workspace file.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -132,8 +132,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
-            name: "grep_search",
-            description: "Search file contents with a regex pattern.",
+            name: "grep_search".to_string(),
+            description: "Search file contents with a regex pattern.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -160,8 +160,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         // Written fresh — no upstream equivalent. Loop integration landed in M3: a
         // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
-            name: DONE_TOOL,
-            description: "Signal that you are finished with the task. Call this once, last, with a short summary of what changed. Set `success` to false if you are stopping without having accomplished the task; omit it or set it to true if you succeeded.",
+            name: DONE_TOOL.to_string(),
+            description: "Signal that you are finished with the task. Call this once, last, with a short summary of what changed. Set `success` to false if you are stopping without having accomplished the task; omit it or set it to true if you succeeded.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -404,6 +404,7 @@ pub struct ChelaToolExecutor {
     cache: ToolResultCache,
     mcp_registry: Option<chela_rpc::McpRegistry>,
     runtime: Option<tokio::runtime::Handle>,
+    skill_registry: Option<SkillRegistry>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -454,6 +455,47 @@ impl ChelaToolExecutor {
         self.mcp_registry = Some(registry);
         self.runtime = Some(runtime);
         self
+    }
+
+    /// Attach a skill registry so this executor can dispatch `skill` tool calls.
+    #[must_use]
+    pub fn with_skill_registry(mut self, registry: SkillRegistry) -> Self {
+        self.skill_registry = Some(registry);
+        self
+    }
+}
+
+impl ChelaToolExecutor {
+    /// Execute a skill tool call: look up the skill, read its file, prepend args.
+    fn execute_skill(&self, input: &str) -> Result<String, ToolError> {
+        let value: Value = serde_json::from_str(input)
+            .map_err(|e| ToolError::new(format!("invalid skill input JSON: {e}")))?;
+        let skill_name = value
+            .get("skill")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::new("skill tool requires a \"skill\" field".to_string()))?;
+        let registry = self
+            .skill_registry
+            .as_ref()
+            .ok_or_else(|| ToolError::new("no skill registry configured".to_string()))?;
+        let skill = registry.get(skill_name).ok_or_else(|| {
+            let available = registry.skill_names().join(", ");
+            ToolError::new(format!(
+                "unknown skill: {skill_name}. Available: {available}"
+            ))
+        })?;
+        let content = std::fs::read_to_string(&skill.file_path).map_err(|e| {
+            ToolError::new(format!(
+                "failed to read skill file {}: {e}",
+                skill.file_path.display()
+            ))
+        })?;
+        let args = value.get("args").and_then(Value::as_str).unwrap_or("");
+        if args.is_empty() {
+            Ok(content)
+        } else {
+            Ok(format!("ARGUMENTS: {args}\n\n{content}"))
+        }
     }
 }
 
@@ -522,6 +564,11 @@ impl ToolExecutor for ChelaToolExecutor {
             return Err(ToolError::new(format!(
                 "MCP tool `{tool_name}` called but no MCP registry configured"
             )));
+        }
+
+        // Skill tool: read skill file and return its content.
+        if tool_name == "skill" {
+            return self.execute_skill(input);
         }
 
         let value: Value = serde_json::from_str(input)
@@ -614,8 +661,38 @@ impl ToolExecutor for ChelaToolExecutor {
 pub fn tool_specs_for_allowed_tools(allowed_tools: Option<&BTreeSet<String>>) -> Vec<ToolSpec> {
     chela_tool_specs()
         .into_iter()
-        .filter(|spec| allowed_tools.is_none_or(|allowed| allowed.contains(spec.name)))
+        .filter(|spec| allowed_tools.is_none_or(|allowed| allowed.contains(spec.name.as_str())))
         .collect()
+}
+
+/// Generate a dynamic `ToolSpec` for the skill tool when skills are available.
+///
+/// Returns `None` when the registry is empty — no tool is registered, and the
+/// model never sees the skill surface. This is AC6: zero overhead when no
+/// skills are discovered.
+#[must_use]
+pub fn skill_tool_spec(registry: &SkillRegistry) -> Option<ToolSpec> {
+    if registry.is_empty() {
+        return None;
+    }
+    let names = registry.skill_names().join(", ");
+    Some(ToolSpec {
+        name: "skill".to_string(),
+        description: format!(
+            "Invoke a skill by name. Available skills: {names}. \
+             When user input starts with /<name>, call this tool with that skill."
+        ),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "skill": { "type": "string", "description": "The skill name to invoke" },
+                "args": { "type": "string", "description": "Optional arguments to pass to the skill" }
+            },
+            "required": ["skill"],
+            "additionalProperties": false
+        }),
+        required_permission: PermissionMode::ReadOnly,
+    })
 }
 
 /// MCP bridge that enforces policy before executing tools on behalf of a
@@ -1362,10 +1439,8 @@ mod tests {
 
     #[test]
     fn exposes_exactly_the_five_v0_tools() {
-        let names = chela_tool_specs()
-            .iter()
-            .map(|spec| spec.name)
-            .collect::<Vec<_>>();
+        let specs = chela_tool_specs();
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
 
         assert_eq!(
             names,
@@ -1499,7 +1574,7 @@ mod tests {
         let budgets = ToolOutputBudgets::default();
         for spec in chela_tool_specs() {
             assert!(
-                budgets.configured_budget(spec.name).is_some(),
+                budgets.configured_budget(&spec.name).is_some(),
                 "`{}` has no entry in the budget table — the table spells its name \
                  differently from the tool surface, so it would silently fall back to \
                  the unknown-tool ceiling",
@@ -1578,7 +1653,9 @@ mod tests {
         let specs = tool_specs_for_allowed_tools(Some(&allowed));
 
         assert_eq!(specs.len(), 2);
-        assert!(specs.iter().all(|spec| allowed.contains(spec.name)));
+        assert!(specs
+            .iter()
+            .all(|spec| allowed.contains(spec.name.as_str())));
         assert_eq!(tool_specs_for_allowed_tools(None).len(), 5);
     }
 
