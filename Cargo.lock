@@ -94,6 +94,8 @@ dependencies = [
  "chela-rpc",
  "chela-tools",
  "chela-transport",
+ "libc",
+ "serde_json",
  "tokio",
 ]
 

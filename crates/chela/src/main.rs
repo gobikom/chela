@@ -46,6 +46,8 @@ OPTIONS:
         --cwd <dir>           Run with this working directory
         --policy <p>          Policy engine: allow-all | headless. Default:
                           headless if a known credential store exists, else allow-all
+        --verbose             Print thinking, tool calls, and results inline to stderr.
+                          Also enabled by CHELA_VERBOSE=1.
     -h, --help                Print this help
     -V, --version             Print the version
 
@@ -115,6 +117,7 @@ struct CommonOptions {
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
     auth: Option<AuthChoice>,
+    verbose: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -124,6 +127,7 @@ struct OneShotOptions {
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
     auth: Option<AuthChoice>,
+    verbose: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -164,6 +168,7 @@ impl Cli {
         let mut policy = None;
         let mut auth = None;
         let mut interactive = false;
+        let mut verbose = false;
 
         let mut index = 0;
         while index < args.len() {
@@ -208,6 +213,10 @@ impl Cli {
                     });
                     index += 2;
                 }
+                "--verbose" | "-v" => {
+                    verbose = true;
+                    index += 1;
+                }
                 "--auth" => {
                     let raw = value("--auth")?;
                     auth = Some(match raw.as_str() {
@@ -232,6 +241,11 @@ impl Cli {
             }
         }
 
+        let verbose = verbose
+            || std::env::var("CHELA_VERBOSE")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
         if interactive && prompt.is_some() {
             return Err("--interactive and -p/--prompt are mutually exclusive".to_string());
         }
@@ -242,6 +256,7 @@ impl Cli {
                 cwd,
                 policy,
                 auth,
+                verbose,
             }));
         }
 
@@ -256,6 +271,7 @@ impl Cli {
             cwd,
             policy,
             auth,
+            verbose,
         }))
     }
 }
@@ -332,6 +348,204 @@ impl TurnObserver for StreamObserver {
             after_tokens: after,
         });
     }
+}
+
+/// Wraps two observers so both fire on every callback. A panic in `b`
+/// (the diagnostic verbose observer) is caught and logged to stderr rather
+/// than propagated — a debug-only feature must never crash the primary stream.
+struct CompositeObserver {
+    a: Box<dyn TurnObserver>,
+    b: Box<dyn TurnObserver>,
+}
+
+macro_rules! call_b_safe {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {{
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            $self.b.$method($($arg),*);
+        }));
+        if let Err(e) = result {
+            let msg = e
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| e.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            eprintln!("[verbose] observer panicked: {msg}");
+        }
+    }};
+}
+
+impl TurnObserver for CompositeObserver {
+    fn on_turn_start(&mut self, turn: u32) {
+        self.a.on_turn_start(turn);
+        call_b_safe!(self, on_turn_start, turn);
+    }
+    fn on_assistant_text(&mut self, text: &str) {
+        self.a.on_assistant_text(text);
+        call_b_safe!(self, on_assistant_text, text);
+    }
+    fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
+        self.a.on_tool_call(id, name, input);
+        call_b_safe!(self, on_tool_call, id, name, input);
+    }
+    fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+        self.a.on_tool_result(id, output, is_error);
+        call_b_safe!(self, on_tool_result, id, output, is_error);
+    }
+    fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+        self.a.on_policy_block(policy_id, reason);
+        call_b_safe!(self, on_policy_block, policy_id, reason);
+    }
+    fn on_context_usage(&mut self, pct: u8) {
+        self.a.on_context_usage(pct);
+        call_b_safe!(self, on_context_usage, pct);
+    }
+    fn on_compact(&mut self, before: usize, after: usize) {
+        self.a.on_compact(before, after);
+        call_b_safe!(self, on_compact, before, after);
+    }
+}
+
+/// Prints tool calls, results, and assistant text inline to stderr when `--verbose` is active.
+/// Does NOT affect stdout stream-json output.
+struct VerboseObserver {
+    use_color: bool,
+    max_width: usize,
+}
+
+impl VerboseObserver {
+    fn new() -> Self {
+        use std::io::IsTerminal;
+        let use_color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let max_width = terminal_width().unwrap_or(120);
+        Self {
+            use_color,
+            max_width,
+        }
+    }
+
+    fn truncate<'a>(&self, s: &'a str, prefix_len: usize) -> std::borrow::Cow<'a, str> {
+        let first_line = s.lines().next().unwrap_or(s);
+        let budget = self.max_width.saturating_sub(prefix_len);
+        if first_line.chars().count() <= budget {
+            std::borrow::Cow::Borrowed(first_line)
+        } else if budget > 3 {
+            let truncated: String = first_line.chars().take(budget - 3).collect();
+            std::borrow::Cow::Owned(format!("{truncated}..."))
+        } else {
+            std::borrow::Cow::Owned(first_line.chars().take(budget).collect())
+        }
+    }
+
+    fn dim(&self, s: &str) -> String {
+        if self.use_color {
+            format!("\x1b[2m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+}
+
+fn terminal_width() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        use std::mem::MaybeUninit;
+        unsafe {
+            let mut ws = MaybeUninit::<libc::winsize>::uninit();
+            if libc::ioctl(2, libc::TIOCGWINSZ, ws.as_mut_ptr()) == 0 {
+                let ws = ws.assume_init();
+                if ws.ws_col > 0 {
+                    return Some(ws.ws_col as usize);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+impl TurnObserver for VerboseObserver {
+    fn on_turn_start(&mut self, turn: u32) {
+        eprintln!("{}", self.dim(&format!("[turn {turn}]")));
+    }
+
+    fn on_assistant_text(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let prefix = "[text] ";
+        let body = self.truncate(trimmed, prefix.len());
+        eprintln!("{}{body}", self.dim(prefix));
+    }
+
+    fn on_tool_call(&mut self, _id: &str, name: &str, input: &str) {
+        let prefix = format!("[tool:{name}] ");
+        let summary = summarize_tool_input(input);
+        let body = self.truncate(&summary, prefix.len());
+        eprintln!("{}{body}", self.dim(&prefix));
+    }
+
+    fn on_tool_result(&mut self, _id: &str, output: &str, is_error: bool) {
+        let tag = if is_error { "[error] " } else { "[result] " };
+        let body = self.truncate(output, tag.len());
+        eprintln!("{}{body}", self.dim(tag));
+    }
+
+    fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+        let prefix = format!("[blocked:{policy_id}] ");
+        let body = self.truncate(reason, prefix.len());
+        eprintln!("{}{body}", self.dim(&prefix));
+    }
+
+    fn on_compact(&mut self, before: usize, after: usize) {
+        eprintln!(
+            "{}",
+            self.dim(&format!("[compact] {before} → {after} tokens"))
+        );
+    }
+}
+
+fn summarize_tool_input(input: &str) -> String {
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(input) {
+        if let Some(map) = obj.as_object() {
+            let parts: Vec<String> = map
+                .iter()
+                .take(3)
+                .map(|(k, v)| {
+                    let v_str = match v {
+                        serde_json::Value::String(s) => {
+                            if s.chars().count() > 40 {
+                                let truncated: String = s.chars().take(37).collect();
+                                format!("\"{truncated}...\"")
+                            } else {
+                                format!("\"{s}\"")
+                            }
+                        }
+                        other => {
+                            let rendered = other.to_string();
+                            if rendered.chars().count() > 40 {
+                                let truncated: String = rendered.chars().take(37).collect();
+                                format!("{truncated}...")
+                            } else {
+                                rendered
+                            }
+                        }
+                    };
+                    format!("{k}={v_str}")
+                })
+                .collect();
+            let suffix = if map.len() > 3 {
+                format!(" +{}", map.len() - 3)
+            } else {
+                String::new()
+            };
+            return format!("{}{suffix}", parts.join(", "));
+        }
+    }
+    input.to_string()
 }
 
 /// Whether `path` might hold a credential. Fails CLOSED on I/O ambiguity: `Path::exists`
@@ -748,10 +962,19 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     .with_policy_context(policy_context)
     .with_max_iterations(config.loop_config().max_iterations);
     let context_gauge = Arc::new(AtomicU8::new(0));
-    runtime = runtime.with_observer(Box::new(StreamObserver {
+    let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
         emitter: emitter.clone(),
         context_gauge: context_gauge.clone(),
-    }));
+    });
+    let observer: Box<dyn TurnObserver> = if options.verbose {
+        Box::new(CompositeObserver {
+            a: stream_observer,
+            b: Box::new(VerboseObserver::new()),
+        })
+    } else {
+        stream_observer
+    };
+    runtime = runtime.with_observer(observer);
 
     Ok(RuntimeBundle {
         runtime,
@@ -768,6 +991,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         cwd: options.cwd,
         policy: options.policy,
         auth: options.auth,
+        verbose: options.verbose,
     }) {
         Ok(b) => b,
         Err(code) => return code,
@@ -1314,6 +1538,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                verbose: false,
             })
         );
     }
@@ -1337,6 +1562,7 @@ mod tests {
                 cwd: Some("/tmp/work".to_string()),
                 policy: None,
                 auth: None,
+                verbose: false,
             })
         );
     }
@@ -1352,6 +1578,7 @@ mod tests {
                 cwd: None,
                 policy: Some(PolicyChoice::AllowAll),
                 auth: None,
+                verbose: false,
             })
         );
 
@@ -1364,6 +1591,7 @@ mod tests {
                 cwd: None,
                 policy: Some(PolicyChoice::Headless),
                 auth: None,
+                verbose: false,
             })
         );
     }
@@ -1601,6 +1829,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                verbose: false,
             })
         );
     }
@@ -1615,6 +1844,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                verbose: false,
             })
         );
     }
@@ -1642,6 +1872,7 @@ mod tests {
                 cwd: Some("/tmp/work".to_string()),
                 policy: Some(PolicyChoice::Headless),
                 auth: None,
+                verbose: false,
             })
         );
     }
@@ -1741,5 +1972,178 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // --- chela#182: --verbose flag ---
+
+    #[test]
+    fn parses_verbose_flag() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
+        std::env::remove_var("CHELA_VERBOSE");
+
+        let parsed = Cli::parse(&args(&["-p", "x", "--verbose"])).expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::OneShot(OneShotOptions {
+                prompt: "x".to_string(),
+                model: None,
+                cwd: None,
+                policy: None,
+                auth: None,
+                verbose: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_verbose_short_flag() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
+        std::env::remove_var("CHELA_VERBOSE");
+
+        let parsed = Cli::parse(&args(&["-p", "x", "-v"])).expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::OneShot(OneShotOptions {
+                prompt: "x".to_string(),
+                model: None,
+                cwd: None,
+                policy: None,
+                auth: None,
+                verbose: true,
+            })
+        );
+    }
+
+    #[test]
+    fn verbose_env_var_enables_verbose() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "1");
+        let parsed = Cli::parse(&args(&["-p", "x"])).expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::OneShot(OneShotOptions {
+                prompt: "x".to_string(),
+                model: None,
+                cwd: None,
+                policy: None,
+                auth: None,
+                verbose: true,
+            })
+        );
+    }
+
+    #[test]
+    fn verbose_env_var_true_enables_verbose() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "true");
+        let parsed = Cli::parse(&args(&["-p", "x"])).expect("parse");
+        assert!(matches!(
+            parsed,
+            Cli::OneShot(OneShotOptions { verbose: true, .. })
+        ));
+    }
+
+    #[test]
+    fn verbose_env_var_zero_does_not_enable() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "0");
+        let parsed = Cli::parse(&args(&["-p", "x"])).expect("parse");
+        assert!(matches!(
+            parsed,
+            Cli::OneShot(OneShotOptions { verbose: false, .. })
+        ));
+    }
+
+    #[test]
+    fn verbose_with_interactive() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
+        std::env::remove_var("CHELA_VERBOSE");
+
+        let parsed = Cli::parse(&args(&["--interactive", "--verbose"])).expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::Interactive(CommonOptions {
+                model: None,
+                cwd: None,
+                policy: None,
+                auth: None,
+                verbose: true,
+            })
+        );
+    }
+
+    #[test]
+    fn summarize_tool_input_formats_json_object() {
+        let input = r#"{"file_path":"/src/main.rs","command":"ls -la"}"#;
+        let result = super::summarize_tool_input(input);
+        assert!(result.contains("file_path="), "{result}");
+        assert!(result.contains("command="), "{result}");
+    }
+
+    #[test]
+    fn summarize_tool_input_truncates_long_values() {
+        let long_val = "x".repeat(60);
+        let input = format!(r#"{{"content":"{long_val}"}}"#);
+        let result = super::summarize_tool_input(&input);
+        assert!(
+            result.contains("..."),
+            "long values should be truncated: {result}"
+        );
+    }
+
+    #[test]
+    fn summarize_tool_input_passes_through_non_json() {
+        let input = "not json at all";
+        assert_eq!(super::summarize_tool_input(input), input);
+    }
+
+    #[test]
+    fn summarize_tool_input_shows_overflow_count() {
+        let input = r#"{"a":"1","b":"2","c":"3","d":"4","e":"5"}"#;
+        let result = super::summarize_tool_input(input);
+        assert!(result.contains("+2"), "should show +2 overflow: {result}");
+    }
+
+    #[test]
+    fn summarize_tool_input_handles_multibyte_utf8() {
+        let thai = "สวัสดีครับนี่คือข้อความภาษาไทยที่ยาวมากๆ เพื่อทดสอบ";
+        let input = format!(r#"{{"content":"{thai}"}}"#);
+        let result = super::summarize_tool_input(&input);
+        assert!(result.contains("content="), "should contain key: {result}");
+    }
+
+    #[test]
+    fn truncate_handles_multibyte_utf8() {
+        let observer = super::VerboseObserver {
+            use_color: false,
+            max_width: 30,
+        };
+        let thai = "สวัสดีครับนี่คือข้อความภาษาไทยที่ยาวมาก";
+        let result = observer.truncate(thai, 8);
+        assert!(
+            result.ends_with("..."),
+            "should truncate with ellipsis: {result}"
+        );
+    }
+
+    #[test]
+    fn truncate_handles_emoji() {
+        let observer = super::VerboseObserver {
+            use_color: false,
+            max_width: 10,
+        };
+        let emoji = "🎉🎊🎈🎁🎂🎄🎃🎅🤶🦌🍰🧁🥂🍾";
+        let result = observer.truncate(emoji, 0);
+        assert!(
+            result.ends_with("..."),
+            "should truncate emoji safely: {result}"
+        );
+        assert!(
+            result.chars().count() <= 10,
+            "should respect budget: {result}"
+        );
     }
 }

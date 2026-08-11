@@ -54,4 +54,5 @@ chela-providers = 3935
 chela-rpc = 614
 chela-tools = 2694
 chela-transport = 674
-chela = 668
+# 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
+chela = 831
