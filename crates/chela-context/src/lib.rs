@@ -32,6 +32,6 @@ pub use tool_cache::{
     ToolResultCache,
 };
 pub use usage::{
-    format_usd, pricing_for_model, ModelPricing, TokenBudget, TokenUsage, UsageCostEstimate,
-    UsageTracker, DEFAULT_CONTEXT_WINDOW,
+    context_window_for_model, format_usd, pricing_for_model, ModelPricing, TokenBudget, TokenUsage,
+    UsageCostEstimate, UsageTracker, DEFAULT_CONTEXT_WINDOW,
 };

@@ -735,6 +735,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             .map(ToOwned::to_owned)
             .unwrap_or(raw)
     };
+    let model_context_window = chela_context::context_window_for_model(&model);
 
     // Resolved separately from every other startup step so an auth failure is exit 3, not a
     // generic internal error. Model-aware: an `agent/` run authenticates via the subprocess.
@@ -1083,6 +1084,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         }
     };
     runtime = runtime.with_observer(observer);
+    runtime = runtime.with_context_window(model_context_window);
 
     Ok(RuntimeBundle {
         runtime,

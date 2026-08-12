@@ -1763,7 +1763,8 @@ fn cache_tokens_from_message_start_survive_the_message_delta() {
         PermissionPolicy::allow_all(),
         vec!["integration test".to_string()],
     )
-    .with_max_iterations(2);
+    .with_max_iterations(2)
+    .with_context_window(200_000);
 
     let summary = runtime.run_turn("wrap up").expect("the turn completes");
 
@@ -1778,7 +1779,7 @@ fn cache_tokens_from_message_start_survive_the_message_delta() {
     // The delta's own contribution is not lost either: taking `message_start` wholesale and
     // ignoring `message_delta` would report 1 here, which is the same bug facing the other way.
     assert_eq!(runtime.budget().output_tokens_used(), 240);
-    // ...and that occupancy is over the 80% trigger on the default 200K window, so the signal
+    // ...and that occupancy is over the 80% trigger on the 200K window, so the signal
     // this fix exists to feed actually fires on it.
     assert!(runtime.should_compact_by_budget());
 }

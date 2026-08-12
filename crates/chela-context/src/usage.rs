@@ -159,9 +159,29 @@ pub fn format_usd(amount: f64) -> String {
     format!("${amount:.4}")
 }
 
-/// Fallback context window used when no explicit size is configured (200K,
-/// current default Claude tier — not necessarily the ceiling for every model).
-pub const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
+/// Fallback context window when no model-specific size is known.
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 1_000_000;
+
+/// Context window size for a known model, falling back to [`DEFAULT_CONTEXT_WINDOW`].
+pub fn context_window_for_model(model: &str) -> u32 {
+    let name = model
+        .strip_prefix("agent/")
+        .or_else(|| model.strip_prefix("chela/"))
+        .unwrap_or(model);
+    if name.contains("[1m]") {
+        return 1_000_000;
+    }
+    match name {
+        n if n.starts_with("claude-opus-5") => 1_000_000,
+        n if n.starts_with("claude-sonnet-5") => 1_000_000,
+        n if n.starts_with("claude-fable-5") => 1_000_000,
+        n if n.starts_with("claude-haiku-4") => 200_000,
+        n if n.starts_with("gpt-5") => 1_000_000,
+        n if n.starts_with("gpt-4o") => 128_000,
+        n if n.starts_with("glm") => 128_000,
+        _ => DEFAULT_CONTEXT_WINDOW,
+    }
+}
 
 /// Reports how full the model's context window currently is, and whether that
 /// occupancy warrants compaction.
