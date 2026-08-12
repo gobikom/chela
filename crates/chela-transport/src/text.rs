@@ -9,11 +9,12 @@
 //! "keep binary lean" constraint.
 
 use std::borrow::Cow;
+use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Braille spinner frames for the init/thinking animation.
 const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -27,6 +28,7 @@ pub struct TextRenderer {
     turn: u32,
     tool_count: u32,
     last_context_pct: Option<u8>,
+    turn_start: Option<Instant>,
     spinner_stop: Arc<AtomicBool>,
     spinner_handle: Option<JoinHandle<()>>,
     /// Tracks stdout write failures for exit code override (rev2 addition).
@@ -49,6 +51,7 @@ impl TextRenderer {
             turn: 0,
             tool_count: 0,
             last_context_pct: None,
+            turn_start: None,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
@@ -64,6 +67,7 @@ impl TextRenderer {
             turn: 0,
             tool_count: 0,
             last_context_pct: None,
+            turn_start: None,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
@@ -83,6 +87,7 @@ impl TextRenderer {
     pub fn render_turn_start(&mut self, turn: u32) {
         self.turn = turn;
         self.tool_count = 0;
+        self.turn_start = Some(Instant::now());
         self.start_spinner(if turn <= 1 {
             "Initializing"
         } else {
@@ -99,7 +104,7 @@ impl TextRenderer {
         let prefix = format!("├─ 🔧 {name}: ");
         let body = self.truncate(&summary, display_width(&prefix));
         self.write_line(&format!("{}{}", self.fmt_color("2", &prefix), body));
-        self.start_spinner("Thinking");
+        self.start_spinner("Running tool");
     }
 
     /// Stop spinner, print tool result: `│  └─ ✅/❌ ({len} chars)  {elapsed:.1}s`
@@ -149,6 +154,9 @@ impl TextRenderer {
             "{icon} Turn {} done — {cost_str}, {ctx_str} context, {} tools",
             self.turn, self.tool_count
         );
+        if let Some(start) = self.turn_start {
+            let _ = write!(line, " ({})", format_elapsed(start.elapsed()));
+        }
         if context_exhausted {
             line.push_str(" [context exhausted]");
         }
@@ -251,7 +259,7 @@ impl TextRenderer {
         }
     }
 
-    /// Start a background spinner thread showing `{braille} {label}...` every 100ms.
+    /// Start a background spinner thread showing `{braille} {label}... ({elapsed})` every 100ms.
     fn start_spinner(&mut self, label: &str) {
         self.stop_spinner();
         let stop = Arc::new(AtomicBool::new(false));
@@ -259,15 +267,17 @@ impl TextRenderer {
         let label = label.to_string();
         let use_color = self.use_color;
         let delivery_failed = self.delivery_failed.clone();
+        let started = Instant::now();
         self.spinner_handle = Some(thread::spawn(move || {
             let mut idx: usize = 0;
             let mut out = io::stdout();
             while !stop.load(Ordering::Relaxed) {
                 let frame = FRAMES[idx % FRAMES.len()];
+                let time_str = format_elapsed(started.elapsed());
                 let line = if use_color {
-                    format!("\r\x1b[2m{frame} {label}...\x1b[0m")
+                    format!("\r\x1b[2m{frame} {label}... ({time_str})\x1b[0m")
                 } else {
-                    format!("\r{frame} {label}...")
+                    format!("\r{frame} {label}... ({time_str})")
                 };
                 if let Err(e) = write!(out, "{line}") {
                     if e.kind() != io::ErrorKind::BrokenPipe {
@@ -280,8 +290,11 @@ impl TextRenderer {
                 idx += 1;
                 thread::sleep(Duration::from_millis(100));
             }
-            // Clear the spinner line
-            let _ = write!(out, "\r\x1b[2K");
+            if use_color {
+                let _ = write!(out, "\r\x1b[2K");
+            } else {
+                let _ = write!(out, "\r");
+            }
             let _ = out.flush();
         }));
     }
@@ -319,6 +332,15 @@ impl TextRenderer {
         } else {
             Cow::Owned(first_line.chars().take(budget).collect())
         }
+    }
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 

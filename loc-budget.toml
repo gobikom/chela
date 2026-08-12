@@ -58,7 +58,8 @@ chela-providers = 3935
 chela-rpc = 614
 chela-tools = 2694
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
-chela-transport = 810
+# 810 -> 811 (chela#236): format_elapsed unit test.
+chela-transport = 811
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 chela = 893
