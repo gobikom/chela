@@ -357,6 +357,7 @@ pub struct ConversationRuntime<C, T> {
     usage_tracker: UsageTracker,
     compaction_config: CompactionConfig,
     observer: Box<dyn TurnObserver>,
+    turn_number: u32,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -391,6 +392,7 @@ where
             usage_tracker,
             compaction_config: CompactionConfig::default(),
             observer: Box::new(NoopObserver),
+            turn_number: 0,
         }
     }
 
@@ -541,6 +543,7 @@ where
     }
 
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        self.turn_number += 1;
         self.session
             .push(ConversationMessage::user_text(user_input.into()));
 
@@ -563,8 +566,7 @@ where
                 ));
             }
 
-            self.observer
-                .on_turn_start(u32::try_from(iterations).unwrap_or(u32::MAX));
+            self.observer.on_turn_start(self.turn_number);
 
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),

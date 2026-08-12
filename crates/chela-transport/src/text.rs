@@ -77,11 +77,17 @@ impl TextRenderer {
         self.delivery_failed.load(Ordering::Relaxed)
     }
 
-    /// Print turn header and start the "Initializing" spinner.
+    /// Print turn header and start spinner.
+    /// Turn 1 shows "Initializing" (subprocess spawn); Turn 2+ shows "Thinking"
+    /// (subprocess already alive via session reuse).
     pub fn render_turn_start(&mut self, turn: u32) {
         self.turn = turn;
         self.tool_count = 0;
-        self.start_spinner("Initializing");
+        self.start_spinner(if turn <= 1 {
+            "Initializing"
+        } else {
+            "Thinking"
+        });
     }
 
     /// Stop spinner, print tool call line: `├─ 🔧 {name}: {summary}`
