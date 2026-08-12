@@ -11,6 +11,8 @@
 //! discipline (approved plan, "v0 non-foreclosure requirements" §2). If you find yourself
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
+pub mod text;
+
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -246,6 +248,46 @@ impl StreamEmitter {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Like [`Self::stdout_or_logged`], but the stdout sink is `io::sink()` — no JSON
+    /// goes to stdout. Used when `--output-format text` is active: the text renderer owns
+    /// stdout, and the emitter writes only to the optional JSONL log file (chela#226).
+    ///
+    /// `delivery_failed` semantics change: in log-only mode, stdout delivery is N/A
+    /// (the sink is /dev/null). Only log-file delivery matters. The text renderer has
+    /// its own stdout error handling.
+    #[must_use]
+    pub fn log_only(path: Option<&Path>) -> Self {
+        let log_file = path.and_then(|p| {
+            if let Some(parent) = p.parent() {
+                if let Err(e) = create_log_dir(parent) {
+                    eprintln!(
+                        "chela: could not create event log dir {}: {e}; log disabled",
+                        parent.display()
+                    );
+                    return None;
+                }
+            }
+            match create_log_file(p) {
+                Ok(file) => Some(BufWriter::new(file)),
+                Err(e) => {
+                    eprintln!(
+                        "chela: could not open event log {}: {e}; log disabled",
+                        p.display()
+                    );
+                    None
+                }
+            }
+        });
+        Self {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(io::sink()),
+                log_file,
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// `stdout()` when `path` is `None`; otherwise `with_log_file(path)`, degraded to

@@ -20,7 +20,8 @@ chela-tools = 4000
 chela-providers = 5000
 chela-context = 3500
 chela-policy = 2500
-chela-transport = 1500
+# 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
+chela-transport = 1750
 chela-rpc = 1500
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
@@ -28,7 +29,9 @@ chela-rpc = 1500
 # necessarily stays in the binary crate.
 # 545 -> 800: v1.2.0 bridge additions (CLI entry-points, config wiring, provider dispatch).
 # 800 -> 1200: v1.3.0 interactive mode (run_interactive duplicates run_one_shot setup + stdin loop).
-chela = 1200
+# 1200 -> 1400: chela#226 --output-format text (TextObserver ~50 LOC + OutputFormat + resolve_format
+# + run loop changes ~130 LOC).
+chela = 1400
 
 [total]
 max = 25000
@@ -53,6 +56,8 @@ chela-policy = 492
 chela-providers = 3935
 chela-rpc = 614
 chela-tools = 2694
-chela-transport = 674
+# 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
+chela-transport = 810
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
-chela = 831
+# 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
+chela = 893

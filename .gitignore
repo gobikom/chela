@@ -21,3 +21,21 @@ __pycache__/
 # line — an external kill (CI cancel, OOM, a harness timeout). PID-scoped, so a stale
 # one can never be misread by a later run; ignored so it cannot be swept into a commit.
 chela111-startup-marker-*
+
+# PRP Framework - generated adapters (recreate with: cd .prp && ./scripts/install.sh)
+.claude/
+.claude-plugin/
+.codex/
+.opencode/
+.gemini/
+.agents/
+AGENTS.md
+
+# PRP artifacts — runtime state ignored, everything else trackable for GitHub links
+.prp-output/state/
+.prp-output/debug/
+.prp-output/ralph-archives/
+.prp-output/reviews/review-metrics.jsonl
+
+# PRP Framework - local clone (not a submodule)
+.prp/

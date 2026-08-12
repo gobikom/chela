@@ -13,10 +13,11 @@
 //! `exit_code_for_completed_turn` and `exit_outcome_for_turn_error`. A PER-CALL policy denial
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::IsTerminal;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chela_context::pricing_for_model;
 use chela_kernel::{
@@ -25,6 +26,7 @@ use chela_kernel::{
 use chela_policy::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyEngine};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
+use chela_transport::text::TextRenderer;
 use chela_transport::{Event, ExitCode, StreamEmitter};
 
 const USAGE: &str = "\
@@ -40,7 +42,7 @@ OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
         --interactive         Multi-turn mode: read prompts from stdin, one per line.
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
-        --output-format <f>   Output format. v0 supports: stream-json (default)
+        --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5)
         --cwd <dir>           Run with this working directory
@@ -87,7 +89,8 @@ fn main() -> ProcessExitCode {
             eprint!("{USAGE}");
             // Emit a terminal error event so a stream-parsing consumer gets a
             // structured signal rather than an empty stdout + exit code (chela#116 item 2).
-            let emitter = build_emitter();
+            // Parse errors happen before format is resolved — use stream-json (safe default).
+            let emitter = build_emitter(OutputFormat::StreamJson);
             exit(fail(&emitter, ExitCode::Internal, "usage", &message))
         }
     }
@@ -111,12 +114,34 @@ enum AuthChoice {
     Subscription,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    StreamJson,
+    Text,
+}
+
+fn resolve_format(explicit: Option<&str>, is_tty: bool) -> Result<OutputFormat, String> {
+    match explicit {
+        Some("stream-json") => Ok(OutputFormat::StreamJson),
+        Some("text") => Ok(OutputFormat::Text),
+        Some(other) => Err(format!(
+            "unsupported --output-format {other:?}; supports: stream-json, text"
+        )),
+        None => Ok(if is_tty {
+            OutputFormat::Text
+        } else {
+            OutputFormat::StreamJson
+        }),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct CommonOptions {
     model: Option<String>,
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
     auth: Option<AuthChoice>,
+    output_format: OutputFormat,
     verbose: bool,
 }
 
@@ -127,6 +152,7 @@ struct OneShotOptions {
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
     auth: Option<AuthChoice>,
+    output_format: OutputFormat,
     verbose: bool,
 }
 
@@ -233,13 +259,8 @@ impl Cli {
             }
         }
 
-        if let Some(format) = output_format.as_deref() {
-            if format != "stream-json" {
-                return Err(format!(
-                    "unsupported --output-format {format:?}; v0 supports stream-json"
-                ));
-            }
-        }
+        let resolved_format =
+            resolve_format(output_format.as_deref(), std::io::stdout().is_terminal())?;
 
         let verbose = verbose
             || std::env::var("CHELA_VERBOSE")
@@ -256,6 +277,7 @@ impl Cli {
                 cwd,
                 policy,
                 auth,
+                output_format: resolved_format,
                 verbose,
             }));
         }
@@ -271,6 +293,7 @@ impl Cli {
             cwd,
             policy,
             auth,
+            output_format: resolved_format,
             verbose,
         }))
     }
@@ -508,6 +531,50 @@ impl TurnObserver for VerboseObserver {
     }
 }
 
+/// Maps kernel turn callbacks onto text renderer calls, providing human-readable
+/// ANSI output when `--output-format text` is active (chela#226).
+struct TextObserver {
+    renderer: Arc<Mutex<TextRenderer>>,
+    tool_starts: HashMap<String, std::time::Instant>,
+}
+
+impl TurnObserver for TextObserver {
+    fn on_turn_start(&mut self, turn: u32) {
+        self.renderer.lock().unwrap().render_turn_start(turn);
+    }
+    fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
+        self.tool_starts
+            .insert(id.to_string(), std::time::Instant::now());
+        self.renderer.lock().unwrap().render_tool_call(name, input);
+    }
+    fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+        let elapsed = self
+            .tool_starts
+            .remove(id)
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
+        self.renderer
+            .lock()
+            .unwrap()
+            .render_tool_result(output, is_error, elapsed);
+    }
+    fn on_assistant_text(&mut self, text: &str) {
+        self.renderer.lock().unwrap().render_message(text);
+    }
+    fn on_context_usage(&mut self, pct: u8) {
+        self.renderer.lock().unwrap().render_context_usage(pct);
+    }
+    fn on_compact(&mut self, before: usize, after: usize) {
+        self.renderer.lock().unwrap().render_compact(before, after);
+    }
+    fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+        self.renderer
+            .lock()
+            .unwrap()
+            .render_policy_block(policy_id, reason);
+    }
+}
+
 fn summarize_tool_input(input: &str) -> String {
     if let Ok(obj) = serde_json::from_str::<serde_json::Value>(input) {
         if let Some(map) = obj.as_object() {
@@ -613,11 +680,12 @@ struct RuntimeBundle {
     emitter: StreamEmitter,
     context_gauge: Arc<AtomicU8>,
     model_for_pricing: String,
+    text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
-    let emitter = build_emitter();
+    let emitter = build_emitter(options.output_format);
 
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
@@ -962,17 +1030,44 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     .with_policy_context(policy_context)
     .with_max_iterations(config.loop_config().max_iterations);
     let context_gauge = Arc::new(AtomicU8::new(0));
-    let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
-        emitter: emitter.clone(),
-        context_gauge: context_gauge.clone(),
-    });
-    let observer: Box<dyn TurnObserver> = if options.verbose {
+
+    // Observer wiring: text mode uses TextObserver (renders to stdout),
+    // stream-json mode uses StreamObserver (emits NDJSON to stdout).
+    let text_renderer: Option<Arc<Mutex<TextRenderer>>> =
+        if options.output_format == OutputFormat::Text {
+            Some(Arc::new(Mutex::new(TextRenderer::new())))
+        } else {
+            None
+        };
+
+    let observer: Box<dyn TurnObserver> = if let Some(ref renderer) = text_renderer {
+        let text_observer: Box<dyn TurnObserver> = Box::new(TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: HashMap::new(),
+        });
+        // In text mode, StreamObserver still runs (writes to log-only emitter),
+        // and VerboseObserver is skipped (text mode IS the verbose output).
+        let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
+            emitter: emitter.clone(),
+            context_gauge: context_gauge.clone(),
+        });
         Box::new(CompositeObserver {
             a: stream_observer,
-            b: Box::new(VerboseObserver::new()),
+            b: text_observer,
         })
     } else {
-        stream_observer
+        let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
+            emitter: emitter.clone(),
+            context_gauge: context_gauge.clone(),
+        });
+        if options.verbose {
+            Box::new(CompositeObserver {
+                a: stream_observer,
+                b: Box::new(VerboseObserver::new()),
+            })
+        } else {
+            stream_observer
+        }
     };
     runtime = runtime.with_observer(observer);
 
@@ -981,16 +1076,19 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         emitter,
         context_gauge,
         model_for_pricing,
+        text_renderer,
         _mcp_runtime_guard,
     })
 }
 
 fn run_one_shot(options: OneShotOptions) -> ExitCode {
+    let output_format = options.output_format;
     let bundle = match build_runtime(CommonOptions {
         model: options.model,
         cwd: options.cwd,
         policy: options.policy,
         auth: options.auth,
+        output_format,
         verbose: options.verbose,
     }) {
         Ok(b) => b,
@@ -1001,11 +1099,18 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         emitter,
         context_gauge,
         model_for_pricing,
+        text_renderer,
         _mcp_runtime_guard,
     } = bundle;
 
     let outcome = {
-        let _heartbeat = emitter.start_heartbeat(context_gauge);
+        // Text mode: no heartbeat (TextRenderer has its own spinner).
+        // Stream-json mode: heartbeat as before.
+        let _heartbeat = if text_renderer.is_none() {
+            Some(emitter.start_heartbeat(context_gauge))
+        } else {
+            None
+        };
         runtime.run_turn(options.prompt)
     };
 
@@ -1020,6 +1125,16 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     .total_cost_usd()
             });
             let stop_reason = stop_reason_for(&summary);
+
+            // Text mode: render the turn summary to stdout via TextRenderer.
+            if let Some(ref renderer) = text_renderer {
+                renderer.lock().unwrap().render_turn_end(
+                    stop_reason,
+                    cost,
+                    summary.context_exhausted,
+                );
+            }
+            // Still emit to emitter (log-only in text mode, stdout in stream-json mode).
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
                 cost_usd: cost,
@@ -1029,7 +1144,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             // not merely that the turn logically succeeded: a consumer whose stdout hit
             // ENOSPC saw no turn_end at all, and any code describing the task would tell it
             // about a run it never received.
-            if emitter.delivery_failed() {
+            let text_failed = text_renderer
+                .as_ref()
+                .is_some_and(|r| r.lock().unwrap().delivery_failed());
+            if emitter.delivery_failed() || text_failed {
                 ExitCode::Internal
             } else {
                 exit_code_for_completed_turn(summary.ended)
@@ -1037,12 +1155,20 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         }
         Err(error) => {
             let (code, error_code) = exit_outcome_for_turn_error(&error);
-            fail(&emitter, code, error_code, &error.to_string())
+            fail_aware(
+                &emitter,
+                text_renderer.as_ref(),
+                output_format,
+                code,
+                error_code,
+                &error.to_string(),
+            )
         }
     }
 }
 
 fn run_interactive(options: CommonOptions) -> ExitCode {
+    let output_format = options.output_format;
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => return code,
@@ -1052,6 +1178,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         emitter,
         context_gauge,
         model_for_pricing,
+        text_renderer,
         _mcp_runtime_guard,
     } = bundle;
 
@@ -1065,7 +1192,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             Ok(0) => break,
             Ok(_) => {}
             Err(e) => {
-                final_code = fail(&emitter, ExitCode::Internal, "stdin", &e.to_string());
+                final_code = fail_aware(
+                    &emitter,
+                    text_renderer.as_ref(),
+                    output_format,
+                    ExitCode::Internal,
+                    "stdin",
+                    &e.to_string(),
+                );
                 break;
             }
         }
@@ -1076,7 +1210,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         };
 
         let outcome = {
-            let _heartbeat = emitter.start_heartbeat(context_gauge.clone());
+            let _heartbeat = if text_renderer.is_none() {
+                Some(emitter.start_heartbeat(context_gauge.clone()))
+            } else {
+                None
+            };
             runtime.run_turn(&prompt)
         };
 
@@ -1088,12 +1226,23 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         .estimate_cost_usd_with_pricing(p)
                         .total_cost_usd()
                 });
+                let stop_reason = stop_reason_for(&summary);
+                if let Some(ref renderer) = text_renderer {
+                    renderer.lock().unwrap().render_turn_end(
+                        stop_reason,
+                        cost,
+                        summary.context_exhausted,
+                    );
+                }
                 emitter.emit_lossy(&Event::TurnEnd {
-                    stop_reason: stop_reason_for(&summary).to_string(),
+                    stop_reason: stop_reason.to_string(),
                     cost_usd: cost,
                     context_exhausted: summary.context_exhausted,
                 });
-                if emitter.delivery_failed() {
+                let text_failed = text_renderer
+                    .as_ref()
+                    .is_some_and(|r| r.lock().unwrap().delivery_failed());
+                if emitter.delivery_failed() || text_failed {
                     final_code = ExitCode::Internal;
                     break;
                 }
@@ -1104,7 +1253,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             Err(error) => {
                 let (code, error_code) = exit_outcome_for_turn_error(&error);
-                final_code = fail(&emitter, code, error_code, &error.to_string());
+                final_code = fail_aware(
+                    &emitter,
+                    text_renderer.as_ref(),
+                    output_format,
+                    code,
+                    error_code,
+                    &error.to_string(),
+                );
                 break;
             }
         }
@@ -1180,6 +1336,37 @@ fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
     }
 }
 
+/// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
+/// in stream-json mode, emits structured error events via `StreamEmitter` (chela#226).
+fn fail_aware(
+    emitter: &StreamEmitter,
+    text_renderer: Option<&Arc<Mutex<TextRenderer>>>,
+    output_format: OutputFormat,
+    code: ExitCode,
+    error_code: &str,
+    message: &str,
+) -> ExitCode {
+    if output_format == OutputFormat::Text {
+        if let Some(renderer) = text_renderer {
+            renderer
+                .lock()
+                .unwrap()
+                .render_error(error_code, message, true);
+        } else {
+            // TextRenderer not yet built (early error) — fall back to stderr
+            eprintln!("❌ [{error_code}] {message}");
+        }
+    }
+    // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
+    let text_failed = text_renderer.is_some_and(|r| r.lock().unwrap().delivery_failed());
+    let base = fail(emitter, code, error_code, message);
+    if emitter.delivery_failed() || text_failed {
+        ExitCode::Internal
+    } else {
+        base
+    }
+}
+
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
 ///
 /// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
@@ -1225,23 +1412,28 @@ fn today() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Stdout, optionally teed to a JSONL log file (`CHELA_EVENT_LOG=1`, chela#181).
-fn build_emitter() -> StreamEmitter {
+/// Stdout (or log-only for text mode), optionally teed to a JSONL log file
+/// (`CHELA_EVENT_LOG=1`, chela#181). In text mode, the emitter writes to `/dev/null`
+/// for stdout — TextRenderer owns the real stdout (chela#226).
+fn build_emitter(format: OutputFormat) -> StreamEmitter {
     let now = chela_transport::unix_now();
     let path = chela_kernel::event_log_path_if_enabled(now).unwrap_or_else(|error| {
         eprintln!("chela: bad CHELA_EVENT_LOG path ({error}); stdout only");
         None
     });
-    StreamEmitter::stdout_or_logged(path.as_deref())
+    match format {
+        OutputFormat::Text => StreamEmitter::log_only(path.as_deref()),
+        OutputFormat::StreamJson => StreamEmitter::stdout_or_logged(path.as_deref()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        build_emitter, build_policy_context, classify_line, exit_code_for_completed_turn,
+        build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_policy_choice, stop_reason_for, today, Cli, CommonOptions, LineAction,
-        OneShotOptions, PolicyChoice, TurnEnd,
+        resolve_format, resolve_policy_choice, stop_reason_for, today, Cli, CommonOptions,
+        LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
@@ -1538,6 +1730,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1562,6 +1755,7 @@ mod tests {
                 cwd: Some("/tmp/work".to_string()),
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1578,6 +1772,7 @@ mod tests {
                 cwd: None,
                 policy: Some(PolicyChoice::AllowAll),
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1591,6 +1786,7 @@ mod tests {
                 cwd: None,
                 policy: Some(PolicyChoice::Headless),
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1767,11 +1963,17 @@ mod tests {
     }
 
     #[test]
-    fn stream_json_is_the_only_accepted_output_format() {
+    fn accepts_stream_json_and_text_rejects_others() {
+        // stream-json is accepted
+        assert!(Cli::parse(&args(&["-p", "x", "--output-format", "stream-json"])).is_ok());
+        // text is accepted
+        assert!(Cli::parse(&args(&["-p", "x", "--output-format", "text"])).is_ok());
+        // unknown formats are rejected
         let error = Cli::parse(&args(&["-p", "x", "--output-format", "json"]))
             .expect_err("json must be rejected");
         assert!(error.contains("stream-json"), "{error}");
-        // Omitting it is fine — stream-json is the default.
+        assert!(error.contains("text"), "{error}");
+        // Omitting is fine — auto-detected from TTY.
         assert!(Cli::parse(&args(&["-p", "x"])).is_ok());
     }
 
@@ -1829,6 +2031,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1844,6 +2047,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1872,6 +2076,7 @@ mod tests {
                 cwd: Some("/tmp/work".to_string()),
                 policy: Some(PolicyChoice::Headless),
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: false,
             })
         );
@@ -1941,6 +2146,7 @@ mod tests {
 
     #[test]
     fn build_emitter_only_creates_a_log_file_when_chela_event_log_is_1() {
+        use super::build_emitter;
         // AC1 + AC4 together: unset must cost zero file I/O, `=1` must produce exactly one
         // JSONL file named with the session.
         let _guard = test_env_lock();
@@ -1951,14 +2157,14 @@ mod tests {
         let _session_env = EnvVarGuard::set_str("CHELA_SESSION_NAME", "build-emitter-test");
         std::env::remove_var("CHELA_EVENT_LOG");
 
-        let _disabled = build_emitter();
+        let _disabled = build_emitter(OutputFormat::StreamJson);
         assert!(
             !home.join("logs").exists(),
             "CHELA_EVENT_LOG unset must not create ~/.chela/logs"
         );
 
         let _log_env = EnvVarGuard::set_str("CHELA_EVENT_LOG", "1");
-        let _enabled = build_emitter();
+        let _enabled = build_emitter(OutputFormat::StreamJson);
         let entries: Vec<_> = std::fs::read_dir(home.join("logs"))
             .expect("read logs dir")
             .filter_map(std::result::Result::ok)
@@ -1991,6 +2197,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: true,
             })
         );
@@ -2011,6 +2218,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: true,
             })
         );
@@ -2029,6 +2237,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: true,
             })
         );
@@ -2070,6 +2279,7 @@ mod tests {
                 cwd: None,
                 policy: None,
                 auth: None,
+                output_format: OutputFormat::StreamJson,
                 verbose: true,
             })
         );
@@ -2145,5 +2355,56 @@ mod tests {
             result.chars().count() <= 10,
             "should respect budget: {result}"
         );
+    }
+
+    // --- chela#226: --output-format text + resolve_format tests ---
+
+    #[test]
+    fn resolve_format_text_explicit() {
+        assert_eq!(resolve_format(Some("text"), true), Ok(OutputFormat::Text));
+        assert_eq!(resolve_format(Some("text"), false), Ok(OutputFormat::Text));
+    }
+
+    #[test]
+    fn resolve_format_json_explicit() {
+        assert_eq!(
+            resolve_format(Some("stream-json"), true),
+            Ok(OutputFormat::StreamJson)
+        );
+        assert_eq!(
+            resolve_format(Some("stream-json"), false),
+            Ok(OutputFormat::StreamJson)
+        );
+    }
+
+    #[test]
+    fn resolve_format_auto_tty() {
+        assert_eq!(resolve_format(None, true), Ok(OutputFormat::Text));
+    }
+
+    #[test]
+    fn resolve_format_auto_pipe() {
+        assert_eq!(resolve_format(None, false), Ok(OutputFormat::StreamJson));
+    }
+
+    #[test]
+    fn resolve_format_invalid() {
+        let result = resolve_format(Some("xml"), true);
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("stream-json"), "{error}");
+        assert!(error.contains("text"), "{error}");
+    }
+
+    #[test]
+    fn cli_parses_output_format_text() {
+        let parsed = Cli::parse(&args(&["-p", "hello", "--output-format", "text"])).expect("parse");
+        assert!(matches!(
+            parsed,
+            Cli::OneShot(OneShotOptions {
+                output_format: OutputFormat::Text,
+                ..
+            })
+        ));
     }
 }

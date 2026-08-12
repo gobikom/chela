@@ -27,3 +27,19 @@ A session opened in this repo is the **chela-dev executor** (L1):
 crates/chela-{kernel,tools,providers,context,policy,transport,rpc} + chela bin.
 bench/ = benchmark harness (not LOC-counted). vendor/MANIFEST.md + PATCHES.md =
 vendored-code governance (read before touching any vendored file).
+
+<!-- PRP-FRAMEWORK:BEGIN v2.13.0 (managed by prp-framework — do not edit manually) -->
+## PRP Workflow
+
+| Action | Command | Description |
+|--------|---------|-------------|
+| Plan | `/prp-core:prp-plan` | Create implementation plan |
+| Implement | `/prp-core:prp-implement` | Execute plan with validation |
+| Review | `/prp-core:prp-review-agents` | Multi-agent PR review |
+| Commit | `/prp-core:prp-commit` | Smart commit with context |
+| PR | `/prp-core:prp-pr` | Create PR from branch |
+| Cleanup | `/prp-core:prp-cleanup` | Post-merge branch cleanup |
+| Full workflow | `/prp-core:prp-run-all` | Plan → Implement → PR → Review |
+
+Artifacts: `.prp-output/` | All commands: `/prp-core:prp-*`, `/prp-mkt:prp-*`, `/prp-bot:prp-*`
+<!-- PRP-FRAMEWORK:END -->
