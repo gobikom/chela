@@ -212,9 +212,10 @@ pub async fn stream(
         .arg("--input-format")
         .arg("stream-json")
         .arg("--verbose")
-        // --safe-mode: disables settings-file hooks (SessionStart/PreToolUse),
-        // MCP servers, custom agents, and CLAUDE.md loading.
-        .arg("--safe-mode")
+        // --bare: disables hooks, LSP, plugins but keeps skills/slash-commands
+        // available. Replaces --safe-mode which disabled ALL customizations
+        // including skills (#231).
+        .arg("--bare")
         // bypassPermissions: let the subprocess execute tools without prompting.
         // Tools are enabled so claude can read/edit/bash autonomously — chela
         // delegates both LLM inference AND tool execution to the subprocess in
@@ -648,7 +649,7 @@ impl AgentSession {
             .arg("--input-format")
             .arg("stream-json")
             .arg("--verbose")
-            .arg("--safe-mode")
+            .arg("--bare")
             .arg("--permission-mode")
             .arg("bypassPermissions")
             .arg("--strict-mcp-config")
