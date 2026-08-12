@@ -29,8 +29,8 @@ use chela_context::{
     ToolResultCache,
 };
 use chela_kernel::{
-    ApiClient, ApiRequest, AssistantEvent, LoopConfig, PermissionMode, RuntimeError, SkillRegistry,
-    StreamOutcome, TokenUsage, ToolError, ToolExecutor,
+    ApiClient, ApiRequest, AssistantEvent, BridgeToolHandler, LoopConfig, PermissionMode,
+    RuntimeError, SkillRegistry, StreamOutcome, TokenUsage, ToolError, ToolExecutor,
 };
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
@@ -550,7 +550,7 @@ impl ToolExecutor for ChelaToolExecutor {
             if let (Some(registry), Some(rt)) = (&mut self.mcp_registry, self.runtime.as_ref()) {
                 // `block_in_place` allows a nested `block_on` when this executor
                 // is called from within an async context (e.g. the MCP bridge
-                // path in `stream_with_bridge`). Without it, a direct
+                // path in `AgentSession::send_turn`). Without it, a direct
                 // `rt.block_on()` panics with "Cannot start a runtime from
                 // within a runtime". The direct-API path (non-bridge) calls
                 // `execute` from sync code where this is a no-op.
@@ -845,6 +845,7 @@ pub struct AnthropicRuntimeClient {
     allowed_tools: BTreeSet<String>,
     extra_tools: Vec<chela_rpc::McpToolDef>,
     bridge: Option<PolicyAwareBridge>,
+    session: Option<chela_providers::agent_sdk::AgentSession>,
 }
 
 impl AnthropicRuntimeClient {
@@ -891,6 +892,7 @@ impl AnthropicRuntimeClient {
             allowed_tools,
             extra_tools: Vec::new(),
             bridge: None,
+            session: None,
         })
     }
 
@@ -926,21 +928,54 @@ impl ApiClient for AnthropicRuntimeClient {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             let system =
                 (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
-            if let Some(bridge) = &mut self.bridge {
-                return self
-                    .runtime
-                    .block_on(chela_providers::agent_sdk::stream_with_bridge(
+
+            let mut bridge = match self.bridge.take() {
+                Some(b) => b,
+                None => {
+                    return self.runtime.block_on(chela_providers::agent_sdk::stream(
                         &self.model,
                         system.as_deref(),
                         &request.messages,
-                        bridge,
                     ));
+                }
+            };
+
+            let mut session = self.session.take();
+            let needs_spawn = session.as_mut().is_none_or(|s| !s.is_alive());
+
+            if needs_spawn {
+                if session.is_some() {
+                    eprintln!("chela: agent subprocess died — respawning (context may be lost)");
+                }
+                let bridge_tools = bridge.list_tools();
+                match self
+                    .runtime
+                    .block_on(chela_providers::agent_sdk::AgentSession::spawn(
+                        &self.model,
+                        system.as_deref(),
+                        &bridge_tools,
+                    )) {
+                    Ok(s) => {
+                        session = Some(s);
+                    }
+                    Err(e) => {
+                        self.bridge = Some(bridge);
+                        return Err(e);
+                    }
+                }
             }
-            return self.runtime.block_on(chela_providers::agent_sdk::stream(
-                &self.model,
-                system.as_deref(),
-                &request.messages,
-            ));
+
+            let s = session.as_mut().unwrap();
+            let result = self.runtime.block_on(s.send_turn(&request, &mut bridge));
+
+            self.bridge = Some(bridge);
+            if result.is_err() {
+                self.session = None;
+            } else {
+                self.session = session;
+            }
+
+            return result;
         }
 
         let mut tools: Vec<ToolDefinition> =

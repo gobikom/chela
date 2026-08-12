@@ -606,580 +606,674 @@ pub async fn stream(
     })
 }
 
-/// Like [`stream`] but with an MCP bridge: the subprocess gets `--mcp-config`
-/// pointing at chela as an SDK-type MCP server, and tool calls from the
-/// subprocess are dispatched through `bridge` (which runs policy + executor).
+/// Persistent Claude subprocess session that survives across conversation turns.
 ///
-/// Stdin stays open after the user message so the subprocess can send
-/// `control_request` events and receive `control_response` back.
-pub async fn stream_with_bridge(
-    model: &str,
-    system_prompt: Option<&str>,
-    messages: &[ConversationMessage],
-    bridge: &mut dyn chela_kernel::BridgeToolHandler,
-) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
-    let user_text = messages
-        .last()
-        .map(|msg| {
-            msg.blocks
-                .iter()
-                .filter_map(|b| {
-                    if let ContentBlock::Text { text } = b {
-                        Some(text.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+/// In interactive mode, spawning a fresh subprocess per turn costs 30-60s of init
+/// overhead (CLAUDE.md load, MCP handshake, system prompt processing). `AgentSession`
+/// holds the child process alive: init happens once on `spawn()`, and subsequent
+/// `send_turn()` calls write a new user message on the existing stdin.
+pub struct AgentSession {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<tokio::process::ChildStdout>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_had_auth: Arc<AtomicBool>,
+    session_id: String,
+    initialized: bool,
+}
 
-    if user_text.is_empty() {
-        return Err(RuntimeError::new(
-            "agent_sdk: no text content in last message — cannot send empty user turn to claude",
-        ));
-    }
+impl AgentSession {
+    /// Spawn a new Claude subprocess with MCP bridge config.
+    ///
+    /// Keeps `kill_on_drop(true)`: the child lives across turns because `AgentSession`
+    /// lives, and is auto-killed when the session is dropped.
+    pub async fn spawn(
+        model: &str,
+        system_prompt: Option<&str>,
+        bridge_tools: &[chela_kernel::BridgeTool],
+    ) -> Result<Self, RuntimeError> {
+        let claude_bin = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
+        let stripped_model = model
+            .strip_prefix(crate::AGENT_MODEL_PREFIX)
+            .unwrap_or(model);
 
-    let claude_bin = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
-    let stripped_model = model
-        .strip_prefix(crate::AGENT_MODEL_PREFIX)
-        .unwrap_or(model);
+        let allowed_tools: Vec<String> = bridge_tools
+            .iter()
+            .map(|t| format!("mcp__chela__{}", t.bridge_name))
+            .collect();
 
-    let bridge_tools = bridge.list_tools();
-    let allowed_tools: Vec<String> = bridge_tools
-        .iter()
-        .map(|t| format!("mcp__chela__{}", t.bridge_name))
-        .collect();
+        let mut cmd = Command::new(&claude_bin);
+        cmd.arg("--output-format")
+            .arg("stream-json")
+            .arg("--input-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--safe-mode")
+            .arg("--permission-mode")
+            .arg("bypassPermissions")
+            .arg("--strict-mcp-config")
+            .arg("--mcp-config")
+            .arg(json!({"mcpServers": {"chela": {"type": "sdk", "name": "chela"}}}).to_string());
 
-    let mut cmd = Command::new(&claude_bin);
-    cmd.arg("--output-format")
-        .arg("stream-json")
-        .arg("--input-format")
-        .arg("stream-json")
-        .arg("--verbose")
-        .arg("--safe-mode")
-        .arg("--permission-mode")
-        .arg("bypassPermissions")
-        .arg("--strict-mcp-config")
-        .arg("--mcp-config")
-        .arg(json!({"mcpServers": {"chela": {"type": "sdk", "name": "chela"}}}).to_string());
-
-    if !allowed_tools.is_empty() {
-        cmd.arg("--allowedTools").arg(allowed_tools.join(","));
-    }
-
-    if let Some(sys) = system_prompt {
-        if !sys.is_empty() {
-            cmd.arg("--system-prompt").arg(sys);
+        if !allowed_tools.is_empty() {
+            cmd.arg("--allowedTools").arg(allowed_tools.join(","));
         }
-    }
 
-    if !stripped_model.is_empty() {
-        cmd.arg("--model").arg(stripped_model);
-    }
+        if let Some(sys) = system_prompt {
+            if !sys.is_empty() {
+                cmd.arg("--system-prompt").arg(sys);
+            }
+        }
 
-    cmd.env_remove("CLAUDECODE");
-    for key in credential_env_keys_to_scrub() {
-        cmd.env_remove(key);
-    }
-    cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-llm-provider");
+        if !stripped_model.is_empty() {
+            cmd.arg("--model").arg(stripped_model);
+        }
 
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        cmd.env_remove("CLAUDECODE");
+        for key in credential_env_keys_to_scrub() {
+            cmd.env_remove(key);
+        }
+        cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-llm-provider");
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| RuntimeError::new("agent_sdk: no stdin handle"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| RuntimeError::new("agent_sdk: no stdout handle"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
 
-    let stderr_had_auth = Arc::new(AtomicBool::new(false));
-    let mut stderr_task = if let Some(stderr) = child.stderr.take() {
-        let flag = Arc::clone(&stderr_had_auth);
-        Some(tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            loop {
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if is_auth_signal(&line) {
-                            flag.store(true, Ordering::Release);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RuntimeError::new("agent_sdk: no stdin handle"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::new("agent_sdk: no stdout handle"))?;
+
+        let stderr_had_auth = Arc::new(AtomicBool::new(false));
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let flag = Arc::clone(&stderr_had_auth);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if is_auth_signal(&line) {
+                                flag.store(true, Ordering::Release);
+                            }
+                            eprint!("[claude] {}", sanitize_diag(&line));
+                            line.clear();
                         }
-                        eprint!("[claude] {}", sanitize_diag(&line));
-                        line.clear();
-                    }
-                    Err(e) => {
-                        eprintln!("[agent_sdk] stderr drain error: {e}");
-                        break;
+                        Err(e) => {
+                            eprintln!("[agent_sdk] stderr drain error: {e}");
+                            break;
+                        }
                     }
                 }
-            }
-        }))
-    } else {
-        None
-    };
+            })
+        });
 
-    let mut reader = BufReader::new(stdout);
-    let mut line_buf = String::new();
+        Ok(Self {
+            child,
+            stdin,
+            reader: BufReader::new(stdout),
+            stderr_task,
+            stderr_had_auth,
+            session_id: String::new(),
+            initialized: false,
+        })
+    }
 
-    // Phase 1: initialize
-    let init_req = json!({
-        "type": "control_request",
-        "request_id": "req_init",
-        "request": { "subtype": "initialize", "hooks": null }
-    });
-    stdin
-        .write_all(init_req.to_string().as_bytes())
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize: {e}")))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize newline: {e}")))?;
+    /// Send a user turn and stream the response, handling MCP bridge calls.
+    ///
+    /// On the first call, performs the stream-json protocol init handshake.
+    /// Subsequent calls skip init and send the user message with the stored
+    /// `session_id` so the subprocess preserves conversation context.
+    pub async fn send_turn(
+        &mut self,
+        request: &chela_kernel::ApiRequest,
+        bridge: &mut dyn chela_kernel::BridgeToolHandler,
+    ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+        let user_text = request
+            .messages
+            .last()
+            .map(|msg| {
+                msg.blocks
+                    .iter()
+                    .filter_map(|b| {
+                        if let ContentBlock::Text { text } = b {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
 
-    // Phase 2: wait for control_response
-    loop {
-        line_buf.clear();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            reader.read_line(&mut line_buf),
-        )
-        .await
-        .map_err(|_| RuntimeError::new("agent_sdk: timed out waiting for initialize response"))?
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
-
-        if n == 0 {
-            let _ = child.wait().await;
-            if let Some(task) = stderr_task.take() {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
-            }
-            let msg = "agent_sdk: claude exited before initialize response";
-            return Err(if stderr_had_auth.load(Ordering::Acquire) {
-                RuntimeError::auth(msg.to_string())
-            } else {
-                RuntimeError::new(msg)
-            });
+        if user_text.is_empty() {
+            return Err(RuntimeError::new(
+                "agent_sdk: no text content in last message — cannot send empty user turn to claude",
+            ));
         }
-        let trimmed = line_buf.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            eprintln!(
-                "[agent_sdk] skipping non-JSON line during initialize: {}",
-                sanitize_diag(trimmed)
-            );
-            continue;
-        };
-        if v.get("type").and_then(Value::as_str) == Some("control_response") {
-            let success = v.get("success").and_then(Value::as_bool).unwrap_or(true);
-            if !success {
-                let err_msg = v
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("initialization failed");
-                let full_msg = format!("agent_sdk: claude initialize failed: {err_msg}");
-                return Err(if is_auth_signal(err_msg) {
-                    RuntimeError::auth(full_msg)
-                } else {
-                    RuntimeError::new(full_msg)
-                });
+
+        self.send_turn_text(&user_text, bridge).await
+    }
+
+    /// Check whether the subprocess is still running.
+    pub fn is_alive(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(e) => {
+                eprintln!("[agent_sdk] warning: try_wait failed: {e}");
+                false
             }
-            break;
         }
     }
 
-    // Phase 3: send user message — do NOT drop stdin (bridge needs it)
-    let user_msg = json!({
-        "type": "user",
-        "session_id": "",
-        "message": { "role": "user", "content": user_text },
-        "parent_tool_use_id": null,
-    });
-    stdin
-        .write_all(user_msg.to_string().as_bytes())
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write user message: {e}")))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
+    /// Core turn handler: init handshake (if needed), send user text, stream response.
+    async fn send_turn_text(
+        &mut self,
+        user_text: &str,
+        bridge: &mut dyn chela_kernel::BridgeToolHandler,
+    ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+        let mut line_buf = String::new();
 
-    // Phase 4: stream stdout — handle control_request for MCP tool calls
-    let mut events: Vec<AssistantEvent> = Vec::new();
-    let mut latest_turn_usage: Option<TokenUsage> = None;
-    let mut saw_result = false;
-    loop {
-        line_buf.clear();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            reader.read_line(&mut line_buf),
-        )
-        .await
-        .map_err(|_| RuntimeError::new("agent_sdk: stream timeout (300s)"))?
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: read stdout: {e}")))?;
-
-        if n == 0 {
-            let status = child
-                .wait()
+        if !self.initialized {
+            let init_req = json!({
+                "type": "control_request",
+                "request_id": "req_init",
+                "request": { "subtype": "initialize", "hooks": null }
+            });
+            self.stdin
+                .write_all(init_req.to_string().as_bytes())
                 .await
-                .map_err(|e| RuntimeError::new(format!("agent_sdk: wait after EOF: {e}")))?;
-            if let Some(task) = stderr_task.take() {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
-            }
-            if !status.success() {
-                let msg = format!(
-                    "agent_sdk: claude subprocess exited with {} before emitting result event",
-                    status
-                );
-                return Err(if stderr_had_auth.load(Ordering::Acquire) {
-                    RuntimeError::auth(msg)
-                } else {
-                    RuntimeError::new(msg)
-                });
-            }
-            break;
-        }
-        let trimmed = line_buf.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            eprintln!(
-                "[agent_sdk] skipping non-JSON line from claude: {}",
-                sanitize_diag(trimmed)
-            );
-            continue;
-        };
+                .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize: {e}")))?;
+            self.stdin.write_all(b"\n").await.map_err(|e| {
+                RuntimeError::new(format!("agent_sdk: write initialize newline: {e}"))
+            })?;
 
-        match v.get("type").and_then(Value::as_str).unwrap_or("") {
-            "assistant" => {
-                if let Some(parsed) = v.pointer("/message/usage").and_then(usage_from_json) {
-                    if occupancy_of(parsed) > 0 {
-                        latest_turn_usage = Some(parsed);
-                    } else if latest_turn_usage.is_some() {
-                        eprintln!(
-                            "[agent_sdk] warning: an assistant event reported zero input-side \
-                             usage — keeping the previous occupancy reading"
-                        );
-                    } else {
-                        eprintln!(
-                            "[agent_sdk] warning: the first assistant event reported zero \
-                             input-side usage — occupancy will read 0% until a later turn \
-                             reports one"
-                        );
-                        latest_turn_usage = Some(parsed);
+            loop {
+                line_buf.clear();
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    self.reader.read_line(&mut line_buf),
+                )
+                .await
+                .map_err(|_| {
+                    RuntimeError::new("agent_sdk: timed out waiting for initialize response")
+                })?
+                .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
+
+                if n == 0 {
+                    let _ = self.child.wait().await;
+                    if let Some(task) = self.stderr_task.take() {
+                        match tokio::time::timeout(std::time::Duration::from_millis(500), task)
+                            .await
+                        {
+                            Ok(Err(e)) => {
+                                eprintln!("[agent_sdk] warning: stderr drain task panicked: {e}")
+                            }
+                            Err(_) => eprintln!(
+                                "[agent_sdk] warning: stderr drain did not finish within 500ms"
+                            ),
+                            Ok(Ok(())) => {}
+                        }
                     }
+                    let msg = "agent_sdk: claude exited before initialize response";
+                    return Err(if self.stderr_had_auth.load(Ordering::Acquire) {
+                        RuntimeError::auth(msg.to_string())
+                    } else {
+                        RuntimeError::new(msg)
+                    });
                 }
-                let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
+                let trimmed = line_buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                     eprintln!(
-                        "[agent_sdk] warning: assistant event has no readable \
-                         content array — skipping"
+                        "[agent_sdk] skipping non-JSON line during initialize: {}",
+                        sanitize_diag(trimmed)
                     );
                     continue;
                 };
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    events.push(AssistantEvent::TextDelta(text.to_string()));
-                                }
-                            }
-                        }
-                        Some("tool_use") => {
-                            if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                let input = block
-                                    .get("input")
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_default();
-                                events.push(AssistantEvent::SubprocessToolCall {
-                                    name: name.to_string(),
-                                    input,
-                                });
-                            }
-                        }
-                        _ => {}
+                if v.get("type").and_then(Value::as_str) == Some("control_response") {
+                    let success = v.get("success").and_then(Value::as_bool).unwrap_or(true);
+                    if !success {
+                        let err_msg = v
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("initialization failed");
+                        let full_msg = format!("agent_sdk: claude initialize failed: {err_msg}");
+                        return Err(if is_auth_signal(err_msg) {
+                            RuntimeError::auth(full_msg)
+                        } else {
+                            RuntimeError::new(full_msg)
+                        });
                     }
+                    break;
                 }
             }
-            "control_request" => {
-                let request_id = v
-                    .get("request_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let subtype = v
-                    .pointer("/request/subtype")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
 
-                if subtype == "mcp_message" {
-                    // Claude Code sends MCP JSON-RPC messages via
-                    // control_request { request.subtype: "mcp_message",
-                    //   request.server_name: "chela", request.message: {...} }
-                    let mcp_msg = v
-                        .pointer("/request/message")
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let method = mcp_msg.get("method").and_then(Value::as_str).unwrap_or("");
-                    let mcp_id = mcp_msg.get("id").cloned().unwrap_or(Value::Null);
+            self.initialized = true;
+        }
 
-                    let mcp_response = match method {
-                        "initialize" => {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": mcp_id,
-                                "result": {
-                                    "protocolVersion": "2024-11-05",
-                                    "capabilities": { "tools": {} },
-                                    "serverInfo": {
-                                        "name": "chela",
-                                        "version": env!("CARGO_PKG_VERSION"),
-                                    },
-                                },
-                            })
-                        }
-                        "notifications/initialized" => {
-                            json!({ "jsonrpc": "2.0", "id": mcp_id, "result": {} })
-                        }
-                        "tools/list" => {
-                            let tools = bridge.list_tools();
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": mcp_id,
-                                "result": {
-                                    "tools": tools.iter().map(|t| json!({
-                                        "name": t.bridge_name,
-                                        "description": t.description,
-                                        "inputSchema": t.input_schema,
-                                    })).collect::<Vec<_>>()
-                                }
-                            })
-                        }
-                        "tools/call" => {
-                            let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
-                            let tool_name =
-                                params.get("name").and_then(Value::as_str).unwrap_or("");
-                            let arguments = params
-                                .get("arguments")
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "{}".to_string());
+        let user_msg = json!({
+            "type": "user",
+            "session_id": self.session_id,
+            "message": { "role": "user", "content": user_text },
+            "parent_tool_use_id": null,
+        });
+        self.stdin
+            .write_all(user_msg.to_string().as_bytes())
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: write user message: {e}")))?;
+        self.stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
 
-                            match bridge.call_tool(tool_name, &arguments) {
-                                chela_kernel::BridgeCallResult::Ok(output) => {
-                                    json!({
-                                        "jsonrpc": "2.0",
-                                        "id": mcp_id,
-                                        "result": {
-                                            "content": [{"type": "text", "text": output}],
-                                            "isError": false,
-                                        }
-                                    })
-                                }
-                                chela_kernel::BridgeCallResult::ToolError(msg) => {
-                                    json!({
-                                        "jsonrpc": "2.0",
-                                        "id": mcp_id,
-                                        "result": {
-                                            "content": [{"type": "text", "text": msg}],
-                                            "isError": true,
-                                        }
-                                    })
-                                }
-                                chela_kernel::BridgeCallResult::PolicyDenied {
-                                    policy_id,
-                                    reason,
-                                } => {
-                                    events.push(AssistantEvent::SubprocessPolicyBlock {
-                                        policy_id,
-                                        reason: reason.clone(),
-                                    });
-                                    json!({
-                                        "jsonrpc": "2.0",
-                                        "id": mcp_id,
-                                        "result": {
-                                            "content": [{"type": "text", "text": reason}],
-                                            "isError": true,
-                                        }
-                                    })
-                                }
-                                chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
-                                    policy_id,
-                                    reason,
-                                } => {
-                                    events.push(AssistantEvent::SubprocessPolicyBlock {
-                                        policy_id: policy_id.clone(),
-                                        reason: reason.clone(),
-                                    });
-                                    let deny_resp = json!({
-                                        "jsonrpc": "2.0",
-                                        "id": mcp_id,
-                                        "result": {
-                                            "content": [{"type": "text", "text": reason}],
-                                            "isError": true,
-                                        }
-                                    });
-                                    let response = json!({
-                                        "type": "control_response",
-                                        "response": {
-                                            "request_id": request_id,
-                                            "subtype": "success",
-                                            "response": { "mcp_response": deny_resp }
-                                        }
-                                    });
-                                    let _ = stdin.write_all(response.to_string().as_bytes()).await;
-                                    let _ = stdin.write_all(b"\n").await;
-                                    drop(stdin);
-                                    return Err(RuntimeError::policy_blocked(&policy_id, &reason));
-                                }
-                            }
-                        }
-                        _ => {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": mcp_id,
-                                "error": {
-                                    "code": -32601,
-                                    "message": format!("unsupported method '{method}'"),
-                                }
-                            })
-                        }
-                    };
+        let mut events: Vec<AssistantEvent> = Vec::new();
+        let mut latest_turn_usage: Option<TokenUsage> = None;
+        let mut saw_result = false;
+        loop {
+            line_buf.clear();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                self.reader.read_line(&mut line_buf),
+            )
+            .await
+            .map_err(|_| RuntimeError::new("agent_sdk: stream timeout (300s)"))?
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: read stdout: {e}")))?;
 
-                    let response = json!({
-                        "type": "control_response",
-                        "response": {
-                            "request_id": request_id,
-                            "subtype": "success",
-                            "response": { "mcp_response": mcp_response }
+            if n == 0 {
+                let status =
+                    self.child.wait().await.map_err(|e| {
+                        RuntimeError::new(format!("agent_sdk: wait after EOF: {e}"))
+                    })?;
+                if let Some(task) = self.stderr_task.take() {
+                    match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
+                        Ok(Err(e)) => {
+                            eprintln!("[agent_sdk] warning: stderr drain task panicked: {e}")
                         }
-                    });
-                    if let Err(e) = stdin.write_all(response.to_string().as_bytes()).await {
-                        return Err(RuntimeError::new(format!(
-                            "agent_sdk: failed to write control_response: {e}"
-                        )));
+                        Err(_) => eprintln!(
+                            "[agent_sdk] warning: stderr drain did not finish within 500ms"
+                        ),
+                        Ok(Ok(())) => {}
                     }
-                    if let Err(e) = stdin.write_all(b"\n").await {
-                        return Err(RuntimeError::new(format!(
-                            "agent_sdk: failed to write control_response newline: {e}"
-                        )));
-                    }
-                } else {
-                    eprintln!(
-                        "[agent_sdk] unsupported control_request subtype: {subtype} — sending error"
-                    );
-                    let error_response = json!({
-                        "type": "control_response",
-                        "response": {
-                            "subtype": "error",
-                            "request_id": request_id,
-                            "error": {
-                                "code": -32601,
-                                "message": format!("unsupported control_request subtype: {subtype}")
-                            }
-                        }
-                    });
-                    let _ = stdin.write_all(error_response.to_string().as_bytes()).await;
-                    let _ = stdin.write_all(b"\n").await;
                 }
-            }
-            "result" => {
-                let result_cumulative = v.pointer("/usage").and_then(usage_from_json);
-                let last_turn = latest_turn_usage.take();
-
-                if let Some(turn) = last_turn {
-                    events.push(AssistantEvent::Usage(turn));
-                    if let Some(cum) = result_cumulative {
-                        let tail = TokenUsage {
-                            input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
-                            output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
-                            cache_creation_input_tokens: cum
-                                .cache_creation_input_tokens
-                                .saturating_sub(turn.cache_creation_input_tokens),
-                            cache_read_input_tokens: cum
-                                .cache_read_input_tokens
-                                .saturating_sub(turn.cache_read_input_tokens),
-                        };
-                        if tail.total_tokens() > 0 {
-                            events.push(AssistantEvent::CostTail(tail));
-                        }
-                    }
-                } else if let Some(cum) = result_cumulative {
-                    eprintln!(
-                        "[agent_sdk] warning: no assistant event carried usage — falling \
-                         back to the run's CUMULATIVE total as occupancy, which over-reads"
+                if !status.success() {
+                    let msg = format!(
+                        "agent_sdk: claude subprocess exited with {} before emitting result event",
+                        status
                     );
-                    events.push(AssistantEvent::Usage(cum));
-                } else {
-                    eprintln!(
-                        "[agent_sdk] warning: result event carried no readable usage — \
-                         context occupancy not updated for this turn"
-                    );
+                    return Err(if self.stderr_had_auth.load(Ordering::Acquire) {
+                        RuntimeError::auth(msg)
+                    } else {
+                        RuntimeError::new(msg)
+                    });
                 }
-                events.push(AssistantEvent::MessageStop);
-                saw_result = true;
                 break;
             }
-            "error" => {
-                let error_obj = v.get("error");
-                let error_type = error_obj
-                    .and_then(|e| e.get("type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let msg = error_obj
-                    .map(|e| {
-                        e.get("message")
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                            .unwrap_or_else(|| e.to_string())
-                    })
-                    .unwrap_or_else(|| "unknown error from claude subprocess".to_string());
-                let full_msg = format!("agent_sdk: {msg}");
-                return Err(if is_auth_signal(error_type) || is_auth_signal(&msg) {
-                    RuntimeError::auth(full_msg)
-                } else {
-                    RuntimeError::new(full_msg)
-                });
+            let trimmed = line_buf.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            _ => {}
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                eprintln!(
+                    "[agent_sdk] skipping non-JSON line from claude: {}",
+                    sanitize_diag(trimmed)
+                );
+                continue;
+            };
+
+            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                "assistant" => {
+                    if let Some(parsed) = v.pointer("/message/usage").and_then(usage_from_json) {
+                        if occupancy_of(parsed) > 0 {
+                            latest_turn_usage = Some(parsed);
+                        } else if latest_turn_usage.is_some() {
+                            eprintln!(
+                                "[agent_sdk] warning: an assistant event reported zero input-side \
+                                 usage — keeping the previous occupancy reading"
+                            );
+                        } else {
+                            eprintln!(
+                                "[agent_sdk] warning: the first assistant event reported zero \
+                                 input-side usage — occupancy will read 0% until a later turn \
+                                 reports one"
+                            );
+                            latest_turn_usage = Some(parsed);
+                        }
+                    }
+                    let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array)
+                    else {
+                        eprintln!(
+                            "[agent_sdk] warning: assistant event has no readable \
+                             content array — skipping"
+                        );
+                        continue;
+                    };
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                    if !text.is_empty() {
+                                        events.push(AssistantEvent::TextDelta(text.to_string()));
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                    let input = block
+                                        .get("input")
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_default();
+                                    events.push(AssistantEvent::SubprocessToolCall {
+                                        name: name.to_string(),
+                                        input,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "control_request" => {
+                    let request_id = v
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let subtype = v
+                        .pointer("/request/subtype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+
+                    if subtype == "mcp_message" {
+                        let mcp_msg = v
+                            .pointer("/request/message")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let method = mcp_msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let mcp_id = mcp_msg.get("id").cloned().unwrap_or(Value::Null);
+
+                        let mcp_response = match method {
+                            "initialize" => {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": mcp_id,
+                                    "result": {
+                                        "protocolVersion": "2024-11-05",
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": {
+                                            "name": "chela",
+                                            "version": env!("CARGO_PKG_VERSION"),
+                                        },
+                                    },
+                                })
+                            }
+                            "notifications/initialized" => {
+                                json!({ "jsonrpc": "2.0", "id": mcp_id, "result": {} })
+                            }
+                            "tools/list" => {
+                                let tools = bridge.list_tools();
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": mcp_id,
+                                    "result": {
+                                        "tools": tools.iter().map(|t| json!({
+                                            "name": t.bridge_name,
+                                            "description": t.description,
+                                            "inputSchema": t.input_schema,
+                                        })).collect::<Vec<_>>()
+                                    }
+                                })
+                            }
+                            "tools/call" => {
+                                let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
+                                let tool_name =
+                                    params.get("name").and_then(Value::as_str).unwrap_or("");
+                                let arguments = params
+                                    .get("arguments")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "{}".to_string());
+
+                                match bridge.call_tool(tool_name, &arguments) {
+                                    chela_kernel::BridgeCallResult::Ok(output) => {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": mcp_id,
+                                            "result": {
+                                                "content": [{"type": "text", "text": output}],
+                                                "isError": false,
+                                            }
+                                        })
+                                    }
+                                    chela_kernel::BridgeCallResult::ToolError(msg) => {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": mcp_id,
+                                            "result": {
+                                                "content": [{"type": "text", "text": msg}],
+                                                "isError": true,
+                                            }
+                                        })
+                                    }
+                                    chela_kernel::BridgeCallResult::PolicyDenied {
+                                        policy_id,
+                                        reason,
+                                    } => {
+                                        events.push(AssistantEvent::SubprocessPolicyBlock {
+                                            policy_id,
+                                            reason: reason.clone(),
+                                        });
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": mcp_id,
+                                            "result": {
+                                                "content": [{"type": "text", "text": reason}],
+                                                "isError": true,
+                                            }
+                                        })
+                                    }
+                                    chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
+                                        policy_id,
+                                        reason,
+                                    } => {
+                                        events.push(AssistantEvent::SubprocessPolicyBlock {
+                                            policy_id: policy_id.clone(),
+                                            reason: reason.clone(),
+                                        });
+                                        let deny_resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": mcp_id,
+                                            "result": {
+                                                "content": [{"type": "text", "text": reason}],
+                                                "isError": true,
+                                            }
+                                        });
+                                        let response = json!({
+                                            "type": "control_response",
+                                            "response": {
+                                                "request_id": request_id,
+                                                "subtype": "success",
+                                                "response": { "mcp_response": deny_resp }
+                                            }
+                                        });
+                                        if let Err(e) = self
+                                            .stdin
+                                            .write_all(response.to_string().as_bytes())
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "[agent_sdk] warning: could not send terminal-deny \
+                                                 response to subprocess: {e}"
+                                            );
+                                        }
+                                        let _ = self.stdin.write_all(b"\n").await;
+                                        if let Err(e) = self.child.start_kill() {
+                                            eprintln!(
+                                                "[agent_sdk] warning: start_kill failed after \
+                                                 terminal policy denial: {e}"
+                                            );
+                                        }
+                                        return Err(RuntimeError::policy_blocked(
+                                            &policy_id, &reason,
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": mcp_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("unsupported method '{method}'"),
+                                    }
+                                })
+                            }
+                        };
+
+                        let response = json!({
+                            "type": "control_response",
+                            "response": {
+                                "request_id": request_id,
+                                "subtype": "success",
+                                "response": { "mcp_response": mcp_response }
+                            }
+                        });
+                        if let Err(e) = self.stdin.write_all(response.to_string().as_bytes()).await
+                        {
+                            return Err(RuntimeError::new(format!(
+                                "agent_sdk: failed to write control_response: {e}"
+                            )));
+                        }
+                        if let Err(e) = self.stdin.write_all(b"\n").await {
+                            return Err(RuntimeError::new(format!(
+                                "agent_sdk: failed to write control_response newline: {e}"
+                            )));
+                        }
+                    } else {
+                        eprintln!(
+                            "[agent_sdk] unsupported control_request subtype: \
+                             {subtype} — sending error"
+                        );
+                        let error_response = json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "error",
+                                "request_id": request_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!(
+                                        "unsupported control_request subtype: {subtype}"
+                                    )
+                                }
+                            }
+                        });
+                        let _ = self
+                            .stdin
+                            .write_all(error_response.to_string().as_bytes())
+                            .await;
+                        let _ = self.stdin.write_all(b"\n").await;
+                    }
+                }
+                "result" => {
+                    if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+                        self.session_id = sid.to_string();
+                    }
+                    let result_cumulative = v.pointer("/usage").and_then(usage_from_json);
+                    let last_turn = latest_turn_usage.take();
+
+                    if let Some(turn) = last_turn {
+                        events.push(AssistantEvent::Usage(turn));
+                        if let Some(cum) = result_cumulative {
+                            let tail = TokenUsage {
+                                input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
+                                output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
+                                cache_creation_input_tokens: cum
+                                    .cache_creation_input_tokens
+                                    .saturating_sub(turn.cache_creation_input_tokens),
+                                cache_read_input_tokens: cum
+                                    .cache_read_input_tokens
+                                    .saturating_sub(turn.cache_read_input_tokens),
+                            };
+                            if tail.total_tokens() > 0 {
+                                events.push(AssistantEvent::CostTail(tail));
+                            }
+                        }
+                    } else if let Some(cum) = result_cumulative {
+                        eprintln!(
+                            "[agent_sdk] warning: no assistant event carried usage — falling \
+                             back to the run's CUMULATIVE total as occupancy, which over-reads"
+                        );
+                        events.push(AssistantEvent::Usage(cum));
+                    } else {
+                        eprintln!(
+                            "[agent_sdk] warning: result event carried no readable usage — \
+                             context occupancy not updated for this turn"
+                        );
+                    }
+                    events.push(AssistantEvent::MessageStop);
+                    saw_result = true;
+                    break;
+                }
+                "error" => {
+                    let error_obj = v.get("error");
+                    let error_type = error_obj
+                        .and_then(|e| e.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let msg = error_obj
+                        .map(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| e.to_string())
+                        })
+                        .unwrap_or_else(|| "unknown error from claude subprocess".to_string());
+                    let full_msg = format!("agent_sdk: {msg}");
+                    return Err(if is_auth_signal(error_type) || is_auth_signal(&msg) {
+                        RuntimeError::auth(full_msg)
+                    } else {
+                        RuntimeError::new(full_msg)
+                    });
+                }
+                _ => {}
+            }
         }
+
+        if let Some(usage) = latest_turn_usage.take() {
+            events.push(AssistantEvent::Usage(usage));
+        }
+
+        if !events
+            .iter()
+            .any(|e| matches!(e, AssistantEvent::MessageStop))
+        {
+            eprintln!(
+                "[agent_sdk] warning: claude exited without result event — \
+                 synthesizing MessageStop (events collected: {})",
+                events.len()
+            );
+            events.push(AssistantEvent::MessageStop);
+        }
+
+        Ok(chela_kernel::StreamOutcome {
+            events,
+            provider_finished: saw_result,
+        })
     }
-
-    // Close stdin now that we're done
-    drop(stdin);
-
-    if let Some(usage) = latest_turn_usage.take() {
-        events.push(AssistantEvent::Usage(usage));
-    }
-
-    if !events
-        .iter()
-        .any(|e| matches!(e, AssistantEvent::MessageStop))
-    {
-        eprintln!(
-            "[agent_sdk] warning: claude exited without result event — \
-             synthesizing MessageStop (events collected: {})",
-            events.len()
-        );
-        events.push(AssistantEvent::MessageStop);
-    }
-
-    Ok(chela_kernel::StreamOutcome {
-        events,
-        provider_finished: saw_result,
-    })
 }
 
 #[cfg(test)]
