@@ -31,7 +31,8 @@ chela-rpc = 1500
 # 800 -> 1200: v1.3.0 interactive mode (run_interactive duplicates run_one_shot setup + stdin loop).
 # 1200 -> 1400: chela#226 --output-format text (TextObserver ~50 LOC + OutputFormat + resolve_format
 # + run loop changes ~130 LOC).
-chela = 1400
+# 1400 -> 1450: chela#235 /skills command + skill invocation intercept in interactive loop.
+chela = 1450
 
 [total]
 max = 25000

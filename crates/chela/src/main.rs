@@ -683,6 +683,7 @@ struct RuntimeBundle {
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
+    skill_files: std::collections::HashMap<String, std::path::PathBuf>,
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
@@ -941,8 +942,17 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
         ),
     };
-    // Capture summaries before the registry is moved into the executor.
+    // Capture summaries + file paths before the registry is moved into the executor.
     let skill_summaries = skill_registry.summaries();
+    let skill_files: std::collections::HashMap<String, std::path::PathBuf> = skill_registry
+        .skill_names()
+        .iter()
+        .filter_map(|name| {
+            skill_registry
+                .get(name)
+                .map(|def| (name.to_string(), def.file_path.clone()))
+        })
+        .collect();
     // Attach skill registry to the executor (chela#187).
     let executor = if !skill_registry.is_empty() {
         executor.with_skill_registry(skill_registry)
@@ -1082,6 +1092,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         text_renderer,
         _mcp_runtime_guard,
         skill_summaries,
+        skill_files,
     })
 }
 
@@ -1106,6 +1117,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         text_renderer,
         _mcp_runtime_guard,
         skill_summaries: _,
+        skill_files: _,
     } = bundle;
 
     let outcome = {
@@ -1186,6 +1198,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         text_renderer,
         _mcp_runtime_guard,
         skill_summaries,
+        skill_files,
     } = bundle;
 
     let stdin = std::io::stdin();
@@ -1238,13 +1251,45 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
 
+        let effective_prompt = if let Some(name) = trimmed.strip_prefix('/') {
+            let (skill_name, skill_args) = match name.split_once(' ') {
+                Some((n, a)) => (n, a.trim()),
+                None => (name, ""),
+            };
+            if let Some(path) = skill_files.get(skill_name) {
+                match std::fs::read_to_string(path) {
+                    Ok(content) => {
+                        if skill_args.is_empty() {
+                            format!("Execute this skill:\n\n{content}\n\nARGUMENTS: (none)")
+                        } else {
+                            format!("Execute this skill:\n\n{content}\n\nARGUMENTS: {skill_args}")
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ref renderer) = text_renderer {
+                            renderer.lock().unwrap().render_error(
+                                "skill",
+                                &format!("could not read /{skill_name}: {e}"),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                prompt.clone()
+            }
+        } else {
+            prompt.clone()
+        };
+
         let outcome = {
             let _heartbeat = if text_renderer.is_none() {
                 Some(emitter.start_heartbeat(context_gauge.clone()))
             } else {
                 None
             };
-            runtime.run_turn(&prompt)
+            runtime.run_turn(&effective_prompt)
         };
 
         match outcome {
