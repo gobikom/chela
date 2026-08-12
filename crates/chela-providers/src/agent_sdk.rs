@@ -212,10 +212,7 @@ pub async fn stream(
         .arg("--input-format")
         .arg("stream-json")
         .arg("--verbose")
-        // --bare: disables hooks, LSP, plugins but keeps skills/slash-commands
-        // available. Replaces --safe-mode which disabled ALL customizations
-        // including skills (#231).
-        .arg("--bare")
+        .arg("--safe-mode")
         // bypassPermissions: let the subprocess execute tools without prompting.
         // Tools are enabled so claude can read/edit/bash autonomously — chela
         // delegates both LLM inference AND tool execution to the subprocess in
@@ -649,7 +646,7 @@ impl AgentSession {
             .arg("--input-format")
             .arg("stream-json")
             .arg("--verbose")
-            .arg("--bare")
+            .arg("--safe-mode")
             .arg("--permission-mode")
             .arg("bypassPermissions")
             .arg("--strict-mcp-config")
