@@ -105,7 +105,14 @@ fn find_project_root(cwd: &Path) -> PathBuf {
 
 /// Verify a path resolves within the project root (symlink confinement).
 fn is_confined(path: &Path, root: &Path) -> bool {
-    path.canonicalize()
+    // Check the symlink's containing directory, not its resolved target.
+    // PRP commands are symlinks (.claude/commands/prp-core/prp-plan.md →
+    // prp-framework/adapters/...) — the symlink itself is inside the project
+    // even though the target is not. Checking parent keeps these discoverable
+    // while still rejecting symlinks planted outside the project tree (#249).
+    let check = path.parent().unwrap_or(path);
+    check
+        .canonicalize()
         .ok()
         .and_then(|canonical| root.canonicalize().ok().map(|r| canonical.starts_with(r)))
         .unwrap_or(false)
