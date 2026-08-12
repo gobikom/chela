@@ -178,7 +178,7 @@ pub fn context_window_for_model(model: &str) -> u32 {
         n if n.starts_with("claude-haiku-4") => 200_000,
         n if n.starts_with("gpt-5") => 1_000_000,
         n if n.starts_with("gpt-4o") => 128_000,
-        n if n.starts_with("glm") => 128_000,
+        n if n.starts_with("glm") => 1_000_000,
         _ => DEFAULT_CONTEXT_WINDOW,
     }
 }
