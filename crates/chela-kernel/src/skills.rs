@@ -74,6 +74,21 @@ impl SkillRegistry {
         names.sort_unstable();
         names
     }
+
+    /// Sorted list of `(name, first_line_of_description)` pairs.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .skills
+            .iter()
+            .map(|(name, def)| {
+                let desc = def.description.lines().next().unwrap_or("").to_string();
+                (name.clone(), desc)
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 /// Find the project root (nearest directory containing `.git`), or fall back to `cwd`.

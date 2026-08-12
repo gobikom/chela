@@ -682,6 +682,7 @@ struct RuntimeBundle {
     model_for_pricing: String,
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
+    skill_summaries: Vec<(String, String)>,
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
@@ -940,6 +941,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
         ),
     };
+    // Capture summaries before the registry is moved into the executor.
+    let skill_summaries = skill_registry.summaries();
     // Attach skill registry to the executor (chela#187).
     let executor = if !skill_registry.is_empty() {
         executor.with_skill_registry(skill_registry)
@@ -1078,6 +1081,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
+        skill_summaries,
     })
 }
 
@@ -1101,6 +1105,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
+        skill_summaries: _,
     } = bundle;
 
     let outcome = {
@@ -1180,6 +1185,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
+        skill_summaries,
     } = bundle;
 
     let stdin = std::io::stdin();
@@ -1208,6 +1214,29 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             LineAction::Quit => break,
             LineAction::Send(s) => s,
         };
+
+        let trimmed = prompt.trim();
+        if trimmed == "/skills" || trimmed == "/" {
+            if let Some(ref renderer) = text_renderer {
+                renderer
+                    .lock()
+                    .unwrap()
+                    .render_skill_list(&skill_summaries, None);
+            }
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_prefix("/skills ") {
+            let prefix = prefix.trim();
+            if !prefix.is_empty() {
+                if let Some(ref renderer) = text_renderer {
+                    renderer
+                        .lock()
+                        .unwrap()
+                        .render_skill_list(&skill_summaries, Some(prefix));
+                }
+                continue;
+            }
+        }
 
         let outcome = {
             let _heartbeat = if text_renderer.is_none() {

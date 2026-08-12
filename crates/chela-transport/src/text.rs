@@ -179,6 +179,59 @@ impl TextRenderer {
         self.start_spinner("Thinking");
     }
 
+    /// Render the /skills listing, optionally filtered by prefix.
+    pub fn render_skill_list(&mut self, skills: &[(String, String)], filter: Option<&str>) {
+        let filtered: Vec<&(String, String)> = if let Some(prefix) = filter {
+            skills.iter().filter(|(n, _)| n.contains(prefix)).collect()
+        } else {
+            skills.iter().collect()
+        };
+
+        if filtered.is_empty() {
+            if let Some(prefix) = filter {
+                self.write_line(&format!("No skills matching \"{prefix}\"."));
+            } else {
+                self.write_line("No skills discovered.");
+            }
+            self.write_line(&self.fmt_color("2", "❯"));
+            return;
+        }
+
+        self.write_line("");
+        let header = if let Some(prefix) = filter {
+            format!("Skills matching \"{}\" ({}):", prefix, filtered.len())
+        } else {
+            format!("Available skills ({}):", filtered.len())
+        };
+        self.write_line(&self.fmt_color("1", &header));
+        self.write_line("");
+
+        let mut current_ns = String::new();
+        for (name, desc) in &filtered {
+            let ns = name.split(':').next().unwrap_or("core");
+            let ns = if name.contains(':') { ns } else { "core" };
+            if ns != current_ns {
+                if !current_ns.is_empty() {
+                    self.write_line("");
+                }
+                current_ns = ns.to_string();
+                self.write_line(&self.fmt_color("1", &format!("  [{ns}]")));
+            }
+            let desc_truncated = if desc.chars().count() > 60 {
+                let s: String = desc.chars().take(57).collect();
+                format!("{s}...")
+            } else {
+                desc.clone()
+            };
+            let line = format!("    /{name}");
+            let padded = format!("{line:<40} {}", self.fmt_color("2", &desc_truncated));
+            self.write_line(&padded);
+        }
+        self.write_line("");
+        self.write_line(&self.fmt_color("2", "Type /skills <prefix> to filter."));
+        self.write_line(&self.fmt_color("2", "❯"));
+    }
+
     /// Update last known context usage percentage. The spinner shows it if running.
     pub fn render_context_usage(&mut self, pct: u8) {
         self.last_context_pct = Some(pct);
