@@ -20,6 +20,8 @@ pub struct SkillDef {
     pub description: String,
     /// Absolute path to the markdown file.
     pub file_path: PathBuf,
+    /// Usage hint from frontmatter, e.g. `"<agent> \"<question>\""`.
+    pub argument_hint: Option<String>,
 }
 
 /// Registry of discovered skills, keyed by name.
@@ -135,11 +137,12 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                             let name = stem.to_string();
                             skills.entry(name.clone()).or_insert_with(|| {
-                                let description = read_frontmatter_description(&path);
+                                let fm = read_frontmatter(&path);
                                 SkillDef {
                                     name,
-                                    description,
+                                    description: fm.description,
                                     file_path: path,
+                                    argument_hint: fm.argument_hint,
                                 }
                             });
                         }
@@ -162,12 +165,12 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                         {
                                             let name = format!("{ns}:{stem}");
                                             skills.entry(name.clone()).or_insert_with(|| {
-                                                let description =
-                                                    read_frontmatter_description(&sub_path);
+                                                let fm = read_frontmatter(&sub_path);
                                                 SkillDef {
                                                     name,
-                                                    description,
+                                                    description: fm.description,
                                                     file_path: sub_path,
+                                                    argument_hint: fm.argument_hint,
                                                 }
                                             });
                                         }
@@ -206,11 +209,12 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                             if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
                                 let name = dir_name.to_string();
                                 skills.entry(name.clone()).or_insert_with(|| {
-                                    let description = read_frontmatter_description(&skill_file);
+                                    let fm = read_frontmatter(&skill_file);
                                     SkillDef {
                                         name,
-                                        description,
+                                        description: fm.description,
                                         file_path: skill_file,
+                                        argument_hint: fm.argument_hint,
                                     }
                                 });
                             }
@@ -238,7 +242,12 @@ fn has_md_extension(path: &Path) -> bool {
 /// Extract the `description` field from YAML frontmatter delimited by `---` fences.
 ///
 /// Falls back to a generic description if no frontmatter or no description field.
-fn read_frontmatter_description(path: &Path) -> String {
+struct SkillFrontmatter {
+    description: String,
+    argument_hint: Option<String>,
+}
+
+fn read_frontmatter(path: &Path) -> SkillFrontmatter {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
@@ -246,46 +255,61 @@ fn read_frontmatter_description(path: &Path) -> String {
                 "[skills] warning: could not read {} for description ({e}); using default",
                 path.display()
             );
-            return "A skill command.".to_string();
+            return SkillFrontmatter {
+                description: "A skill command.".to_string(),
+                argument_hint: None,
+            };
         }
     };
-    parse_frontmatter_description(&content).unwrap_or_else(|| "A skill command.".to_string())
+    parse_frontmatter(&content)
 }
 
-/// Parse YAML frontmatter between `---` fences and extract the `description` field.
-///
-/// Minimal parser — no YAML library dependency. Handles the common case of
-/// `description: some text` or `description: "some text"`.
-fn parse_frontmatter_description(content: &str) -> Option<String> {
+fn parse_frontmatter(content: &str) -> SkillFrontmatter {
+    let default = SkillFrontmatter {
+        description: "A skill command.".to_string(),
+        argument_hint: None,
+    };
     let trimmed = content.trim_start();
     if !trimmed.starts_with("---") {
-        return None;
+        return default;
     }
-    // Skip the opening `---` line
     let after_open = &trimmed[3..];
     let after_open = after_open.strip_prefix('\n').unwrap_or(after_open);
-
-    // Find the closing `---`
-    let closing = after_open.find("\n---")?;
+    let Some(closing) = after_open.find("\n---") else {
+        return default;
+    };
     let frontmatter = &after_open[..closing];
 
-    // Look for `description:` line
+    let mut description = None;
+    let mut argument_hint = None;
+
     for line in frontmatter.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("description:") {
-            let value = rest.trim();
-            // Strip surrounding quotes if present
-            let value = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(value);
+            let value = strip_yaml_quotes(rest.trim());
             if !value.is_empty() {
-                return Some(value.to_string());
+                description = Some(value.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("argument_hint:") {
+            let value = strip_yaml_quotes(rest.trim());
+            if !value.is_empty() {
+                argument_hint = Some(value.to_string());
             }
         }
     }
-    None
+
+    SkillFrontmatter {
+        description: description.unwrap_or_else(|| "A skill command.".to_string()),
+        argument_hint,
+    }
+}
+
+fn strip_yaml_quotes(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(value)
 }
 
 #[cfg(test)]
@@ -413,31 +437,46 @@ mod tests {
     #[test]
     fn frontmatter_without_description_uses_default() {
         let content = "---\ntitle: Something\nauthor: Me\n---\n# Body";
-        assert_eq!(parse_frontmatter_description(content), None);
+        let fm = parse_frontmatter(content);
+        assert_eq!(fm.description, "A skill command.");
+        assert_eq!(fm.argument_hint, None);
     }
 
     #[test]
     fn frontmatter_with_quoted_description() {
         let content = "---\ndescription: \"Quoted description here\"\n---\n# Body";
-        assert_eq!(
-            parse_frontmatter_description(content),
-            Some("Quoted description here".to_string())
-        );
+        let fm = parse_frontmatter(content);
+        assert_eq!(fm.description, "Quoted description here");
     }
 
     #[test]
     fn frontmatter_with_single_quoted_description() {
         let content = "---\ndescription: 'Single quoted'\n---\n# Body";
-        assert_eq!(
-            parse_frontmatter_description(content),
-            Some("Single quoted".to_string())
-        );
+        let fm = parse_frontmatter(content);
+        assert_eq!(fm.description, "Single quoted");
     }
 
     #[test]
-    fn no_frontmatter_returns_none() {
+    fn no_frontmatter_returns_default() {
         let content = "# Just a heading\nSome body text.";
-        assert_eq!(parse_frontmatter_description(content), None);
+        let fm = parse_frontmatter(content);
+        assert_eq!(fm.description, "A skill command.");
+    }
+
+    #[test]
+    fn frontmatter_with_argument_hint() {
+        let content =
+            "---\ndescription: Send a ping\nargument_hint: '<agent> \"<question>\"'\n---\n# Body";
+        let fm = parse_frontmatter(content);
+        assert_eq!(fm.description, "Send a ping");
+        assert_eq!(fm.argument_hint, Some("<agent> \"<question>\"".to_string()));
+    }
+
+    #[test]
+    fn frontmatter_argument_hint_unquoted() {
+        let content = "---\ndescription: Do thing\nargument_hint: <file> [--flag]\n---\n";
+        let fm = parse_frontmatter(content);
+        assert_eq!(fm.argument_hint, Some("<file> [--flag]".to_string()));
     }
 
     #[test]

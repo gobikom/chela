@@ -542,6 +542,17 @@ where
         stop
     }
 
+    pub fn run_turn_with_skill(
+        &mut self,
+        user_input: impl Into<String>,
+        skill_context: &str,
+    ) -> Result<TurnSummary, RuntimeError> {
+        self.system_prompt.push(skill_context.to_string());
+        let result = self.run_turn(user_input);
+        self.system_prompt.pop();
+        result
+    }
+
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         self.turn_number += 1;
         self.session

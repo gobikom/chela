@@ -164,6 +164,10 @@ impl TextRenderer {
         self.write_line(&self.fmt_color("2", "❯"));
     }
 
+    pub fn render_skill_loaded(&mut self, skill_name: &str) {
+        self.write_line(&self.fmt_color("36", &format!("📋 Loaded skill: {skill_name}")));
+    }
+
     /// Print error: `❌ [{code}] {message}`
     pub fn render_error(&mut self, code: &str, message: &str, _fatal: bool) {
         self.stop_spinner();

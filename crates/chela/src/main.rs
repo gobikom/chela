@@ -684,6 +684,7 @@ struct RuntimeBundle {
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
+    is_agent_model: bool,
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
@@ -1095,6 +1096,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         _mcp_runtime_guard,
         skill_summaries,
         skill_files,
+        is_agent_model,
     })
 }
 
@@ -1120,6 +1122,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         _mcp_runtime_guard,
         skill_summaries: _,
         skill_files: _,
+        is_agent_model: _,
     } = bundle;
 
     let outcome = {
@@ -1201,6 +1204,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         _mcp_runtime_guard,
         skill_summaries,
         skill_files,
+        is_agent_model,
     } = bundle;
 
     let stdin = std::io::stdin();
@@ -1253,19 +1257,42 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
 
-        let effective_prompt = if let Some(name) = trimmed.strip_prefix('/') {
+        let outcome = if let Some(name) = trimmed.strip_prefix('/') {
             let (skill_name, skill_args) = match name.split_once(' ') {
                 Some((n, a)) => (n, a.trim()),
                 None => (name, ""),
             };
             if let Some(path) = skill_files.get(skill_name) {
                 match std::fs::read_to_string(path) {
-                    Ok(content) => {
-                        if skill_args.is_empty() {
-                            format!("Execute this skill:\n\n{content}\n\nARGUMENTS: (none)")
-                        } else {
-                            format!("Execute this skill:\n\n{content}\n\nARGUMENTS: {skill_args}")
+                    Ok(mut content) => {
+                        if let Some(ref renderer) = text_renderer {
+                            renderer.lock().unwrap().render_skill_loaded(skill_name);
                         }
+                        if !is_agent_model {
+                            content.push_str(
+                                "\n\n[Tool compatibility] Available tools: \
+                                 `bash` (shell), `read_file` (read), \
+                                 `edit_file` (replace text in existing files only — \
+                                 cannot create new files), `grep_search` (regex search), \
+                                 `done` (end turn). No `write_file`; use `bash` to create \
+                                 files when policy permits.",
+                            );
+                        }
+                        let skill_context = format!(
+                            "The operator loaded skill `/{skill_name}`. \
+                             Follow these instructions:\n\n{content}"
+                        );
+                        let user_msg = if skill_args.is_empty() {
+                            "ARGUMENTS: (none)".to_string()
+                        } else {
+                            format!("ARGUMENTS:\n{skill_args}")
+                        };
+                        let _heartbeat = if text_renderer.is_none() {
+                            Some(emitter.start_heartbeat(context_gauge.clone()))
+                        } else {
+                            None
+                        };
+                        runtime.run_turn_with_skill(&user_msg, &skill_context)
                     }
                     Err(e) => {
                         if let Some(ref renderer) = text_renderer {
@@ -1279,19 +1306,20 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                 }
             } else {
-                prompt.clone()
+                let _heartbeat = if text_renderer.is_none() {
+                    Some(emitter.start_heartbeat(context_gauge.clone()))
+                } else {
+                    None
+                };
+                runtime.run_turn(&prompt)
             }
         } else {
-            prompt.clone()
-        };
-
-        let outcome = {
             let _heartbeat = if text_renderer.is_none() {
                 Some(emitter.start_heartbeat(context_gauge.clone()))
             } else {
                 None
             };
-            runtime.run_turn(&effective_prompt)
+            runtime.run_turn(&prompt)
         };
 
         match outcome {
