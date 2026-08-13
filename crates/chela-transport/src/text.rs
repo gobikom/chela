@@ -85,9 +85,11 @@ impl TextRenderer {
     /// Turn 1 shows "Initializing" (subprocess spawn); Turn 2+ shows "Thinking"
     /// (subprocess already alive via session reuse).
     pub fn render_turn_start(&mut self, turn: u32) {
-        self.turn = turn;
-        self.tool_count = 0;
-        self.turn_start = Some(Instant::now());
+        if turn != self.turn {
+            self.turn = turn;
+            self.tool_count = 0;
+            self.turn_start = Some(Instant::now());
+        }
         self.start_spinner(if turn <= 1 {
             "Initializing"
         } else {
