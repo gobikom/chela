@@ -29,11 +29,11 @@ pub struct TextRenderer {
     tool_count: u32,
     last_context_pct: Option<u8>,
     turn_start: Option<Instant>,
+    session_start: Instant,
+    cumulative_cost: f64,
+    interactive: bool,
     spinner_stop: Arc<AtomicBool>,
     spinner_handle: Option<JoinHandle<()>>,
-    /// Tracks stdout write failures for exit code override (rev2 addition).
-    /// `Arc<AtomicBool>` because the spinner thread also writes to stdout and must
-    /// set the same flag. Centralised via `write_stdout()` helper.
     delivery_failed: Arc<AtomicBool>,
 }
 
@@ -52,6 +52,9 @@ impl TextRenderer {
             tool_count: 0,
             last_context_pct: None,
             turn_start: None,
+            session_start: Instant::now(),
+            cumulative_cost: 0.0,
+            interactive: false,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
@@ -68,6 +71,9 @@ impl TextRenderer {
             tool_count: 0,
             last_context_pct: None,
             turn_start: None,
+            session_start: Instant::now(),
+            cumulative_cost: 0.0,
+            interactive: false,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
@@ -81,14 +87,35 @@ impl TextRenderer {
         self.delivery_failed.load(Ordering::Relaxed)
     }
 
-    /// Print turn header and start spinner.
-    /// Turn 1 shows "Initializing" (subprocess spawn); Turn 2+ shows "Thinking"
-    /// (subprocess already alive via session reuse).
+    pub fn set_interactive(&mut self, interactive: bool) {
+        self.interactive = interactive;
+    }
+
+    pub fn render_welcome(&mut self, model: &str, auth_type: &str, policy: &str) {
+        self.write_line("");
+        let header = format!("chela v{} ", env!("CARGO_PKG_VERSION"));
+        let model_part = format!("{model} ");
+        let meta = format!("via {auth_type}  {policy}");
+        self.write_line(&format!(
+            "{}{}{}",
+            self.fmt_color("2", &header),
+            self.fmt_color("1", &model_part),
+            self.fmt_color("2", &meta),
+        ));
+        self.write_line(&self.fmt_color("2", "Commands: /skills /status /exit"));
+        self.write_line("");
+    }
+
     pub fn render_turn_start(&mut self, turn: u32) {
         if turn != self.turn {
             self.turn = turn;
             self.tool_count = 0;
             self.turn_start = Some(Instant::now());
+        }
+        if self.interactive && turn > 1 {
+            let label = format!("── turn {turn} ");
+            let pad: String = "─".repeat(30usize.saturating_sub(label.len()));
+            self.write_line(&self.fmt_color("2", &format!("{label}{pad}")));
         }
         self.start_spinner(if turn <= 1 {
             "Initializing"
@@ -97,30 +124,52 @@ impl TextRenderer {
         });
     }
 
-    /// Stop spinner, print tool call line: `├─ 🔧 {name}: {summary}`
+    pub fn render_prompt_echo(&mut self, input: &str) {
+        if !self.interactive {
+            return;
+        }
+        let first_line = input.lines().next().unwrap_or(input);
+        let truncated = if first_line.chars().count() > 60 {
+            let s: String = first_line.chars().take(57).collect();
+            format!("{s}...")
+        } else {
+            first_line.to_string()
+        };
+        self.write_line(&format!(
+            "{} {}",
+            self.fmt_color("1", "❯"),
+            self.fmt_color("2", &truncated),
+        ));
+    }
+
     pub fn render_tool_call(&mut self, name: &str, input: &str) {
         self.stop_spinner();
         self.tool_count += 1;
         let summary = summarize_tool_input(input);
-        // "├─ 🔧 " is 5 visible chars + emoji, budget the rest for name+summary
-        let prefix = format!("├─ 🔧 {name}: ");
+        let prefix = format!("├─ {name}: ");
         let body = self.truncate(&summary, display_width(&prefix));
-        self.write_line(&format!("{}{}", self.fmt_color("2", &prefix), body));
+        self.write_line(&self.fmt_color("2", &format!("{prefix}{body}")));
         self.start_spinner("Running tool");
     }
 
-    /// Stop spinner, print tool result: `│  └─ ✅/❌ ({len} chars)  {elapsed:.1}s`
     pub fn render_tool_result(&mut self, output: &str, is_error: bool, elapsed: Duration) {
         self.stop_spinner();
-        let icon = if is_error { "❌" } else { "✅" };
+        let icon = if is_error {
+            self.fmt_color("31", "✗")
+        } else {
+            self.fmt_color("32", "✓")
+        };
         let len = output.chars().count();
         let secs = elapsed.as_secs_f64();
-        let line = format!("│  └─ {icon} ({len} chars)  {secs:.1}s");
-        self.write_line(&self.fmt_color("2", &line));
+        let meta = format!("({len} chars) {secs:.1}s");
+        self.write_line(&format!(
+            "{} {icon} {}",
+            self.fmt_color("2", "│  └─"),
+            self.fmt_color("2", &meta),
+        ));
         self.start_spinner("Thinking");
     }
 
-    /// Stop spinner, print assistant message text.
     pub fn render_message(&mut self, text: &str) {
         self.stop_spinner();
         let trimmed = text.trim();
@@ -132,7 +181,6 @@ impl TextRenderer {
         self.write_line("");
     }
 
-    /// Stop spinner, print turn summary: `✅ Turn {n} done — ${cost}, {pct}% context, {n} tools`
     pub fn render_turn_end(
         &mut self,
         stop_reason: &str,
@@ -140,6 +188,9 @@ impl TextRenderer {
         context_exhausted: bool,
     ) {
         self.stop_spinner();
+        if let Some(c) = cost {
+            self.cumulative_cost += c;
+        }
         let cost_str = cost
             .map(|c| format!("${c:.2}"))
             .unwrap_or_else(|| "n/a".to_string());
@@ -147,48 +198,71 @@ impl TextRenderer {
             .last_context_pct
             .map(|pct| format!("{pct}%"))
             .unwrap_or_else(|| "?".to_string());
-        let icon = if stop_reason == "done" || stop_reason == "assistant_stopped" {
-            "✅"
+        let is_ok = stop_reason == "done" || stop_reason == "assistant_stopped";
+        let icon = if is_ok {
+            self.fmt_color("32", "✔")
         } else {
-            "⚠️"
+            self.fmt_color("33", "!")
         };
-        let mut line = format!(
-            "{icon} Turn {} done — {cost_str}, {ctx_str} context, {} tools",
-            self.turn, self.tool_count
+        let summary = format!(" Turn {}", self.turn);
+        let mut meta = format!(
+            " {cost_str} · {ctx_str} context · {} tools",
+            self.tool_count
         );
         if let Some(start) = self.turn_start {
-            let _ = write!(line, " ({})", format_elapsed(start.elapsed()));
+            let _ = write!(meta, " · {}", format_elapsed(start.elapsed()));
         }
         if context_exhausted {
-            line.push_str(" [context exhausted]");
+            meta.push_str(" [context exhausted]");
         }
-        self.write_line(&self.fmt_color("1", &line));
-        self.write_line(&self.fmt_color("2", "❯"));
+        self.write_line(&format!(
+            "{}{}{}",
+            icon,
+            self.fmt_color("1", &summary),
+            self.fmt_color("2", &meta),
+        ));
+        self.write_line("");
+    }
+
+    pub fn render_session_end(&mut self) {
+        let elapsed = format_elapsed(self.session_start.elapsed());
+        let turns = self.turn;
+        let cost = if self.cumulative_cost > 0.0 {
+            format!("${:.2}", self.cumulative_cost)
+        } else {
+            "n/a".to_string()
+        };
+        let ctx = self
+            .last_context_pct
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "?".to_string());
+        self.write_line(&self.fmt_color("2", "────────────────────────────────────────"));
+        self.write_line(&self.fmt_color(
+            "2",
+            &format!("Session: {turns} turns · {cost} total · {ctx} context · {elapsed}"),
+        ));
     }
 
     pub fn render_skill_loaded(&mut self, skill_name: &str) {
-        self.write_line(&self.fmt_color("36", &format!("📋 Loaded skill: {skill_name}")));
+        self.write_line(&self.fmt_color("36", &format!("Loaded skill: {skill_name}")));
     }
 
-    /// Print error: `❌ [{code}] {message}`
     pub fn render_error(&mut self, code: &str, message: &str, _fatal: bool) {
         self.stop_spinner();
-        let line = format!("❌ [{code}] {message}");
+        let line = format!("✗ [{code}] {message}");
         self.write_line(&self.fmt_color("31", &line));
     }
 
-    /// Print compaction event: `🔄 Compact: {before} → {after} tokens`
     pub fn render_compact(&mut self, before: usize, after: usize) {
         self.stop_spinner();
-        let line = format!("🔄 Compact: {before} → {after} tokens");
-        self.write_line(&self.fmt_color("2", &line));
+        let line = format!("Compact: {before} → {after} tokens");
+        self.write_line(&self.fmt_color("2;33", &line));
         self.start_spinner("Thinking");
     }
 
-    /// Print policy block: `🚫 [{policy_id}] {reason}`
     pub fn render_policy_block(&mut self, policy_id: &str, reason: &str) {
         self.stop_spinner();
-        let line = format!("🚫 [{policy_id}] {reason}");
+        let line = format!("⚠ [{policy_id}] {reason}");
         self.write_line(&self.fmt_color("33", &line));
         self.start_spinner("Thinking");
     }

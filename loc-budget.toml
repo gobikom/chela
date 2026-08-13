@@ -32,7 +32,8 @@ chela-rpc = 1500
 # 1200 -> 1400: chela#226 --output-format text (TextObserver ~50 LOC + OutputFormat + resolve_format
 # + run loop changes ~130 LOC).
 # 1400 -> 1450: chela#235 /skills command + skill invocation intercept in interactive loop.
-chela = 1450
+# 1450 -> 1500: chela#252 UX batch (welcome, separator, prompt echo, session end wiring).
+chela = 1500
 
 [total]
 max = 25000
@@ -59,7 +60,8 @@ chela-rpc = 614
 chela-tools = 2694
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
-chela-transport = 811
+# 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
+chela-transport = 814
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 chela = 893

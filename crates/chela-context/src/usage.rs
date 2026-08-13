@@ -156,7 +156,7 @@ fn cost_for_tokens(tokens: u32, usd_per_million_tokens: f64) -> f64 {
 
 #[must_use]
 pub fn format_usd(amount: f64) -> String {
-    format!("${amount:.4}")
+    format!("${amount:.2}")
 }
 
 /// Fallback context window when no model-specific size is known.
@@ -397,12 +397,12 @@ mod tests {
         };
 
         let cost = usage.estimate_cost_usd();
-        assert_eq!(format_usd(cost.input_cost_usd), "$15.0000");
-        assert_eq!(format_usd(cost.output_cost_usd), "$37.5000");
+        assert_eq!(format_usd(cost.input_cost_usd), "$15.00");
+        assert_eq!(format_usd(cost.output_cost_usd), "$37.50");
         let lines = usage.summary_lines_for_model("usage", Some("claude-sonnet-4-20250514"));
-        assert!(lines[0].contains("estimated_cost=$54.6750"));
+        assert!(lines[0].contains("estimated_cost=$54.67"));
         assert!(lines[0].contains("model=claude-sonnet-4-20250514"));
-        assert!(lines[1].contains("cache_read=$0.3000"));
+        assert!(lines[1].contains("cache_read=$0.30"));
     }
 
     #[test]
@@ -418,8 +418,8 @@ mod tests {
         let opus = pricing_for_model("claude-opus-4-6").expect("opus pricing");
         let haiku_cost = usage.estimate_cost_usd_with_pricing(haiku);
         let opus_cost = usage.estimate_cost_usd_with_pricing(opus);
-        assert_eq!(format_usd(haiku_cost.total_cost_usd()), "$3.5000");
-        assert_eq!(format_usd(opus_cost.total_cost_usd()), "$52.5000");
+        assert_eq!(format_usd(haiku_cost.total_cost_usd()), "$3.50");
+        assert_eq!(format_usd(opus_cost.total_cost_usd()), "$52.50");
     }
 
     #[test]

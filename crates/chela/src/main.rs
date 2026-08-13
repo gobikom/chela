@@ -1207,6 +1207,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         is_agent_model,
     } = bundle;
 
+    if let Some(ref renderer) = text_renderer {
+        let mut r = renderer.lock().unwrap();
+        r.set_interactive(true);
+        let auth_type = if is_agent_model {
+            "subscription"
+        } else {
+            "API"
+        };
+        r.render_welcome(&model_for_pricing, auth_type, "headless");
+    }
+
     let stdin = std::io::stdin();
     let mut line = String::new();
     let mut final_code = ExitCode::Clean;
@@ -1255,6 +1266,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 continue;
             }
+        }
+
+        if let Some(ref renderer) = text_renderer {
+            renderer.lock().unwrap().render_prompt_echo(trimmed);
         }
 
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
@@ -1368,6 +1383,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 break;
             }
         }
+    }
+    if let Some(ref renderer) = text_renderer {
+        renderer.lock().unwrap().render_session_end();
     }
     final_code
 }
