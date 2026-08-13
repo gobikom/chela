@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v0 kernel SHIPPED (M1-M4+AC3, 2026-07-29); v1 Plan C M0-M6 SHIPPED (2026-08-02); v1.3-v1.5 shipped (interactive, skills, --verbose); v1.6 shipped (subprocess reuse #229, /skills command #235, turn counter #233, model-aware context window #242); next: spinner elapsed time #236, formal skill system epic #240
+**Status:** active — v1.6.0 SHIPPED (2026-08-13): subprocess reuse (#229), /skills + skill system-context (#235/#253), turn counter (#233), context window detection (#242), UX overhaul (#252/#259: welcome header, full-width separators, brand cyan, /status command, typewriter output, cyan wave spinner, GLM/GPT pricing, ANSI sanitization, symlink confinement), version bump to 1.6.0 (#271). Next: formal skill system epic (#240), default model → gpt-5.5 (#243), rustyline integration (protected prompt)
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
