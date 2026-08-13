@@ -212,7 +212,6 @@ pub async fn stream(
         .arg("--input-format")
         .arg("stream-json")
         .arg("--verbose")
-        .arg("--safe-mode")
         // bypassPermissions: let the subprocess execute tools without prompting.
         // Tools are enabled so claude can read/edit/bash autonomously — chela
         // delegates both LLM inference AND tool execution to the subprocess in
