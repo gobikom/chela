@@ -196,9 +196,16 @@ impl TextRenderer {
         if trimmed.is_empty() {
             return;
         }
-        self.write_line("");
-        self.write_line(trimmed);
-        self.write_line("");
+        let mut out = io::stdout();
+        let _ = writeln!(out);
+        for ch in trimmed.chars() {
+            let _ = write!(out, "{ch}");
+            let _ = out.flush();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out);
+        let _ = out.flush();
     }
 
     pub fn render_turn_end(
@@ -271,19 +278,6 @@ impl TextRenderer {
     pub fn render_prompt_block(&mut self) {
         let rule: String = "─".repeat(self.max_width.min(80));
         self.write_line(&self.fmt_color("2", &rule));
-        let ctx_pct = self.last_context_pct.unwrap_or(0);
-        let ctx_color = ctx_threshold_color(ctx_pct);
-        let cost_str = if self.cumulative_cost > 0.0 {
-            format!("${:.2} session", self.cumulative_cost)
-        } else {
-            "n/a session".to_string()
-        };
-        self.write_line(&format!(
-            "{}{}{}",
-            self.fmt_color("2", &format!("  {} · ", self.model_name)),
-            self.fmt_color(ctx_color, &format!("{ctx_pct}% ctx")),
-            self.fmt_color("2", &format!(" · {cost_str}")),
-        ));
         self.write_line("");
         let mut out = io::stdout();
         if self.use_color {
