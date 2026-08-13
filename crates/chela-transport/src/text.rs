@@ -268,7 +268,23 @@ impl TextRenderer {
         let _ = out.flush();
     }
 
-    pub fn render_prompt_with_status(&self) {
+    pub fn render_prompt_block(&mut self) {
+        let rule: String = "─".repeat(self.max_width.min(80));
+        self.write_line(&self.fmt_color("2", &rule));
+        let ctx_pct = self.last_context_pct.unwrap_or(0);
+        let ctx_color = ctx_threshold_color(ctx_pct);
+        let cost_str = if self.cumulative_cost > 0.0 {
+            format!("${:.2} session", self.cumulative_cost)
+        } else {
+            "n/a session".to_string()
+        };
+        self.write_line(&format!(
+            "{}{}{}",
+            self.fmt_color("2", &format!("  {} · ", self.model_name)),
+            self.fmt_color(ctx_color, &format!("{ctx_pct}% ctx")),
+            self.fmt_color("2", &format!(" · {cost_str}")),
+        ));
+        self.write_line("");
         let mut out = io::stdout();
         let glyph = if self.use_color {
             "\x1b[1;36m❯\x1b[0m "
@@ -277,23 +293,6 @@ impl TextRenderer {
         };
         let _ = write!(out, "{glyph}");
         let _ = out.flush();
-        if self.use_color {
-            let ctx_pct = self.last_context_pct.unwrap_or(0);
-            let ctx_color = ctx_threshold_color(ctx_pct);
-            let cost_str = if self.cumulative_cost > 0.0 {
-                format!("${:.2} session", self.cumulative_cost)
-            } else {
-                "n/a session".to_string()
-            };
-            let status = format!(
-                "{}{}{}",
-                self.fmt_color("2", &format!("  {} · ", self.model_name)),
-                self.fmt_color(ctx_color, &format!("{ctx_pct}% ctx")),
-                self.fmt_color("2", &format!(" · {cost_str}")),
-            );
-            let _ = write!(out, "\x1b[s\n{status}\x1b[u");
-            let _ = out.flush();
-        }
     }
 
     pub fn render_status(&self) {
