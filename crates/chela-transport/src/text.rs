@@ -136,6 +136,21 @@ impl TextRenderer {
             self.turn = turn;
             self.tool_count = 0;
             self.turn_start = Some(Instant::now());
+            if self.interactive && self.use_color && turn > 1 {
+                let prefix = "── ";
+                let label = format!("turn {turn}");
+                let suffix_len = self
+                    .max_width
+                    .min(80)
+                    .saturating_sub(prefix.len() + label.len() + 1);
+                let suffix: String = " ".to_string() + &"─".repeat(suffix_len);
+                self.write_line(&format!(
+                    "{}{}{}",
+                    self.fmt_color("2", prefix),
+                    self.fmt_color("1;36", &label),
+                    self.fmt_color("2", &suffix),
+                ));
+            }
         }
         self.start_spinner(if turn <= 1 {
             "Initializing"
@@ -201,7 +216,7 @@ impl TextRenderer {
         for ch in trimmed.chars() {
             let _ = write!(out, "{ch}");
             let _ = out.flush();
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(5));
         }
         let _ = writeln!(out);
         let _ = writeln!(out);

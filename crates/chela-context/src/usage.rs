@@ -73,6 +73,30 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     if normalized.contains("sonnet") {
         return Some(ModelPricing::default_sonnet_tier());
     }
+    if normalized.contains("glm-5.2") || normalized.contains("glm-5.1") {
+        return Some(ModelPricing {
+            input_cost_per_million: 1.40,
+            output_cost_per_million: 4.40,
+            cache_creation_cost_per_million: 1.40,
+            cache_read_cost_per_million: 0.26,
+        });
+    }
+    if normalized.contains("glm-5") || normalized.contains("glm-4") {
+        return Some(ModelPricing {
+            input_cost_per_million: 1.00,
+            output_cost_per_million: 3.20,
+            cache_creation_cost_per_million: 1.00,
+            cache_read_cost_per_million: 0.20,
+        });
+    }
+    if normalized.contains("gpt-5") || normalized.contains("gpt-4o") {
+        return Some(ModelPricing {
+            input_cost_per_million: 2.50,
+            output_cost_per_million: 10.0,
+            cache_creation_cost_per_million: 2.50,
+            cache_read_cost_per_million: 1.25,
+        });
+    }
     None
 }
 
