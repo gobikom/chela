@@ -1229,12 +1229,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut final_code = ExitCode::Clean;
 
     loop {
-        // Input zone: separator + status + prompt glyph
+        // Input zone: separator + prompt with status below
         if let Some(ref renderer) = text_renderer {
             let mut r = renderer.lock().unwrap();
             r.render_input_separator();
-            r.render_status_line();
-            r.render_prompt_glyph();
+            r.render_prompt_with_status();
         }
         line.clear();
         match stdin.read_line(&mut line) {
