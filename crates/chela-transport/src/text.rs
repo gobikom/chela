@@ -160,24 +160,6 @@ impl TextRenderer {
         });
     }
 
-    pub fn render_prompt_echo(&mut self, input: &str) {
-        if !self.interactive {
-            return;
-        }
-        let first_line = input.lines().next().unwrap_or(input);
-        let truncated = if first_line.chars().count() > 60 {
-            let s: String = first_line.chars().take(57).collect();
-            format!("{s}...")
-        } else {
-            first_line.to_string()
-        };
-        self.write_line(&format!(
-            "{} {}",
-            self.fmt_color("1", "❯"),
-            self.fmt_color("2", &truncated),
-        ));
-    }
-
     pub fn render_tool_call(&mut self, name: &str, input: &str) {
         self.stop_spinner();
         self.tool_count += 1;
@@ -212,16 +194,20 @@ impl TextRenderer {
         if trimmed.is_empty() {
             return;
         }
+        self.write_line("");
         let mut out = io::stdout();
-        let _ = writeln!(out);
         for ch in trimmed.chars() {
-            let _ = write!(out, "{ch}");
-            let _ = out.flush();
+            if let Err(e) = write!(out, "{ch}").and_then(|()| out.flush()) {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    eprintln!("chela: text render write failed: {e}");
+                }
+                self.delivery_failed.store(true, Ordering::Relaxed);
+                break;
+            }
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = writeln!(out);
-        let _ = writeln!(out);
-        let _ = out.flush();
+        self.write_line("");
+        self.write_line("");
     }
 
     pub fn render_turn_end(
@@ -267,39 +253,27 @@ impl TextRenderer {
         self.write_line("");
     }
 
-    pub fn render_input_separator(&mut self) {
-        let rule: String = "─".repeat(self.max_width.min(80));
-        self.write_line(&self.fmt_color("2", &rule));
-    }
-
-    pub fn render_status_line(&self) {
-        let ctx_pct = self.last_context_pct.unwrap_or(0);
-        let ctx_color = ctx_threshold_color(ctx_pct);
-        let cost_str = if self.cumulative_cost > 0.0 {
-            format!("${:.2} session", self.cumulative_cost)
-        } else {
-            "n/a session".to_string()
-        };
-        let mut out = io::stdout();
-        let line = format!(
-            "{}{}{}",
-            self.fmt_color("2", &format!("  {} · ", self.model_name)),
-            self.fmt_color(ctx_color, &format!("{ctx_pct}% ctx")),
-            self.fmt_color("2", &format!(" · {cost_str}")),
-        );
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
-    }
-
     pub fn render_prompt_block(&mut self) {
         let rule: String = "─".repeat(self.max_width.min(80));
         self.write_line(&self.fmt_color("2", &rule));
         self.write_line("");
+        let is_tty = {
+            use std::io::IsTerminal;
+            io::stdout().is_terminal()
+        };
         let mut out = io::stdout();
-        if self.use_color {
-            let _ = write!(out, "\x1b[1;36m❯\x1b[0m \n\x1b[1A\x1b[2C");
+        let seq = if !is_tty {
+            "❯ "
+        } else if self.use_color {
+            "\x1b[1;36m❯\x1b[0m \n\x1b[1A\x1b[2C"
         } else {
-            let _ = write!(out, "❯ \n\x1b[1A\x1b[2C");
+            "❯ \n\x1b[1A\x1b[2C"
+        };
+        if let Err(e) = write!(out, "{seq}").and_then(|()| out.flush()) {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("chela: text render write failed: {e}");
+            }
+            self.delivery_failed.store(true, Ordering::Relaxed);
         }
         let _ = out.flush();
     }
@@ -311,8 +285,10 @@ impl TextRenderer {
         } else {
             "n/a".to_string()
         };
-        let ctx_pct = self.last_context_pct.unwrap_or(0);
-        let ctx_color = ctx_threshold_color(ctx_pct);
+        let (ctx_label, ctx_color) = match self.last_context_pct {
+            Some(pct) => (format!("{pct}%"), ctx_threshold_color(pct)),
+            None => ("?".to_string(), "2"),
+        };
         self.write_line("");
         self.write_line(&format!(
             "{}{}",
@@ -342,7 +318,7 @@ impl TextRenderer {
         self.write_line(&format!(
             "{}{}{}",
             self.fmt_color("2", "  Context    "),
-            self.fmt_color(ctx_color, &format!("{ctx_pct}%")),
+            self.fmt_color(ctx_color, &ctx_label),
             self.fmt_color("2", " used"),
         ));
         self.write_line(&format!(
