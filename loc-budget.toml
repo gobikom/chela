@@ -61,7 +61,8 @@ chela-tools = 2694
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
-chela-transport = 814
+# 814 -> 819 (chela#259): render_status + render_prompt_block tests.
+chela-transport = 819
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 chela = 893

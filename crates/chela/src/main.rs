@@ -14,7 +14,7 @@
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1215,7 +1215,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         } else {
             "API"
         };
-        r.render_welcome(&model_for_pricing, auth_type, "headless");
+        r.render_welcome(
+            &model_for_pricing,
+            auth_type,
+            "headless",
+            skill_summaries.len(),
+            0,
+        );
     }
 
     let stdin = std::io::stdin();
@@ -1223,9 +1229,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut final_code = ExitCode::Clean;
 
     loop {
-        if text_renderer.is_some() {
-            print!("❯ ");
-            let _ = std::io::stdout().flush();
+        if let Some(ref renderer) = text_renderer {
+            let mut r = renderer.lock().unwrap();
+            r.render_prompt_block();
+            r.render_prompt_glyph();
         }
         line.clear();
         match stdin.read_line(&mut line) {
@@ -1250,6 +1257,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         };
 
         let trimmed = prompt.trim();
+        if trimmed == "/status" {
+            if let Some(ref renderer) = text_renderer {
+                renderer.lock().unwrap().render_status();
+            }
+            continue;
+        }
         if trimmed == "/skills" || trimmed == "/" {
             if let Some(ref renderer) = text_renderer {
                 renderer

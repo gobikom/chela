@@ -32,6 +32,11 @@ pub struct TextRenderer {
     session_start: Instant,
     cumulative_cost: f64,
     interactive: bool,
+    model_name: String,
+    auth_type: String,
+    policy_name: String,
+    skill_count: usize,
+    mcp_server_count: usize,
     spinner_stop: Arc<AtomicBool>,
     spinner_handle: Option<JoinHandle<()>>,
     delivery_failed: Arc<AtomicBool>,
@@ -55,6 +60,11 @@ impl TextRenderer {
             session_start: Instant::now(),
             cumulative_cost: 0.0,
             interactive: false,
+            model_name: String::new(),
+            auth_type: String::new(),
+            policy_name: String::new(),
+            skill_count: 0,
+            mcp_server_count: 0,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
@@ -74,6 +84,11 @@ impl TextRenderer {
             session_start: Instant::now(),
             cumulative_cost: 0.0,
             interactive: false,
+            model_name: String::new(),
+            auth_type: String::new(),
+            policy_name: String::new(),
+            skill_count: 0,
+            mcp_server_count: 0,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
@@ -91,18 +106,28 @@ impl TextRenderer {
         self.interactive = interactive;
     }
 
-    pub fn render_welcome(&mut self, model: &str, auth_type: &str, policy: &str) {
+    pub fn render_welcome(
+        &mut self,
+        model: &str,
+        auth_type: &str,
+        policy: &str,
+        skill_count: usize,
+        mcp_server_count: usize,
+    ) {
+        self.model_name = model.to_string();
+        self.auth_type = auth_type.to_string();
+        self.policy_name = policy.to_string();
+        self.skill_count = skill_count;
+        self.mcp_server_count = mcp_server_count;
         self.write_line("");
-        let header = format!("chela v{} ", env!("CARGO_PKG_VERSION"));
-        let model_part = format!("{model} ");
-        let meta = format!("via {auth_type}  {policy}");
         self.write_line(&format!(
-            "{}{}{}",
-            self.fmt_color("2", &header),
-            self.fmt_color("1", &model_part),
-            self.fmt_color("2", &meta),
+            "{}{}  {}{}",
+            self.fmt_color("1;36", "chela"),
+            self.fmt_color("2", &format!(" v{}", env!("CARGO_PKG_VERSION"))),
+            self.fmt_color("1", model),
+            self.fmt_color("2", &format!(" via {auth_type} · {policy}")),
         ));
-        self.write_line(&self.fmt_color("2", "Commands: /skills /status /exit"));
+        self.write_line(&self.fmt_color("2", "/skills  /status  /exit"));
         self.write_line("");
     }
 
@@ -111,11 +136,6 @@ impl TextRenderer {
             self.turn = turn;
             self.tool_count = 0;
             self.turn_start = Some(Instant::now());
-            if self.interactive && turn > 1 {
-                let label = format!("── turn {turn} ");
-                let pad: String = "─".repeat(30usize.saturating_sub(label.len()));
-                self.write_line(&self.fmt_color("2", &format!("{label}{pad}")));
-            }
         }
         self.start_spinner(if turn <= 1 {
             "Initializing"
@@ -224,6 +244,90 @@ impl TextRenderer {
         self.write_line("");
     }
 
+    pub fn render_prompt_block(&mut self) {
+        let rule: String = "─".repeat(self.max_width.min(80));
+        self.write_line(&self.fmt_color("2", &rule));
+        let ctx_pct = self.last_context_pct.unwrap_or(0);
+        let ctx_color = ctx_threshold_color(ctx_pct);
+        let cost_str = if self.cumulative_cost > 0.0 {
+            format!("${:.2} session", self.cumulative_cost)
+        } else {
+            "n/a session".to_string()
+        };
+        self.write_line(&format!(
+            "{}{}{}",
+            self.fmt_color("2", &format!("  {} · ", self.model_name)),
+            self.fmt_color(ctx_color, &format!("{ctx_pct}% ctx")),
+            self.fmt_color("2", &format!(" · {cost_str}")),
+        ));
+    }
+
+    pub fn render_prompt_glyph(&self) {
+        let glyph = if self.use_color {
+            "\x1b[1;36m❯\x1b[0m "
+        } else {
+            "❯ "
+        };
+        let mut out = io::stdout();
+        let _ = write!(out, "{glyph}");
+        let _ = out.flush();
+    }
+
+    pub fn render_status(&self) {
+        let elapsed = format_elapsed(self.session_start.elapsed());
+        let cost_str = if self.cumulative_cost > 0.0 {
+            format!("${:.2}", self.cumulative_cost)
+        } else {
+            "n/a".to_string()
+        };
+        let ctx_pct = self.last_context_pct.unwrap_or(0);
+        let ctx_color = ctx_threshold_color(ctx_pct);
+        self.write_line("");
+        self.write_line(&format!(
+            "{}{}",
+            self.fmt_color("2", "  Model      "),
+            self.fmt_color("36", &self.model_name),
+        ));
+        self.write_line(&format!(
+            "{}{}",
+            self.fmt_color("2", "  Auth       "),
+            self.auth_type,
+        ));
+        self.write_line(&format!(
+            "{}{}",
+            self.fmt_color("2", "  Policy     "),
+            self.policy_name,
+        ));
+        self.write_line(&format!(
+            "{}{} turns · {elapsed}",
+            self.fmt_color("2", "  Session    "),
+            self.turn,
+        ));
+        self.write_line(&format!(
+            "{}{}",
+            self.fmt_color("2", "  Cost       "),
+            self.fmt_color("36", &cost_str),
+        ));
+        self.write_line(&format!(
+            "{}{}{}",
+            self.fmt_color("2", "  Context    "),
+            self.fmt_color(ctx_color, &format!("{ctx_pct}%")),
+            self.fmt_color("2", " used"),
+        ));
+        self.write_line(&format!(
+            "{}{} discovered",
+            self.fmt_color("2", "  Skills     "),
+            self.skill_count,
+        ));
+        self.write_line(&format!(
+            "{}{} servers {}",
+            self.fmt_color("2", "  MCP        "),
+            self.mcp_server_count,
+            self.fmt_color("32", "✓"),
+        ));
+        self.write_line("");
+    }
+
     pub fn render_session_end(&mut self) {
         let elapsed = format_elapsed(self.session_start.elapsed());
         let turns = self.turn;
@@ -236,7 +340,8 @@ impl TextRenderer {
             .last_context_pct
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "?".to_string());
-        self.write_line(&self.fmt_color("2", "────────────────────────────────────────"));
+        let rule: String = "─".repeat(self.max_width.min(80));
+        self.write_line(&self.fmt_color("2", &rule));
         self.write_line(&self.fmt_color(
             "2",
             &format!("Session: {turns} turns · {cost} total · {ctx} context · {elapsed}"),
@@ -412,6 +517,16 @@ impl TextRenderer {
         } else {
             Cow::Owned(first_line.chars().take(budget).collect())
         }
+    }
+}
+
+fn ctx_threshold_color(pct: u8) -> &'static str {
+    if pct >= 80 {
+        "31"
+    } else if pct >= 50 {
+        "33"
+    } else {
+        "2"
     }
 }
 
