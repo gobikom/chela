@@ -197,6 +197,9 @@ impl TextRenderer {
         self.write_line("");
         let mut out = io::stdout();
         for ch in trimmed.chars() {
+            if ch != '\n' && ch != '\r' && ch != '\t' && ch.is_control() {
+                continue;
+            }
             if let Err(e) = write!(out, "{ch}").and_then(|()| out.flush()) {
                 if e.kind() != io::ErrorKind::BrokenPipe {
                     eprintln!("chela: text render write failed: {e}");

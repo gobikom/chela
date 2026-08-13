@@ -685,6 +685,7 @@ struct RuntimeBundle {
     skill_summaries: Vec<(String, String)>,
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
     is_agent_model: bool,
+    mcp_server_count: usize,
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
@@ -843,6 +844,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
 
     // MCP server startup
     let mcp_servers = config.mcp_servers();
+    let mut mcp_server_count: usize = 0;
     let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
         let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
             mcp_servers
@@ -864,6 +866,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         match rt.block_on(chela_rpc::McpRegistry::from_config(&mcp_configs)) {
             Ok(registry) => {
                 let n_servers = registry.server_count();
+                mcp_server_count = n_servers;
                 let tools = registry.tool_defs().to_vec();
                 let n_tools = tools.len();
                 for def in &tools {
@@ -1097,6 +1100,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         skill_summaries,
         skill_files,
         is_agent_model,
+        mcp_server_count,
     })
 }
 
@@ -1123,6 +1127,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         skill_summaries: _,
         skill_files: _,
         is_agent_model: _,
+        mcp_server_count: _,
     } = bundle;
 
     let outcome = {
@@ -1205,6 +1210,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         skill_summaries,
         skill_files,
         is_agent_model,
+        mcp_server_count,
     } = bundle;
 
     if let Some(ref renderer) = text_renderer {
@@ -1220,7 +1226,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             auth_type,
             "headless",
             skill_summaries.len(),
-            0,
+            mcp_server_count,
         );
     }
 

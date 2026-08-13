@@ -11,6 +11,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+fn dirs_next_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 /// A single discovered skill definition.
 #[derive(Debug, Clone)]
 pub struct SkillDef {
@@ -107,17 +111,36 @@ fn find_project_root(cwd: &Path) -> PathBuf {
 
 /// Verify a path resolves within the project root (symlink confinement).
 fn is_confined(path: &Path, root: &Path) -> bool {
-    // Check the symlink's containing directory, not its resolved target.
-    // PRP commands are symlinks (.claude/commands/prp-core/prp-plan.md →
-    // prp-framework/adapters/...) — the symlink itself is inside the project
-    // even though the target is not. Checking parent keeps these discoverable
-    // while still rejecting symlinks planted outside the project tree (#249).
-    let check = path.parent().unwrap_or(path);
-    check
+    let Some(root_canon) = root.canonicalize().ok() else {
+        return false;
+    };
+    let parent = path.parent().unwrap_or(path);
+    let parent_ok = parent
         .canonicalize()
         .ok()
-        .and_then(|canonical| root.canonicalize().ok().map(|r| canonical.starts_with(r)))
-        .unwrap_or(false)
+        .is_some_and(|c| c.starts_with(&root_canon));
+    if !parent_ok {
+        return false;
+    }
+    if !path.is_symlink() {
+        return true;
+    }
+    match path.canonicalize().ok() {
+        Some(target) => {
+            if target.starts_with(&root_canon) {
+                return true;
+            }
+            let home = dirs_next_home();
+            if let Some(h) = home {
+                let repos = h.join("repos");
+                if target.starts_with(&repos) {
+                    return true;
+                }
+            }
+            false
+        }
+        None => false,
+    }
 }
 
 /// Discover skills in a single directory's `.claude/commands/` and `.claude/skills/`.
