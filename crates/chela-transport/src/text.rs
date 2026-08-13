@@ -286,12 +286,11 @@ impl TextRenderer {
         ));
         self.write_line("");
         let mut out = io::stdout();
-        let glyph = if self.use_color {
-            "\x1b[1;36m❯\x1b[0m "
+        if self.use_color {
+            let _ = write!(out, "\x1b[1;36m❯\x1b[0m \n\x1b[1A\x1b[2C");
         } else {
-            "❯ "
-        };
-        let _ = write!(out, "{glyph}");
+            let _ = write!(out, "❯ \n\x1b[1A\x1b[2C");
+        }
         let _ = out.flush();
     }
 
