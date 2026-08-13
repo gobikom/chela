@@ -137,8 +137,9 @@ impl TextRenderer {
             self.tool_count = 0;
             self.turn_start = Some(Instant::now());
             if self.interactive && self.use_color && turn > 1 {
+                self.write_line("");
                 let prefix = "── ";
-                let label = format!("turn {turn}");
+                let label = format!("Turn {turn}");
                 let suffix_len = self
                     .max_width
                     .min(80)
