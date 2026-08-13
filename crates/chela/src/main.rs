@@ -14,7 +14,7 @@
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1223,6 +1223,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut final_code = ExitCode::Clean;
 
     loop {
+        if text_renderer.is_some() {
+            print!("❯ ");
+            let _ = std::io::stdout().flush();
+        }
         line.clear();
         match stdin.read_line(&mut line) {
             Ok(0) => break,
