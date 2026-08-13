@@ -1272,10 +1272,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
 
-        if let Some(ref renderer) = text_renderer {
-            renderer.lock().unwrap().render_prompt_echo(trimmed);
-        }
-
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
             let (skill_name, skill_args) = match name.split_once(' ') {
                 Some((n, a)) => (n, a.trim()),
