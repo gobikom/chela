@@ -244,9 +244,12 @@ impl TextRenderer {
         self.write_line("");
     }
 
-    pub fn render_prompt_block(&mut self) {
+    pub fn render_input_separator(&mut self) {
         let rule: String = "─".repeat(self.max_width.min(80));
         self.write_line(&self.fmt_color("2", &rule));
+    }
+
+    pub fn render_status_line(&self) {
         let ctx_pct = self.last_context_pct.unwrap_or(0);
         let ctx_color = ctx_threshold_color(ctx_pct);
         let cost_str = if self.cumulative_cost > 0.0 {
@@ -254,12 +257,15 @@ impl TextRenderer {
         } else {
             "n/a session".to_string()
         };
-        self.write_line(&format!(
+        let mut out = io::stdout();
+        let line = format!(
             "{}{}{}",
             self.fmt_color("2", &format!("  {} · ", self.model_name)),
             self.fmt_color(ctx_color, &format!("{ctx_pct}% ctx")),
             self.fmt_color("2", &format!(" · {cost_str}")),
-        ));
+        );
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
     }
 
     pub fn render_prompt_glyph(&self) {

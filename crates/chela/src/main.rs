@@ -1229,9 +1229,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut final_code = ExitCode::Clean;
 
     loop {
+        // Input zone: separator + prompt glyph
         if let Some(ref renderer) = text_renderer {
             let mut r = renderer.lock().unwrap();
-            r.render_prompt_block();
+            r.render_input_separator();
             r.render_prompt_glyph();
         }
         line.clear();
@@ -1283,6 +1284,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 continue;
             }
+        }
+
+        if let Some(ref renderer) = text_renderer {
+            renderer.lock().unwrap().render_status_line();
         }
 
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
