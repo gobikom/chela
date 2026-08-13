@@ -111,11 +111,11 @@ impl TextRenderer {
             self.turn = turn;
             self.tool_count = 0;
             self.turn_start = Some(Instant::now());
-        }
-        if self.interactive && turn > 1 {
-            let label = format!("── turn {turn} ");
-            let pad: String = "─".repeat(30usize.saturating_sub(label.len()));
-            self.write_line(&self.fmt_color("2", &format!("{label}{pad}")));
+            if self.interactive && turn > 1 {
+                let label = format!("── turn {turn} ");
+                let pad: String = "─".repeat(30usize.saturating_sub(label.len()));
+                self.write_line(&self.fmt_color("2", &format!("{label}{pad}")));
+            }
         }
         self.start_spinner(if turn <= 1 {
             "Initializing"
