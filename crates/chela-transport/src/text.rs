@@ -465,7 +465,7 @@ impl TextRenderer {
         }
     }
 
-    /// Start a background spinner thread showing `{braille} {label}... ({elapsed})` every 100ms.
+    /// Start a background spinner thread with cyan gradient wave animation.
     fn start_spinner(&mut self, label: &str) {
         self.stop_spinner();
         let stop = Arc::new(AtomicBool::new(false));
@@ -475,17 +475,52 @@ impl TextRenderer {
         let delivery_failed = self.delivery_failed.clone();
         let started = Instant::now();
         self.spinner_handle = Some(thread::spawn(move || {
-            let mut idx: usize = 0;
+            let mut tick: u32 = 0;
             let mut out = io::stdout();
             while !stop.load(Ordering::Relaxed) {
-                let frame = FRAMES[idx % FRAMES.len()];
-                let time_str = format_elapsed(started.elapsed());
-                let line = if use_color {
-                    format!("\r\x1b[2m{frame} {label}... ({time_str})\x1b[0m")
+                let frame = FRAMES[(tick as usize) % FRAMES.len()];
+                let secs = started.elapsed().as_secs();
+                let phrase = if secs < 15 {
+                    &label
+                } else if secs < 45 {
+                    "Working"
                 } else {
-                    format!("\r{frame} {label}... ({time_str})")
+                    "Still working"
                 };
-                if let Err(e) = write!(out, "{line}") {
+                let time_str = format_elapsed(started.elapsed());
+                let text = format!("{phrase}... ({time_str})");
+
+                let rendered = if use_color {
+                    let spinner_color = match (tick / 3) % 4 {
+                        0 => "\x1b[2;36m",
+                        1 => "\x1b[36m",
+                        2 => "\x1b[96m",
+                        _ => "\x1b[36m",
+                    };
+                    let chars: Vec<char> = text.chars().collect();
+                    let len = chars.len();
+                    let gap = 6;
+                    let wave_pos = (tick as usize) % (len + gap);
+                    let mut buf = format!("\r\x1b[2K{spinner_color}  {frame}\x1b[0m ");
+                    for (i, ch) in chars.iter().enumerate() {
+                        let dist = wave_pos.abs_diff(i);
+                        let color = if dist == 0 {
+                            "\x1b[96m"
+                        } else if dist <= 2 {
+                            "\x1b[36m"
+                        } else {
+                            "\x1b[2;36m"
+                        };
+                        buf.push_str(color);
+                        buf.push(*ch);
+                    }
+                    buf.push_str("\x1b[0m");
+                    buf
+                } else {
+                    format!("\r{frame} {text}")
+                };
+
+                if let Err(e) = write!(out, "{rendered}") {
                     if e.kind() != io::ErrorKind::BrokenPipe {
                         eprintln!("chela: text render write failed: {e}");
                         delivery_failed.store(true, Ordering::Relaxed);
@@ -493,7 +528,7 @@ impl TextRenderer {
                     break;
                 }
                 let _ = out.flush();
-                idx += 1;
+                tick += 1;
                 thread::sleep(Duration::from_millis(100));
             }
             if use_color {
