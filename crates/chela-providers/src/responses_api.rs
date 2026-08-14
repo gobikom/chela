@@ -138,7 +138,7 @@ impl ResponsesApiClient {
         // sequence split across chunks cannot corrupt a frame.
         let mut buffer = Vec::new();
         let mut events = Vec::new();
-        let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+        let mut tool_calls: Vec<(String, String, String, String)> = Vec::new();
         let mut completed = false;
         // First server-side error event seen (response.failed/error/incomplete):
         // reported after the loop so the user sees the CAUSE, not just a
@@ -166,8 +166,8 @@ impl ResponsesApiClient {
 
         // Flush accumulated tool calls — argument deltas were concatenated
         // raw and are only now a complete JSON string.
-        for (id, name, input) in tool_calls {
-            events.push(AssistantEvent::ToolUse { id, name, input });
+        for (call_id, _item_id, name, input) in tool_calls {
+            events.push(AssistantEvent::ToolUse { id: call_id, name, input });
         }
         events.push(AssistantEvent::MessageStop);
 
@@ -307,7 +307,7 @@ fn next_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
 fn parse_sse_frame(
     frame: &str,
     events: &mut Vec<AssistantEvent>,
-    tool_calls: &mut Vec<(String, String, String)>,
+    tool_calls: &mut Vec<(String, String, String, String)>,
     completed: &mut bool,
     stream_error: &mut Option<String>,
 ) {
@@ -353,9 +353,7 @@ fn parse_sse_frame(
         "response.output_item.added" => {
             if let Some(item) = value.get("item") {
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    // Missing call_id/name would forward `ToolUse { id: "", name: "" }`
-                    // into the agent loop — log and skip rather than misroute.
-                    let (Some(id), Some(name)) = (
+                    let (Some(call_id), Some(name)) = (
                         item.get("call_id").and_then(Value::as_str),
                         item.get("name").and_then(Value::as_str),
                     ) else {
@@ -365,7 +363,14 @@ fn parse_sse_frame(
                         );
                         return;
                     };
-                    tool_calls.push((id.to_string(), name.to_string(), String::new()));
+                    // Store BOTH call_id and item.id — the delta events
+                    // key by item_id (item.id), not call_id.
+                    let item_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    tool_calls.push((call_id.to_string(), item_id, name.to_string(), String::new()));
                 }
             }
         }
@@ -381,21 +386,20 @@ fn parse_sse_frame(
                     .pointer("/item_id")
                     .or_else(|| value.pointer("/call_id"))
                     .and_then(Value::as_str);
-                // Find the index of the matching tool call. item_id in
-                // the delta may differ from call_id stored at
-                // output_item.added, so fall back to the single open
-                // call when the keyed lookup misses.
+                // Match against both call_id AND item_id stored at
+                // output_item.added — deltas key by item_id while the
+                // tool call is registered by call_id.
                 let idx = if let Some(k) = key {
                     tool_calls
                         .iter()
-                        .position(|(id, _, _)| id == k)
+                        .position(|(call_id, item_id, _, _)| call_id == k || item_id == k)
                         .or_else(|| if tool_calls.len() == 1 { Some(0) } else { None })
                 } else if tool_calls.len() == 1 {
                     Some(0)
                 } else {
                     None
                 };
-                let target = idx.and_then(|i| tool_calls.get_mut(i).map(|(_, _, input)| input));
+                let target = idx.and_then(|i| tool_calls.get_mut(i).map(|(_, _, _, input)| input));
                 match target {
                     Some(input) => input.push_str(delta),
                     None => eprintln!(
@@ -680,9 +684,10 @@ mod tests {
         // accumulator must hold one entry with concatenated arguments.
         assert!(events.is_empty());
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].0, "call_1");
-        assert_eq!(tools[0].1, "get_weather");
-        assert_eq!(tools[0].2, "{\"city\":\"NYC\"}");
+        assert_eq!(tools[0].0, "call_1");     // call_id
+        // tools[0].1 = item_id (may be empty in test fixtures)
+        assert_eq!(tools[0].2, "get_weather"); // name
+        assert_eq!(tools[0].3, "{\"city\":\"NYC\"}"); // input
         assert!(
             err.is_none(),
             "happy path must not record an error: {err:?}"
@@ -726,12 +731,12 @@ mod tests {
         );
 
         assert_eq!(tools.len(), 2);
-        let a = tools.iter().find(|(id, _, _)| id == "call_a").unwrap();
-        let b = tools.iter().find(|(id, _, _)| id == "call_b").unwrap();
-        assert_eq!(a.1, "get_weather");
-        assert_eq!(a.2, "{\"city\":\"NYC\"}");
-        assert_eq!(b.1, "get_time");
-        assert_eq!(b.2, "{\"zone\":\"UTC\"}");
+        let a = tools.iter().find(|(call_id, _, _, _)| call_id == "call_a").unwrap();
+        let b = tools.iter().find(|(call_id, _, _, _)| call_id == "call_b").unwrap();
+        assert_eq!(a.2, "get_weather"); // name
+        assert_eq!(a.3, "{\"city\":\"NYC\"}"); // input
+        assert_eq!(b.2, "get_time");
+        assert_eq!(b.3, "{\"zone\":\"UTC\"}");
     }
 
     #[test]
@@ -758,7 +763,7 @@ mod tests {
             &mut completed,
             &mut err,
         );
-        assert!(tools.iter().all(|(_, _, input)| input.is_empty()));
+        assert!(tools.iter().all(|(_, _, _, input)| input.is_empty()));
     }
 
     #[test]
