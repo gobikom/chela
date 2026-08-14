@@ -58,11 +58,26 @@ pub struct StreamOutcome {
 
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
+
+    /// Drop any server-side conversation state (subprocess session, response ID, etc.)
+    /// so the next `stream()` starts a fresh conversation.
+    ///
+    /// Default `Ok(())`: direct-API clients (Responses API with no server state) need
+    /// not implement this. Subprocess-based clients (agent/ mode) MUST override to
+    /// drop the subprocess session, preventing Claude-side context from leaking
+    /// across tasks.
+    fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         (**self).stream(request)
+    }
+
+    fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        (**self).reset_conversation()
     }
 }
 
@@ -459,6 +474,31 @@ where
     #[must_use]
     pub fn should_compact_by_budget(&self) -> bool {
         self.usage_tracker.should_compact()
+    }
+
+    /// Reset conversation state for a new task in a persistent (interactive) session.
+    ///
+    /// Preserves the runtime infrastructure — the API client object itself (connections,
+    /// auth), the tool executor (MCP connections), the policy engine, the system prompt,
+    /// compaction config, and the observer — but clears the session, turn counter, usage
+    /// tracker, tool cache, and any server-side conversation state held by the API client.
+    ///
+    /// The context window is captured and re-applied so a model-specific window (e.g. 1M
+    /// for Opus) is not lost to the default (200K). Tool cache is invalidated so stubs from
+    /// the prior task's history do not leak into the new conversation (same rationale as
+    /// [`Self::compact_now`]). The API client's conversation state is dropped so
+    /// subprocess-side context (a Claude `AgentSession`) does not carry across.
+    pub fn reset(&mut self) -> Result<(), RuntimeError> {
+        // Fail fast: the fallible call runs first so a failure leaves the
+        // runtime in its pre-reset state rather than half-cleared.
+        self.api_client.reset_conversation()?;
+        let context_window = self.usage_tracker.context_window_size();
+        self.session = Session::new();
+        self.turn_number = 0;
+        self.usage_tracker =
+            UsageTracker::from_session(&self.session).with_context_window(context_window);
+        self.tool_executor.invalidate_tool_cache();
+        Ok(())
     }
 
     /// The estimated-token size a compacted session has to fit under.
@@ -2651,5 +2691,111 @@ mod tests {
 
         let calls = unsafe { &*observer_ptr }.calls();
         assert_eq!(calls, vec![ObserverCall::Text("hello".to_string())]);
+    }
+
+    // ---- chela#276: interactive persistence reset tests ----
+
+    #[test]
+    fn reset_clears_state_preserves_window() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000_000);
+
+        // Run a turn so the session and turn counter gain state.
+        let _ = runtime.run_turn("hello");
+        assert!(!runtime.session().messages.is_empty());
+
+        runtime.reset().expect("reset should succeed");
+
+        assert_eq!(runtime.session().messages.len(), 0);
+        // Context window preserved across reset (model-specific, not default).
+        assert_eq!(runtime.budget().context_window_size(), 1_000_000);
+    }
+
+    #[test]
+    fn boxed_api_client_forwards_reset_conversation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct TrackingClient {
+            reset_called: Arc<AtomicBool>,
+        }
+        impl ApiClient for TrackingClient {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![AssistantEvent::MessageStop]))
+            }
+            fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+                self.reset_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut boxed: Box<dyn ApiClient> = Box::new(TrackingClient {
+            reset_called: flag.clone(),
+        });
+        boxed.reset_conversation().unwrap();
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "reset must reach inner client through Box"
+        );
+    }
+
+    #[test]
+    fn reset_invokes_cache_invalidation_and_api_reset() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct TrackingApi {
+            reset_called: Arc<AtomicBool>,
+        }
+        impl ApiClient for TrackingApi {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![AssistantEvent::MessageStop]))
+            }
+            fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+                self.reset_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let api_reset = Arc::new(AtomicBool::new(false));
+        let cache_events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let cache_events_clone = cache_events.clone();
+
+        let recorder = CacheEventRecorder {
+            events: cache_events_clone,
+        };
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TrackingApi {
+                reset_called: api_reset.clone(),
+            },
+            recorder,
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(500_000);
+
+        let _ = runtime.run_turn("hello");
+
+        runtime.reset().expect("reset should succeed");
+
+        assert!(
+            api_reset.load(Ordering::SeqCst),
+            "reset must call api_client.reset_conversation()"
+        );
+        assert!(
+            cache_events.borrow().contains(&"invalidate".to_string()),
+            "reset must call tool_executor.invalidate_tool_cache()"
+        );
+        assert_eq!(runtime.budget().context_window_size(), 500_000);
+        assert_eq!(runtime.session().messages.len(), 0);
     }
 }

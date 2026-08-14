@@ -726,6 +726,10 @@ impl PolicyAwareBridge {
         }
     }
 
+    pub fn invalidate_cache(&mut self) {
+        self.executor.invalidate_tool_cache();
+    }
+
     fn build_name_map(executor: &ChelaToolExecutor) -> Vec<(String, String)> {
         let mut seen = std::collections::HashMap::new();
         let mut map = Vec::new();
@@ -1067,6 +1071,14 @@ impl ApiClient for AnthropicRuntimeClient {
                 provider_finished: true,
             })
         })
+    }
+
+    fn reset_conversation(&mut self) -> Result<(), chela_kernel::RuntimeError> {
+        self.session = None;
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.invalidate_cache();
+        }
+        Ok(())
     }
 }
 

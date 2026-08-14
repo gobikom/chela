@@ -531,6 +531,22 @@ impl TurnObserver for VerboseObserver {
     }
 }
 
+/// Lock the text renderer, recovering from a poisoned mutex with a one-time
+/// diagnostic. Centralizes the `PoisonError::into_inner` pattern so every
+/// call site gets the same recovery + logging behaviour (chela#276 review R2).
+fn lock_renderer(mutex: &Mutex<TextRenderer>) -> std::sync::MutexGuard<'_, TextRenderer> {
+    mutex.lock().unwrap_or_else(|e| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "chela: renderer mutex poisoned — recovering (display state may be inconsistent)"
+            );
+        }
+        e.into_inner()
+    })
+}
+
 /// Maps kernel turn callbacks onto text renderer calls, providing human-readable
 /// ANSI output when `--output-format text` is active (chela#226).
 struct TextObserver {
@@ -540,12 +556,12 @@ struct TextObserver {
 
 impl TurnObserver for TextObserver {
     fn on_turn_start(&mut self, turn: u32) {
-        self.renderer.lock().unwrap().render_turn_start(turn);
+        lock_renderer(&self.renderer).render_turn_start(turn);
     }
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
-        self.renderer.lock().unwrap().render_tool_call(name, input);
+        lock_renderer(&self.renderer).render_tool_call(name, input);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         let elapsed = self
@@ -553,25 +569,19 @@ impl TurnObserver for TextObserver {
             .remove(id)
             .map(|start| start.elapsed())
             .unwrap_or_default();
-        self.renderer
-            .lock()
-            .unwrap()
-            .render_tool_result(output, is_error, elapsed);
+        lock_renderer(&self.renderer).render_tool_result(output, is_error, elapsed);
     }
     fn on_assistant_text(&mut self, text: &str) {
-        self.renderer.lock().unwrap().render_message(text);
+        lock_renderer(&self.renderer).render_message(text);
     }
     fn on_context_usage(&mut self, pct: u8) {
-        self.renderer.lock().unwrap().render_context_usage(pct);
+        lock_renderer(&self.renderer).render_context_usage(pct);
     }
     fn on_compact(&mut self, before: usize, after: usize) {
-        self.renderer.lock().unwrap().render_compact(before, after);
+        lock_renderer(&self.renderer).render_compact(before, after);
     }
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
-        self.renderer
-            .lock()
-            .unwrap()
-            .render_policy_block(policy_id, reason);
+        lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
     }
 }
 
@@ -1155,7 +1165,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
             // Text mode: render the turn summary to stdout via TextRenderer.
             if let Some(ref renderer) = text_renderer {
-                renderer.lock().unwrap().render_turn_end(
+                lock_renderer(renderer).render_turn_end(
                     stop_reason,
                     cost,
                     summary.context_exhausted,
@@ -1173,7 +1183,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             // about a run it never received.
             let text_failed = text_renderer
                 .as_ref()
-                .is_some_and(|r| r.lock().unwrap().delivery_failed());
+                .is_some_and(|r| lock_renderer(r).delivery_failed());
             if emitter.delivery_failed() || text_failed {
                 ExitCode::Internal
             } else {
@@ -1214,7 +1224,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     } = bundle;
 
     if let Some(ref renderer) = text_renderer {
-        let mut r = renderer.lock().unwrap();
+        let mut r = lock_renderer(renderer);
         r.set_interactive(true);
         let auth_type = if is_agent_model {
             "subscription"
@@ -1234,14 +1244,26 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut line = String::new();
     let mut final_code = ExitCode::Clean;
 
+    // Render the per-task session summary. Called at every task boundary and every
+    // process exit path so the summary is never skipped — a persistent REPL completes
+    // multiple tasks, each of which deserves its own summary line.
+    let render_end = |text_renderer: &Option<Arc<Mutex<TextRenderer>>>| {
+        if let Some(ref renderer) = text_renderer {
+            lock_renderer(renderer).render_session_end();
+        }
+    };
+
     loop {
         // Input zone: separator + status + blank + ❯ prompt
         if let Some(ref renderer) = text_renderer {
-            renderer.lock().unwrap().render_prompt_block();
+            lock_renderer(renderer).render_prompt_block();
         }
         line.clear();
         match stdin.read_line(&mut line) {
-            Ok(0) => break,
+            Ok(0) => {
+                render_end(&text_renderer);
+                break;
+            }
             Ok(_) => {}
             Err(e) => {
                 final_code = fail_aware(
@@ -1252,28 +1274,29 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     "stdin",
                     &e.to_string(),
                 );
+                render_end(&text_renderer);
                 break;
             }
         }
         let prompt = match classify_line(&line) {
             LineAction::Skip => continue,
-            LineAction::Quit => break,
+            LineAction::Quit => {
+                render_end(&text_renderer);
+                break;
+            }
             LineAction::Send(s) => s,
         };
 
         let trimmed = prompt.trim();
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
-                renderer.lock().unwrap().render_status();
+                lock_renderer(renderer).render_status();
             }
             continue;
         }
         if trimmed == "/skills" || trimmed == "/" {
             if let Some(ref renderer) = text_renderer {
-                renderer
-                    .lock()
-                    .unwrap()
-                    .render_skill_list(&skill_summaries, None);
+                lock_renderer(renderer).render_skill_list(&skill_summaries, None);
             }
             continue;
         }
@@ -1281,10 +1304,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let prefix = prefix.trim();
             if !prefix.is_empty() {
                 if let Some(ref renderer) = text_renderer {
-                    renderer
-                        .lock()
-                        .unwrap()
-                        .render_skill_list(&skill_summaries, Some(prefix));
+                    lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
                 }
                 continue;
             }
@@ -1299,7 +1319,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 match std::fs::read_to_string(path) {
                     Ok(mut content) => {
                         if let Some(ref renderer) = text_renderer {
-                            renderer.lock().unwrap().render_skill_loaded(skill_name);
+                            lock_renderer(renderer).render_skill_loaded(skill_name);
                         }
                         if !is_agent_model {
                             content.push_str(
@@ -1329,7 +1349,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     Err(e) => {
                         if let Some(ref renderer) = text_renderer {
-                            renderer.lock().unwrap().render_error(
+                            lock_renderer(renderer).render_error(
                                 "skill",
                                 &format!("could not read /{skill_name}: {e}"),
                                 false,
@@ -1365,7 +1385,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 });
                 let stop_reason = stop_reason_for(&summary);
                 if let Some(ref renderer) = text_renderer {
-                    renderer.lock().unwrap().render_turn_end(
+                    lock_renderer(renderer).render_turn_end(
                         stop_reason,
                         cost,
                         summary.context_exhausted,
@@ -1378,19 +1398,49 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 });
                 let text_failed = text_renderer
                     .as_ref()
-                    .is_some_and(|r| r.lock().unwrap().delivery_failed());
+                    .is_some_and(|r| lock_renderer(r).delivery_failed());
                 if emitter.delivery_failed() || text_failed {
+                    // Delivery failure is infrastructure-fatal — a broken stdout pipe
+                    // does not heal on a task boundary.
                     final_code = ExitCode::Internal;
+                    render_end(&text_renderer);
                     break;
                 }
                 if !matches!(summary.ended, TurnEnd::AssistantStopped) {
-                    final_code = exit_code_for_completed_turn(summary.ended);
-                    break;
+                    // Task completed (Done/DoneFailed/ContextExhausted) — render the
+                    // session summary, reset conversation state, and loop back for the
+                    // next task. The process stays alive.
+                    render_end(&text_renderer);
+                    if let Some(ref renderer) = text_renderer {
+                        lock_renderer(renderer).reset_session();
+                    }
+                    // Re-check delivery after render_end/reset_session — a write
+                    // failure during session summary is otherwise invisible until
+                    // the next turn's checkpoint.
+                    let text_failed = text_renderer
+                        .as_ref()
+                        .is_some_and(|r| lock_renderer(r).delivery_failed());
+                    if emitter.delivery_failed() || text_failed {
+                        final_code = ExitCode::Internal;
+                        break;
+                    }
+                    if let Err(e) = runtime.reset() {
+                        final_code = fail_aware(
+                            &emitter,
+                            text_renderer.as_ref(),
+                            output_format,
+                            ExitCode::Internal,
+                            "runtime_reset_failed",
+                            &e.to_string(),
+                        );
+                        break;
+                    }
                 }
+                // AssistantStopped: continue the loop with the same conversation.
             }
             Err(error) => {
                 let (code, error_code) = exit_outcome_for_turn_error(&error);
-                final_code = fail_aware(
+                let outcome = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
                     output_format,
@@ -1398,12 +1448,55 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     error_code,
                     &error.to_string(),
                 );
-                break;
+                // Delivery outranks reported outcome (same precedence as
+                // run_one_shot and fail_aware's own Internal demotion).
+                let text_failed = text_renderer
+                    .as_ref()
+                    .is_some_and(|r| lock_renderer(r).delivery_failed());
+                if emitter.delivery_failed() || text_failed {
+                    final_code = ExitCode::Internal;
+                    render_end(&text_renderer);
+                    break;
+                }
+                // Auth failure is unrecoverable — exit.
+                if code == ExitCode::ProviderAuth {
+                    final_code = outcome;
+                    render_end(&text_renderer);
+                    break;
+                }
+                // Terminal policy denial — caller must terminate (chela-policy
+                // DenyTerminal invariant, design §7).
+                if code == ExitCode::PolicyBlock {
+                    final_code = outcome;
+                    render_end(&text_renderer);
+                    break;
+                }
+                // Other errors (task failure): reset and continue.
+                render_end(&text_renderer);
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).reset_session();
+                }
+                // Re-check delivery after render_end/reset_session.
+                let text_failed = text_renderer
+                    .as_ref()
+                    .is_some_and(|r| lock_renderer(r).delivery_failed());
+                if emitter.delivery_failed() || text_failed {
+                    final_code = ExitCode::Internal;
+                    break;
+                }
+                if let Err(e) = runtime.reset() {
+                    final_code = fail_aware(
+                        &emitter,
+                        text_renderer.as_ref(),
+                        output_format,
+                        ExitCode::Internal,
+                        "runtime_reset_failed",
+                        &e.to_string(),
+                    );
+                    break;
+                }
             }
         }
-    }
-    if let Some(ref renderer) = text_renderer {
-        renderer.lock().unwrap().render_session_end();
     }
     final_code
 }
@@ -1488,17 +1581,14 @@ fn fail_aware(
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
         if let Some(renderer) = text_renderer {
-            renderer
-                .lock()
-                .unwrap()
-                .render_error(error_code, message, true);
+            lock_renderer(renderer).render_error(error_code, message, true);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
             eprintln!("❌ [{error_code}] {message}");
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
-    let text_failed = text_renderer.is_some_and(|r| r.lock().unwrap().delivery_failed());
+    let text_failed = text_renderer.is_some_and(|r| lock_renderer(r).delivery_failed());
     let base = fail(emitter, code, error_code, message);
     if emitter.delivery_failed() || text_failed {
         ExitCode::Internal

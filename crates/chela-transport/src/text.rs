@@ -358,6 +358,25 @@ impl TextRenderer {
         ));
     }
 
+    /// Reset per-task display state for the next task in a persistent (interactive)
+    /// session.
+    ///
+    /// Stops any running spinner, clears task-scoped counters and cost, and restarts the
+    /// session clock for the next task. Preserves persistent metadata: the interactive
+    /// flag, terminal properties (`use_color`, `max_width`), model/auth/policy labels,
+    /// skill/MCP counts, and — critically — the `delivery_failed` flag, which is
+    /// infrastructure-fatal regardless of task boundary (a broken stdout pipe does not
+    /// heal on a task boundary).
+    pub fn reset_session(&mut self) {
+        self.stop_spinner();
+        self.turn = 0;
+        self.tool_count = 0;
+        self.last_context_pct = None;
+        self.turn_start = None;
+        self.session_start = Instant::now();
+        self.cumulative_cost = 0.0;
+    }
+
     pub fn render_skill_loaded(&mut self, skill_name: &str) {
         self.write_line(&self.fmt_color("36", &format!("Loaded skill: {skill_name}")));
     }
@@ -447,9 +466,9 @@ impl TextRenderer {
         let mut out = io::stdout();
         let result = writeln!(out, "{line}").and_then(|()| out.flush());
         if let Err(e) = result {
+            self.delivery_failed.store(true, Ordering::Relaxed);
             if e.kind() != io::ErrorKind::BrokenPipe {
                 eprintln!("chela: text render write failed: {e}");
-                self.delivery_failed.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -510,9 +529,9 @@ impl TextRenderer {
                 };
 
                 if let Err(e) = write!(out, "{rendered}") {
+                    delivery_failed.store(true, Ordering::Relaxed);
                     if e.kind() != io::ErrorKind::BrokenPipe {
                         eprintln!("chela: text render write failed: {e}");
-                        delivery_failed.store(true, Ordering::Relaxed);
                     }
                     break;
                 }
@@ -802,5 +821,23 @@ mod tests {
     fn delivery_failed_starts_false() {
         let renderer = TextRenderer::with_settings(false, 120);
         assert!(!renderer.delivery_failed());
+    }
+
+    #[test]
+    fn reset_session_clears_task_state_preserves_metadata() {
+        let mut r = TextRenderer::with_settings(false, 80);
+        r.set_interactive(true);
+        r.cumulative_cost = 1.5;
+        r.turn = 3;
+        r.tool_count = 10;
+        r.last_context_pct = Some(45);
+
+        r.reset_session();
+
+        assert_eq!(r.turn, 0);
+        assert_eq!(r.tool_count, 0);
+        assert_eq!(r.cumulative_cost, 0.0);
+        assert!(r.last_context_pct.is_none());
+        assert!(r.interactive, "interactive flag must be preserved");
     }
 }
