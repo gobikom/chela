@@ -663,6 +663,24 @@ fn credentials_home_dir() -> io::Result<PathBuf> {
 /// not only for `PolicyContext`: the narrower chela-own-store-only trigger this comment
 /// used to describe was closed once `bench/run.py` (PR #109) started passing `--policy
 /// allow-all` explicitly, making that narrower trigger's bench-compatibility reason moot.
+/// Codex subscription auth files that may exist, in resolution order:
+/// chela's own store first, the official Codex CLI's file second.
+///
+/// `~/.codex/auth.json` is READ-ONLY here — it exists for the
+/// `--policy` headless detection the same way `claude_code_credential_paths`
+/// does, and as an import source for
+/// [`crate::codex_auth_store::import_from_codex_cli`]; chela never writes it.
+pub fn codex_credential_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(home) = credentials_home_dir() {
+        paths.push(home.join("codex-auth").join("default.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(PathBuf::from(home).join(".codex").join("auth.json"));
+    }
+    paths
+}
+
 pub fn claude_code_credential_paths() -> Vec<PathBuf> {
     let home = if let Some(path) = std::env::var_os("CLAUDE_CONFIG_HOME") {
         PathBuf::from(path)

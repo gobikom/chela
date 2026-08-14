@@ -373,8 +373,7 @@ pub struct EventLogConfig {
 /// `CHELA_LOG_PROMPTS`. Always available — NOT gated by `CHELA_EVENT_LOG`,
 /// so stdout events carry agent identity even without file-based logging.
 pub fn agent_config() -> (String, bool) {
-    let agent_id =
-        std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
     let log_prompts = std::env::var("CHELA_LOG_PROMPTS").as_deref() == Ok("1");
     (agent_id, log_prompts)
 }
@@ -383,15 +382,12 @@ pub fn agent_config() -> (String, bool) {
 ///
 /// Reads `CHELA_AGENT_ID` (defaults to `"chela"`), `CHELA_SESSION_NAME` (defaults to the
 /// agent ID), and `CHELA_LOG_PROMPTS` (opt-in prompt capture, defaults to off).
-pub fn event_log_config_if_enabled(
-    unix_secs: u64,
-) -> Result<Option<EventLogConfig>, ConfigError> {
+pub fn event_log_config_if_enabled(unix_secs: u64) -> Result<Option<EventLogConfig>, ConfigError> {
     let (agent_id, log_prompts) = agent_config();
     if std::env::var("CHELA_EVENT_LOG").as_deref() != Ok("1") {
         return Ok(None);
     }
-    let session =
-        std::env::var("CHELA_SESSION_NAME").unwrap_or_else(|_| agent_id.clone());
+    let session = std::env::var("CHELA_SESSION_NAME").unwrap_or_else(|_| agent_id.clone());
     let path = event_log_path(&agent_id, &session, unix_secs)?;
     Ok(Some(EventLogConfig {
         path,
@@ -571,8 +567,8 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
-        DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
+        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL,
+        MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -1021,7 +1017,10 @@ mod tests {
     fn event_log_config_returns_none_when_event_log_not_set() {
         with_env(&[("CHELA_EVENT_LOG", None)], || {
             let result = event_log_config_if_enabled(0).expect("no error");
-            assert!(result.is_none(), "must be None when CHELA_EVENT_LOG is unset");
+            assert!(
+                result.is_none(),
+                "must be None when CHELA_EVENT_LOG is unset"
+            );
         });
     }
 
@@ -1071,7 +1070,10 @@ mod tests {
                 let config = event_log_config_if_enabled(0)
                     .expect("no error")
                     .expect("Some");
-                assert!(!config.log_prompts, "must be false when CHELA_LOG_PROMPTS not set");
+                assert!(
+                    !config.log_prompts,
+                    "must be false when CHELA_LOG_PROMPTS not set"
+                );
             },
         );
         with_env(

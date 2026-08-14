@@ -166,7 +166,11 @@ traceability.
 | crates/chela-context/src/tool_cache.rs | per-run tool-result cache — epoch-invalidated, in-memory, returns a short stub for a repeat call rather than replaying content (M6, #103). No claw-code counterpart: upstream re-executes every tool call and has no notion of standing in for an earlier result |
 | crates/chela-providers/src/agent_sdk.rs | Agent SDK subprocess provider — spawns the `claude` binary with stream-json in/out for `agent/*` models, so Claude Code subscription tokens work without a raw API key (M5, #57/#60). No claw-code counterpart: claw-code is a client of the Anthropic HTTP API, not of the Claude Code CLI protocol |
 | crates/chela-providers/src/openai.rs | OpenAI Chat Completions streaming client — GPT/GLM models via OpenAI-compatible API (v1.1, #196). No claw-code counterpart |
-| crates/chela-providers/src/provider.rs | Provider abstraction — ProviderKind enum (Anthropic/OpenAI/GLM), provider-aware auth resolution (v1.1, #196). No claw-code counterpart |
+| crates/chela-providers/src/provider.rs | Provider abstraction — ProviderKind enum (Anthropic/OpenAI/GLM/ChatGptCodex), provider-aware auth resolution (v1.1, #196; ChatGptCodex added #222). No claw-code counterpart |
+| crates/chela-providers/src/codex_auth.rs | ChatGPT/Codex OAuth token model — CodexAuth struct with is_expired, shared CLIENT_ID/ISSUER constants (#222). Ported from thClaws. No claw-code counterpart |
+| crates/chela-providers/src/codex_auth_store.rs | ChatGPT/Codex token persistence — atomic save/load, ~/.codex/auth.json import, JWT exp extraction, token refresh (#222). Ported from thClaws. No claw-code counterpart |
+| crates/chela-providers/src/login_codex.rs | ChatGPT/Codex device-code OAuth flow — 5-step flow against auth.openai.com, account_id extraction from JWT (#222). Ported from thClaws. No claw-code counterpart |
+| crates/chela-providers/src/responses_api.rs | OpenAI Responses API streaming client — chatgpt.com/backend-api/codex endpoint, flat tool schema, function_call/function_call_output history (#222). No claw-code counterpart |
 | crates/chela-rpc/src/jsonrpc.rs | JSON-RPC 2.0 request/response types for MCP communication (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/mcp.rs | MCP client — stdio transport, tool discovery, tool call dispatch (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/names.rs | Tool name prefixing, validation, and reverse mapping for MCP server namespacing (v1.1, #186). No claw-code counterpart |

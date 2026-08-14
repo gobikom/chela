@@ -25,8 +25,8 @@ pub use compact::{
     CompactionResult,
 };
 pub use config::{
-    agent_config, default_home, event_log_path, event_log_config_if_enabled, EventLogConfig, ChelaConfig, ConfigError, LoopConfig,
-    OAuthConfig, CHELA_HOME_ENV,
+    agent_config, default_home, event_log_config_if_enabled, event_log_path, ChelaConfig,
+    ConfigError, EventLogConfig, LoopConfig, OAuthConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
     done_reported_success, evaluate_policy, ApiClient, ApiRequest, AssistantEvent,

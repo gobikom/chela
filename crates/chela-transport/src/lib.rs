@@ -673,7 +673,10 @@ mod tests {
 
     fn emitter() -> (StreamEmitter, Recorder) {
         let recorder = Recorder::default();
-        (StreamEmitter::new(Box::new(recorder.clone()), "test-agent"), recorder)
+        (
+            StreamEmitter::new(Box::new(recorder.clone()), "test-agent"),
+            recorder,
+        )
     }
 
     #[test]
@@ -1395,9 +1398,11 @@ mod tests {
     #[test]
     fn event_envelope_serializes_ts_and_agent() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::Message {
-            text: "hi".to_string(),
-        }).expect("emit");
+        emitter
+            .emit(&Event::Message {
+                text: "hi".to_string(),
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
@@ -1429,10 +1434,12 @@ mod tests {
     fn heartbeat_no_ts_collision() {
         // Heartbeat uses `heartbeat_unix_secs`, envelope uses `ts` — no field collision.
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::Heartbeat {
-            heartbeat_unix_secs: 1234567890,
-            context_pct: Some(42),
-        }).expect("emit");
+        emitter
+            .emit(&Event::Heartbeat {
+                heartbeat_unix_secs: 1234567890,
+                context_pct: Some(42),
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
@@ -1452,14 +1459,16 @@ mod tests {
     #[test]
     fn process_start_serializes_all_fields() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::ProcessStart {
-            model: "claude-sonnet-5".to_string(),
-            cwd: "/tmp/work".to_string(),
-            version: "1.7.0".to_string(),
-            interactive: true,
-            skill_count: 5,
-            mcp_server_count: 2,
-        }).expect("emit");
+        emitter
+            .emit(&Event::ProcessStart {
+                model: "claude-sonnet-5".to_string(),
+                cwd: "/tmp/work".to_string(),
+                version: "1.7.0".to_string(),
+                interactive: true,
+                skill_count: 5,
+                mcp_server_count: 2,
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
@@ -1475,12 +1484,14 @@ mod tests {
     #[test]
     fn process_end_serializes_all_fields() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::ProcessEnd {
-            tasks_completed: 3,
-            total_cost_usd: 1.25,
-            duration_secs: 120.0,
-            exit_code: 0,
-        }).expect("emit");
+        emitter
+            .emit(&Event::ProcessEnd {
+                tasks_completed: 3,
+                total_cost_usd: 1.25,
+                duration_secs: 120.0,
+                exit_code: 0,
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
@@ -1494,46 +1505,60 @@ mod tests {
     #[test]
     fn task_start_with_prompt_serializes() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::TaskStart {
-            task_number: 1,
-            prompt: Some("do the thing".to_string()),
-            prompt_truncated: false,
-        }).expect("emit");
+        emitter
+            .emit(&Event::TaskStart {
+                task_number: 1,
+                prompt: Some("do the thing".to_string()),
+                prompt_truncated: false,
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
         assert_eq!(value["type"], "task_start");
         assert_eq!(value["task_number"], 1);
         assert_eq!(value["prompt"], "do the thing");
-        assert!(!value.get("prompt_truncated").is_some_and(|v| v.as_bool().unwrap_or(false)));
+        assert!(!value
+            .get("prompt_truncated")
+            .is_some_and(|v| v.as_bool().unwrap_or(false)));
     }
 
     #[test]
     fn task_start_without_prompt_omits_field() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::TaskStart {
-            task_number: 1,
-            prompt: None,
-            prompt_truncated: false,
-        }).expect("emit");
+        emitter
+            .emit(&Event::TaskStart {
+                task_number: 1,
+                prompt: None,
+                prompt_truncated: false,
+            })
+            .expect("emit");
 
         let text = recorder.text();
         let value: serde_json::Value =
             serde_json::from_str(text.lines().next().expect("a line")).expect("json");
         assert_eq!(value["type"], "task_start");
         assert_eq!(value["task_number"], 1);
-        assert!(value.get("prompt").is_none(), "prompt must be absent when None: {text}");
-        assert!(value.get("prompt_truncated").is_none(), "prompt_truncated must be absent when false: {text}");
+        assert!(
+            value.get("prompt").is_none(),
+            "prompt must be absent when None: {text}"
+        );
+        assert!(
+            value.get("prompt_truncated").is_none(),
+            "prompt_truncated must be absent when false: {text}"
+        );
     }
 
     #[test]
     fn task_start_truncated_flag_appears_when_true() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::TaskStart {
-            task_number: 1,
-            prompt: Some("x".repeat(10_001)),
-            prompt_truncated: true,
-        }).expect("emit");
+        emitter
+            .emit(&Event::TaskStart {
+                task_number: 1,
+                prompt: Some("x".repeat(10_001)),
+                prompt_truncated: true,
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
@@ -1602,26 +1627,43 @@ mod tests {
         });
 
         let written = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8");
-        let task_starts = written.lines().filter(|l| l.contains("\"type\":\"task_start\"")).count();
-        let turn_starts = written.lines().filter(|l| l.contains("\"type\":\"turn_start\"")).count();
-        assert_eq!(task_starts, 1, "exactly one task_start per prompt:\n{written}");
-        assert_eq!(turn_starts, 2, "one turn_start per API iteration:\n{written}");
+        let task_starts = written
+            .lines()
+            .filter(|l| l.contains("\"type\":\"task_start\""))
+            .count();
+        let turn_starts = written
+            .lines()
+            .filter(|l| l.contains("\"type\":\"turn_start\""))
+            .count();
+        assert_eq!(
+            task_starts, 1,
+            "exactly one task_start per prompt:\n{written}"
+        );
+        assert_eq!(
+            turn_starts, 2,
+            "one turn_start per API iteration:\n{written}"
+        );
         // The single task_start carries the prompt; the turn_starts must not.
         assert!(written.contains("do a tool thing"));
         let prompt_count = written.matches("do a tool thing").count();
-        assert_eq!(prompt_count, 1, "prompt text appears exactly once (AC3):\n{written}");
+        assert_eq!(
+            prompt_count, 1,
+            "prompt text appears exactly once (AC3):\n{written}"
+        );
     }
 
     #[test]
     fn task_end_serializes_all_fields() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::TaskEnd {
-            task_number: 2,
-            turns: 3,
-            cost_usd: 0.05,
-            duration_secs: 30.0,
-            exit_reason: Some("done".to_string()),
-        }).expect("emit");
+        emitter
+            .emit(&Event::TaskEnd {
+                task_number: 2,
+                turns: 3,
+                cost_usd: 0.05,
+                duration_secs: 30.0,
+                exit_reason: Some("done".to_string()),
+            })
+            .expect("emit");
 
         let value: serde_json::Value =
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
@@ -1636,16 +1678,21 @@ mod tests {
     #[test]
     fn task_end_without_exit_reason_omits_field() {
         let (emitter, recorder) = emitter();
-        emitter.emit(&Event::TaskEnd {
-            task_number: 1,
-            turns: 1,
-            cost_usd: 0.0,
-            duration_secs: 5.0,
-            exit_reason: None,
-        }).expect("emit");
+        emitter
+            .emit(&Event::TaskEnd {
+                task_number: 1,
+                turns: 1,
+                cost_usd: 0.0,
+                duration_secs: 5.0,
+                exit_reason: None,
+            })
+            .expect("emit");
 
         let text = recorder.text();
-        assert!(!text.contains("exit_reason"), "exit_reason must be absent when None: {text}");
+        assert!(
+            !text.contains("exit_reason"),
+            "exit_reason must be absent when None: {text}"
+        );
     }
 
     #[test]

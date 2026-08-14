@@ -10,11 +10,15 @@
 pub mod agent_sdk;
 pub mod anthropic;
 pub mod client;
+pub mod codex_auth;
+pub mod codex_auth_store;
 pub mod error;
 pub mod login;
+pub mod login_codex;
 pub mod oauth;
 pub mod openai;
 pub mod provider;
+pub mod responses_api;
 pub mod secret;
 pub mod sse;
 pub mod types;
@@ -27,6 +31,8 @@ pub use client::{
     oauth_token_is_expired, read_base_url, resolve_saved_oauth_token, resolve_startup_auth,
     AnthropicClient, AuthSource, MessageStream, AGENT_MODEL_PREFIX, CHELA_MODEL_PREFIX,
 };
+pub use codex_auth::CodexAuth;
+pub use codex_auth_store::{resolve_for_profile, save_for_profile};
 pub use error::{
     classify_auth_failure, ApiError, BaseUrlProblem, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
     CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
@@ -36,12 +42,13 @@ pub use login::{
     LoginError, CALLBACK_TIMEOUT,
 };
 pub use oauth::{
-    claude_code_credential_paths, clear_oauth_credentials, code_challenge_s256, credentials_path,
-    generate_pkce_pair, generate_state, load_oauth_credentials, load_oauth_credentials_with_source,
-    loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
-    save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
-    OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
-    PkceChallengeMethod, PkceCodePair,
+    claude_code_credential_paths, clear_oauth_credentials, code_challenge_s256,
+    codex_credential_paths, credentials_path, generate_pkce_pair, generate_state,
+    load_oauth_credentials, load_oauth_credentials_with_source, loopback_redirect_uri,
+    parse_oauth_callback_query, parse_oauth_callback_request_target, save_oauth_credentials,
+    CredentialSource, CredentialStore, OAuthAuthorizationRequest, OAuthCallbackParams,
+    OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet, PkceChallengeMethod,
+    PkceCodePair,
 };
 pub use provider::{
     resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind, ProviderKind,

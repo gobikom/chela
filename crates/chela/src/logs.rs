@@ -44,20 +44,14 @@ impl LogsOptions {
             match arg {
                 "--agent" => {
                     index += 1;
-                    options.agent = Some(
-                        args.get(index)
-                            .ok_or("--agent requires a value")?
-                            .clone(),
-                    );
+                    options.agent =
+                        Some(args.get(index).ok_or("--agent requires a value")?.clone());
                 }
                 "--today" => options.today = true,
                 "--session" => {
                     index += 1;
-                    options.session = Some(
-                        args.get(index)
-                            .ok_or("--session requires a value")?
-                            .clone(),
-                    );
+                    options.session =
+                        Some(args.get(index).ok_or("--session requires a value")?.clone());
                 }
                 "--summary" => options.summary = true,
                 "--json" => options.json = true,
@@ -169,10 +163,7 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!(
-                "chela logs: could not read {}: {e}",
-                path.display()
-            );
+            eprintln!("chela logs: could not read {}: {e}", path.display());
             return row;
         }
     };
@@ -407,17 +398,32 @@ fn summarize_event(value: &serde_json::Value) -> String {
     let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
     match kind {
         "task_start" => {
-            let n = value.get("task_number").and_then(|v| v.as_u64()).unwrap_or(0);
+            let n = value
+                .get("task_number")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             let has_prompt = value.get("prompt").is_some();
-            format!("task #{n}{}", if has_prompt { " (prompt logged)" } else { "" })
+            format!(
+                "task #{n}{}",
+                if has_prompt { " (prompt logged)" } else { "" }
+            )
         }
         "task_end" => {
-            let n = value.get("task_number").and_then(|v| v.as_u64()).unwrap_or(0);
-            let cost = value.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let n = value
+                .get("task_number")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cost = value
+                .get("cost_usd")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
             format!("task #{n} ${cost:.2}")
         }
         "turn_end" => {
-            let stop = value.get("stop_reason").and_then(|v| v.as_str()).unwrap_or("?");
+            let stop = value
+                .get("stop_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
             format!("stop: {stop}")
         }
         "process_start" => {
@@ -425,7 +431,10 @@ fn summarize_event(value: &serde_json::Value) -> String {
             format!("model={model}")
         }
         "process_end" => {
-            let exit = value.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let exit = value
+                .get("exit_code")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
             format!("exit={exit}")
         }
         _ => String::new(),
@@ -555,8 +564,10 @@ mod tests {
         // Pre-#280 layout: no agent, no lifecycle events, bare turn_end.
         let path = dir.join("events-chela-20260813T090000-4242.jsonl");
         let body = concat!(
-            r#"{"type":"turn_start","turn":1}"#, "\n",
-            r#"{"type":"turn_end","stop_reason":"done","cost_usd":1.25,"context_exhausted":false}"#, "\n",
+            r#"{"type":"turn_start","turn":1}"#,
+            "\n",
+            r#"{"type":"turn_end","stop_reason":"done","cost_usd":1.25,"context_exhausted":false}"#,
+            "\n",
         );
         std::fs::write(&path, body).expect("write");
 

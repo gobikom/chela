@@ -39,3 +39,6 @@ AGENTS.md
 
 # PRP Framework - local clone (not a submodule)
 .prp/
+
+# PRP workflow artifacts (plans/reports/reviews/state)
+.prp-output/

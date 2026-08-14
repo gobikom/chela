@@ -1293,6 +1293,11 @@ mod tests {
             ("crates/chela-providers/src/oauth.rs", 9),
             // openai.rs:59 — sends API key as Bearer token in Authorization header
             ("crates/chela-providers/src/openai.rs", 1),
+            // responses_api.rs — sends the Codex OAuth access_token as the
+            // Bearer credential in the Authorization header (chela#222); the
+            // same single audited exposure openai.rs has, on the subscription
+            // client.
+            ("crates/chela-providers/src/responses_api.rs", 1),
             ("crates/chela-providers/src/secret.rs", 1),
         ];
 

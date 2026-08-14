@@ -54,6 +54,17 @@ impl UsageCostEstimate {
 #[must_use]
 pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     let normalized = model.to_ascii_lowercase();
+    // ChatGPT subscription models (chela#222): flat-rate subscription, no
+    // per-token billing — zero pricing keeps cost estimates honest instead
+    // of inventing API rates the plan does not use.
+    if normalized.starts_with("chatgpt-codex/") {
+        return Some(ModelPricing {
+            input_cost_per_million: 0.0,
+            output_cost_per_million: 0.0,
+            cache_creation_cost_per_million: 0.0,
+            cache_read_cost_per_million: 0.0,
+        });
+    }
     if normalized.contains("haiku") {
         return Some(ModelPricing {
             input_cost_per_million: 1.0,
@@ -191,6 +202,7 @@ pub fn context_window_for_model(model: &str) -> u32 {
     let name = model
         .strip_prefix("agent/")
         .or_else(|| model.strip_prefix("chela/"))
+        .or_else(|| model.strip_prefix("chatgpt-codex/"))
         .unwrap_or(model);
     if name.contains("[1m]") {
         return 1_000_000;
@@ -382,10 +394,34 @@ impl TokenBudget for UsageTracker {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_usd, pricing_for_model, TokenBudget, TokenUsage, UsageTracker,
-        DEFAULT_CONTEXT_WINDOW,
+        context_window_for_model, format_usd, pricing_for_model, TokenBudget, TokenUsage,
+        UsageTracker, DEFAULT_CONTEXT_WINDOW,
     };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
+
+    #[test]
+    fn chatgpt_codex_models_price_at_zero() {
+        // Flat-rate subscription (chela#222) — no per-token cost invented.
+        let pricing = pricing_for_model("chatgpt-codex/gpt-5.5").expect("priced");
+        assert_eq!(pricing.input_cost_per_million, 0.0);
+        assert_eq!(pricing.output_cost_per_million, 0.0);
+        assert_eq!(pricing.cache_creation_cost_per_million, 0.0);
+        assert_eq!(pricing.cache_read_cost_per_million, 0.0);
+    }
+
+    #[test]
+    fn chatgpt_codex_context_window_strips_prefix() {
+        // The prefix strips to the underlying GPT family window.
+        assert_eq!(
+            context_window_for_model("chatgpt-codex/gpt-5.5"),
+            context_window_for_model("gpt-5.5")
+        );
+        assert_eq!(context_window_for_model("chatgpt-codex/gpt-5.5"), 1_000_000);
+        assert_eq!(
+            context_window_for_model("chatgpt-codex/gpt-4o-mini"),
+            128_000
+        );
+    }
 
     #[test]
     fn tracks_true_cumulative_usage() {

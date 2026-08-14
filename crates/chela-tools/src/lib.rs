@@ -1461,6 +1461,110 @@ impl ApiClient for OpenAIRuntimeClient {
     }
 }
 
+// ---- ChatGPT/Codex Runtime Client ----
+
+/// Runtime client for the ChatGPT/Codex subscription Responses API
+/// (chela#222). Mirrors `OpenAIRuntimeClient` but converts to the Responses
+/// wire format — see `chela_providers::responses_api` for why none of the
+/// Chat Completions helpers are shared.
+pub struct ChatGptCodexRuntimeClient {
+    runtime: tokio::runtime::Runtime,
+    client: chela_providers::responses_api::ResponsesApiClient,
+    model: String,
+    /// Interface parity with `OpenAIRuntimeClient`. Deliberately unread:
+    /// `max_output_tokens` is REJECTED by the subscription endpoint (400
+    /// "Unsupported parameter"), so no loop limit is ever mapped onto the
+    /// wire. Kept so future loop settings that ARE supported land here
+    /// without a breaking constructor change.
+    #[allow(dead_code)]
+    loop_config: LoopConfig,
+    allowed_tools: BTreeSet<String>,
+    extra_tools: Vec<chela_rpc::McpToolDef>,
+}
+
+impl ChatGptCodexRuntimeClient {
+    pub fn new_from_client(
+        client: chela_providers::responses_api::ResponsesApiClient,
+        model: impl Into<String>,
+        loop_config: LoopConfig,
+        allowed_tools: BTreeSet<String>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            runtime: tokio::runtime::Runtime::new().map_err(|e| e.to_string())?,
+            client,
+            model: model.into(),
+            loop_config,
+            allowed_tools,
+            extra_tools: Vec::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn with_extra_tools(mut self, tools: Vec<chela_rpc::McpToolDef>) -> Self {
+        self.extra_tools = tools;
+        self
+    }
+}
+
+impl ApiClient for ChatGptCodexRuntimeClient {
+    fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        let system =
+            (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+
+        let mut tools: Vec<ToolDefinition> =
+            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
+                .into_iter()
+                .map(|spec| ToolDefinition {
+                    name: spec.name.to_string(),
+                    description: Some(spec.description.to_string()),
+                    input_schema: spec.input_schema,
+                })
+                .collect();
+        for mcp_def in &self.extra_tools {
+            tools.push(ToolDefinition {
+                name: mcp_def.name.clone(),
+                description: Some(mcp_def.description.clone()),
+                input_schema: mcp_def.input_schema.clone(),
+            });
+        }
+
+        let responses_request = chela_providers::responses_api::ResponsesApiRequest {
+            model: self.model.clone(),
+            input: chela_providers::responses_api::messages_to_responses_input(
+                system.as_deref(),
+                &request.messages,
+            ),
+            // `loop_config.max_output_tokens` is deliberately NOT mapped:
+            // the subscription endpoint rejects `max_output_tokens` with
+            // 400 "Unsupported parameter".
+            tools: chela_providers::responses_api::tools_to_responses(&tools),
+        };
+
+        let (events, provider_finished) = self
+            .runtime
+            .block_on(self.client.stream(&responses_request))
+            .map_err(|e| {
+                if e.is_auth_failure() {
+                    RuntimeError::auth(e.to_string())
+                } else {
+                    RuntimeError::new(e.to_string())
+                }
+            })?;
+
+        if !provider_finished {
+            eprintln!(
+                "[chatgpt-codex] warning: stream ended without response.completed — \
+                 response may be truncated"
+            );
+        }
+
+        Ok(StreamOutcome {
+            events,
+            provider_finished,
+        })
+    }
+}
+
 /// Serialises tests that mutate process-wide environment variables — the `bash`
 /// hardening tests set credential vars to sentinels. Copied from claw-code
 /// `runtime/lib.rs`.

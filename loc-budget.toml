@@ -17,7 +17,11 @@
 [budgets]
 chela-kernel = 6000
 chela-tools = 4000
-chela-providers = 5000
+# 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
+# (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
+# from thClaws. A second provider family is exactly the growth this budget exists
+# to make visible and reviewable, not to prevent.
+chela-providers = 6200
 chela-context = 3500
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -39,7 +43,10 @@ chela-rpc = 1500
 # 1570 -> 2200: chela#280 structured event log (EmitterConfig + lifecycle emission in
 # run_one_shot/run_interactive ~200 LOC, Cli::Logs wiring, logs.rs module ~330 LOC prod,
 # truncate_prompt helper).
-chela = 2200
+# 2200 -> 2400 (chela#222): ChatGptCodex build arm in build_runtime + `chela login codex`
+# command + CLI parse arm (~95 prod LOC). Same class of growth as the v1.2.0 provider
+# dispatch that took 800 -> 1200: a new provider family needs its construction arm.
+chela = 2400
 
 [total]
 max = 25000
@@ -57,14 +64,24 @@ max = 25000
 # them means changing both files in one commit, which is visible in the diff and reviewable —
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
-chela-context = 1431
+# 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
+chela-context = 1453
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
 # filename agent-id segment) rewritten onto with_env.
-chela-kernel = 3241
+# 3241 -> 3247 (chela#222): test_env_lock/with_env managed-list fold for codex env vars.
+chela-kernel = 3247
 chela-policy = 492
-chela-providers = 3935
+# 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
+# (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
+# schema, 3-turn tool loop fixture, SSE event parsing).
+# 4349 -> 4372 (chela#222 review): bare-prefix model rejection test + bare-prefix
+# detect test.
+# 4372 -> 4517 (chela#222 multi-agent review R2): interleaved-parallel-tool-calls,
+# unkeyed-delta-dropped, CRLF framing, error-event surfacing, malformed-item skip tests.
+# 4517 -> 4527: same tests after cargo fmt reflowed the new call sites.
+chela-providers = 4527
 chela-rpc = 614
 chela-tools = 2694
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
@@ -75,10 +92,13 @@ chela-tools = 2694
 # 834 -> 1035 (chela#280): EventEnvelope serialization (ts/agent flatten, heartbeat rename),
 # lifecycle variant round-trips, prompt truncation tests.
 # 1035 -> 1100: AC12 regression (1 task_start vs N turn_start counting sink test).
-chela-transport = 1100
+# 1100 -> 1147 (chela#222): codex SSE framing tests via transport sink fixtures.
+chela-transport = 1147
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
 # filename assertion update in build_emitter test.
 # 1008 -> 1040: truncate_prompt gate/truncation tests + review-fix delivery checks.
-chela = 1040
+# 1040 -> 1059 (chela#222): login codex CLI parse tests + HOME-hermetic policy
+# auto-detect tests (codex credential path must not leak machine state in).
+chela = 1059

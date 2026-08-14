@@ -65,6 +65,9 @@ pub enum ApiError {
     MissingProviderKey {
         env_hint: String,
     },
+    /// No ChatGPT/Codex subscription auth on disk and none importable from
+    /// the official Codex CLI — the operator action is `chela login codex`.
+    MissingCodexAuth,
     ExpiredOAuthToken,
     Auth(String),
     InvalidApiKeyEnv(EnvVarProblem),
@@ -106,6 +109,7 @@ impl ApiError {
         match self {
             Self::MissingApiKey
             | Self::MissingProviderKey { .. }
+            | Self::MissingCodexAuth
             | Self::ExpiredOAuthToken
             | Self::Auth(_) => true,
             Self::Api { status, .. } => {
@@ -125,6 +129,7 @@ impl ApiError {
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
             Self::MissingApiKey
             | Self::MissingProviderKey { .. }
+            | Self::MissingCodexAuth
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
             | Self::InvalidApiKeyEnv(_)
@@ -148,6 +153,13 @@ impl Display for ApiError {
             }
             Self::MissingProviderKey { env_hint } => {
                 write!(f, "no credential available — set {env_hint}")
+            }
+            Self::MissingCodexAuth => {
+                write!(
+                    f,
+                    "no ChatGPT/Codex auth found — run `chela login codex` or \
+                     `codex login` to authenticate"
+                )
             }
             Self::ExpiredOAuthToken => {
                 write!(
@@ -295,6 +307,10 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         ApiError::MissingProviderKey { env_hint } => (
             CODE_PROVIDER_AUTH,
             format!("no credential available — set {env_hint}"),
+        ),
+        ApiError::MissingCodexAuth => (
+            CODE_PROVIDER_AUTH,
+            "no ChatGPT/Codex subscription auth — run `chela login codex`".to_string(),
         ),
         // Unreachable from `run_one_shot` since chela#103 M4: startup resolves from the
         // environment only, so no stored token is loaded and none can be found expired. Kept

@@ -13,6 +13,7 @@ pub enum ProviderKind {
     Anthropic,
     OpenAI,
     GLM,
+    ChatGptCodex,
 }
 
 impl ProviderKind {
@@ -21,7 +22,12 @@ impl ProviderKind {
     /// Order matters — most specific first. Patterns follow thClaws conventions
     /// for soul-orchestra compatibility.
     pub fn detect(model: &str) -> Self {
-        if model.starts_with("gpt-")
+        // Checked BEFORE the gpt- fallback: `chatgpt-codex/gpt-5.5` does not
+        // start with `gpt-` today, but the explicit ordering documents the
+        // intent and stays correct if the suffix convention ever changes.
+        if model.starts_with("chatgpt-codex/") {
+            Self::ChatGptCodex
+        } else if model.starts_with("gpt-")
             || model.starts_with("o1-")
             || model.starts_with("o3-")
             || model.starts_with("o4-")
@@ -40,6 +46,9 @@ impl ProviderKind {
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAI => "OPENAI_API_KEY",
             Self::GLM => "GLM_API_KEY",
+            // Placeholder only — ChatGptCodex auth is FILE-based, resolved by
+            // `codex_auth_store::resolve_for_profile`, not by this env var.
+            Self::ChatGptCodex => "CHATGPT_CODEX_TOKEN",
         }
     }
 
@@ -57,6 +66,7 @@ impl ProviderKind {
             Self::Anthropic => Some("ANTHROPIC_BASE_URL"),
             Self::OpenAI => Some("OPENAI_BASE_URL"),
             Self::GLM => None,
+            Self::ChatGptCodex => Some("CHATGPT_CODEX_BASE_URL"),
         }
     }
 
@@ -66,6 +76,10 @@ impl ProviderKind {
             Self::Anthropic => "https://api.anthropic.com",
             Self::OpenAI => "https://api.openai.com/v1",
             Self::GLM => "https://open.bigmodel.cn/api/paas/v4",
+            // PRIVATE/UNSTABLE ChatGPT backend — the same endpoint the
+            // official Codex CLI and thClaws use, NOT the public
+            // `api.openai.com/v1/responses` Responses API.
+            Self::ChatGptCodex => "https://chatgpt.com/backend-api/codex/responses",
         }
     }
 }
@@ -94,6 +108,14 @@ pub enum ProviderAuth {
 /// # Errors
 /// [`ApiError::MissingApiKey`] when no credential is found.
 pub fn resolve_provider_auth(kind: ProviderKind) -> Result<ProviderAuth, ApiError> {
+    // ChatGptCodex auth is FILE-based (access_token + account_id resolved
+    // together by `codex_auth_store::resolve_for_profile` in the
+    // ChatGptCodex build arm) — the generic ProviderAuth enum cannot carry
+    // the account_id, so nothing is resolved here.
+    if kind == ProviderKind::ChatGptCodex {
+        return Ok(ProviderAuth::None);
+    }
+
     let api_key = read_env_credential(kind.api_key_env())?;
 
     if let Some(token_env) = kind.auth_token_env() {
@@ -288,6 +310,48 @@ mod tests {
         assert!(matches!(result.unwrap(), ProviderAuth::BearerToken(_)));
 
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+    }
+
+    #[test]
+    fn detect_chatgpt_codex_models() {
+        assert_eq!(
+            ProviderKind::detect("chatgpt-codex/gpt-5.5"),
+            ProviderKind::ChatGptCodex
+        );
+        assert_eq!(
+            ProviderKind::detect("chatgpt-codex/gpt-5.5-codex"),
+            ProviderKind::ChatGptCodex
+        );
+        // Bare prefix still routes to the subscription provider — the
+        // empty-model rejection happens later, at request build time.
+        assert_eq!(
+            ProviderKind::detect("chatgpt-codex/"),
+            ProviderKind::ChatGptCodex
+        );
+    }
+
+    #[test]
+    fn detect_chatgpt_codex_before_openai() {
+        // The subscription prefix must win over any future gpt-* suffix
+        // match on the same string.
+        let detected = ProviderKind::detect("chatgpt-codex/gpt-5.5");
+        assert_eq!(detected, ProviderKind::ChatGptCodex);
+        assert_ne!(detected, ProviderKind::OpenAI);
+        // Sanity on the neighbours: bare prefixes keep their providers.
+        assert_eq!(ProviderKind::detect("gpt-5.5"), ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::detect("glm-5.2"), ProviderKind::GLM);
+        assert_eq!(
+            ProviderKind::detect("claude-sonnet-5"),
+            ProviderKind::Anthropic
+        );
+    }
+
+    #[test]
+    fn resolve_provider_auth_none_for_chatgpt_codex() {
+        // File-based auth: the env-var resolver must return None without
+        // requiring any credential to be present.
+        let result = resolve_provider_auth(ProviderKind::ChatGptCodex);
+        assert!(matches!(result, Ok(ProviderAuth::None)));
     }
 
     #[test]

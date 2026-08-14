@@ -38,6 +38,7 @@ USAGE:
     chela -p <task> [--output-format stream-json] [--model <model>] [--cwd <dir>]
     chela --interactive [--model <model>] [--cwd <dir>]
     chela login               # writes a credential v1 does NOT consume — see AUTH
+    chela login codex         # ChatGPT/Codex subscription device-code login
     chela --help | --version
 
 OPTIONS:
@@ -46,7 +47,9 @@ OPTIONS:
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
-                          Claude Code subscription auth (e.g. agent/claude-sonnet-5)
+                          Claude Code subscription auth (e.g. agent/claude-sonnet-5),
+                          or chatgpt-codex/ to use a ChatGPT subscription
+                          (e.g. chatgpt-codex/gpt-5.5) — see AUTH
         --cwd <dir>           Run with this working directory
         --policy <p>          Policy engine: allow-all | headless. Default:
                           headless if a known credential store exists, else allow-all
@@ -56,8 +59,12 @@ OPTIONS:
     -V, --version             Print the version
 
 AUTH:
-    An agent/ model authenticates through the subprocess. Otherwise: ANTHROPIC_API_KEY, else
-    ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read — chela's own or otherwise.
+    An agent/ model authenticates through the subprocess. A chatgpt-codex/ model authenticates
+    via a ChatGPT subscription: `chela login codex` (device-code flow), or auto-import from the
+    official Codex CLI's ~/.codex/auth.json; tokens are stored at
+    $CHELA_HOME/codex-auth/default.json and refreshed automatically. Otherwise:
+    ANTHROPIC_API_KEY, else ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read —
+    chela's own or otherwise.
 
 EXIT CODES:
     0   clean
@@ -81,6 +88,10 @@ fn main() -> ProcessExitCode {
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Login) => match run_login_command() {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(code) => exit(code),
+        },
+        Ok(Cli::LoginCodex) => match run_login_codex_command() {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
@@ -164,6 +175,7 @@ enum Cli {
     Help,
     Version,
     Login,
+    LoginCodex,
     Logs(logs::LogsOptions),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
@@ -186,7 +198,19 @@ impl Cli {
         }
         if args[0] == "login" {
             if args.len() > 1 {
-                return Err(format!("login takes no arguments, got {:?}", &args[1..]));
+                if args[1] == "codex" {
+                    if args.len() > 2 {
+                        return Err(format!(
+                            "login codex takes no further arguments, got {:?}",
+                            &args[2..]
+                        ));
+                    }
+                    return Ok(Self::LoginCodex);
+                }
+                return Err(format!(
+                    "unknown login target {:?} — supported: `login` (claude-sub), `login codex`",
+                    &args[1]
+                ));
             }
             return Ok(Self::Login);
         }
@@ -327,6 +351,50 @@ fn run_login_command() -> Result<(), ExitCode> {
         );
         ExitCode::ProviderAuth
     })
+}
+
+/// `chela login codex` — ChatGPT/Codex device-code OAuth flow (chela#222).
+///
+/// Displays the user code FIRST, then awaits the poll future: the user needs
+/// the code to complete the browser step the poll is waiting on. Saving is
+/// chela-side only (`$CHELA_HOME/codex-auth/default.json`) — the official
+/// Codex CLI's store is never written.
+fn run_login_codex_command() -> Result<(), ExitCode> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| {
+        eprintln!("chela: {error}");
+        ExitCode::Internal
+    })?;
+
+    let (info, poll) = match runtime.block_on(chela_providers::login_codex::start_device_flow()) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!(
+                "chela: login codex failed: {}",
+                chela_providers::sanitize_for_terminal(&error.to_string())
+            );
+            return Err(ExitCode::ProviderAuth);
+        }
+    };
+    println!("Enter code {} at {}", info.user_code, info.verification_uri);
+    println!("Waiting for authorization...");
+
+    let auth = match runtime.block_on(poll) {
+        Ok(auth) => auth,
+        Err(error) => {
+            eprintln!(
+                "chela: login codex failed: {}",
+                chela_providers::sanitize_for_terminal(&error.to_string())
+            );
+            return Err(ExitCode::ProviderAuth);
+        }
+    };
+
+    chela_providers::codex_auth_store::save_for_profile("default", &auth).map_err(|error| {
+        eprintln!("chela: could not save codex auth: {error}");
+        ExitCode::Internal
+    })?;
+    println!("Codex login successful.");
+    Ok(())
 }
 
 /// Maps kernel turn callbacks onto wire events, so each is emitted when it happens rather
@@ -657,6 +725,7 @@ fn path_might_hold_credentials(path: &std::path::Path) -> bool {
 fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     let mut paths: HashSet<_> = chela_providers::credentials_path().into_iter().collect();
     paths.extend(chela_providers::claude_code_credential_paths());
+    paths.extend(chela_providers::codex_credential_paths());
     paths
 }
 
@@ -1003,6 +1072,71 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     }
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {
+        chela_providers::ProviderKind::ChatGptCodex => {
+            // Full CodexAuth (access_token AND account_id) is resolved here,
+            // not in resolve_startup_auth — the generic AuthSource enum
+            // cannot carry the account_id every request needs as a header.
+            // resolve_for_profile auto-refreshes an expired token first.
+            let resolution = tokio::runtime::Runtime::new()
+                .map_err(chela_providers::ApiError::Io)
+                .and_then(|runtime| {
+                    // Keep the ApiError INTACT through the fallible half only;
+                    // the join/panic half (already a String) stays Internal —
+                    // classify_auth_failure matches on ApiError variants, and
+                    // `.to_string()` early would lose Http/Io/Json distinctions
+                    // (multi-agent review R2).
+                    runtime.block_on(chela_providers::codex_auth_store::resolve_for_profile(
+                        "default",
+                    ))
+                });
+            let codex_auth = match resolution {
+                Ok(Some(auth)) => auth,
+                Ok(None) => {
+                    return Err(fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        "no ChatGPT/Codex auth found — run `chela login codex`",
+                    ));
+                }
+                // Same shape as the resolve_startup_auth arm above: the
+                // exit-code mapper needs the variant, not its rendered text,
+                // to pick provider_auth vs credential_unreadable vs
+                // provider_unreachable — all exit 3, but the actionable code
+                // on the event stream differs.
+                Err(error) => {
+                    let (code, message) = chela_providers::classify_auth_failure(&error);
+                    return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
+                }
+            };
+            let client = chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new(codex_auth.access_token),
+                codex_auth.account_id,
+            )
+            .with_base_url(std::env::var("CHATGPT_CODEX_BASE_URL").unwrap_or_else(|_| {
+                chela_providers::ProviderKind::ChatGptCodex
+                    .default_base_url()
+                    .to_string()
+            }));
+            match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
+                client,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(c) => {
+                    let c = if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools)
+                    };
+                    Box::new(c)
+                }
+                Err(error) => {
+                    return Err(fail(&emitter, ExitCode::Internal, "provider_init", &error))
+                }
+            }
+        }
         chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
             let api_key = match &auth {
                 chela_providers::AuthSource::ApiKey(key) => key.clone(),
@@ -1361,7 +1495,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         match stdin.read_line(&mut line) {
             Ok(0) => {
                 render_end(&text_renderer);
-                if text_renderer.as_ref().is_some_and(|r| lock_renderer(r).delivery_failed()) {
+                if text_renderer
+                    .as_ref()
+                    .is_some_and(|r| lock_renderer(r).delivery_failed())
+                {
                     final_code = ExitCode::Internal;
                 }
                 break;
@@ -1384,7 +1521,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             LineAction::Skip => continue,
             LineAction::Quit => {
                 render_end(&text_renderer);
-                if text_renderer.as_ref().is_some_and(|r| lock_renderer(r).delivery_failed()) {
+                if text_renderer
+                    .as_ref()
+                    .is_some_and(|r| lock_renderer(r).delivery_failed())
+                {
                     final_code = ExitCode::Internal;
                 }
                 break;
@@ -2279,6 +2419,11 @@ mod tests {
         std::fs::create_dir_all(&claude_home).expect("create claude home");
         let _env = EnvVarGuard::set("CHELA_HOME", &dir);
         let _claude_env = EnvVarGuard::set("CLAUDE_CONFIG_HOME", &claude_home);
+        // HOME too, since chela#222: `codex_credential_paths()` reads
+        // `~/.codex/auth.json`, and this machine has a real one. Without the
+        // redirect the codex credential would leak into this test's
+        // "nothing exists yet" precondition.
+        let _home_env = EnvVarGuard::set("HOME", &claude_home);
 
         let (_, has_credentials) = measure_credentials();
         assert_eq!(
@@ -2325,6 +2470,10 @@ mod tests {
         std::fs::create_dir_all(&claude_home).expect("create claude home");
         let _chela_env = EnvVarGuard::set("CHELA_HOME", &chela_home);
         let _claude_env = EnvVarGuard::set("CLAUDE_CONFIG_HOME", &claude_home);
+        // HOME too, since chela#222 — see the sibling test above: this
+        // machine has a real `~/.codex/auth.json` that must not leak into
+        // the "neither store has a file yet" precondition.
+        let _home_env = EnvVarGuard::set("HOME", &claude_home);
 
         // Neither store has a file yet.
         let (paths, has_credentials) = measure_credentials();
@@ -2477,6 +2626,15 @@ mod tests {
     fn login_takes_no_arguments() {
         assert_eq!(Cli::parse(&args(&["login"])), Ok(Cli::Login));
         assert!(Cli::parse(&args(&["login", "--model", "m"])).is_err());
+    }
+
+    #[test]
+    fn login_codex_parses_and_rejects_extras() {
+        assert_eq!(Cli::parse(&args(&["login", "codex"])), Ok(Cli::LoginCodex));
+        assert!(Cli::parse(&args(&["login", "codex", "extra"])).is_err());
+        // Unknown login targets name the supported set rather than
+        // silently aliasing to the claude-sub flow.
+        assert!(Cli::parse(&args(&["login", "unknown"])).is_err());
     }
 
     #[test]

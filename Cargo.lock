@@ -127,6 +127,7 @@ dependencies = [
 name = "chela-providers"
 version = "1.8.0"
 dependencies = [
+ "base64",
  "chela-context",
  "chela-kernel",
  "futures-util",
