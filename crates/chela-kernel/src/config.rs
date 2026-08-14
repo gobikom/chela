@@ -302,11 +302,16 @@ pub fn default_home() -> Result<PathBuf, ConfigError> {
 ///
 /// # Errors
 /// See [`default_home`].
-pub fn event_log_path(session: &str, unix_secs: u64) -> Result<PathBuf, ConfigError> {
+pub fn event_log_path(
+    agent_id: &str,
+    session: &str,
+    unix_secs: u64,
+) -> Result<PathBuf, ConfigError> {
     let home = default_home()?;
+    let agent = sanitize_session_name(agent_id);
     let session = sanitize_session_name(session);
     let file_name = format!(
-        "events-{session}-{}-{}.jsonl",
+        "events-{agent}-{session}-{}-{}.jsonl",
         event_log_timestamp(unix_secs),
         std::process::id()
     );
@@ -356,18 +361,43 @@ fn event_log_timestamp(unix_secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}")
 }
 
-/// `event_log_path` if `CHELA_EVENT_LOG=1`, else `None` — folds the CLI's on/off switch and
-/// its `CHELA_SESSION_NAME` in with path resolution, so the caller is a single match arm
-/// (chela#181).
+/// Structured event-log configuration, combining path, agent identity, and the
+/// prompt-logging opt-in flag (chela#280).
+pub struct EventLogConfig {
+    pub path: PathBuf,
+    pub agent_id: String,
+    pub log_prompts: bool,
+}
+
+/// Agent identity and prompt-logging flag, read from `CHELA_AGENT_ID` /
+/// `CHELA_LOG_PROMPTS`. Always available — NOT gated by `CHELA_EVENT_LOG`,
+/// so stdout events carry agent identity even without file-based logging.
+pub fn agent_config() -> (String, bool) {
+    let agent_id =
+        std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+    let log_prompts = std::env::var("CHELA_LOG_PROMPTS").as_deref() == Ok("1");
+    (agent_id, log_prompts)
+}
+
+/// Full event-log config if `CHELA_EVENT_LOG=1`, else `None`.
 ///
-/// # Errors
-/// See [`default_home`].
-pub fn event_log_path_if_enabled(unix_secs: u64) -> Result<Option<PathBuf>, ConfigError> {
+/// Reads `CHELA_AGENT_ID` (defaults to `"chela"`), `CHELA_SESSION_NAME` (defaults to the
+/// agent ID), and `CHELA_LOG_PROMPTS` (opt-in prompt capture, defaults to off).
+pub fn event_log_config_if_enabled(
+    unix_secs: u64,
+) -> Result<Option<EventLogConfig>, ConfigError> {
+    let (agent_id, log_prompts) = agent_config();
     if std::env::var("CHELA_EVENT_LOG").as_deref() != Ok("1") {
         return Ok(None);
     }
-    let session = std::env::var("CHELA_SESSION_NAME").unwrap_or_else(|_| "chela".to_string());
-    event_log_path(&session, unix_secs).map(Some)
+    let session =
+        std::env::var("CHELA_SESSION_NAME").unwrap_or_else(|_| agent_id.clone());
+    let path = event_log_path(&agent_id, &session, unix_secs)?;
+    Ok(Some(EventLogConfig {
+        path,
+        agent_id,
+        log_prompts,
+    }))
 }
 
 fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, ConfigError> {
@@ -540,9 +570,9 @@ fn non_empty_env(key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_home, event_log_path, ChelaConfig, ConfigError, CHELA_HOME_ENV,
-        DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, MAX_ITERATIONS_ENV,
-        MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
+        default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
+        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
+        DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -570,6 +600,11 @@ mod tests {
             MODEL_ENV,
             MAX_ITERATIONS_ENV,
             MAX_OUTPUT_TOKENS_ENV,
+            // Event-log vars (chela#280) — same process-global treatment.
+            "CHELA_EVENT_LOG",
+            "CHELA_AGENT_ID",
+            "CHELA_SESSION_NAME",
+            "CHELA_LOG_PROMPTS",
         ];
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
@@ -883,13 +918,13 @@ mod tests {
     #[test]
     fn event_log_path_places_the_session_and_timestamp_under_chela_home_logs() {
         let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
-            event_log_path("bench-run", 1_786_178_220).expect("event_log_path")
+            event_log_path("devops", "bench-run", 1_786_178_220).expect("event_log_path")
         });
         let pid = std::process::id();
         assert_eq!(
             resolved,
             PathBuf::from(format!(
-                "/tmp/explicit-chela/logs/events-bench-run-20260808T083700-{pid}.jsonl"
+                "/tmp/explicit-chela/logs/events-devops-bench-run-20260808T083700-{pid}.jsonl"
             ))
         );
     }
@@ -902,7 +937,7 @@ mod tests {
         // cannot simulate directly. What it does prove: the pid is actually IN the filename,
         // not decorative text in a doc comment that the code never reads.
         let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
-            event_log_path("bench-run", 1_786_178_220).expect("event_log_path")
+            event_log_path("devops", "bench-run", 1_786_178_220).expect("event_log_path")
         });
         let file_name = resolved
             .file_name()
@@ -929,14 +964,14 @@ mod tests {
             "/etc/passwd",
         ] {
             let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
-                event_log_path(attempt, 1_786_178_220).expect("event_log_path")
+                event_log_path(attempt, "sess", 1_786_178_220).expect("event_log_path")
             });
             assert_eq!(
                 resolved,
                 PathBuf::from(format!(
-                    "/tmp/explicit-chela/logs/events-chela-20260808T083700-{pid}.jsonl"
+                    "/tmp/explicit-chela/logs/events-chela-sess-20260808T083700-{pid}.jsonl"
                 )),
-                "session name {attempt:?} must fall back to the safe default, not escape \
+                "agent_id {attempt:?} must fall back to the safe default, not escape \
                  ~/.chela/logs"
             );
         }
@@ -946,12 +981,12 @@ mod tests {
     fn event_log_path_keeps_an_ordinary_session_name_unchanged() {
         let pid = std::process::id();
         let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
-            event_log_path("bench-run_2", 1_786_178_220).expect("event_log_path")
+            event_log_path("devops", "bench-run_2", 1_786_178_220).expect("event_log_path")
         });
         assert_eq!(
             resolved,
             PathBuf::from(format!(
-                "/tmp/explicit-chela/logs/events-bench-run_2-20260808T083700-{pid}.jsonl"
+                "/tmp/explicit-chela/logs/events-devops-bench-run_2-20260808T083700-{pid}.jsonl"
             )),
             "a session name that is already safe must pass through untouched"
         );
@@ -967,7 +1002,7 @@ mod tests {
         std::env::remove_var(CHELA_HOME_ENV);
         std::env::remove_var("HOME");
 
-        let outcome = event_log_path("chela", 0);
+        let outcome = event_log_path("chela", "sess", 0);
 
         if let Some(value) = saved_home {
             std::env::set_var("HOME", value);
@@ -978,6 +1013,95 @@ mod tests {
 
         let error = outcome.expect_err("must refuse to guess like default_home");
         assert!(error.to_string().contains("refusing to guess"), "{error}");
+    }
+
+    // ------------------------------------------ event_log_config_if_enabled (chela#280)
+
+    #[test]
+    fn event_log_config_returns_none_when_event_log_not_set() {
+        with_env(&[("CHELA_EVENT_LOG", None)], || {
+            let result = event_log_config_if_enabled(0).expect("no error");
+            assert!(result.is_none(), "must be None when CHELA_EVENT_LOG is unset");
+        });
+    }
+
+    #[test]
+    fn event_log_config_defaults_agent_id() {
+        with_env(
+            &[
+                (CHELA_HOME_ENV, Some("/tmp/explicit-chela")),
+                ("CHELA_EVENT_LOG", Some("1")),
+                ("CHELA_AGENT_ID", None),
+            ],
+            || {
+                let config = event_log_config_if_enabled(0)
+                    .expect("no error")
+                    .expect("Some");
+                assert_eq!(config.agent_id, "chela", "must default to chela");
+            },
+        );
+    }
+
+    #[test]
+    fn event_log_config_reads_agent_id_from_env() {
+        with_env(
+            &[
+                (CHELA_HOME_ENV, Some("/tmp/explicit-chela")),
+                ("CHELA_EVENT_LOG", Some("1")),
+                ("CHELA_AGENT_ID", Some("devops")),
+            ],
+            || {
+                let config = event_log_config_if_enabled(0)
+                    .expect("no error")
+                    .expect("Some");
+                assert_eq!(config.agent_id, "devops");
+            },
+        );
+    }
+
+    #[test]
+    fn event_log_config_log_prompts_gated_by_env() {
+        with_env(
+            &[
+                (CHELA_HOME_ENV, Some("/tmp/explicit-chela")),
+                ("CHELA_EVENT_LOG", Some("1")),
+                ("CHELA_LOG_PROMPTS", None),
+            ],
+            || {
+                let config = event_log_config_if_enabled(0)
+                    .expect("no error")
+                    .expect("Some");
+                assert!(!config.log_prompts, "must be false when CHELA_LOG_PROMPTS not set");
+            },
+        );
+        with_env(
+            &[
+                (CHELA_HOME_ENV, Some("/tmp/explicit-chela")),
+                ("CHELA_EVENT_LOG", Some("1")),
+                ("CHELA_LOG_PROMPTS", Some("1")),
+            ],
+            || {
+                let config = event_log_config_if_enabled(0)
+                    .expect("no error")
+                    .expect("Some");
+                assert!(config.log_prompts, "must be true when CHELA_LOG_PROMPTS=1");
+            },
+        );
+    }
+
+    #[test]
+    fn event_log_path_includes_agent_id_in_filename() {
+        let resolved = with_env(&[(CHELA_HOME_ENV, Some("/tmp/explicit-chela"))], || {
+            event_log_path("trading", "sess", 1_786_178_220).expect("event_log_path")
+        });
+        let file_name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("file name");
+        assert!(
+            file_name.starts_with("events-trading-"),
+            "filename must include agent_id: {file_name}"
+        );
     }
 
     // --------------------------------------------------------- mcp_servers (chela#186)

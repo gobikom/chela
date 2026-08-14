@@ -36,7 +36,10 @@ chela-rpc = 1500
 # 1500 -> 1570: chela#276 interactive persistence (render_end closure, task-boundary reset
 # in run_interactive loop, auth/delivery/policy error classification, post-reset delivery
 # checks, fallible reset propagation, lock_renderer helper, fail_aware on reset error).
-chela = 1570
+# 1570 -> 2200: chela#280 structured event log (EmitterConfig + lifecycle emission in
+# run_one_shot/run_interactive ~200 LOC, Cli::Logs wiring, logs.rs module ~330 LOC prod,
+# truncate_prompt helper).
+chela = 2200
 
 [total]
 max = 25000
@@ -57,7 +60,9 @@ max = 25000
 chela-context = 1431
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
-chela-kernel = 3153
+# 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
+# filename agent-id segment) rewritten onto with_env.
+chela-kernel = 3241
 chela-policy = 492
 chela-providers = 3935
 chela-rpc = 614
@@ -67,7 +72,13 @@ chela-tools = 2694
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
 # 814 -> 819 (chela#259): render_status + render_prompt_block tests.
 # 819 -> 834 (chela#276): reset_session test.
-chela-transport = 834
+# 834 -> 1035 (chela#280): EventEnvelope serialization (ts/agent flatten, heartbeat rename),
+# lifecycle variant round-trips, prompt truncation tests.
+# 1035 -> 1100: AC12 regression (1 task_start vs N turn_start counting sink test).
+chela-transport = 1100
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
-chela = 893
+# 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
+# filename assertion update in build_emitter test.
+# 1008 -> 1040: truncate_prompt gate/truncation tests + review-fix delivery checks.
+chela = 1040

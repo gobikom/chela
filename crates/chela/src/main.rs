@@ -29,6 +29,8 @@ use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
 use chela_transport::{Event, ExitCode, StreamEmitter};
 
+mod logs;
+
 const USAGE: &str = "\
 chela — the lean, learning agent harness
 
@@ -82,6 +84,7 @@ fn main() -> ProcessExitCode {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
+        Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
         Err(message) => {
@@ -90,7 +93,7 @@ fn main() -> ProcessExitCode {
             // Emit a terminal error event so a stream-parsing consumer gets a
             // structured signal rather than an empty stdout + exit code (chela#116 item 2).
             // Parse errors happen before format is resolved — use stream-json (safe default).
-            let emitter = build_emitter(OutputFormat::StreamJson);
+            let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::StreamJson);
             exit(fail(&emitter, ExitCode::Internal, "usage", &message))
         }
     }
@@ -161,6 +164,7 @@ enum Cli {
     Help,
     Version,
     Login,
+    Logs(logs::LogsOptions),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
 }
@@ -185,6 +189,10 @@ impl Cli {
                 return Err(format!("login takes no arguments, got {:?}", &args[1..]));
             }
             return Ok(Self::Login);
+        }
+        if args[0] == "logs" {
+            let options = logs::LogsOptions::parse(&args[1..])?;
+            return Ok(Self::Logs(options));
         }
 
         let mut prompt = None;
@@ -688,6 +696,12 @@ fn build_policy_context(
 struct RuntimeBundle {
     runtime: ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
     emitter: StreamEmitter,
+    /// Agent identity is baked into the emitter at construction (envelope
+    /// injection, chela#280) — kept here so future call sites can read it
+    /// without re-deriving the env config.
+    #[allow(dead_code)]
+    agent_id: String,
+    log_prompts: bool,
     context_gauge: Arc<AtomicU8>,
     model_for_pricing: String,
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
@@ -699,7 +713,11 @@ struct RuntimeBundle {
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
-    let emitter = build_emitter(options.output_format);
+    let EmitterConfig {
+        emitter,
+        agent_id,
+        log_prompts,
+    } = build_emitter(options.output_format);
 
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
@@ -1103,6 +1121,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     Ok(RuntimeBundle {
         runtime,
         emitter,
+        agent_id,
+        log_prompts,
         context_gauge,
         model_for_pricing,
         text_renderer,
@@ -1130,15 +1150,41 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     let RuntimeBundle {
         mut runtime,
         emitter,
+        // agent identity is baked into the emitter (envelope injection, chela#280)
+        agent_id: _,
+        log_prompts,
         context_gauge,
         model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
-        skill_summaries: _,
+        skill_summaries,
         skill_files: _,
         is_agent_model: _,
-        mcp_server_count: _,
+        mcp_server_count,
     } = bundle;
+    let skill_count = skill_summaries.len();
+
+    let process_start = std::time::Instant::now();
+    // Process-level lifecycle: once per chela process (chela#280).
+    emitter.emit_lossy(&Event::ProcessStart {
+        model: model_for_pricing.clone(),
+        cwd: std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        interactive: false,
+        skill_count,
+        mcp_server_count,
+    });
+    // Task-level lifecycle: once per user prompt. In one-shot mode the task
+    // and the process overlap — both pairs are emitted (chela#280).
+    let task_start = std::time::Instant::now();
+    let (task_prompt, task_prompt_truncated) = truncate_prompt(&options.prompt, log_prompts);
+    emitter.emit_lossy(&Event::TaskStart {
+        task_number: 1,
+        prompt: task_prompt,
+        prompt_truncated: task_prompt_truncated,
+    });
 
     let outcome = {
         // Text mode: no heartbeat (TextRenderer has its own spinner).
@@ -1184,14 +1230,48 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             let text_failed = text_renderer
                 .as_ref()
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
-            if emitter.delivery_failed() || text_failed {
+            let final_code = if emitter.delivery_failed() || text_failed {
                 ExitCode::Internal
             } else {
                 exit_code_for_completed_turn(summary.ended)
+            };
+            // Task-level close: one pair per prompt (chela#280). One-shot = single task.
+            emitter.emit_lossy(&Event::TaskEnd {
+                task_number: 1,
+                turns: 1,
+                cost_usd: cost.unwrap_or(0.0),
+                duration_secs: task_start.elapsed().as_secs_f64(),
+                exit_reason: None,
+            });
+            // Process-level close (chela#280).
+            emitter.emit_lossy(&Event::ProcessEnd {
+                tasks_completed: 1,
+                total_cost_usd: cost.unwrap_or(0.0),
+                duration_secs: process_start.elapsed().as_secs_f64(),
+                exit_code: final_code.code(),
+            });
+            if emitter.delivery_failed() {
+                ExitCode::Internal
+            } else {
+                final_code
             }
         }
         Err(error) => {
             let (code, error_code) = exit_outcome_for_turn_error(&error);
+            // The task ended — with an error. Both lifecycle levels still close (chela#280).
+            emitter.emit_lossy(&Event::TaskEnd {
+                task_number: 1,
+                turns: 0,
+                cost_usd: 0.0,
+                duration_secs: task_start.elapsed().as_secs_f64(),
+                exit_reason: Some(error_code.to_string()),
+            });
+            emitter.emit_lossy(&Event::ProcessEnd {
+                tasks_completed: 0,
+                total_cost_usd: 0.0,
+                duration_secs: process_start.elapsed().as_secs_f64(),
+                exit_code: code.code(),
+            });
             fail_aware(
                 &emitter,
                 text_renderer.as_ref(),
@@ -1213,6 +1293,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let RuntimeBundle {
         mut runtime,
         emitter,
+        // agent identity is baked into the emitter (envelope injection, chela#280)
+        agent_id: _,
+        log_prompts,
         context_gauge,
         model_for_pricing,
         text_renderer,
@@ -1244,6 +1327,22 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut line = String::new();
     let mut final_code = ExitCode::Clean;
 
+    // Process-level lifecycle (chela#280): once per chela process.
+    let process_start = std::time::Instant::now();
+    let mut tasks_sent: u32 = 0;
+    let mut tasks_completed: u32 = 0;
+    let mut total_cost_usd: f64 = 0.0;
+    emitter.emit_lossy(&Event::ProcessStart {
+        model: model_for_pricing.clone(),
+        cwd: std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        interactive: true,
+        skill_count: skill_summaries.len(),
+        mcp_server_count,
+    });
+
     // Render the per-task session summary. Called at every task boundary and every
     // process exit path so the summary is never skipped — a persistent REPL completes
     // multiple tasks, each of which deserves its own summary line.
@@ -1262,6 +1361,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         match stdin.read_line(&mut line) {
             Ok(0) => {
                 render_end(&text_renderer);
+                if text_renderer.as_ref().is_some_and(|r| lock_renderer(r).delivery_failed()) {
+                    final_code = ExitCode::Internal;
+                }
                 break;
             }
             Ok(_) => {}
@@ -1282,6 +1384,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             LineAction::Skip => continue,
             LineAction::Quit => {
                 render_end(&text_renderer);
+                if text_renderer.as_ref().is_some_and(|r| lock_renderer(r).delivery_failed()) {
+                    final_code = ExitCode::Internal;
+                }
                 break;
             }
             LineAction::Send(s) => s,
@@ -1309,6 +1414,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 continue;
             }
         }
+
+        // Task-level lifecycle (chela#280): one TaskStart/TaskEnd pair per user
+        // prompt, nested inside the single ProcessStart/ProcessEnd pair.
+        tasks_sent += 1;
+        let task_number = tasks_sent;
+        let task_start = std::time::Instant::now();
+        let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt, log_prompts);
+        emitter.emit_lossy(&Event::TaskStart {
+            task_number,
+            prompt: task_prompt,
+            prompt_truncated: task_prompt_truncated,
+        });
 
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
             let (skill_name, skill_args) = match name.split_once(' ') {
@@ -1396,18 +1513,43 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     cost_usd: cost,
                     context_exhausted: summary.context_exhausted,
                 });
+                // Task boundary accounting (chela#280): a task ENDS when the turn ends
+                // without AssistantStopped (Done/DoneFailed/ContextExhausted) — the same
+                // condition that triggers runtime.reset() below. AssistantStopped means
+                // the conversation continues; no TaskEnd yet.
+                let task_done = !matches!(summary.ended, TurnEnd::AssistantStopped);
                 let text_failed = text_renderer
                     .as_ref()
                     .is_some_and(|r| lock_renderer(r).delivery_failed());
                 if emitter.delivery_failed() || text_failed {
                     // Delivery failure is infrastructure-fatal — a broken stdout pipe
                     // does not heal on a task boundary.
+                    emitter.emit_lossy(&Event::TaskEnd {
+                        task_number,
+                        turns: 1,
+                        cost_usd: cost.unwrap_or(0.0),
+                        duration_secs: task_start.elapsed().as_secs_f64(),
+                        exit_reason: Some("delivery_failed".to_string()),
+                    });
+                    tasks_completed += u32::from(task_done);
+                    total_cost_usd += cost.unwrap_or(0.0);
                     final_code = ExitCode::Internal;
                     render_end(&text_renderer);
                     break;
                 }
-                if !matches!(summary.ended, TurnEnd::AssistantStopped) {
-                    // Task completed (Done/DoneFailed/ContextExhausted) — render the
+                if task_done {
+                    // Task completed (Done/DoneFailed/ContextExhausted) — close the
+                    // task lifecycle pair before the reset (chela#280).
+                    emitter.emit_lossy(&Event::TaskEnd {
+                        task_number,
+                        turns: 1,
+                        cost_usd: cost.unwrap_or(0.0),
+                        duration_secs: task_start.elapsed().as_secs_f64(),
+                        exit_reason: Some(stop_reason.to_string()),
+                    });
+                    tasks_completed += 1;
+                    total_cost_usd += cost.unwrap_or(0.0);
+                    // Task completed — render the
                     // session summary, reset conversation state, and loop back for the
                     // next task. The process stays alive.
                     render_end(&text_renderer);
@@ -1448,6 +1590,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     error_code,
                     &error.to_string(),
                 );
+                // The task ended — with an error. Close the pair before any
+                // break/continue decision (chela#280).
+                emitter.emit_lossy(&Event::TaskEnd {
+                    task_number,
+                    turns: 0,
+                    cost_usd: 0.0,
+                    duration_secs: task_start.elapsed().as_secs_f64(),
+                    exit_reason: Some(error_code.to_string()),
+                });
                 // Delivery outranks reported outcome (same precedence as
                 // run_one_shot and fail_aware's own Internal demotion).
                 let text_failed = text_renderer
@@ -1460,6 +1611,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 // Auth failure is unrecoverable — exit.
                 if code == ExitCode::ProviderAuth {
+                    tasks_completed += 1;
                     final_code = outcome;
                     render_end(&text_renderer);
                     break;
@@ -1467,10 +1619,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // Terminal policy denial — caller must terminate (chela-policy
                 // DenyTerminal invariant, design §7).
                 if code == ExitCode::PolicyBlock {
+                    tasks_completed += 1;
                     final_code = outcome;
                     render_end(&text_renderer);
                     break;
                 }
+                // Other errors (task failure): the task completed with an error.
+                tasks_completed += 1;
                 // Other errors (task failure): reset and continue.
                 render_end(&text_renderer);
                 if let Some(ref renderer) = text_renderer {
@@ -1498,7 +1653,19 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
     }
-    final_code
+    // Process-level close: exactly one ProcessEnd per process, on every exit
+    // path (loop breaks land here) — chela#280.
+    emitter.emit_lossy(&Event::ProcessEnd {
+        tasks_completed,
+        total_cost_usd,
+        duration_secs: process_start.elapsed().as_secs_f64(),
+        exit_code: final_code.code(),
+    });
+    if emitter.delivery_failed() {
+        ExitCode::Internal
+    } else {
+        final_code
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1642,18 +1809,53 @@ fn today() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Cap for logged prompts (chela#280). 10K chars keeps a full debuggable
+/// prompt in the log while bounding log growth from pathologically long ones.
+const PROMPT_LOG_LIMIT: usize = 10_000;
+
+/// Gate + truncate a prompt for `task_start` logging (chela#280).
+/// Returns `(None, false)` unless `log_prompts` (CHELA_LOG_PROMPTS=1, opt-in
+/// privacy gate R1#6) — the default path logs no prompt text at all.
+#[must_use]
+fn truncate_prompt(prompt: &str, log_prompts: bool) -> (Option<String>, bool) {
+    if !log_prompts {
+        return (None, false);
+    }
+    if prompt.chars().count() <= PROMPT_LOG_LIMIT {
+        return (Some(prompt.to_string()), false);
+    }
+    let truncated: String = prompt.chars().take(PROMPT_LOG_LIMIT).collect();
+    (Some(truncated), true)
+}
+
+/// Emitter plus the identity/config derived from the event-log environment
+/// (chela#280). `agent_id` tags every emitted event; `log_prompts` gates
+/// prompt capture in `task_start` events (opt-in via `CHELA_LOG_PROMPTS=1`).
+struct EmitterConfig {
+    emitter: StreamEmitter,
+    agent_id: String,
+    log_prompts: bool,
+}
+
 /// Stdout (or log-only for text mode), optionally teed to a JSONL log file
 /// (`CHELA_EVENT_LOG=1`, chela#181). In text mode, the emitter writes to `/dev/null`
 /// for stdout — TextRenderer owns the real stdout (chela#226).
-fn build_emitter(format: OutputFormat) -> StreamEmitter {
+fn build_emitter(format: OutputFormat) -> EmitterConfig {
+    let (agent_id, log_prompts) = chela_kernel::agent_config();
     let now = chela_transport::unix_now();
-    let path = chela_kernel::event_log_path_if_enabled(now).unwrap_or_else(|error| {
+    let config = chela_kernel::event_log_config_if_enabled(now).unwrap_or_else(|error| {
         eprintln!("chela: bad CHELA_EVENT_LOG path ({error}); stdout only");
         None
     });
-    match format {
-        OutputFormat::Text => StreamEmitter::log_only(path.as_deref()),
-        OutputFormat::StreamJson => StreamEmitter::stdout_or_logged(path.as_deref()),
+    let path = config.as_ref().map(|c| c.path.as_path());
+    let emitter = match format {
+        OutputFormat::Text => StreamEmitter::log_only(path, &agent_id),
+        OutputFormat::StreamJson => StreamEmitter::stdout_or_logged(path, &agent_id),
+    };
+    EmitterConfig {
+        emitter,
+        agent_id,
+        log_prompts,
     }
 }
 
@@ -1662,14 +1864,41 @@ mod tests {
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_format, resolve_policy_choice, stop_reason_for, today, Cli, CommonOptions,
-        LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd,
+        resolve_format, resolve_policy_choice, stop_reason_for, today, truncate_prompt, Cli,
+        CommonOptions, LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd,
+        PROMPT_LOG_LIMIT,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    // --- chela#280: prompt gate + truncation -----------------------------------------------
+
+    #[test]
+    fn truncate_prompt_gated_off_by_default() {
+        // CHELA_LOG_PROMPTS unset → no prompt text at all, no truncation flag.
+        assert_eq!(truncate_prompt("secret prompt", false), (None, false));
+    }
+
+    #[test]
+    fn truncate_prompt_passthrough_when_enabled() {
+        assert_eq!(
+            truncate_prompt("hello", true),
+            (Some("hello".to_string()), false)
+        );
+    }
+
+    #[test]
+    fn truncate_prompt_caps_at_limit() {
+        let long: String = "x".repeat(PROMPT_LOG_LIMIT + 5);
+        let (Some(out), truncated) = truncate_prompt(&long, true) else {
+            panic!("enabled + long must yield Some");
+        };
+        assert!(truncated);
+        assert_eq!(out.chars().count(), PROMPT_LOG_LIMIT);
     }
 
     /// Mirrors `run_one_shot`'s single-measurement pattern: `resolve_policy_choice` and
@@ -2402,8 +2631,10 @@ mod tests {
         assert_eq!(entries.len(), 1, "exactly one log file must be created");
         let file_name = entries[0].file_name();
         let file_name = file_name.to_str().expect("utf8 file name");
+        // chela#280: filenames are events-{agent}-{session}-{ts}-{pid}.jsonl;
+        // with no CHELA_AGENT_ID set the agent segment defaults to "chela".
         assert!(
-            file_name.starts_with("events-build-emitter-test-"),
+            file_name.starts_with("events-chela-build-emitter-test-"),
             "{file_name}"
         );
 

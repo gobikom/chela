@@ -74,7 +74,10 @@ pub enum Event {
         text: String,
     },
     Heartbeat {
-        ts: u64,
+        /// Unix seconds (wall-clock), renamed from `ts` to avoid collision with the
+        /// envelope's `ts` field (ISO 8601 string). Semantically accurate: this IS
+        /// wall-clock Unix seconds (chela#280, R1#5).
+        heartbeat_unix_secs: u64,
         /// Fraction of the context window consumed, 0..=100. `None` until the provider
         /// reports usage — reporting 0 would assert a measurement not taken.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,43 @@ pub enum Event {
         before_tokens: usize,
         after_tokens: usize,
     },
+    /// Emitted once per chela process, before the first task (chela#280).
+    ProcessStart {
+        model: String,
+        cwd: String,
+        version: String,
+        interactive: bool,
+        skill_count: usize,
+        mcp_server_count: usize,
+    },
+    /// Emitted once per chela process, just before exit (chela#280).
+    ProcessEnd {
+        tasks_completed: u32,
+        total_cost_usd: f64,
+        duration_secs: f64,
+        exit_code: i32,
+    },
+    /// Emitted once per user prompt — the task-level lifecycle boundary (chela#280).
+    /// In interactive mode, multiple TaskStart/TaskEnd pairs occur within one process.
+    /// Prompt is captured HERE (not in TurnStart, which fires per API iteration).
+    TaskStart {
+        task_number: u32,
+        /// User prompt, truncated at 10K chars. Only present when `CHELA_LOG_PROMPTS=1`
+        /// (opt-in privacy gate, chela#280 R1#6).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        prompt_truncated: bool,
+    },
+    /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
+    TaskEnd {
+        task_number: u32,
+        turns: u32,
+        cost_usd: f64,
+        duration_secs: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_reason: Option<String>,
+    },
 }
 
 impl Event {
@@ -127,6 +167,10 @@ impl Event {
             Self::TurnEnd { .. } => "turn_end",
             Self::Error { .. } => "error",
             Self::Compact { .. } => "compact",
+            Self::ProcessStart { .. } => "process_start",
+            Self::ProcessEnd { .. } => "process_end",
+            Self::TaskStart { .. } => "task_start",
+            Self::TaskEnd { .. } => "task_end",
         }
     }
 }
@@ -174,6 +218,8 @@ struct EmitterInner {
     /// Optional tee target. `None` when `CHELA_EVENT_LOG` is unset — the ordinary case —
     /// so a disabled log costs one `Option` check per emit, no file I/O.
     log_file: Option<BufWriter<File>>,
+    /// Agent identity for event envelope injection (chela#280).
+    agent_id: String,
 }
 
 /// Serialises events as newline-delimited JSON to a shared sink, with an optional
@@ -206,11 +252,12 @@ pub struct StreamEmitter {
 
 impl StreamEmitter {
     #[must_use]
-    pub fn new(sink: Box<dyn Write + Send>) -> Self {
+    pub fn new(sink: Box<dyn Write + Send>, agent_id: &str) -> Self {
         Self {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: sink,
                 log_file: None,
+                agent_id: agent_id.to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -218,8 +265,8 @@ impl StreamEmitter {
     }
 
     #[must_use]
-    pub fn stdout() -> Self {
-        Self::new(Box::new(io::stdout()))
+    pub fn stdout(agent_id: &str) -> Self {
+        Self::new(Box::new(io::stdout()), agent_id)
     }
 
     /// Like [`Self::stdout`], but also tees every emitted event into `path` as a JSONL
@@ -235,7 +282,7 @@ impl StreamEmitter {
     /// This constructor-time failure is the one case that IS propagated: if the operator
     /// asked for a log and the path cannot even be created, that is worth failing loudly
     /// at startup rather than silently degrading into "logging never worked this run".
-    pub fn with_log_file(path: &Path) -> io::Result<Self> {
+    pub fn with_log_file(path: &Path, agent_id: &str) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             create_log_dir(parent)?;
         }
@@ -244,6 +291,7 @@ impl StreamEmitter {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(io::stdout()),
                 log_file: Some(BufWriter::new(file)),
+                agent_id: agent_id.to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -258,7 +306,7 @@ impl StreamEmitter {
     /// (the sink is /dev/null). Only log-file delivery matters. The text renderer has
     /// its own stdout error handling.
     #[must_use]
-    pub fn log_only(path: Option<&Path>) -> Self {
+    pub fn log_only(path: Option<&Path>, agent_id: &str) -> Self {
         let log_file = path.and_then(|p| {
             if let Some(parent) = p.parent() {
                 if let Err(e) = create_log_dir(parent) {
@@ -284,6 +332,7 @@ impl StreamEmitter {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(io::sink()),
                 log_file,
+                agent_id: agent_id.to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -295,16 +344,16 @@ impl StreamEmitter {
     /// constructor call for an optional log path (chela#181) — a log is observability, so
     /// its own open failure must not be able to fail the caller.
     #[must_use]
-    pub fn stdout_or_logged(path: Option<&Path>) -> Self {
+    pub fn stdout_or_logged(path: Option<&Path>, agent_id: &str) -> Self {
         let Some(path) = path else {
-            return Self::stdout();
+            return Self::stdout(agent_id);
         };
-        Self::with_log_file(path).unwrap_or_else(|error| {
+        Self::with_log_file(path, agent_id).unwrap_or_else(|error| {
             eprintln!(
                 "chela: could not open event log {}: {error}; continuing with stdout only",
                 path.display()
             );
-            Self::stdout()
+            Self::stdout(agent_id)
         })
     }
 
@@ -320,7 +369,21 @@ impl StreamEmitter {
     /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
         // Serialise before taking the lock so a serialisation failure cannot poison it.
-        let mut line = serde_json::to_string(event)
+        // The envelope injects `ts` (ISO 8601 UTC) and `agent` (agent ID) alongside the
+        // event's own fields via #[serde(flatten)] (chela#280).
+        let agent_id = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.agent_id.clone()
+        };
+        let envelope = EventEnvelope {
+            ts: iso8601_now(),
+            agent: agent_id,
+            event,
+        };
+        let mut line = serde_json::to_string(&envelope)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         line.push('\n');
 
@@ -424,7 +487,7 @@ impl StreamEmitter {
                     let raw = gauge.load(Ordering::Relaxed);
                     let context_pct = if raw == 0 { None } else { Some(raw) };
                     emitter.emit_lossy(&Event::Heartbeat {
-                        ts: unix_now(),
+                        heartbeat_unix_secs: unix_now(),
                         context_pct,
                     });
                 }
@@ -470,6 +533,64 @@ pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// ISO 8601 UTC timestamp with millisecond precision: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+///
+/// Uses the same Hinnant civil-from-days algorithm as `chela_kernel::event_log_timestamp`,
+/// extended with milliseconds from `SystemTime::subsec_millis`. One call site does not
+/// justify a date crate (chela#280).
+#[must_use]
+pub fn iso8601_now() -> String {
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d,
+        Err(_) => {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("chela: system clock before Unix epoch — timestamps will read 1970-01-01T00:00:00.000Z");
+            }
+            std::time::Duration::ZERO
+        }
+    };
+    iso8601_from_unix(now.as_secs(), now.subsec_millis())
+}
+
+/// Format a Unix timestamp (seconds + milliseconds) as ISO 8601 UTC.
+#[must_use]
+fn iso8601_from_unix(unix_secs: u64, millis: u32) -> String {
+    let days = i64::try_from(unix_secs / 86_400).unwrap_or(0);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    let secs_of_day = unix_secs % 86_400;
+    let (hour, minute, second) = (
+        secs_of_day / 3600,
+        secs_of_day % 3600 / 60,
+        secs_of_day % 60,
+    );
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Envelope that adds `ts` (ISO 8601 UTC) and `agent` (agent ID) to every emitted event.
+///
+/// `#[serde(flatten)]` merges the event's own fields (including its `type` tag from
+/// `#[serde(tag = "type")]`) alongside `ts` and `agent` in the JSON output, so existing
+/// consumers parsing by `type` continue to work while gaining two new top-level fields
+/// (chela#280).
+#[derive(Serialize)]
+struct EventEnvelope<'a> {
+    ts: String,
+    agent: String,
+    #[serde(flatten)]
+    event: &'a Event,
 }
 
 /// Create the event-log directory at `0o700` (owner read/write/execute only) on unix.
@@ -552,7 +673,7 @@ mod tests {
 
     fn emitter() -> (StreamEmitter, Recorder) {
         let recorder = Recorder::default();
-        (StreamEmitter::new(Box::new(recorder.clone())), recorder)
+        (StreamEmitter::new(Box::new(recorder.clone()), "test-agent"), recorder)
     }
 
     #[test]
@@ -597,7 +718,7 @@ mod tests {
                 text: "hi".to_string(),
             },
             Event::Heartbeat {
-                ts: 1,
+                heartbeat_unix_secs: 1,
                 context_pct: Some(12),
             },
             Event::TurnEnd {
@@ -664,7 +785,7 @@ mod tests {
         let (emitter, recorder) = emitter();
         emitter
             .emit(&Event::Heartbeat {
-                ts: 7,
+                heartbeat_unix_secs: 7,
                 context_pct: None,
             })
             .expect("emit");
@@ -772,7 +893,7 @@ mod tests {
         // emit_lossy used to discard the Result while the caller derived its exit code from
         // the logical outcome, so a completed turn could exit 0 with the consumer never having
         // received turn_end.
-        let emitter = StreamEmitter::new(Box::new(FullSink));
+        let emitter = StreamEmitter::new(Box::new(FullSink), "test-agent");
         assert!(!emitter.delivery_failed(), "clean before any emit");
 
         emitter.emit_lossy(&Event::TurnEnd {
@@ -791,7 +912,7 @@ mod tests {
     fn a_broken_pipe_is_not_a_delivery_failure() {
         // The consumer chose to stop reading — `| head` is the ordinary case. Failing the
         // process for that would break normal use.
-        let emitter = StreamEmitter::new(Box::new(BrokenSink));
+        let emitter = StreamEmitter::new(Box::new(BrokenSink), "test-agent");
         emitter.emit_lossy(&Event::Message {
             text: "x".to_string(),
         });
@@ -802,10 +923,10 @@ mod tests {
     fn delivery_state_is_shared_across_clones() {
         // The heartbeat thread holds a clone; a failure there must be visible to the caller
         // that decides the exit code.
-        let emitter = StreamEmitter::new(Box::new(FullSink));
+        let emitter = StreamEmitter::new(Box::new(FullSink), "test-agent");
         let clone = emitter.clone();
         clone.emit_lossy(&Event::Heartbeat {
-            ts: 1,
+            heartbeat_unix_secs: 1,
             context_pct: None,
         });
         assert!(
@@ -909,6 +1030,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -945,6 +1067,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(readonly_file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -977,6 +1100,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(FullSink),
                 log_file: Some(BufWriter::new(file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -1011,6 +1135,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -1075,6 +1200,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(recorder),
                 log_file: Some(BufWriter::new(file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -1102,7 +1228,7 @@ mod tests {
         let path = base.join("nested").join("events.jsonl");
         let _ = std::fs::remove_dir_all(&base);
 
-        let emitter = StreamEmitter::with_log_file(&path).expect("with_log_file");
+        let emitter = StreamEmitter::with_log_file(&path, "test-agent").expect("with_log_file");
         emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
 
         assert!(
@@ -1127,7 +1253,7 @@ mod tests {
         let path = base.join("nested").join("events.jsonl");
         let _ = std::fs::remove_dir_all(&base);
 
-        let _emitter = StreamEmitter::with_log_file(&path).expect("with_log_file");
+        let _emitter = StreamEmitter::with_log_file(&path, "test-agent").expect("with_log_file");
 
         let dir_mode = std::fs::metadata(path.parent().expect("parent"))
             .expect("dir metadata")
@@ -1164,6 +1290,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(Recorder::default()),
                 log_file: Some(BufWriter::new(readonly_file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(false)),
@@ -1196,6 +1323,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(file)),
+                agent_id: "test-agent".to_string(),
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             log_failed: Arc::new(AtomicBool::new(true)),
@@ -1234,7 +1362,7 @@ mod tests {
         std::fs::write(&base, "not-a-directory").expect("create blocker file");
         let impossible_path = base.join("nested").join("events.jsonl");
 
-        let emitter = StreamEmitter::stdout_or_logged(Some(&impossible_path));
+        let emitter = StreamEmitter::stdout_or_logged(Some(&impossible_path), "test-agent");
 
         // Should have fallen back to stdout-only (no panic, no error propagation)
         // Verify it can still emit successfully
@@ -1255,10 +1383,298 @@ mod tests {
 
     #[test]
     fn stdout_or_logged_with_none_returns_stdout_only() {
-        let emitter = StreamEmitter::stdout_or_logged(None);
+        let emitter = StreamEmitter::stdout_or_logged(None, "test-agent");
         let result = emitter.emit(&Event::Message {
             text: "no log".to_string(),
         });
         assert!(result.is_ok(), "stdout-only emitter must work");
+    }
+
+    // --- chela#280: event envelope (ts + agent) injection ---
+
+    #[test]
+    fn event_envelope_serializes_ts_and_agent() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::Message {
+            text: "hi".to_string(),
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert!(value["ts"].is_string(), "ts must be a string: {value}");
+        assert!(
+            value["ts"].as_str().unwrap().ends_with('Z'),
+            "ts must end with Z (UTC): {value}"
+        );
+        assert_eq!(value["agent"], "test-agent");
+        assert_eq!(value["type"], "message");
+        assert_eq!(value["text"], "hi");
+    }
+
+    #[test]
+    fn event_envelope_flattens_with_type_tag() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        // The type tag from #[serde(tag = "type")] must still appear alongside ts + agent
+        assert_eq!(value["type"], "turn_start");
+        assert_eq!(value["turn"], 1);
+        assert!(value["ts"].is_string());
+        assert_eq!(value["agent"], "test-agent");
+    }
+
+    #[test]
+    fn heartbeat_no_ts_collision() {
+        // Heartbeat uses `heartbeat_unix_secs`, envelope uses `ts` — no field collision.
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::Heartbeat {
+            heartbeat_unix_secs: 1234567890,
+            context_pct: Some(42),
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "heartbeat");
+        assert_eq!(value["heartbeat_unix_secs"], 1234567890);
+        assert_eq!(value["context_pct"], 42);
+        assert!(value["ts"].is_string(), "envelope ts must be present");
+        assert!(value["agent"].is_string(), "envelope agent must be present");
+        // No collision: both fields present and distinct types
+        assert_ne!(
+            value["ts"].as_str().unwrap(),
+            value["heartbeat_unix_secs"].to_string(),
+            "ts (ISO string) and heartbeat_unix_secs (number) must not collide"
+        );
+    }
+
+    #[test]
+    fn process_start_serializes_all_fields() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::ProcessStart {
+            model: "claude-sonnet-5".to_string(),
+            cwd: "/tmp/work".to_string(),
+            version: "1.7.0".to_string(),
+            interactive: true,
+            skill_count: 5,
+            mcp_server_count: 2,
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "process_start");
+        assert_eq!(value["model"], "claude-sonnet-5");
+        assert_eq!(value["cwd"], "/tmp/work");
+        assert_eq!(value["version"], "1.7.0");
+        assert_eq!(value["interactive"], true);
+        assert_eq!(value["skill_count"], 5);
+        assert_eq!(value["mcp_server_count"], 2);
+    }
+
+    #[test]
+    fn process_end_serializes_all_fields() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::ProcessEnd {
+            tasks_completed: 3,
+            total_cost_usd: 1.25,
+            duration_secs: 120.0,
+            exit_code: 0,
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "process_end");
+        assert_eq!(value["tasks_completed"], 3);
+        assert_eq!(value["total_cost_usd"], 1.25);
+        assert_eq!(value["duration_secs"], 120.0);
+        assert_eq!(value["exit_code"], 0);
+    }
+
+    #[test]
+    fn task_start_with_prompt_serializes() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::TaskStart {
+            task_number: 1,
+            prompt: Some("do the thing".to_string()),
+            prompt_truncated: false,
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "task_start");
+        assert_eq!(value["task_number"], 1);
+        assert_eq!(value["prompt"], "do the thing");
+        assert!(!value.get("prompt_truncated").is_some_and(|v| v.as_bool().unwrap_or(false)));
+    }
+
+    #[test]
+    fn task_start_without_prompt_omits_field() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::TaskStart {
+            task_number: 1,
+            prompt: None,
+            prompt_truncated: false,
+        }).expect("emit");
+
+        let text = recorder.text();
+        let value: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "task_start");
+        assert_eq!(value["task_number"], 1);
+        assert!(value.get("prompt").is_none(), "prompt must be absent when None: {text}");
+        assert!(value.get("prompt_truncated").is_none(), "prompt_truncated must be absent when false: {text}");
+    }
+
+    #[test]
+    fn task_start_truncated_flag_appears_when_true() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::TaskStart {
+            task_number: 1,
+            prompt: Some("x".repeat(10_001)),
+            prompt_truncated: true,
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "task_start");
+        assert_eq!(value["task_number"], 1);
+        assert_eq!(value["prompt_truncated"], true);
+    }
+
+    /// chela#280 AC12: a tool-use task (N API iterations) emits EXACTLY ONE
+    /// `task_start` (with prompt when enabled) while `turn_start` fires once per
+    /// iteration. This pins the structural invariant the plan built on: TaskStart
+    /// is emitted by the CALLER (once per prompt), TurnStart by the observer
+    /// (once per provider loop iteration inside run_turn). If someone later moves
+    /// prompt capture into `on_turn_start`, the 1-per-N ratio asserted here breaks.
+    #[test]
+    fn task_start_emitted_once_per_prompt_while_turn_start_fires_per_iteration() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedSink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = SharedSink::default();
+        let emitter = StreamEmitter::new(Box::new(sink.clone()), "ac12-agent");
+
+        // Caller side (what run_one_shot/run_interactive do): ONE TaskStart per
+        // user prompt, emitted OUTSIDE the provider loop.
+        emitter.emit_lossy(&Event::TaskStart {
+            task_number: 1,
+            prompt: Some("do a tool thing".to_string()),
+            prompt_truncated: false,
+        });
+        // Observer side (what on_turn_start does per API iteration): N TurnStarts
+        // INSIDE the loop — a tool-using turn is at least 2 iterations.
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        emitter.emit_lossy(&Event::ToolCall {
+            id: "t1".to_string(),
+            name: "bash".to_string(),
+            input: "{}".to_string(),
+        });
+        emitter.emit_lossy(&Event::ToolResult {
+            id: "t1".to_string(),
+            output: "ok".to_string(),
+            is_error: false,
+        });
+        emitter.emit_lossy(&Event::TurnStart { turn: 2 });
+        emitter.emit_lossy(&Event::TurnEnd {
+            stop_reason: "done".to_string(),
+            cost_usd: None,
+            context_exhausted: false,
+        });
+        emitter.emit_lossy(&Event::TaskEnd {
+            task_number: 1,
+            turns: 2,
+            cost_usd: 0.0,
+            duration_secs: 0.1,
+            exit_reason: None,
+        });
+
+        let written = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8");
+        let task_starts = written.lines().filter(|l| l.contains("\"type\":\"task_start\"")).count();
+        let turn_starts = written.lines().filter(|l| l.contains("\"type\":\"turn_start\"")).count();
+        assert_eq!(task_starts, 1, "exactly one task_start per prompt:\n{written}");
+        assert_eq!(turn_starts, 2, "one turn_start per API iteration:\n{written}");
+        // The single task_start carries the prompt; the turn_starts must not.
+        assert!(written.contains("do a tool thing"));
+        let prompt_count = written.matches("do a tool thing").count();
+        assert_eq!(prompt_count, 1, "prompt text appears exactly once (AC3):\n{written}");
+    }
+
+    #[test]
+    fn task_end_serializes_all_fields() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::TaskEnd {
+            task_number: 2,
+            turns: 3,
+            cost_usd: 0.05,
+            duration_secs: 30.0,
+            exit_reason: Some("done".to_string()),
+        }).expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "task_end");
+        assert_eq!(value["task_number"], 2);
+        assert_eq!(value["turns"], 3);
+        assert_eq!(value["cost_usd"], 0.05);
+        assert_eq!(value["duration_secs"], 30.0);
+        assert_eq!(value["exit_reason"], "done");
+    }
+
+    #[test]
+    fn task_end_without_exit_reason_omits_field() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&Event::TaskEnd {
+            task_number: 1,
+            turns: 1,
+            cost_usd: 0.0,
+            duration_secs: 5.0,
+            exit_reason: None,
+        }).expect("emit");
+
+        let text = recorder.text();
+        assert!(!text.contains("exit_reason"), "exit_reason must be absent when None: {text}");
+    }
+
+    #[test]
+    fn iso8601_format_matches_pattern() {
+        let ts = crate::iso8601_now();
+        // Pattern: YYYY-MM-DDTHH:MM:SS.mmmZ
+        assert!(
+            ts.len() == 24,
+            "expected 24 chars (YYYY-MM-DDTHH:MM:SS.mmmZ), got {ts}"
+        );
+        assert_eq!(ts.as_bytes()[4], b'-');
+        assert_eq!(ts.as_bytes()[7], b'-');
+        assert_eq!(ts.as_bytes()[10], b'T');
+        assert_eq!(ts.as_bytes()[13], b':');
+        assert_eq!(ts.as_bytes()[16], b':');
+        assert_eq!(ts.as_bytes()[19], b'.');
+        assert_eq!(ts.as_bytes()[23], b'Z');
+    }
+
+    #[test]
+    fn iso8601_from_known_unix_timestamp() {
+        // 2026-08-01T06:40:00.000Z = 1785566400 (verified)
+        let ts = crate::iso8601_from_unix(1_785_566_400, 0);
+        assert_eq!(ts, "2026-08-01T06:40:00.000Z");
+    }
+
+    #[test]
+    fn iso8601_includes_milliseconds() {
+        let ts = crate::iso8601_from_unix(1_785_566_400, 42);
+        assert!(ts.ends_with(".042Z"), "expected .042Z suffix, got {ts}");
     }
 }

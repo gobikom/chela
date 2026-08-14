@@ -25,7 +25,7 @@ pub use compact::{
     CompactionResult,
 };
 pub use config::{
-    default_home, event_log_path, event_log_path_if_enabled, ChelaConfig, ConfigError, LoopConfig,
+    agent_config, default_home, event_log_path, event_log_config_if_enabled, EventLogConfig, ChelaConfig, ConfigError, LoopConfig,
     OAuthConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
