@@ -380,18 +380,22 @@ fn parse_sse_frame(
                 let key = value
                     .pointer("/item_id")
                     .or_else(|| value.pointer("/call_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let target = match key {
-                    Some(key) => tool_calls
-                        .iter_mut()
-                        .find(|(id, _, _)| *id == key)
-                        .map(|(_, _, input)| input),
-                    None if tool_calls.len() == 1 => {
-                        tool_calls.first_mut().map(|(_, _, input)| input)
-                    }
-                    None => None,
+                    .and_then(Value::as_str);
+                // Find the index of the matching tool call. item_id in
+                // the delta may differ from call_id stored at
+                // output_item.added, so fall back to the single open
+                // call when the keyed lookup misses.
+                let idx = if let Some(k) = key {
+                    tool_calls
+                        .iter()
+                        .position(|(id, _, _)| id == k)
+                        .or_else(|| if tool_calls.len() == 1 { Some(0) } else { None })
+                } else if tool_calls.len() == 1 {
+                    Some(0)
+                } else {
+                    None
                 };
+                let target = idx.and_then(|i| tool_calls.get_mut(i).map(|(_, _, input)| input));
                 match target {
                     Some(input) => input.push_str(delta),
                     None => eprintln!(
