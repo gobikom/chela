@@ -54,16 +54,12 @@ impl UsageCostEstimate {
 #[must_use]
 pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     let normalized = model.to_ascii_lowercase();
-    // ChatGPT subscription models (chela#222): flat-rate subscription, no
-    // per-token billing — zero pricing keeps cost estimates honest instead
-    // of inventing API rates the plan does not use.
+    // ChatGPT subscription models (chela#222): flat-rate subscription with no
+    // per-token billing. Return None so the UI shows "n/a" instead of a
+    // misleading "$0.00" — the user IS paying via their subscription, just
+    // not per-token.
     if normalized.starts_with("chatgpt-codex/") {
-        return Some(ModelPricing {
-            input_cost_per_million: 0.0,
-            output_cost_per_million: 0.0,
-            cache_creation_cost_per_million: 0.0,
-            cache_read_cost_per_million: 0.0,
-        });
+        return None;
     }
     if normalized.contains("haiku") {
         return Some(ModelPricing {
@@ -400,13 +396,11 @@ mod tests {
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
     #[test]
-    fn chatgpt_codex_models_price_at_zero() {
-        // Flat-rate subscription (chela#222) — no per-token cost invented.
-        let pricing = pricing_for_model("chatgpt-codex/gpt-5.5").expect("priced");
-        assert_eq!(pricing.input_cost_per_million, 0.0);
-        assert_eq!(pricing.output_cost_per_million, 0.0);
-        assert_eq!(pricing.cache_creation_cost_per_million, 0.0);
-        assert_eq!(pricing.cache_read_cost_per_million, 0.0);
+    fn chatgpt_codex_models_no_pricing() {
+        // Flat-rate subscription (chela#222) — None so UI shows "n/a",
+        // not a misleading "$0.00".
+        assert!(pricing_for_model("chatgpt-codex/gpt-5.5").is_none());
+        assert!(pricing_for_model("chatgpt-codex/gpt-5.4").is_none());
     }
 
     #[test]

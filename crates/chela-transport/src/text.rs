@@ -218,6 +218,7 @@ impl TextRenderer {
         stop_reason: &str,
         cost: Option<f64>,
         context_exhausted: bool,
+        iterations: usize,
     ) {
         self.stop_spinner();
         if let Some(c) = cost {
@@ -238,7 +239,7 @@ impl TextRenderer {
         };
         let summary = format!(" Turn {}", self.turn);
         let mut meta = format!(
-            " {cost_str} · {ctx_str} context · {} tools",
+            " {cost_str} · {ctx_str} context · {} tools · {iterations} iters",
             self.tool_count
         );
         if let Some(start) = self.turn_start {
@@ -725,7 +726,7 @@ mod tests {
         renderer.render_turn_start(1);
         renderer.last_context_pct = Some(34);
         renderer.tool_count = 4;
-        renderer.render_turn_end("done", Some(1.67), false);
+        renderer.render_turn_end("done", Some(1.67), false, 3);
         // Verify state — no panic, turn tracked
         assert_eq!(renderer.turn, 1);
     }
@@ -734,7 +735,7 @@ mod tests {
     fn render_turn_end_zero_cost() {
         let mut renderer = TextRenderer::with_settings(false, 120);
         renderer.render_turn_start(1);
-        renderer.render_turn_end("done", None, false);
+        renderer.render_turn_end("done", None, false, 1);
         assert_eq!(renderer.turn, 1);
     }
 

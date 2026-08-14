@@ -1349,6 +1349,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     stop_reason,
                     cost,
                     summary.context_exhausted,
+                    summary.iterations,
                 );
             }
             // Still emit to emitter (log-only in text mode, stdout in stream-json mode).
@@ -1646,6 +1647,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         stop_reason,
                         cost,
                         summary.context_exhausted,
+                        summary.iterations,
                     );
                 }
                 emitter.emit_lossy(&Event::TurnEnd {
