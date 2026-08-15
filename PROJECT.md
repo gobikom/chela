@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.8.1 SHIPPED (2026-08-15): ChatGPT/Codex subscription (#222/#293: device-code OAuth, token auto-refresh, OpenAI Responses API client, `chatgpt-codex/gpt-5.5` model prefix), iteration count in turn summary (#294), parallel tool call delta routing fix (#295/#296). v1.8.0 (2026-08-14): same minus hotfixes. v1.7.0 (2026-08-14): interactive persistence (#276/#278). v1.6.0 (2026-08-13): subprocess reuse (#229), /skills (#235/#253), UX overhaul (#252/#259). Next: max_iterations default raise (#277), formal skill system epic (#240), default model → gpt-5.5 (#243, unblocked by #222), rustyline integration
+**Status:** active — v1.9.0 SHIPPED (2026-08-15): 3 new built-in tools (#290/#299: write_file with openat TOCTOU defense, glob_search with confinement + skipped count, http_fetch with SSRF/DNS-rebinding defense + IP pinning + per-hop redirect validation). 4 review rounds, 24 findings fixed. v1.8.1 (2026-08-15): Codex subscription + hotfixes. v1.7.0 (2026-08-14): interactive persistence. v1.6.0 (2026-08-13): subprocess reuse, /skills, UX overhaul. Next: v2 Smarter Core epic (#283: task state machine, verify-before-done, policy engine, code intelligence, memory loop — 7 plans approved)
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
