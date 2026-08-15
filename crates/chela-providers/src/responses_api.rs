@@ -167,7 +167,11 @@ impl ResponsesApiClient {
         // Flush accumulated tool calls — argument deltas were concatenated
         // raw and are only now a complete JSON string.
         for (call_id, _item_id, name, input) in tool_calls {
-            events.push(AssistantEvent::ToolUse { id: call_id, name, input });
+            events.push(AssistantEvent::ToolUse {
+                id: call_id,
+                name,
+                input,
+            });
         }
         events.push(AssistantEvent::MessageStop);
 
@@ -370,7 +374,12 @@ fn parse_sse_frame(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    tool_calls.push((call_id.to_string(), item_id, name.to_string(), String::new()));
+                    tool_calls.push((
+                        call_id.to_string(),
+                        item_id,
+                        name.to_string(),
+                        String::new(),
+                    ));
                 }
             }
         }
@@ -393,7 +402,7 @@ fn parse_sse_frame(
                     tool_calls
                         .iter()
                         .position(|(call_id, item_id, _, _)| call_id == k || item_id == k)
-                        .or_else(|| if tool_calls.len() == 1 { Some(0) } else { None })
+                        .or(if tool_calls.len() == 1 { Some(0) } else { None })
                 } else if tool_calls.len() == 1 {
                     Some(0)
                 } else {
@@ -684,8 +693,8 @@ mod tests {
         // accumulator must hold one entry with concatenated arguments.
         assert!(events.is_empty());
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].0, "call_1");     // call_id
-        // tools[0].1 = item_id (may be empty in test fixtures)
+        assert_eq!(tools[0].0, "call_1"); // call_id
+                                          // tools[0].1 = item_id (may be empty in test fixtures)
         assert_eq!(tools[0].2, "get_weather"); // name
         assert_eq!(tools[0].3, "{\"city\":\"NYC\"}"); // input
         assert!(
@@ -731,8 +740,14 @@ mod tests {
         );
 
         assert_eq!(tools.len(), 2);
-        let a = tools.iter().find(|(call_id, _, _, _)| call_id == "call_a").unwrap();
-        let b = tools.iter().find(|(call_id, _, _, _)| call_id == "call_b").unwrap();
+        let a = tools
+            .iter()
+            .find(|(call_id, _, _, _)| call_id == "call_a")
+            .unwrap();
+        let b = tools
+            .iter()
+            .find(|(call_id, _, _, _)| call_id == "call_b")
+            .unwrap();
         assert_eq!(a.2, "get_weather"); // name
         assert_eq!(a.3, "{\"city\":\"NYC\"}"); // input
         assert_eq!(b.2, "get_time");

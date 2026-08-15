@@ -1,14 +1,20 @@
-//! File primitives behind the `read_file`, `edit_file`, and `grep_search` tools.
+//! File primitives behind the `read_file`, `edit_file`, `grep_search`,
+//! `write_file`, and `glob_search` tools.
 //!
 //! Derived from claw-code `runtime/file_ops.rs` (550 LOC). `write_file` and
-//! `glob_search` are DELETED — v0 ships five tools (read/edit/bash/grep/done)
-//! and neither is one of them. Everything kept is byte-identical to upstream
-//! apart from the deletions. See PATCHES.md.
+//! `glob_search` were deleted at M1 (v0 shipped five tools) and restored by
+//! chela#290 — NOT copied back verbatim: upstream has no workspace confinement
+//! and no TOCTOU defense, so both are rewritten against this file's
+//! `confine_to_workspace` / `verify_handle_matches_path` primitives. Everything
+//! else kept is byte-identical to upstream apart from the earlier deletions.
+//! See PATCHES.md.
 
 use chela_context::{ContentWitness, FileFingerprint};
+use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use glob::Pattern;
 use regex::RegexBuilder;
@@ -95,6 +101,36 @@ pub struct GrepSearchInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriteFileOutput {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(rename = "filePath")]
+    pub file_path: String,
+    pub content: String,
+    #[serde(rename = "structuredPatch")]
+    pub structured_patch: Vec<StructuredPatchHunk>,
+    #[serde(rename = "originalFile")]
+    pub original_file: Option<String>,
+    #[serde(rename = "gitDiff")]
+    pub git_diff: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobSearchOutput {
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u128,
+    #[serde(rename = "numFiles")]
+    pub num_files: usize,
+    pub filenames: Vec<String>,
+    pub truncated: bool,
+    /// Round 3: candidates dropped by the confinement filter — unreadable or
+    /// resolving outside the workspace. Distinguishes "no matches" from "there
+    /// were matches you cannot see", which the model previously could not tell
+    /// apart.
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrepSearchOutput {
     pub mode: Option<String>,
     #[serde(rename = "numFiles")]
@@ -109,6 +145,9 @@ pub struct GrepSearchOutput {
     pub applied_limit: Option<usize>,
     #[serde(rename = "appliedOffset")]
     pub applied_offset: Option<usize>,
+    /// R4: files skipped due to open/confinement/UTF-8 errors (same pattern as GlobSearchOutput).
+    #[serde(default)]
+    pub skipped: usize,
 }
 
 /// A file's state as the filesystem reports it, for the cache's stat-guard.
@@ -325,6 +364,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     let mut filenames = Vec::new();
     let mut content_lines = Vec::new();
     let mut total_matches = 0usize;
+    let mut skipped = 0usize;
 
     for file_path in collect_search_files(&base_path)? {
         if !matches_optional_filters(&file_path, glob_filter.as_ref(), file_type) {
@@ -334,6 +374,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         // Verified read: the walk stays inside the confined root, but each individual
         // open still has to prove the handle is the object the path named.
         let Some(file_contents) = read_confined_file(&file_path) else {
+            skipped += 1;
             continue;
         };
 
@@ -389,6 +430,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             num_matches: None,
             applied_limit: limit,
             applied_offset: offset,
+            skipped,
         });
     } else {
         None
@@ -403,6 +445,99 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         num_matches: (output_mode == "count").then_some(total_matches),
         applied_limit,
         applied_offset,
+        skipped,
+    })
+}
+
+/// chela#290: find files by glob pattern inside the workspace, newest first,
+/// capped at 100 results.
+///
+/// Derived from upstream `glob_search` with three security/observability
+/// changes: (1) absolute patterns and patterns containing `..` are REFUSED
+/// before traversal starts — the glob engine never reads outside the workspace;
+/// (2) every match is CANONICALIZED and verified against the workspace root
+/// before it is returned, so symlinks whose target sits outside are not
+/// reported; (3) candidates dropped by that filter are COUNTED in
+/// [`GlobSearchOutput::skipped`] and logged to stderr — an I/O permission error
+/// is distinguishable from "no matches".
+pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+    let started = Instant::now();
+    let root = workspace_root()?;
+    let base_dir = path
+        .map(normalize_path)
+        .transpose()?
+        .unwrap_or_else(|| root.clone());
+
+    // Cycle 2: traversal itself is confined, not just the results. An
+    // ABSOLUTE pattern points the glob engine anywhere on disk (its matches
+    // were filtered afterwards, but the engine still read/stat-ed outside the
+    // root, and a `**` there could hang on a huge tree). A relative pattern
+    // containing `..` walks above base_dir the same way. Both are REFUSED —
+    // the tool searches the workspace, full stop.
+    if Path::new(pattern).is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "absolute glob patterns are not allowed; search relative to the workspace",
+        ));
+    }
+    let rel = Path::new(pattern);
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "`..` in glob patterns is not allowed; search relative to the workspace",
+        ));
+    }
+
+    let search_pattern = base_dir.join(pattern).to_string_lossy().into_owned();
+
+    let entries = glob::glob(&search_pattern)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+
+    // Canonicalize each match and verify confinement before it can be
+    // returned. Unreadable/unresolvable candidates are COUNTED, not silently
+    // dropped (cycle 2): an I/O permission error must be distinguishable from
+    // "no matches" in the output the model reads.
+    let mut skipped = 0usize;
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|candidate| candidate.is_file())
+        .filter_map(|candidate| match candidate.canonicalize() {
+            Ok(canonical) if canonical.starts_with(&root) => Some(canonical),
+            _ => {
+                skipped += 1;
+                None
+            }
+        })
+        .collect();
+    if skipped > 0 {
+        eprintln!(
+            "[glob_search] {skipped} candidate(s) skipped: unreadable or outside the workspace"
+        );
+    }
+
+    matches.sort_by_key(|matched| {
+        fs::metadata(matched)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(Reverse)
+    });
+
+    let truncated = matches.len() > 100;
+    let filenames: Vec<String> = matches
+        .into_iter()
+        .take(100)
+        .map(|matched| matched.to_string_lossy().into_owned())
+        .collect();
+
+    Ok(GlobSearchOutput {
+        duration_ms: started.elapsed().as_millis(),
+        num_files: filenames.len(),
+        filenames,
+        truncated,
+        skipped,
     })
 }
 
@@ -542,6 +677,236 @@ fn open_confined_for_write(path: &str) -> io::Result<(File, PathBuf)> {
     Ok((file, checked))
 }
 
+/// Create a new file with TOCTOU-safe `openat` discipline (chela#290, plan R3).
+///
+/// The parent directory is opened and its handle verified (same device+inode
+/// pattern as [`open_confined_for_write`]). The leaf is then created RELATIVE
+/// to the parent FD via `openat(parent_fd, leaf, O_CREAT|O_EXCL|O_NOFOLLOW)` —
+/// no path-based open occurs after the parent verification, so a symlink swap
+/// between verify and create cannot redirect the write outside the workspace.
+///
+/// The create/update decision is atomic via `O_EXCL`, NOT `!target.exists()` —
+/// that would be a TOCTOU on the existence check itself. `openat` success means
+/// the file did not exist a moment ago and was created inside the verified
+/// parent; `EEXIST` falls through to the existing [`open_confined_for_write`]
+/// discipline for files that already exist.
+///
+/// Returns the open read-write handle, the canonical absolute path, and whether
+/// the file was newly created (`true`) or already existed (`false`).
+#[cfg(unix)]
+fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let root = workspace_root()?;
+    let candidate = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        root.join(path)
+    };
+    let leaf = candidate
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no filename"))?;
+
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    // Cycle 2: component-wise confined creation — `create_dir_all` on the raw
+    // path could walk `..` segments outside the root (see create_dirs_confined).
+    create_dirs_confined(parent, &root)?;
+    let parent_canonical = parent.canonicalize().map_err(|error| {
+        // Keep the REAL kind: EACCES and ELOOP are not "does not exist", and
+        // mapping everything to NotFound hid the actual refusal (cycle 2).
+        io::Error::new(
+            error.kind(),
+            format!("cannot resolve parent {}: {error}", parent.display()),
+        )
+    })?;
+    confine_to_workspace(&parent_canonical, &root)?;
+
+    // Open the parent dir and verify its handle — the handle is HELD, not
+    // dropped, until `openat` below returns, so the create happens relative to
+    // a directory that has already proven to be the confined one.
+    let parent_dir = File::open(&parent_canonical)?;
+    verify_handle_matches_path(&parent_dir, &parent_canonical)?;
+
+    let leaf_cstr = CString::new(leaf.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))?;
+    let target = parent_canonical.join(leaf);
+
+    // SAFETY: `openat(2)` with O_CREAT|O_EXCL|O_NOFOLLOW relative to the
+    // verified parent FD. O_NOFOLLOW refuses a leaf that is a symlink, closing
+    // the create-side of the swap race; O_EXCL makes creation atomic.
+    let fd = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            leaf_cstr.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW,
+            0o644,
+        )
+    };
+    // Round 3: capture the errno BEFORE any other call — `drop` may make
+    // library/system calls of its own and `last_os_error()` reads whatever the
+    // LAST syscall set, not the openat. With the capture here the error is
+    // guaranteed to belong to the failed create.
+    let create_error = if fd < 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    // The parent handle's job (anchor the openat) is done; dropping it now is
+    // safe because the created file's own FD is already resolved.
+    drop(parent_dir);
+
+    if fd >= 0 {
+        // SAFETY: fd is a fresh, owned descriptor from a successful openat.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // Verify the created object is what the canonical path now names.
+        verify_handle_matches_path(&file, &target)?;
+        Ok((file, target, true))
+    } else {
+        let error = create_error.expect("fd < 0 implies create_error was captured");
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            // Existing file: the standard write-open discipline applies.
+            let (file, checked) = open_confined_for_write(&target.to_string_lossy())?;
+            Ok((file, checked, false))
+        } else {
+            Err(error)
+        }
+    }
+}
+
+/// Non-unix fallback: no `openat` FD-relative create, so creation goes through
+/// `OpenOptions` with `create_new(true)` after parent confinement + handle
+/// verification. Weaker (the create is path-based) and recorded as such —
+/// chela's target is Linux; see `same_object`'s non-unix note for the same
+/// precedent.
+#[cfg(not(unix))]
+fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
+    let root = workspace_root()?;
+    let candidate = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        root.join(path)
+    };
+    let leaf = candidate
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no filename"))?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    create_dirs_confined(parent, &root)?;
+    let parent_canonical = parent.canonicalize().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot resolve parent {}: {error}", parent.display()),
+        )
+    })?;
+    confine_to_workspace(&parent_canonical, &root)?;
+    let parent_dir = File::open(&parent_canonical)?;
+    verify_handle_matches_path(&parent_dir, &parent_canonical)?;
+    let target = parent_canonical.join(leaf);
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&target)
+    {
+        Ok(file) => {
+            verify_handle_matches_path(&file, &target)?;
+            Ok((file, target, true))
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let (file, checked) = open_confined_for_write(&target.to_string_lossy())?;
+            Ok((file, checked, false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// chela#290 cycle 2: create `path`'s missing directories ONE COMPONENT at a
+/// time, canonicalizing and confining after every `mkdir`.
+///
+/// `create_dir_all` on the raw path was an escape (PR #299 cycle 2): a `..`
+/// segment after a freshly-created directory could walk the mkdir outside the
+/// workspace even though the nearest EXISTING ancestor was confined — the file
+/// write itself stayed blocked by `openat`, but the directory side-effect
+/// leaked. Creating component-by-component and re-confining after each step
+/// means any component resolving outside the root fails THAT mkdir, and a
+/// concurrent symlink swap is caught at the next component's canonicalize.
+fn create_dirs_confined(parent: &Path, root: &Path) -> io::Result<()> {
+    if parent.exists() {
+        return Ok(());
+    }
+    let mut current = root.to_path_buf();
+    for component in parent.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "parent escapes the workspace: {} is outside {}",
+                parent.display(),
+                root.display()
+            ),
+        )
+    })? {
+        current.push(component);
+        if current.exists() {
+            confine_to_workspace(&current.canonicalize()?, root)?;
+            continue;
+        }
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        confine_to_workspace(&current.canonicalize()?, root)?;
+    }
+    Ok(())
+}
+
+/// chela#290: create or overwrite a file, confined to the workspace.
+///
+/// New files go through [`create_file_confined`] (atomic `openat` create inside
+/// a verified parent); existing files go through the `open_confined_for_write`
+/// discipline. Reading the original content BEFORE truncating is what lets the
+/// output report `kind: "update"` with a structured patch, the same as
+/// `edit_file`.
+pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
+    let (mut file, absolute_path, is_new) = create_file_confined(path)?;
+    let original_file = if is_new {
+        None
+    } else {
+        let mut buffer = String::new();
+        // Cycle 2: only INVALID DATA (non-UTF8) leaves `None` — the file
+        // cannot be patched but can still be replaced, and an empty original
+        // next to a "update" kind would read as "the file was empty", which is
+        // false. Any OTHER read failure (EIO, a race) PROPAGATES: proceeding to
+        // truncate on an I/O error would destroy a file we could not read.
+        match file.read_to_string(&mut buffer) {
+            Ok(_) => Some(buffer),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+            Err(error) => return Err(error),
+        }
+    };
+    file.set_len(0)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    file.write_all(content.as_bytes())?;
+
+    Ok(WriteFileOutput {
+        kind: if is_new {
+            String::from("create")
+        } else {
+            String::from("update")
+        },
+        file_path: absolute_path.to_string_lossy().into_owned(),
+        content: content.to_owned(),
+        structured_patch: make_patch(original_file.as_deref().unwrap_or(""), content),
+        original_file,
+        git_diff: None,
+    })
+}
+
 /// Confirm `file` is the same filesystem object that `expected` names, and that `expected`
 /// still resolves inside the workspace.
 ///
@@ -617,7 +982,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{confine_to_workspace, edit_file, grep_search, read_file, GrepSearchInput};
+    use super::{
+        confine_to_workspace, edit_file, glob_search, grep_search, read_file, write_file,
+        GrepSearchInput,
+    };
 
     fn temp_dir(label: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -655,6 +1023,218 @@ mod tests {
         }
         std::fs::write(&path, contents).expect("seed file");
         path
+    }
+
+    // ---- chela#290: write_file ----------------------------------------------------------
+
+    #[test]
+    fn write_file_creates_a_new_file_and_reports_create() {
+        in_workspace("write-create", |root| {
+            let output = write_file("fresh.txt", "one\ntwo\n").expect("write should succeed");
+
+            assert_eq!(output.kind, "create");
+            assert_eq!(output.file_path, root.join("fresh.txt").to_string_lossy());
+            assert!(output.original_file.is_none());
+            assert_eq!(
+                std::fs::read_to_string(root.join("fresh.txt")).expect("read back"),
+                "one\ntwo\n"
+            );
+        });
+    }
+
+    #[test]
+    fn write_file_overwrites_an_existing_file_and_reports_update() {
+        in_workspace("write-update", |root| {
+            seed(root, "edit-me.txt", "the old contents");
+            let output =
+                write_file("edit-me.txt", "the new contents").expect("write should succeed");
+
+            assert_eq!(output.kind, "update");
+            assert_eq!(output.original_file.as_deref(), Some("the old contents"));
+            assert_eq!(
+                std::fs::read_to_string(root.join("edit-me.txt")).expect("read back"),
+                "the new contents"
+            );
+        });
+    }
+
+    #[test]
+    fn write_file_creates_missing_parent_directories_inside_the_workspace() {
+        in_workspace("write-parents", |root| {
+            let output = write_file("nested/deeper/leaf.txt", "x").expect("write should succeed");
+
+            assert_eq!(output.kind, "create");
+            assert!(root.join("nested/deeper/leaf.txt").is_file());
+        });
+    }
+
+    #[test]
+    fn write_file_rejects_paths_outside_the_workspace() {
+        in_workspace("write-outside", |_| {
+            let outside = std::env::temp_dir()
+                .join(format!("chela-write-outside-target-{}", std::process::id()));
+            let error = write_file(&outside.to_string_lossy(), "no")
+                .expect_err("absolute path outside the workspace must be refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    #[test]
+    fn write_file_rejects_dotdot_escapes() {
+        in_workspace("write-dotdot", |_| {
+            let error =
+                write_file("../../etc/passwd", "no").expect_err("a `../` escape must be refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    #[test]
+    fn write_file_refuses_a_leaf_that_is_a_symlink_to_outside() {
+        // R3/AC-1a: O_NOFOLLOW on the create path. A symlink sitting where the
+        // new file should go must not be followed — its target may live outside
+        // the workspace.
+        in_workspace("write-symlink", |root| {
+            let outside_dir = std::env::temp_dir()
+                .join(format!("chela-write-symlink-out-{}", std::process::id()));
+            std::fs::create_dir_all(&outside_dir).expect("outside dir");
+            let target = outside_dir.join("secret.txt");
+            std::fs::write(&target, "secret").expect("outside file");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, root.join("incoming.txt")).expect("plant symlink");
+
+            let error = write_file("incoming.txt", "no")
+                .expect_err("a leaf symlink must not be created through");
+            // O_NOFOLLOW surfaces as ELOOP; the path-based fallback surfaces
+            // PermissionDenied from confinement. Either is a refusal.
+            assert!(
+                error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(libc::ELOOP),
+                "unexpected error for a symlinked leaf: {error}"
+            );
+            // And the outside file is untouched.
+            assert_eq!(
+                std::fs::read_to_string(&target).expect("outside intact"),
+                "secret"
+            );
+            std::fs::remove_dir_all(&outside_dir).ok();
+        });
+    }
+
+    // ---- chela#290: glob_search ---------------------------------------------------------
+
+    #[test]
+    fn glob_search_finds_files_newest_first() {
+        in_workspace("glob-find", |root| {
+            seed(root, "a.txt", "a");
+            seed(root, "sub/b.txt", "b");
+            let output = glob_search("**/*.txt", None).expect("glob should succeed");
+
+            assert_eq!(output.num_files, 2);
+            assert!(!output.truncated);
+            assert!(output
+                .filenames
+                .contains(&root.join("a.txt").to_string_lossy().into_owned()));
+            assert!(output
+                .filenames
+                .contains(&root.join("sub/b.txt").to_string_lossy().into_owned()));
+        });
+    }
+
+    #[test]
+    fn glob_search_caps_at_one_hundred_results() {
+        in_workspace("glob-cap", |root| {
+            for index in 0..105 {
+                std::fs::write(root.join(format!("f{index:03}.dat")), "x").expect("seed file");
+            }
+            let output = glob_search("*.dat", None).expect("glob should succeed");
+
+            assert_eq!(output.num_files, 100);
+            assert!(output.truncated);
+        });
+    }
+
+    #[test]
+    fn glob_search_drops_symlinked_matches_pointing_outside_the_workspace() {
+        // R2/AC-2a: canonicalize every match against the root.
+        in_workspace("glob-symlink", |root| {
+            seed(root, "real.txt", "real");
+            let outside_dir =
+                std::env::temp_dir().join(format!("chela-glob-out-{}", std::process::id()));
+            std::fs::create_dir_all(&outside_dir).expect("outside dir");
+            std::fs::write(outside_dir.join("outside.txt"), "outside").expect("outside file");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(outside_dir.join("outside.txt"), root.join("linked.txt"))
+                .expect("plant symlink");
+
+            let output = glob_search("*.txt", None).expect("glob should succeed");
+
+            assert_eq!(output.num_files, 1, "filenames: {:?}", output.filenames);
+            assert!(output
+                .filenames
+                .contains(&root.join("real.txt").to_string_lossy().into_owned()));
+            assert!(!output.filenames.iter().any(|name| name.contains("linked")));
+            std::fs::remove_dir_all(&outside_dir).ok();
+        });
+    }
+
+    /// Cycle 2: `create_dir_all`-style escapes are refused component-by-component.
+    #[test]
+    fn write_file_refuses_dotdot_in_newly_created_parents() {
+        in_workspace("write-dotdir", |root| {
+            std::fs::create_dir(root.join("existingdir")).expect("seed dir");
+            let error = write_file("existingdir/newsub/../../../escaped/leaf.txt", "no")
+                .expect_err("`..` after a fresh dir must not escape");
+            assert!(
+                error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.kind() == std::io::ErrorKind::NotFound,
+                "unexpected: {error}"
+            );
+            // And nothing was created outside the workspace.
+            assert!(!root.join("../escaped").exists());
+        });
+    }
+
+    /// Cycle 2: traversal is confined, not just results.
+    /// Round 3: skipped candidates are visible in the OUTPUT, not just stderr.
+    #[test]
+    fn glob_search_reports_skipped_candidates() {
+        in_workspace("glob-skipped", |root| {
+            seed(root, "real.txt", "real");
+            let outside_dir =
+                std::env::temp_dir().join(format!("chela-glob-skip-out-{}", std::process::id()));
+            std::fs::create_dir_all(&outside_dir).expect("outside dir");
+            std::fs::write(outside_dir.join("outside.txt"), "outside").expect("outside file");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(outside_dir.join("outside.txt"), root.join("linked.txt"))
+                .expect("plant symlink");
+
+            let output = glob_search("*.txt", None).expect("glob should succeed");
+
+            assert_eq!(output.num_files, 1, "filenames: {:?}", output.filenames);
+            // The symlinked candidate was dropped by confinement — and COUNTED.
+            assert_eq!(output.skipped, 1, "skipped: {}", output.skipped);
+            std::fs::remove_dir_all(&outside_dir).ok();
+        });
+    }
+
+    #[test]
+    fn glob_search_rejects_absolute_patterns() {
+        in_workspace("glob-abs-reject", |_| {
+            let error =
+                glob_search("/etc/*.conf", None).expect_err("absolute patterns must be refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("absolute"), "{error}");
+        });
+    }
+
+    #[test]
+    fn glob_search_rejects_dotdot_patterns() {
+        in_workspace("glob-dotdot-reject", |_| {
+            let error =
+                glob_search("../../*.txt", None).expect_err("`..` patterns must be refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(".."), "{error}");
+        });
     }
 
     #[test]

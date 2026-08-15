@@ -77,7 +77,16 @@ mod tests {
     #[test]
     fn stub_allows_every_tool_including_bash() {
         let policy = PermissionPolicy::allow_all();
-        for tool in ["read_file", "edit_file", "grep_search", "bash", "done"] {
+        for tool in [
+            "read_file",
+            "edit_file",
+            "grep_search",
+            "write_file",
+            "glob_search",
+            "http_fetch",
+            "bash",
+            "done",
+        ] {
             assert_eq!(
                 policy.authorize(tool, "{}"),
                 PermissionOutcome::Allow,

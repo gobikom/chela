@@ -117,7 +117,7 @@ DELETE (not brought over at all).
 | rust/crates/rusty-claude-cli/src/main.rs | `7cb70decb24f5642c4b6da5f57ed9e156e4fd8f5` | crates/chela-providers/src/login.rs | PARTIAL | M2: `run_login`, `open_browser`, `wait_for_oauth_callback` only. Divergences are enumerated in the module doc and logged in PATCHES.md; no count is asserted here, because a hand-maintained total goes stale the moment one is added |
 | rust/crates/tools/src/lib.rs | `4071c9b9d88f28566f783dd3a22664ced0e2fbfe` | crates/chela-tools/src/lib.rs | MODIFIED | 4240 → 5-tool surface; **3** specs verbatim (`read_file`, `edit_file`, `grep_search`), `done` fresh; 15 tools + sub-agent spawner dropped. Was SLIM/"4 specs verbatim" until 2026-07-30: chela#31 item 3 gave `bash` a default timeout and an output cap upstream does not have, and its spec text and `timeout` schema now state them — a limit the caller is not told about is a trap. Logged in PATCHES.md |
 | rust/crates/runtime/src/bash.rs | `a159ec64d55952051df0509982c91bef4f147097` | crates/chela-tools/src/bash.rs | MODIFIED | sandbox profile from `SandboxConfig::default()` instead of `ConfigLoader` (breaks a crate cycle); chela#31 item 3 added a default timeout, a 10 MiB capture cap that kills the child, and the `outputTruncated` field; the child runs in its own process group so the kill reaches a PID-namespace init — upstream has none of these |
-| rust/crates/runtime/src/file_ops.rs | `a647b852a89581c3fc6be7b05fb827ffd7bfb58e` | crates/chela-tools/src/file_ops.rs | SLIM | `write_file` + `glob_search` deleted (not v0 tools) |
+| rust/crates/runtime/src/file_ops.rs | `a647b852a89581c3fc6be7b05fb827ffd7bfb58e` | crates/chela-tools/src/file_ops.rs | MODIFIED | SLIM until chela#290 (2026-08-14): `write_file` + `glob_search` RESTORED as confined rewrites (openat TOCTOU-safe create; canonicalized match confinement), not verbatim copies — upstream has neither defense. See PATCHES.md chela#290 |
 | rust/crates/runtime/src/sandbox.rs | `3d834eda9bb8734b148de21b80f2132d5df2a28e` | crates/chela-tools/src/sandbox.rs | MODIFIED | container detection + profile machinery stripped; defaults to off (bench uses external bwrap). Was SLIM until 2026-07-30: chela#31 items 1 & 2 added real mount-namespace confinement (`CONFINEMENT_PRELUDE`, `pivot_root`) and re-derived `filesystem_active` from what the launcher emits. Upstream has neither |
 
 ## Per-file mapping — thclaws @ `2f7e253`
@@ -176,6 +176,7 @@ traceability.
 | crates/chela-rpc/src/names.rs | Tool name prefixing, validation, and reverse mapping for MCP server namespacing (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/registry.rs | Multi-server MCP registry — manages multiple MCP server connections, aggregates tool lists (v1.2, #207). No claw-code counterpart |
 | crates/chela-kernel/src/skills.rs | Skill/slash-command discovery — walks `.claude/commands/` and `.claude/skills/` to find skill definitions, parses YAML frontmatter for descriptions (#187). No claw-code counterpart |
+| crates/chela-tools/src/http.rs | `http_fetch` — SSRF-gated minimal HTTP GET (chela#290): scheme + private-range egress policy via `Url::host()`, per-hop redirect re-validation, streaming byte-capped read, operator-only `allow_private` config. The vendored WebFetch is a different tool (prompt-answering over a page) and was not copied |
 
 ## Rules
 

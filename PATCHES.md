@@ -3669,3 +3669,13 @@ issue sweep. Two changes make it MODIFIED:
 |---|---|---|---|
 | 2026-08-08 | crates/chela-providers/src/types.rs | `total_tokens()` uses `saturating_add` instead of raw `+` | chela#107: prevents u32 overflow on large token counts. Upstream has the overflow class. |
 | 2026-08-08 | crates/chela-providers/src/types.rs | `CostTail` variant added to `StreamEvent` enum | chela#121: carries subprocess cost data through the event stream for agent-sdk accounting. |
+
+
+## chela#290 — tools gap PR1: `write_file` + `glob_search` + `http_fetch` (2026-08-14)
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-14 | crates/chela-tools/src/file_ops.rs | Restored `write_file` + `glob_search` (deleted at M1) as REWRITES, not copies: `create_file_confined()` uses `openat(parent_fd, leaf, O_CREAT\|O_EXCL\|O_NOFOLLOW)` relative to a device+inode-verified parent handle; `glob_search` canonicalizes and confines every match | Upstream's versions have no workspace confinement and no TOCTOU defense; restoring them verbatim would have reintroduced exactly the escape PR #20 review closed. Specs keep the vendored wire shape (names/descriptions/schemas) for prompt-surface parity |
+| 2026-08-14 | crates/chela-tools/src/http.rs | NEW module (fresh, no upstream counterpart in-tree): `http_fetch` — SSRF-gated minimal HTTP GET. `validate_url()` rejects non-http(s) schemes and private/loopback/link-local v4+v6 via `Url::host()` (NOT `host_str()` — bracketed IPv6 literals defeat `IpAddr::parse`), custom reqwest redirect policy re-validates every hop, streaming read with byte cap, `allow_private` operator-only via `ChelaConfig.allow_private_fetch` / `CHELA_ALLOW_PRIVATE_FETCH` | DESIGN.md "minimal HTTP GET tool" carve-out. The model must not be able to vote itself past egress policy, so the carve-out flag is absent from the tool schema and `deny_unknown_fields` makes smuggling it an error |
+| 2026-08-14 | crates/chela-providers/src/responses_api.rs | `.or_else(\|\| …)` → `.or(…)` | Pre-existing clippy 1.97 `unnecessary_lazy_evaluations` on origin/main (from #296) that blocks CI's `-D warnings` on any branch cut after it landed; semantics identical |
+| 2026-08-14 | crates/chela/src/main.rs | `&args[1]` → `args[1]` in the login-target error | Pre-existing clippy 1.97 `useless_borrows_in_formatting` on origin/main (from #222); CI-blocks the same way |

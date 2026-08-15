@@ -1516,8 +1516,31 @@ fn every_one_of_the_five_tools_executes_through_the_full_executor() {
         assert!(grep.contains("goodbye world"), "{grep}");
         assert!(grep.contains(":1:"), "line numbers were requested: {grep}");
 
+        // chela#290: the three new tools dispatch through the same executor.
+        let write = executor
+            .execute(
+                "write_file",
+                r#"{"path": "created.txt", "content": "made by write_file"}"#,
+            )
+            .expect("write_file");
+        assert!(write.contains("create"), "{write}");
+        assert!(workspace.join("created.txt").is_file());
+
+        let glob = executor
+            .execute("glob_search", r#"{"pattern": "*.txt"}"#)
+            .expect("glob_search");
+        assert!(glob.contains("created.txt"), "{glob}");
+        assert!(glob.contains("greeting.txt"), "{glob}");
+
+        // No network in tests: the SSRF gate must refuse a private target
+        // before any connection is attempted.
+        let blocked = executor
+            .execute("http_fetch", r#"{"url": "http://127.0.0.1:9/"}"#)
+            .expect_err("private target must be refused");
+        assert!(blocked.to_string().contains("blocked"), "{blocked}");
+
         let done = executor
-            .execute("done", r#"{"summary": "all five"}"#)
+            .execute("done", r#"{"summary": "all eight"}"#)
             .expect("done");
         assert!(done.contains("\"done\": true"), "{done}");
     });
@@ -2095,8 +2118,8 @@ fn m6_every_tool_in_the_surface_has_an_explicit_cache_policy() {
     for spec in chela_tool_specs() {
         let policy = cache_policy_for(&spec.name);
         let expected = match spec.name.as_str() {
-            "read_file" | "grep_search" => CachePolicy::Cacheable,
-            "edit_file" | "bash" => CachePolicy::Mutates,
+            "read_file" | "grep_search" | "glob_search" | "http_fetch" => CachePolicy::Cacheable,
+            "edit_file" | "bash" | "write_file" => CachePolicy::Mutates,
             _ => CachePolicy::Inert,
         };
         assert_eq!(policy, expected, "`{}` is misclassified", spec.name);

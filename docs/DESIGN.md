@@ -57,7 +57,7 @@ chela/
 ├── crates/
 │   ├── kernel/      # agentic loop + task state machine
 │   ├── providers/   # trait + adapters: claude-sub, codex-sub, glm (from thclaws)
-│   ├── tools/       # read/edit/bash/grep/spawn/skill — 6-8 built-ins only
+│   ├── tools/       # read/edit/write/bash/grep/glob/fetch/spawn/skill — 6-10 built-ins
 │   ├── context/     # compaction + session store + prompt-cache discipline
 │   ├── policy/      # permission + guardrail engine (thclaws confine.rs, slimmed)
 │   ├── transport/   # stream-json stdio + line-REPL

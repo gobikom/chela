@@ -75,8 +75,8 @@ pub enum CachePolicy {
 #[must_use]
 pub fn cache_policy_for(tool: &str) -> CachePolicy {
     match tool {
-        "read_file" | "grep_search" => CachePolicy::Cacheable,
-        "edit_file" | "bash" => CachePolicy::Mutates,
+        "read_file" | "grep_search" | "glob_search" | "http_fetch" => CachePolicy::Cacheable,
+        "edit_file" | "bash" | "write_file" => CachePolicy::Mutates,
         _ => CachePolicy::Inert,
     }
 }
@@ -570,8 +570,11 @@ mod tests {
     fn read_only_tools_are_cacheable_and_mutating_ones_are_not() {
         assert_eq!(cache_policy_for("read_file"), CachePolicy::Cacheable);
         assert_eq!(cache_policy_for("grep_search"), CachePolicy::Cacheable);
+        assert_eq!(cache_policy_for("glob_search"), CachePolicy::Cacheable);
+        assert_eq!(cache_policy_for("http_fetch"), CachePolicy::Cacheable);
         assert_eq!(cache_policy_for("edit_file"), CachePolicy::Mutates);
         assert_eq!(cache_policy_for("bash"), CachePolicy::Mutates);
+        assert_eq!(cache_policy_for("write_file"), CachePolicy::Mutates);
         assert_eq!(cache_policy_for("done"), CachePolicy::Inert);
     }
 

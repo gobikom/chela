@@ -20,6 +20,9 @@ pub const CHELA_HOME_ENV: &str = "CHELA_HOME";
 const MODEL_ENV: &str = "CHELA_MODEL";
 const MAX_ITERATIONS_ENV: &str = "CHELA_MAX_ITERATIONS";
 const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
+/// chela#290: operator-only SSRF carve-out for the `http_fetch` tool. When
+/// "1"/"true", `http_fetch` may reach private/loopback/link-local addresses.
+const ALLOW_PRIVATE_FETCH_ENV: &str = "CHELA_ALLOW_PRIVATE_FETCH";
 
 const DEFAULT_MODEL: &str = "claude-sonnet-5";
 const DEFAULT_MAX_ITERATIONS: usize = 50;
@@ -92,6 +95,10 @@ pub struct ChelaConfig {
     loop_config: LoopConfig,
     oauth: Option<OAuthConfig>,
     mcp_servers: HashMap<String, McpServerEntry>,
+    /// chela#290: operator-only carve-out letting `http_fetch` reach
+    /// private/loopback addresses. Never exposed as a tool argument — the model
+    /// cannot vote itself past the SSRF policy. Defaults to `false`.
+    allow_private_fetch: bool,
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -117,6 +124,7 @@ impl ChelaConfig {
             loop_config: LoopConfig::default(),
             oauth: None,
             mcp_servers: HashMap::new(),
+            allow_private_fetch: false,
         }
     }
 
@@ -192,6 +200,12 @@ impl ChelaConfig {
         if let Some(mcp) = object.get("mcp_servers") {
             self.mcp_servers = parse_mcp_servers(mcp)?;
         }
+        if let Some(allow) = object.get("allow_private_fetch") {
+            self.allow_private_fetch = allow.as_bool().ok_or_else(|| ConfigError::Field {
+                key: "allow_private_fetch",
+                message: "expected a boolean".to_string(),
+            })?;
+        }
         Ok(())
     }
 
@@ -212,6 +226,24 @@ impl ChelaConfig {
         if let Some(raw) = non_empty_env(MAX_OUTPUT_TOKENS_ENV) {
             self.loop_config.max_output_tokens =
                 positive_u32(env_u64(&raw, MAX_OUTPUT_TOKENS_ENV)?, MAX_OUTPUT_TOKENS_ENV)?;
+        }
+        if let Some(raw) = non_empty_env(ALLOW_PRIVATE_FETCH_ENV) {
+            // Cycle 2: a security-relevant knob fails LOUD on an unrecognized
+            // value, same as the numeric env vars above — "yes"/"tru"/"TRUE "
+            // silently meaning "off" is the exact trap this file's other
+            // validators refuse.
+            self.allow_private_fetch = match raw.as_str() {
+                "1" | "true" | "TRUE" | "True" => true,
+                "0" | "false" | "FALSE" | "False" => false,
+                other => {
+                    return Err(ConfigError::Field {
+                        key: ALLOW_PRIVATE_FETCH_ENV,
+                        message: format!(
+                            "expected 1/true/0/false, got {other:?} — refusing to guess"
+                        ),
+                    });
+                }
+            };
         }
         Ok(())
     }
@@ -242,6 +274,14 @@ impl ChelaConfig {
     #[must_use]
     pub fn mcp_servers(&self) -> &HashMap<String, McpServerEntry> {
         &self.mcp_servers
+    }
+
+    /// chela#290: whether `http_fetch` may reach private/loopback addresses.
+    /// Operator-controlled (config file or `CHELA_ALLOW_PRIVATE_FETCH`); there
+    /// is deliberately no model-side flag.
+    #[must_use]
+    pub fn allow_private_fetch(&self) -> bool {
+        self.allow_private_fetch
     }
 
     #[must_use]
@@ -567,8 +607,8 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL,
-        MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
+        ALLOW_PRIVATE_FETCH_ENV, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
+        DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -601,6 +641,7 @@ mod tests {
             "CHELA_AGENT_ID",
             "CHELA_SESSION_NAME",
             "CHELA_LOG_PROMPTS",
+            ALLOW_PRIVATE_FETCH_ENV,
         ];
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
@@ -635,6 +676,59 @@ mod tests {
             DEFAULT_MAX_OUTPUT_TOKENS
         );
         assert!(config.oauth().is_none());
+        assert!(!config.allow_private_fetch());
+    }
+
+    #[test]
+    fn allow_private_fetch_env_overrides_default() {
+        // chela#290: operator-only knob, defaulting closed. `defaults_in` is the
+        // no-env constructor by design, so the env path is exercised through
+        // `apply_env` the same way the model/bounds env tests do.
+        with_env(&[(ALLOW_PRIVATE_FETCH_ENV, Some("1"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert!(config.allow_private_fetch());
+        });
+        with_env(&[(ALLOW_PRIVATE_FETCH_ENV, Some("false"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert!(!config.allow_private_fetch());
+        });
+        with_env(&[], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert!(!config.allow_private_fetch());
+        });
+    }
+
+    #[test]
+    fn allow_private_fetch_parses_from_the_config_file_and_rejects_non_booleans() {
+        let home = temp_home("allow-private-file");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(home.join("config.json"), r#"{"allow_private_fetch": true}"#)
+            .expect("config");
+        // Point CHELA_HOME at the temp home so only the file is under test.
+        with_env(
+            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            || {
+                let config = ChelaConfig::load().expect("config loads");
+                assert!(config.allow_private_fetch());
+            },
+        );
+
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"allow_private_fetch": "yes"}"#,
+        )
+        .expect("config");
+        with_env(
+            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            || {
+                let error = ChelaConfig::load().expect_err("must reject a non-boolean");
+                assert!(error.to_string().contains("allow_private_fetch"));
+            },
+        );
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

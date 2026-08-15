@@ -10,12 +10,18 @@ chela-kernel = { workspace = true }
 chela-policy = { workspace = true }
 chela-providers = { workspace = true }
 chela-rpc = { workspace = true }
+futures-util = "0.3"
 glob = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
+# chela#290: http_fetch. reqwest/url are already workspace deps (used by
+# chela-providers), so these edges add no new crates to the graph — the `stream`
+# feature is the same one chela-providers enables for bytes_stream().
+reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+url = { workspace = true }
 walkdir = { workspace = true }
 
 [dev-dependencies]

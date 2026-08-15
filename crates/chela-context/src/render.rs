@@ -287,6 +287,12 @@ impl Default for ToolOutputBudgets {
                 ("read_file", 100_000),
                 ("grep_search", 20_000),
                 ("edit_file", DEFAULT_MAX_OUTPUT_CHARS),
+                // chela#290: write_file echoes the content it wrote, so it takes
+                // edit_file's ceiling; glob_search returns a path list like
+                // grep_search; http_fetch bodies are bash-sized payloads.
+                ("write_file", DEFAULT_MAX_OUTPUT_CHARS),
+                ("glob_search", 20_000),
+                ("http_fetch", 50_000),
                 ("done", NO_TRUNCATION),
             ]
             .into_iter()
@@ -719,6 +725,9 @@ mod tests {
         assert_eq!(budgets.for_tool("read_file"), 100_000);
         assert_eq!(budgets.for_tool("grep_search"), 20_000);
         assert_eq!(budgets.for_tool("edit_file"), DEFAULT_MAX_OUTPUT_CHARS);
+        assert_eq!(budgets.for_tool("write_file"), DEFAULT_MAX_OUTPUT_CHARS);
+        assert_eq!(budgets.for_tool("glob_search"), 20_000);
+        assert_eq!(budgets.for_tool("http_fetch"), 50_000);
         assert_eq!(budgets.for_tool("done"), NO_TRUNCATION);
     }
 

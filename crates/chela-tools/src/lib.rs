@@ -12,10 +12,12 @@
 //! so its spec has to say so or the limits are invisible to the caller. Logged in
 //! PATCHES.md; `vendor/MANIFEST.md` no longer claims four verbatim specs.
 //!
-//! Dropped (v1+, or out of scope entirely): `write_file`, `glob_search`,
-//! `WebFetch`, `WebSearch`, `TodoWrite`, `Skill`, `Agent`, `ToolSearch`,
-//! `NotebookEdit`, `Sleep`, `SendUserMessage`, `Config`, `StructuredOutput`,
-//! `REPL`, `PowerShell`, and the whole sub-agent spawner. See PATCHES.md.
+//! Dropped (v1+, or out of scope entirely): `WebSearch`, `TodoWrite`,
+//! `Skill`, `Agent`, `ToolSearch`, `NotebookEdit`, `Sleep`,
+//! `SendUserMessage`, `Config`, `StructuredOutput`, `REPL`, `PowerShell`,
+//! and the whole sub-agent spawner. See PATCHES.md. chela#290 restored
+//! `write_file` and `glob_search` (confined, TOCTOU-hardened) and added
+//! `http_fetch` (SSRF-gated minimal GET).
 //!
 //! Tool *names* stay upstream's (`read_file` not `read`): the plan names the
 //! five tools functionally, and renaming them would change the prompt surface
@@ -42,11 +44,14 @@ use serde_json::{json, Value};
 
 use crate::bash::{execute_bash, BashCommandInput};
 use crate::file_ops::{
-    edit_file, fingerprint_confined, grep_search, read_file_fingerprinted, GrepSearchInput,
+    edit_file, fingerprint_confined, glob_search, grep_search, read_file_fingerprinted, write_file,
+    GrepSearchInput,
 };
+use crate::http::HttpFetchInput;
 
 pub mod bash;
 pub mod file_ops;
+pub mod http;
 pub mod sandbox;
 
 /// Name of the tool the model calls to end the turn.
@@ -66,7 +71,8 @@ pub struct ToolSpec {
     pub required_permission: PermissionMode,
 }
 
-/// The five v0 tools.
+/// The v0 tools: five originals plus the chela#290 additions (`write_file`,
+/// `glob_search`, `http_fetch`).
 #[must_use]
 pub fn chela_tool_specs() -> Vec<ToolSpec> {
     vec![
@@ -157,6 +163,62 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::ReadOnly,
         },
+        // chela#290: spec copied verbatim from the vendored claw-code surface
+        // (name/description/schema), but the implementation behind it is fresh —
+        // upstream's `write_file` has no confinement and no TOCTOU defense, so
+        // only the wire shape is shared. See file_ops::write_file.
+        ToolSpec {
+            name: "write_file".to_string(),
+            description: "Write a text file in the workspace.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
+        // chela#290: spec verbatim from the vendored surface; implementation
+        // canonicalizes and confines every match (file_ops::glob_search).
+        ToolSpec {
+            name: "glob_search".to_string(),
+            description: "Find files by glob pattern.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        // chela#290: written fresh — the vendored WebFetch answers a PROMPT about
+        // a page (it runs a model over the body); chela's http_fetch is the
+        // DESIGN.md "minimal HTTP GET tool" carve-out and returns the body
+        // itself, stripped when HTML. `allow_private` is deliberately NOT in the
+        // schema: SSRF policy is operator config (ChelaConfig.allow_private_fetch
+        // / CHELA_ALLOW_PRIVATE_FETCH=1), never a model-visible knob.
+        ToolSpec {
+            name: "http_fetch".to_string(),
+            description: "Perform an HTTP GET on a URL and return the response body as text. \
+                          HTML responses are stripped to readable text. Non-http(s) schemes and \
+                          private/loopback addresses are blocked by policy.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "format": "uri" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
         // Written fresh — no upstream equivalent. Loop integration landed in M3: a
         // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
@@ -189,6 +251,7 @@ pub(crate) fn execute_tool(
     name: &str,
     input: &Value,
     budgets: &ToolOutputBudgets,
+    allow_private_fetch: bool,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
     match name {
@@ -201,6 +264,15 @@ pub(crate) fn execute_tool(
             .map(not_file_scoped),
         "grep_search" => from_value::<GrepSearchInput>(input)
             .and_then(|i| run_grep_search(i, max_chars))
+            .map(not_file_scoped),
+        "write_file" => from_value::<WriteFileInput>(input)
+            .and_then(|i| run_write_file(i, max_chars))
+            .map(not_file_scoped),
+        "glob_search" => from_value::<GlobSearchInput>(input)
+            .and_then(|i| run_glob_search(i, max_chars))
+            .map(not_file_scoped),
+        "http_fetch" => from_value::<HttpFetchInput>(input)
+            .and_then(|i| run_http_fetch(i, max_chars, allow_private_fetch))
             .map(not_file_scoped),
         DONE_TOOL => from_value::<DoneInput>(input)
             .and_then(|i| run_done(i, max_chars))
@@ -282,6 +354,34 @@ fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<RenderedO
 }
 
 #[allow(clippy::needless_pass_by_value)]
+fn run_write_file(input: WriteFileInput, max_chars: usize) -> Result<RenderedOutput, String> {
+    render(
+        &write_file(&input.path, &input.content).map_err(io_to_string)?,
+        max_chars,
+    )
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_glob_search(input: GlobSearchInput, max_chars: usize) -> Result<RenderedOutput, String> {
+    render(
+        &glob_search(&input.pattern, input.path.as_deref()).map_err(io_to_string)?,
+        max_chars,
+    )
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_http_fetch(
+    input: HttpFetchInput,
+    max_chars: usize,
+    allow_private: bool,
+) -> Result<RenderedOutput, String> {
+    render(
+        &http::http_fetch(input, allow_private).map_err(io_to_string)?,
+        max_chars,
+    )
+}
+
+#[allow(clippy::needless_pass_by_value)]
 fn run_done(input: DoneInput, max_chars: usize) -> Result<RenderedOutput, String> {
     render(
         &DoneOutput {
@@ -341,6 +441,20 @@ struct EditFileInput {
     replace_all: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFileInput {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GlobSearchInput {
+    pattern: String,
+    path: Option<String>,
+}
+
 /// Only an OMITTED `success` may mean success. Everything else that is not a literal boolean
 /// is an error the model can see and retry, because absence resolves to success and any value
 /// silently treated as absence therefore inverts a reported failure into exit 0.
@@ -388,7 +502,7 @@ struct DoneOutput {
     summary: String,
 }
 
-/// [`ToolExecutor`] over the five v0 tools.
+/// [`ToolExecutor`] over the v0 tool surface.
 ///
 /// Deliberately NOT `Clone`. It owns the run's tool cache and reports that
 /// cache's tallies on `Drop`, so a clone would silently fork the invalidation
@@ -405,6 +519,10 @@ pub struct ChelaToolExecutor {
     mcp_registry: Option<chela_rpc::McpRegistry>,
     runtime: Option<tokio::runtime::Handle>,
     skill_registry: Option<SkillRegistry>,
+    /// chela#290: operator-controlled SSRF carve-out for `http_fetch`. Read from
+    /// `ChelaConfig.allow_private_fetch` / `CHELA_ALLOW_PRIVATE_FETCH` by the
+    /// binary and handed in here; the model has no argument that reaches it.
+    allow_private_fetch: bool,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -426,10 +544,19 @@ impl ChelaToolExecutor {
         Self::default()
     }
 
-    /// Restrict this executor to a subset of the five tools.
+    /// Restrict this executor to a subset of the tool surface.
     #[must_use]
     pub fn with_allowed_tools(mut self, allowed_tools: BTreeSet<String>) -> Self {
         self.allowed_tools = Some(allowed_tools);
+        self
+    }
+
+    /// chela#290: let `http_fetch` reach private/loopback destinations.
+    ///
+    /// Operator-only knob — see the field's doc. Defaults to `false`.
+    #[must_use]
+    pub fn with_allow_private_fetch(mut self, allow: bool) -> Self {
+        self.allow_private_fetch = allow;
         self
     }
 
@@ -588,7 +715,12 @@ impl ToolExecutor for ChelaToolExecutor {
             return Ok(stub);
         }
 
-        let outcome = execute_tool(tool_name, &value, &self.budgets.tightened(self.context_pct));
+        let outcome = execute_tool(
+            tool_name,
+            &value,
+            &self.budgets.tightened(self.context_pct),
+            self.allow_private_fetch,
+        );
 
         // Bump AFTER the call and REGARDLESS of its outcome. A failed `bash` may
         // still have written half a file before it died, and a failed `edit_file`
@@ -1589,13 +1721,22 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn exposes_exactly_the_five_v0_tools() {
+    fn exposes_exactly_the_eight_v0_tools() {
         let specs = chela_tool_specs();
         let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
 
         assert_eq!(
             names,
-            vec!["bash", "read_file", "edit_file", "grep_search", "done"]
+            vec![
+                "bash",
+                "read_file",
+                "edit_file",
+                "grep_search",
+                "write_file",
+                "glob_search",
+                "http_fetch",
+                "done"
+            ]
         );
     }
 
@@ -1634,8 +1775,6 @@ mod tests {
     #[test]
     fn rejects_dropped_and_unknown_tools() {
         for dropped in [
-            "write_file",
-            "glob_search",
             "WebFetch",
             "WebSearch",
             "TodoWrite",
@@ -1643,7 +1782,7 @@ mod tests {
             "REPL",
             "PowerShell",
         ] {
-            let error = execute_tool(dropped, &json!({}), &ToolOutputBudgets::default())
+            let error = execute_tool(dropped, &json!({}), &ToolOutputBudgets::default(), false)
                 .expect_err("dropped tools must not be dispatchable");
             assert!(error.contains("unsupported tool"), "{dropped}: {error}");
         }
@@ -1655,6 +1794,7 @@ mod tests {
             DONE_TOOL,
             &json!({ "summary": "fixed the parser" }),
             &ToolOutputBudgets::default(),
+            false,
         )
         .expect("done should succeed");
 
@@ -1668,6 +1808,7 @@ mod tests {
             "read_file",
             &json!({ "wrong_field": 1 }),
             &ToolOutputBudgets::default(),
+            false,
         )
         .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
@@ -1679,6 +1820,7 @@ mod tests {
             "read_file",
             &json!({ "path": "/tmp/x", "bogus": true }),
             &ToolOutputBudgets::default(),
+            false,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -1690,6 +1832,7 @@ mod tests {
             "edit_file",
             &json!({ "path": "/tmp/x", "old_string": "a", "new_string": "b", "bogus": 1 }),
             &ToolOutputBudgets::default(),
+            false,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -1701,6 +1844,7 @@ mod tests {
             "grep_search",
             &json!({ "pattern": "x", "bogus": 1 }),
             &ToolOutputBudgets::default(),
+            false,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -1807,7 +1951,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 5);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 8);
     }
 
     struct RestoreBaseUrl(Option<String>);
@@ -1920,6 +2064,9 @@ mod tests {
         assert!(tools.iter().any(|t| t.bridge_name == "read_file"));
         assert!(tools.iter().any(|t| t.bridge_name == "edit_file"));
         assert!(tools.iter().any(|t| t.bridge_name == "grep_search"));
+        assert!(tools.iter().any(|t| t.bridge_name == "write_file"));
+        assert!(tools.iter().any(|t| t.bridge_name == "glob_search"));
+        assert!(tools.iter().any(|t| t.bridge_name == "http_fetch"));
     }
 
     #[test]

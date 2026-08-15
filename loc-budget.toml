@@ -16,7 +16,12 @@
 
 [budgets]
 chela-kernel = 6000
-chela-tools = 4000
+# 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
+# glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
+# ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
+# rather than forcing a second bump. Same class of growth the chela#222 comment
+# below records for a second provider family.
+chela-tools = 5000
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -65,13 +70,17 @@ max = 25000
 # that visibility is the protection, not the numbers themselves.
 [test_loc_baseline]
 # 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
-chela-context = 1453
+# 1453 -> 1457 (chela#290): glob_search/http_fetch budget-table test lines.
+chela-context = 1457
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
 # filename agent-id segment) rewritten onto with_env.
 # 3241 -> 3247 (chela#222): test_env_lock/with_env managed-list fold for codex env vars.
-chela-kernel = 3247
+# 3247 -> 3307 (chela#290): allow_private_fetch config tests (default-off, env
+# override, file parse + non-boolean rejection) + permissions list widened to
+# the eight-tool surface.
+chela-kernel = 3307
 chela-policy = 492
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -81,9 +90,24 @@ chela-policy = 492
 # 4372 -> 4517 (chela#222 multi-agent review R2): interleaved-parallel-tool-calls,
 # unkeyed-delta-dropped, CRLF framing, error-event surfacing, malformed-item skip tests.
 # 4517 -> 4527: same tests after cargo fmt reflowed the new call sites.
-chela-providers = 4527
+# 4527 -> 4534 (chela#290): fmt reflow of the or_else->or clippy fix line.
+chela-providers = 4534
 chela-rpc = 614
-chela-tools = 2694
+# 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
+# symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
+# tests, http_validate_url suite (scheme, private v4+v6, allow_private,
+# public-pass, invalid-URL, allow_private-smuggle), dispatch coverage.
+# 2952 -> 2981 (chela#290 review R1): v6 mapped/link-local/unique-local
+# classification tests, fail-closed DNS test, public-mapped-v4 pass test.
+# 2981 -> 3019 (chela#290 review cycle 2): DNS-rebinding pin test, address-leak
+# test, dotdot-parent refusal, absolute/dotdot glob rejection (+2 superseded
+# glob tests removed).
+# (continue above) 3019 -> 3044: manual redirect loop + resolve_location
+# join-rules test (network hop test dropped: gate fires pre-connect, so the
+# listener accept would hang; per-hop pin asserted via the join gate instead).
+# (cont.) 3044 -> 3078 (round 3): CGNAT range + boundary tests,
+# skipped-field output test.
+chela-tools = 3078
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

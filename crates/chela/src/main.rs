@@ -209,7 +209,7 @@ impl Cli {
                 }
                 return Err(format!(
                     "unknown login target {:?} — supported: `login` (claude-sub), `login codex`",
-                    &args[1]
+                    args[1]
                 ));
             }
             return Ok(Self::Login);
@@ -1014,6 +1014,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             _mcp_runtime_guard = Some(rt);
             let bridge_executor = ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
+                .with_allow_private_fetch(config.allow_private_fetch())
                 .with_mcp_registry(registry, handle);
             let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
@@ -1026,7 +1027,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             );
             (
                 Some(bridge),
-                ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+                ChelaToolExecutor::new()
+                    .with_allowed_tools(allowed.clone())
+                    .with_allow_private_fetch(config.allow_private_fetch()),
             )
         }
         Some((registry, rt)) => {
@@ -1036,12 +1039,15 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 None,
                 ChelaToolExecutor::new()
                     .with_allowed_tools(allowed.clone())
+                    .with_allow_private_fetch(config.allow_private_fetch())
                     .with_mcp_registry(registry, handle),
             )
         }
         None => (
             None,
-            ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+            ChelaToolExecutor::new()
+                .with_allowed_tools(allowed.clone())
+                .with_allow_private_fetch(config.allow_private_fetch()),
         ),
     };
     // Capture summaries + file paths before the registry is moved into the executor.
@@ -1582,11 +1588,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         if !is_agent_model {
                             content.push_str(
                                 "\n\n[Tool compatibility] Available tools: \
-                                 `bash` (shell), `read_file` (read), \
-                                 `edit_file` (replace text in existing files only — \
-                                 cannot create new files), `grep_search` (regex search), \
-                                 `done` (end turn). No `write_file`; use `bash` to create \
-                                 files when policy permits.",
+                                 `bash` (shell), `read_file` (read), `edit_file` \
+                                 (replace text in an existing file), `write_file` \
+                                 (create or overwrite a file in the workspace), \
+                                 `grep_search` (regex search), `glob_search` (find files \
+                                 by glob), `http_fetch` (minimal HTTP GET), `done` \
+                                 (end turn).",
                             );
                         }
                         let skill_context = format!(
