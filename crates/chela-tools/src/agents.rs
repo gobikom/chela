@@ -357,7 +357,12 @@ pub(crate) fn send_uuid() -> String {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    format!("{}-{:x}", t.as_secs(), t.subsec_nanos())
+    format!(
+        "{}-{:x}-{}",
+        t.as_secs(),
+        t.subsec_nanos(),
+        std::process::id()
+    )
 }
 
 /// Parsed top-level fields of one agent YAML. See the module docs for the

@@ -610,7 +610,7 @@ fn run_agent_send(
     // S10: self-send refused. Both routes: by session (send to own pane) and
     // by id (send to own agent id, which resolution would map back to self).
     let self_sess = agents::self_session();
-    if Some(&session) == self_sess.as_ref() || target == agent_id {
+    if Some(&session) == self_sess.as_ref() || target == agent_id || session == agent_id {
         return render(
             &serde_json::json!({
                 "delivered": false,
