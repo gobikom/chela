@@ -202,7 +202,10 @@ pub fn fingerprint_confined(path: &str) -> ContentWitness {
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    match open_confined(path) {
+    let Ok(ctx) = ConfinementContext::workspace_only() else {
+        return ContentWitness::Unavailable;
+    };
+    match open_confined(path, &ctx) {
         Ok((file, _)) => match file.metadata() {
             Ok(metadata) => match fingerprint_of(&metadata) {
                 ContentWitness::Fingerprint(fp) => {
@@ -237,7 +240,7 @@ pub fn read_file_fingerprinted(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> io::Result<(ReadFileOutput, ContentWitness)> {
-    let (mut file, absolute_path) = open_confined(path)?;
+    let (mut file, absolute_path) = open_confined(path, &ConfinementContext::workspace_only()?)?;
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -295,7 +298,8 @@ pub fn edit_file(
 ) -> io::Result<EditFileOutput> {
     // Read AND write through one verified handle. Re-opening by path to write would
     // reintroduce the same check-then-use gap this function just closed for the read.
-    let (mut file, absolute_path) = open_confined_for_write(path)?;
+    let (mut file, absolute_path) =
+        open_confined_for_write(path, &ConfinementContext::workspace_only()?)?;
     let mut original_file = String::new();
     file.read_to_string(&mut original_file)?;
     if old_string == new_string {
@@ -335,10 +339,11 @@ pub fn edit_file(
 pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     // An explicit path is confined by `normalize_path`; the default is the workspace root
     // itself, canonicalized so the walk below stays inside it.
+    let ctx = ConfinementContext::workspace_only()?;
     let base_path = input
         .path
         .as_deref()
-        .map(normalize_path)
+        .map(|p| normalize_path(p, &ctx))
         .transpose()?
         .map_or_else(workspace_root, Ok)?;
 
@@ -463,8 +468,9 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
     let root = workspace_root()?;
+    let ctx = ConfinementContext::workspace_only()?;
     let base_dir = path
-        .map(normalize_path)
+        .map(|p| normalize_path(p, &ctx))
         .transpose()?
         .unwrap_or_else(|| root.clone());
 
@@ -625,6 +631,65 @@ fn workspace_root() -> io::Result<PathBuf> {
     std::env::current_dir()?.canonicalize()
 }
 
+/// chela#301: confinement parameters for the file primitives.
+///
+/// Trusted paths WIDEN the root check — they never relax the TOCTOU discipline.
+/// Every open/create still goes through `verify_handle_matches_path` and the
+/// `openat` create path; only the set of acceptable roots grows. This exists
+/// because cross-agent protocols (ping replies, task-state) must write to
+/// `~/.task-state/`, which is outside any one agent's workspace but still
+/// operator-sanctioned ground.
+///
+/// Constructed once per run (the binary builds it from `--trusted-path` /
+/// the default and hands it to the executor); never ambient state, so tests
+/// with different roots cannot see each other.
+#[derive(Debug, Clone)]
+pub struct ConfinementContext {
+    /// Canonicalized workspace root (cwd at construction).
+    pub root: PathBuf,
+    /// Canonicalized operator-sanctioned write roots outside the workspace.
+    /// Empty means workspace-only — byte-identical behaviour to pre-#301.
+    pub trusted_paths: Vec<PathBuf>,
+}
+
+impl ConfinementContext {
+    /// Workspace-only confinement: the pre-#301 behaviour exactly.
+    ///
+    /// # Errors
+    /// Propagates a `current_dir`/`canonicalize` failure rather than inventing
+    /// a root — a confinement root that does not resolve cannot confine.
+    pub fn workspace_only() -> io::Result<Self> {
+        Ok(Self {
+            root: workspace_root()?,
+            trusted_paths: Vec::new(),
+        })
+    }
+
+    /// Workspace plus trusted roots, every root canonicalized ONCE here with
+    /// the real error preserved — a trusted path that does not resolve is a
+    /// configuration mistake, and silently dropping it would widen later
+    /// writes' trust while narrowing this run's (R4 review finding).
+    ///
+    /// # Errors
+    /// Names the path that failed to resolve, with the underlying error's
+    /// kind intact.
+    pub fn with_trusted(trusted_paths: Vec<PathBuf>) -> io::Result<Self> {
+        let mut canonical_trusted = Vec::with_capacity(trusted_paths.len());
+        for path in &trusted_paths {
+            canonical_trusted.push(path.canonicalize().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("trusted path {} cannot be resolved: {e}", path.display()),
+                )
+            })?);
+        }
+        Ok(Self {
+            root: workspace_root()?,
+            trusted_paths: canonical_trusted,
+        })
+    }
+}
+
 /// Resolve `path` and refuse anything that escapes the workspace.
 ///
 /// Upstream only canonicalized, with no confinement, because Claude Code gates file
@@ -635,14 +700,13 @@ fn workspace_root() -> io::Result<PathBuf> {
 ///
 /// Canonicalizing before the check is what makes `../` escapes and out-of-workspace
 /// symlinks fail closed: both resolve to a real path outside the root.
-fn normalize_path(path: &str) -> io::Result<PathBuf> {
-    let root = workspace_root()?;
+fn normalize_path(path: &str, ctx: &ConfinementContext) -> io::Result<PathBuf> {
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        root.join(path)
+        ctx.root.join(path)
     };
-    confine_to_workspace(&candidate.canonicalize()?, &root)
+    confine(&candidate.canonicalize()?, ctx)
 }
 
 /// Open a file for reading, proving the handle refers to the object we confined.
@@ -659,21 +723,21 @@ fn normalize_path(path: &str) -> io::Result<PathBuf> {
 /// The fix is to make the check apply to the handle. Open first, then confirm the open
 /// file *is* the confined path by comparing device + inode. Once the descriptor exists,
 /// what it points at cannot change, so a later swap cannot affect this read.
-fn open_confined(path: &str) -> io::Result<(File, PathBuf)> {
-    let checked = normalize_path(path)?;
+fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, PathBuf)> {
+    let checked = normalize_path(path, ctx)?;
     let file = File::open(&checked)?;
-    verify_handle_matches_path(&file, &checked)?;
+    verify_handle_matches_path(&file, &checked, ctx)?;
     Ok((file, checked))
 }
 
 /// Same guarantee as [`open_confined`], for a read-write handle.
-fn open_confined_for_write(path: &str) -> io::Result<(File, PathBuf)> {
-    let checked = normalize_path(path)?;
+fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(File, PathBuf)> {
+    let checked = normalize_path(path, ctx)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&checked)?;
-    verify_handle_matches_path(&file, &checked)?;
+    verify_handle_matches_path(&file, &checked, ctx)?;
     Ok((file, checked))
 }
 
@@ -693,17 +757,28 @@ fn open_confined_for_write(path: &str) -> io::Result<(File, PathBuf)> {
 ///
 /// Returns the open read-write handle, the canonical absolute path, and whether
 /// the file was newly created (`true`) or already existed (`false`).
+/// chela#301: [`create_file_confined`] with an explicit confinement context —
+/// same `openat` discipline, root set widened to the trusted roots. The parent
+/// verification `confine` call accepts a parent under a trusted root, and the
+/// `openat` create is anchored to that VERIFIED parent handle exactly as the
+/// workspace case is.
 #[cfg(unix)]
-fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
+fn create_file_confined_with_ctx(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<(File, PathBuf, bool)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
-    let root = workspace_root()?;
+    let ctx = &ConfinementContext {
+        root: ctx.root.clone(),
+        trusted_paths: ctx.trusted_paths.clone(),
+    };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        root.join(path)
+        ctx.root.join(path)
     };
     let leaf = candidate
         .file_name()
@@ -714,7 +789,7 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     // Cycle 2: component-wise confined creation — `create_dir_all` on the raw
     // path could walk `..` segments outside the root (see create_dirs_confined).
-    create_dirs_confined(parent, &root)?;
+    create_dirs_confined(parent, ctx)?;
     let parent_canonical = parent.canonicalize().map_err(|error| {
         // Keep the REAL kind: EACCES and ELOOP are not "does not exist", and
         // mapping everything to NotFound hid the actual refusal (cycle 2).
@@ -723,13 +798,13 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
             format!("cannot resolve parent {}: {error}", parent.display()),
         )
     })?;
-    confine_to_workspace(&parent_canonical, &root)?;
+    confine(&parent_canonical, ctx)?;
 
     // Open the parent dir and verify its handle — the handle is HELD, not
     // dropped, until `openat` below returns, so the create happens relative to
     // a directory that has already proven to be the confined one.
     let parent_dir = File::open(&parent_canonical)?;
-    verify_handle_matches_path(&parent_dir, &parent_canonical)?;
+    verify_handle_matches_path(&parent_dir, &parent_canonical, ctx)?;
 
     let leaf_cstr = CString::new(leaf.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))?;
@@ -763,13 +838,13 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
         // SAFETY: fd is a fresh, owned descriptor from a successful openat.
         let file = unsafe { File::from_raw_fd(fd) };
         // Verify the created object is what the canonical path now names.
-        verify_handle_matches_path(&file, &target)?;
+        verify_handle_matches_path(&file, &target, ctx)?;
         Ok((file, target, true))
     } else {
         let error = create_error.expect("fd < 0 implies create_error was captured");
         if error.kind() == io::ErrorKind::AlreadyExists {
             // Existing file: the standard write-open discipline applies.
-            let (file, checked) = open_confined_for_write(&target.to_string_lossy())?;
+            let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
             Ok((file, checked, false))
         } else {
             Err(error)
@@ -783,12 +858,18 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
 /// chela's target is Linux; see `same_object`'s non-unix note for the same
 /// precedent.
 #[cfg(not(unix))]
-fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
-    let root = workspace_root()?;
+fn create_file_confined_with_ctx(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<(File, PathBuf, bool)> {
+    let ctx = &ConfinementContext {
+        root: ctx.root.clone(),
+        trusted_paths: ctx.trusted_paths.clone(),
+    };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        root.join(path)
+        ctx.root.join(path)
     };
     let leaf = candidate
         .file_name()
@@ -796,16 +877,16 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
     let parent = candidate
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    create_dirs_confined(parent, &root)?;
+    create_dirs_confined(parent, ctx)?;
     let parent_canonical = parent.canonicalize().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("cannot resolve parent {}: {error}", parent.display()),
         )
     })?;
-    confine_to_workspace(&parent_canonical, &root)?;
+    confine(&parent_canonical, ctx)?;
     let parent_dir = File::open(&parent_canonical)?;
-    verify_handle_matches_path(&parent_dir, &parent_canonical)?;
+    verify_handle_matches_path(&parent_dir, &parent_canonical, ctx)?;
     let target = parent_canonical.join(leaf);
     match fs::OpenOptions::new()
         .read(true)
@@ -814,11 +895,11 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
         .open(&target)
     {
         Ok(file) => {
-            verify_handle_matches_path(&file, &target)?;
+            verify_handle_matches_path(&file, &target, ctx)?;
             Ok((file, target, true))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let (file, checked) = open_confined_for_write(&target.to_string_lossy())?;
+            let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
             Ok((file, checked, false))
         }
         Err(error) => Err(error),
@@ -835,24 +916,43 @@ fn create_file_confined(path: &str) -> io::Result<(File, PathBuf, bool)> {
 /// leaked. Creating component-by-component and re-confining after each step
 /// means any component resolving outside the root fails THAT mkdir, and a
 /// concurrent symlink swap is caught at the next component's canonicalize.
-fn create_dirs_confined(parent: &Path, root: &Path) -> io::Result<()> {
+fn create_dirs_confined(parent: &Path, ctx: &ConfinementContext) -> io::Result<()> {
     if parent.exists() {
         return Ok(());
     }
-    let mut current = root.to_path_buf();
-    for component in parent.strip_prefix(root).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "parent escapes the workspace: {} is outside {}",
-                parent.display(),
-                root.display()
-            ),
-        )
-    })? {
+    // chela#301: a trusted root may not exist yet either, and a write under it
+    // must be able to create its parents. Resolve to the anchor whose subtree
+    // `parent` belongs to: the workspace root first, else a trusted root, else
+    // refuse — an unanchored mkdir chain is exactly the cycle-2 escape with a
+    // wider blast radius.
+    let (current, relative) = parent
+        .strip_prefix(&ctx.root)
+        .map(|rel| (ctx.root.clone(), rel))
+        .or_else(|_| {
+            ctx.trusted_paths
+                .iter()
+                .find_map(|trusted| {
+                    parent
+                        .strip_prefix(trusted)
+                        .ok()
+                        .map(|rel| (trusted.clone(), rel))
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "parent escapes the workspace: {} is outside {} and not under any trusted path",
+                            parent.display(),
+                            ctx.root.display()
+                        ),
+                    )
+                })
+        })?;
+    let mut current = current;
+    for component in relative {
         current.push(component);
         if current.exists() {
-            confine_to_workspace(&current.canonicalize()?, root)?;
+            confine(&current.canonicalize()?, ctx)?;
             continue;
         }
         match fs::create_dir(&current) {
@@ -860,7 +960,7 @@ fn create_dirs_confined(parent: &Path, root: &Path) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        confine_to_workspace(&current.canonicalize()?, root)?;
+        confine(&current.canonicalize()?, ctx)?;
     }
     Ok(())
 }
@@ -873,7 +973,27 @@ fn create_dirs_confined(parent: &Path, root: &Path) -> io::Result<()> {
 /// output report `kind: "update"` with a structured patch, the same as
 /// `edit_file`.
 pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
-    let (mut file, absolute_path, is_new) = create_file_confined(path)?;
+    write_file_with_ctx(path, content, &ConfinementContext::workspace_only()?)
+}
+
+/// chela#301: `write_file` with an explicit confinement context.
+///
+/// Identical discipline to [`write_file`] — `create_file_confined`'s `openat`
+/// create, handle verification, update-vs-create reporting — with the root set
+/// widened to include `ctx.trusted_paths`. The trusted roots are canonicalized
+/// at construction (see [`ConfinementContext::with_trusted`]), so a symlink
+/// swapped into a configured trusted path AFTER construction still resolves to
+/// wherever it points and is re-checked by [`verify_handle_matches_path`] here.
+///
+/// # Errors
+/// `PermissionDenied` when the path is outside both the workspace and every
+/// trusted root; the underlying I/O error otherwise.
+pub fn write_file_with_ctx(
+    path: &str,
+    content: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<WriteFileOutput> {
+    let (mut file, absolute_path, is_new) = create_file_confined_with_ctx(path, ctx)?;
     let original_file = if is_new {
         None
     } else {
@@ -913,11 +1033,14 @@ pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
 /// Both halves matter. If the final component was swapped for a symlink out between the
 /// check and the open, the handle points outside and re-resolution catches it; if it was
 /// swapped and then restored, the handle and the path disagree on inode.
-fn verify_handle_matches_path(file: &File, expected: &Path) -> io::Result<()> {
+fn verify_handle_matches_path(
+    file: &File,
+    expected: &Path,
+    ctx: &ConfinementContext,
+) -> io::Result<()> {
     // Re-resolve: an attacker may have changed what `expected` means since the check.
-    let root = workspace_root()?;
     let recanonical = expected.canonicalize()?;
-    confine_to_workspace(&recanonical, &root)?;
+    confine(&recanonical, ctx)?;
     same_object(&file.metadata()?, &fs::symlink_metadata(&recanonical)?).map_err(|_| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -954,25 +1077,32 @@ fn same_object(_handle: &fs::Metadata, _path: &fs::Metadata) -> Result<(), ()> {
 /// Used by `grep_search`, which walks a confined tree. Returns `None` when the file cannot
 /// be read or fails verification, matching the walk's skip-and-continue behaviour.
 fn read_confined_file(path: &Path) -> Option<String> {
+    let ctx = ConfinementContext::workspace_only().ok()?;
     let file = File::open(path).ok()?;
-    verify_handle_matches_path(&file, path).ok()?;
+    verify_handle_matches_path(&file, path, &ctx).ok()?;
     let mut buffer = String::new();
     let mut file = file;
     file.read_to_string(&mut buffer).ok()?;
     Some(buffer)
 }
 
-/// Reject a already-canonicalized path that lies outside `root`.
-fn confine_to_workspace(canonical: &Path, root: &Path) -> io::Result<PathBuf> {
-    if canonical == root || canonical.starts_with(root) {
+/// Reject an already-canonicalized path outside the workspace root AND every
+/// trusted root (chela#301).
+fn confine(canonical: &Path, ctx: &ConfinementContext) -> io::Result<PathBuf> {
+    if canonical == ctx.root || canonical.starts_with(&ctx.root) {
         return Ok(canonical.to_path_buf());
+    }
+    for trusted in &ctx.trusted_paths {
+        if canonical.starts_with(trusted) {
+            return Ok(canonical.to_path_buf());
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "path escapes the workspace: {} is outside {}",
+            "path escapes the workspace: {} is outside {} and not under any trusted path",
             canonical.display(),
-            root.display()
+            ctx.root.display()
         ),
     ))
 }
@@ -983,8 +1113,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        confine_to_workspace, edit_file, glob_search, grep_search, read_file, write_file,
-        GrepSearchInput,
+        confine, edit_file, glob_search, grep_search, read_file, write_file, write_file_with_ctx,
+        ConfinementContext, GrepSearchInput,
     };
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1326,27 +1456,118 @@ mod tests {
 
     // ------------------------------------------------- workspace confinement (R2-H2)
 
+    fn ctx_with(root: &str, trusted: &[&str]) -> ConfinementContext {
+        ConfinementContext {
+            root: PathBuf::from(root),
+            trusted_paths: trusted.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        }
+    }
+
     #[test]
     fn confine_accepts_the_root_and_paths_beneath_it() {
-        let root = Path::new("/workspace");
-        assert!(confine_to_workspace(root, root).is_ok());
-        assert!(confine_to_workspace(Path::new("/workspace/src/a.rs"), root).is_ok());
+        let ctx = ctx_with("/workspace", &[]);
+        assert!(confine(Path::new("/workspace"), &ctx).is_ok());
+        assert!(confine(Path::new("/workspace/src/a.rs"), &ctx).is_ok());
     }
 
     #[test]
     fn confine_rejects_paths_outside_the_root() {
-        let root = Path::new("/workspace");
+        let ctx = ctx_with("/workspace", &[]);
         for outside in [
             "/etc/passwd",
             "/home/someone/.chela/credentials.json",
             // A sibling sharing a name prefix must not pass a naive string check.
             "/workspace-evil/secrets",
         ] {
-            let error =
-                confine_to_workspace(Path::new(outside), root).expect_err("must reject {outside}");
+            let result = confine(Path::new(outside), &ctx);
+            assert!(
+                result.is_err(),
+                "must reject {outside}: {:?}",
+                result.map(|p| p.display().to_string())
+            );
+            let error = result.expect_err("asserted err above");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains("escapes the workspace"));
         }
+    }
+
+    // ------------------------------------------------------- chela#301 trusted paths
+
+    #[test]
+    fn confine_accepts_paths_under_a_trusted_root_but_not_siblings() {
+        let ctx = ctx_with("/workspace", &["/state/trusted"]);
+        assert!(confine(Path::new("/state/trusted/reply.md"), &ctx).is_ok());
+        assert!(confine(Path::new("/state/trusted"), &ctx).is_ok());
+        // Prefix-sharing sibling must NOT pass (same trap as /workspace-evil).
+        assert!(confine(Path::new("/state/trusted-evil/x"), &ctx).is_err());
+        // Untrusted outside dir still denied.
+        assert!(confine(Path::new("/etc/passwd"), &ctx).is_err());
+    }
+
+    #[test]
+    fn write_file_with_ctx_creates_under_a_trusted_root_and_missing_parents() {
+        // A1/A3/A4: trusted write succeeds, parents mkdir-p'd, path configurable.
+        let trusted = temp_dir("trusted-write");
+        std::fs::create_dir_all(&trusted).expect("seed trusted root");
+
+        in_workspace("trusted-write", |_workspace| {
+            let ctx =
+                ConfinementContext::with_trusted(vec![trusted.clone()]).expect("ctx with trusted");
+            let target = trusted.join("nested/deeper/reply.md");
+            let output = write_file_with_ctx(&target.to_string_lossy(), "hello", &ctx)
+                .expect("trusted write");
+            assert_eq!(output.kind, "create");
+            assert!(
+                std::fs::read_to_string(&target).expect("read back") == "hello",
+                "file must exist with the written bytes"
+            );
+        });
+    }
+
+    #[test]
+    fn write_file_with_ctx_still_rejects_untrusted_outside_paths() {
+        // A2: outside workspace AND outside trusted roots → denied.
+        let trusted = temp_dir("trusted-deny");
+        std::fs::create_dir_all(&trusted).expect("seed trusted root");
+
+        in_workspace("trusted-deny", |_workspace| {
+            let ctx =
+                ConfinementContext::with_trusted(vec![trusted.clone()]).expect("ctx with trusted");
+            let error = write_file_with_ctx("/etc/chela-301-must-not-exist.md", "x", &ctx)
+                .expect_err("must be denied");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!Path::new("/etc/chela-301-must-not-exist.md").exists());
+        });
+    }
+
+    #[test]
+    fn write_file_with_ctx_rejects_a_trusted_leaf_swapped_to_a_symlink() {
+        // A5: same O_NOFOLLOW discipline applies under trusted roots — the leaf
+        // swap escape must be refused, not written through.
+        let trusted = temp_dir("trusted-symlink");
+        std::fs::create_dir_all(&trusted).expect("seed trusted root");
+        let victim_dir = temp_dir("trusted-symlink-victim");
+        std::fs::create_dir_all(&victim_dir).expect("seed victim");
+
+        in_workspace("trusted-symlink", |_workspace| {
+            std::os::unix::fs::symlink(&victim_dir, trusted.join("reply.md"))
+                .expect("plant leaf symlink");
+            let ctx =
+                ConfinementContext::with_trusted(vec![trusted.clone()]).expect("ctx with trusted");
+            let target = trusted.join("reply.md");
+            let result = write_file_with_ctx(&target.to_string_lossy(), "payload", &ctx);
+            assert!(
+                result.is_err(),
+                "symlink leaf must be refused: {:?}",
+                result.map(|o| o.file_path)
+            );
+            // The victim directory must NOT have gained a file named payload-side.
+            assert!(
+                !victim_dir.join("payload").exists()
+                    && victim_dir.read_dir().expect("read victim").count() == 0,
+                "nothing may be written through the symlink"
+            );
+        });
     }
 
     #[test]

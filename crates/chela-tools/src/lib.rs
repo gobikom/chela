@@ -26,13 +26,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chela_context::{
-    cache_policy_for, render_tool_output_with_limit, CachePolicy, CacheStats, ContentBlock,
-    ContentWitness, ConversationMessage, MessageRole, RenderedOutput, ToolOutputBudgets,
-    ToolResultCache,
+    cache_policy_for, render_tool_output_with_limit, truncate_output, CachePolicy, CacheStats,
+    ContentBlock, ContentWitness, ConversationMessage, MessageRole, RenderedOutput,
+    ToolOutputBudgets, ToolResultCache,
 };
+use chela_kernel::skill_engine::{self};
 use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, BridgeToolHandler, LoopConfig, PermissionMode,
-    RuntimeError, SkillRegistry, StreamOutcome, TokenUsage, ToolError, ToolExecutor,
+    RuntimeError, SkillExecution, SkillPreparer, SkillRegistry, StreamOutcome, TokenUsage,
+    ToolError, ToolExecutor,
 };
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
@@ -45,7 +47,7 @@ use serde_json::{json, Value};
 use crate::bash::{execute_bash, BashCommandInput};
 use crate::file_ops::{
     edit_file, fingerprint_confined, glob_search, grep_search, read_file_fingerprinted, write_file,
-    GrepSearchInput,
+    write_file_with_ctx, ConfinementContext, GrepSearchInput,
 };
 use crate::http::HttpFetchInput;
 
@@ -219,6 +221,31 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::ReadOnly,
         },
+        // chela#302: written fresh — no upstream equivalent. Input is
+        // MESSAGE-ONLY by design: every routing field (caller, reply path,
+        // tmux target) comes from the PingContext the runtime extracted from
+        // the ping prefix, which the model can neither mint nor alter. See
+        // `PingContext` for why that boundary is the security story of this
+        // tool.
+        ToolSpec {
+            name: "ping_reply".to_string(),
+            description: "Reply to a ping from another agent. Writes reply.md under the \
+                          reply path from the current ping and injects the reply into the \
+                          caller's tmux pane when one is live. Only callable while \
+                          answering a ping.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "Reply message content"
+                    }
+                },
+                "required": ["message"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
         // Written fresh — no upstream equivalent. Loop integration landed in M3: a
         // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
@@ -252,6 +279,7 @@ pub(crate) fn execute_tool(
     input: &Value,
     budgets: &ToolOutputBudgets,
     allow_private_fetch: bool,
+    confinement: Option<&ConfinementContext>,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
     match name {
@@ -266,7 +294,7 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_grep_search(i, max_chars))
             .map(not_file_scoped),
         "write_file" => from_value::<WriteFileInput>(input)
-            .and_then(|i| run_write_file(i, max_chars))
+            .and_then(|i| run_write_file(i, max_chars, confinement))
             .map(not_file_scoped),
         "glob_search" => from_value::<GlobSearchInput>(input)
             .and_then(|i| run_glob_search(i, max_chars))
@@ -354,11 +382,138 @@ fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<RenderedO
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_write_file(input: WriteFileInput, max_chars: usize) -> Result<RenderedOutput, String> {
+fn run_write_file(
+    input: WriteFileInput,
+    max_chars: usize,
+    confinement: Option<&ConfinementContext>,
+) -> Result<RenderedOutput, String> {
+    let result = match confinement {
+        Some(ctx) => write_file_with_ctx(&input.path, &input.content, ctx),
+        None => write_file(&input.path, &input.content),
+    };
+    render(&result.map_err(io_to_string)?, max_chars)
+}
+
+/// chela#302: the ONLY field the model controls. Routing (caller, reply
+/// path, tmux target) comes exclusively from [`PingContext`] — `deny_unknown_fields`
+/// turns any attempt to smuggle a routing field into a deserialisation error
+/// (AC B8).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PingReplyInput {
+    message: String,
+}
+
+/// chela#302: execute the `ping_reply` tool.
+///
+/// Order of operations mirrors the workspace `/ping-reply` skill's hard-won
+/// sequencing (agent-devops#797): the durable reply FILE is written first, the
+/// tmux inject second. If the inject is missed — caller mid-tool, session gone,
+/// tmux absent — the file is what the caller's fallback finds, so it must
+/// already exist before anything best-effort runs.
+///
+/// The file write goes through [`write_file_with_ctx`] with the executor's
+/// confinement: the reply path is OUTSIDE the workspace by construction, and
+/// only the operator-configured trusted roots (`~/.task-state/` by default)
+/// can accept it. A reply path outside the trusted set is refused by the same
+/// TOCTOU-hardened discipline as every other write, not by a weaker ad-hoc
+/// check.
+fn run_ping_reply(
+    input_value: &Value,
+    max_chars: usize,
+    confinement: Option<&ConfinementContext>,
+    ping_ctx: Option<&PingContext>,
+) -> Result<RenderedOutput, String> {
+    let input: PingReplyInput =
+        serde_json::from_value(input_value.clone()).map_err(|error| error.to_string())?;
+    // B7: no ping context → hard error, no write. The model cannot reply to a
+    // ping it did not receive.
+    let ping = ping_ctx.ok_or_else(|| {
+        "no ping context — not replying to a ping this turn; ping_reply is only callable while answering one".to_string()
+    })?;
+    let ctx = match confinement {
+        Some(ctx) => ctx,
+        None => &ConfinementContext::workspace_only().map_err(|e| e.to_string())?,
+    };
+    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+    let prefixed = format!(
+        "[Reply from {agent_id} | re: {}] {}",
+        ping.caller, input.message
+    );
+    let reply_file = format!("{}/reply.md", ping.reply_path.trim_end_matches('/'));
+    let write_result = write_file_with_ctx(&reply_file, &prefixed, ctx)
+        .map_err(|e| format!("write reply file: {e}"))?;
+
+    // tmux inject is best-effort BY DESIGN: the file above is the durable
+    // reply, the paste is the fast path. Unknown session → skip with a
+    // reason; absent tmux → skip. Neither is an error for the model to retry.
+    let mut tmux_result = String::from("skipped: no tmux target in ping prefix");
+    if let Some(target) = ping.tmux_target.as_deref() {
+        tmux_result = inject_into_tmux(target, &prefixed);
+    }
+
     render(
-        &write_file(&input.path, &input.content).map_err(io_to_string)?,
+        &serde_json::json!({
+            "status": "replied",
+            "file": write_result.file_path,
+            "tmux": tmux_result,
+        }),
         max_chars,
     )
+}
+
+/// chela#302: atomic tmux paste (load-buffer + paste-buffer + separate Enter),
+/// mirroring the workspace skill's sequence — a buffered newline would be
+/// literal text to a bracketed-paste TUI, not a submit (agent-devops#765).
+fn inject_into_tmux(target: &str, text: &str) -> String {
+    let exists = std::process::Command::new("tmux")
+        .args(["has-session", "-t", target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !exists {
+        return format!("unknown session: {target} — file reply only");
+    }
+    let load = std::process::Command::new("tmux")
+        .args(["load-buffer", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes())?;
+            }
+            child.wait()
+        });
+    match load {
+        Ok(status) if status.success() => {}
+        Ok(status) => return format!("tmux load-buffer failed ({status}) — file reply only"),
+        Err(_) => return String::from("tmux unavailable — file reply only"),
+    }
+    let pasted = std::process::Command::new("tmux")
+        .args(["paste-buffer", "-t", target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !pasted {
+        return "tmux paste-buffer failed — file reply only".to_string();
+    }
+    // The Enter is a SEPARATE keystroke after a delay, per the skill's race
+    // findings; 500ms is the settled compromise between swallowed-Enter and
+    // visible lag.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = std::process::Command::new("tmux")
+        .args(["send-keys", "-t", target, "Enter"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    format!("injected into {target}")
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -523,6 +678,14 @@ pub struct ChelaToolExecutor {
     /// `ChelaConfig.allow_private_fetch` / `CHELA_ALLOW_PRIVATE_FETCH` by the
     /// binary and handed in here; the model has no argument that reaches it.
     allow_private_fetch: bool,
+    /// chela#301: the run's confinement roots (workspace + operator-trusted
+    /// paths), built once by the binary. `None` defers to the file primitives'
+    /// workspace-only default at call time.
+    confinement: Option<ConfinementContext>,
+    /// chela#302: ping routing metadata for the CURRENT turn, if the turn's
+    /// user message carried a ping prefix. Set/cleared by the runtime per
+    /// turn — never by the model (see [`PingContext`]).
+    ping_context: Option<PingContext>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -590,11 +753,34 @@ impl ChelaToolExecutor {
         self.skill_registry = Some(registry);
         self
     }
+
+    /// chela#301: fix this run's confinement context (workspace + trusted
+    /// write roots). Without this call the file tools stay workspace-only.
+    #[must_use]
+    pub fn with_confinement(mut self, confinement: ConfinementContext) -> Self {
+        self.confinement = Some(confinement);
+        self
+    }
+
+    /// chela#302: the current turn's ping routing context, if any. Set via the
+    /// `ToolExecutor` trait override; read by tests and `run_ping_reply`.
+    #[must_use]
+    pub fn ping_context(&self) -> Option<&PingContext> {
+        self.ping_context.as_ref()
+    }
 }
 
-impl ChelaToolExecutor {
-    /// Execute a skill tool call: look up the skill, read its file, prepend args.
-    fn execute_skill(&self, input: &str) -> Result<String, ToolError> {
+// chela#302: `PingContext` and `parse_ping_prefix` live in chela-kernel (the
+// runtime sets the context per turn); re-exported here so callers of the tools
+// crate see one import path.
+pub use chela_kernel::{parse_ping_prefix, PingContext};
+
+impl SkillPreparer for ChelaToolExecutor {
+    /// chela#303: look the skill up and PARSE it into steps. The returned
+    /// [`SkillExecution`] carries the args-prefixed raw content too, so the
+    /// executor's own dispatch (text-only skills) and the runtime's
+    /// step-driven path (skills with bash) read from one parse, not two.
+    fn prepare_skill(&self, input: &str) -> Result<SkillExecution, ToolError> {
         let value: Value = serde_json::from_str(input)
             .map_err(|e| ToolError::new(format!("invalid skill input JSON: {e}")))?;
         let skill_name = value
@@ -611,6 +797,24 @@ impl ChelaToolExecutor {
                 "unknown skill: {skill_name}. Available: {available}"
             ))
         })?;
+        // Review R1: cap the read. Skill files are local and .git-rooted, so
+        // this is defense-in-depth, not a primary boundary — but a runaway
+        // skill file should fail with a nameable error, not be slurped whole.
+        const MAX_SKILL_FILE_BYTES: u64 = 512 * 1024;
+        let metadata = std::fs::metadata(&skill.file_path).map_err(|e| {
+            ToolError::new(format!(
+                "failed to stat skill file {}: {e}",
+                skill.file_path.display()
+            ))
+        })?;
+        if metadata.len() > MAX_SKILL_FILE_BYTES {
+            return Err(ToolError::new(format!(
+                "skill file {} is {} bytes (limit {}); refusing to load",
+                skill.file_path.display(),
+                metadata.len(),
+                MAX_SKILL_FILE_BYTES
+            )));
+        }
         let content = std::fs::read_to_string(&skill.file_path).map_err(|e| {
             ToolError::new(format!(
                 "failed to read skill file {}: {e}",
@@ -618,11 +822,34 @@ impl ChelaToolExecutor {
             ))
         })?;
         let args = value.get("args").and_then(Value::as_str).unwrap_or("");
-        if args.is_empty() {
-            Ok(content)
-        } else {
-            Ok(format!("ARGUMENTS: {args}\n\n{content}"))
-        }
+
+        let steps = skill_engine::parse_skill(&content);
+        let has_bash_steps = steps
+            .iter()
+            .any(|s| matches!(s, skill_engine::SkillStep::Bash { .. }));
+
+        Ok(SkillExecution {
+            steps,
+            args: skill_engine::args_map_from(args),
+            raw_content: if args.is_empty() {
+                content
+            } else {
+                format!("ARGUMENTS: {args}\n\n{content}")
+            },
+            has_bash_steps,
+        })
+    }
+}
+
+impl ChelaToolExecutor {
+    /// Text-only path: a skill with no bash steps is returned as its raw
+    /// (args-prefixed) content, exactly the pre-#303 behaviour — now capped
+    /// by the same truncation every other tool result passes through
+    /// (review R1: an unbounded skill body could dwarf any tool budget).
+    fn execute_skill(&self, input: &str) -> Result<String, ToolError> {
+        let prepared = self.prepare_skill(input)?;
+        let max_chars = self.budgets.for_tool("skill");
+        Ok(truncate_output(prepared.raw_content, max_chars).text)
     }
 }
 
@@ -693,9 +920,29 @@ impl ToolExecutor for ChelaToolExecutor {
             )));
         }
 
-        // Skill tool: read skill file and return its content.
+        // Skill tool: read skill file and return its content. The text-only
+        // body is capped through chela-context's truncation (review R1) —
+        // every other tool result already is.
         if tool_name == "skill" {
             return self.execute_skill(input);
+        }
+
+        // chela#302: ping_reply reads routing from the executor's ping
+        // context, set by the runtime from the turn's ping prefix. Parsed
+        // BEFORE the cache lookup: it mutates state (writes a reply file) and
+        // must never be served from cache.
+        if tool_name == "ping_reply" {
+            let input_value: Value = serde_json::from_str(input)
+                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let max_chars = self.budgets.for_tool(tool_name);
+            return run_ping_reply(
+                &input_value,
+                max_chars,
+                self.confinement.as_ref(),
+                self.ping_context.as_ref(),
+            )
+            .map(|rendered| rendered.text)
+            .map_err(ToolError::new);
         }
 
         let value: Value = serde_json::from_str(input)
@@ -720,6 +967,7 @@ impl ToolExecutor for ChelaToolExecutor {
             &value,
             &self.budgets.tightened(self.context_pct),
             self.allow_private_fetch,
+            self.confinement.as_ref(),
         );
 
         // Bump AFTER the call and REGARDLESS of its outcome. A failed `bash` may
@@ -782,6 +1030,18 @@ impl ToolExecutor for ChelaToolExecutor {
 
     fn set_context_pct(&mut self, pct: u8) {
         self.context_pct = pct;
+    }
+
+    /// chela#302 trait override: the runtime hands the turn's ping routing
+    /// here; `run_ping_reply` reads it back from the field.
+    fn set_ping_context(&mut self, ping: PingContext) {
+        self.ping_context = Some(ping);
+    }
+
+    /// chela#302 trait override: dropped at every turn boundary by the
+    /// runtime, so a stale context cannot survive into a later turn.
+    fn clear_ping_context(&mut self) {
+        self.ping_context = None;
     }
 
     fn invalidate_tool_cache(&mut self) {
@@ -860,6 +1120,21 @@ impl PolicyAwareBridge {
 
     pub fn invalidate_cache(&mut self) {
         self.executor.invalidate_tool_cache();
+    }
+
+    /// chela#302 (review R1 finding 4): agent/subprocess mode dispatches tool
+    /// calls through THIS bridge's executor, not the runtime's — so the ping
+    /// context must reach this one or every agent-mode ping_reply dies with
+    /// "no ping context". The provider client calls this per turn from the
+    /// runtime's context; see `AnthropicRuntimeClient::set_ping_context`.
+    pub fn set_ping_context(&mut self, ping: chela_kernel::PingContext) {
+        self.executor.set_ping_context(ping);
+    }
+
+    /// Drop the bridge executor's ping context at the turn boundary, matching
+    /// the runtime-side contract (stale routing must not survive a turn).
+    pub fn clear_ping_context(&mut self) {
+        self.executor.clear_ping_context();
     }
 
     fn build_name_map(executor: &ChelaToolExecutor) -> Vec<(String, String)> {
@@ -1211,6 +1486,22 @@ impl ApiClient for AnthropicRuntimeClient {
             bridge.invalidate_cache();
         }
         Ok(())
+    }
+
+    /// chela#302 (review R1 finding 4): agent mode dispatches `ping_reply`
+    /// through the BRIDGE's executor, so the routing the runtime handed us
+    /// must be forwarded there — otherwise every agent-mode ping fails with
+    /// "no ping context".
+    fn set_ping_context(&mut self, ping: chela_kernel::PingContext) {
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.set_ping_context(ping);
+        }
+    }
+
+    fn clear_ping_context(&mut self) {
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.clear_ping_context();
+        }
     }
 }
 
@@ -1721,7 +2012,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn exposes_exactly_the_eight_v0_tools() {
+    fn exposes_exactly_the_nine_v0_tools() {
+        // chela#290 took the surface 5 -> 8; chela#302 adds ping_reply (8 -> 9).
+        // The exact-order assertion is the guard: it catches a spec silently
+        // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
         let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
 
@@ -1735,6 +2029,7 @@ mod tests {
                 "write_file",
                 "glob_search",
                 "http_fetch",
+                "ping_reply",
                 "done"
             ]
         );
@@ -1782,8 +2077,14 @@ mod tests {
             "REPL",
             "PowerShell",
         ] {
-            let error = execute_tool(dropped, &json!({}), &ToolOutputBudgets::default(), false)
-                .expect_err("dropped tools must not be dispatchable");
+            let error = execute_tool(
+                dropped,
+                &json!({}),
+                &ToolOutputBudgets::default(),
+                false,
+                None,
+            )
+            .expect_err("dropped tools must not be dispatchable");
             assert!(error.contains("unsupported tool"), "{dropped}: {error}");
         }
     }
@@ -1795,6 +2096,7 @@ mod tests {
             &json!({ "summary": "fixed the parser" }),
             &ToolOutputBudgets::default(),
             false,
+            None,
         )
         .expect("done should succeed");
 
@@ -1809,6 +2111,7 @@ mod tests {
             &json!({ "wrong_field": 1 }),
             &ToolOutputBudgets::default(),
             false,
+            None,
         )
         .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
@@ -1821,6 +2124,7 @@ mod tests {
             &json!({ "path": "/tmp/x", "bogus": true }),
             &ToolOutputBudgets::default(),
             false,
+            None,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -1833,6 +2137,7 @@ mod tests {
             &json!({ "path": "/tmp/x", "old_string": "a", "new_string": "b", "bogus": 1 }),
             &ToolOutputBudgets::default(),
             false,
+            None,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -1845,6 +2150,7 @@ mod tests {
             &json!({ "pattern": "x", "bogus": 1 }),
             &ToolOutputBudgets::default(),
             false,
+            None,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -1951,7 +2257,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 8);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 9);
     }
 
     struct RestoreBaseUrl(Option<String>);
@@ -2148,6 +2454,242 @@ mod tests {
             matches!(result, chela_kernel::BridgeCallResult::ToolError(msg) if msg.contains("unknown")),
             "calling an unknown tool must return ToolError"
         );
+    }
+
+    // --------------------------------------------------- chela#302: ping_reply (B1-B8)
+
+    mod ping_reply_tests {
+        use super::super::{chela_tool_specs, run_ping_reply, ChelaToolExecutor, PingContext};
+        use chela_context::ToolOutputBudgets;
+        use chela_kernel::ToolExecutor;
+        use serde_json::json;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn temp_dir(label: &str) -> PathBuf {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time should move forward")
+                .as_nanos();
+            std::env::temp_dir().join(format!("chela-ping-{label}-{unique}"))
+        }
+
+        fn ping_ctx(reply_path: &str, tmux_target: Option<&str>) -> PingContext {
+            PingContext {
+                caller: "psak".to_string(),
+                tmux_target: tmux_target.map(str::to_string),
+                reply_path: reply_path.to_string(),
+            }
+        }
+
+        #[test]
+        fn ping_reply_is_registered_in_the_tool_specs() {
+            // B1: the tool must be part of the spec list the model sees.
+            let specs = chela_tool_specs();
+            assert!(
+                specs.iter().any(|spec| spec.name == "ping_reply"),
+                "ping_reply must be registered"
+            );
+        }
+
+        #[test]
+        fn ping_reply_writes_the_reply_file_with_the_expected_prefix() {
+            // B2 + B5: the file lands at <reply_path>/reply.md carrying the
+            // `[Reply from {agent} | re: {caller}]` prefix.
+            let _lock = super::super::test_env_lock();
+            let trusted = temp_dir("reply-file");
+            std::fs::create_dir_all(&trusted).expect("seed trusted root");
+
+            let workspace = temp_dir("reply-file-ws");
+            std::fs::create_dir_all(&workspace).expect("seed workspace");
+            let previous = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(&workspace).expect("enter workspace");
+
+            std::env::set_var("CHELA_AGENT_ID", "dev-claude");
+            let ctx =
+                super::super::file_ops::ConfinementContext::with_trusted(vec![trusted.clone()])
+                    .expect("ctx with trusted");
+            let ping = ping_ctx(&trusted.to_string_lossy(), None);
+            let outcome = run_ping_reply(
+                &json!({"message": "on it"}),
+                ToolOutputBudgets::default().for_tool("ping_reply"),
+                Some(&ctx),
+                Some(&ping),
+            )
+            .expect("ping_reply should succeed")
+            .text;
+            std::env::remove_var("CHELA_AGENT_ID");
+            std::env::set_current_dir(previous).expect("restore cwd");
+
+            assert!(
+                outcome.contains("\"status\": \"replied\""),
+                "outcome must report status=replied: {outcome}"
+            );
+            let written = std::fs::read_to_string(trusted.join("reply.md"))
+                .expect("reply.md must exist under the ping reply path");
+            assert!(
+                written.starts_with("[Reply from dev-claude | re: psak] "),
+                "prefix must be [Reply from {{agent}} | re: {{caller}}]: {written}"
+            );
+            assert!(written.contains("on it"));
+        }
+
+        #[test]
+        fn ping_reply_without_a_tmux_target_falls_back_to_file_only() {
+            // B4: no tmux target in the prefix → no panic, no inject attempt,
+            // the file is the whole reply.
+            let _lock = super::super::test_env_lock();
+            let trusted = temp_dir("no-tmux");
+            std::fs::create_dir_all(&trusted).expect("seed trusted root");
+            let workspace = temp_dir("no-tmux-ws");
+            std::fs::create_dir_all(&workspace).expect("seed workspace");
+            let previous = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(&workspace).expect("enter workspace");
+
+            let ctx =
+                super::super::file_ops::ConfinementContext::with_trusted(vec![trusted.clone()])
+                    .expect("ctx with trusted");
+            let ping = ping_ctx(&trusted.to_string_lossy(), None);
+            let outcome = run_ping_reply(
+                &json!({"message": "file only"}),
+                ToolOutputBudgets::default().for_tool("ping_reply"),
+                Some(&ctx),
+                Some(&ping),
+            )
+            .expect("file-only reply must succeed")
+            .text;
+            std::env::set_current_dir(previous).expect("restore cwd");
+
+            assert!(
+                outcome.contains("no tmux target"),
+                "the outcome must record the graceful skip: {outcome}"
+            );
+            assert!(trusted.join("reply.md").is_file());
+        }
+
+        #[test]
+        fn ping_reply_with_an_unknown_tmux_session_skips_inject_and_keeps_the_file() {
+            // B3's negative half: an unknown session name must never reach
+            // paste-buffer. The positive half needs a live tmux server, which
+            // CI cannot assume — the session check is what makes the inject
+            // safe, so refusing unknown sessions is the testable invariant.
+            let _lock = super::super::test_env_lock();
+            let trusted = temp_dir("unknown-session");
+            std::fs::create_dir_all(&trusted).expect("seed trusted root");
+            let workspace = temp_dir("unknown-session-ws");
+            std::fs::create_dir_all(&workspace).expect("seed workspace");
+            let previous = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(&workspace).expect("enter workspace");
+
+            let ctx =
+                super::super::file_ops::ConfinementContext::with_trusted(vec![trusted.clone()])
+                    .expect("ctx with trusted");
+            let ping = ping_ctx(
+                &trusted.to_string_lossy(),
+                Some("chela-test-session-that-cannot-exist-9831"),
+            );
+            let outcome = run_ping_reply(
+                &json!({"message": "skip inject"}),
+                ToolOutputBudgets::default().for_tool("ping_reply"),
+                Some(&ctx),
+                Some(&ping),
+            )
+            .expect("unknown session is a skip, not an error")
+            .text;
+            std::env::set_current_dir(previous).expect("restore cwd");
+
+            assert!(
+                outcome.contains("unknown session"),
+                "outcome must name the refused session: {outcome}"
+            );
+            assert!(trusted.join("reply.md").is_file(), "file reply still lands");
+        }
+
+        #[test]
+        fn ping_reply_without_ping_context_errors_and_writes_nothing() {
+            // B7: no ping context → error, and no file anywhere it could have
+            // guessed a path.
+            let _lock = super::super::test_env_lock();
+            let trusted = temp_dir("no-ctx");
+            std::fs::create_dir_all(&trusted).expect("seed trusted root");
+            let workspace = temp_dir("no-ctx-ws");
+            std::fs::create_dir_all(&workspace).expect("seed workspace");
+            let previous = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(&workspace).expect("enter workspace");
+
+            let ctx =
+                super::super::file_ops::ConfinementContext::with_trusted(vec![trusted.clone()])
+                    .expect("ctx with trusted");
+            let error = run_ping_reply(
+                &json!({"message": "must not write"}),
+                ToolOutputBudgets::default().for_tool("ping_reply"),
+                Some(&ctx),
+                None,
+            )
+            .expect_err("no ping context must be an error");
+            std::env::set_current_dir(previous).expect("restore cwd");
+
+            assert!(
+                error.contains("no ping context"),
+                "error must explain the missing context: {error}"
+            );
+            assert!(
+                !trusted.join("reply.md").exists(),
+                "no ping context must not write a reply anywhere"
+            );
+        }
+
+        #[test]
+        fn ping_reply_rejects_routing_fields_in_the_model_input() {
+            // B8: deny_unknown_fields — caller/reply_path/tmux_target in the
+            // input JSON are deserialisation errors. The model cannot smuggle
+            // routing past the message-only schema.
+            let cases: [(&str, serde_json::Value); 3] = [
+                ("caller", json!({"message": "m", "caller": "evil"})),
+                (
+                    "reply_path",
+                    json!({"message": "m", "reply_path": "/tmp/evil"}),
+                ),
+                (
+                    "tmux_target",
+                    json!({"message": "m", "tmux_target": "evil"}),
+                ),
+            ];
+            for (field, input) in cases {
+                let error = run_ping_reply(
+                    &input,
+                    ToolOutputBudgets::default().for_tool("ping_reply"),
+                    None,
+                    None,
+                )
+                .expect_err(&format!("{field} must be rejected"));
+                assert!(
+                    error.contains(field),
+                    "error must name the rejected field {field}: {error}"
+                );
+            }
+        }
+
+        #[test]
+        fn executor_ping_context_is_set_and_cleared() {
+            // B6's executor half: the context lives on the executor and
+            // clear_ping_context drops it. The runtime drives both halves at
+            // the turn boundary (kernel tests below assert the runtime side).
+            let mut executor = ChelaToolExecutor::new();
+            assert!(executor.ping_context().is_none(), "starts unset");
+
+            executor.set_ping_context(ping_ctx("/state/x", None));
+            assert_eq!(
+                executor.ping_context().map(|p| p.caller.as_str()),
+                Some("psak")
+            );
+
+            executor.clear_ping_context();
+            assert!(
+                executor.ping_context().is_none(),
+                "clear_ping_context must drop the context"
+            );
+        }
     }
 
     #[test]

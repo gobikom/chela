@@ -624,8 +624,9 @@ DELTA_TREE=$(fixture_tree)
   # tests, so it moves in the same commit as the other two (chela#28 raised 389 → 457;
   # chela#108 raised 457 → 515; issue sweep raised 515 → 522; chela#181 event-log CLI wiring
   # raised 541 → 575; v1.2.0 bridge raised 575 → 579; v1.3.0 interactive raised 579 → 669;
-  # chela#182 verbose flag raised 669 → 853; chela#226 output-format text raised 853 → 915).
-  seq 1 1072 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
+  # chela#182 verbose flag raised 669 → 853; chela#226 output-format text raised 853 → 915;
+  # chela#301/#302/#303 raised 1059 → 1070).
+  seq 1 1083 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
   printf '}\n'
 } > "$DELTA_TREE/crates/chela/src/lib.rs"
 delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
@@ -633,8 +634,9 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # byte-identical across both commits while the report said otherwise. A substring match here
 # passes with the delta hardcoded to +1 against a true difference of 200.
 # 893 -> 1031 (chela#280 logs + truncate tests); 1031 -> 1059 (chela#222 login codex
-# parse + HOME-hermetic policy tests); fixture = 1072 consts + attr + mod + brace = 1075 = baseline + 16.
-if ! grep -q "test LOC +16 vs baseline 1059" <<<"$delta_output"; then
+# parse + HOME-hermetic policy tests); 1059 -> 1070 (chela#301/#302/#303 trusted_paths
+# in CLI-parse initializers); fixture = 1083 consts + attr + mod + brace = 1086 = baseline + 16.
+if ! grep -q "test LOC +16 vs baseline 1070" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -670,15 +672,15 @@ expect_line() {
     exit 1
   fi
 }
-expect_line "chela-context = 2370 / 3500 (excluded 1457 test LOC"
-expect_line "chela-kernel = 2849 / 6000 (excluded 3307 test LOC"
+expect_line "chela-context = 2373 / 3500 (excluded 1457 test LOC"
+expect_line "chela-kernel = 3311 / 6000 (excluded 3813 test LOC"
 expect_line "chela-policy = 395 / 2500 (excluded 492 test LOC)"
 expect_line "chela-providers = 6087 / 6200 (excluded 4534 test LOC)"
 expect_line "chela-rpc = 641 / 1500 (excluded 614 test LOC)"
-expect_line "chela-tools = 4449 / 5000 (excluded 3078 test LOC)"
+expect_line "chela-tools = 4848 / 5000 (excluded 3389 test LOC)"
 expect_line "chela-transport = 1221 / 1750 (excluded 1147 test LOC)"
-expect_line "chela = 2321 / 2400 (excluded 1059 test LOC"
-expect_line "total = 20333 / 25000 (excluded 15688 test LOC)"
+expect_line "chela = 2387 / 2400 (excluded 1070 test LOC"
+expect_line "total = 21263 / 25000 (excluded 16516 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

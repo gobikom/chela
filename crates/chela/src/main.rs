@@ -157,6 +157,8 @@ struct CommonOptions {
     auth: Option<AuthChoice>,
     output_format: OutputFormat,
     verbose: bool,
+    /// chela#301: operator-trusted write roots outside the workspace.
+    trusted_paths: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,6 +170,8 @@ struct OneShotOptions {
     auth: Option<AuthChoice>,
     output_format: OutputFormat,
     verbose: bool,
+    /// chela#301: operator-trusted write roots outside the workspace.
+    trusted_paths: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -227,6 +231,7 @@ impl Cli {
         let mut auth = None;
         let mut interactive = false;
         let mut verbose = false;
+        let mut trusted_paths: Vec<String> = Vec::new();
 
         let mut index = 0;
         while index < args.len() {
@@ -252,6 +257,13 @@ impl Cli {
                 }
                 "--cwd" => {
                     cwd = Some(value("--cwd")?);
+                    index += 2;
+                }
+                // chela#301: repeatable. Adds to the DEFAULT (~/.task-state),
+                // never replaces it — a pool config that adds /tmp must not
+                // silently lose the ping-reply state dir.
+                "--trusted-path" => {
+                    trusted_paths.push(value("--trusted-path")?);
                     index += 2;
                 }
                 "--output-format" => {
@@ -303,6 +315,14 @@ impl Cli {
             return Err("--interactive and -p/--prompt are mutually exclusive".to_string());
         }
 
+        // Env supplement, merged AFTER argv so either source can add: split on
+        // ':', empty segments dropped.
+        if let Ok(extra) = std::env::var("CHELA_TRUSTED_PATHS") {
+            for segment in extra.split(':').filter(|s| !s.is_empty()) {
+                trusted_paths.push(segment.to_string());
+            }
+        }
+
         if interactive {
             return Ok(Self::Interactive(CommonOptions {
                 model,
@@ -311,6 +331,7 @@ impl Cli {
                 auth,
                 output_format: resolved_format,
                 verbose,
+                trusted_paths,
             }));
         }
 
@@ -327,6 +348,7 @@ impl Cli {
             auth,
             output_format: resolved_format,
             verbose,
+            trusted_paths,
         }))
     }
 }
@@ -895,6 +917,47 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ))
         }
     };
+
+    // chela#301: trusted write roots. Default is `~/.task-state` ONLY —
+    // `/tmp` was in the issue draft and is deliberately NOT here (R3 review:
+    // world-writable, and every trusted root is standing authority for the
+    // model to write outside the workspace). The default is CREATED if
+    // missing so the ping-reply path works on a fresh box; operator-supplied
+    // roots must already exist — a typo'd path fails loudly at startup, not
+    // silently at first write.
+    let task_state_root = chela_kernel::default_home()
+        .ok()
+        .and_then(|home| home.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/"))
+        })
+        .join(".task-state");
+    if let Err(error) = std::fs::create_dir_all(&task_state_root) {
+        return Err(fail(
+            &emitter,
+            ExitCode::Internal,
+            "trusted_path",
+            &format!(
+                "cannot create default trusted root {}: {error}",
+                task_state_root.display()
+            ),
+        ));
+    }
+    let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
+    trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
+    let confinement = match chela_tools::file_ops::ConfinementContext::with_trusted(trusted_roots) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            return Err(fail(
+                &emitter,
+                ExitCode::Internal,
+                "trusted_path",
+                &error.to_string(),
+            ));
+        }
+    };
     let mut system_prompt =
         match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model) {
             Ok(prompt) => prompt,
@@ -1015,6 +1078,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             let bridge_executor = ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
+                .with_confinement(confinement.clone())
                 .with_mcp_registry(registry, handle);
             let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
@@ -1029,7 +1093,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 Some(bridge),
                 ChelaToolExecutor::new()
                     .with_allowed_tools(allowed.clone())
-                    .with_allow_private_fetch(config.allow_private_fetch()),
+                    .with_allow_private_fetch(config.allow_private_fetch())
+                    .with_confinement(confinement.clone()),
             )
         }
         Some((registry, rt)) => {
@@ -1040,6 +1105,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 ChelaToolExecutor::new()
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
+                    .with_confinement(confinement.clone())
                     .with_mcp_registry(registry, handle),
             )
         }
@@ -1047,7 +1113,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             None,
             ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
-                .with_allow_private_fetch(config.allow_private_fetch()),
+                .with_allow_private_fetch(config.allow_private_fetch())
+                .with_confinement(confinement.clone()),
         ),
     };
     // Capture summaries + file paths before the registry is moved into the executor.
@@ -1283,6 +1350,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         auth: options.auth,
         output_format,
         verbose: options.verbose,
+        trusted_paths: options.trusted_paths,
     }) {
         Ok(b) => b,
         Err(code) => return code,
@@ -2340,6 +2408,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2365,6 +2434,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2382,6 +2452,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
 
@@ -2396,6 +2467,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2659,6 +2731,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2675,6 +2748,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2704,6 +2778,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2827,6 +2902,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2848,6 +2924,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2867,6 +2944,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
+                trusted_paths: Vec::new(),
             })
         );
     }
@@ -2909,6 +2987,7 @@ mod tests {
                 auth: None,
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
+                trusted_paths: Vec::new(),
             })
         );
     }

@@ -69,6 +69,16 @@ pub trait ApiClient {
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
         Ok(())
     }
+
+    /// chela#302 (review R1 finding 4): hand the turn's ping routing to
+    /// clients that dispatch tools through their OWN executor (agent-mode's
+    /// bridge). The runtime calls this every turn, right after setting its
+    /// local executor's context — a client that ignores it simply keeps
+    /// direct-mode behaviour.
+    fn set_ping_context(&mut self, _ping: PingContext) {}
+
+    /// Turn-boundary clear, mirroring [`ToolExecutor::clear_ping_context`].
+    fn clear_ping_context(&mut self) {}
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -96,6 +106,15 @@ pub trait ToolExecutor {
     /// only selects a wider or narrower ceiling for one tool result.
     fn set_context_pct(&mut self, _pct: u8) {}
 
+    /// chela#302: hand this turn's ping routing metadata to the executor, if
+    /// the executor supports ping replies. Default no-op — most executors
+    /// (test stubs, bridges) have no `ping_reply` tool and nothing to route.
+    fn set_ping_context(&mut self, _ping: PingContext) {}
+
+    /// chela#302: drop ping routing metadata at the turn boundary, so a stale
+    /// context from an earlier turn cannot redirect a later reply.
+    fn clear_ping_context(&mut self) {}
+
     /// Drop any cached tool results, because the session has been rewritten
     /// beneath the executor.
     ///
@@ -115,6 +134,109 @@ pub trait ToolExecutor {
     /// [`Self::set_context_pct`]: the workspace is full of `ToolExecutor` impls
     /// in tests, and an executor with no cache has nothing to drop.
     fn invalidate_tool_cache(&mut self) {}
+}
+
+/// chela#303: a parsed skill, ready for the runtime to drive.
+///
+/// Parsing produces data, never execution — the runtime walks `steps` itself
+/// so every bash step goes through the SAME policy check, bash tool, and
+/// observer notification a model-typed command would.
+#[derive(Debug, Clone)]
+pub struct SkillExecution {
+    /// Ordered steps: bash blocks executable, everything else instructional.
+    pub steps: Vec<crate::skill_engine::SkillStep>,
+    /// Substitution variables from the invocation's args string.
+    pub args: BTreeMap<String, String>,
+    /// The raw skill content (args-prefixed, as the old text-only path
+    /// produced) — the BACKWARDS-COMPAT result for skills with no bash.
+    pub raw_content: String,
+    /// Whether any step is bash — the runtime's routing bit.
+    pub has_bash_steps: bool,
+}
+
+/// chela#302: routing metadata for the ping being answered THIS turn.
+///
+/// Extracted from the `[Ping from {caller} | tmux:{target} | reply:{path}]`
+/// prefix of the turn's user message — written by the SENDING agent, never by
+/// the model being asked to reply. `ping_reply`'s input is message-only
+/// because every field here is trusted precisely where the model cannot reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PingContext {
+    /// Agent id of the sender, for the reply prefix.
+    pub caller: String,
+    /// tmux target pane/session, if the prefix carried a `tmux:` token.
+    pub tmux_target: Option<String>,
+    /// Directory to write `reply.md` into, from the prefix's `reply:` token.
+    pub reply_path: String,
+}
+
+/// chela#302: parse a `[Ping from ...]` prefix, or `None` when the text
+/// carries none. Total-or-nothing: a prefix missing `caller` or `reply:` is
+/// not a ping this runtime can route a reply for.
+///
+/// Review R1 (security): the prefix is only recognised at the START of the
+/// message (leading whitespace tolerated). Matching anywhere turned any
+/// pasted/forwarded text containing the literal `[Ping from ` into routable
+/// ping metadata — with an unconfined `tmux_target`, that is a keystroke
+/// injection into an arbitrary live tmux pane. The delivery channel writes
+/// the prefix at the head of the message by construction; anything else is
+/// content, not routing.
+#[must_use]
+pub fn parse_ping_prefix(text: &str) -> Option<PingContext> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("[Ping from ") {
+        return None;
+    }
+    let rest = &trimmed["[Ping from ".len()..];
+    let end = rest.find(']')?;
+    let body = &rest[..end];
+    let mut caller = None;
+    let mut tmux_target = None;
+    let mut reply_path = None;
+    for field in body.split('|') {
+        let field = field.trim();
+        if let Some(value) = field.strip_prefix("tmux:") {
+            if !value.trim().is_empty() {
+                tmux_target = Some(value.trim().to_string());
+            }
+        } else if let Some(value) = field.strip_prefix("reply:") {
+            if !value.trim().is_empty() {
+                reply_path = Some(value.trim().to_string());
+            }
+        } else if caller.is_none() && !field.is_empty() {
+            caller = Some(field.to_string());
+        }
+    }
+    Some(PingContext {
+        caller: caller?,
+        tmux_target,
+        reply_path: reply_path?,
+    })
+}
+
+/// chela#303: the result of a runtime-driven skill run — the accumulated
+/// (truncation-capped) body plus whether the run stopped on a failure or a
+/// policy denial, so the tool_result carries honest error semantics instead
+/// of a hard-coded success.
+pub struct SkillRunOutcome {
+    /// Step outputs and instructions, capped by `chela_context::truncate_output`.
+    pub output: String,
+    /// Whether the sequence stopped on a bash failure or a policy denial.
+    pub is_error: bool,
+}
+
+/// chela#303: executors that can look up and parse a skill invocation.
+///
+/// A separate trait from [`ToolExecutor`] on purpose: the tool surface stays
+/// generic, and only executors with a skill registry answer this. Test
+/// executors implement it explicitly (no blanket impl — stable Rust has no
+/// specialization, and a default blanket body would let an executor claim
+/// skill support it does not have).
+pub trait SkillPreparer {
+    /// Parse a `skill` tool-call input (`{"skill": name, "args": …}`) into a
+    /// [`SkillExecution`]. Errors on unknown input JSON, a missing `skill`
+    /// field, an unregistered skill, or an unreadable skill file.
+    fn prepare_skill(&self, input: &str) -> Result<SkillExecution, ToolError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +500,7 @@ pub struct ConversationRuntime<C, T> {
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
-    T: ToolExecutor,
+    T: ToolExecutor + SkillPreparer,
 {
     /// `policy_engine` accepts anything that converts into `Box<dyn PolicyEngine>` —
     /// a `Box<dyn PolicyEngine>` itself, or the legacy [`crate::permissions::PermissionPolicy`]
@@ -437,6 +559,109 @@ where
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.max_iterations = max_iterations;
         self
+    }
+
+    /// chela#303: execute a skill's bash steps under runtime policy.
+    ///
+    /// Returns `Ok(Some(output))` when the skill HAD bash steps and this
+    /// method ran them; `Ok(None)` to pass the call through to the executor
+    /// (text-only skills — backwards compatibility). Every bash step is
+    /// substituted, policy-checked as a FIRST-CLASS `bash` call, executed via
+    /// the executor's bash tool, and reported to the observer under its own
+    /// line-numbered id. First failure stops the sequence — a half-run skill
+    /// must not continue on stale assumptions (C5).
+    fn run_skill_bash_steps(
+        &mut self,
+        tool_use_id: &str,
+        input: &str,
+    ) -> Result<Option<SkillRunOutcome>, RuntimeError> {
+        let prepared = match self.tool_executor.prepare_skill(input) {
+            Ok(prepared) => prepared,
+            // Parse/lookup failures are data for the model, not a runtime
+            // error: they surface as a normal error tool_result via the
+            // pass-through path below (the executor re-reports the same
+            // error when it tries the same lookup).
+            Err(_) => return Ok(None),
+        };
+        if !prepared.has_bash_steps {
+            return Ok(None);
+        }
+
+        let mut output = String::new();
+        // Review R1 finding: a skill whose steps each pass their own bash
+        // budget can concatenate into a tool_result body no single tool is
+        // allowed to produce. The accumulated body is capped through
+        // chela-context's truncation — the one crate permitted to truncate —
+        // same invariant every other tool result honours.
+        let mut failed = false;
+        for step in &prepared.steps {
+            match step {
+                crate::skill_engine::SkillStep::Bash { code, line } => {
+                    let substituted =
+                        crate::skill_engine::substitute_args(code.as_str(), &prepared.args);
+                    let bash_input = serde_json::json!({
+                        "command": substituted,
+                        "timeout": 30_000,
+                    })
+                    .to_string();
+                    let decision = evaluate_policy(
+                        self.policy_engine.as_ref(),
+                        "bash",
+                        &bash_input,
+                        self.policy_context.as_ref(),
+                    );
+                    match decision {
+                        PolicyDecision::Allow => {
+                            let step_id = format!("{tool_use_id}-skill-bash-{line}");
+                            match self.tool_executor.execute("bash", &bash_input) {
+                                Ok(result) => {
+                                    self.observer.on_tool_result(&step_id, &result, false);
+                                    output.push_str(&result);
+                                    output.push('\n');
+                                }
+                                Err(error) => {
+                                    let message = error.to_string();
+                                    self.observer.on_tool_result(&step_id, &message, true);
+                                    output.push_str(&format!(
+                                        "[ERROR skill step line {line}] {message}\n"
+                                    ));
+                                    // Review R1: a stopped-on-failure run is an
+                                    // ERROR result, exactly like a failing
+                                    // model-typed bash call a few lines above.
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        PolicyDecision::Deny { policy_id, reason } => {
+                            self.observer.on_policy_block(&policy_id, &reason);
+                            output.push_str(&format!(
+                                "[POLICY DENIED skill step line {line}] {reason}\n"
+                            ));
+                            // A denial is data for the model but still an error
+                            // result — same semantics as the Deny branch in
+                            // run_turn's direct dispatch.
+                            failed = true;
+                            break;
+                        }
+                        PolicyDecision::DenyTerminal { policy_id, reason } => {
+                            self.observer.on_policy_block(&policy_id, &reason);
+                            return Err(RuntimeError::policy_blocked(&policy_id, &reason));
+                        }
+                    }
+                }
+                crate::skill_engine::SkillStep::Instruction { text, .. } => {
+                    output.push_str("\n--- skill instructions ---\n");
+                    output.push_str(text.as_str());
+                    output.push('\n');
+                }
+            }
+        }
+        Ok(Some(SkillRunOutcome {
+            output: chela_context::truncate_output(output, chela_context::DEFAULT_MAX_OUTPUT_CHARS)
+                .text,
+            is_error: failed,
+        }))
     }
 
     #[must_use]
@@ -595,8 +820,20 @@ where
 
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         self.turn_number += 1;
+        let user_input = user_input.into();
+        // chela#302: ping routing lives for THIS turn only — cleared first so
+        // an earlier turn's context can never survive into this one, and set
+        // only when this input actually carries a ping prefix. The context is
+        // what `ping_reply` reads its routing from; the model has no argument
+        // that reaches it.
+        self.tool_executor.clear_ping_context();
+        self.api_client.clear_ping_context();
+        if let Some(ping) = parse_ping_prefix(&user_input) {
+            self.tool_executor.set_ping_context(ping.clone());
+            self.api_client.set_ping_context(ping);
+        }
         self.session
-            .push(ConversationMessage::user_text(user_input.into()));
+            .push(ConversationMessage::user_text(user_input));
 
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
@@ -755,14 +992,26 @@ where
                 );
                 let result_message = match decision {
                     PolicyDecision::Allow => {
-                        let (output, is_error) =
-                            match self.tool_executor.execute(&tool_name, &input) {
+                        // chela#303: a skill with bash steps is intercepted so
+                        // the RUNTIME drives each step through the same policy
+                        // + observer path a model-typed bash call takes. A
+                        // text-only skill (or a parse error reported to the
+                        // model) passes through to the executor unchanged.
+                        let handled_as_skill = if tool_name == "skill" {
+                            self.run_skill_bash_steps(&tool_use_id, &input)?
+                        } else {
+                            None
+                        };
+                        let (output, is_error) = match handled_as_skill {
+                            Some(outcome) => (outcome.output, outcome.is_error),
+                            None => match self.tool_executor.execute(&tool_name, &input) {
                                 Ok(output) => (output, false),
                                 // A failing tool is data for the model, not a
                                 // crash: it comes back as an error result and
                                 // the loop continues (AC5).
                                 Err(error) => (error.to_string(), true),
-                            };
+                            },
+                        };
                         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
                     }
                     PolicyDecision::Deny { policy_id, reason } => {
@@ -1027,12 +1276,23 @@ impl ToolExecutor for StaticToolExecutor {
     }
 }
 
+/// chela#303: explicit, not blanket — a stub executor has no skill registry,
+/// and a blanket impl would let every future executor inherit a silently
+/// declining `prepare_skill` that reads as support.
+impl SkillPreparer for StaticToolExecutor {
+    fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+        Err(ToolError::new(
+            "skill execution not supported by this executor".to_string(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
-        ConversationRuntime, RuntimeError, StaticToolExecutor, StreamOutcome, ToolError,
-        ToolExecutor, TurnEnd, TurnObserver, DONE_TOOL,
+        ConversationRuntime, RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor,
+        StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -1653,6 +1913,14 @@ mod tests {
         }
     }
 
+    impl SkillPreparer for RecordingExecutor {
+        fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+            Err(ToolError::new(
+                "skill execution not supported by this executor".to_string(),
+            ))
+        }
+    }
+
     #[test]
     fn occupancy_is_read_once_per_turn_before_the_tool_loop_not_once_per_tool() {
         // Two tool calls in ONE turn. Occupancy is a property of the turn — it comes
@@ -1773,6 +2041,14 @@ mod tests {
 
         fn invalidate_tool_cache(&mut self) {
             self.events.borrow_mut().push("invalidate".to_string());
+        }
+    }
+
+    impl SkillPreparer for CacheEventRecorder {
+        fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+            Err(ToolError::new(
+                "skill execution not supported by this executor".to_string(),
+            ))
         }
     }
 
@@ -2797,5 +3073,423 @@ mod tests {
         );
         assert_eq!(runtime.budget().context_window_size(), 500_000);
         assert_eq!(runtime.session().messages.len(), 0);
+    }
+
+    // ------------------------------------------- chela#302/#303 runtime-side ACs
+
+    mod skill_runtime_tests {
+        use super::super::{
+            parse_ping_prefix, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
+            PingContext, RuntimeError, SkillExecution, SkillPreparer, StreamOutcome, ToolError,
+            ToolExecutor,
+        };
+        use crate::permissions::PermissionPolicy;
+        use crate::skill_engine::{args_map_from, parse_skill, SkillStep};
+        use chela_context::{MessageRole, Session};
+        use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        use std::rc::Rc;
+
+        fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+            StreamOutcome {
+                events,
+                provider_finished: true,
+            }
+        }
+
+        /// API that emits ONE tool call then answers on the second stream.
+        struct OneToolCallApi {
+            tool_name: &'static str,
+            tool_input: String,
+        }
+
+        impl ApiClient for OneToolCallApi {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let is_second = request
+                    .messages
+                    .iter()
+                    .any(|message| message.role == MessageRole::Tool);
+                if is_second {
+                    return Ok(finished(vec![
+                        AssistantEvent::TextDelta("done".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "call-1".to_string(),
+                        name: self.tool_name.to_string(),
+                        input: self.tool_input.clone(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        /// Executor with a canned skill and a log of every bash execution.
+        struct SkillExecutor {
+            log: Rc<RefCell<Vec<String>>>,
+            fail_bash: bool,
+        }
+
+        impl SkillExecutor {
+            fn skill_content(&self) -> &'static str {
+                "Do the thing.\n\n```bash\necho step-one ${TARGET_AGENT}\n```\n\nThen:\n\n```bash\necho step-two\n```\n"
+            }
+
+            fn prepared(&self, args: &str) -> SkillExecution {
+                let steps = parse_skill(self.skill_content());
+                SkillExecution {
+                    has_bash_steps: steps
+                        .iter()
+                        .any(|step| matches!(step, SkillStep::Bash { .. })),
+                    steps,
+                    args: args_map_from(args),
+                    raw_content: format!("ARGUMENTS: {args}\n\n{}", self.skill_content()),
+                }
+            }
+        }
+
+        impl ToolExecutor for SkillExecutor {
+            fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+                self.log.borrow_mut().push(format!("{tool_name}:{input}"));
+                if tool_name == "bash" && self.fail_bash {
+                    return Err(ToolError::new("boom: simulated bash failure".to_string()));
+                }
+                Ok(format!("{tool_name}-ok"))
+            }
+
+            fn set_ping_context(&mut self, ping: PingContext) {
+                self.log
+                    .borrow_mut()
+                    .push(format!("set-ping:{}", ping.caller));
+            }
+
+            fn clear_ping_context(&mut self) {
+                self.log.borrow_mut().push("clear-ping".to_string());
+            }
+        }
+
+        impl SkillPreparer for SkillExecutor {
+            fn prepare_skill(&self, input: &str) -> Result<SkillExecution, ToolError> {
+                let value: serde_json::Value = serde_json::from_str(input)
+                    .map_err(|e| ToolError::new(format!("bad input: {e}")))?;
+                let args = value.get("args").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(self.prepared(args))
+            }
+        }
+
+        fn system_prompt() -> Vec<String> {
+            vec!["system".to_string()]
+        }
+
+        #[test]
+        fn skill_bash_steps_execute_through_the_bash_tool_with_substitution() {
+            // C2 + C3: the runtime drives each bash step through the executor's
+            // bash tool, with ${TARGET_AGENT} substituted from the invocation
+            // args. The substituted command is what arrives at the executor.
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let executor = SkillExecutor {
+                log: log.clone(),
+                fail_bash: false,
+            };
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneToolCallApi {
+                    tool_name: "skill",
+                    tool_input: r#"{"skill":"demo","args":"psak what ships next?"}"#.to_string(),
+                },
+                executor,
+                PermissionPolicy::allow_all(),
+                system_prompt(),
+            );
+
+            let summary = runtime.run_turn("run the demo skill").expect("turn");
+            assert!(
+                !summary.tool_results.is_empty(),
+                "skill call must produce a result"
+            );
+
+            let log = log.borrow();
+            let bash_calls: Vec<&String> = log.iter().filter(|e| e.starts_with("bash:")).collect();
+            assert_eq!(bash_calls.len(), 2, "both bash steps must run: {log:?}");
+            assert!(
+                bash_calls[0].contains("echo step-one 'psak'"),
+                "args must substitute (single-quote escaped) into the bash command: {log:?}"
+            );
+            assert!(
+                bash_calls[1].contains("echo step-two"),
+                "second step must also run: {log:?}"
+            );
+        }
+
+        #[test]
+        fn a_failing_bash_step_stops_the_sequence() {
+            // C5: first bash error halts — the second step must NOT run.
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let executor = SkillExecutor {
+                log: log.clone(),
+                fail_bash: true,
+            };
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneToolCallApi {
+                    tool_name: "skill",
+                    tool_input: r#"{"skill":"demo","args":"psak"}"#.to_string(),
+                },
+                executor,
+                PermissionPolicy::allow_all(),
+                system_prompt(),
+            );
+
+            runtime.run_turn("run the demo skill").expect("turn");
+
+            let log = log.borrow();
+            let bash_calls: Vec<&String> = log.iter().filter(|e| e.starts_with("bash:")).collect();
+            assert_eq!(
+                bash_calls.len(),
+                1,
+                "first failure must stop the run: {log:?}"
+            );
+        }
+
+        /// Deny every bash call that mentions STOP-MARKER, allow the rest.
+        struct DenyMarkerBash;
+
+        impl PolicyEngine for DenyMarkerBash {
+            fn check(
+                &self,
+                tool_name: &str,
+                input: &serde_json::Value,
+                _ctx: Option<&PolicyContext>,
+            ) -> PolicyDecision {
+                if tool_name == "bash"
+                    && input
+                        .get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|c| c.contains("STOP-MARKER"))
+                {
+                    return PolicyDecision::Deny {
+                        policy_id: self.sub_id("skill-step"),
+                        reason: "skill step denied by test policy".to_string(),
+                    };
+                }
+                PolicyDecision::Allow
+            }
+
+            fn policy_id(&self) -> &'static str {
+                "test-deny"
+            }
+        }
+
+        #[test]
+        fn a_policy_denied_bash_step_returns_an_error_result_and_does_not_execute() {
+            // C8: the policy engine sees EVERY skill bash step exactly as it
+            // sees a model-typed bash call. A denial must reach the model as
+            // data ([POLICY DENIED ...] in the tool result), never execute.
+            let log = Rc::new(RefCell::new(Vec::new()));
+
+            // A skill whose FIRST step carries the deny marker.
+            struct DeniedSkillExecutor {
+                log: Rc<RefCell<Vec<String>>>,
+            }
+            impl ToolExecutor for DeniedSkillExecutor {
+                fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+                    self.log.borrow_mut().push(format!("{tool_name}:{input}"));
+                    Ok("must-not-be-reached".to_string())
+                }
+            }
+            impl SkillPreparer for DeniedSkillExecutor {
+                fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                    let content = "```bash\necho STOP-MARKER\n```\n\n```bash\necho after\n```\n";
+                    let steps = parse_skill(content);
+                    Ok(SkillExecution {
+                        has_bash_steps: true,
+                        args: BTreeMap::new(),
+                        steps,
+                        raw_content: content.to_string(),
+                    })
+                }
+            }
+
+            let executor = DeniedSkillExecutor { log: log.clone() };
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneToolCallApi {
+                    tool_name: "skill",
+                    tool_input: r#"{"skill":"denied"}"#.to_string(),
+                },
+                executor,
+                PermissionPolicy::allow_all(),
+                system_prompt(),
+            )
+            .with_policy_engine(Box::new(DenyMarkerBash));
+
+            let summary = runtime.run_turn("run the denied skill").expect("turn");
+
+            // Nothing may have executed: neither the denied step nor the one after it.
+            assert!(
+                log.borrow().is_empty(),
+                "a denied skill step must never reach the executor: {:?}",
+                log.borrow()
+            );
+            let result = summary
+                .tool_results
+                .first()
+                .expect("skill call must produce a tool result");
+            let output = result
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    chela_context::ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
+                    _ => None,
+                })
+                .expect("tool result block with output");
+            assert!(
+                output.contains("[POLICY DENIED"),
+                "the denial must be visible to the model as data: {output}"
+            );
+            // Review R1 (Critical): a denied/failing skill run must carry
+            // is_error=true, exactly like a denied model-typed bash call.
+            match result.blocks.first().expect("result block") {
+                chela_context::ContentBlock::ToolResult { is_error, .. } => {
+                    assert!(
+                        *is_error,
+                        "a policy-denied skill run must be an ERROR result"
+                    );
+                }
+                other => panic!("expected a tool result block, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn text_only_skills_return_raw_content_through_the_executor_path() {
+            // C6 backwards compat: no bash steps → the runtime does NOT
+            // intercept; the executor's own skill handling answers.
+            struct TextSkillExecutor;
+            impl ToolExecutor for TextSkillExecutor {
+                fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+                    assert_eq!(tool_name, "skill", "only the skill call is expected");
+                    assert!(input.contains("text-only"), "input passthrough: {input}");
+                    Ok("RAW-SKILL-CONTENT".to_string())
+                }
+            }
+            impl SkillPreparer for TextSkillExecutor {
+                fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                    let content = "Just prose. No fenced bash.\n";
+                    Ok(SkillExecution {
+                        has_bash_steps: false,
+                        steps: parse_skill(content),
+                        args: BTreeMap::new(),
+                        raw_content: content.to_string(),
+                    })
+                }
+            }
+
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneToolCallApi {
+                    tool_name: "skill",
+                    tool_input: r#"{"skill":"text-only"}"#.to_string(),
+                },
+                TextSkillExecutor,
+                PermissionPolicy::allow_all(),
+                system_prompt(),
+            );
+
+            let summary = runtime.run_turn("run the text skill").expect("turn");
+            let result = summary.tool_results.first().expect("tool result present");
+            match result.blocks.first().expect("result block") {
+                chela_context::ContentBlock::ToolResult {
+                    output, is_error, ..
+                } => {
+                    assert_eq!(output, "RAW-SKILL-CONTENT");
+                    assert!(!is_error);
+                }
+                other => panic!("expected a tool result block, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_ping_prefix_sets_the_context_and_turn_boundaries_clear_it() {
+            // B6 (runtime half): the ping context lives for the ping turn only.
+            // Turn 1 carries a prefix (set); turn 2 does not (cleared, not
+            // carried over).
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let executor = SkillExecutor {
+                log: log.clone(),
+                fail_bash: false,
+            };
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                SimpleAnswerApi,
+                executor,
+                PermissionPolicy::allow_all(),
+                system_prompt(),
+            );
+
+            runtime
+                .run_turn("[Ping from psak | reply:/state/x] hello?")
+                .expect("ping turn");
+            runtime.run_turn("plain follow-up").expect("plain turn");
+
+            let log = log.borrow();
+            assert!(
+                log.iter().any(|e| e == "set-ping:psak"),
+                "the prefix must set the context: {log:?}"
+            );
+            // clear-ping appears at the START of every turn (including the
+            // first) and the second turn must not re-set anything.
+            assert!(
+                log.iter().filter(|e| *e == "clear-ping").count() >= 2,
+                "each turn boundary clears the context: {log:?}"
+            );
+            assert_eq!(
+                log.iter().filter(|e| e.starts_with("set-ping")).count(),
+                1,
+                "only the ping turn sets a context: {log:?}"
+            );
+        }
+
+        struct SimpleAnswerApi;
+        impl ApiClient for SimpleAnswerApi {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        #[test]
+        fn parse_ping_prefix_extracts_routing_and_rejects_incomplete_prefixes() {
+            // The extraction contract the runtime depends on: full routing
+            // from a well-formed prefix; None for anything the reply path
+            // cannot be trusted from.
+            let ping = parse_ping_prefix(
+                "[Ping from psak | tmux:main:0 | reply:/home/me/.task-state/x] hi",
+            )
+            .expect("well-formed prefix parses");
+            // Review R1: the prefix is only recognised at the START. The same
+            // literal appearing mid-text (pasted logs, forwarded content) is
+            // content, never routable ping metadata.
+            assert!(
+                parse_ping_prefix("noise [Ping from psak | reply:/x] hi").is_none(),
+                "a ping literal mid-message must not be routable"
+            );
+            assert_eq!(ping.caller, "psak");
+            assert_eq!(ping.tmux_target.as_deref(), Some("main:0"));
+            assert_eq!(ping.reply_path, "/home/me/.task-state/x");
+
+            assert!(
+                parse_ping_prefix("[Ping from psak] no reply token").is_none(),
+                "a prefix without reply: cannot route a reply"
+            );
+            assert!(
+                parse_ping_prefix("no ping at all").is_none(),
+                "ordinary text is not a ping"
+            );
+        }
     }
 }

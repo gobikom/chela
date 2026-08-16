@@ -18,6 +18,7 @@ pub mod config;
 pub mod conversation;
 pub mod permissions;
 pub mod prompt;
+pub mod skill_engine;
 pub mod skills;
 
 pub use compact::{
@@ -29,10 +30,10 @@ pub use config::{
     ConfigError, EventLogConfig, LoopConfig, OAuthConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
-    done_reported_success, evaluate_policy, ApiClient, ApiRequest, AssistantEvent,
-    BridgeCallResult, BridgeTool, BridgeToolHandler, ConversationRuntime, NoopObserver,
-    RuntimeError, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd,
-    TurnObserver, TurnSummary, DONE_TOOL,
+    done_reported_success, evaluate_policy, parse_ping_prefix, ApiClient, ApiRequest,
+    AssistantEvent, BridgeCallResult, BridgeTool, BridgeToolHandler, ConversationRuntime,
+    NoopObserver, PingContext, RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor,
+    StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{

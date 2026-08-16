@@ -80,7 +80,13 @@ chela-context = 1457
 # 3247 -> 3307 (chela#290): allow_private_fetch config tests (default-off, env
 # override, file parse + non-boolean rejection) + permissions list widened to
 # the eight-tool surface.
-chela-kernel = 3307
+# 3307 -> 3765 (chela#301/#302/#303): skill_engine parser tests (parse order,
+# fence-line anchoring, args convention, substitution), runtime skill tests
+# (bash steps through the executor with substitution, fail-stop, policy-denied
+# step never executes, text-only passthrough, ping-context set/clear at turn
+# boundaries, parse_ping_prefix contract), plus SkillPreparer stubs on the
+# existing test executors.
+chela-kernel = 3813
 chela-policy = 492
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -107,7 +113,13 @@ chela-rpc = 614
 # listener accept would hang; per-hop pin asserted via the join gate instead).
 # (cont.) 3044 -> 3078 (round 3): CGNAT range + boundary tests,
 # skipped-field output test.
-chela-tools = 3078
+# 3078 -> 3399 (chela#301/#302/#303): ping_reply tests (spec registration,
+# reply file + prefix, file-only fallback, unknown-session skip, no-context
+# error writes nothing, deny_unknown_fields on caller/reply_path/tmux_target,
+# executor set/clear) + trusted-path confinement tests in file_ops (trusted
+# root accept, prefix-sharing sibling reject, mkdir -p parents, /etc deny,
+# symlink-leaf swap refuse).
+chela-tools = 3389
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -125,4 +137,7 @@ chela-transport = 1147
 # 1008 -> 1040: truncate_prompt gate/truncation tests + review-fix delivery checks.
 # 1040 -> 1059 (chela#222): login codex CLI parse tests + HOME-hermetic policy
 # auto-detect tests (codex credential path must not leak machine state in).
-chela = 1059
+# 1059 -> 1071 (chela#301/#302/#303): trusted_paths threaded into the existing
+# CLI-parse test initializers (12 call sites) — no new tests, the field's
+# presence is asserted through parsing.
+chela = 1070
