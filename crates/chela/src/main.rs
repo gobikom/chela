@@ -2434,6 +2434,7 @@ mod tests {
 
     #[test]
     fn parses_model_and_cwd() {
+        let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
         let parsed = Cli::parse(&args(&[
             "--prompt",
             "task",

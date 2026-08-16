@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.10.0 (2026-08-16): infra gap fixes merged (PR #304: #301 trusted write-path allowlist, #302 native ping_reply tool, #303 L2 skill execution engine; PR #306: #305 vendor-audit pin skip fix). v1.9.0 (2026-08-15): 3 new tools. v1.8.1: Codex subscription. Next: v2 Smarter Core epic (#283), #285 Task State Machine first (plan R10 APPROVED, AC10 verify-before-done gate)
+**Status:** active — v1.11.0 (2026-08-16): infra gap fixes merged (PR #304: #301 trusted write-path allowlist, #302 native ping_reply tool, #303 L2 skill execution engine; PR #306: #305 vendor-audit pin skip fix). v1.9.0 (2026-08-15): 3 new tools. v1.8.1: Codex subscription. Next: v2 Smarter Core epic (#283), #285 Task State Machine first (plan R10 APPROVED, AC10 verify-before-done gate)
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem

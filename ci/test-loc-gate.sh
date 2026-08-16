@@ -636,7 +636,7 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # 893 -> 1031 (chela#280 logs + truncate tests); 1031 -> 1059 (chela#222 login codex
 # parse + HOME-hermetic policy tests); 1059 -> 1070 (chela#301/#302/#303 trusted_paths
 # in CLI-parse initializers); fixture = 1083 consts + attr + mod + brace = 1086 = baseline + 16.
-if ! grep -q "test LOC +16 vs baseline 1070" <<<"$delta_output"; then
+if ! grep -q "test LOC +15 vs baseline 1071" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -679,8 +679,8 @@ expect_line "chela-providers = 6087 / 6200 (excluded 4534 test LOC)"
 expect_line "chela-rpc = 641 / 1500 (excluded 614 test LOC)"
 expect_line "chela-tools = 5510 / 5700 (excluded 4236 test LOC)"
 expect_line "chela-transport = 1221 / 1750 (excluded 1147 test LOC)"
-expect_line "chela = 2405 / 2460 (excluded 1070 test LOC"
-expect_line "total = 21948 / 25000 (excluded 17363 test LOC)"
+expect_line "chela = 2405 / 2460 (excluded 1071 test LOC"
+expect_line "total = 21948 / 25000 (excluded 17364 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

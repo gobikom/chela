@@ -151,4 +151,4 @@ chela-transport = 1147
 # presence is asserted through parsing.
 # 1070 -> 1070 (chela#309/#310): no new binary-crate tests — agents dir is
 # exercised through chela-tools; the +15 prod LOC above carries no test delta.
-chela = 1070
+chela = 1071
