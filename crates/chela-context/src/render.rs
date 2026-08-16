@@ -296,6 +296,11 @@ impl Default for ToolOutputBudgets {
                 // chela#302: ping_reply returns a tiny status envelope (path +
                 // tmux outcome), not an echoed payload.
                 ("ping_reply", 20_000),
+                // chela#309/#310: agent_send echoes the delivered message
+                // head (10k-char input ceiling) plus delivery status;
+                // agent_list renders the live roster JSON.
+                ("agent_send", 20_000),
+                ("agent_list", 20_000),
                 ("done", NO_TRUNCATION),
             ]
             .into_iter()

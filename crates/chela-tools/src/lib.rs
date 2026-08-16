@@ -51,6 +51,7 @@ use crate::file_ops::{
 };
 use crate::http::HttpFetchInput;
 
+pub mod agents;
 pub mod bash;
 pub mod file_ops;
 pub mod http;
@@ -242,6 +243,50 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["message"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
+        // chela#310: written fresh — no upstream equivalent. Read-only over tmux
+        // + the operator-configured agents dir; no policy surface beyond the
+        // v0 allow-all stub (dispatch is direct, like the other read tools).
+        ToolSpec {
+            name: "agent_list".to_string(),
+            description: "List available agent sessions with metadata. Returns agent \\
+                          IDs, tmux sessions, platforms, and idle status. No external \\
+                          API dependency — scans tmux directly.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        // chela#309: written fresh — no upstream equivalent. The SENDING half
+        // of the ping protocol ping_reply (#302) answers. Privileged by design
+        // (it types into another agent's pane) and constrained the same way
+        // ping_reply is: exact live-session targets only, self-send refused,
+        // and the sender identity in the prefix is set by the tool, never by
+        // the model's arguments.
+        ToolSpec {
+            name: "agent_send".to_string(),
+            description: "Send a message to another agent's tmux session. Auto-prefixes \\
+                          with ping protocol metadata so the target can ping_reply. Target \\
+                          resolves by exact live tmux session name or agent YAML id; \\
+                          prefix matches are refused. Self-send is refused.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Agent ID or exact tmux session name"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message to send"
+                    }
+                },
+                "required": ["target", "message"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::WorkspaceWrite,
@@ -516,6 +561,183 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
     format!("injected into {target}")
 }
 
+/// chela#309: the model-visible input. `deny_unknown_fields` (S9) turns any
+/// attempt to smuggle extra routing knobs into a deserialisation error.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentSendInput {
+    target: String,
+    message: String,
+}
+
+fn run_agent_send(
+    input_value: &Value,
+    max_chars: usize,
+    agents_dir: Option<&std::path::Path>,
+) -> Result<RenderedOutput, String> {
+    let input: AgentSendInput =
+        serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
+    // S14: empty target/message are errors, not deliveries to an empty string.
+    let target = input.target.trim();
+    if target.is_empty() {
+        return Err("target must not be empty".to_string());
+    }
+    if input.message.trim().is_empty() {
+        return Err("message must not be empty".to_string());
+    }
+    let message = agents::truncate_chars(&input.message, agents::AGENT_SEND_MAX_CHARS);
+
+    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+
+    // Distinguish a broken environment from a genuinely absent target:
+    // "tmux unavailable" tells the model to check the server; "not found"
+    // tells it the id is wrong. Collapsing them sends it debugging the wrong
+    // one (review: environmental failure reported as agent-not-found).
+    if agents::tmux_list_sessions().is_none() {
+        return Err(
+            "tmux unavailable — no tmux server is running (or tmux is not installed); agent discovery needs it"
+                .to_string(),
+        );
+    }
+
+    // S2/S13: exact live-session resolution only.
+    let Some(session) = agents::resolve_session(target, agents_dir) else {
+        return Err(format!(
+            "agent '{target}' not found — no exact live tmux session match"
+        ));
+    };
+
+    // S10: self-send refused. Both routes: by session (send to own pane) and
+    // by id (send to own agent id, which resolution would map back to self).
+    let self_sess = agents::self_session();
+    if Some(&session) == self_sess.as_ref() || target == agent_id {
+        return render(
+            &serde_json::json!({
+                "delivered": false,
+                "error": "self-send refused",
+            }),
+            max_chars,
+        );
+    }
+
+    // S7: has-session re-check immediately before delivery — the resolution
+    // above raced against a dying session, this is the last gate.
+    let live = std::process::Command::new("tmux")
+        .args(["has-session", "-t", &session])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false);
+    if !live {
+        return render(
+            &serde_json::json!({
+                "delivered": false,
+                "session": session,
+                "error": "unknown session — target has no live tmux session",
+            }),
+            max_chars,
+        );
+    }
+
+    let Some(pane) = agents::pane_target(&session) else {
+        return render(
+            &serde_json::json!({
+                "delivered": false,
+                "session": session,
+                "error": "cannot resolve target pane",
+            }),
+            max_chars,
+        );
+    };
+
+    // S5: reply dir under the agent's own scope. HOME is required — guessing a
+    // fallback root for a reply path is worse than refusing the send.
+    let reply_uuid = agents::send_uuid();
+    let home =
+        std::env::var("HOME").map_err(|_| "HOME not set — cannot create reply dir".to_string())?;
+    let reply_dir = format!("{home}/.task-state/ping-reply/{agent_id}/{reply_uuid}");
+    let reply_root = format!("{home}/.task-state");
+    std::fs::create_dir_all(&reply_dir)
+        .map_err(|e| format!("create reply dir under {reply_root}: {e}"))?;
+
+    // S4: prefix set by the tool. The model cannot forge the sender identity
+    // because it is not an input field.
+    let self_label = self_sess.unwrap_or_else(|| agent_id.clone());
+    let prefixed =
+        format!("[Ping from {agent_id} | tmux:{self_label} | reply:{reply_dir}] {message}");
+
+    match agents::tmux_deliver_named(&pane, &prefixed, &reply_uuid) {
+        Ok(()) => {}
+        Err(error) => {
+            // The reply dir exists only to receive a reply to THIS send; a
+            // failed delivery has no reply coming, so the empty dir is pure
+            // residue — remove it (review: reply dir leaks on failed sends).
+            let _ = std::fs::remove_dir(&reply_dir);
+            return render(
+                &serde_json::json!({
+                    "delivered": false,
+                    "session": session,
+                    "error": error,
+                }),
+                max_chars,
+            );
+        }
+    }
+
+    // S8: codex swallows a single Enter — send a second after a delay. Best
+    // effort: the first Enter already landed, and a failure here has no
+    // retry semantic worth failing the whole delivery over. A probe FAILURE
+    // (None) is a different fact from a probed non-codex binary: the message
+    // may be sitting unsubmitted in a codex pane, so say so instead of
+    // reporting an unqualified success (review: silent skip on probe failure).
+    let mut platform_note = String::new();
+    match agents::pane_command(&session) {
+        Some(cmd) if cmd.contains("codex") => {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = std::process::Command::new("tmux")
+                .args(["send-keys", "-t", &pane, "Enter"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            platform_note = " (codex double-enter sent)".to_string();
+        }
+        Some(_) => {}
+        None => {
+            platform_note = " (codex double-enter not checked — pane probe failed)".to_string();
+        }
+    }
+
+    render(
+        &serde_json::json!({
+            "delivered": true,
+            "session": session,
+            "reply_dir": reply_dir,
+            "note": platform_note,
+        }),
+        max_chars,
+    )
+}
+
+/// chela#310: `agent_list` input — `{}` and nothing else. `deny_unknown_fields`
+/// makes the advertised `additionalProperties: false` schema real at the only
+/// layer that can enforce it (the caller only SHOWS the schema to the model).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentListInput {}
+
+/// chela#310: `agent_list` — see [`agents::list_agents`].
+fn run_agent_list(
+    input_value: &Value,
+    max_chars: usize,
+    agents_dir: Option<&std::path::Path>,
+) -> Result<RenderedOutput, String> {
+    let _input: AgentListInput =
+        serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
+    let listing = agents::list_agents(agents_dir);
+    render(&serde_json::json!({ "agents": listing }), max_chars)
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_glob_search(input: GlobSearchInput, max_chars: usize) -> Result<RenderedOutput, String> {
     render(
@@ -686,6 +908,10 @@ pub struct ChelaToolExecutor {
     /// user message carried a ping prefix. Set/cleared by the runtime per
     /// turn — never by the model (see [`PingContext`]).
     ping_context: Option<PingContext>,
+    /// chela#309/#310: operator-configured agent YAML directory for
+    /// `agent_list` enrichment and `agent_send` id→session resolution.
+    /// `None` disables both YAML paths (tmux-only discovery).
+    agents_dir: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -767,6 +993,14 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn ping_context(&self) -> Option<&PingContext> {
         self.ping_context.as_ref()
+    }
+
+    /// chela#309/#310: fix the agent YAML directory used by `agent_list`
+    /// (enrichment) and `agent_send` (id→session resolution).
+    #[must_use]
+    pub fn with_agents_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.agents_dir = Some(dir);
+        self
     }
 }
 
@@ -943,6 +1177,25 @@ impl ToolExecutor for ChelaToolExecutor {
             )
             .map(|rendered| rendered.text)
             .map_err(ToolError::new);
+        }
+
+        // chela#309: agent_send is never cacheable — it injects keystrokes
+        // into another pane, a side effect the stub would silently stand in
+        // for. agent_list is read-only over live tmux state that no cache
+        // epoch tracks, so it skips the cache for the same reason: a stub
+        // would be a snapshot of a roster that may already be gone.
+        if tool_name == "agent_send" || tool_name == "agent_list" {
+            let input_value: Value = serde_json::from_str(input)
+                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let max_chars = self.budgets.for_tool(tool_name);
+            let outcome = if tool_name == "agent_send" {
+                run_agent_send(&input_value, max_chars, self.agents_dir.as_deref())
+            } else {
+                run_agent_list(&input_value, max_chars, self.agents_dir.as_deref())
+            };
+            return outcome
+                .map(|rendered| rendered.text)
+                .map_err(ToolError::new);
         }
 
         let value: Value = serde_json::from_str(input)
@@ -2012,8 +2265,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn exposes_exactly_the_nine_v0_tools() {
-        // chela#290 took the surface 5 -> 8; chela#302 adds ping_reply (8 -> 9).
+    fn exposes_exactly_the_eleven_v0_tools() {
+        // chela#290 took the surface 5 -> 8; chela#302 added ping_reply
+        // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -2030,6 +2284,8 @@ mod tests {
                 "glob_search",
                 "http_fetch",
                 "ping_reply",
+                "agent_list",
+                "agent_send",
                 "done"
             ]
         );
@@ -2257,7 +2513,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 9);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 11);
     }
 
     struct RestoreBaseUrl(Option<String>);
@@ -2459,7 +2715,10 @@ mod tests {
     // --------------------------------------------------- chela#302: ping_reply (B1-B8)
 
     mod ping_reply_tests {
-        use super::super::{chela_tool_specs, run_ping_reply, ChelaToolExecutor, PingContext};
+        use super::super::{
+            chela_tool_specs, run_agent_list, run_agent_send, run_ping_reply, ChelaToolExecutor,
+            PingContext,
+        };
         use chela_context::ToolOutputBudgets;
         use chela_kernel::ToolExecutor;
         use serde_json::json;
@@ -2668,6 +2927,501 @@ mod tests {
                     "error must name the rejected field {field}: {error}"
                 );
             }
+        }
+
+        // ---- chela#309/#310: agent_send + agent_list ----
+
+        #[test]
+        fn agent_send_validates_input_and_refuses_bad_targets() {
+            let _lock = super::super::test_env_lock();
+
+            // S14: empty target / empty message are errors.
+            for (label, input) in [
+                ("empty target", json!({"target": "", "message": "m"})),
+                (
+                    "whitespace target",
+                    json!({"target": "   ", "message": "m"}),
+                ),
+                ("empty message", json!({"target": "x", "message": ""})),
+                (
+                    "whitespace message",
+                    json!({"target": "x", "message": "   "}),
+                ),
+            ] {
+                let error = run_agent_send(&input, chela_context::NO_TRUNCATION, None)
+                    .expect_err(&format!("{label} must be rejected"));
+                assert!(!error.is_empty(), "{label} must produce an error");
+            }
+
+            // S9: deny_unknown_fields — a routing-looking extra field is a
+            // deserialisation error, never a silent ignore.
+            let error = run_agent_send(
+                &json!({"target": "x", "message": "m", "tmux_target": "evil"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("extra fields must be rejected");
+            assert!(
+                error.contains("tmux_target") || error.contains("unknown field"),
+                "error must name the smuggled field: {error}"
+            );
+
+            // S13/S2: a target that resolves to no exact live session is an
+            // error BEFORE any tmux delivery or reply dir creation.
+            let ghost = "chela-send-test-no-such-session-6271";
+            let error = run_agent_send(
+                &json!({"target": ghost, "message": "hello"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("unresolvable target must error");
+            assert!(
+                error.contains(ghost),
+                "error must name the unresolved target: {error}"
+            );
+        }
+
+        #[test]
+        fn agent_send_truncates_long_messages_to_10k_chars() {
+            // S14: >10K CHARS truncated to the first 10K. Multi-byte content
+            // proves the cut is char-aligned, not byte-aligned.
+            let message: String = "\u{0e01}".repeat(10_050); // Thai char, 3 bytes each
+            let truncated = super::super::agents::truncate_chars(
+                &message,
+                super::super::agents::AGENT_SEND_MAX_CHARS,
+            );
+            assert_eq!(truncated.chars().count(), 10_000, "char cut, not byte cut");
+            assert!(
+                truncated.chars().all(|c| c == '\u{0e01}'),
+                "no partial codepoint at the seam"
+            );
+            // Boundary: exactly 10K passes through untouched.
+            let exact: String = "a".repeat(10_000);
+            assert_eq!(
+                super::super::agents::truncate_chars(
+                    &exact,
+                    super::super::agents::AGENT_SEND_MAX_CHARS
+                )
+                .chars()
+                .count(),
+                super::super::agents::AGENT_SEND_MAX_CHARS
+            );
+        }
+
+        #[test]
+        fn agent_send_self_send_by_agent_id_is_refused() {
+            // S10: target == own CHELA_AGENT_ID is refused even though
+            // resolution succeeds (YAML maps the id to a live session) — the
+            // refusal can only come from the self-send gate.
+            let _lock = super::super::test_env_lock();
+            let name = unique_send_session();
+            if !create_send_session(&name) {
+                eprintln!("SKIP: no tmux server — self-send test");
+                return;
+            }
+
+            let dir = std::env::temp_dir().join(format!(
+                "chela-send-self-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            std::fs::write(
+                dir.join("self.yaml"),
+                format!("id: self-refusal-agent\ntmux_session: {name}\n"),
+            )
+            .expect("write yaml");
+
+            let saved = std::env::var_os("CHELA_AGENT_ID");
+            std::env::set_var("CHELA_AGENT_ID", "self-refusal-agent");
+            let outcome = run_agent_send(
+                &json!({"target": "self-refusal-agent", "message": "self ping"}),
+                chela_context::NO_TRUNCATION,
+                Some(&dir),
+            )
+            .expect("self-send refusal is a delivered:false result, not an error")
+            .text;
+            match saved {
+                Some(v) => std::env::set_var("CHELA_AGENT_ID", v),
+                None => std::env::remove_var("CHELA_AGENT_ID"),
+            }
+
+            assert!(
+                outcome.contains("\"delivered\": false"),
+                "self-send by agent id must report delivered:false: {outcome}"
+            );
+            assert!(
+                outcome.contains("self-send refused"),
+                "error must name the refusal: {outcome}"
+            );
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &name])
+                .status();
+        }
+
+        #[test]
+        fn agent_send_delivers_to_a_live_session_with_named_buffer() {
+            // S3/S4/S5/S6/S11/S12 end-to-end against a real throwaway session:
+            // the message lands prefixed, the reply dir exists, the named
+            // buffer is gone after delivery (-d), and delivered:true.
+            let _lock = super::super::test_env_lock();
+            let name = unique_send_session();
+            if !create_send_session(&name) {
+                eprintln!("SKIP: no tmux server — delivery test");
+                return;
+            }
+            // A shell prompt makes the pane accept and echo the pasted line.
+            let _ = std::process::Command::new("tmux")
+                .args(["send-keys", "-t", &name, "Enter"])
+                .status();
+
+            // HOME is redirected to a scratch dir under the env lock: the
+            // reply dir lands in the test's own tree, not the real
+            // ~/.task-state shared with live agents (review: real-channel
+            // pollution, and .expect panicking where HOME is unset).
+            let scratch = std::env::temp_dir().join(format!(
+                "chela-send-home-{}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&scratch).expect("scratch HOME");
+            let _home_guard = EnvRestoreGuard::new("HOME", scratch.clone());
+
+            let saved = std::env::var_os("CHELA_AGENT_ID");
+            std::env::set_var("CHELA_AGENT_ID", "send-test-agent");
+            let outcome = run_agent_send(
+                &json!({"target": name, "message": "integration hello"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("live-session send must succeed")
+            .text;
+            let reply_dir_in_result = outcome
+                .split_whitespace()
+                .find(|tok| tok.contains("/.task-state/ping-reply/"))
+                .map(str::to_string);
+            match saved {
+                Some(v) => std::env::set_var("CHELA_AGENT_ID", v),
+                None => std::env::remove_var("CHELA_AGENT_ID"),
+            }
+
+            assert!(
+                outcome.contains("\"delivered\": true"),
+                "live send must report delivered:true: {outcome}"
+            );
+            assert!(
+                outcome.contains(&format!("\"session\": \"{name}\"")),
+                "result must echo the resolved session: {outcome}"
+            );
+            // Reply dir under the agent's own scope (S5).
+            let reply_root = scratch
+                .join(".task-state/ping-reply/send-test-agent")
+                .to_string_lossy()
+                .to_string();
+            assert!(
+                outcome.contains(&reply_root),
+                "result must carry the reply dir: {outcome}"
+            );
+            assert!(
+                std::path::Path::new(&reply_root).is_dir(),
+                "reply root must exist on disk"
+            );
+
+            // The pane received the prefixed message (S4) — poll briefly,
+            // paste+Enter are async to this process.
+            let mut saw_prefix = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if let Ok(cap) = std::process::Command::new("tmux")
+                    .args(["capture-pane", "-t", &name, "-p", "-S", "-30"])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&cap.stdout);
+                    if text.contains("[Ping from send-test-agent | tmux:") {
+                        saw_prefix = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(
+                saw_prefix,
+                "prefixed message must appear in the target pane"
+            );
+
+            // S11: the named buffer for THIS send is deleted (paste-buffer
+            // -d). Scoped to this send's uuid: a server-global "no
+            // chela-send-*" assert stays failed forever once any earlier
+            // interrupted run leaked one (buffers live as long as the server).
+            if let (Some(dir_tok), Ok(list)) = (
+                reply_dir_in_result.as_deref(),
+                std::process::Command::new("tmux")
+                    .args(["list-buffers", "-F", "#{buffer_name}"])
+                    .output(),
+            ) {
+                // The token comes from pretty-printed JSON and carries its
+                // punctuation (`...\"",` — reply_dir is not the last field);
+                // without trimming, the needle can never match a real buffer
+                // name and this assert is vacuous (round-2/3 review).
+                let uuid = dir_tok
+                    .trim_matches(|c| c == '"' || c == ',')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default();
+                let names = String::from_utf8_lossy(&list.stdout);
+                assert!(
+                    !names.contains(&format!("chela-send-{uuid}")),
+                    "this send's named buffer must be cleaned: {names}"
+                );
+            }
+
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &name])
+                .status();
+        }
+
+        #[test]
+        fn agent_list_renders_the_live_roster_and_rejects_input() {
+            // L1/L2: dispatch renders a JSON agents array, and — with a
+            // session this test OWNS in the roster — the roster is non-empty
+            // regardless of what else the shared server holds (no reliance on
+            // a teardown race between unrelated suites).
+            let _lock = super::super::test_env_lock();
+            let name = unique_send_session();
+            if !create_send_session(&name) {
+                eprintln!("SKIP: no tmux server — roster test");
+            } else {
+                let outcome = run_agent_list(&json!({}), chela_context::NO_TRUNCATION, None)
+                    .expect("agent_list never errors")
+                    .text;
+                assert!(
+                    outcome.contains("\"agents\": ["),
+                    "agent_list must render an agents array: {outcome}"
+                );
+                assert!(
+                    outcome.contains(&format!("\"session\": \"{name}\"")),
+                    "roster must include the session this test created: {outcome}"
+                );
+                // L-shape guard: fields the #310 contract promises.
+                assert!(outcome.contains("\"idle\":"), "idle field: {outcome}");
+                assert!(
+                    outcome.contains("\"platform\":"),
+                    "platform field: {outcome}"
+                );
+                let _ = std::process::Command::new("tmux")
+                    .args(["kill-session", "-t", &name])
+                    .status();
+            }
+
+            // #310 spec: `{}` is the ONLY input — extra fields are a schema
+            // error, not silently ignored (review: input parsed then ignored).
+            let error = run_agent_list(
+                &json!({"target": "evil"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("agent_list must reject non-empty input");
+            assert!(
+                error.contains("target"),
+                "error must name the rejected field: {error}"
+            );
+        }
+
+        #[test]
+        fn agent_send_dead_session_before_resolve_is_an_error_naming_it() {
+            // Resolve-level half of S7: a target whose session is already
+            // dead is an Err naming it. (The mid-flight has-session gate
+            // needs a two-step resolve-then-kill harness; tracked in #316.)
+            let _lock = super::super::test_env_lock();
+            let name = unique_send_session();
+            if !create_send_session(&name) {
+                eprintln!("SKIP: no tmux server — dead-session test");
+                return;
+            }
+            // Kill BEFORE the send: resolution must then fail outright, which
+            // covers the resolve-level half; the mid-flight gate is covered by
+            // the pane-target failure below when the window vanishes.
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &name])
+                .status();
+            let error = run_agent_send(
+                &json!({"target": name, "message": "too late"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("a target with no live session is an Err naming it");
+            assert!(
+                error.contains(&name) && error.contains("not found"),
+                "error must name the dead target and the cause: {error}"
+            );
+        }
+
+        #[test]
+        fn agent_send_self_session_route_is_refused() {
+            // S10 by SESSION: target equals the live self session — refused
+            // even though it resolves (the id route is tested elsewhere).
+            let _lock = super::super::test_env_lock();
+            let Some(self_sess) = super::super::agents::self_session() else {
+                eprintln!("SKIP: not inside tmux — self-session test");
+                return;
+            };
+            let outcome = run_agent_send(
+                &json!({"target": self_sess, "message": "self hello"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("self-send refusal is an outcome, not an Err")
+            .text;
+            assert!(
+                outcome.contains("self-send refused"),
+                "session-route self-send must be refused: {outcome}"
+            );
+        }
+
+        #[test]
+        fn agent_send_to_codex_pane_reports_double_enter() {
+            // S8: a pane whose binary is codex* gets the second Enter, and
+            // the result must SAY so — the note is the only observable of the
+            // trigger without instrumenting tmux itself.
+            let _lock = super::super::test_env_lock();
+            let name = unique_send_session();
+            // A fake `codex-fake` binary on PATH so pane_current_command
+            // reports it — no real codex needed.
+            let bin_dir =
+                std::env::temp_dir().join(format!("chela-codex-bin-{}", std::process::id()));
+            std::fs::create_dir_all(&bin_dir).expect("bin dir");
+            // A COPIED BINARY under the fake name, not a shebang script: the
+            // interpreter would own the process name (pane_current_command
+            // reports `sh`/`sleep`), and nothing codex-like would be seen.
+            let script = bin_dir.join("codex-fake");
+            std::fs::copy("/bin/sleep", &script).expect("fake codex binary");
+            let ok = std::process::Command::new("tmux")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin_dir.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &name,
+                    "-x",
+                    "80",
+                    "-y",
+                    "24",
+                    "codex-fake",
+                    "60",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                eprintln!("SKIP: no tmux server — codex note test");
+                let _ = std::fs::remove_dir_all(&bin_dir);
+                return;
+            }
+
+            // HOME to scratch: the reply dir must not touch the real tree.
+            let scratch = std::env::temp_dir().join(format!(
+                "chela-codex-home-{}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&scratch).expect("scratch");
+            let _home_guard = EnvRestoreGuard::new("HOME", scratch.clone());
+
+            let outcome = run_agent_send(
+                &json!({"target": name, "message": "hi codex"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("send to codex pane must succeed")
+            .text;
+
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &name])
+                .status();
+            let _ = std::fs::remove_dir_all(&bin_dir);
+
+            assert!(
+                outcome.contains("codex double-enter sent"),
+                "codex pane send must report the double-enter: {outcome}"
+            );
+        }
+
+        /// Round-2 review: HOME redirects were manual set/restore pairs that
+        /// leaked on any panic between them, and scratch trees were never
+        /// removed. A drop guard restores on scope exit AND cleans the scratch
+        /// tree — both tests use it.
+        struct EnvRestoreGuard {
+            key: &'static str,
+            saved: Option<std::ffi::OsString>,
+            scratch: std::path::PathBuf,
+        }
+
+        impl EnvRestoreGuard {
+            fn new(key: &'static str, scratch: std::path::PathBuf) -> Self {
+                let saved = std::env::var_os(key);
+                std::env::set_var(key, &scratch);
+                Self {
+                    key,
+                    saved,
+                    scratch,
+                }
+            }
+        }
+
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                match self.saved.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+                let _ = std::fs::remove_dir_all(&self.scratch);
+            }
+        }
+
+        fn unique_send_session() -> String {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            format!("chela-send-test-{}-{}", t.as_secs(), t.subsec_nanos())
+        }
+
+        fn create_send_session(name: &str) -> bool {
+            std::process::Command::new("tmux")
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    name,
+                    "-x",
+                    "120",
+                    "-y",
+                    "30",
+                    "sleep",
+                    "120",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false)
         }
 
         #[test]

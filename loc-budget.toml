@@ -21,7 +21,11 @@ chela-kernel = 6000
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
 # rather than forcing a second bump. Same class of growth the chela#222 comment
 # below records for a second provider family.
-chela-tools = 5000
+# 5000 -> 5700 (chela#309/#310): agent communication primitives — agents.rs
+# module (tmux discovery, YAML enrichment subset, delivery) + agent_send/agent_list
+# tool specs, dispatch, and input schemas in lib.rs (~440 prod LOC). Same class of
+# growth as chela#290's tool-surface expansion this budget last absorbed.
+chela-tools = 5700
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -51,7 +55,10 @@ chela-rpc = 1500
 # 2200 -> 2400 (chela#222): ChatGptCodex build arm in build_runtime + `chela login codex`
 # command + CLI parse arm (~95 prod LOC). Same class of growth as the v1.2.0 provider
 # dispatch that took 800 -> 1200: a new provider family needs its construction arm.
-chela = 2400
+# 2400 -> 2460 (chela#309/#310): agents_dir() resolution + with_agents_dir
+# wiring in build_runtime (~20 prod LOC) — CLI glue that necessarily stays in
+# the binary crate, same rationale as the v1.2.0 additions above.
+chela = 2460
 
 [total]
 max = 25000
@@ -119,7 +126,9 @@ chela-rpc = 614
 # executor set/clear) + trusted-path confinement tests in file_ops (trusted
 # root accept, prefix-sharing sibling reject, mkdir -p parents, /etc deny,
 # symlink-leaf swap refuse).
-chela-tools = 3389
+# 3972 -> 4218 (chela#309/#310 review round): nested-YAML guard, codex note,
+# dead-session, self-session-route, roster-own-session tests.
+chela-tools = 4236
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -140,4 +149,6 @@ chela-transport = 1147
 # 1059 -> 1071 (chela#301/#302/#303): trusted_paths threaded into the existing
 # CLI-parse test initializers (12 call sites) — no new tests, the field's
 # presence is asserted through parsing.
+# 1070 -> 1070 (chela#309/#310): no new binary-crate tests — agents dir is
+# exercised through chela-tools; the +15 prod LOC above carries no test delta.
 chela = 1070

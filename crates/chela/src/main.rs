@@ -75,6 +75,20 @@ EXIT CODES:
     10  internal error
 ";
 
+/// chela#309/#310: resolve the agent YAML directory. `CHELA_AGENTS_DIR`
+/// overrides the default `~/repos/agents/soul-orchestra/agents`; an empty or
+/// unset value falls back to the default, and a missing directory is not an
+/// error — discovery degrades to tmux-only (see `agents::list_agents`).
+fn agents_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("CHELA_AGENTS_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(format!("{home}/repos/agents/soul-orchestra/agents"))
+}
+
 fn main() -> ProcessExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -1134,6 +1148,11 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     } else {
         executor
     };
+    // chela#309/#310: agent YAML directory for agent_list enrichment and
+    // agent_send id→session resolution. CHELA_AGENTS_DIR overrides the
+    // soul-orchestra default. A MISSING dir is the safe degradation, not an
+    // error — load_agent_yamls returns empty and discovery stays tmux-only.
+    let executor = executor.with_agents_dir(agents_dir());
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
     if let Some(spec) = skill_spec {

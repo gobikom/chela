@@ -177,6 +177,7 @@ traceability.
 | crates/chela-rpc/src/registry.rs | Multi-server MCP registry — manages multiple MCP server connections, aggregates tool lists (v1.2, #207). No claw-code counterpart |
 | crates/chela-kernel/src/skills.rs | Skill/slash-command discovery — walks `.claude/commands/` and `.claude/skills/` to find skill definitions, parses YAML frontmatter for descriptions (#187). No claw-code counterpart |
 | crates/chela-kernel/src/skill_engine.rs | L2 skill execution engine — parses skill markdown into bash steps + instruction steps, argument substitution. Runtime drives execution with policy (#303). No claw-code counterpart |
+| crates/chela-tools/src/agents.rs | Agent discovery via tmux — list sessions, resolve names, enrich with agent YAML, agent_send + agent_status (#309, #310). No claw-code counterpart |
 | crates/chela-tools/src/http.rs | `http_fetch` — SSRF-gated minimal HTTP GET (chela#290): scheme + private-range egress policy via `Url::host()`, per-hop redirect re-validation, streaming byte-capped read, operator-only `allow_private` config. The vendored WebFetch is a different tool (prompt-answering over a page) and was not copied |
 
 ## Rules
