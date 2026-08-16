@@ -390,6 +390,7 @@ ok "notice: both pins present, claw-code recorded as MIT only"
 # "does this commit exist?"
 pin_checked=0
 pin_resolved=0
+pin_skipped=0
 while IFS='|' read -r _ name repo sha _ _; do
   name=$(echo "$name" | xargs)
   sha=$(echo "$sha" | sed 's/`//g' | xargs)
@@ -400,6 +401,7 @@ while IFS='|' read -r _ name repo sha _ _; do
   pin_checked=$((pin_checked + 1))
   if [ ! -d "$local_repo/.git" ]; then
     echo "VENDOR-AUDIT note:  pin check skipped for $name — $local_repo not present"
+    pin_skipped=$((pin_skipped + 1))
   elif git -C "$local_repo" cat-file -e "${sha}^{commit}" 2>/dev/null; then
     pin_resolved=$((pin_resolved + 1))
   else
@@ -407,10 +409,17 @@ while IFS='|' read -r _ name repo sha _ _; do
   fi
 done < <(awk '/^\| *[a-z]/ && /`[0-9a-f]{40}`/ && /local:/' "$MANIFEST")
 if [ "$pin_checked" -gt 0 ]; then
-  if [ "$pin_resolved" -eq "$pin_checked" ]; then
-    ok "pins:   $pin_resolved/$pin_checked MANIFEST pins resolve at their declared repos"
+  pin_present=$((pin_checked - pin_skipped))
+  if [ "$pin_present" -eq 0 ]; then
+    ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha still enforced)"
+  elif [ "$pin_resolved" -eq "$pin_present" ]; then
+    if [ "$pin_skipped" -gt 0 ]; then
+      ok "pins:   $pin_resolved/$pin_present present MANIFEST pins resolve ($pin_skipped skipped — repo not present)"
+    else
+      ok "pins:   $pin_resolved/$pin_checked MANIFEST pins resolve at their declared repos"
+    fi
   elif [ "$pin_resolved" -gt 0 ]; then
-    ok "pins:   $pin_resolved/$pin_checked MANIFEST pins resolved (see notes/failures above)"
+    ok "pins:   $pin_resolved/$pin_present present MANIFEST pins resolved (see notes/failures above)"
   fi
 fi
 
