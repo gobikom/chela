@@ -462,6 +462,29 @@ pub struct TurnSummary {
     pub ended: TurnEnd,
 }
 
+/// Known fields for report_phase input validation. Fields outside this
+/// set are rejected to match the tool schema's `additionalProperties: false`.
+const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label"];
+
+/// Map a skill tool invocation to a canonical phase name (chela#311).
+/// Returns `None` for unknown skills — only PRP workflow skills auto-phase.
+fn skill_to_phase(input: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(input).ok()?;
+    let name = value.get("skill").and_then(|v| v.as_str())?;
+    let phase = match name {
+        "prp-core:prp-plan" | "prp-plan" => "planning",
+        "prp-core:prp-implement" | "prp-implement" => "implementing",
+        "prp-core:prp-review" | "prp-review" => "reviewing",
+        "prp-core:prp-review-agents" | "prp-review-agents" => "reviewing",
+        "prp-core:prp-review-fix" | "prp-review-fix" => "fixing",
+        "prp-core:prp-commit" | "prp-commit" => "committing",
+        "prp-core:prp-pr" | "prp-pr" => "creating-pr",
+        "prp-core:prp-run-all" | "prp-run-all" => "running-all",
+        _ => return None,
+    };
+    Some(phase.to_string())
+}
+
 /// Notified as a turn progresses, so a caller can stream events at the moment they happen
 /// rather than reconstructing them from [`TurnSummary`] afterwards.
 ///
@@ -482,6 +505,15 @@ pub trait TurnObserver {
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
     fn on_context_usage(&mut self, _pct: u8) {}
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
+    fn on_phase_change(
+        &mut self,
+        _from: Option<&str>,
+        _to: &str,
+        _step: Option<u32>,
+        _total: Option<u32>,
+        _label: Option<&str>,
+    ) {
+    }
 }
 
 /// Observer that discards everything, for callers that do not stream.
@@ -573,6 +605,44 @@ where
     ///
     /// Returns `Ok(Some(output))` when the skill HAD bash steps and this
     /// method ran them; `Ok(None)` to pass the call through to the executor
+    /// Intercept `report_phase` tool calls (chela#311). Parses the phase info
+    /// from the input JSON and emits a PhaseChange event via the observer.
+    fn handle_report_phase(&mut self, input: &str) -> (String, bool) {
+        let value: serde_json::Value = match serde_json::from_str(input) {
+            Ok(v) => v,
+            Err(e) => return (format!("invalid report_phase input: {e}"), true),
+        };
+        let obj = match value.as_object() {
+            Some(o) => o,
+            None => return ("report_phase input must be an object".into(), true),
+        };
+        for key in obj.keys() {
+            if !REPORT_PHASE_KNOWN_FIELDS.contains(&key.as_str()) {
+                return (format!("unknown field in report_phase: \"{key}\""), true);
+            }
+        }
+        let phase = match obj.get("phase").and_then(|v| v.as_str()) {
+            Some(p) => p,
+            None => return ("report_phase requires a \"phase\" field".into(), true),
+        };
+        let step = obj
+            .get("step")
+            .and_then(|v| v.as_u64())
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+        let total = obj
+            .get("total")
+            .and_then(|v| v.as_u64())
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+        let label = obj.get("label").and_then(|v| v.as_str());
+        self.observer
+            .on_phase_change(None, phase, step, total, label);
+        let msg = match (step, total) {
+            (Some(s), Some(t)) => format!("Phase: {phase} ({s}/{t})"),
+            _ => format!("Phase: {phase}"),
+        };
+        (msg, false)
+    }
+
     /// (text-only skills — backwards compatibility). Every bash step is
     /// substituted, policy-checked as a FIRST-CLASS `bash` call, executed via
     /// the executor's bash tool, and reported to the observer under its own
@@ -1000,27 +1070,50 @@ where
                 );
                 let result_message = match decision {
                     PolicyDecision::Allow => {
-                        // chela#303: a skill with bash steps is intercepted so
-                        // the RUNTIME drives each step through the same policy
-                        // + observer path a model-typed bash call takes. A
-                        // text-only skill (or a parse error reported to the
-                        // model) passes through to the executor unchanged.
-                        let handled_as_skill = if tool_name == "skill" {
-                            self.run_skill_bash_steps(&tool_use_id, &input)?
+                        // chela#311: report_phase is intercepted here (not the
+                        // executor) because it needs the observer to emit
+                        // PhaseChange events. Same pattern as skill interception.
+                        if tool_name == "report_phase" {
+                            let (output, is_error) = self.handle_report_phase(&input);
+                            ConversationMessage::tool_result(
+                                tool_use_id,
+                                tool_name,
+                                output,
+                                is_error,
+                            )
                         } else {
-                            None
-                        };
-                        let (output, is_error) = match handled_as_skill {
-                            Some(outcome) => (outcome.output, outcome.is_error),
-                            None => match self.tool_executor.execute(&tool_name, &input) {
-                                Ok(output) => (output, false),
-                                // A failing tool is data for the model, not a
-                                // crash: it comes back as an error result and
-                                // the loop continues (AC5).
-                                Err(error) => (error.to_string(), true),
-                            },
-                        };
-                        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+                            // chela#303: a skill with bash steps is intercepted so
+                            // the RUNTIME drives each step through the same policy
+                            // + observer path a model-typed bash call takes. A
+                            // text-only skill (or a parse error reported to the
+                            // model) passes through to the executor unchanged.
+                            let handled_as_skill = if tool_name == "skill" {
+                                // chela#311: auto-phase for PRP skills.
+                                if let Some(phase) = skill_to_phase(&input) {
+                                    self.observer
+                                        .on_phase_change(None, &phase, None, None, None);
+                                }
+                                self.run_skill_bash_steps(&tool_use_id, &input)?
+                            } else {
+                                None
+                            };
+                            let (output, is_error) = match handled_as_skill {
+                                Some(outcome) => (outcome.output, outcome.is_error),
+                                None => match self.tool_executor.execute(&tool_name, &input) {
+                                    Ok(output) => (output, false),
+                                    // A failing tool is data for the model, not a
+                                    // crash: it comes back as an error result and
+                                    // the loop continues (AC5).
+                                    Err(error) => (error.to_string(), true),
+                                },
+                            };
+                            ConversationMessage::tool_result(
+                                tool_use_id,
+                                tool_name,
+                                output,
+                                is_error,
+                            )
+                        } // else (non-report_phase)
                     }
                     PolicyDecision::Deny { policy_id, reason } => {
                         self.observer.on_policy_block(&policy_id, &reason);
@@ -3498,6 +3591,59 @@ mod tests {
                 parse_ping_prefix("no ping at all").is_none(),
                 "ordinary text is not a ping"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod phase_tests {
+        use crate::conversation::skill_to_phase;
+
+        #[test]
+        fn prp_skills_map_to_canonical_phases() {
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-plan"}"#).as_deref(),
+                Some("planning")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-plan"}"#).as_deref(),
+                Some("planning")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-implement"}"#).as_deref(),
+                Some("implementing")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-review-agents"}"#).as_deref(),
+                Some("reviewing")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-review-fix"}"#).as_deref(),
+                Some("fixing")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-commit"}"#).as_deref(),
+                Some("committing")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-pr"}"#).as_deref(),
+                Some("creating-pr")
+            );
+            assert_eq!(
+                skill_to_phase(r#"{"skill":"prp-core:prp-run-all"}"#).as_deref(),
+                Some("running-all")
+            );
+        }
+
+        #[test]
+        fn unknown_skills_return_none() {
+            assert!(skill_to_phase(r#"{"skill":"my-custom-skill"}"#).is_none());
+            assert!(skill_to_phase(r#"{"skill":"code-review"}"#).is_none());
+        }
+
+        #[test]
+        fn invalid_input_returns_none() {
+            assert!(skill_to_phase("not json").is_none());
+            assert!(skill_to_phase(r#"{"other":"field"}"#).is_none());
         }
     }
 }

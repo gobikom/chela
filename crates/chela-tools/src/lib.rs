@@ -291,6 +291,57 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::WorkspaceWrite,
         },
+        ToolSpec {
+            name: "report_phase".to_string(),
+            description: "Report a phase transition to the operator. Use this to signal \
+                          which stage of a multi-step task you are in (e.g. planning, \
+                          implementing, reviewing). Intercepted by the runtime — no \
+                          external execution.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "phase": {
+                        "type": "string",
+                        "description": "Current phase name (e.g. planning, implementing, reviewing)"
+                    },
+                    "step": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Current step number within this phase"
+                    },
+                    "total": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Total steps in this phase"
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Short label for the current step (e.g. file name)"
+                    }
+                },
+                "required": ["phase"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "agent_status".to_string(),
+            description: "Query another agent's current state: phase, progress, idle \
+                          status, last tool. Reads from EventLog, tmux, and segment \
+                          state. Self-status always resolves.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Agent ID or exact tmux session name to query"
+                    }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
         // Written fresh — no upstream equivalent. Loop integration landed in M3: a
         // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
@@ -736,6 +787,160 @@ fn run_agent_list(
         serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
     let listing = agents::list_agents(agents_dir);
     render(&serde_json::json!({ "agents": listing }), max_chars)
+}
+
+/// chela#312: query another agent's status by reading EventLog, tmux, and
+/// segment state. Self-status always resolves via `CHELA_AGENT_ID`.
+fn run_agent_status(
+    input_value: &Value,
+    max_chars: usize,
+    agents_dir: Option<&std::path::Path>,
+) -> Result<RenderedOutput, String> {
+    let input: AgentStatusInput =
+        serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
+    let target = &input.target;
+
+    if !target
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err(format!("invalid target format: {target}"));
+    }
+
+    let self_id = std::env::var("CHELA_AGENT_ID").ok();
+    let is_self = self_id.as_deref() == Some(target.as_str())
+        || agents::self_session().as_deref() == Some(target.as_str());
+
+    let session = if is_self {
+        agents::self_session()
+    } else {
+        agents::resolve_session(target, agents_dir)
+    };
+
+    let idle = session.as_deref().map(agents::tmux_is_idle);
+    let command = session.as_deref().and_then(agents::tmux_pane_command);
+
+    // Phase lookup is unconditional — EventLog is keyed by agent_id,
+    // not by live tmux state (review finding: gating on session
+    // silently dropped phase data when tmux was unavailable).
+    let last_phase = read_last_phase_from_log(target);
+
+    let status = serde_json::json!({
+        "agent": target,
+        "session": session,
+        "phase": last_phase.as_ref().map(|p| &p.phase),
+        "progress": last_phase.as_ref().and_then(|p| {
+            p.step.map(|s| serde_json::json!({
+                "step": s,
+                "total": p.total,
+                "label": p.label,
+            }))
+        }),
+        "idle": idle,
+        "last_tool": command,
+        "resolved": session.is_some() || is_self,
+    });
+    render(&status, max_chars)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentStatusInput {
+    target: String,
+}
+
+/// Read the last PhaseChange event from an agent's event log.
+/// Matches log files by checking the `agent` field inside the JSONL
+/// envelope, not by filename substring (review: substring matching
+/// collides on agents whose names are substrings of each other).
+fn read_last_phase_from_log(agent_id: &str) -> Option<PhaseInfo> {
+    let home = match std::env::var("HOME") {
+        Ok(h) => h,
+        Err(_) => {
+            eprintln!("chela: agent_status: HOME not set, cannot read event logs");
+            return None;
+        }
+    };
+    let log_dir = std::path::Path::new(&home).join(".chela").join("logs");
+    if !log_dir.is_dir() {
+        return None;
+    }
+    let entries = match std::fs::read_dir(&log_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            eprintln!("chela: agent_status: cannot read log dir: {e}");
+            return None;
+        }
+    };
+    let mut log_files: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .map(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
+                .unwrap_or(false)
+        })
+        .collect();
+    log_files.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+
+    // Check files newest-first; match by reading the `agent` field
+    // from the JSONL envelope rather than trusting the filename.
+    for entry in &log_files {
+        let path = entry.path();
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        // Verify this log belongs to the target agent by checking the
+        // first parseable line's `agent` field.
+        let belongs_to_target = content.lines().take(5).any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| {
+                    v.get("agent")
+                        .and_then(Value::as_str)
+                        .map(|a| a == agent_id)
+                })
+                .unwrap_or(false)
+        });
+        if !belongs_to_target {
+            continue;
+        }
+
+        for line in content.lines().rev().take(50) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                if val.get("type").and_then(Value::as_str) == Some("phase_change") {
+                    let Some(phase_str) = val.get("to").and_then(Value::as_str) else {
+                        eprintln!(
+                            "chela: agent_status: malformed phase_change in {}: missing \"to\"",
+                            path.display()
+                        );
+                        continue;
+                    };
+                    return Some(PhaseInfo {
+                        phase: phase_str.to_string(),
+                        step: val
+                            .get("step")
+                            .and_then(Value::as_u64)
+                            .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+                        total: val
+                            .get("total")
+                            .and_then(Value::as_u64)
+                            .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+                        label: val.get("label").and_then(Value::as_str).map(String::from),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+struct PhaseInfo {
+    phase: String,
+    step: Option<u32>,
+    total: Option<u32>,
+    label: Option<String>,
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1184,12 +1389,21 @@ impl ToolExecutor for ChelaToolExecutor {
         // for. agent_list is read-only over live tmux state that no cache
         // epoch tracks, so it skips the cache for the same reason: a stub
         // would be a snapshot of a roster that may already be gone.
-        if tool_name == "agent_send" || tool_name == "agent_list" {
+        // chela#311: report_phase is intercepted by the runtime
+        // (conversation.rs) for observer access; if it reaches the executor,
+        // return a no-op acknowledgement.
+        if tool_name == "report_phase" {
+            return Ok("Phase reported.".to_string());
+        }
+
+        if tool_name == "agent_send" || tool_name == "agent_list" || tool_name == "agent_status" {
             let input_value: Value = serde_json::from_str(input)
                 .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
             let max_chars = self.budgets.for_tool(tool_name);
             let outcome = if tool_name == "agent_send" {
                 run_agent_send(&input_value, max_chars, self.agents_dir.as_deref())
+            } else if tool_name == "agent_status" {
+                run_agent_status(&input_value, max_chars, self.agents_dir.as_deref())
             } else {
                 run_agent_list(&input_value, max_chars, self.agents_dir.as_deref())
             };
@@ -2265,9 +2479,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn exposes_exactly_the_eleven_v0_tools() {
+    fn exposes_exactly_the_thirteen_v0_tools() {
         // chela#290 took the surface 5 -> 8; chela#302 added ping_reply
-        // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11).
+        // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11);
+        // chela#311/#312 add report_phase + agent_status (11 -> 13).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -2286,6 +2501,8 @@ mod tests {
                 "ping_reply",
                 "agent_list",
                 "agent_send",
+                "report_phase",
+                "agent_status",
                 "done"
             ]
         );
@@ -2513,7 +2730,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 11);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 13);
     }
 
     struct RestoreBaseUrl(Option<String>);

@@ -113,6 +113,19 @@ pub enum Event {
         before_tokens: usize,
         after_tokens: usize,
     },
+    /// Agent reported a phase transition (chela#311). Emitted by the `report_phase`
+    /// tool or automatically when a PRP skill is invoked.
+    PhaseChange {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        to: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
     /// Emitted once per chela process, before the first task (chela#280).
     ProcessStart {
         model: String,
@@ -171,6 +184,7 @@ impl Event {
             Self::ProcessEnd { .. } => "process_end",
             Self::TaskStart { .. } => "task_start",
             Self::TaskEnd { .. } => "task_end",
+            Self::PhaseChange { .. } => "phase_change",
         }
     }
 }
@@ -1723,5 +1737,36 @@ mod tests {
     fn iso8601_includes_milliseconds() {
         let ts = crate::iso8601_from_unix(1_785_566_400, 42);
         assert!(ts.ends_with(".042Z"), "expected .042Z suffix, got {ts}");
+    }
+
+    #[test]
+    fn phase_change_serializes_with_optional_fields() {
+        let full = Event::PhaseChange {
+            from: Some("planning".into()),
+            to: "implementing".into(),
+            step: Some(3),
+            total: Some(6),
+            label: Some("agents.rs".into()),
+        };
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(json["type"], "phase_change");
+        assert_eq!(json["from"], "planning");
+        assert_eq!(json["to"], "implementing");
+        assert_eq!(json["step"], 3);
+        assert_eq!(json["total"], 6);
+        assert_eq!(json["label"], "agents.rs");
+
+        let minimal = Event::PhaseChange {
+            from: None,
+            to: "reviewing".into(),
+            step: None,
+            total: None,
+            label: None,
+        };
+        let json = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(json["type"], "phase_change");
+        assert_eq!(json["to"], "reviewing");
+        assert!(json.get("from").is_none() || json["from"].is_null());
+        assert!(json.get("step").is_none() || json["step"].is_null());
     }
 }

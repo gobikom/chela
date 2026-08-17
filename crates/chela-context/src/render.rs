@@ -301,6 +301,10 @@ impl Default for ToolOutputBudgets {
                 // agent_list renders the live roster JSON.
                 ("agent_send", 20_000),
                 ("agent_list", 20_000),
+                // chela#311/#312: report_phase returns a one-line ack;
+                // agent_status returns a small JSON status envelope.
+                ("report_phase", 20_000),
+                ("agent_status", 20_000),
                 ("done", NO_TRUNCATION),
             ]
             .into_iter()

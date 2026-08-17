@@ -521,6 +521,29 @@ impl TurnObserver for StreamObserver {
             after_tokens: after,
         });
     }
+    fn on_phase_change(
+        &mut self,
+        from: Option<&str>,
+        to: &str,
+        step: Option<u32>,
+        total: Option<u32>,
+        label: Option<&str>,
+    ) {
+        self.emitter.emit_lossy(&Event::PhaseChange {
+            from: from.map(String::from),
+            to: to.to_string(),
+            step,
+            total,
+            label: label.map(String::from),
+        });
+        let banner = match (step, total, label) {
+            (Some(s), Some(t), Some(l)) => format!("═══ PHASE: {to} (step {s}/{t}: {l}) ═══"),
+            (Some(s), Some(t), None) => format!("═══ PHASE: {to} (step {s}/{t}) ═══"),
+            (_, _, Some(l)) => format!("═══ PHASE: {to} ({l}) ═══"),
+            _ => format!("═══ PHASE: {to} ═══"),
+        };
+        eprintln!("{banner}");
+    }
 }
 
 /// Wraps two observers so both fire on every callback. A panic in `b`
@@ -575,6 +598,17 @@ impl TurnObserver for CompositeObserver {
     fn on_compact(&mut self, before: usize, after: usize) {
         self.a.on_compact(before, after);
         call_b_safe!(self, on_compact, before, after);
+    }
+    fn on_phase_change(
+        &mut self,
+        from: Option<&str>,
+        to: &str,
+        step: Option<u32>,
+        total: Option<u32>,
+        label: Option<&str>,
+    ) {
+        self.a.on_phase_change(from, to, step, total, label);
+        call_b_safe!(self, on_phase_change, from, to, step, total, label);
     }
 }
 

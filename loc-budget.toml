@@ -25,7 +25,10 @@ chela-kernel = 6000
 # module (tmux discovery, YAML enrichment subset, delivery) + agent_send/agent_list
 # tool specs, dispatch, and input schemas in lib.rs (~440 prod LOC). Same class of
 # growth as chela#290's tool-surface expansion this budget last absorbed.
-chela-tools = 5700
+# 5700 -> 5800 (chela#311/#312): report_phase + agent_status tool specs/dispatch,
+# run_agent_status with typed input struct, read_last_phase_from_log with proper
+# error logging and agent-field matching (~100 prod LOC).
+chela-tools = 5800
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -101,7 +104,9 @@ chela-context = 1457
 # step never executes, text-only passthrough, ping-context set/clear at turn
 # boundaries, parse_ping_prefix contract), plus SkillPreparer stubs on the
 # existing test executors.
-chela-kernel = 3813
+# 3813 -> 3862 (chela#311/#312): phase_tests module (skill_to_phase mapping,
+# unknown-skill, invalid-input tests).
+chela-kernel = 3862
 chela-policy = 492
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -136,7 +141,9 @@ chela-rpc = 614
 # symlink-leaf swap refuse).
 # 3972 -> 4218 (chela#309/#310 review round): nested-YAML guard, codex note,
 # dead-session, self-session-route, roster-own-session tests.
-chela-tools = 4236
+# 4236 -> 4239 (chela#311/#312): AgentStatusInput struct derives test coverage
+# through the existing tool-count + budget assertions.
+chela-tools = 4239
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -146,7 +153,9 @@ chela-tools = 4236
 # lifecycle variant round-trips, prompt truncation tests.
 # 1035 -> 1100: AC12 regression (1 task_start vs N turn_start counting sink test).
 # 1100 -> 1147 (chela#222): codex SSE framing tests via transport sink fixtures.
-chela-transport = 1147
+# 1147 -> 1176 (chela#311/#312): PhaseChange serialization round-trip test
+# (full + minimal optional fields).
+chela-transport = 1176
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

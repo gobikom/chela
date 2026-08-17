@@ -194,7 +194,7 @@ fn tmux_has_session(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn tmux_pane_command(session: &str) -> Option<String> {
+pub(crate) fn tmux_pane_command(session: &str) -> Option<String> {
     let out = std::process::Command::new("tmux")
         .args([
             "display-message",
@@ -216,7 +216,7 @@ fn tmux_pane_command(session: &str) -> Option<String> {
 /// spinner, mid-edit text — reads as busy. A capture failure also reads as
 /// busy: claiming an agent is idle when its pane could not be inspected is
 /// the dangerous direction.
-fn tmux_is_idle(session: &str) -> bool {
+pub(crate) fn tmux_is_idle(session: &str) -> bool {
     let Ok(out) = std::process::Command::new("tmux")
         .args(["capture-pane", "-t", session, "-p", "-S", "-1"])
         .output()
