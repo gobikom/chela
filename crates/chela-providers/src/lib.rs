@@ -13,6 +13,7 @@ pub mod client;
 pub mod codex_auth;
 pub mod codex_auth_store;
 pub mod error;
+pub mod fallback;
 pub mod login;
 pub mod login_codex;
 pub mod oauth;
@@ -36,6 +37,10 @@ pub use codex_auth_store::{resolve_for_profile, save_for_profile};
 pub use error::{
     classify_auth_failure, ApiError, BaseUrlProblem, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
     CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
+};
+pub use fallback::{
+    is_provider_error, is_retryable_error, normalize_model_name, plan_provider_groups,
+    provider_name_for_model, FallbackApiClient, RealSleeper, Sleeper,
 };
 pub use login::{
     constant_time_eq, open_browser, run_login, sanitize_for_terminal, wait_for_verified_callback,

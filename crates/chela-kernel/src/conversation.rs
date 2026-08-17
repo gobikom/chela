@@ -89,6 +89,14 @@ impl ApiClient for Box<dyn ApiClient> {
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
         (**self).reset_conversation()
     }
+
+    fn set_ping_context(&mut self, ping: PingContext) {
+        (**self).set_ping_context(ping);
+    }
+
+    fn clear_ping_context(&mut self) {
+        (**self).clear_ping_context();
+    }
 }
 
 pub trait ToolExecutor {

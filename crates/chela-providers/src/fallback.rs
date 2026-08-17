@@ -1,0 +1,1129 @@
+//! chela#313 — automatic model fallback chain.
+//!
+//! `FallbackApiClient` wraps several pre-built [`ApiClient`]s behind the same
+//! trait, so the kernel retries a failing turn on the next candidate without
+//! knowing a wrapper is present (F1).
+//!
+//! ## Two levels (R6)
+//!
+//! Candidates live in **provider groups** ([`ProviderGroup`]), each holding a
+//! list of models ([`ModelEntry`]). Errors are classified three ways:
+//!
+//! - **Provider-down** (502, connection refused, DNS…) — skip the whole group,
+//!   next provider. Another model on the same endpoint would hit the same
+//!   failure (F3).
+//! - **Model-level** (429, rate limit, overloaded) — try the next model in the
+//!   SAME provider group first (F2).
+//! - **Non-retryable** (400/401/403/404, content policy, parse errors, and
+//!   everything not explicitly listed) — stop immediately (F13). The default
+//!   is deliberate: an unknown error retried onto another provider is cost
+//!   spent on a failure mode nobody has classified.
+//!
+//! Both levels are CIRCULAR from the sticky position: models wrap within their
+//! group (active → end → 0 → active-1), providers form a ring tried at most
+//! one full cycle per `stream()` (F9).
+//!
+//! ## Sticky semantics
+//!
+//! `active_group`/`active_model` persist across turns after a success (F5) and
+//! reset to the primary on [`ApiClient::reset_conversation`] (F11). Retry
+//! counts are local to each `stream()` call (F4): 3 attempts per model with
+//! 200/400 ms backoff (F15, injectable [`Sleeper`]).
+//!
+//! ## Error strings
+//!
+//! Classification matches the strings chela's own providers render —
+//! `anthropic api returned 502 …` (`ApiError::Api`), `http error: error
+//! sending request …` (reqwest transport, the 2026-08-16 ZAI incident) — plus
+//! explicit `status:`/`http` contexts. Bare numbers never match (R4: a body
+//! containing "502" is not a status).
+
+use chela_kernel::{ApiClient, ApiRequest, PingContext, RuntimeError, StreamOutcome};
+
+use crate::provider::ProviderKind;
+
+/// Total attempts per model per `stream()` call: 3 attempts = 2 sleeps.
+const DEFAULT_MAX_ATTEMPTS: usize = 3;
+/// First backoff between attempts of one model; doubles per attempt.
+const BASE_BACKOFF_MILLIS: u64 = 200;
+
+/// Injectable sleep so tests observe backoff without waiting (F15).
+pub trait Sleeper: Send {
+    fn sleep(&self, millis: u64);
+}
+
+/// The production [`Sleeper`] — really sleeps the calling thread.
+pub struct RealSleeper;
+
+impl Sleeper for RealSleeper {
+    fn sleep(&self, millis: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
+}
+
+/// One provider: a name plus the models reachable through its endpoint/auth.
+#[allow(dead_code)]
+struct ProviderGroup {
+    provider_name: String,
+    models: Vec<ModelEntry>,
+}
+
+/// One candidate: a pre-built client bound to a model name (for callbacks).
+struct ModelEntry {
+    client: Box<dyn ApiClient>,
+    model_name: String,
+}
+
+/// How a model's attempts ended — decides the next move in `stream()`.
+enum ModelFailure {
+    /// Model-specific exhaustion (e.g. 429 × 3) → next model, same provider.
+    ModelExhausted(RuntimeError),
+    /// Provider-wide failure (502, conn refused) → skip the whole group.
+    ProviderDown(RuntimeError),
+    /// Non-retryable → stop everything, surface the error.
+    NonRetryable(RuntimeError),
+}
+
+/// Two-level fallback wrapper: provider groups × model lists, behind
+/// [`ApiClient`] (F1). Built via [`Self::new`] + [`Self::add_model`] /
+/// [`Self::add_provider`] so the CLI can merge the primary into its group
+/// before appending other providers.
+pub struct FallbackApiClient {
+    groups: Vec<ProviderGroup>,
+    /// Sticky position after the last success (F5).
+    active_group: usize,
+    active_model: usize,
+    max_attempts: usize,
+    /// Invoked before EVERY candidate switch, with model names (F7).
+    #[allow(clippy::type_complexity)]
+    on_fallback: Option<Box<dyn Fn(&str, &str) + Send>>,
+    sleeper: Box<dyn Sleeper>,
+    /// Stored in the wrapper and applied inside `try_model`, so a same-turn
+    /// fallback model still receives the turn's ping routing (F12).
+    current_ping: Option<PingContext>,
+}
+
+impl FallbackApiClient {
+    /// Start with the primary model as a single-model group.
+    pub fn new(provider_name: String, client: Box<dyn ApiClient>, model_name: String) -> Self {
+        Self {
+            groups: vec![ProviderGroup {
+                provider_name,
+                models: vec![ModelEntry { client, model_name }],
+            }],
+            active_group: 0,
+            active_model: 0,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            on_fallback: None,
+            sleeper: Box::new(RealSleeper),
+            current_ping: None,
+        }
+    }
+
+    /// Append a model to the LAST provider group (same provider, next model).
+    pub fn add_model(mut self, client: Box<dyn ApiClient>, model_name: String) -> Self {
+        self.groups
+            .last_mut()
+            .expect("constructor guarantees one group")
+            .models
+            .push(ModelEntry { client, model_name });
+        self
+    }
+
+    /// Append a NEW provider group (different endpoint/auth).
+    pub fn add_provider(mut self, name: String, client: Box<dyn ApiClient>, model: String) -> Self {
+        self.groups.push(ProviderGroup {
+            provider_name: name,
+            models: vec![ModelEntry {
+                client,
+                model_name: model,
+            }],
+        });
+        self
+    }
+
+    /// Set the fallback callback (`fn(from_model, to_model)`), rendered by the
+    /// CLI as a stderr banner.
+    #[must_use]
+    pub fn on_fallback(mut self, cb: impl Fn(&str, &str) + Send + 'static) -> Self {
+        self.on_fallback = Some(Box::new(cb));
+        self
+    }
+
+    /// Replace the sleeper (tests inject a recorder).
+    #[must_use]
+    pub fn with_sleeper(mut self, sleeper: Box<dyn Sleeper>) -> Self {
+        self.sleeper = sleeper;
+        self
+    }
+
+    /// One model: `max_attempts` tries with 200/400 ms backoff. A
+    /// provider-level error returns immediately — the remaining attempts on
+    /// THIS model cannot help if the endpoint is down, and neither can the
+    /// sibling models the caller will now skip (F3).
+    fn try_model(
+        &mut self,
+        group_idx: usize,
+        model_idx: usize,
+        request: &ApiRequest,
+    ) -> Result<StreamOutcome, ModelFailure> {
+        if let Some(ref ping) = self.current_ping {
+            self.groups[group_idx].models[model_idx]
+                .client
+                .set_ping_context(ping.clone());
+        }
+        let mut last_error = None;
+        for attempt in 0..self.max_attempts {
+            let outcome = self.groups[group_idx].models[model_idx]
+                .client
+                .stream(request.clone());
+            match outcome {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    if !is_retryable_error(&error) {
+                        return Err(ModelFailure::NonRetryable(error));
+                    }
+                    if is_provider_error(&error) {
+                        return Err(ModelFailure::ProviderDown(error));
+                    }
+                    last_error = Some(error);
+                    if attempt + 1 < self.max_attempts {
+                        self.sleeper.sleep(BASE_BACKOFF_MILLIS * (1 << attempt));
+                    }
+                }
+            }
+        }
+        Err(ModelFailure::ModelExhausted(
+            last_error.expect("the loop only ends after an Err"),
+        ))
+    }
+
+    fn active_model_name(&self) -> String {
+        self.groups[self.active_group].models[self.active_model]
+            .model_name
+            .clone()
+    }
+
+    fn notify_fallback(&self, from: &str, to: &str) {
+        if let Some(ref cb) = self.on_fallback {
+            cb(from, to);
+        }
+    }
+}
+
+impl ApiClient for FallbackApiClient {
+    #[allow(unused_assignments)]
+    fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        let num_groups = self.groups.len();
+        let start_group = self.active_group;
+        let start_model = self.active_model;
+        let mut last_error: Option<RuntimeError> = None;
+        let mut last_from = self.active_model_name();
+
+        // 1. Sticky model, 3 attempts.
+        match self.try_model(start_group, start_model, &request) {
+            Ok(outcome) => return Ok(outcome),
+            Err(ModelFailure::NonRetryable(error)) => return Err(error),
+            Err(ModelFailure::ProviderDown(error)) => last_error = Some(error),
+            Err(ModelFailure::ModelExhausted(error)) => {
+                last_error = Some(error);
+                // 2. Next models in the SAME group, circular from start_model.
+                let len = self.groups[start_group].models.len();
+                for offset in 1..len {
+                    let mi = (start_model + offset) % len;
+                    let to = self.groups[start_group].models[mi].model_name.clone();
+                    self.notify_fallback(&last_from, &to);
+                    match self.try_model(start_group, mi, &request) {
+                        Ok(outcome) => {
+                            self.active_model = mi;
+                            return Ok(outcome);
+                        }
+                        Err(ModelFailure::NonRetryable(error)) => return Err(error),
+                        Err(ModelFailure::ProviderDown(error)) => {
+                            last_error = Some(error);
+                            last_from = to;
+                            break; // whole group is down → provider ring
+                        }
+                        Err(ModelFailure::ModelExhausted(error)) => {
+                            last_error = Some(error);
+                            last_from = to;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Provider ring: every other group once, circular from start_group.
+        for offset in 1..num_groups {
+            let gi = (start_group + offset) % num_groups;
+            let first = self.groups[gi].models[0].model_name.clone();
+            self.notify_fallback(&last_from, &first);
+            for mi in 0..self.groups[gi].models.len() {
+                if mi > 0 {
+                    let from = self.groups[gi].models[mi - 1].model_name.clone();
+                    let to = self.groups[gi].models[mi].model_name.clone();
+                    self.notify_fallback(&from, &to);
+                }
+                match self.try_model(gi, mi, &request) {
+                    Ok(outcome) => {
+                        self.active_group = gi;
+                        self.active_model = mi;
+                        return Ok(outcome);
+                    }
+                    Err(ModelFailure::NonRetryable(error)) => return Err(error),
+                    Err(ModelFailure::ProviderDown(error)) => {
+                        last_error = Some(error);
+                        break; // skip the rest of this group
+                    }
+                    Err(ModelFailure::ModelExhausted(error)) => {
+                        last_error = Some(error);
+                        last_from = self.groups[gi].models[mi].model_name.clone();
+                    }
+                }
+            }
+        }
+
+        // 4. Ring exhausted → the last ACTUAL error, never a synthetic one (F6).
+        Err(last_error.expect("step 1 always runs and records an error"))
+    }
+
+    fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        for group in &mut self.groups {
+            for model in &mut group.models {
+                model.client.reset_conversation()?;
+            }
+        }
+        self.active_group = 0;
+        self.active_model = 0;
+        self.current_ping = None;
+        Ok(())
+    }
+
+    fn set_ping_context(&mut self, ping: PingContext) {
+        self.current_ping = Some(ping);
+    }
+
+    fn clear_ping_context(&mut self) {
+        self.current_ping = None;
+        for group in &mut self.groups {
+            for model in &mut group.models {
+                model.client.clear_ping_context();
+            }
+        }
+    }
+}
+
+/// Provider statuses: the endpoint itself is failing.
+const PROVIDER_STATUSES: &[&str] = &["500", "502", "503", "504", "520", "522", "524", "529"];
+/// Model statuses: this model is throttled, the endpoint is fine.
+const MODEL_STATUSES: &[&str] = &["429", "408"];
+/// Transport failures — a connection that never became a response. Includes
+/// reqwest's `error sending request` wrapper (the 2026-08-16 ZAI incident).
+const TRANSPORT_PATTERNS: &[&str] = &[
+    "error sending request",
+    "connection refused",
+    "connection reset",
+    "connection closed",
+    "broken pipe",
+    "dns error",
+    "dns resolution",
+    "timed out",
+    "timeout",
+];
+/// Status-code contexts we accept. A bare "502" never matches — R4's lesson:
+/// body text like "token 502 in body" is not an HTTP status.
+const STATUS_CONTEXTS: &[&str] = &[
+    "status: ",
+    "status:",
+    "status_code=",
+    "http ",
+    "http status ",
+    "api returned ",
+    "returned ",
+];
+const PROVIDER_PHRASES: &[&str] = &[
+    "bad gateway",
+    "service unavailable",
+    "internal server error",
+];
+const MODEL_PHRASES: &[&str] = &[
+    "rate limit",
+    "too many requests",
+    "overloaded",
+    "at capacity",
+];
+
+fn has_status_context(lower: &str, code: &str) -> bool {
+    STATUS_CONTEXTS
+        .iter()
+        .any(|ctx| lower.contains(&format!("{ctx}{code}")))
+}
+
+/// Whether the error is worth retrying at all (model OR provider level).
+/// Conservative: anything unclassified is `false` (R2 decision, F13).
+#[must_use]
+pub fn is_retryable_error(error: &RuntimeError) -> bool {
+    !matches!(classify(error), Class::NonRetryable)
+}
+
+/// Whether the error is provider-WIDE: skip the remaining models of the
+/// group and move to the next provider (F16).
+#[must_use]
+pub fn is_provider_error(error: &RuntimeError) -> bool {
+    matches!(classify(error), Class::Provider)
+}
+
+enum Class {
+    Provider,
+    Model,
+    NonRetryable,
+}
+
+/// The R6 classification table, one pass. Statuses are checked before
+/// transport phrases so "408 request timeout" lands on the MODEL row, not the
+/// transport row.
+fn classify(error: &RuntimeError) -> Class {
+    let lower = error.to_string().to_lowercase();
+    if PROVIDER_STATUSES
+        .iter()
+        .any(|s| has_status_context(&lower, s))
+    {
+        return Class::Provider;
+    }
+    if MODEL_STATUSES.iter().any(|s| has_status_context(&lower, s)) {
+        return Class::Model;
+    }
+    if TRANSPORT_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return Class::Provider;
+    }
+    if PROVIDER_PHRASES.iter().any(|p| lower.contains(p)) {
+        return Class::Provider;
+    }
+    if MODEL_PHRASES.iter().any(|p| lower.contains(p)) {
+        return Class::Model;
+    }
+    // 400/401/403/404, content policy, refusals, parse errors, auth failures,
+    // and everything else the table does not list.
+    Class::NonRetryable
+}
+
+/// Canonical provider name for a model string — `ProviderKind::detect` with
+/// chela's CLI naming (`zai` for the GLM endpoint, `codex` for the ChatGPT
+/// subscription). Used to merge `--model` into its `--provider` group.
+#[must_use]
+pub fn provider_name_for_model(model: &str) -> &'static str {
+    match ProviderKind::detect(model) {
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::GLM => "zai",
+        ProviderKind::ChatGptCodex => "codex",
+        ProviderKind::OpenAI => "openai",
+    }
+}
+
+/// Short Claude model aliases → full ids. Unknown strings pass through.
+#[must_use]
+pub fn normalize_model_name(short: &str) -> String {
+    match short.trim() {
+        "opus" => "claude-opus-4-6".to_string(),
+        "sonnet" => "claude-sonnet-5".to_string(),
+        "haiku" => "claude-haiku-4-5".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Merge the primary model with parsed `--provider` specs into ordered
+/// groups: the primary's group first (primary model first), then every other
+/// provider in flag order. Same-provider specs merge; duplicate models are
+/// dropped (R6 #29).
+#[must_use]
+pub fn plan_provider_groups(
+    primary_model: &str,
+    specs: &[(String, Vec<String>)],
+) -> Vec<(String, Vec<String>)> {
+    let primary_provider = provider_name_for_model(primary_model);
+    let mut groups: Vec<(String, Vec<String>)> = vec![(
+        primary_provider.to_string(),
+        vec![primary_model.to_string()],
+    )];
+    for (name, models) in specs {
+        let normalized: Vec<String> = models.iter().map(|m| normalize_model_name(m)).collect();
+        if let Some(existing) = groups.iter_mut().find(|(n, _)| n == name) {
+            for model in normalized {
+                if !existing.1.contains(&model) {
+                    existing.1.push(model);
+                }
+            }
+        } else {
+            groups.push((name.clone(), normalized));
+        }
+    }
+    groups
+}
+
+// ───────────────────────────── tests ─────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    fn ok_outcome() -> StreamOutcome {
+        StreamOutcome {
+            events: Vec::new(),
+            provider_finished: true,
+        }
+    }
+
+    fn err(message: &str) -> RuntimeError {
+        RuntimeError::new(message)
+    }
+
+    /// Scripted stand-in: pops one outcome per attempt, repeating the last
+    /// when the script runs dry. Records attempts, ping contexts, resets.
+    #[derive(Clone)]
+    struct ScriptedClient {
+        name: String,
+        outcomes: Arc<Mutex<VecDeque<Result<StreamOutcome, RuntimeError>>>>,
+        attempts: Arc<Mutex<usize>>,
+        pings: Arc<Mutex<Vec<String>>>,
+        resets: Arc<Mutex<usize>>,
+    }
+
+    impl ScriptedClient {
+        fn new(name: &str, outcomes: Vec<Result<StreamOutcome, RuntimeError>>) -> Self {
+            Self {
+                name: name.to_string(),
+                outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
+                attempts: Arc::new(Mutex::new(0)),
+                pings: Arc::new(Mutex::new(Vec::new())),
+                resets: Arc::new(Mutex::new(0)),
+            }
+        }
+
+        fn exhausted_429() -> Vec<Result<StreamOutcome, RuntimeError>> {
+            vec![Err(err("status: 429 too many requests"))]
+        }
+
+        fn provider_down_502() -> Vec<Result<StreamOutcome, RuntimeError>> {
+            vec![Err(err("anthropic api returned 502 Bad Gateway: upstream"))]
+        }
+
+        fn attempts(&self) -> usize {
+            *self.attempts.lock().unwrap()
+        }
+
+        fn ping_callers(&self) -> Vec<String> {
+            self.pings.lock().unwrap().clone()
+        }
+    }
+
+    impl ApiClient for ScriptedClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            *self.attempts.lock().unwrap() += 1;
+            let mut script = self.outcomes.lock().unwrap();
+            if script.len() > 1 {
+                script.pop_front().unwrap()
+            } else {
+                script
+                    .front()
+                    .cloned()
+                    .expect("script must not be empty — construct with at least one outcome")
+            }
+        }
+
+        fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+            *self.resets.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn set_ping_context(&mut self, ping: PingContext) {
+            self.pings.lock().unwrap().push(ping.caller.clone());
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingSleeper {
+        slept: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Sleeper for RecordingSleeper {
+        fn sleep(&self, millis: u64) {
+            self.slept.lock().unwrap().push(millis);
+        }
+    }
+
+    /// Shared capture of fallback notifications, from→to.
+    #[derive(Clone, Default)]
+    struct Notifications {
+        switches: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    fn wrapper(
+        clients: Vec<ScriptedClient>,
+        group_layout: Vec<usize>,
+        sleeper: RecordingSleeper,
+        notes: Notifications,
+    ) -> FallbackApiClient {
+        // group_layout: how many models per group, in order.
+        assert_eq!(group_layout.iter().sum::<usize>(), clients.len());
+        let mut idx = 0;
+        let mut it = group_layout.into_iter();
+        let first_n = it.next().expect("at least one group");
+        let primary = &clients[idx];
+        let mut fb = FallbackApiClient::new(
+            format!("provider-{idx}"),
+            Box::new(primary.clone()),
+            primary.name.clone(),
+        );
+        idx += 1;
+        for _ in 1..first_n {
+            let c = &clients[idx];
+            fb = fb.add_model(Box::new(c.clone()), c.name.clone());
+            idx += 1;
+        }
+        for n in it {
+            let c = &clients[idx];
+            fb = fb.add_provider(
+                format!("provider-{idx}"),
+                Box::new(c.clone()),
+                c.name.clone(),
+            );
+            idx += 1;
+            for _ in 1..n {
+                let c = &clients[idx];
+                fb = fb.add_model(Box::new(c.clone()), c.name.clone());
+                idx += 1;
+            }
+        }
+        let notes_for_cb = notes.clone();
+        fb = fb.on_fallback(move |from, to| {
+            notes_for_cb
+                .switches
+                .lock()
+                .unwrap()
+                .push((from.to_string(), to.to_string()));
+        });
+        fb.with_sleeper(Box::new(sleeper))
+    }
+
+    fn request() -> ApiRequest {
+        ApiRequest {
+            system_prompt: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fallback_primary_3_retries() {
+        // F2/F15: a model-level error gets 3 attempts on the SAME model
+        // before anything else is tried.
+        let primary = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let mut fb = wrapper(
+            vec![primary.clone()],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(primary.attempts(), 3);
+    }
+
+    #[test]
+    fn fallback_backoff_durations() {
+        // F15: 3 total attempts = exactly two sleeps, 200 ms then 400 ms.
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let mut fb = wrapper(
+            vec![primary],
+            vec![1],
+            sleeper.clone(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![200, 400]);
+    }
+
+    #[test]
+    fn wrapper_single_group_retries_models() {
+        // F2: 429 on opus → sonnet (SAME provider) is tried and succeeds.
+        let notes = Notifications::default();
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone(), sonnet.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+            notes.clone(),
+        );
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(opus.attempts(), 3);
+        assert_eq!(sonnet.attempts(), 1);
+        assert_eq!(
+            *notes.switches.lock().unwrap(),
+            vec![("opus".to_string(), "sonnet".to_string())]
+        );
+    }
+
+    #[test]
+    fn provider_down_skips_remaining_models() {
+        // F3: 502 on opus → sonnet (same group) is SKIPPED → glm tried.
+        let opus = ScriptedClient::new("opus", ScriptedClient::provider_down_502());
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus, sonnet.clone(), glm],
+            vec![2, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(sonnet.attempts(), 0, "provider-down must skip the group");
+    }
+
+    #[test]
+    fn fallback_sticky_after_success() {
+        // F5: success on glm → the NEXT turn starts at glm, not at opus.
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let glm = ScriptedClient::new("glm", vec![Err(err("status: 429")), Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone(), glm.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_ok());
+        let opus_attempts_after_turn1 = opus.attempts();
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            opus.attempts(),
+            opus_attempts_after_turn1,
+            "sticky: turn 2 must start at the successful model"
+        );
+    }
+
+    #[test]
+    fn fallback_per_turn_counts_reset() {
+        // F4: turn 1 exhausts the primary; turn 2 retries it from scratch.
+        let primary = ScriptedClient::new(
+            "opus",
+            vec![
+                Err(err("status: 429")),
+                Err(err("status: 429")),
+                Err(err("status: 429")),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(
+            vec![primary.clone()],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(primary.attempts(), 3);
+        assert!(fb.stream(request()).is_ok(), "counts are per-turn");
+        assert_eq!(primary.attempts(), 4);
+    }
+
+    #[test]
+    fn fallback_non_retryable_immediate() {
+        // F13: 403 stops everything — no model OR provider fallback, 1 attempt.
+        let opus = ScriptedClient::new("opus", vec![Err(err("status: 403 forbidden"))]);
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone(), sonnet.clone(), glm.clone()],
+            vec![2, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        let error = fb.stream(request()).expect_err("403 must surface");
+        assert!(error.to_string().contains("403"));
+        assert_eq!(opus.attempts(), 1);
+        assert_eq!(sonnet.attempts(), 0);
+        assert_eq!(glm.attempts(), 0);
+    }
+
+    #[test]
+    fn fallback_all_exhausted_last_error() {
+        // F6: everything exhausted → the LAST model's actual error, verbatim.
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
+        let gpt = ScriptedClient::new(
+            "gpt",
+            vec![Err(err("status: 429 rate limit on the last model"))],
+        );
+        let mut fb = wrapper(
+            vec![opus, glm, gpt],
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        let error = fb.stream(request()).expect_err("all models exhausted");
+        assert!(
+            error.to_string().contains("last model"),
+            "expected the last actual error, got: {error}"
+        );
+    }
+
+    #[test]
+    fn fallback_provider_ring_circular() {
+        // F9: glm starts as primary (index 0), succeeds turn 1 → sticky.
+        // Turn 2: glm fails → ring continues: opus (next), gpt (wrap). Each 3 attempts.
+        let glm = ScriptedClient::new(
+            "glm",
+            vec![
+                Ok(ok_outcome()),                   // turn 1: succeeds → sticky on glm
+                Err(err("status: 429 rate limit")), // turn 2: exhausts (3 attempts)
+                Err(err("status: 429 rate limit")),
+                Err(err("status: 429 rate limit")),
+            ],
+        );
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let gpt = ScriptedClient::new("gpt", ScriptedClient::exhausted_429());
+        let mut fb = wrapper(
+            vec![glm.clone(), opus.clone(), gpt.clone()],
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!((opus.attempts(), gpt.attempts()), (0, 0));
+        assert!(fb.stream(request()).is_err());
+        // Ring order from glm: opus (next), then gpt (wrap). All tried 3x.
+        assert_eq!(opus.attempts(), 3);
+        assert_eq!(gpt.attempts(), 3);
+    }
+
+    #[test]
+    fn model_circular_within_sticky_group() {
+        // R6 #27: sticky on models[1] of a 3-model group; it exhausts →
+        // models[2], then WRAPS to models[0]. Earlier siblings are not skipped.
+        let opus = ScriptedClient::new(
+            "opus",
+            vec![
+                Err(err("status: 429")), // turn 1: exhausts (attempts 1-3)
+                Err(err("status: 429")),
+                Err(err("status: 429")),
+                Ok(ok_outcome()), // turn 2 wrap: succeeds
+            ],
+        );
+        let sonnet = ScriptedClient::new(
+            "sonnet",
+            vec![
+                Ok(ok_outcome()),                   // turn 1: succeeds → sticky (0,1)
+                Err(err("status: 429 rate limit")), // turn 2: exhausts (attempts 2-4)
+                Err(err("status: 429")),
+                Err(err("status: 429")),
+            ],
+        );
+        let haiku = ScriptedClient::new(
+            "haiku",
+            vec![Err(err("status: 429 rate limit on haiku"))], // turn 2: exhausts
+        );
+        let mut fb = wrapper(
+            vec![opus.clone(), sonnet.clone(), haiku.clone()],
+            vec![3],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        // Turn 1: opus exhausts → sonnet succeeds. Sticky = (group 0, model 1).
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(sonnet.attempts(), 1);
+        // Turn 2: sonnet exhausts → haiku (model 2) exhausts → WRAP to opus,
+        // which now succeeds. The ring within the group covered every model.
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(haiku.attempts(), 3);
+        assert_eq!(opus.attempts(), 4, "the wrap must retry models[0]");
+    }
+
+    #[test]
+    fn model_switch_callback_all_groups() {
+        // R6 #26/F7: callback fires before EVERY candidate switch — model to
+        // model inside the active group, and the first model of a new group.
+        let notes = Notifications::default();
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let sonnet = ScriptedClient::new("sonnet", ScriptedClient::provider_down_502());
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus, sonnet, glm],
+            vec![2, 1],
+            RecordingSleeper::default(),
+            notes.clone(),
+        );
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *notes.switches.lock().unwrap(),
+            vec![
+                ("opus".to_string(), "sonnet".to_string()),
+                ("sonnet".to_string(), "glm".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_reset_all_back_to_primary() {
+        // F11: sticky on glm → reset_conversation() → back to the primary,
+        // every inner client reset, ping context dropped.
+        let opus = ScriptedClient::new(
+            "opus",
+            vec![
+                Err(err("status: 429")),
+                Err(err("status: 429")),
+                Err(err("status: 429")),
+                Ok(ok_outcome()),
+            ],
+        );
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone(), glm.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_ok()); // sticky → glm
+        fb.set_ping_context(PingContext {
+            caller: "psak".to_string(),
+            tmux_target: None,
+            reply_path: "/tmp/x".to_string(),
+        });
+        fb.reset_conversation().expect("reset");
+        assert_eq!(*glm.resets.lock().unwrap(), 1);
+        assert_eq!(*opus.resets.lock().unwrap(), 1);
+        // Turn after reset starts at the primary (opus), which now succeeds.
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(opus.attempts(), 4);
+    }
+
+    #[test]
+    fn fallback_ping_context_applied_to_same_turn_fallback() {
+        // F12: the wrapper stores the ping context; the model the SAME turn
+        // falls back to receives it.
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus, sonnet.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        fb.set_ping_context(PingContext {
+            caller: "psak".to_string(),
+            tmux_target: Some("cw-1".to_string()),
+            reply_path: "/tmp/reply".to_string(),
+        });
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(sonnet.ping_callers(), vec!["psak".to_string()]);
+    }
+
+    #[test]
+    fn fallback_clear_ping_context_reaches_inner_clients() {
+        // Turn-boundary clear must not leave stale routing on any candidate.
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone(), sonnet.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        fb.set_ping_context(PingContext {
+            caller: "a".to_string(),
+            tmux_target: None,
+            reply_path: "/tmp/a".to_string(),
+        });
+        fb.clear_ping_context();
+        assert!(opus.ping_callers().is_empty());
+        assert!(sonnet.ping_callers().is_empty());
+    }
+
+    // ── classification table (R6 #28, F16) ──
+
+    fn class_of(message: &str) -> &'static str {
+        let error = err(message);
+        if !is_retryable_error(&error) {
+            "non-retryable"
+        } else if is_provider_error(&error) {
+            "provider"
+        } else {
+            "model"
+        }
+    }
+
+    #[test]
+    fn provider_error_classification_table() {
+        let provider = [
+            "status: 500",
+            "status: 502",
+            "status: 503",
+            "status: 504",
+            "status: 520",
+            "status: 522",
+            "status: 524",
+            "status: 529",
+            "anthropic api returned 502 Bad Gateway: upstream",
+            "http error: error sending request for url (https://x)",
+            "connection refused",
+            "connection reset by peer",
+            "broken pipe",
+            "dns error: resolve failed",
+            "bad gateway",
+            "service unavailable",
+        ];
+        let model = [
+            "status: 429",
+            "status: 408",
+            "rate limit exceeded",
+            "too many requests",
+            "overloaded_error",
+            "at capacity",
+        ];
+        let non_retryable = [
+            "status: 400",
+            "status: 401",
+            "status: 403",
+            "status: 404",
+            "content policy violation",
+            "model refusal",
+            "json error: expected value",
+            "assistant stream produced no content",
+        ];
+        for case in provider {
+            assert_eq!(class_of(case), "provider", "case: {case}");
+        }
+        for case in model {
+            assert_eq!(class_of(case), "model", "case: {case}");
+        }
+        for case in non_retryable {
+            assert_eq!(class_of(case), "non-retryable", "case: {case}");
+        }
+    }
+
+    #[test]
+    fn retryable_network_errors() {
+        for case in [
+            "http error: error sending request for url",
+            "connection refused (os error 111)",
+            "dns resolution failure",
+            "operation timed out",
+        ] {
+            assert!(is_retryable_error(&err(case)), "case: {case}");
+        }
+    }
+
+    #[test]
+    fn retryable_5xx_429() {
+        for code in ["500", "502", "503", "504", "429", "408"] {
+            assert!(
+                is_retryable_error(&err(&format!("status: {code}"))),
+                "status {code} must be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn non_retryable_4xx() {
+        for code in ["400", "401", "403", "404"] {
+            assert!(
+                !is_retryable_error(&err(&format!("status: {code}"))),
+                "status {code} must not retry"
+            );
+        }
+        // The auth-flagged variant is non-retryable whatever the message.
+        assert!(!is_retryable_error(&RuntimeError::auth("token rejected")));
+    }
+
+    #[test]
+    fn non_retryable_content_refusal() {
+        for case in ["content policy", "request was refused", "json parse error"] {
+            assert!(!is_retryable_error(&err(case)), "case: {case}");
+        }
+    }
+
+    #[test]
+    fn non_retryable_text_containing_502() {
+        // R4 #17: a bare number in body text is not a status context.
+        assert!(!is_retryable_error(&err(
+            "parse error: token 502 in body is not a status"
+        )));
+        assert!(!is_provider_error(&err("parse error: token 502 in body")));
+    }
+
+    // ── group planning (R6 #29, F17 shape) ──
+
+    #[test]
+    fn primary_merged_into_provider_group() {
+        let specs = vec![
+            ("anthropic".to_string(), vec!["sonnet".to_string()]),
+            ("zai".to_string(), vec!["glm-5.2".to_string()]),
+            ("codex".to_string(), vec!["gpt-5.5".to_string()]),
+        ];
+        let groups = plan_provider_groups("claude-opus-4-6", &specs);
+        assert_eq!(
+            groups,
+            vec![
+                (
+                    "anthropic".to_string(),
+                    vec!["claude-opus-4-6".to_string(), "claude-sonnet-5".to_string(),]
+                ),
+                ("zai".to_string(), vec!["glm-5.2".to_string()]),
+                ("codex".to_string(), vec!["gpt-5.5".to_string()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_models_dedup_across_primary_and_specs() {
+        let specs = vec![(
+            "anthropic".to_string(),
+            vec![
+                "opus".to_string(), // == primary after normalization
+                "sonnet".to_string(),
+                "sonnet".to_string(), // literal duplicate
+            ],
+        )];
+        let groups = plan_provider_groups("claude-opus-4-6", &specs);
+        assert_eq!(
+            groups,
+            vec![(
+                "anthropic".to_string(),
+                vec!["claude-opus-4-6".to_string(), "claude-sonnet-5".to_string(),]
+            )]
+        );
+    }
+
+    #[test]
+    fn repeated_provider_specs_merge_into_one_group() {
+        let specs = vec![
+            ("zai".to_string(), vec!["glm-5.2".to_string()]),
+            ("zai".to_string(), vec!["glm-5.5".to_string()]),
+        ];
+        let groups = plan_provider_groups("claude-sonnet-5", &specs);
+        assert_eq!(
+            groups,
+            vec![
+                ("anthropic".to_string(), vec!["claude-sonnet-5".to_string()]),
+                (
+                    "zai".to_string(),
+                    vec!["glm-5.2".to_string(), "glm-5.5".to_string()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_model_name_maps_short_aliases() {
+        assert_eq!(normalize_model_name("opus"), "claude-opus-4-6");
+        assert_eq!(normalize_model_name("sonnet"), "claude-sonnet-5");
+        assert_eq!(normalize_model_name("haiku"), "claude-haiku-4-5");
+        assert_eq!(normalize_model_name("glm-5.2"), "glm-5.2");
+    }
+
+    #[test]
+    fn provider_name_for_model_covers_all_kinds() {
+        assert_eq!(provider_name_for_model("claude-opus-4-6"), "anthropic");
+        assert_eq!(provider_name_for_model("glm-5.2"), "zai");
+        assert_eq!(provider_name_for_model("chatgpt-codex/gpt-5.5"), "codex");
+        assert_eq!(provider_name_for_model("gpt-5.5"), "openai");
+    }
+}

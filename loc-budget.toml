@@ -30,7 +30,7 @@ chela-tools = 5700
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
 # to make visible and reviewable, not to prevent.
-chela-providers = 6200
+chela-providers = 6600
 chela-context = 3500
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -104,7 +104,7 @@ chela-policy = 492
 # unkeyed-delta-dropped, CRLF framing, error-event surfacing, malformed-item skip tests.
 # 4517 -> 4527: same tests after cargo fmt reflowed the new call sites.
 # 4527 -> 4534 (chela#290): fmt reflow of the or_else->or clippy fix line.
-chela-providers = 4534
+chela-providers = 5156
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
