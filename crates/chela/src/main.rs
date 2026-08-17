@@ -173,6 +173,10 @@ struct CommonOptions {
     verbose: bool,
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
+    /// chela#325: direct-API models to fall back to if the primary fails or
+    /// is rate-limited. `agent/` models are rejected at parse time — they
+    /// are subprocess-based, not a direct `ApiClient`.
+    fallback_models: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -186,6 +190,10 @@ struct OneShotOptions {
     verbose: bool,
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
+    /// chela#325: direct-API models to fall back to if the primary fails or
+    /// is rate-limited. `agent/` models are rejected at parse time — they
+    /// are subprocess-based, not a direct `ApiClient`.
+    fallback_models: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -246,6 +254,7 @@ impl Cli {
         let mut interactive = false;
         let mut verbose = false;
         let mut trusted_paths: Vec<String> = Vec::new();
+        let mut fallback_models: Vec<String> = Vec::new();
 
         let mut index = 0;
         while index < args.len() {
@@ -278,6 +287,20 @@ impl Cli {
                 // silently lose the ping-reply state dir.
                 "--trusted-path" => {
                     trusted_paths.push(value("--trusted-path")?);
+                    index += 2;
+                }
+                // chela#325: repeatable + comma-separated, like --trusted-path's
+                // env-var counterpart below. Empty segments (trailing comma,
+                // "--fallback a,,b") are dropped rather than producing a blank
+                // model string that would fail provider detection later.
+                "--fallback" => {
+                    let raw = value("--fallback")?;
+                    for segment in raw.split(',') {
+                        let segment = segment.trim();
+                        if !segment.is_empty() {
+                            fallback_models.push(segment.to_string());
+                        }
+                    }
                     index += 2;
                 }
                 "--output-format" => {
@@ -337,6 +360,19 @@ impl Cli {
             }
         }
 
+        // chela#325: agent/ models are subprocess-based (Claude Code bridge),
+        // not a direct chela_kernel::ApiClient — build_bare_client has no
+        // arm for them. This is a CONFIG error (hard startup failure), not
+        // the AC4 warn-and-skip path, because it is structurally unsupported
+        // rather than a transient auth failure.
+        for fb in &fallback_models {
+            if fb.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+                return Err(format!(
+                    "--fallback does not support agent/ models (subprocess-based, not a direct API client): {fb}"
+                ));
+            }
+        }
+
         if interactive {
             return Ok(Self::Interactive(CommonOptions {
                 model,
@@ -346,6 +382,7 @@ impl Cli {
                 output_format: resolved_format,
                 verbose,
                 trusted_paths,
+                fallback_models,
             }));
         }
 
@@ -363,6 +400,7 @@ impl Cli {
             output_format: resolved_format,
             verbose,
             trusted_paths,
+            fallback_models,
         }))
     }
 }
@@ -815,6 +853,97 @@ struct RuntimeBundle {
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
     is_agent_model: bool,
     mcp_server_count: usize,
+}
+
+/// Build a bare API client for `model`: auth resolution + client
+/// construction only — NO bridge, extra_tools, or skill_spec wiring
+/// (chela#325). Fallback clients only ever need bare streaming capability:
+/// the bridge and tool surface live on the primary client and the shared
+/// executor, not on each provider connection. Kept deliberately separate
+/// from the primary construction path in `build_runtime` (which still needs
+/// the full wiring) rather than parameterising one function for both —
+/// the primary path's bridge/extra_tools threading is exactly what a
+/// fallback client must NOT receive, so a shared function would need a
+/// bypass flag on every arm instead of one.
+///
+/// Errors are returned as a `String` rather than propagated as
+/// `ExitCode`/`ApiError`: a fallback that fails to build (auth missing,
+/// init error) is AC4 — the caller logs a warning and skips it, startup
+/// is not blocked.
+fn build_bare_client(
+    model: &str,
+    config: &ChelaConfig,
+    allowed: &BTreeSet<String>,
+) -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+    let auth = resolve_startup_auth(model)
+        .map_err(|error| format!("auth for fallback {model}: {error}"))?;
+    let kind = chela_providers::ProviderKind::detect(model);
+    let loop_config = config.loop_config().clone();
+
+    match kind {
+        chela_providers::ProviderKind::ChatGptCodex => {
+            let runtime = tokio::runtime::Runtime::new()
+                .map_err(|error| format!("tokio runtime for {model}: {error}"))?;
+            let resolution = runtime
+                .block_on(chela_providers::codex_auth_store::resolve_for_profile(
+                    "default",
+                ))
+                .map_err(|error| format!("codex auth for {model}: {error}"))?;
+            let codex_auth = resolution.ok_or_else(|| {
+                format!(
+                    "no ChatGPT/Codex auth found for fallback {model} — run `chela login codex`"
+                )
+            })?;
+            let client = chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new(codex_auth.access_token),
+                codex_auth.account_id,
+            )
+            .with_base_url(std::env::var("CHATGPT_CODEX_BASE_URL").unwrap_or_else(|_| {
+                chela_providers::ProviderKind::ChatGptCodex
+                    .default_base_url()
+                    .to_string()
+            }));
+            let c = chela_tools::ChatGptCodexRuntimeClient::new_from_client(
+                client,
+                model,
+                loop_config,
+                allowed.clone(),
+            )
+            .map_err(|error| format!("init fallback {model}: {error}"))?;
+            Ok(Box::new(c))
+        }
+        chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
+            let api_key = match &auth {
+                chela_providers::AuthSource::ApiKey(key) => key.clone(),
+                _ => {
+                    return Err(format!(
+                        "{kind:?} requires API key auth for fallback {model}"
+                    ))
+                }
+            };
+            let mut client = chela_providers::openai::OpenAIClient::new(api_key);
+            if kind == chela_providers::ProviderKind::GLM {
+                let glm_url = std::env::var("GLM_BASE_URL")
+                    .unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".to_string());
+                client = client.with_base_url(glm_url);
+            } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
+                client = client.with_base_url(url);
+            }
+            let c = chela_tools::OpenAIRuntimeClient::new_from_client(
+                client,
+                model,
+                loop_config,
+                allowed.clone(),
+            )
+            .map_err(|error| format!("init fallback {model}: {error}"))?;
+            Ok(Box::new(c))
+        }
+        chela_providers::ProviderKind::Anthropic => {
+            let c = AnthropicRuntimeClient::with_auth(auth, model, loop_config, allowed.clone())
+                .map_err(|error| format!("init fallback {model}: {error}"))?;
+            Ok(Box::new(c))
+        }
+    }
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
@@ -1292,6 +1421,66 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         }
     };
 
+    // chela#325: wrap the primary client with FallbackApiClient when
+    // --fallback named any models. No --fallback → api_client passes through
+    // unchanged, so existing behaviour (no wrapping) is untouched (AC3).
+    let api_client: Box<dyn chela_kernel::ApiClient> = if options.fallback_models.is_empty() {
+        api_client
+    } else {
+        use chela_providers::fallback::{
+            normalize_model_name, plan_provider_groups, provider_name_for_model, FallbackApiClient,
+        };
+        let specs: Vec<(String, Vec<String>)> = options
+            .fallback_models
+            .iter()
+            .map(|raw| {
+                let normalized = normalize_model_name(raw);
+                (
+                    provider_name_for_model(&normalized).to_string(),
+                    vec![normalized],
+                )
+            })
+            .collect();
+        let groups = plan_provider_groups(&model_for_pricing, &specs);
+        let primary_provider = provider_name_for_model(&model_for_pricing);
+
+        let mut fb = FallbackApiClient::new(
+            primary_provider.to_string(),
+            api_client,
+            model_for_pricing.clone(),
+        );
+        // `groups[0]` always starts with the primary model (plan_provider_groups'
+        // own invariant) — the `continue` below skips it so it is never built
+        // twice. Every OTHER entry at index 0 of its group is a genuinely new
+        // provider (add_provider); anything after that shares the group's
+        // client pool (add_model).
+        for (provider, models) in &groups {
+            for (i, fb_model) in models.iter().enumerate() {
+                if *fb_model == model_for_pricing {
+                    continue;
+                }
+                match build_bare_client(fb_model, &config, &allowed) {
+                    Ok(client) => {
+                        if i == 0 && provider.as_str() != primary_provider {
+                            fb = fb.add_provider(provider.clone(), client, fb_model.clone());
+                        } else {
+                            fb = fb.add_model(client, fb_model.clone());
+                        }
+                    }
+                    Err(warning) => {
+                        // AC4: a fallback that fails to build (auth missing,
+                        // init error) is a warning, not a startup blocker —
+                        // the primary client still works.
+                        eprintln!("[fallback] skipping {fb_model}: {warning}");
+                    }
+                }
+            }
+        }
+        Box::new(fb.on_fallback(|from, to| {
+            eprintln!("═══ FALLBACK: {from} → {to} ═══");
+        }))
+    };
+
     let mut runtime = ConversationRuntime::new(
         Session::new(),
         api_client,
@@ -1370,6 +1559,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         output_format,
         verbose: options.verbose,
         trusted_paths: options.trusted_paths,
+        fallback_models: options.fallback_models,
     }) {
         Ok(b) => b,
         Err(code) => return code,
@@ -2428,6 +2618,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2455,8 +2646,157 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
+    }
+
+    // chela#325 AC1: a single --fallback model is parsed and threaded into
+    // OneShotOptions (which build_runtime later consumes to wrap the client).
+    #[test]
+    fn parses_single_fallback_model() {
+        let parsed = Cli::parse(&args(&[
+            "--model",
+            "glm-5.2",
+            "--fallback",
+            "claude-opus-4-6",
+            "-p",
+            "task",
+        ]))
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::OneShot(OneShotOptions {
+                prompt: "task".to_string(),
+                model: Some("glm-5.2".to_string()),
+                cwd: None,
+                policy: None,
+                auth: None,
+                output_format: OutputFormat::StreamJson,
+                verbose: false,
+                trusted_paths: Vec::new(),
+                fallback_models: vec!["claude-opus-4-6".to_string()],
+            })
+        );
+    }
+
+    // chela#325 AC2: comma-separated values in one flag configure multiple
+    // fallbacks, in order.
+    #[test]
+    fn parses_comma_separated_fallback_models() {
+        let parsed = Cli::parse(&args(&[
+            "--model",
+            "claude-opus-4-6",
+            "--fallback",
+            "glm-5.2,gpt-5.5",
+            "-p",
+            "task",
+        ]))
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            Cli::OneShot(OneShotOptions {
+                prompt: "task".to_string(),
+                model: Some("claude-opus-4-6".to_string()),
+                cwd: None,
+                policy: None,
+                auth: None,
+                output_format: OutputFormat::StreamJson,
+                verbose: false,
+                trusted_paths: Vec::new(),
+                fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
+            })
+        );
+    }
+
+    // --fallback is repeatable, like --trusted-path: each occurrence appends
+    // rather than overwriting the previous one.
+    #[test]
+    fn fallback_flag_is_repeatable_and_accumulates() {
+        let parsed = Cli::parse(&args(&[
+            "-p",
+            "task",
+            "--fallback",
+            "glm-5.2",
+            "--fallback",
+            "gpt-5.5",
+        ]))
+        .expect("parse");
+        match parsed {
+            Cli::OneShot(OneShotOptions {
+                fallback_models, ..
+            }) => {
+                assert_eq!(
+                    fallback_models,
+                    vec!["glm-5.2".to_string(), "gpt-5.5".to_string()]
+                );
+            }
+            other => panic!("expected OneShot, got {other:?}"),
+        }
+    }
+
+    // Empty segments (trailing/leading/double commas) must not produce blank
+    // model strings that would later fail provider detection.
+    #[test]
+    fn fallback_filters_empty_segments() {
+        let parsed =
+            Cli::parse(&args(&["-p", "task", "--fallback", "glm-5.2,,gpt-5.5,"])).expect("parse");
+        match parsed {
+            Cli::OneShot(OneShotOptions {
+                fallback_models, ..
+            }) => {
+                assert_eq!(
+                    fallback_models,
+                    vec!["glm-5.2".to_string(), "gpt-5.5".to_string()]
+                );
+            }
+            other => panic!("expected OneShot, got {other:?}"),
+        }
+    }
+
+    // --fallback threads through the Interactive path too (CommonOptions),
+    // not just OneShotOptions.
+    #[test]
+    fn fallback_flag_parses_in_interactive_mode() {
+        let parsed = Cli::parse(&args(&["--interactive", "--fallback", "glm-5.2"])).expect("parse");
+        match parsed {
+            Cli::Interactive(CommonOptions {
+                fallback_models, ..
+            }) => {
+                assert_eq!(fallback_models, vec!["glm-5.2".to_string()]);
+            }
+            other => panic!("expected Interactive, got {other:?}"),
+        }
+    }
+
+    // chela#325: agent/ models are subprocess-based and build_bare_client has
+    // no arm for them — this must be a hard CONFIG error at parse time, not
+    // the AC4 warn-and-skip path used for auth failures.
+    #[test]
+    fn fallback_rejects_agent_model() {
+        let error = Cli::parse(&args(&[
+            "-p",
+            "task",
+            "--fallback",
+            "agent/claude-sonnet-5",
+        ]))
+        .expect_err("agent/ fallback must be rejected");
+        assert!(error.contains("agent/"), "{error}");
+        assert!(error.contains("--fallback"), "{error}");
+    }
+
+    // The agent/ guard must catch a rejected model anywhere in a
+    // comma-separated list, not just when it is first.
+    #[test]
+    fn fallback_rejects_agent_model_mixed_with_valid_ones() {
+        let error = Cli::parse(&args(&[
+            "-p",
+            "task",
+            "--fallback",
+            "glm-5.2,agent/claude-sonnet-5",
+        ]))
+        .expect_err("agent/ fallback must be rejected even when not first");
+        assert!(error.contains("agent/claude-sonnet-5"), "{error}");
     }
 
     #[test]
@@ -2473,6 +2813,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
 
@@ -2488,6 +2829,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2752,6 +3094,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2769,6 +3112,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2799,6 +3143,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2923,6 +3268,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2945,6 +3291,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -2965,6 +3312,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }
@@ -3008,6 +3356,7 @@ mod tests {
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                fallback_models: Vec::new(),
             })
         );
     }

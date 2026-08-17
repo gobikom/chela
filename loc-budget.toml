@@ -58,7 +58,15 @@ chela-rpc = 1500
 # 2400 -> 2460 (chela#309/#310): agents_dir() resolution + with_agents_dir
 # wiring in build_runtime (~20 prod LOC) — CLI glue that necessarily stays in
 # the binary crate, same rationale as the v1.2.0 additions above.
-chela = 2460
+# 2460 -> 2650 (chela#325): wire FallbackApiClient into the CLI — --fallback
+# parsing + agent/ rejection guard, build_bare_client() extracted from the
+# primary auth match arms (bare Box<dyn ApiClient> construction, no
+# bridge/extra_tools/skill_spec), and the FallbackApiClient wrapper
+# construction (provider-group planning, per-model client build with
+# warn-and-skip on auth failure, stderr fallback banner). CLI glue that
+# necessarily stays in the binary crate, same rationale as the ChatGptCodex
+# and agents_dir growth above.
+chela = 2650
 
 [total]
 max = 25000
@@ -151,4 +159,9 @@ chela-transport = 1147
 # presence is asserted through parsing.
 # 1070 -> 1070 (chela#309/#310): no new binary-crate tests — agents dir is
 # exercised through chela-tools; the +15 prod LOC above carries no test delta.
-chela = 1071
+# 1071 -> 1223 (chela#325): parses_single_fallback_model, parses_comma_separated_fallback_models,
+# fallback_flag_is_repeatable_and_accumulates, fallback_filters_empty_segments,
+# fallback_flag_parses_in_interactive_mode, fallback_rejects_agent_model,
+# fallback_rejects_agent_model_mixed_with_valid_ones, plus fallback_models: Vec::new()
+# threaded into every existing CLI-parse test initializer.
+chela = 1223
