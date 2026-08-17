@@ -62,9 +62,8 @@ impl Sleeper for RealSleeper {
 }
 
 /// One provider: a name plus the models reachable through its endpoint/auth.
-#[allow(dead_code)]
 struct ProviderGroup {
-    provider_name: String,
+    _provider_name: String,
     models: Vec<ModelEntry>,
 }
 
@@ -108,7 +107,7 @@ impl FallbackApiClient {
     pub fn new(provider_name: String, client: Box<dyn ApiClient>, model_name: String) -> Self {
         Self {
             groups: vec![ProviderGroup {
-                provider_name,
+                _provider_name: provider_name,
                 models: vec![ModelEntry { client, model_name }],
             }],
             active_group: 0,
@@ -133,7 +132,7 @@ impl FallbackApiClient {
     /// Append a NEW provider group (different endpoint/auth).
     pub fn add_provider(mut self, name: String, client: Box<dyn ApiClient>, model: String) -> Self {
         self.groups.push(ProviderGroup {
-            provider_name: name,
+            _provider_name: name,
             models: vec![ModelEntry {
                 client,
                 model_name: model,
@@ -339,7 +338,6 @@ const STATUS_CONTEXTS: &[&str] = &[
     "http ",
     "http status ",
     "api returned ",
-    "returned ",
 ];
 const PROVIDER_PHRASES: &[&str] = &[
     "bad gateway",
@@ -383,6 +381,9 @@ enum Class {
 /// transport phrases so "408 request timeout" lands on the MODEL row, not the
 /// transport row.
 fn classify(error: &RuntimeError) -> Class {
+    if error.is_auth_failure() {
+        return Class::NonRetryable;
+    }
     let lower = error.to_string().to_lowercase();
     if PROVIDER_STATUSES
         .iter()
