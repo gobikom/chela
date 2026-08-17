@@ -71,19 +71,28 @@ SEARCH_PATHS=(
 #                 output, which may quote anything at all.
 #   tools         bench-analysis utilities (report generators); format captured
 #                 benchmark data rather than assert properties about the codebase.
-#   .claude .codex .serena .prp
+#   .agents .claude .claude-plugin .codex .gemini .opencode .serena .prp .thclaws
 #                 agent-harness configuration, not claims about this code.
+#   .githooks     local git hooks (pre-commit, LOC updater); dev tooling.
+#   AGENTS.md     PRP-framework generic adapter symlink (install.sh); not editable here.
 #   target Cargo.lock
 #                 generated.
 #   LICENSE-*     upstream licence text.
 NOT_SCANNED=(
+  .agents
   .claude
+  .claude-plugin
   .codex
+  .gemini
   .git
+  .githooks
   .gitignore
+  .opencode
   .prp
   .prp-output
   .serena
+  .thclaws
+  AGENTS.md
   bench
   tools
   target
