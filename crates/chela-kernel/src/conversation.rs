@@ -965,6 +965,16 @@ where
                                 text_buf.clear();
                             }
                             self.observer.on_tool_call("subprocess", name, input);
+                            // chela#336: emit PhaseChange AFTER on_tool_call,
+                            // matching the direct-API path's event ordering.
+                            if name == "report_phase" {
+                                self.handle_report_phase(input);
+                            } else if name == "skill" {
+                                if let Some(phase) = skill_to_phase(input) {
+                                    self.observer
+                                        .on_phase_change(None, &phase, None, None, None);
+                                }
+                            }
                         }
                         AssistantEvent::SubprocessPolicyBlock { policy_id, reason } => {
                             self.observer.on_policy_block(policy_id, reason);
@@ -2933,6 +2943,7 @@ mod tests {
     enum ObserverCall {
         Text(String),
         ToolCall { id: String, name: String },
+        PhaseChange { to: String },
     }
 
     struct RecordingObserver {
@@ -2961,6 +2972,18 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
             });
+        }
+        fn on_phase_change(
+            &mut self,
+            _from: Option<&str>,
+            to: &str,
+            _step: Option<u32>,
+            _total: Option<u32>,
+            _label: Option<&str>,
+        ) {
+            self.calls
+                .borrow_mut()
+                .push(ObserverCall::PhaseChange { to: to.to_string() });
         }
     }
 
@@ -3068,6 +3091,83 @@ mod tests {
 
         let calls = unsafe { &*observer_ptr }.calls();
         assert_eq!(calls, vec![ObserverCall::Text("hello".to_string())]);
+    }
+
+    #[test]
+    fn subprocess_report_phase_emits_phase_change() {
+        let events = vec![
+            AssistantEvent::SubprocessToolCall {
+                name: "report_phase".to_string(),
+                input: r#"{"phase":"implementing","step":2,"total":5,"label":"lib.rs"}"#
+                    .to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let _ = runtime.run_turn("test");
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(
+            calls,
+            vec![
+                ObserverCall::ToolCall {
+                    id: "subprocess".to_string(),
+                    name: "report_phase".to_string(),
+                },
+                ObserverCall::PhaseChange {
+                    to: "implementing".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn subprocess_skill_emits_auto_phase() {
+        let events = vec![
+            AssistantEvent::SubprocessToolCall {
+                name: "skill".to_string(),
+                input: r#"{"skill":"prp-core:prp-plan"}"#.to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let _ = runtime.run_turn("test");
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(
+            calls,
+            vec![
+                ObserverCall::ToolCall {
+                    id: "subprocess".to_string(),
+                    name: "skill".to_string(),
+                },
+                ObserverCall::PhaseChange {
+                    to: "planning".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn subprocess_unknown_skill_no_phase_change() {
+        let events = vec![
+            AssistantEvent::SubprocessToolCall {
+                name: "skill".to_string(),
+                input: r#"{"skill":"custom-skill"}"#.to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let _ = runtime.run_turn("test");
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(
+            calls,
+            vec![ObserverCall::ToolCall {
+                id: "subprocess".to_string(),
+                name: "skill".to_string(),
+            },]
+        );
     }
 
     // ---- chela#276: interactive persistence reset tests ----

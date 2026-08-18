@@ -106,7 +106,10 @@ chela-context = 1457
 # existing test executors.
 # 3813 -> 3862 (chela#311/#312): phase_tests module (skill_to_phase mapping,
 # unknown-skill, invalid-input tests).
-chela-kernel = 3862
+# 3862 -> 3946 (chela#336): subprocess phase tests (report_phase emits,
+# skill auto-phase emits, unknown-skill no-phase) + PhaseChange variant
+# on RecordingObserver + on_phase_change impl.
+chela-kernel = 3946
 chela-policy = 492
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
