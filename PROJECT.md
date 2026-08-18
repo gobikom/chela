@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.11.1 (2026-08-17): agent_send + agent_list built-in tools (#309/#310, PR #314) + post-review fixes (PR #319). v1.10.0: trusted paths, ping_reply, skill engine (#301-303). Next: v2 Smarter Core epic (#283), #285 Task State Machine first. Plans approved: #311/#312 observability (R4), #313 model fallback (R6).
+**Status:** active — v1.13.0 (2026-08-18): agent observability — PhaseChange events, report_phase tool, PRP skill auto-phasing, agent_status query, stderr phase banner (#311/#312, subprocess fix #336/#338). v1.12.x: model fallback chain (#313). v1.11.x: agent comm (#309/#310). Next: v2 Smarter Core epic (#283), #285 Task State Machine first (plan APPROVED R10).
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
