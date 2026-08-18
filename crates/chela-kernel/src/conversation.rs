@@ -466,6 +466,19 @@ pub struct TurnSummary {
 /// set are rejected to match the tool schema's `additionalProperties: false`.
 const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label"];
 
+/// Strip an MCP bridge prefix (`mcp__<server>__`) to get the bare tool name.
+/// In bridge mode, subprocess tools arrive as e.g. `mcp__chela__report_phase`;
+/// in direct-API mode they arrive as `report_phase`. Returns the input
+/// unchanged when no prefix is present.
+fn strip_mcp_prefix(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some(pos) = rest.find("__") {
+            return &rest[pos + 2..];
+        }
+    }
+    name
+}
+
 /// Map a skill tool invocation to a canonical phase name (chela#311).
 /// Returns `None` for unknown skills — only PRP workflow skills auto-phase.
 fn skill_to_phase(input: &str) -> Option<String> {
@@ -967,9 +980,12 @@ where
                             self.observer.on_tool_call("subprocess", name, input);
                             // chela#336: emit PhaseChange AFTER on_tool_call,
                             // matching the direct-API path's event ordering.
-                            if name == "report_phase" {
+                            // In bridge mode, tool names arrive MCP-prefixed
+                            // (e.g. mcp__chela__report_phase) — strip to match.
+                            let bare = strip_mcp_prefix(name);
+                            if bare == "report_phase" {
                                 self.handle_report_phase(input);
-                            } else if name == "skill" {
+                            } else if bare == "skill" {
                                 if let Some(phase) = skill_to_phase(input) {
                                     self.observer
                                         .on_phase_change(None, &phase, None, None, None);
@@ -3170,6 +3186,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn subprocess_mcp_prefixed_report_phase_emits() {
+        let events = vec![
+            AssistantEvent::SubprocessToolCall {
+                name: "mcp__chela__report_phase".to_string(),
+                input: r#"{"phase":"reviewing","step":1,"total":2}"#.to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let _ = runtime.run_turn("test");
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(
+            calls,
+            vec![
+                ObserverCall::ToolCall {
+                    id: "subprocess".to_string(),
+                    name: "mcp__chela__report_phase".to_string(),
+                },
+                ObserverCall::PhaseChange {
+                    to: "reviewing".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn subprocess_mcp_prefixed_skill_auto_phases() {
+        let events = vec![
+            AssistantEvent::SubprocessToolCall {
+                name: "mcp__chela__skill".to_string(),
+                input: r#"{"skill":"prp-core:prp-implement"}"#.to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, observer_ptr) = subprocess_runtime(events);
+        let _ = runtime.run_turn("test");
+
+        let calls = unsafe { &*observer_ptr }.calls();
+        assert_eq!(
+            calls,
+            vec![
+                ObserverCall::ToolCall {
+                    id: "subprocess".to_string(),
+                    name: "mcp__chela__skill".to_string(),
+                },
+                ObserverCall::PhaseChange {
+                    to: "implementing".to_string(),
+                },
+            ]
+        );
+    }
+
     // ---- chela#276: interactive persistence reset tests ----
 
     #[test]
@@ -3744,6 +3814,17 @@ mod tests {
         fn invalid_input_returns_none() {
             assert!(skill_to_phase("not json").is_none());
             assert!(skill_to_phase(r#"{"other":"field"}"#).is_none());
+        }
+
+        #[test]
+        fn strip_mcp_prefix_extracts_bare_name() {
+            use crate::conversation::strip_mcp_prefix;
+            assert_eq!(strip_mcp_prefix("report_phase"), "report_phase");
+            assert_eq!(strip_mcp_prefix("mcp__chela__report_phase"), "report_phase");
+            assert_eq!(strip_mcp_prefix("mcp__chela__skill"), "skill");
+            assert_eq!(strip_mcp_prefix("mcp__oracle__search"), "search");
+            assert_eq!(strip_mcp_prefix("mcp__nodelimiter"), "mcp__nodelimiter");
+            assert_eq!(strip_mcp_prefix("bash"), "bash");
         }
     }
 }

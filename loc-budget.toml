@@ -109,7 +109,8 @@ chela-context = 1457
 # 3862 -> 3946 (chela#336): subprocess phase tests (report_phase emits,
 # skill auto-phase emits, unknown-skill no-phase) + PhaseChange variant
 # on RecordingObserver + on_phase_change impl.
-chela-kernel = 3946
+# 3946 -> 4006 (chela#336b): MCP-prefix subprocess tests + strip_mcp_prefix test.
+chela-kernel = 4006
 chela-policy = 492
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
