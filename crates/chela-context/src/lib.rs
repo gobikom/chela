@@ -25,7 +25,8 @@ pub use render::{
     QUARTER_ABOVE_PCT,
 };
 pub use session::{
-    ContentBlock, ConversationMessage, MessageRole, Session, SessionError, UNASSIGNED_MESSAGE_ID,
+    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, MessageRole, Session,
+    SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,

@@ -33,7 +33,14 @@ chela-kernel = 6000
 # `chela` CLI crate into chela-tools alongside the RuntimeClient wrappers it
 # constructs. Also picked up the --auth subscription fix and the
 # add_provider/add_model group-assignment fix the review found.
-chela-tools = 6000
+# 6000 -> 6100 (chela#285): task-state tool specs (set_task_goal, update_task_ac,
+# task_phase) plus runtime-handled acknowledgement fallback; the kernel owns dispatch.
+# 6100 -> 6200 (chela#285 review H1/H2): agent-bridge task-state wiring — call_tool
+# routing to the kernel's shared parser, task-state context fields/accessors on
+# PolicyAwareBridge, phase-aware policy_context_for_call, ApiClient forwarding on
+# AnthropicRuntimeClient (~55 prod LOC). The parsing itself lives in chela-kernel's
+# public apply_task_tool_call; what stays here is bridge glue that cannot move.
+chela-tools = 6200
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -100,7 +107,7 @@ max = 25000
 [test_loc_baseline]
 # 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
 # 1453 -> 1457 (chela#290): glob_search/http_fetch budget-table test lines.
-chela-context = 1457
+chela-context = 1540
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
@@ -120,9 +127,13 @@ chela-context = 1457
 # 3862 -> 3946 (chela#336): subprocess phase tests (report_phase emits,
 # skill auto-phase emits, unknown-skill no-phase) + PhaseChange variant
 # on RecordingObserver + on_phase_change impl.
+# 4178 -> 4278 (chela#285 review): bridge-loop regression test — bridge-mutated
+# state flows back to runtime/session AND into the next request's system prompt
+# (the external reviewer's suggested test; kernel-side contract, wrapper side
+# covered by chela-providers tests from 06f7e9b).
 # 3946 -> 4006 (chela#336b): MCP-prefix subprocess tests + strip_mcp_prefix test.
-chela-kernel = 4006
-chela-policy = 492
+chela-kernel = 4278
+chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -132,7 +143,11 @@ chela-policy = 492
 # unkeyed-delta-dropped, CRLF framing, error-event surfacing, malformed-item skip tests.
 # 4517 -> 4527: same tests after cargo fmt reflowed the new call sites.
 # 4527 -> 4534 (chela#290): fmt reflow of the or_else->or clippy fix line.
-chela-providers = 5156
+# 5156 -> 5258 (chela#285 review H1): FallbackApiClient task-state forwarding
+# tests — context reaches active and same-turn-fallback candidates, update
+# flows back exactly once, None preserved, reset drops stored state, plus the
+# ScriptedClient recording hooks those tests assert against.
+chela-providers = 5258
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
@@ -162,7 +177,10 @@ chela-rpc = 614
 # a_build_failure_at_the_start_of_a_group_does_not_swallow_a_later_model_into_the_wrong_group
 # (scripted-client regression test for the add_provider/add_model group-
 # assignment fix) + wrap_with_fallback_is_a_no_op_with_no_fallback_models.
-chela-tools = 4342
+# 4348 -> 4450 (chela#285 review H1/H2): bridge task-state integration tests —
+# state mutation + runtime take, AC-gated done, planning-phase bash denial with
+# mid-turn lift, no-state error (4 tests).
+chela-tools = 4450
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

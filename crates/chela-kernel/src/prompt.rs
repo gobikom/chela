@@ -6,6 +6,8 @@
 //! 1K-LOC upstream config loader. Instruction-file discovery, the git snapshot,
 //! and the prompt-budget truncation are kept verbatim. See PATCHES.md.
 
+use chela_context::{AcStatus, TaskState};
+
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -167,7 +169,45 @@ impl SystemPromptBuilder {
     }
 }
 
+/// Render the structured task state into a compact model-facing prompt section.
+///
+/// This is appended every turn when a task exists (chela#285 AC3). It is
+/// deliberately terse: the goal, phase, up to ten plan steps, and the AC
+/// checklist. Full history stays in messages; this section is the non-
+/// compactable control plane.
 #[must_use]
+pub fn render_task_state(state: &TaskState) -> String {
+    let mut lines = vec![
+        "# Current Task State".to_string(),
+        format!("Phase: {}", state.phase.as_str()),
+        format!("Goal: {}", state.goal),
+    ];
+    if !state.plan.is_empty() {
+        lines.push("Plan:".to_string());
+        for (i, step) in state.plan.iter().take(10).enumerate() {
+            lines.push(format!("  {}. {}", i + 1, step));
+        }
+        if state.plan.len() > 10 {
+            lines.push(format!("  ... {} more step(s)", state.plan.len() - 10));
+        }
+    }
+    if !state.acceptance_criteria.is_empty() {
+        lines.push("Acceptance Criteria:".to_string());
+        for ac in &state.acceptance_criteria {
+            let marker = match ac.status {
+                AcStatus::Pending => "[ ]",
+                AcStatus::Passed => "[x]",
+                AcStatus::Failed => "[!]",
+            };
+            lines.push(format!("  {marker} {}: {}", ac.id, ac.description));
+        }
+    }
+    lines.join(
+        "
+",
+    )
+}
+
 pub fn prepend_bullets(items: Vec<String>) -> Vec<String> {
     items.into_iter().map(|item| format!(" - {item}")).collect()
 }
@@ -472,7 +512,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("time should be after epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!("runtime-prompt-{nanos}"))
+        // Use /tmp directly, not std::env::temp_dir(): the agent sandbox can
+        // set TMPDIR under this repository, which makes ancestor instruction
+        // discovery pick up the workspace CLAUDE.md and breaks these fixtures'
+        // isolation.
+        std::path::PathBuf::from("/tmp").join(format!("runtime-prompt-{nanos}"))
     }
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {

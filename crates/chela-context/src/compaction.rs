@@ -368,6 +368,12 @@ pub fn rebuild_session(previous: &Session, messages: Vec<ConversationMessage>) -
         .collect::<Vec<_>>();
     let mut session = Session::with_messages(previous.version, messages);
     session.next_id = session.next_id.max(next_id);
+    // chela#285: task state is not a message, so nothing above could carry it —
+    // `with_messages` constructs a fresh Session with `task_state: None` by
+    // contract. The copy is EXPLICIT here because this is the only place that
+    // holds both the old and the new session: without it, every compaction
+    // round silently discards the task the model declared.
+    session.task_state = previous.task_state.clone();
     session
 }
 
@@ -762,5 +768,27 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(ids.len(), unique.len(), "duplicate ids: {ids:?}");
+    }
+
+    #[test]
+    fn rebuild_session_preserves_task_state() {
+        // chela#285 AC4: compaction must not discard the structured task.
+        // `with_messages` resets task_state to None by contract, so this only
+        // passes if `rebuild_session` copies it explicitly.
+        let mut previous = session_of(vec![user("one"), user("two")]);
+        previous.task_state = Some(crate::session::TaskState {
+            goal: "survive compaction".to_string(),
+            plan: vec!["step 1".to_string()],
+            acceptance_criteria: vec![crate::session::AcceptanceCriterion {
+                id: "AC1".to_string(),
+                description: "state survives".to_string(),
+                status: crate::session::AcStatus::Pending,
+            }],
+            phase: crate::session::TaskPhase::Executing,
+        });
+
+        let rebuilt = rebuild_session(&previous, vec![user("summary")]);
+
+        assert_eq!(rebuilt.task_state, previous.task_state);
     }
 }

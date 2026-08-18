@@ -30,23 +30,24 @@ pub use config::{
     ConfigError, EventLogConfig, LoopConfig, OAuthConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
-    done_reported_success, evaluate_policy, parse_ping_prefix, ApiClient, ApiRequest,
-    AssistantEvent, BridgeCallResult, BridgeTool, BridgeToolHandler, ConversationRuntime,
-    NoopObserver, PingContext, RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor,
-    StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
+    apply_task_tool_call, done_reported_success, evaluate_policy, is_task_state_tool,
+    parse_ping_prefix, ApiClient, ApiRequest, AssistantEvent, BridgeCallResult, BridgeTool,
+    BridgeToolHandler, ConversationRuntime, NoopObserver, PingContext, RuntimeError,
+    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor,
+    TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
-    load_system_prompt, prepend_bullets, ContextFile, ProjectContext, PromptBuildError,
-    SystemPromptBuilder, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    load_system_prompt, prepend_bullets, render_task_state, ContextFile, ProjectContext,
+    PromptBuildError, SystemPromptBuilder, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
 
 // Re-exported so `chela-tools` / `chela-providers` can depend on the kernel
 // alone for the shared context types.
 pub use chela_context::{
-    ContentBlock, ConversationMessage, MessageRole, Session, SessionError, TokenBudget, TokenUsage,
-    UsageTracker,
+    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, MessageRole, Session,
+    SessionError, TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
 };
 
 /// Serialises tests that mutate process-wide environment variables.

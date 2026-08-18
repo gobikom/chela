@@ -304,6 +304,12 @@ impl Default for ToolOutputBudgets {
                 // chela#311/#312: report_phase returns a one-line ack;
                 // agent_status returns a small JSON status envelope.
                 ("report_phase", 20_000),
+                // chela#285: task-state tools return tiny acknowledgements or
+                // gate errors; they are model-facing control-plane calls, not
+                // payload echoes.
+                ("set_task_goal", 20_000),
+                ("update_task_ac", 20_000),
+                ("task_phase", 20_000),
                 ("agent_status", 20_000),
                 ("done", NO_TRUNCATION),
             ]
@@ -740,6 +746,9 @@ mod tests {
         assert_eq!(budgets.for_tool("write_file"), DEFAULT_MAX_OUTPUT_CHARS);
         assert_eq!(budgets.for_tool("glob_search"), 20_000);
         assert_eq!(budgets.for_tool("http_fetch"), 50_000);
+        assert_eq!(budgets.for_tool("set_task_goal"), 20_000);
+        assert_eq!(budgets.for_tool("update_task_ac"), 20_000);
+        assert_eq!(budgets.for_tool("task_phase"), 20_000);
         assert_eq!(budgets.for_tool("done"), NO_TRUNCATION);
     }
 

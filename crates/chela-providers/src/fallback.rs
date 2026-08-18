@@ -38,7 +38,7 @@
 //! explicit `status:`/`http` contexts. Bare numbers never match (R4: a body
 //! containing "502" is not a status).
 
-use chela_kernel::{ApiClient, ApiRequest, PingContext, RuntimeError, StreamOutcome};
+use chela_kernel::{ApiClient, ApiRequest, PingContext, RuntimeError, StreamOutcome, TaskState};
 
 use crate::provider::ProviderKind;
 
@@ -100,6 +100,15 @@ pub struct FallbackApiClient {
     /// Stored in the wrapper and applied inside `try_model`, so a same-turn
     /// fallback model still receives the turn's ping routing (F12).
     current_ping: Option<PingContext>,
+    /// Stored in the wrapper and applied inside `try_model`, mirroring the
+    /// ping pattern (F12): the kernel pushes task state EVERY turn, before
+    /// any candidate may fail over, so every candidate — including one a
+    /// mid-turn failover lands on — must receive it. Without this, an
+    /// agent/ primary under `--fallback` never sees the live task state:
+    /// its bridge's task tools still execute (the model sees them "work")
+    /// but every mutation dies in the wrapper and nothing persists —
+    /// chela#285 review H1.
+    current_task_state: Option<TaskState>,
 }
 
 impl FallbackApiClient {
@@ -116,6 +125,7 @@ impl FallbackApiClient {
             on_fallback: None,
             sleeper: Box::new(RealSleeper),
             current_ping: None,
+            current_task_state: None,
         }
     }
 
@@ -170,6 +180,15 @@ impl FallbackApiClient {
             self.groups[group_idx].models[model_idx]
                 .client
                 .set_ping_context(ping.clone());
+        }
+        if let Some(ref state) = self.current_task_state {
+            self.groups[group_idx].models[model_idx]
+                .client
+                .set_task_state_context(Some(state.clone()));
+        } else {
+            self.groups[group_idx].models[model_idx]
+                .client
+                .set_task_state_context(None);
         }
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
@@ -295,7 +314,23 @@ impl ApiClient for FallbackApiClient {
         self.active_group = 0;
         self.active_model = 0;
         self.current_ping = None;
+        self.current_task_state = None;
         Ok(())
+    }
+
+    fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
+        self.current_task_state = task_state;
+    }
+
+    /// Pull a bridge-mode mutation from the ACTIVE candidate. Polling every
+    /// candidate would be wrong twice over: `take` is destructive, so it
+    /// would steal an update belonging to the active client, and a failed-
+    /// over client's bridge was never sent this turn's context (its
+    /// subprocess is dead anyway).
+    fn take_task_state_update(&mut self) -> Option<TaskState> {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .take_task_state_update()
     }
 
     fn set_ping_context(&mut self, ping: PingContext) {
@@ -488,6 +523,10 @@ mod tests {
         attempts: Arc<Mutex<usize>>,
         pings: Arc<Mutex<Vec<String>>>,
         resets: Arc<Mutex<usize>>,
+        /// Recorded goals from `set_task_state_context` pushes (None → "<none>").
+        task_goals: Arc<Mutex<Vec<String>>>,
+        /// A pending update `take_task_state_update` hands out once.
+        pending_update: Arc<Mutex<Option<TaskState>>>,
     }
 
     impl ScriptedClient {
@@ -498,6 +537,8 @@ mod tests {
                 attempts: Arc::new(Mutex::new(0)),
                 pings: Arc::new(Mutex::new(Vec::new())),
                 resets: Arc::new(Mutex::new(0)),
+                task_goals: Arc::new(Mutex::new(Vec::new())),
+                pending_update: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -515,6 +556,14 @@ mod tests {
 
         fn ping_callers(&self) -> Vec<String> {
             self.pings.lock().unwrap().clone()
+        }
+
+        fn recorded_task_goals(&self) -> Vec<String> {
+            self.task_goals.lock().unwrap().clone()
+        }
+
+        fn stage_update(&self, goal: &str) {
+            *self.pending_update.lock().unwrap() = Some(TaskState::new(goal));
         }
     }
 
@@ -539,6 +588,18 @@ mod tests {
 
         fn set_ping_context(&mut self, ping: PingContext) {
             self.pings.lock().unwrap().push(ping.caller.clone());
+        }
+
+        fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
+            let goal = task_state
+                .as_ref()
+                .map(|s| s.goal.clone())
+                .unwrap_or_else(|| "<none>".to_string());
+            self.task_goals.lock().unwrap().push(goal);
+        }
+
+        fn take_task_state_update(&mut self) -> Option<TaskState> {
+            self.pending_update.lock().unwrap().take()
         }
     }
 
@@ -915,6 +976,91 @@ mod tests {
         });
         assert!(fb.stream(request()).is_ok());
         assert_eq!(sonnet.ping_callers(), vec!["psak".to_string()]);
+    }
+
+    #[test]
+    fn fallback_task_state_context_reaches_every_candidate() {
+        // chela#285 review H1: the kernel pushes task state every turn; the
+        // wrapper must forward it so an agent/ primary under --fallback does
+        // not run its bridge task tools against `None`.
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone()],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        fb.set_task_state_context(Some(TaskState::new("ship it")));
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(opus.recorded_task_goals(), vec!["ship it".to_string()]);
+    }
+
+    #[test]
+    fn fallback_task_state_context_applied_to_same_turn_fallback() {
+        // Mirror of F12: the candidate a mid-turn failover lands on must
+        // still get the turn's task state.
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus, sonnet.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        fb.set_task_state_context(Some(TaskState::new("ship it")));
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(sonnet.recorded_task_goals(), vec!["ship it".to_string()]);
+    }
+
+    #[test]
+    fn fallback_task_state_update_flows_back_from_active_client() {
+        // The bridge's mutation must survive the wrapper: `take` on the
+        // wrapper must reach the ACTIVE client's pending update, exactly once.
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone()],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        opus.stage_update("mutated in bridge");
+        assert!(fb.stream(request()).is_ok());
+        let update = fb.take_task_state_update().expect("update must flow back");
+        assert_eq!(update.goal, "mutated in bridge");
+        // Take is destructive — a second take must not resurrect it.
+        assert!(fb.take_task_state_update().is_none());
+    }
+
+    #[test]
+    fn fallback_task_state_update_returns_none_when_no_bridge_mutated() {
+        // The default (pre-fix) behaviour for direct-API clients: None.
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.stream(request()).is_ok());
+        assert!(fb.take_task_state_update().is_none());
+    }
+
+    #[test]
+    fn fallback_reset_clears_task_state_context() {
+        // reset_conversation must drop the stored task state with the ping
+        // context — stale state must not survive into a new conversation.
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone()],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        fb.set_task_state_context(Some(TaskState::new("old goal")));
+        fb.reset_conversation().expect("reset");
+        fb.set_task_state_context(None);
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(opus.recorded_task_goals(), vec!["<none>".to_string()]);
     }
 
     #[test]

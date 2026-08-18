@@ -23,7 +23,7 @@ use chela_context::pricing_for_model;
 use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
 };
-use chela_policy::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyEngine};
+use chela_policy::{AllowAllPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyContext, PolicyEngine};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
@@ -876,6 +876,9 @@ fn build_policy_context(
         // about an external wrapper (e.g. an operator-run bwrap), which must not be detected
         // or inferred — that would be a claim this code cannot back up.
         confinement_active: false,
+        // chela#285: the kernel sets the phase tag per turn from its task
+        // state; the CLI's baseline context carries no phase.
+        phase_tag: None,
     }
 }
 
@@ -922,6 +925,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
         PolicyChoice::Headless => Box::new(HeadlessPolicy),
     };
+    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(policy_engine));
 
     if let Some(dir) = &options.cwd {
         if let Err(error) = std::env::set_current_dir(dir) {
@@ -1179,6 +1183,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
                 PolicyChoice::Headless => Box::new(HeadlessPolicy),
             };
+            let bridge_policy: Box<dyn PolicyEngine> =
+                Box::new(PhasePolicyLayer::new(bridge_policy));
             let bridge = chela_tools::PolicyAwareBridge::new(
                 bridge_executor,
                 bridge_policy,

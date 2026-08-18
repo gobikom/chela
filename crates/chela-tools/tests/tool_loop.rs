@@ -568,7 +568,11 @@ fn temp_workspace(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("time should move forward")
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("chela-tool-loop-{label}-{unique}"));
+    // Use /tmp directly, not std::env::temp_dir(): the agent sandbox can
+    // set TMPDIR under this repository, which makes confinement/caching tests
+    // see a workspace nested inside another Git/workspace tree instead of an
+    // isolated scratch directory.
+    let path = PathBuf::from("/tmp").join(format!("chela-tool-loop-{label}-{unique}"));
     std::fs::create_dir_all(&path).expect("create scratch workspace");
     path.canonicalize().expect("canonical scratch workspace")
 }
@@ -660,7 +664,7 @@ fn run_in_workspace(workspace: &Path, turns: Vec<&'static str>) -> Outcome {
 
 /// Remove a scratch workspace, refusing loudly if it is not where we think it is.
 fn remove_scratch(path: &Path) {
-    let temp_root = std::env::temp_dir()
+    let temp_root = PathBuf::from("/tmp")
         .canonicalize()
         .expect("canonical temp root");
     assert!(

@@ -49,13 +49,110 @@ pub struct ConversationMessage {
     pub usage: Option<TokenUsage>,
 }
 
+/// Status of one acceptance criterion in a [`TaskState`].
+///
+/// An enum rather than a `bool` because "not yet checked" and "checked and
+/// failed" are different facts the verify-before-done gate (chela#285 AC10)
+/// must tell apart - folding `Pending` into `Failed` would block `Done` on
+/// work never attempted, and folding it into `Passed` would end tasks whose
+/// checks never ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcStatus {
+    Pending,
+    Passed,
+    Failed,
+}
+
+/// One acceptance criterion: an id the model references in `update_task_ac`,
+/// a human-readable description, and its current status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptanceCriterion {
+    pub id: String,
+    pub description: String,
+    pub status: AcStatus,
+}
+
+/// Which stage a task is in. Transition VALIDITY is enforced by the kernel
+/// (see `chela-kernel`); this enum only carries the value, because
+/// `chela-context` must not depend on the kernel.
+///
+/// `Copy` so policy checks and prompt rendering can read the phase without
+/// cloning the whole state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPhase {
+    Idle,
+    Planning,
+    Executing,
+    Verifying,
+    Done,
+}
+
+impl TaskPhase {
+    /// The lowercase wire name used by the `task_phase` tool input and by the
+    /// policy layer's `phase_tag`. One mapping, in the type's home, so the
+    /// kernel's parser and the policy's tag reader cannot drift apart.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Planning => "planning",
+            Self::Executing => "executing",
+            Self::Verifying => "verifying",
+            Self::Done => "done",
+        }
+    }
+
+    /// Parse the wire name. `None` (not an error) because the caller wraps it
+    /// in a model-facing error message that names the accepted values.
+    #[must_use]
+    pub fn from_wire(name: &str) -> Option<Self> {
+        match name {
+            "idle" => Some(Self::Idle),
+            "planning" => Some(Self::Planning),
+            "executing" => Some(Self::Executing),
+            "verifying" => Some(Self::Verifying),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+}
+
+/// Structured task state: goal, plan steps, acceptance criteria, phase
+/// (chela#285). Carried on `Session` - not as a message - so message-level
+/// compaction cannot summarise it away, and the model sees it in the system
+/// prompt every turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskState {
+    pub goal: String,
+    pub plan: Vec<String>,
+    pub acceptance_criteria: Vec<AcceptanceCriterion>,
+    pub phase: TaskPhase,
+}
+
+impl TaskState {
+    /// A fresh state for a goal: no plan, no ACs, `Planning` phase - the
+    /// phase `set_task_goal` enters.
+    #[must_use]
+    pub fn new(goal: impl Into<String>) -> Self {
+        Self {
+            goal: goal.into(),
+            plan: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            phase: TaskPhase::Planning,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub version: u32,
     pub messages: Vec<ConversationMessage>,
-    /// Next id to hand out. Monotonic — persisted so ids stay stable across
+    /// Next id to hand out. Monotonic - persisted so ids stay stable across
     /// save/load cycles.
     pub next_id: u64,
+    /// Structured task state (chela#285). `None` = no task declared. Absent
+    /// in pre-#285 session files, which load as `None` - no migration.
+    pub task_state: Option<TaskState>,
 }
 
 #[derive(Debug)]
@@ -96,6 +193,7 @@ impl Session {
             version: 1,
             messages: Vec::new(),
             next_id: 1,
+            task_state: None,
         }
     }
 
@@ -113,6 +211,12 @@ impl Session {
 
     /// Rebuild a session from messages that already carry ids (compaction,
     /// restore), keeping the id allocator ahead of every id in use.
+    ///
+    /// `task_state` is `None` here BY CONTRACT: this constructor only knows
+    /// about messages. Callers that must preserve task state across a rebuild
+    /// (compaction's `rebuild_session`) copy it from the previous session
+    /// themselves — see that function. Routing the copy through this method
+    /// would require a `previous` it does not have.
     #[must_use]
     pub fn with_messages(version: u32, messages: Vec<ConversationMessage>) -> Self {
         let next_id = messages
@@ -126,6 +230,7 @@ impl Session {
             version,
             messages,
             next_id,
+            task_state: None,
         }
     }
 
@@ -159,6 +264,9 @@ impl Session {
                     .collect(),
             ),
         );
+        if let Some(task_state) = &self.task_state {
+            object.insert("task_state".to_string(), task_state_to_json(task_state));
+        }
         JsonValue::Object(object)
     }
 
@@ -184,6 +292,12 @@ impl Session {
             let persisted = u64::try_from(persisted)
                 .map_err(|_| SessionError::Format("next_id out of range".to_string()))?;
             session.next_id = session.next_id.max(persisted);
+        }
+        // A missing `task_state` key is a pre-#285 session file: `None`, not
+        // an error. A PRESENT-but-malformed one is an error — silently
+        // dropping a task the model declared loses the run's whole context.
+        if let Some(value) = object.get("task_state") {
+            session.task_state = Some(task_state_from_json(value)?);
         }
         Ok(session)
     }
@@ -487,6 +601,130 @@ fn required_u32(object: &BTreeMap<String, JsonValue>, key: &str) -> Result<u32, 
     u32::try_from(value).map_err(|_| SessionError::Format(format!("{key} out of range")))
 }
 
+fn task_state_to_json(state: &TaskState) -> JsonValue {
+    let mut object = BTreeMap::new();
+    object.insert("goal".to_string(), JsonValue::String(state.goal.clone()));
+    object.insert(
+        "plan".to_string(),
+        JsonValue::Array(
+            state
+                .plan
+                .iter()
+                .map(|step| JsonValue::String(step.clone()))
+                .collect(),
+        ),
+    );
+    object.insert(
+        "acceptance_criteria".to_string(),
+        JsonValue::Array(
+            state
+                .acceptance_criteria
+                .iter()
+                .map(|ac| {
+                    let mut ac_obj = BTreeMap::new();
+                    ac_obj.insert("id".to_string(), JsonValue::String(ac.id.clone()));
+                    ac_obj.insert(
+                        "description".to_string(),
+                        JsonValue::String(ac.description.clone()),
+                    );
+                    ac_obj.insert(
+                        "status".to_string(),
+                        JsonValue::String(
+                            match ac.status {
+                                AcStatus::Pending => "pending",
+                                AcStatus::Passed => "passed",
+                                AcStatus::Failed => "failed",
+                            }
+                            .to_string(),
+                        ),
+                    );
+                    JsonValue::Object(ac_obj)
+                })
+                .collect(),
+        ),
+    );
+    object.insert(
+        "phase".to_string(),
+        JsonValue::String(state.phase.as_str().to_string()),
+    );
+    JsonValue::Object(object)
+}
+
+fn task_state_from_json(value: &JsonValue) -> Result<TaskState, SessionError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| SessionError::Format("task_state must be an object".to_string()))?;
+    let goal = required_string(object, "goal")?;
+    let plan = object
+        .get("plan")
+        .and_then(JsonValue::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+                        SessionError::Format("task_state plan entries must be strings".to_string())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let acceptance_criteria = object
+        .get("acceptance_criteria")
+        .and_then(JsonValue::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let ac = entry.as_object().ok_or_else(|| {
+                        SessionError::Format(
+                            "task_state acceptance_criteria entries must be objects".to_string(),
+                        )
+                    })?;
+                    let status = ac
+                        .get("status")
+                        .and_then(JsonValue::as_str)
+                        .and_then(|status| match status {
+                            "pending" => Some(AcStatus::Pending),
+                            "passed" => Some(AcStatus::Passed),
+                            "failed" => Some(AcStatus::Failed),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            SessionError::Format(
+                                "task_state acceptance_criteria status must be \
+                                 pending/passed/failed"
+                                    .to_string(),
+                            )
+                        })?;
+                    Ok::<AcceptanceCriterion, SessionError>(AcceptanceCriterion {
+                        id: required_string(ac, "id")?,
+                        description: required_string(ac, "description")?,
+                        status,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let phase = object
+        .get("phase")
+        .and_then(JsonValue::as_str)
+        .and_then(TaskPhase::from_wire)
+        .ok_or_else(|| {
+            SessionError::Format(
+                "task_state phase must be idle/planning/executing/verifying/done".to_string(),
+            )
+        })?;
+    Ok(TaskState {
+        goal,
+        plan,
+        acceptance_criteria,
+        phase,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ContentBlock, ConversationMessage, MessageRole, Session};
@@ -591,5 +829,72 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(session.messages[2].plain_text(), "bash hi");
+    }
+
+    #[test]
+    fn task_state_round_trips_through_session_json() {
+        let mut session = sample_session();
+        session.task_state = Some(super::TaskState {
+            goal: "ship chela #285".to_string(),
+            plan: vec!["types".to_string(), "prompt".to_string()],
+            acceptance_criteria: vec![
+                super::AcceptanceCriterion {
+                    id: "AC1".to_string(),
+                    description: "TaskState struct exists".to_string(),
+                    status: super::AcStatus::Passed,
+                },
+                super::AcceptanceCriterion {
+                    id: "AC2".to_string(),
+                    description: "Phase transitions enforced".to_string(),
+                    status: super::AcStatus::Pending,
+                },
+            ],
+            phase: super::TaskPhase::Verifying,
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("task-state-session-{nanos}.json"));
+        session.save_to_path(&path).expect("session should save");
+        let restored = Session::load_from_path(&path).expect("session should load");
+        fs::remove_file(&path).expect("temp file should be removable");
+
+        assert_eq!(restored.task_state, session.task_state);
+    }
+
+    #[test]
+    fn session_json_without_task_state_loads_as_none() {
+        // A pre-#285 session file has no task_state key — it must load, not error.
+        let legacy = crate::json::JsonValue::parse(
+            r#"{"version":1,"next_id":2,"messages":[{"id":1,"role":"user","blocks":[{"type":"text","text":"hi"}],"content":"hi"}]}"#,
+        )
+        .expect("valid legacy session JSON");
+        let session = Session::from_json(&legacy).expect("legacy session should load");
+        assert!(session.task_state.is_none());
+    }
+
+    #[test]
+    fn malformed_task_state_is_an_error_not_silence() {
+        let corrupt = crate::json::JsonValue::parse(
+            r#"{"version":1,"messages":[],"task_state":{"goal":"x","phase":"nonsense"}}"#,
+        )
+        .expect("parses as JSON");
+        assert!(Session::from_json(&corrupt).is_err());
+    }
+
+    #[test]
+    fn task_phase_wire_names_round_trip() {
+        for phase in [
+            super::TaskPhase::Idle,
+            super::TaskPhase::Planning,
+            super::TaskPhase::Executing,
+            super::TaskPhase::Verifying,
+            super::TaskPhase::Done,
+        ] {
+            assert_eq!(super::TaskPhase::from_wire(phase.as_str()), Some(phase));
+        }
+        assert_eq!(super::TaskPhase::from_wire("unknown"), None);
     }
 }

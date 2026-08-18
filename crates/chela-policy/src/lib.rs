@@ -39,6 +39,16 @@ pub struct PolicyContext {
     pub credential_paths: HashSet<PathBuf>,
     pub cwd: PathBuf,
     pub confinement_active: bool,
+    /// Current task phase as a lowercase wire name ("planning", "executing",
+    /// ...), set by the kernel from its task state each turn (chela#285).
+    ///
+    /// A plain `Option<String>` rather than a shared `TaskPhase` type:
+    /// `chela-policy` depends on no other chela crate, and importing
+    /// `chela-context`'s enum here would add that edge for a value the
+    /// kernel can translate at the boundary. `None` = no task declared (or
+    /// a caller that predates #285) — a `PhasePolicyLayer` treats it as "no
+    /// phase restriction", so old callers keep their old behaviour.
+    pub phase_tag: Option<String>,
 }
 
 /// Decides whether a tool call is permitted.
@@ -238,6 +248,84 @@ impl PolicyEngine for HeadlessPolicy {
     }
 }
 
+/// Tool names the phase layer and the kernel share (chela#285). Declared here
+/// — the policy's home — rather than as string literals at each call site, so
+/// the kernel's interception list and this layer's allow-list cannot drift.
+pub const DONE_TOOL_NAME: &str = "done";
+pub const SET_TASK_GOAL_TOOL: &str = "set_task_goal";
+pub const UPDATE_TASK_AC_TOOL: &str = "update_task_ac";
+pub const TASK_PHASE_TOOL: &str = "task_phase";
+
+/// Tools allowed while `phase_tag == "planning"` (chela#285 AC8, Plan/Act mode).
+///
+/// A const slice (not a `match`) so a test can assert the exact membership —
+/// the list IS the behaviour, and an item silently dropped from a `match` arm
+/// changes policy with no visible diff.
+pub const PLANNING_ALLOWED_TOOLS: &[&str] = &[
+    "read_file",
+    "grep_search",
+    "glob_search",
+    "http_fetch",
+    "agent_list",
+    "agent_status",
+    "report_phase",
+    DONE_TOOL_NAME,
+    SET_TASK_GOAL_TOOL,
+    UPDATE_TASK_AC_TOOL,
+    TASK_PHASE_TOOL,
+];
+
+/// Plan/Act mode as a policy layer (chela#285 Step 6).
+///
+/// Holds `Box<dyn PolicyEngine>` DIRECTLY rather than being generic over `P`:
+/// `ConversationRuntime` stores its engine as `Box<dyn PolicyEngine>`, and a
+/// generic `PhasePolicyLayer<P>` cannot wrap an unsized `dyn PolicyEngine`
+/// (the impl needs `P: Sized`). Wrapping the box keeps the layer composable
+/// at every existing construction site.
+///
+/// Denies are SOFT (`Deny`, not `DenyTerminal`): the model can transition to
+/// `Executing` with `task_phase` and retry — the point is to make the
+/// plan/act boundary visible and enforceable, not to strand the run.
+pub struct PhasePolicyLayer {
+    inner: Box<dyn PolicyEngine>,
+}
+
+impl PhasePolicyLayer {
+    #[must_use]
+    pub fn new(inner: Box<dyn PolicyEngine>) -> Self {
+        Self { inner }
+    }
+}
+
+impl PolicyEngine for PhasePolicyLayer {
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+        if let Some(ctx) = ctx {
+            if ctx.phase_tag.as_deref() == Some("planning")
+                && !PLANNING_ALLOWED_TOOLS.contains(&tool_name)
+                // MCP tools are served through the bridge under a provider
+                // prefix; the phase layer cannot know which are read-only, so
+                // they pass through to the inner engine rather than being
+                // blanket-denied.
+                && !tool_name.starts_with("mcp__")
+            {
+                return PolicyDecision::Deny {
+                    policy_id: self.sub_id("plan-mode"),
+                    reason: format!(
+                        "In Planning phase — {tool_name} is not allowed. Read-only tools \
+                         and task-state tools are available; transition to Executing with \
+                         the task_phase tool first."
+                    ),
+                };
+            }
+        }
+        self.inner.check(tool_name, input, ctx)
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "phase-policy"
+    }
+}
+
 /// L2: does `input`'s `command` field reference one of `ctx.credential_paths`? `None`
 /// means clean; `Some(reason)` names what matched.
 ///
@@ -422,11 +510,129 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AllowAllPolicy, HeadlessPolicy, PolicyContext, PolicyDecision, PolicyEngine};
+    use super::{
+        AllowAllPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyContext, PolicyDecision,
+        PolicyEngine, PLANNING_ALLOWED_TOOLS,
+    };
     use std::path::PathBuf;
 
     fn ctx() -> PolicyContext {
         PolicyContext::default()
+    }
+
+    fn phase_ctx(tag: &str) -> PolicyContext {
+        PolicyContext {
+            phase_tag: Some(tag.to_string()),
+            ..PolicyContext::default()
+        }
+    }
+
+    fn phase_layer() -> PhasePolicyLayer {
+        PhasePolicyLayer::new(Box::new(AllowAllPolicy))
+    }
+
+    #[test]
+    fn planning_denies_edit_file_and_bash_but_allows_reads_and_task_tools() {
+        // AC8: edit_file denied in Planning, allowed in Executing.
+        let policy = phase_layer();
+        assert!(matches!(
+            policy.check("edit_file", &serde_json::json!({}), Some(&phase_ctx("planning"))),
+            PolicyDecision::Deny { policy_id, reason }
+                if policy_id == "phase-policy.plan-mode" && reason.contains("task_phase")
+        ));
+        assert!(matches!(
+            policy.check("bash", &serde_json::json!({}), Some(&phase_ctx("planning"))),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "phase-policy.plan-mode"
+        ));
+        for tool in [
+            "read_file",
+            "grep_search",
+            "glob_search",
+            "set_task_goal",
+            "task_phase",
+        ] {
+            assert_eq!(
+                policy.check(tool, &serde_json::json!({}), Some(&phase_ctx("planning"))),
+                PolicyDecision::Allow,
+                "{tool} must be allowed in Planning"
+            );
+        }
+    }
+
+    #[test]
+    fn executing_and_other_phases_have_no_phase_restriction() {
+        let policy = phase_layer();
+        for tag in ["executing", "verifying", "done", "idle"] {
+            assert_eq!(
+                policy.check("edit_file", &serde_json::json!({}), Some(&phase_ctx(tag))),
+                PolicyDecision::Allow,
+                "edit_file must be allowed in {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_phase_tag_means_no_restriction_backwards_compatible() {
+        let policy = phase_layer();
+        assert_eq!(
+            policy.check("edit_file", &serde_json::json!({}), Some(&ctx())),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.check("edit_file", &serde_json::json!({}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn phase_layer_delegates_to_the_inner_engine() {
+        let policy = PhasePolicyLayer::new(Box::new(HeadlessPolicy));
+        let denied = policy.check("bash", &serde_json::json!({}), None);
+        assert!(
+            matches!(denied, PolicyDecision::DenyTerminal { .. }),
+            "inner headless denial must survive the wrap, got {denied:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_tools_pass_through_in_planning() {
+        let policy = phase_layer();
+        assert_eq!(
+            policy.check(
+                "mcp__oracle-v3__arra_search",
+                &serde_json::json!({}),
+                Some(&phase_ctx("planning"))
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn planning_allow_list_membership_is_exact() {
+        assert_eq!(
+            PLANNING_ALLOWED_TOOLS,
+            &[
+                "read_file",
+                "grep_search",
+                "glob_search",
+                "http_fetch",
+                "agent_list",
+                "agent_status",
+                "report_phase",
+                "done",
+                "set_task_goal",
+                "update_task_ac",
+                "task_phase",
+            ]
+        );
+        let policy = phase_layer();
+        for tool in PLANNING_ALLOWED_TOOLS {
+            assert_eq!(
+                policy.check(tool, &serde_json::json!({}), Some(&phase_ctx("planning"))),
+                PolicyDecision::Allow,
+                "{tool} is listed but denied"
+            );
+        }
     }
 
     #[test]
@@ -482,6 +688,7 @@ mod tests {
                 .collect(),
             cwd: std::path::PathBuf::from("/fake/cwd"),
             confinement_active: true,
+            ..PolicyContext::default()
         };
         assert!(ctx.has_credentials);
         assert!(ctx.confinement_active);
@@ -529,6 +736,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
         };
         let decision = HeadlessPolicy.check(
             "bash",
@@ -554,6 +762,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
         };
         let decision = HeadlessPolicy.check(
             "bash",
@@ -576,6 +785,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
         };
         let decision = HeadlessPolicy.check(
             "bash",
@@ -611,6 +821,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
         };
         assert!(matches!(
             HeadlessPolicy.check(
@@ -648,6 +859,7 @@ mod tests {
             .into_iter()
             .collect(),
             cwd: PathBuf::from("/tmp"),
+            phase_tag: None,
         }
     }
 
@@ -772,6 +984,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
         };
         let decision = HeadlessPolicy.check(
             "bash",
@@ -793,6 +1006,7 @@ mod tests {
             confinement_active: true,
             credential_paths: std::collections::HashSet::new(),
             cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
         };
         let decision = HeadlessPolicy.check(
             "bash",
@@ -836,6 +1050,7 @@ mod tests {
         // is not this engine's concern.
         let no_creds_ctx = PolicyContext {
             has_credentials: false,
+            phase_tag: None,
             ..confined_ctx()
         };
         let decision = HeadlessPolicy.check(

@@ -119,6 +119,7 @@ fn ac9_bash_reading_a_real_credential_file_is_denied_end_to_end() {
             confinement_active: false,
             credential_paths: [credential_path.clone()].into_iter().collect(),
             cwd: workspace.to_path_buf(),
+            ..PolicyContext::default()
         };
 
         let mut runtime = ConversationRuntime::new(
@@ -162,6 +163,7 @@ fn ac10_read_file_on_a_non_credential_path_is_allowed_end_to_end() {
                 .into_iter()
                 .collect(),
             cwd: workspace.to_path_buf(),
+            ..PolicyContext::default()
         };
 
         let mut runtime = ConversationRuntime::new(

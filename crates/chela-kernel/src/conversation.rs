@@ -9,12 +9,17 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 use chela_context::{
-    ContentBlock, ConversationMessage, Session, TokenBudget, TokenUsage, UsageTracker,
+    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, Session, TaskPhase,
+    TaskState, TokenBudget, TokenUsage, UsageTracker,
 };
 
-use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+use chela_policy::{
+    PolicyContext, PolicyDecision, PolicyEngine, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL,
+    UPDATE_TASK_AC_TOOL,
+};
 
 use crate::compact::{compact_session, is_context_exhausted, CompactionConfig};
+use crate::prompt::render_task_state;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -59,6 +64,18 @@ pub struct StreamOutcome {
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
 
+    /// Pass the current structured task state to clients that dispatch tools
+    /// through their own bridge (agent/subprocess mode). Direct API clients
+    /// ignore this; bridge clients use it for phase-aware policy checks and
+    /// task-state tool mutation.
+    fn set_task_state_context(&mut self, _task_state: Option<TaskState>) {}
+
+    /// Return a task-state mutation performed inside a client-owned tool
+    /// bridge, if any. `None` means no bridge mutation happened this turn.
+    fn take_task_state_update(&mut self) -> Option<TaskState> {
+        None
+    }
+
     /// Drop any server-side conversation state (subprocess session, response ID, etc.)
     /// so the next `stream()` starts a fresh conversation.
     ///
@@ -88,6 +105,14 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
         (**self).reset_conversation()
+    }
+
+    fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
+        (**self).set_task_state_context(task_state);
+    }
+
+    fn take_task_state_update(&mut self) -> Option<TaskState> {
+        (**self).take_task_state_update()
     }
 
     fn set_ping_context(&mut self, ping: PingContext) {
@@ -548,6 +573,10 @@ pub struct ConversationRuntime<C, T> {
     compaction_config: CompactionConfig,
     observer: Box<dyn TurnObserver>,
     turn_number: u32,
+    /// Runtime copy of the structured task state. Mirrored to
+    /// `session.task_state` after every mutation so save/load and compaction
+    /// use the same value.
+    task_state: Option<TaskState>,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -571,6 +600,9 @@ where
         system_prompt: Vec<String>,
     ) -> Self {
         let usage_tracker = UsageTracker::from_session(&session);
+        // chela#285 AC5: restored sessions carry task state; the runtime must
+        // initialise from it rather than starting fresh.
+        let task_state = session.task_state.clone();
         Self {
             session,
             api_client,
@@ -583,6 +615,7 @@ where
             compaction_config: CompactionConfig::default(),
             observer: Box::new(NoopObserver),
             turn_number: 0,
+            task_state,
         }
     }
 
@@ -656,6 +689,27 @@ where
         (msg, false)
     }
 
+    fn sync_task_state_to_session(&mut self) {
+        self.session.task_state = self.task_state.clone();
+    }
+
+    fn task_policy_context(&self) -> Option<PolicyContext> {
+        let mut ctx = self.policy_context.clone()?;
+        if let Some(state) = &self.task_state {
+            ctx.phase_tag = Some(state.phase.as_str().to_string());
+        }
+        Some(ctx)
+    }
+
+    fn handle_task_tool(&mut self, tool_name: &str, input: &str) -> (String, bool) {
+        let (output, is_error, updated) =
+            apply_task_tool_call(&mut self.task_state, tool_name, input);
+        if updated {
+            self.sync_task_state_to_session();
+        }
+        (output, is_error)
+    }
+
     /// (text-only skills — backwards compatibility). Every bash step is
     /// substituted, policy-checked as a FIRST-CLASS `bash` call, executed via
     /// the executor's bash tool, and reported to the observer under its own
@@ -695,11 +749,12 @@ where
                         "timeout": 30_000,
                     })
                     .to_string();
+                    let policy_context = self.task_policy_context();
                     let decision = evaluate_policy(
                         self.policy_engine.as_ref(),
                         "bash",
                         &bash_input,
-                        self.policy_context.as_ref(),
+                        policy_context.as_ref(),
                     );
                     match decision {
                         PolicyDecision::Allow => {
@@ -811,6 +866,7 @@ where
         let context_window = self.usage_tracker.context_window_size();
         self.session = Session::new();
         self.turn_number = 0;
+        self.task_state = None;
         self.usage_tracker =
             UsageTracker::from_session(&self.session).with_context_window(context_window);
         self.tool_executor.invalidate_tool_cache();
@@ -883,6 +939,10 @@ where
             );
         }
         self.session = result.compacted_session;
+        // Belt-and-suspenders with `rebuild_session`'s explicit copy: this is
+        // the persistence mirror, so it must match the runtime field after any
+        // session rewrite.
+        self.session.task_state = self.task_state.clone();
         // Unconditional, and deliberately on the same statement as the rewrite it
         // guards rather than under a match on the outcome. Several outcomes remove
         // content — the summarise paths, the drop-oldest fallback, and the
@@ -947,11 +1007,21 @@ where
 
             self.observer.on_turn_start(self.turn_number);
 
+            let mut effective_prompt = self.system_prompt.clone();
+            if let Some(state) = &self.task_state {
+                effective_prompt.push(render_task_state(state));
+            }
             let request = ApiRequest {
-                system_prompt: self.system_prompt.clone(),
+                system_prompt: effective_prompt,
                 messages: self.session.messages.clone(),
             };
+            self.api_client
+                .set_task_state_context(self.task_state.clone());
             let outcome = self.api_client.stream(request)?;
+            if let Some(task_state) = self.api_client.take_task_state_update() {
+                self.task_state = Some(task_state);
+                self.sync_task_state_to_session();
+            }
 
             let has_subprocess_tools = outcome
                 .events
@@ -1088,13 +1158,19 @@ where
 
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
+                let is_task_tool = is_task_state_tool(&tool_name);
+                let policy_context = self.task_policy_context();
                 let decision = evaluate_policy(
                     self.policy_engine.as_ref(),
                     &tool_name,
                     &input,
-                    self.policy_context.as_ref(),
+                    policy_context.as_ref(),
                 );
                 let result_message = match decision {
+                    PolicyDecision::Allow if is_task_tool => {
+                        let (output, is_error) = self.handle_task_tool(&tool_name, &input);
+                        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+                    }
                     PolicyDecision::Allow => {
                         // chela#311: report_phase is intercepted here (not the
                         // executor) because it needs the observer to emit
@@ -1170,6 +1246,26 @@ where
                     // overwrite a reported failure with a success, which is the direction
                     // that would launder a bad run into exit 0.
                     if is_done_tool && !*is_error && done_outcome.is_none() {
+                        // chela#285 review: verify-before-done gate — the done
+                        // tool must not bypass task_state AC verification. If
+                        // task_state exists and phase is not Done, deny the call
+                        // so the model is forced through task_phase("done")
+                        // which enforces the AC gate.
+                        if let Some(state) = &self.task_state {
+                            if state.phase != chela_context::TaskPhase::Done {
+                                let phase = state.phase.as_str();
+                                self.observer.on_tool_result(
+                                    tool_use_id,
+                                    &format!(
+                                        "Cannot call done while task phase is '{phase}'. \
+                                         Call task_phase({{\"phase\":\"done\"}}) first — \
+                                         it verifies all acceptance criteria are passed."
+                                    ),
+                                    true,
+                                );
+                                continue;
+                            }
+                        }
                         done_outcome = Some(done_reported_success(reported_success_field(&input)));
                     }
                 }
@@ -1275,6 +1371,266 @@ pub enum BridgeCallResult {
 pub trait BridgeToolHandler {
     fn list_tools(&self) -> Vec<BridgeTool>;
     fn call_tool(&mut self, name: &str, input: &str) -> BridgeCallResult;
+}
+
+pub fn is_task_state_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        SET_TASK_GOAL_TOOL | UPDATE_TASK_AC_TOOL | TASK_PHASE_TOOL
+    )
+}
+
+fn valid_task_phase_transition(current: TaskPhase, target: TaskPhase) -> bool {
+    matches!(
+        (current, target),
+        (TaskPhase::Idle, TaskPhase::Planning)
+            | (TaskPhase::Planning, TaskPhase::Executing)
+            | (TaskPhase::Executing, TaskPhase::Verifying)
+            | (TaskPhase::Verifying, TaskPhase::Executing)
+            | (TaskPhase::Verifying, TaskPhase::Done)
+    )
+}
+
+/// Apply one task-state tool call (set_task_goal / update_task_ac / task_phase)
+/// to `task_state`, returning (model-facing output, is_error, state_mutated).
+///
+/// chela#285 review: the direct-API path and the agent/subprocess bridge must
+/// mutate the SAME task state through the SAME rules — duplicated parsers in
+/// two crates is how the bridge copy silently drifted into a no-op ack that
+/// masked the failure (H1/H2). One function, owned by the kernel, used by both.
+pub fn apply_task_tool_call(
+    task_state: &mut Option<TaskState>,
+    tool_name: &str,
+    input: &str,
+) -> (String, bool, bool) {
+    let value: serde_json::Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                format!("invalid {tool_name} input JSON: {error}"),
+                true,
+                false,
+            )
+        }
+    };
+    let Some(object) = value.as_object() else {
+        return (format!("{tool_name} input must be an object"), true, false);
+    };
+    match tool_name {
+        SET_TASK_GOAL_TOOL => apply_set_task_goal(task_state, object),
+        UPDATE_TASK_AC_TOOL => apply_update_task_ac(task_state, object),
+        TASK_PHASE_TOOL => apply_task_phase(task_state, object),
+        _ => (format!("unknown task state tool: {tool_name}"), true, false),
+    }
+}
+
+fn apply_set_task_goal(
+    task_state: &mut Option<TaskState>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, bool, bool) {
+    let Some(goal) = object.get("goal").and_then(|value| value.as_str()) else {
+        return (
+            "set_task_goal requires a string goal".to_string(),
+            true,
+            false,
+        );
+    };
+    let mut state = TaskState::new(goal.to_string());
+    if let Some(plan) = object.get("plan") {
+        let Some(plan) = plan.as_array() else {
+            return (
+                "set_task_goal plan must be an array of strings".to_string(),
+                true,
+                false,
+            );
+        };
+        let mut steps = Vec::with_capacity(plan.len());
+        for entry in plan {
+            let Some(step) = entry.as_str() else {
+                return (
+                    "set_task_goal plan entries must be strings".to_string(),
+                    true,
+                    false,
+                );
+            };
+            steps.push(step.to_string());
+        }
+        state.plan = steps;
+    }
+    if let Some(acs) = object.get("acceptance_criteria") {
+        let Some(acs) = acs.as_array() else {
+            return (
+                "set_task_goal acceptance_criteria must be an array".to_string(),
+                true,
+                false,
+            );
+        };
+        let mut parsed = Vec::with_capacity(acs.len());
+        for ac in acs {
+            let Some(ac) = ac.as_object() else {
+                return (
+                    "set_task_goal acceptance_criteria entries must be objects".to_string(),
+                    true,
+                    false,
+                );
+            };
+            let Some(id) = ac.get("id").and_then(|value| value.as_str()) else {
+                return (
+                    "set_task_goal acceptance_criteria entries require string id".to_string(),
+                    true,
+                    false,
+                );
+            };
+            let Some(description) = ac.get("description").and_then(|value| value.as_str()) else {
+                return (
+                    "set_task_goal acceptance_criteria entries require string description"
+                        .to_string(),
+                    true,
+                    false,
+                );
+            };
+            parsed.push(AcceptanceCriterion {
+                id: id.to_string(),
+                description: description.to_string(),
+                status: AcStatus::Pending,
+            });
+        }
+        state.acceptance_criteria = parsed;
+    }
+    *task_state = Some(state);
+    (
+        "Task goal set. Phase: planning. Acceptance criteria start pending.".to_string(),
+        false,
+        true,
+    )
+}
+
+fn apply_update_task_ac(
+    task_state: &mut Option<TaskState>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, bool, bool) {
+    let Some(id) = object.get("id").and_then(|value| value.as_str()) else {
+        return (
+            "update_task_ac requires a string id".to_string(),
+            true,
+            false,
+        );
+    };
+    let Some(status) = object.get("status").and_then(|value| value.as_str()) else {
+        return (
+            "update_task_ac requires a string status".to_string(),
+            true,
+            false,
+        );
+    };
+    let status = match status {
+        "pending" => AcStatus::Pending,
+        "passed" => AcStatus::Passed,
+        "failed" => AcStatus::Failed,
+        _ => {
+            return (
+                "update_task_ac status must be pending/passed/failed".to_string(),
+                true,
+                false,
+            )
+        }
+    };
+    let Some(state) = task_state.as_mut() else {
+        return (
+            "No task state exists; call set_task_goal first.".to_string(),
+            true,
+            false,
+        );
+    };
+    let Some(ac) = state
+        .acceptance_criteria
+        .iter_mut()
+        .find(|criterion| criterion.id == id)
+    else {
+        return (
+            format!("Unknown acceptance criterion id: {id}"),
+            true,
+            false,
+        );
+    };
+    ac.status = status;
+    (
+        format!("Acceptance criterion {id} updated to {status:?}."),
+        false,
+        true,
+    )
+}
+
+fn apply_task_phase(
+    task_state: &mut Option<TaskState>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, bool, bool) {
+    let Some(phase) = object.get("phase").and_then(|value| value.as_str()) else {
+        return (
+            "task_phase requires a string phase".to_string(),
+            true,
+            false,
+        );
+    };
+    let Some(target) = TaskPhase::from_wire(phase) else {
+        return (
+            "task_phase phase must be planning/executing/verifying/done".to_string(),
+            true,
+            false,
+        );
+    };
+    let Some(current) = task_state.as_ref().map(|state| state.phase) else {
+        return (
+            "No task state exists; call set_task_goal first.".to_string(),
+            true,
+            false,
+        );
+    };
+    if target == TaskPhase::Done {
+        if let Some(state) = task_state.as_ref() {
+            if state.acceptance_criteria.is_empty() {
+                return (
+                    "Cannot transition to done — no acceptance criteria declared. \
+                     Call set_task_goal with acceptance_criteria first."
+                        .to_string(),
+                    true,
+                    false,
+                );
+            }
+            let incomplete = state
+                .acceptance_criteria
+                .iter()
+                .filter(|ac| ac.status != AcStatus::Passed)
+                .map(|ac| format!("{}: {:?}", ac.id, ac.status))
+                .collect::<Vec<_>>();
+            if !incomplete.is_empty() {
+                return (
+                    format!(
+                        "Cannot transition to done — {} AC(s) not passed: {}",
+                        incomplete.len(),
+                        incomplete.join(", ")
+                    ),
+                    true,
+                    false,
+                );
+            }
+        }
+    }
+    if !valid_task_phase_transition(current, target) {
+        return (
+            format!(
+                "Invalid task phase transition: {} -> {}",
+                current.as_str(),
+                target.as_str()
+            ),
+            true,
+            false,
+        );
+    }
+    if let Some(state) = task_state.as_mut() {
+        state.phase = target;
+    }
+    (format!("Task phase: {}", target.as_str()), false, true)
 }
 
 /// Parse `input` and hand it to `engine`, denying rather than allowing or panicking
@@ -1425,8 +1781,8 @@ mod tests {
     use crate::permissions::PermissionPolicy;
     use crate::prompt::{ProjectContext, SystemPromptBuilder};
     use chela_context::{
-        ContentBlock, ConversationMessage, MessageRole, Session, TokenUsage, UsageTracker,
-        DEFAULT_CONTEXT_WINDOW,
+        AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, MessageRole, Session,
+        TaskPhase, TaskState, TokenUsage, UsageTracker, DEFAULT_CONTEXT_WINDOW,
     };
     use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
 
@@ -1436,7 +1792,9 @@ mod tests {
             provider_finished: true,
         }
     }
+    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     struct ScriptedApiClient {
         call_count: usize,
@@ -3274,7 +3632,10 @@ mod tests {
         }
         impl ApiClient for TrackingClient {
             fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-                Ok(finished(vec![AssistantEvent::MessageStop]))
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
             }
             fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
                 self.reset_called.store(true, Ordering::SeqCst);
@@ -3303,7 +3664,10 @@ mod tests {
         }
         impl ApiClient for TrackingApi {
             fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-                Ok(finished(vec![AssistantEvent::MessageStop]))
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
             }
             fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
                 self.reset_called.store(true, Ordering::SeqCst);
@@ -3826,5 +4190,282 @@ mod tests {
             assert_eq!(strip_mcp_prefix("mcp__nodelimiter"), "mcp__nodelimiter");
             assert_eq!(strip_mcp_prefix("bash"), "bash");
         }
+    }
+
+    struct OneToolThenStop {
+        name: &'static str,
+        input: String,
+        calls: usize,
+        observed_prompt: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ApiClient for OneToolThenStop {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                *self.observed_prompt.borrow_mut() = request.system_prompt;
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: self.name.to_string(),
+                        input: self.input.clone(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            } else {
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+    }
+
+    fn sample_task_state(phase: TaskPhase) -> TaskState {
+        TaskState {
+            goal: "ship task state".to_string(),
+            plan: vec!["write types".to_string(), "wire runtime".to_string()],
+            acceptance_criteria: vec![AcceptanceCriterion {
+                id: "AC1".to_string(),
+                description: "state visible".to_string(),
+                status: AcStatus::Pending,
+            }],
+            phase,
+        }
+    }
+
+    #[test]
+    fn runtime_restores_task_state_and_injects_it_into_system_prompt() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut session = Session::new();
+        session.task_state = Some(sample_task_state(TaskPhase::Executing));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            OneToolThenStop {
+                name: DONE_TOOL,
+                input: r#"{}"#.to_string(),
+                calls: 0,
+                observed_prompt: observed.clone(),
+            },
+            StaticToolExecutor::new().register(DONE_TOOL, |_| Ok("done".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        assert_eq!(
+            runtime.task_state,
+            Some(sample_task_state(TaskPhase::Executing))
+        );
+
+        let _summary = runtime.run_turn("go").expect("turn succeeds");
+        let prompt = observed.borrow().join("\n");
+        assert!(prompt.contains("# Current Task State"), "{prompt}");
+        assert!(prompt.contains("Phase: executing"), "{prompt}");
+        assert!(prompt.contains("Goal: ship task state"), "{prompt}");
+        assert!(prompt.contains("[ ] AC1: state visible"), "{prompt}");
+    }
+
+    /// chela#285 review: agent/subprocess bridge-mode regression. The client
+    /// below plays the bridge — it receives the runtime's per-turn state push,
+    /// mutates state during `stream()` (as PolicyAwareBridge does at
+    /// tools/call dispatch), and yields the update on take — the exact shape
+    /// FallbackApiClient failed to forward before 06f7e9b.
+    struct BridgeSimulatingClient {
+        calls: usize,
+        pushed_context: Vec<Option<TaskState>>,
+        observed_prompt: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ApiClient for BridgeSimulatingClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.calls += 1;
+            self.observed_prompt
+                .borrow_mut()
+                .push(request.system_prompt.join("\n"));
+            if self.calls == 1 {
+                // Model (subprocess) calls set_task_goal through the bridge.
+                Ok(finished(vec![
+                    AssistantEvent::SubprocessToolCall {
+                        name: "set_task_goal".to_string(),
+                        input: serde_json::json!({
+                            "goal": "bridge-set goal",
+                            "acceptance_criteria": [
+                                {"id": "AC1", "description": "state flows back"}
+                            ]
+                        })
+                        .to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            } else {
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
+            self.pushed_context.push(task_state);
+        }
+
+        fn take_task_state_update(&mut self) -> Option<TaskState> {
+            // The bridge's mutation: same shape PolicyAwareBridge produces —
+            // starts from the pushed context (or None, which set_task_goal
+            // then fills), applies the call via the shared kernel parser.
+            let mut state = self.pushed_context.last().and_then(Clone::clone);
+            let _ = crate::apply_task_tool_call(
+                &mut state,
+                chela_policy::SET_TASK_GOAL_TOOL,
+                r#"{"goal":"bridge-set goal","acceptance_criteria":[{"id":"AC1","description":"state flows back"}]}"#,
+            );
+            state
+        }
+    }
+
+    #[test]
+    fn bridge_task_state_flows_back_and_into_next_prompt() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BridgeSimulatingClient {
+                calls: 0,
+                pushed_context: Vec::new(),
+                observed_prompt: observed.clone(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        let summary = runtime
+            .run_turn("set it via bridge")
+            .expect("turn 1 succeeds");
+        assert_eq!(
+            summary.tool_results.len(),
+            0,
+            "subprocess tools carry no local results"
+        );
+
+        // The reviewer's assertion 1: runtime + session hold the bridge's state.
+        let state = runtime
+            .task_state
+            .as_ref()
+            .expect("bridge mutation reached runtime");
+        assert_eq!(state.goal, "bridge-set goal");
+        assert_eq!(runtime.session.task_state, runtime.task_state);
+        assert_eq!(state.acceptance_criteria[0].id, "AC1");
+
+        // The reviewer's assertion 2: the NEXT request's prompt carries it.
+        runtime.run_turn("continue").expect("turn 2 succeeds");
+        let prompts = observed.borrow();
+        assert_eq!(prompts.len(), 2, "two turns observed");
+        assert!(
+            !prompts[0].contains("Current Task State"),
+            "turn-1 prompt must not yet carry state: {:?}",
+            prompts[0]
+        );
+        assert!(
+            prompts[1].contains("Current Task State"),
+            "{:?}",
+            prompts[1]
+        );
+        assert!(prompts[1].contains("Goal: bridge-set goal"));
+    }
+
+    #[test]
+    fn task_state_tools_mutate_state_and_sync_to_session() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolThenStop {
+                name: "set_task_goal",
+                input: serde_json::json!({
+                    "goal": "build state machine",
+                    "plan": ["types", "runtime"],
+                    "acceptance_criteria": [{"id":"AC1", "description":"works"}]
+                })
+                .to_string(),
+                calls: 0,
+                observed_prompt: observed,
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        let summary = runtime.run_turn("set it").expect("turn succeeds");
+
+        assert_eq!(summary.tool_results.len(), 1);
+        let state = runtime.task_state.as_ref().expect("task state set");
+        assert_eq!(state.goal, "build state machine");
+        assert_eq!(state.phase, TaskPhase::Planning);
+        assert_eq!(state.acceptance_criteria[0].status, AcStatus::Pending);
+        assert_eq!(runtime.session.task_state, runtime.task_state);
+    }
+
+    #[test]
+    fn task_phase_done_is_blocked_until_all_acs_pass() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut session = Session::new();
+        session.task_state = Some(sample_task_state(TaskPhase::Verifying));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            OneToolThenStop {
+                name: "task_phase",
+                input: r#"{"phase":"done"}"#.to_string(),
+                calls: 0,
+                observed_prompt: observed,
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        let summary = runtime.run_turn("done?").expect("turn succeeds");
+        assert!(matches!(
+            summary.tool_results[0].blocks[0],
+            ContentBlock::ToolResult { is_error: true, .. }
+        ));
+        assert_eq!(
+            runtime.task_state.as_ref().unwrap().phase,
+            TaskPhase::Verifying
+        );
+    }
+
+    #[test]
+    fn task_phase_done_allowed_when_all_acs_pass() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut state = sample_task_state(TaskPhase::Verifying);
+        state.acceptance_criteria[0].status = AcStatus::Passed;
+        let mut session = Session::new();
+        session.task_state = Some(state);
+        let mut runtime = ConversationRuntime::new(
+            session,
+            OneToolThenStop {
+                name: "task_phase",
+                input: r#"{"phase":"done"}"#.to_string(),
+                calls: 0,
+                observed_prompt: observed,
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        runtime.run_turn("done").expect("turn succeeds");
+        assert_eq!(runtime.task_state.as_ref().unwrap().phase, TaskPhase::Done);
+        assert_eq!(runtime.session.task_state, runtime.task_state);
+    }
+
+    #[test]
+    fn reset_clears_task_state() {
+        let mut session = Session::new();
+        session.task_state = Some(sample_task_state(TaskPhase::Executing));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        runtime.reset().expect("reset succeeds");
+        assert!(runtime.task_state.is_none());
+        assert!(runtime.session.task_state.is_none());
     }
 }

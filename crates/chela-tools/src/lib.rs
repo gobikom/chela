@@ -32,10 +32,11 @@ use chela_context::{
 };
 use chela_kernel::skill_engine::{self};
 use chela_kernel::{
-    ApiClient, ApiRequest, AssistantEvent, BridgeToolHandler, LoopConfig, PermissionMode,
-    RuntimeError, SkillExecution, SkillPreparer, SkillRegistry, StreamOutcome, TokenUsage,
-    ToolError, ToolExecutor,
+    apply_task_tool_call, is_task_state_tool, ApiClient, ApiRequest, AssistantEvent,
+    BridgeToolHandler, LoopConfig, PermissionMode, RuntimeError, SkillExecution, SkillPreparer,
+    SkillRegistry, StreamOutcome, TaskState, TokenUsage, ToolError, ToolExecutor,
 };
+use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
     MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent, ToolChoice,
@@ -318,6 +319,70 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     "label": {
                         "type": "string",
                         "description": "Short label for the current step (e.g. file name)"
+                    }
+                },
+                "required": ["phase"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: SET_TASK_GOAL_TOOL.to_string(),
+            description: "Set the structured task goal, optional plan steps, and optional \
+                          acceptance criteria. Intercepted by the runtime; starts the task \
+                          in Planning phase.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string" },
+                    "plan": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "acceptance_criteria": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "description": { "type": "string" }
+                            },
+                            "required": ["id", "description"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["goal"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: UPDATE_TASK_AC_TOOL.to_string(),
+            description: "Update one structured task acceptance criterion status. \
+                          Intercepted by the runtime.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "passed", "failed"] }
+                },
+                "required": ["id", "status"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: TASK_PHASE_TOOL.to_string(),
+            description: "Transition the structured task phase. Done is allowed only when \
+                          all acceptance criteria are passed. Intercepted by the runtime."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "phase": {
+                        "type": "string",
+                        "enum": ["planning", "executing", "verifying", "done"]
                     }
                 },
                 "required": ["phase"],
@@ -1396,6 +1461,14 @@ impl ToolExecutor for ChelaToolExecutor {
         if tool_name == "report_phase" {
             return Ok("Phase reported.".to_string());
         }
+        if [SET_TASK_GOAL_TOOL, UPDATE_TASK_AC_TOOL, TASK_PHASE_TOOL].contains(&tool_name) {
+            // chela#285 review (H1): an Ok here would be a success-shaped
+            // lie masking a broken dispatch path. Fail loudly instead.
+            return Err(ToolError::new(format!(
+                "{tool_name} reached the executor unhandled — task-state tools must be \
+                 intercepted by the runtime or bridge"
+            )));
+        }
 
         if tool_name == "agent_send" || tool_name == "agent_list" || tool_name == "agent_status" {
             let input_value: Value = serde_json::from_str(input)
@@ -1568,6 +1641,8 @@ pub struct PolicyAwareBridge {
     executor: ChelaToolExecutor,
     policy_engine: Box<dyn chela_policy::PolicyEngine>,
     policy_context: Option<chela_policy::PolicyContext>,
+    task_state_context: Option<TaskState>,
+    task_state_update: Option<TaskState>,
     name_map: Vec<(String, String)>,
 }
 
@@ -1582,12 +1657,39 @@ impl PolicyAwareBridge {
             executor,
             policy_engine,
             policy_context,
+            task_state_context: None,
+            task_state_update: None,
             name_map,
         }
     }
 
     pub fn invalidate_cache(&mut self) {
         self.executor.invalidate_tool_cache();
+    }
+
+    pub fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
+        self.task_state_context = task_state;
+        self.task_state_update = None;
+    }
+
+    pub fn take_task_state_update(&mut self) -> Option<TaskState> {
+        self.task_state_update.take()
+    }
+
+    /// Static base context with the CURRENT task phase overlaid so
+    /// PhasePolicyLayer engages in bridge mode as on the direct path (H2).
+    fn policy_context_for_call(&self) -> Option<chela_policy::PolicyContext> {
+        let mut ctx = self.policy_context.clone()?;
+        // Mid-turn task-tool mutations must reflect in this turn's policy
+        // checks, matching the direct path's live per-call state read.
+        let state = self
+            .task_state_update
+            .as_ref()
+            .or(self.task_state_context.as_ref());
+        if let Some(state) = state {
+            ctx.phase_tag = Some(state.phase.as_str().to_string());
+        }
+        Some(ctx)
     }
 
     /// chela#302 (review R1 finding 4): agent/subprocess mode dispatches tool
@@ -1689,11 +1791,28 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 ))
             }
         };
+        // chela#285 review (H1/H2): task-state tools are control-plane calls
+        // the runtime handles on the direct path; here the bridge applies them
+        // to the same task state via the kernel's shared parser — no silent ack.
+        if is_task_state_tool(&internal_name) {
+            let mut state = self
+                .task_state_update
+                .take()
+                .or_else(|| self.task_state_context.clone());
+            let (output, is_error, _mutated) =
+                apply_task_tool_call(&mut state, &internal_name, input);
+            self.task_state_update = state;
+            return if is_error {
+                chela_kernel::BridgeCallResult::ToolError(output)
+            } else {
+                chela_kernel::BridgeCallResult::Ok(output)
+            };
+        }
         let decision = chela_kernel::evaluate_policy(
             self.policy_engine.as_ref(),
             &internal_name,
             input,
-            self.policy_context.as_ref(),
+            self.policy_context_for_call().as_ref(),
         );
         match decision {
             chela_policy::PolicyDecision::Allow => {
@@ -1964,6 +2083,18 @@ impl ApiClient for AnthropicRuntimeClient {
         if let Some(ref mut bridge) = self.bridge {
             bridge.set_ping_context(ping);
         }
+    }
+
+    fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.set_task_state_context(task_state);
+        }
+    }
+
+    fn take_task_state_update(&mut self) -> Option<TaskState> {
+        self.bridge
+            .as_mut()
+            .and_then(|bridge| bridge.take_task_state_update())
     }
 
     fn clear_ping_context(&mut self) {
@@ -2483,7 +2614,8 @@ mod tests {
     fn exposes_exactly_the_thirteen_v0_tools() {
         // chela#290 took the surface 5 -> 8; chela#302 added ping_reply
         // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11);
-        // chela#311/#312 add report_phase + agent_status (11 -> 13).
+        // chela#311/#312 add report_phase + agent_status (11 -> 13);
+        // chela#285 adds task state tools (13 -> 16).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -2503,6 +2635,9 @@ mod tests {
                 "agent_list",
                 "agent_send",
                 "report_phase",
+                "set_task_goal",
+                "update_task_ac",
+                "task_phase",
                 "agent_status",
                 "done"
             ]
@@ -2731,7 +2866,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 13);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 16);
     }
 
     struct RestoreBaseUrl(Option<String>);
@@ -2871,6 +3006,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..chela_policy::PolicyContext::default()
         };
         let mut bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
         let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
@@ -2898,6 +3034,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             cwd: PathBuf::from("/tmp"),
+            ..chela_policy::PolicyContext::default()
         };
         let mut bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
         let result = bridge.call_tool(
@@ -2914,6 +3051,116 @@ mod tests {
             other => {
                 panic!("headless L2 confinement-override must return PolicyDenied, got {other:?}")
             }
+        }
+    }
+
+    // ------------------------------- chela#285 review H1/H2: task tools in bridge mode
+
+    mod task_state_bridge_tests {
+        use super::super::{ChelaToolExecutor, PolicyAwareBridge};
+        use chela_kernel::{BridgeCallResult, BridgeToolHandler, TaskPhase, TaskState};
+        use chela_policy::AllowAllPolicy;
+        use std::path::PathBuf;
+
+        fn bridge_with_planning_state() -> PolicyAwareBridge {
+            let executor = ChelaToolExecutor::new();
+            let policy = AllowAllPolicy;
+            let ctx = chela_policy::PolicyContext {
+                has_credentials: false,
+                confinement_active: false,
+                credential_paths: [].into_iter().collect(),
+                cwd: PathBuf::from("/tmp"),
+                ..chela_policy::PolicyContext::default()
+            };
+            let mut bridge = PolicyAwareBridge::new(executor, Box::new(policy), Some(ctx));
+            bridge.set_task_state_context(Some(TaskState::new("test goal")));
+            bridge
+        }
+
+        #[test]
+        fn task_tools_mutate_state_and_runtime_takes_update() {
+            let mut bridge = bridge_with_planning_state();
+            // set_task_goal -> full ACs
+            let result = bridge.call_tool(
+                "set_task_goal",
+                r#"{"goal":"ship it","acceptance_criteria":[{"id":"ac1","description":"works"}]}"#,
+            );
+            assert!(
+                matches!(&result, BridgeCallResult::Ok(msg) if msg.contains("planning")),
+                "set_task_goal must succeed, got {result:?}"
+            );
+            let state = bridge
+                .take_task_state_update()
+                .expect("runtime must be able to take the mutated state");
+            assert_eq!(state.goal, "ship it");
+            assert_eq!(state.acceptance_criteria.len(), 1);
+            assert_eq!(state.phase, TaskPhase::Planning);
+        }
+
+        #[test]
+        fn done_is_gated_by_acs_in_bridge_mode() {
+            let mut bridge = bridge_with_planning_state();
+            bridge.call_tool(
+                "set_task_goal",
+                r#"{"goal":"g","acceptance_criteria":[{"id":"ac1","description":"d"}]}"#,
+            );
+            // planning -> executing -> verifying legal; done must fail (ac pending)
+            bridge.call_tool("task_phase", r#"{"phase":"executing"}"#);
+            bridge.call_tool("task_phase", r#"{"phase":"verifying"}"#);
+            let result = bridge.call_tool("task_phase", r#"{"phase":"done"}"#);
+            assert!(
+                matches!(&result, BridgeCallResult::ToolError(msg)
+                    if msg.contains("not passed") && msg.contains("ac1")),
+                "done with pending AC must be denied in bridge mode, got {result:?}"
+            );
+            // pass the AC, then done succeeds
+            bridge.call_tool("update_task_ac", r#"{"id":"ac1","status":"passed"}"#);
+            let result = bridge.call_tool("task_phase", r#"{"phase":"done"}"#);
+            assert!(
+                matches!(&result, BridgeCallResult::Ok(msg) if msg.contains("done")),
+                "done after passing ACs must succeed, got {result:?}"
+            );
+            let state = bridge.take_task_state_update().expect("state taken");
+            assert_eq!(state.phase, TaskPhase::Done);
+        }
+
+        #[test]
+        fn planning_phase_denies_bash_in_bridge_mode() {
+            use chela_policy::{AllowAllPolicy, PhasePolicyLayer};
+            let executor = ChelaToolExecutor::new();
+            let ctx = chela_policy::PolicyContext {
+                cwd: PathBuf::from("/tmp"),
+                ..chela_policy::PolicyContext::default()
+            };
+            // Same stack the CLI builds: PhasePolicyLayer wrapping the base engine.
+            let engine = Box::new(PhasePolicyLayer::new(Box::new(AllowAllPolicy)));
+            let mut bridge = PolicyAwareBridge::new(executor, engine, Some(ctx));
+            bridge.set_task_state_context(Some(TaskState::new("plan first")));
+
+            let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
+            assert!(
+                matches!(&result, BridgeCallResult::PolicyDenied { policy_id, .. }
+                    if policy_id == "phase-policy.plan-mode"),
+                "Planning-phase bash in bridge mode must be denied by phase-policy.plan-mode, got {result:?}"
+            );
+            // Mid-turn phase change lifts the restriction on the SAME bridge.
+            bridge.call_tool("task_phase", r#"{"phase":"executing"}"#);
+            let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
+            assert!(
+                matches!(result, BridgeCallResult::Ok(_)),
+                "after entering Executing, bash must pass the phase layer, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn task_tool_without_state_errors_not_acks() {
+            let mut bridge = bridge_with_planning_state();
+            bridge.set_task_state_context(None);
+            let result = bridge.call_tool("update_task_ac", r#"{"id":"x","status":"passed"}"#);
+            assert!(
+                matches!(&result, BridgeCallResult::ToolError(msg) if msg.contains("set_task_goal")),
+                "task tool with no state must error loudly, got {result:?}"
+            );
         }
     }
 
