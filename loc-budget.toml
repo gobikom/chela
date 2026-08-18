@@ -28,7 +28,12 @@ chela-kernel = 6000
 # 5700 -> 5800 (chela#311/#312): report_phase + agent_status tool specs/dispatch,
 # run_agent_status with typed input struct, read_last_phase_from_log with proper
 # error logging and agent-field matching (~100 prod LOC).
-chela-tools = 5800
+# 5800 -> 5950 (chela#325 review follow-up): fallback_client.rs —
+# build_bare_client + wrap_with_fallback + fold_fallback_groups, moved from the
+# `chela` CLI crate into chela-tools alongside the RuntimeClient wrappers it
+# constructs. Also picked up the --auth subscription fix and the
+# add_provider/add_model group-assignment fix the review found.
+chela-tools = 6000
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -69,7 +74,13 @@ chela-rpc = 1500
 # warn-and-skip on auth failure, stderr fallback banner). CLI glue that
 # necessarily stays in the binary crate, same rationale as the ChatGptCodex
 # and agents_dir growth above.
-chela = 2650
+# 2650 -> 2500 (chela#325 review follow-up): the construction logic this
+# budget was raised for moved to chela_tools::fallback_client (see that
+# crate's budget above) per root CLAUDE.md — raising the budget was itself a
+# review finding, not just the growth under it. What stays here is CLI glue
+# only: --fallback parsing, the agent/ guard, and a single call into
+# wrap_with_fallback (~9 net LOC over the pre-#325 baseline).
+chela = 2500
 
 [total]
 max = 25000
@@ -147,7 +158,11 @@ chela-rpc = 614
 # dead-session, self-session-route, roster-own-session tests.
 # 4236 -> 4239 (chela#311/#312): AgentStatusInput struct derives test coverage
 # through the existing tool-count + budget assertions.
-chela-tools = 4239
+# 4239 -> 4341 (chela#325 review follow-up): fallback_client.rs tests —
+# a_build_failure_at_the_start_of_a_group_does_not_swallow_a_later_model_into_the_wrong_group
+# (scripted-client regression test for the add_provider/add_model group-
+# assignment fix) + wrap_with_fallback_is_a_no_op_with_no_fallback_models.
+chela-tools = 4342
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

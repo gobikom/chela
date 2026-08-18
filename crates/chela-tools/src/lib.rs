@@ -53,6 +53,7 @@ use crate::http::HttpFetchInput;
 
 pub mod agents;
 pub mod bash;
+pub mod fallback_client;
 pub mod file_ops;
 pub mod http;
 pub mod sandbox;

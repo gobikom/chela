@@ -292,14 +292,22 @@ impl Cli {
                 // chela#325: repeatable + comma-separated, like --trusted-path's
                 // env-var counterpart below. Empty segments (trailing comma,
                 // "--fallback a,,b") are dropped rather than producing a blank
-                // model string that would fail provider detection later.
+                // model string that would fail provider detection later. A
+                // leading `chela/` is stripped here (not just from --model,
+                // chela#325 review) so a fallback model normalizes the same
+                // way the primary does, and so `--fallback chela/agent/x`
+                // cannot slip past the agent/ rejection below by hiding the
+                // prefix it checks for.
                 "--fallback" => {
                     let raw = value("--fallback")?;
-                    for segment in raw.split(',') {
-                        let segment = segment.trim();
-                        if !segment.is_empty() {
-                            fallback_models.push(segment.to_string());
+                    for segment in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let segment = segment
+                            .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+                            .unwrap_or(segment);
+                        if segment.is_empty() {
+                            continue;
                         }
+                        fallback_models.push(segment.to_string());
                     }
                     index += 2;
                 }
@@ -361,16 +369,17 @@ impl Cli {
         }
 
         // chela#325: agent/ models are subprocess-based (Claude Code bridge),
-        // not a direct chela_kernel::ApiClient — build_bare_client has no
-        // arm for them. This is a CONFIG error (hard startup failure), not
-        // the AC4 warn-and-skip path, because it is structurally unsupported
-        // rather than a transient auth failure.
-        for fb in &fallback_models {
-            if fb.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
-                return Err(format!(
-                    "--fallback does not support agent/ models (subprocess-based, not a direct API client): {fb}"
-                ));
-            }
+        // not a direct chela_kernel::ApiClient — chela_tools::fallback_client
+        // has no arm for them. This is a CONFIG error (hard startup failure),
+        // not the AC4 warn-and-skip path, because it is structurally
+        // unsupported rather than a transient auth failure.
+        if let Some(fb) = fallback_models
+            .iter()
+            .find(|fb| fb.starts_with(chela_providers::AGENT_MODEL_PREFIX))
+        {
+            return Err(format!(
+                "--fallback does not support agent/ models (subprocess-based, not a direct API client): {fb}"
+            ));
         }
 
         if interactive {
@@ -889,97 +898,6 @@ struct RuntimeBundle {
     mcp_server_count: usize,
 }
 
-/// Build a bare API client for `model`: auth resolution + client
-/// construction only — NO bridge, extra_tools, or skill_spec wiring
-/// (chela#325). Fallback clients only ever need bare streaming capability:
-/// the bridge and tool surface live on the primary client and the shared
-/// executor, not on each provider connection. Kept deliberately separate
-/// from the primary construction path in `build_runtime` (which still needs
-/// the full wiring) rather than parameterising one function for both —
-/// the primary path's bridge/extra_tools threading is exactly what a
-/// fallback client must NOT receive, so a shared function would need a
-/// bypass flag on every arm instead of one.
-///
-/// Errors are returned as a `String` rather than propagated as
-/// `ExitCode`/`ApiError`: a fallback that fails to build (auth missing,
-/// init error) is AC4 — the caller logs a warning and skips it, startup
-/// is not blocked.
-fn build_bare_client(
-    model: &str,
-    config: &ChelaConfig,
-    allowed: &BTreeSet<String>,
-) -> Result<Box<dyn chela_kernel::ApiClient>, String> {
-    let auth = resolve_startup_auth(model)
-        .map_err(|error| format!("auth for fallback {model}: {error}"))?;
-    let kind = chela_providers::ProviderKind::detect(model);
-    let loop_config = config.loop_config().clone();
-
-    match kind {
-        chela_providers::ProviderKind::ChatGptCodex => {
-            let runtime = tokio::runtime::Runtime::new()
-                .map_err(|error| format!("tokio runtime for {model}: {error}"))?;
-            let resolution = runtime
-                .block_on(chela_providers::codex_auth_store::resolve_for_profile(
-                    "default",
-                ))
-                .map_err(|error| format!("codex auth for {model}: {error}"))?;
-            let codex_auth = resolution.ok_or_else(|| {
-                format!(
-                    "no ChatGPT/Codex auth found for fallback {model} — run `chela login codex`"
-                )
-            })?;
-            let client = chela_providers::responses_api::ResponsesApiClient::new(
-                chela_providers::Credential::new(codex_auth.access_token),
-                codex_auth.account_id,
-            )
-            .with_base_url(std::env::var("CHATGPT_CODEX_BASE_URL").unwrap_or_else(|_| {
-                chela_providers::ProviderKind::ChatGptCodex
-                    .default_base_url()
-                    .to_string()
-            }));
-            let c = chela_tools::ChatGptCodexRuntimeClient::new_from_client(
-                client,
-                model,
-                loop_config,
-                allowed.clone(),
-            )
-            .map_err(|error| format!("init fallback {model}: {error}"))?;
-            Ok(Box::new(c))
-        }
-        chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
-            let api_key = match &auth {
-                chela_providers::AuthSource::ApiKey(key) => key.clone(),
-                _ => {
-                    return Err(format!(
-                        "{kind:?} requires API key auth for fallback {model}"
-                    ))
-                }
-            };
-            let mut client = chela_providers::openai::OpenAIClient::new(api_key);
-            if kind == chela_providers::ProviderKind::GLM {
-                let glm_url = std::env::var("GLM_BASE_URL")
-                    .unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".to_string());
-                client = client.with_base_url(glm_url);
-            } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
-                client = client.with_base_url(url);
-            }
-            let c = chela_tools::OpenAIRuntimeClient::new_from_client(
-                client,
-                model,
-                loop_config,
-                allowed.clone(),
-            )
-            .map_err(|error| format!("init fallback {model}: {error}"))?;
-            Ok(Box::new(c))
-        }
-        chela_providers::ProviderKind::Anthropic => {
-            let c = AnthropicRuntimeClient::with_auth(auth, model, loop_config, allowed.clone())
-                .map_err(|error| format!("init fallback {model}: {error}"))?;
-            Ok(Box::new(c))
-        }
-    }
-}
-
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     let EmitterConfig {
         emitter,
@@ -1368,11 +1286,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 chela_providers::Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(std::env::var("CHATGPT_CODEX_BASE_URL").unwrap_or_else(|_| {
-                chela_providers::ProviderKind::ChatGptCodex
-                    .default_base_url()
-                    .to_string()
-            }));
+            .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url());
             match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
                 client,
                 model,
@@ -1404,14 +1318,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                     ));
                 }
             };
-            let mut client = chela_providers::openai::OpenAIClient::new(api_key);
-            if provider_kind == chela_providers::ProviderKind::GLM {
-                let glm_url = std::env::var("GLM_BASE_URL")
-                    .unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".to_string());
-                client = client.with_base_url(glm_url);
-            } else if let Ok(url) = std::env::var("OPENAI_BASE_URL") {
-                client = client.with_base_url(url);
-            }
+            let client = chela_providers::openai::OpenAIClient::new(api_key)
+                .with_base_url(provider_kind.resolve_base_url());
             match chela_tools::OpenAIRuntimeClient::new_from_client(
                 client,
                 model,
@@ -1457,63 +1365,21 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
 
     // chela#325: wrap the primary client with FallbackApiClient when
     // --fallback named any models. No --fallback → api_client passes through
-    // unchanged, so existing behaviour (no wrapping) is untouched (AC3).
-    let api_client: Box<dyn chela_kernel::ApiClient> = if options.fallback_models.is_empty() {
-        api_client
-    } else {
-        use chela_providers::fallback::{
-            normalize_model_name, plan_provider_groups, provider_name_for_model, FallbackApiClient,
-        };
-        let specs: Vec<(String, Vec<String>)> = options
-            .fallback_models
-            .iter()
-            .map(|raw| {
-                let normalized = normalize_model_name(raw);
-                (
-                    provider_name_for_model(&normalized).to_string(),
-                    vec![normalized],
-                )
-            })
-            .collect();
-        let groups = plan_provider_groups(&model_for_pricing, &specs);
-        let primary_provider = provider_name_for_model(&model_for_pricing);
-
-        let mut fb = FallbackApiClient::new(
-            primary_provider.to_string(),
+    // unchanged (AC3). Construction lives in chela_tools::fallback_client,
+    // not here — see that module's doc comment for why (loc-budget.toml).
+    // `--auth subscription` is Anthropic-only (chela#103 M4); threaded through
+    // so an Anthropic fallback candidate resolves the same stored OAuth token
+    // the primary client used, instead of always requiring an env-var key.
+    let use_subscription_auth = options.auth == Some(AuthChoice::Subscription);
+    let api_client: Box<dyn chela_kernel::ApiClient> =
+        chela_tools::fallback_client::wrap_with_fallback(
             api_client,
-            model_for_pricing.clone(),
+            &model_for_pricing,
+            &options.fallback_models,
+            &config,
+            &allowed,
+            use_subscription_auth,
         );
-        // `groups[0]` always starts with the primary model (plan_provider_groups'
-        // own invariant) — the `continue` below skips it so it is never built
-        // twice. Every OTHER entry at index 0 of its group is a genuinely new
-        // provider (add_provider); anything after that shares the group's
-        // client pool (add_model).
-        for (provider, models) in &groups {
-            for (i, fb_model) in models.iter().enumerate() {
-                if *fb_model == model_for_pricing {
-                    continue;
-                }
-                match build_bare_client(fb_model, &config, &allowed) {
-                    Ok(client) => {
-                        if i == 0 && provider.as_str() != primary_provider {
-                            fb = fb.add_provider(provider.clone(), client, fb_model.clone());
-                        } else {
-                            fb = fb.add_model(client, fb_model.clone());
-                        }
-                    }
-                    Err(warning) => {
-                        // AC4: a fallback that fails to build (auth missing,
-                        // init error) is a warning, not a startup blocker —
-                        // the primary client still works.
-                        eprintln!("[fallback] skipping {fb_model}: {warning}");
-                    }
-                }
-            }
-        }
-        Box::new(fb.on_fallback(|from, to| {
-            eprintln!("═══ FALLBACK: {from} → {to} ═══");
-        }))
-    };
 
     let mut runtime = ConversationRuntime::new(
         Session::new(),

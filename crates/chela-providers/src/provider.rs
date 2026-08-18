@@ -61,11 +61,18 @@ impl ProviderKind {
     }
 
     /// Base URL env var override (if any).
+    ///
+    /// GLM is `Some("GLM_BASE_URL")`, not `None`: every call site that
+    /// resolves GLM's base URL has always honored that env var (chela's CLI
+    /// `--fallback` and primary construction paths both did, by hand,
+    /// before [`resolve_base_url`] existed) — this was previously out of
+    /// sync with actual behavior rather than a real "no override" case
+    /// (chela#325 review).
     pub fn base_url_env(self) -> Option<&'static str> {
         match self {
             Self::Anthropic => Some("ANTHROPIC_BASE_URL"),
             Self::OpenAI => Some("OPENAI_BASE_URL"),
-            Self::GLM => None,
+            Self::GLM => Some("GLM_BASE_URL"),
             Self::ChatGptCodex => Some("CHATGPT_CODEX_BASE_URL"),
         }
     }
@@ -81,6 +88,18 @@ impl ProviderKind {
             // `api.openai.com/v1/responses` Responses API.
             Self::ChatGptCodex => "https://chatgpt.com/backend-api/codex/responses",
         }
+    }
+
+    /// Resolve this provider's base URL: [`base_url_env`](Self::base_url_env)'s
+    /// override if set, else [`default_base_url`](Self::default_base_url).
+    /// Centralizes the env-or-default pattern that was hand-rolled at every
+    /// GLM/OpenAI/ChatGptCodex construction call site (chela#325 review) —
+    /// Anthropic is excluded: its base URL goes through `read_base_url`,
+    /// which additionally validates the URL against the auth mode in use.
+    pub fn resolve_base_url(self) -> String {
+        self.base_url_env()
+            .and_then(|var| std::env::var(var).ok())
+            .unwrap_or_else(|| self.default_base_url().to_string())
     }
 }
 
