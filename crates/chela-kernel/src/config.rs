@@ -25,7 +25,7 @@ const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
 const ALLOW_PRIVATE_FETCH_ENV: &str = "CHELA_ALLOW_PRIVATE_FETCH";
 
 const DEFAULT_MODEL: &str = "claude-sonnet-5";
-const DEFAULT_MAX_ITERATIONS: usize = 50;
+const DEFAULT_MAX_ITERATIONS: usize = 200;
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
 
 #[derive(Debug)]
