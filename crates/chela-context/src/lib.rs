@@ -8,6 +8,7 @@
 //! placement deviation from the extraction map (PSak ruling 2026-07-25).
 
 pub mod compaction;
+pub mod delegation;
 pub mod json;
 pub mod render;
 pub mod session;
@@ -18,6 +19,7 @@ pub use compaction::{
     compact, drop_unmatched_results, estimate_message_tokens, estimate_messages_tokens,
     first_paired_index, rebuild_session, render_for_summary, SUMMARY_PREFIX,
 };
+pub use delegation::{extract_prefix_field, parse_delegation, DelegationInfo};
 pub use json::{JsonError, JsonValue};
 pub use render::{
     render_tool_output, render_tool_output_with_limit, truncate_output, RenderedOutput,

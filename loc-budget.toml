@@ -87,10 +87,22 @@ chela-rpc = 1500
 # review finding, not just the growth under it. What stays here is CLI glue
 # only: --fallback parsing, the agent/ guard, and a single call into
 # wrap_with_fallback (~9 net LOC over the pre-#325 baseline).
-chela = 2500
+# 2500 -> 2600 (chela#347): task-awareness CLI glue — the delegation
+# exit-callback hook (~25 prod LOC: delegation_callback_outcome + the
+# run_one_shot guard reading runtime.delegation_info/task_state), plus the
+# build_runtime changes (skill_tool_spec's has_builtins argument, built-in
+# fallback eprintln, PLANNING_GUIDANCE push). The callback logic itself lives
+# in chela-kernel::callback per the plan; only the exit hook necessarily
+# stays in the binary crate, same rationale as every bump above.
+chela = 2600
 
+# 25000 -> 25100 (chela#347 review rounds R1-R5): the multi-agent review
+# campaign's mandated hardening — delegation lifecycle + at-most-once
+# callback accounting (kernel+binary), write_reply_file defense-in-depth
+# (symlink/hardlink/mkdir-through-symlink), ping_reply correlation. Every
+# per-crate budget still holds individually; only the aggregate moved.
 [total]
-max = 25000
+max = 25100
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -107,7 +119,9 @@ max = 25000
 [test_loc_baseline]
 # 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
 # 1453 -> 1457 (chela#290): glob_search/http_fetch budget-table test lines.
-chela-context = 1540
+# 1540 -> 1628 (chela#347): delegation parser suite (all four prefix forms,
+# field extraction, strictness) + shared extract_prefix_field helper tests.
+chela-context = 1628
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
@@ -132,7 +146,23 @@ chela-context = 1540
 # (the external reviewer's suggested test; kernel-side contract, wrapper side
 # covered by chela-providers tests from 06f7e9b).
 # 3946 -> 4006 (chela#336b): MCP-prefix subprocess tests + strip_mcp_prefix test.
-chela-kernel = 4278
+# 4278 -> 4686 (chela#347): task_awareness_tests (delegation auto TaskState,
+# callback AC, nudge after 3 turns, edit-before-plan warning, suppression),
+# builtin_skills tests, callback.rs suite (traversal/symlink/outside/new-dir/
+# file-only), planning-guidance prompt test, RuntimeError::kind coverage.
+# 4686 -> 4827 (chela#347 review R1): leaf-symlink + re-walk callback tests,
+# once-per-turn batched-nudge test, RuntimeError::kind pinning test.
+# 4827 -> 4955 (chela#347 review R2): hardlink-leaf + no-side-effect +
+# re-reply callback tests, reset-clears-delegation-info,
+# mark-callback-ac-passed guard test.
+# 4955 -> 5062 (chela#347 review R3): callback-AC reserved-id rejection,
+# done-gate exclusion, set_task_goal preservation tests.
+# 5062 -> 5159 (chela#347 review R4): ping_reply-satisfies-AC (success and
+# failure variants), set_task_goal callback-id rejection tests.
+# 5159 -> 5237 (chela#347 review R5): ping/delegation correlation tests
+# (scoped credit + unrelated-ping no-credit).
+# 5237 -> 5238 (chela#347 R6): ping_form field in DelegationInfo test coverage.
+chela-kernel = 5238
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -180,7 +210,9 @@ chela-rpc = 614
 # 4348 -> 4450 (chela#285 review H1/H2): bridge task-state integration tests —
 # state mutation + runtime take, AC-gated done, planning-phase bash denial with
 # mid-turn lift, no-state error (4 tests).
-chela-tools = 4450
+# 4450 -> 4538 (chela#347): skill_tool_spec empty-registry/builtins tests,
+# prepare_skill built-in fallback + filesystem-override + unknown-error tiers.
+chela-tools = 4538
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -210,4 +242,8 @@ chela-transport = 1176
 # fallback_flag_parses_in_interactive_mode, fallback_rejects_agent_model,
 # fallback_rejects_agent_model_mixed_with_valid_ones, plus fallback_models: Vec::new()
 # threaded into every existing CLI-parse test initializer.
-chela = 1223
+# 1223 -> 1329 (chela#347): delegation-callback outcome tests (done /
+# incomplete / runtime-error kinds), end-to-end reply-file write, HomeGuard
+# + tempfile_home fixtures for the HOME-hermetic callback path.
+# 1329 -> 1330 (chela#347 R6): ping_form field in test DelegationInfo.
+chela = 1330

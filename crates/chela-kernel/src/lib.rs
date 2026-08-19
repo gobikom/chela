@@ -13,6 +13,8 @@
 //! and kept only so existing `PermissionPolicy::allow_all()` call sites keep
 //! compiling. See PATCHES.md for both verdicts.
 
+pub mod builtin_skills;
+pub mod callback;
 pub mod compact;
 pub mod config;
 pub mod conversation;
@@ -21,6 +23,8 @@ pub mod prompt;
 pub mod skill_engine;
 pub mod skills;
 
+pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
+pub use callback::{send_delegation_callback, validate_reply_path};
 pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
     CompactionResult,
@@ -39,7 +43,7 @@ pub use conversation::{
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
     load_system_prompt, prepend_bullets, render_task_state, ContextFile, ProjectContext,
-    PromptBuildError, SystemPromptBuilder, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    PromptBuildError, SystemPromptBuilder, PLANNING_GUIDANCE, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
 

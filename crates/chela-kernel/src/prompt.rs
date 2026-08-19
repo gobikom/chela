@@ -89,10 +89,35 @@ pub struct SystemPromptBuilder {
     project_context: Option<ProjectContext>,
 }
 
+/// chela#347 Tier 2 (AC6): proactive planning guidance. Tells the model
+/// WHEN to use set_task_goal (complexity analysis) and WHAT the lifecycle is,
+/// so tracking is model-driven before the kernel ever nudges.
+pub const PLANNING_GUIDANCE: &str = "\
+# Task Management
+
+Before implementing any multi-step task:
+1. Analyze: is this a simple question or complex work?
+2. If complex (code changes, multi-file, >2 steps):
+   - Call set_task_goal with goal, plan steps, and acceptance criteria
+   - Planning phase enforces read-only tools until you transition
+3. Implement according to plan, verify each AC
+4. Mark ACs passed via update_task_ac with evidence
+5. Call task_phase(\"done\") — blocked unless all ACs passed
+6. Then call done with summary
+
+For delegated tasks: TaskState is pre-created. Follow the ACs shown above.";
+
 impl SystemPromptBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// chela#347 (AC6): append the built-in planning guidance section.
+    #[must_use]
+    pub fn with_planning_guidance(mut self) -> Self {
+        self.append_sections.push(PLANNING_GUIDANCE.to_string());
+        self
     }
 
     #[must_use]
@@ -498,6 +523,25 @@ fn get_actions_section() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn planning_guidance_section_is_injected() {
+        use super::SystemPromptBuilder;
+        // chela#347 AC6: with_planning_guidance puts the section in build().
+        let builder = SystemPromptBuilder::new().with_planning_guidance();
+        let sections = builder.build();
+        assert!(
+            sections
+                .iter()
+                .any(|s| s.contains("# Task Management") && s.contains("set_task_goal")),
+            "planning guidance must be a build() section"
+        );
+        // Off by default: an explicit opt-in, not an always-on cost.
+        assert!(!SystemPromptBuilder::new()
+            .build()
+            .iter()
+            .any(|s| s.contains("# Task Management")));
+    }
+
     use super::{
         collapse_blank_lines, display_context_path, normalize_instruction_content,
         render_instruction_content, render_instruction_files, truncate_instruction_content,

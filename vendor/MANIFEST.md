@@ -181,6 +181,9 @@ traceability.
 | crates/chela-providers/src/fallback.rs | Model fallback chain — two-level provider/model, FallbackApiClient wraps ApiClient trait (#313). No claw-code counterpart |
 | crates/chela-tools/src/fallback_client.rs | Fallback client construction — build_bare_client, wrap_with_fallback, fold_fallback_groups. Moved from `chela` binary crate (#325 review follow-up). No claw-code counterpart |
 | crates/chela-tools/src/http.rs | `http_fetch` — SSRF-gated minimal HTTP GET (chela#290): scheme + private-range egress policy via `Url::host()`, per-hop redirect re-validation, streaming byte-capped read, operator-only `allow_private` config. The vendored WebFetch is a different tool (prompt-answering over a page) and was not copied |
+| crates/chela-context/src/delegation.rs | Delegation instruction parsing (chela#347) — DelegationInfo + parse_delegation for the four delegation prefixes, shared extract_prefix_field helper reused by the kernel's ping parser. No claw-code counterpart |
+| crates/chela-kernel/src/builtin_skills.rs | Built-in skill fallback (chela#347) — plan/implement/review-agents/review-fix compiled via include_str! from src/skills/*.md, alias resolution (short/PRP/namespaced). No claw-code counterpart |
+| crates/chela-kernel/src/callback.rs | Durable delegation callback (chela#347) — traversal/symlink-safe validate_reply_path + send_delegation_callback (reply file primary, tmux best-effort). No claw-code counterpart |
 
 ## Rules
 

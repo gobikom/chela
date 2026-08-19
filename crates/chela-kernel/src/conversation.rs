@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 use chela_context::{
-    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, Session, TaskPhase,
-    TaskState, TokenBudget, TokenUsage, UsageTracker,
+    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, DelegationInfo, Session,
+    TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
 };
 
 use chela_policy::{
@@ -223,23 +223,17 @@ pub fn parse_ping_prefix(text: &str) -> Option<PingContext> {
     let rest = &trimmed["[Ping from ".len()..];
     let end = rest.find(']')?;
     let body = &rest[..end];
+    // chela#347 (R3 layering): field extraction goes through the shared
+    // chela-context helper so the ping and delegation parsers cannot drift.
     let mut caller = None;
-    let mut tmux_target = None;
-    let mut reply_path = None;
     for field in body.split('|') {
         let field = field.trim();
-        if let Some(value) = field.strip_prefix("tmux:") {
-            if !value.trim().is_empty() {
-                tmux_target = Some(value.trim().to_string());
-            }
-        } else if let Some(value) = field.strip_prefix("reply:") {
-            if !value.trim().is_empty() {
-                reply_path = Some(value.trim().to_string());
-            }
-        } else if caller.is_none() && !field.is_empty() {
+        if caller.is_none() && !field.is_empty() && !field.contains(':') {
             caller = Some(field.to_string());
         }
     }
+    let tmux_target = chela_context::extract_prefix_field(body, "tmux");
+    let reply_path = chela_context::extract_prefix_field(body, "reply");
     Some(PingContext {
         caller: caller?,
         tmux_target,
@@ -301,6 +295,11 @@ pub struct RuntimeError {
     policy_id: Option<String>,
     /// Mid-run authentication/authorization failure (chela#116 item 1).
     auth_failure: bool,
+    /// Machine-readable classification for the few call sites whose error is
+    /// a KNOWN harness condition rather than a provider fault (chela#347 AC3).
+    /// Review R1: `kind()` previously sniffed `message` substrings, so any
+    /// rewording silently reclassified the auto-callback's BLOCKED detail.
+    known_kind: Option<&'static str>,
 }
 
 impl RuntimeError {
@@ -310,6 +309,20 @@ impl RuntimeError {
             message: message.into(),
             policy_id: None,
             auth_failure: false,
+            known_kind: None,
+        }
+    }
+
+    /// A runtime error whose kind is known at construction — e.g. the
+    /// iteration ceiling. The message stays human-readable; the kind is what
+    /// `kind()` reports (no message sniffing).
+    #[must_use]
+    pub fn of_known_kind(message: impl Into<String>, kind: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: Some(kind),
         }
     }
 
@@ -320,6 +333,7 @@ impl RuntimeError {
             message: message.into(),
             policy_id: None,
             auth_failure: true,
+            known_kind: None,
         }
     }
 
@@ -337,6 +351,7 @@ impl RuntimeError {
             message: reason.to_string(),
             policy_id: Some(policy_id.to_string()),
             auth_failure: false,
+            known_kind: None,
         }
     }
 
@@ -350,6 +365,27 @@ impl RuntimeError {
     #[must_use]
     pub fn is_auth_failure(&self) -> bool {
         self.auth_failure
+    }
+
+    /// A short machine-readable classification (chela#347 AC3): used by the
+    /// exit hook's auto-callback so the caller's BLOCKED detail says WHY
+    /// without embedding a free-form provider message. Order matters —
+    /// policy outranks auth outranks a known construction-time kind outranks
+    /// generic internals. No message sniffing: a reworded message can no
+    /// longer silently reclassify (review R1). Compaction exhaustion is a
+    /// `TurnEnd::ContextExhausted`, not a `RuntimeError`, so it has no arm
+    /// here.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        if self.policy_id.is_some() {
+            "policy-terminal"
+        } else if self.auth_failure {
+            "provider"
+        } else if let Some(kind) = self.known_kind {
+            kind
+        } else {
+            "internal"
+        }
     }
 }
 
@@ -577,6 +613,16 @@ pub struct ConversationRuntime<C, T> {
     /// `session.task_state` after every mutation so save/load and compaction
     /// use the same value.
     task_state: Option<TaskState>,
+    /// chela#347: the delegation this run was launched by, if the first user
+    /// input carried a delegation prefix. Drives the exit callback safety
+    /// net (AC3) — read by the binary after the turn ends.
+    delegation_info: Option<DelegationInfo>,
+    /// The ping prefix THIS turn carried (None when the turn's input had
+    /// none). Used to scope the ping_reply→callback-AC credit (review R5):
+    /// only a reply to the SAME caller/reply_path as the armed delegation
+    /// satisfies the delegation's callback AC — an unrelated mid-task ping
+    /// answered politely must not silence the delegation's safety net.
+    current_ping: Option<PingContext>,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -616,6 +662,8 @@ where
             observer: Box::new(NoopObserver),
             turn_number: 0,
             task_state,
+            delegation_info: None,
+            current_ping: None,
         }
     }
 
@@ -691,6 +739,81 @@ where
 
     fn sync_task_state_to_session(&mut self) {
         self.session.task_state = self.task_state.clone();
+    }
+
+    /// chela#347: the delegation this run was launched by, if any (AC3 —
+    /// the binary's exit hook reads this after the turn).
+    #[must_use]
+    pub fn delegation_info(&self) -> Option<&DelegationInfo> {
+        self.delegation_info.as_ref()
+    }
+
+    /// Whether THIS turn's ping is the armed delegation's own callback
+    /// channel: same caller and same reply path (review R5). `false` when no
+    /// delegation is armed or the turn carries no ping.
+    fn ping_matches_delegation(&self) -> bool {
+        let (Some(delegation), Some(ping)) = (&self.delegation_info, &self.current_ping) else {
+            return false;
+        };
+        // reply_path: the delegation's is optional; a delegation without a
+        // reply path has no file channel a ping could have satisfied, so
+        // require a match on both caller and path when present.
+        match &delegation.reply_path {
+            Some(path) => delegation.caller == ping.caller && *path == ping.reply_path,
+            None => false,
+        }
+    }
+
+    /// Mark the delegation callback AC as Passed (chela#347 AC3, review R2).
+    ///
+    /// Called by the binary's safety net after it sends the auto-callback, so
+    /// the guard ("was the callback AC passed?") reflects reality for any
+    /// LATER evaluation — e.g. a `reset()` failure that falls through to the
+    /// process-exit safety net must not send a second, contradictory
+    /// ("session ended") callback for a task whose callback already went out.
+    /// At-most-once semantics: called only after a SUCCESSFUL send, so a
+    /// failed attempt may still be retried (deterministically failing again,
+    /// which is logged — never a caller-visible contradiction).
+    pub fn mark_callback_ac_passed(&mut self) {
+        if let Some(state) = self.task_state.as_mut() {
+            for ac in &mut state.acceptance_criteria {
+                if ac.id == "callback" {
+                    ac.status = AcStatus::Passed;
+                }
+            }
+            self.sync_task_state_to_session();
+        }
+    }
+
+    /// chela#347: read-only view of the runtime task state.
+    #[must_use]
+    pub fn task_state(&self) -> Option<&TaskState> {
+        self.task_state.as_ref()
+    }
+
+    /// Test-only mutable view of the task-state slot (same crate, tests
+    /// module) — lets tests seed a goal via `apply_task_tool_call` without
+    /// exposing a public mutation API.
+    #[cfg(test)]
+    pub(crate) fn task_state_for_tests(&mut self) -> &mut Option<TaskState> {
+        &mut self.task_state
+    }
+
+    /// chela#347 Tier 1 (AC1/AC2): a delegation input pre-creates the
+    /// TaskState so the verify-before-done gate applies from the first tool
+    /// call — the model cannot forget its obligations into a gate-free run.
+    /// The callback AC is appended LAST and always present.
+    fn auto_task_state_from_delegation(&mut self, delegation: &DelegationInfo, instruction: &str) {
+        let mut acs = extract_acs_from_instruction(instruction);
+        acs.push(callback_acceptance_criterion(delegation));
+        self.task_state = Some(TaskState {
+            goal: extract_goal_from_instruction(instruction, delegation),
+            plan: Vec::new(),
+            acceptance_criteria: acs,
+            phase: TaskPhase::Planning,
+        });
+        self.delegation_info = Some(delegation.clone());
+        self.sync_task_state_to_session();
     }
 
     fn task_policy_context(&self) -> Option<PolicyContext> {
@@ -867,6 +990,12 @@ where
         self.session = Session::new();
         self.turn_number = 0;
         self.task_state = None;
+        // Review R2: the delegation obligation ends with the task it armed.
+        // Leaving it set let a LATER, non-delegated task in the same
+        // interactive session (whose set_task_goal state has no "callback"
+        // AC) be misreported to the PREVIOUS task's caller at its boundary.
+        self.delegation_info = None;
+        self.current_ping = None;
         self.usage_tracker =
             UsageTracker::from_session(&self.session).with_context_window(context_window);
         self.tool_executor.invalidate_tool_cache();
@@ -971,6 +1100,10 @@ where
 
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         self.turn_number += 1;
+        // chela#347 (AC4): publish the turn counter for the annotation path —
+        // the dispatch loop's closure cannot borrow self while mutating it.
+        CURRENT_TURN.with(|cell| cell.set(self.turn_number));
+        clear_nudge_latch();
         let user_input = user_input.into();
         // chela#302: ping routing lives for THIS turn only — cleared first so
         // an earlier turn's context can never survive into this one, and set
@@ -979,9 +1112,19 @@ where
         // that reaches it.
         self.tool_executor.clear_ping_context();
         self.api_client.clear_ping_context();
-        if let Some(ping) = parse_ping_prefix(&user_input) {
+        self.current_ping = parse_ping_prefix(&user_input);
+        if let Some(ping) = self.current_ping.clone() {
             self.tool_executor.set_ping_context(ping.clone());
             self.api_client.set_ping_context(ping);
+        }
+        // chela#347 Tier 1 (AC1/AC2): a delegation instruction pre-creates
+        // the TaskState BEFORE the loop, so the done gate binds from the
+        // first tool call. Only when no task exists yet — a restored session
+        // or an explicit set_task_goal keeps precedence over re-detection.
+        if self.task_state.is_none() {
+            if let Some(delegation) = chela_context::parse_delegation(&user_input) {
+                self.auto_task_state_from_delegation(&delegation, &user_input);
+            }
         }
         self.session
             .push(ConversationMessage::user_text(user_input));
@@ -1000,8 +1143,9 @@ where
         loop {
             iterations += 1;
             if iterations > self.max_iterations {
-                return Err(RuntimeError::new(
+                return Err(RuntimeError::of_known_kind(
                     "conversation loop exceeded the maximum number of iterations",
+                    "max-iterations",
                 ));
             }
 
@@ -1159,6 +1303,10 @@ where
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);
+                // chela#347: the match below MOVES tool_name into each arm's
+                // tool_result construction; snapshot the name for the
+                // post-match annotation.
+                let tool_name_for_annotation = tool_name.clone();
                 let policy_context = self.task_policy_context();
                 let decision = evaluate_policy(
                     self.policy_engine.as_ref(),
@@ -1166,7 +1314,32 @@ where
                     &input,
                     policy_context.as_ref(),
                 );
+                // chela#347 R6: intercept done when task_state exists
+                // and phase != Done. MUST happen BEFORE executor dispatch
+                // to avoid double tool_result (the bug that caused 400).
+                let done_blocked_by_task_state = is_done_tool
+                    && self
+                        .task_state
+                        .as_ref()
+                        .is_some_and(|s| s.phase != chela_context::TaskPhase::Done);
+
                 let result_message = match decision {
+                    PolicyDecision::Allow if done_blocked_by_task_state => {
+                        let phase = self
+                            .task_state
+                            .as_ref()
+                            .map_or("unknown", |s| s.phase.as_str());
+                        ConversationMessage::tool_result(
+                            tool_use_id,
+                            tool_name,
+                            format!(
+                                "Cannot call done while task phase is '{phase}'. \
+                                 Call task_phase({{\"phase\":\"done\"}}) first — \
+                                 it verifies all acceptance criteria are passed."
+                            ),
+                            true,
+                        )
+                    }
                     PolicyDecision::Allow if is_task_tool => {
                         let (output, is_error) = self.handle_task_tool(&tool_name, &input);
                         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
@@ -1230,6 +1403,34 @@ where
                         return Err(RuntimeError::policy_blocked(&policy_id, &reason));
                     }
                 };
+                // chela#347 AC3 (reviews R4+R5): the model sending its own
+                // completion callback via ping_reply IS the callback AC being
+                // satisfied — the exit safety net must not overwrite the
+                // model's real reply (PR URL, summary) with boilerplate. But
+                // the credit is SCOPED (R5): only a reply to the SAME
+                // caller+reply_path as the armed delegation counts. An
+                // unrelated mid-task ping (a status check-in from another
+                // agent) answered politely is normal behaviour and must NOT
+                // silence the delegation's own safety net. Only a SUCCESSFUL
+                // ping_reply counts — an errored one leaves the net armed.
+                if tool_name_for_annotation == "ping_reply"
+                    && !result_is_error(&result_message)
+                    && self.ping_matches_delegation()
+                {
+                    self.mark_callback_ac_passed();
+                }
+                // chela#347 Tier 2 (AC4/AC5): annotate the tool result so the
+                // MODEL sees the nudge/warning, not just the operator's stderr.
+                // Both are advisory — a warning, never a block. Mutated in
+                // place before the observer/push below so session history and
+                // the model's next request both carry the annotation.
+                let mut result_message = result_message;
+                if self.task_state.is_none() {
+                    annotate_unplanned_tool_result(
+                        &mut result_message,
+                        tool_name_for_annotation.as_str(),
+                    );
+                }
                 if let Some(ContentBlock::ToolResult {
                     tool_use_id,
                     output,
@@ -1246,26 +1447,9 @@ where
                     // overwrite a reported failure with a success, which is the direction
                     // that would launder a bad run into exit 0.
                     if is_done_tool && !*is_error && done_outcome.is_none() {
-                        // chela#285 review: verify-before-done gate — the done
-                        // tool must not bypass task_state AC verification. If
-                        // task_state exists and phase is not Done, deny the call
-                        // so the model is forced through task_phase("done")
-                        // which enforces the AC gate.
-                        if let Some(state) = &self.task_state {
-                            if state.phase != chela_context::TaskPhase::Done {
-                                let phase = state.phase.as_str();
-                                self.observer.on_tool_result(
-                                    tool_use_id,
-                                    &format!(
-                                        "Cannot call done while task phase is '{phase}'. \
-                                         Call task_phase({{\"phase\":\"done\"}}) first — \
-                                         it verifies all acceptance criteria are passed."
-                                    ),
-                                    true,
-                                );
-                                continue;
-                            }
-                        }
+                        // done_blocked_by_task_state is checked ABOVE as a
+                        // match arm — if we reach here, phase is Done (or no
+                        // task_state exists), so it's safe to accept.
                         done_outcome = Some(done_reported_success(reported_success_field(&input)));
                     }
                 }
@@ -1371,6 +1555,203 @@ pub enum BridgeCallResult {
 pub trait BridgeToolHandler {
     fn list_tools(&self) -> Vec<BridgeTool>;
     fn call_tool(&mut self, name: &str, input: &str) -> BridgeCallResult;
+}
+
+/// chela#347 Tier 2 (AC4): after this many turns with no task_state, tool
+/// results carry a nudge. Once per turn (see `NUDGE_SENT_THIS_TURN`), not
+/// once per tool call — a batched multi-tool turn would otherwise repeat the
+/// same note in every result (review R1).
+const NUDGE_TURN_THRESHOLD: u32 = 3;
+
+/// chela#347 Tier 2 (AC4/AC5): annotate a tool result when no task state
+/// exists. Two flavours:
+/// - edit-before-plan warning (AC5): write tools get a warning on EVERY call
+///   while unplanned — the edit is the risky act, not the turn count.
+/// - turn-based nudge (AC4): any tool at/after the threshold gets a nudge,
+///   so the model is told the harness expects a goal for work this long.
+///
+/// Advisory only: the result (and the edit) still go through. The operator
+/// sees the same message on stderr.
+fn annotate_unplanned_tool_result(message: &mut ConversationMessage, tool_name: &str) {
+    let is_write_tool = matches!(tool_name, "edit_file" | "write_file");
+    // AC4: silent for the first NUDGE_TURN_THRESHOLD turns, nudge from the
+    // next one on — and only ONCE per turn. Write tools warn immediately
+    // (AC5) on every call, regardless of turn or latch.
+    let nudge_already_sent = NUDGE_SENT_THIS_TURN.with(|cell| cell.get());
+    if !is_write_tool && (turn_number_of(message) <= NUDGE_TURN_THRESHOLD || nudge_already_sent) {
+        return;
+    }
+    let note = if is_write_tool {
+        "[chela] Warning: implementing without a plan. Call set_task_goal with goal and \
+acceptance criteria before editing files, then task_phase to executing."
+            .to_string()
+    } else {
+        "[chela] Several turns without a task goal. If this is multi-step work, call \
+set_task_goal to track it; if it is a simple question, continue and ignore this note."
+            .to_string()
+    };
+    eprintln!("[chela] {note}");
+    if !is_write_tool {
+        NUDGE_SENT_THIS_TURN.with(|cell| cell.set(true));
+    }
+    if let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() {
+        output.insert_str(0, &format!("{note}\n"));
+    }
+}
+
+thread_local! {
+    /// Set once a nudge has been annotated this turn; cleared by the runtime
+    /// at each turn start. The edit-before-plan warning (write tools) is NOT
+    /// gated by this — AC5's contract is every call — only the turn-count
+    /// nudge is once-per-turn.
+    static NUDGE_SENT_THIS_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clear the once-per-turn nudge latch. Called by the runtime at the start of
+/// every turn so a new turn can nudge again.
+fn clear_nudge_latch() {
+    NUDGE_SENT_THIS_TURN.with(|cell| cell.set(false));
+}
+
+/// Whether a tool-result message carries an error result.
+fn result_is_error(message: &ConversationMessage) -> bool {
+    message
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolResult { is_error: true, .. }))
+}
+
+/// The turn counter snapshot carried on the runtime at annotation time.
+/// Reading it off the message would be wrong (messages do not know turns),
+/// so the runtime passes its own count via a thread-local set for the
+/// duration of the dispatch loop.
+fn turn_number_of(_message: &ConversationMessage) -> u32 {
+    CURRENT_TURN.with(|cell| cell.get())
+}
+
+thread_local! {
+    static CURRENT_TURN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// chela#347 (AC2): the always-appended last AC of a delegation task state.
+fn callback_acceptance_criterion(delegation: &DelegationInfo) -> AcceptanceCriterion {
+    let mut description = if delegation.has_ping_context() {
+        format!(
+            "Send completion callback to {} via ping_reply when the task ends",
+            delegation.caller
+        )
+    } else {
+        format!(
+            "Send completion callback to {} by writing reply file when the task ends",
+            delegation.caller
+        )
+    };
+    if let Some(reply_path) = &delegation.reply_path {
+        description.push_str(&format!(" — reply file: {reply_path}/reply.md"));
+    }
+    AcceptanceCriterion {
+        id: "callback".to_string(),
+        description,
+        status: AcStatus::Pending,
+    }
+}
+
+/// chela#347 (AC1): best-effort AC extraction from a delegation body.
+/// Recognises numbered "CONTRACT"/"INSTRUCTIONS" items and `Step N:` lines;
+/// if none parse, one AC covering the whole instruction is still created so
+/// the done gate has something to verify against.
+fn extract_acs_from_instruction(instruction: &str) -> Vec<AcceptanceCriterion> {
+    let mut acs = Vec::new();
+    for line in instruction.lines() {
+        let trimmed = line.trim();
+        // Numbered instruction items: "1. ..." / "6a. ..." — digits, at most
+        // one trailing letter, then ". ". Anything else is not an item.
+        let Some(rest) = strip_numbered_prefix(trimmed) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        // Only meaningful directive lines, not every numbered anything.
+        let looks_directive = rest.len() > 8
+            && (rest.starts_with(|c: char| c.is_ascii_uppercase())
+                || rest.contains("PR")
+                || rest.contains("test")
+                || rest.contains("Verify")
+                || rest.contains("ping"));
+        if !looks_directive {
+            continue;
+        }
+        acs.push(AcceptanceCriterion {
+            id: format!("ac{}", acs.len() + 1),
+            description: truncate_ac_description(rest),
+            status: AcStatus::Pending,
+        });
+        if acs.len() >= 5 {
+            break; // plan says model can add more via set_task_goal update
+        }
+    }
+    if acs.is_empty() {
+        acs.push(AcceptanceCriterion {
+            id: "ac1".to_string(),
+            description: "Complete the delegated task as described in the instruction".to_string(),
+            status: AcStatus::Pending,
+        });
+    }
+    acs
+}
+
+/// Strip a `N.` / `Na.` prefix, returning the item text after it.
+fn strip_numbered_prefix(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None; // no leading digit
+    }
+    // At most one trailing lowercase letter ("6a.").
+    if i < bytes.len() && bytes[i].is_ascii_lowercase() {
+        i += 1;
+    }
+    let rest = line.get(i..)?;
+    let rest = rest.strip_prefix('.')?;
+    Some(rest.trim_start())
+}
+
+fn truncate_ac_description(text: &str) -> String {
+    const MAX: usize = 160;
+    if text.len() <= MAX {
+        return text.to_string();
+    }
+    let mut cut = MAX;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &text[..cut])
+}
+
+/// chela#347 (AC1): one-line goal from a delegation instruction.
+fn extract_goal_from_instruction(instruction: &str, delegation: &DelegationInfo) -> String {
+    // Prefer the "Issue:" line — it is the task identity in our own skill format.
+    for line in instruction.lines() {
+        let trimmed = line.trim();
+        if let Some(issue) = trimmed.strip_prefix("Issue:") {
+            let issue = issue.trim();
+            if !issue.is_empty() {
+                return format!("Delegated task {issue} (from {})", delegation.caller);
+            }
+        }
+    }
+    format!(
+        "Delegated task from {}{}",
+        delegation.caller,
+        delegation
+            .task_id
+            .as_ref()
+            .map_or_else(String::new, |id| format!(" ({id})"))
+    )
 }
 
 pub fn is_task_state_tool(tool_name: &str) -> bool {
@@ -1481,6 +1862,21 @@ fn apply_set_task_goal(
                     false,
                 );
             };
+            // Review R4 (High): "callback" is system-managed. A model-supplied
+            // entry with that id would otherwise shadow the real one (the
+            // preservation guard below keys on id presence) and, by resetting
+            // its status to Pending, reopen the double-fire and
+            // silent-overwrite gaps. Echoing an AC list the prompt displayed
+            // is a normal model behaviour, so this must be rejected loudly.
+            if id == "callback" {
+                return (
+                    "The 'callback' AC is system-managed and cannot be declared in \
+                     set_task_goal; it is appended automatically for delegated tasks."
+                        .to_string(),
+                    true,
+                    false,
+                );
+            }
             let Some(description) = ac.get("description").and_then(|value| value.as_str()) else {
                 return (
                     "set_task_goal acceptance_criteria entries require string description"
@@ -1496,6 +1892,27 @@ fn apply_set_task_goal(
             });
         }
         state.acceptance_criteria = parsed;
+    }
+    // Review R3 (Medium): a mid-delegation set_task_goal replaces the whole
+    // TaskState — without this, the system-managed "callback" AC (and any
+    // recorded Passed status) silently vanishes, reopening both the
+    // double-fire guard gap and the model-erased-obligation gap. The
+    // delegation obligation is never model-erasable.
+    if let Some(previous) = task_state.as_ref() {
+        if let Some(callback_ac) = previous
+            .acceptance_criteria
+            .iter()
+            .find(|ac| ac.id == "callback")
+            .cloned()
+        {
+            if !state
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.id == "callback")
+            {
+                state.acceptance_criteria.push(callback_ac);
+            }
+        }
     }
     *task_state = Some(state);
     (
@@ -1535,6 +1952,22 @@ fn apply_update_task_ac(
             )
         }
     };
+    // Review R3 (High): the delegation callback AC is SYSTEM-MANAGED. Letting
+    // the model mark it passed self-certifies the very fact the safety net
+    // trusts to decide "already sent" — an unverified claim here silently
+    // disables the auto-callback (the #346 gap this feature exists to close).
+    // It flips to Passed only via mark_callback_ac_passed(), after a real
+    // send. The done-gate excludes it for the same reason (see below).
+    if id == "callback" {
+        return (
+            "The 'callback' AC is system-managed: it is satisfied automatically when the \
+             delegation callback is sent (via ping_reply or the exit safety net). \
+             Complete your remaining ACs instead."
+                .to_string(),
+            true,
+            false,
+        );
+    }
     let Some(state) = task_state.as_mut() else {
         return (
             "No task state exists; call set_task_goal first.".to_string(),
@@ -1597,10 +2030,13 @@ fn apply_task_phase(
                     false,
                 );
             }
+            // The system-managed callback AC is excluded from the done-gate:
+            // the model cannot (and must not) self-certify it (review R3);
+            // the binary's safety net owns delivery.
             let incomplete = state
                 .acceptance_criteria
                 .iter()
-                .filter(|ac| ac.status != AcStatus::Passed)
+                .filter(|ac| ac.id != "callback" && ac.status != AcStatus::Passed)
                 .map(|ac| format!("{}: {:?}", ac.id, ac.status))
                 .collect::<Vec<_>>();
             if !incomplete.is_empty() {
@@ -4467,5 +4903,675 @@ mod tests {
         runtime.reset().expect("reset succeeds");
         assert!(runtime.task_state.is_none());
         assert!(runtime.session.task_state.is_none());
+    }
+    mod task_awareness_tests {
+        use super::super::{
+            apply_task_tool_call, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
+            RuntimeError, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolExecutor,
+        };
+        use chela_context::{ContentBlock, MessageRole, Session, TaskPhase, TaskState};
+        use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
+
+        fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+            StreamOutcome {
+                events,
+                provider_finished: true,
+            }
+        }
+
+        // ---- chela#347 Tier 1/2: delegation auto-task-state + nudges ----
+
+        const DELEGATION_PROMPT: &str = "\
+IMPLEMENT TASK (delegated by psak)
+
+Issue:    gobikom/chela#347
+Project:  /tmp/x/chela
+Caller tmux: cw-psak-1
+Task ID:  tmux-347
+Reply:    ~/.task-state/ping-reply/psak/347-delegate
+
+INSTRUCTIONS:
+1. Implement the feature.
+2. Verify cargo test --workspace passes.
+";
+
+        /// API that answers with one read-tool call, then a plain text stop.
+        struct OneToolThenStop {
+            tool_name: String,
+        }
+
+        impl ApiClient for OneToolThenStop {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                // The turn is finished once the LAST message is this stream's own
+                // tool result — not merely once ANY tool result exists in history
+                // (turn 2+ would otherwise answer text-only and never exercise
+                // the annotation path the nudge test drives).
+                let last_is_tool = request
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == MessageRole::Tool);
+                if last_is_tool {
+                    return Ok(finished(vec![
+                        AssistantEvent::TextDelta("ok".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "t1".to_string(),
+                        name: self.tool_name.clone(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        fn delegation_runtime(
+            api: impl ApiClient + 'static,
+            exec: StaticToolExecutor,
+        ) -> ConversationRuntime<impl ApiClient, StaticToolExecutor> {
+            ConversationRuntime::new(
+                Session::new(),
+                api,
+                exec,
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test prompt".to_string()],
+            )
+        }
+
+        #[test]
+        fn delegation_auto_creates_task_state() {
+            let exec = StaticToolExecutor::new();
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
+            let state = runtime.task_state().expect("task state auto-created");
+            assert_eq!(state.phase, TaskPhase::Planning);
+            // AC2: callback AC is present and LAST.
+            let last = state.acceptance_criteria.last().expect("has ACs");
+            assert_eq!(last.id, "callback");
+            assert!(last.description.contains("psak"));
+            // Delegation info retained for the exit hook.
+            let deleg = runtime.delegation_info().expect("delegation info");
+            assert_eq!(deleg.caller, "psak");
+            assert_eq!(
+                deleg.reply_path.as_deref(),
+                Some("~/.task-state/ping-reply/psak/347-delegate")
+            );
+        }
+
+        #[test]
+        fn delegation_callback_ac_has_reply_path() {
+            let exec = StaticToolExecutor::new();
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
+            let state = runtime.task_state().expect("task state");
+            let callback_ac = state
+                .acceptance_criteria
+                .iter()
+                .find(|ac| ac.id == "callback")
+                .expect("callback AC present");
+            assert!(callback_ac
+                .description
+                .contains("~/.task-state/ping-reply/psak/347-delegate"));
+        }
+
+        #[test]
+        fn non_delegation_input_creates_no_task_state() {
+            let exec = StaticToolExecutor::new();
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn("just a normal question").expect("turn ok");
+            assert!(runtime.task_state().is_none());
+            assert!(runtime.delegation_info().is_none());
+        }
+
+        #[test]
+        fn nudge_after_3_turns_in_tool_result() {
+            // Turn 4's tool result carries the nudge; turns 1-3 do not.
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            for turn in 1..=4 {
+                runtime
+                    .run_turn(format!("question {turn}"))
+                    .expect("turn ok");
+            }
+            // The 4th turn's tool result must contain the nudge text.
+            let session = runtime.session();
+            let tool_results: Vec<&ContentBlock> = session
+                .messages
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                .collect();
+            let last_result = tool_results.last().expect("tool result from turn 4 exists");
+            if let ContentBlock::ToolResult { output, .. } = last_result {
+                assert!(
+                    output.contains("set_task_goal"),
+                    "turn-4 tool result must carry the nudge, got: {output}"
+                );
+            } else {
+                panic!("expected ToolResult");
+            }
+        }
+
+        #[test]
+        fn edit_without_plan_warns_in_result() {
+            // Turn 1, no task state: an edit_file call is immediately warned.
+            let exec =
+                StaticToolExecutor::new().register("edit_file", |_| Ok("edited".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "edit_file".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn("fix the bug").expect("turn ok");
+            let session = runtime.session();
+            let has_warning = session.messages.iter().any(|m| {
+            m.blocks.iter().any(|b| {
+                matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("implementing without a plan"))
+            })
+        });
+            assert!(has_warning, "edit_file tool result must carry the warning");
+        }
+
+        /// Review R1: the turn-count nudge is ONCE PER TURN even when the
+        /// provider batches several tool calls in one assistant message —
+        /// previously every result past the threshold carried a duplicate.
+        #[test]
+        fn nudge_once_per_turn_with_batched_tools() {
+            /// Emits TWO tool calls in the first assistant message of each
+            /// turn, then stops once its own tool results are in history.
+            struct TwoToolsThenStop;
+            impl ApiClient for TwoToolsThenStop {
+                fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    let last_is_tool = request
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == MessageRole::Tool);
+                    if last_is_tool {
+                        return Ok(finished(vec![
+                            AssistantEvent::TextDelta("ok".to_string()),
+                            AssistantEvent::MessageStop,
+                        ]));
+                    }
+                    Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "t1".to_string(),
+                            name: "read_file".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::ToolUse {
+                            id: "t2".to_string(),
+                            name: "glob_search".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+            let exec = StaticToolExecutor::new()
+                .register("read_file", |_| Ok("data".to_string()))
+                .register("glob_search", |_| Ok("hits".to_string()));
+            let mut runtime = delegation_runtime(TwoToolsThenStop, exec);
+            for turn in 1..=4 {
+                runtime
+                    .run_turn(format!("question {turn}"))
+                    .expect("turn ok");
+            }
+            // The LAST turn (4, past the threshold) had two tool results but
+            // only the FIRST may carry the nudge.
+            let session = runtime.session();
+            let last_turn_results: Vec<&str> = session
+                .messages
+                .iter()
+                .rev()
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
+                    _ => None,
+                })
+                .take(2)
+                .collect();
+            assert_eq!(last_turn_results.len(), 2, "both batched results present");
+            let nudges = last_turn_results
+                .iter()
+                .filter(|o| o.contains("set_task_goal"))
+                .count();
+            assert_eq!(
+                nudges, 1,
+                "exactly one nudge per turn, got {nudges} in: {last_turn_results:?}"
+            );
+        }
+
+        /// Review R1: kind() classification is pinned — a reworded message can
+        /// no longer reclassify, and the known-kind constructor wins over
+        /// generic internals.
+        /// Review R2 (High): reset() must clear delegation_info — a later,
+        /// non-delegated task in the same session must never be misreported
+        /// to the PREVIOUS task's caller.
+        #[test]
+        fn reset_clears_delegation_info() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime
+                .run_turn(DELEGATION_PROMPT)
+                .expect("delegated turn ok");
+            assert!(
+                runtime.delegation_info().is_some(),
+                "delegation armed on first turn"
+            );
+            runtime.reset().expect("reset ok");
+            assert!(
+                runtime.delegation_info().is_none(),
+                "reset must clear delegation_info — a stale delegation would misreport a later task to the old caller"
+            );
+        }
+
+        /// Review R2 (at-most-once): mark_callback_ac_passed flips the guard.
+        #[test]
+        fn mark_callback_ac_passed_guards_second_send() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime
+                .run_turn(DELEGATION_PROMPT)
+                .expect("delegated turn ok");
+            let state = runtime.task_state().expect("task state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback" && ac.status != chela_context::AcStatus::Passed),
+                "callback AC starts unpassed"
+            );
+            runtime.mark_callback_ac_passed();
+            let state = runtime.task_state().expect("task state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback" && ac.status == chela_context::AcStatus::Passed),
+                "callback AC now passed — second send suppressed"
+            );
+        }
+
+        /// Review R3 (High): the model must NOT be able to self-certify the
+        /// delegation callback AC — update_task_ac rejects the reserved id.
+        #[test]
+        fn update_task_ac_rejects_callback_id() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime
+                .run_turn(DELEGATION_PROMPT)
+                .expect("delegated turn ok");
+            let (output, is_error, _) = apply_task_tool_call(
+                runtime_task_state_slot(&mut runtime),
+                UPDATE_TASK_AC_TOOL,
+                r#"{"id":"callback","status":"passed"}"#,
+            );
+            assert!(is_error, "model must not set the callback AC: {output}");
+            assert!(
+                output.contains("system-managed"),
+                "error should explain: {output}"
+            );
+            // And the AC really is untouched.
+            let state = runtime.task_state().expect("state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback" && ac.status != chela_context::AcStatus::Passed),
+                "callback AC must remain unpassed"
+            );
+        }
+
+        /// Review R3 (High): the done-gate excludes the system-managed
+        /// callback AC — the model can finish the task without faking it.
+        #[test]
+        fn done_gate_ignores_callback_ac() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            // Plain set_task_goal task (callback AC absent entirely).
+            let (_, err1, _) = apply_task_tool_call(
+                runtime_task_state_slot(&mut runtime),
+                SET_TASK_GOAL_TOOL,
+                r#"{"goal":"g","acceptance_criteria":[{"id":"AC1","description":"d"}]}"#,
+            );
+            assert!(!err1, "goal set: {err1}");
+            // Pass the only model-facing AC, then go to done — must succeed
+            // even with a system-managed callback AC pending.
+            let _ = apply_task_tool_call(
+                runtime_task_state_slot(&mut runtime),
+                UPDATE_TASK_AC_TOOL,
+                r#"{"id":"AC1","status":"passed"}"#,
+            );
+            // planning -> executing -> verifying -> done (the real graph).
+            for phase in ["executing", "verifying", "done"] {
+                let (output, is_error, _) = apply_task_tool_call(
+                    runtime_task_state_slot(&mut runtime),
+                    TASK_PHASE_TOOL,
+                    &format!(r#"{{"phase":"{phase}"}}"#),
+                );
+                assert!(
+                    !is_error,
+                    "phase {phase} must not require the callback AC: {output}"
+                );
+            }
+        }
+
+        /// Review R3 (Medium): a mid-delegation set_task_goal preserves the
+        /// system-managed callback AC (and its status) across replacement.
+        #[test]
+        fn set_task_goal_preserves_callback_ac() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime
+                .run_turn(DELEGATION_PROMPT)
+                .expect("delegated turn ok");
+            // Safety net already sent once -> AC marked Passed.
+            runtime.mark_callback_ac_passed();
+            // Model replaces the goal mid-task WITHOUT a callback AC.
+            let (output, is_error, _) = apply_task_tool_call(
+                runtime_task_state_slot(&mut runtime),
+                SET_TASK_GOAL_TOOL,
+                r#"{"goal":"revised goal","acceptance_criteria":[{"id":"AC9","description":"d"}]}"#,
+            );
+            assert!(!is_error, "goal re-set: {output}");
+            let state = runtime.task_state().expect("state exists");
+            let callback = state
+                .acceptance_criteria
+                .iter()
+                .find(|ac| ac.id == "callback")
+                .expect("callback AC must survive set_task_goal");
+            assert_eq!(
+                callback.status,
+                chela_context::AcStatus::Passed,
+                "recorded send status must survive too (at-most-once guard)"
+            );
+        }
+
+        /// Review R4 (Critical): a model-sent ping_reply satisfies the
+        /// delegation callback AC — the safety net must NOT overwrite the
+        /// model's real reply afterwards.
+        #[test]
+        fn successful_ping_reply_marks_callback_ac() {
+            /// First assistant message: a ping_reply tool call. After its
+            /// result is in history: plain text stop.
+            struct PingReplyThenStop;
+            impl ApiClient for PingReplyThenStop {
+                fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    let last_is_tool = request
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == MessageRole::Tool);
+                    if last_is_tool {
+                        return Ok(finished(vec![
+                            AssistantEvent::TextDelta("done".to_string()),
+                            AssistantEvent::MessageStop,
+                        ]));
+                    }
+                    Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "t1".to_string(),
+                            name: "ping_reply".to_string(),
+                            input: r#"{"message":"[DELEGATE-DONE] task=x pr=1"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+            let exec = StaticToolExecutor::new().register("ping_reply", |_| {
+                Ok("[DELEGATE-DONE] task=x pr=1".to_string())
+            });
+            let mut runtime = delegation_runtime(PingReplyThenStop, exec);
+            // Ping-carried delegation: the [Ping from ...] prefix both arms
+            // the delegation AND sets the turn's ping context, so the reply
+            // is provably to the delegation's own channel.
+            const PING_DELEGATION_PROMPT: &str = "\
+[Ping from psak | reply:~/.task-state/ping-reply/psak/347-delegate]
+IMPLEMENT TASK: verify the 3-tier task awareness feature.
+";
+            runtime.run_turn(PING_DELEGATION_PROMPT).expect("turn ok");
+            let state = runtime.task_state().expect("task state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback" && ac.status == chela_context::AcStatus::Passed),
+                "a successful model ping_reply must mark the callback AC Passed — \
+                 otherwise the safety net overwrites the model's real reply"
+            );
+        }
+
+        /// Review R5: an UNRELATED ping answered mid-task must NOT satisfy
+        /// the armed delegation's callback AC — only the delegation's own
+        /// caller+reply_path counts.
+        #[test]
+        fn unrelated_ping_reply_does_not_mark_callback_ac() {
+            /// Turn 1: delegation via ping from psak. Turn 2: an unrelated
+            /// ping from devops; the model answers it with ping_reply.
+            struct TwoPingTurns {
+                turn: std::cell::Cell<u32>,
+            }
+            impl ApiClient for TwoPingTurns {
+                fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    let last_is_tool = request
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == MessageRole::Tool);
+                    if !last_is_tool && self.turn.get() == 0 {
+                        self.turn.set(1);
+                        return Ok(finished(vec![
+                            AssistantEvent::ToolUse {
+                                id: "probe".to_string(),
+                                name: "read_file".to_string(),
+                                input: "{}".to_string(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ]));
+                    }
+                    if !last_is_tool {
+                        return Ok(finished(vec![
+                            AssistantEvent::ToolUse {
+                                id: "t1".to_string(),
+                                name: "ping_reply".to_string(),
+                                input: r#"{"message":"status: still working"}"#.to_string(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ]));
+                    }
+                    Ok(finished(vec![
+                        AssistantEvent::TextDelta("ok".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+            let exec = StaticToolExecutor::new()
+                .register("read_file", |_| Ok("data".to_string()))
+                .register("ping_reply", |_| Ok("reply sent".to_string()));
+            let mut runtime = delegation_runtime(
+                TwoPingTurns {
+                    turn: std::cell::Cell::new(0),
+                },
+                exec,
+            );
+            // Turn 1 arms the delegation via psak's ping.
+            runtime
+                .run_turn("[Ping from psak | reply:~/.task-state/ping-reply/psak/347-delegate]\nIMPLEMENT TASK: verify.")
+                .expect("turn 1 ok");
+            // Turn 2: an UNRELATED ping arrives from devops; the model
+            // answers it (correct behaviour).
+            runtime
+                .run_turn("[Ping from devops | reply:~/.task-state/ping-reply/devops/check-1]\nstatus check: how far along?")
+                .expect("turn 2 ok");
+            let state = runtime.task_state().expect("task state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback" && ac.status != chela_context::AcStatus::Passed),
+                "an unrelated ping's reply must NOT satisfy the delegation's callback AC — \
+                 the safety net must stay armed for the real completion"
+            );
+        }
+
+        /// Review R4 (Critical, inverse): a FAILING ping_reply must leave the
+        /// safety net armed.
+        #[test]
+        fn failing_ping_reply_leaves_callback_ac_pending() {
+            let exec = StaticToolExecutor::new().register("ping_reply", |_| {
+                Err(crate::conversation::ToolError::new("tmux unavailable"))
+            });
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "ping_reply".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
+            let state = runtime.task_state().expect("task state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback" && ac.status != chela_context::AcStatus::Passed),
+                "an errored ping_reply must NOT satisfy the callback AC"
+            );
+        }
+
+        /// Review R4 (High): set_task_goal must reject a model-supplied
+        /// "callback" AC id instead of letting it shadow the system-managed
+        /// entry (and reset its status to Pending).
+        #[test]
+        fn set_task_goal_rejects_callback_ac_id() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
+            let (output, is_error, _) = apply_task_tool_call(
+                runtime_task_state_slot(&mut runtime),
+                SET_TASK_GOAL_TOOL,
+                r#"{"goal":"g","acceptance_criteria":[{"id":"callback","description":"fake"}]}"#,
+            );
+            assert!(is_error, "model must not declare the callback AC: {output}");
+            // And the real callback AC is untouched.
+            let state = runtime.task_state().expect("state exists");
+            assert!(
+                state
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback"),
+                "system-managed callback AC intact"
+            );
+        }
+
+        #[test]
+        fn runtime_error_kind_is_pinned() {
+            // The iteration ceiling is the production constructor call site.
+            let ceiling = RuntimeError::of_known_kind(
+                "conversation loop exceeded the maximum number of iterations",
+                "max-iterations",
+            );
+            assert_eq!(ceiling.kind(), "max-iterations");
+            // An unrelated error with the same WORDS in the message still
+            // classifies as internal unless constructed with a kind — no
+            // substring sniffing.
+            let imposter =
+                RuntimeError::new("conversation loop exceeded the maximum number of iterations");
+            assert_eq!(imposter.kind(), "internal");
+            // Policy outranks everything; auth outranks known kinds.
+            assert_eq!(
+                RuntimeError::policy_blocked("cap", "denied").kind(),
+                "policy-terminal"
+            );
+            assert_eq!(RuntimeError::auth("401").kind(), "provider");
+            assert_eq!(RuntimeError::new("boom").kind(), "internal");
+        }
+
+        #[test]
+        fn task_state_suppresses_nudges() {
+            // With a task state present, no annotation is added.
+            let exec =
+                StaticToolExecutor::new().register("edit_file", |_| Ok("edited".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "edit_file".to_string(),
+                },
+                exec,
+            );
+            // Set a goal first via the public task tool path.
+            let (output, is_error, _) = apply_task_tool_call(
+                runtime_task_state_slot(&mut runtime),
+                SET_TASK_GOAL_TOOL,
+                r#"{"goal":"g"}"#,
+            );
+            assert!(!is_error, "set_task_goal ok: {output}");
+            runtime.run_turn("do the work").expect("turn ok");
+            let session = runtime.session();
+            let warned = session.messages.iter().any(|m| {
+            m.blocks.iter().any(|b| {
+                matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("[chela] Warning"))
+            })
+        });
+            assert!(!warned, "no warning once a task goal exists");
+        }
+
+        /// Helper: reach the runtime's private task_state slot from tests.
+        fn runtime_task_state_slot<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+            runtime: &mut ConversationRuntime<C, T>,
+        ) -> &mut Option<TaskState> {
+            // Same-crate test access: the field is private but we are in the
+            // crate's own test module.
+            runtime.task_state_for_tests()
+        }
     }
 }

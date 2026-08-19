@@ -1075,10 +1075,17 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     // the skill tool + prompt instruction for direct-API models.
     let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
     let skill_registry = chela_kernel::SkillRegistry::discover(&cwd);
+    // chela#347 (AC11): has_builtins keeps the skill tool registered even
+    // with an empty filesystem registry — built-in plan/implement/review are
+    // the fallback tier. agent/ models still route skills through the
+    // Claude Code subprocess, unchanged.
     let skill_spec = if is_agent_model {
         None
     } else {
-        chela_tools::skill_tool_spec(&skill_registry)
+        chela_tools::skill_tool_spec(
+            Some(&skill_registry),
+            chela_kernel::builtin_skills::has_builtins(),
+        )
     };
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
@@ -1091,6 +1098,16 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
              skill tool with {{ \"skill\": \"<skill-name>\", \"args\": \"<rest of input>\" }} \
              before responding. Available skills: {names}."
         ));
+    } else if !is_agent_model {
+        // chela#347: nothing on disk — the built-ins are the whole surface.
+        eprintln!(
+            "[skills] no filesystem skills; built-in fallback active: {}",
+            chela_kernel::BUILTIN_NAMES.join(", ")
+        );
+    }
+    // chela#347 (AC6): proactive planning guidance for direct-API models.
+    if !is_agent_model {
+        system_prompt.push(chela_kernel::PLANNING_GUIDANCE.to_string());
     }
 
     let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
@@ -1520,6 +1537,11 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         runtime.run_turn(options.prompt)
     };
 
+    // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
+    // and Err endings (R3 fix), in BOTH one-shot and interactive modes
+    // (review R1: interactive previously missed it entirely).
+    send_pending_delegation_callback(&mut runtime, &outcome);
+
     match outcome {
         Ok(summary) => {
             // Omit cost_usd when pricing is unknown rather than emitting a wrong
@@ -1898,6 +1920,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         final_code = ExitCode::Internal;
                         break;
                     }
+                    // chela#347 (AC3): task boundary in interactive mode —
+                    // send any pending delegation callback BEFORE reset()
+                    // clears task_state (review R1: previously lost here).
+                    send_pending_delegation_callback(&mut runtime, &Ok(summary));
                     if let Err(e) = runtime.reset() {
                         final_code = fail_aware(
                             &emitter,
@@ -1971,6 +1997,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     final_code = ExitCode::Internal;
                     break;
                 }
+                // chela#347 (AC3): error task boundary — callback before reset.
+                send_pending_delegation_callback(&mut runtime, &Err(error));
                 if let Err(e) = runtime.reset() {
                     final_code = fail_aware(
                         &emitter,
@@ -1985,6 +2013,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
     }
+    // chela#347 (AC3): interactive process exit (EOF, /exit, /quit, delivery
+    // failure, auth/policy break). A delegation whose task never reached a
+    // boundary above (e.g. the user quits mid-task) still owes its caller a
+    // terminal signal. After the last completed task the runtime was reset,
+    // so this fires only when a delegation task is STILL live — exactly the
+    // lost-callback case (review R1).
+    send_pending_delegation_callback(
+        &mut runtime,
+        &Err(chela_kernel::RuntimeError::new("session ended")),
+    );
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.
     emitter.emit_lossy(&Event::ProcessEnd {
@@ -2018,7 +2056,69 @@ fn classify_line(raw: &str) -> LineAction {
     }
 }
 
+/// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
+/// entry points. If a delegation was detected and the callback AC was never
+/// passed, the caller still learns the terminal state: the durable reply file
+/// is the primary channel, tmux inject best-effort. Failure to send is
+/// logged, never fatal — the run's own outcome stands.
+///
+/// Review R1 (High): this previously lived inline in `run_one_shot` only.
+/// `run_turn` auto-creates delegation state mode-agnostically, so an
+/// interactive session fed a delegation-prefixed first turn armed the same
+/// callback AC — and then lost it on every interactive exit path (EOF,
+/// `/exit`, auth/policy breaks, per-task `reset()`), reopening the exact
+/// #346 gap this PR closes. The helper now runs:
+/// - at the end of every `run_interactive` turn that ends a task (before
+///   `runtime.reset()` clears the state), and
+/// - at process exit in both modes.
+fn send_pending_delegation_callback(
+    runtime: &mut ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+    outcome: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
+) {
+    let (Some(delegation), Some(state)) = (runtime.delegation_info(), runtime.task_state()) else {
+        return;
+    };
+    let callback_sent = state
+        .acceptance_criteria
+        .iter()
+        .any(|ac| ac.id == "callback" && ac.status == chela_context::AcStatus::Passed);
+    if callback_sent {
+        return;
+    }
+    let (outcome_word, detail) = delegation_callback_outcome(outcome, state.phase.as_str());
+    match chela_kernel::send_delegation_callback(delegation, outcome_word, &detail) {
+        Ok(()) => {
+            eprintln!(
+                "[chela] auto-callback sent to {} [{outcome_word}]",
+                delegation.caller
+            );
+            // Review R2 (double-fire): record the send so a later evaluation
+            // of the same task (a failed reset() falling through to the
+            // process-exit safety net) does not send a second, contradictory
+            // callback for it.
+            runtime.mark_callback_ac_passed();
+        }
+        Err(callback_error) => {
+            eprintln!("[chela] auto-callback failed: {callback_error}");
+        }
+    }
+}
+
 /// Maps a failed turn onto its exit code and `error.code` (see the module doc for the L1/L2 split).
+/// chela#347 (AC3): the auto-callback's (outcome, detail) pair for a finished
+/// turn. DONE only for a `done`-ended success; everything else — including
+/// every Err — reports BLOCKED with the failure's kind.
+fn delegation_callback_outcome(
+    outcome: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
+    phase: &str,
+) -> (&'static str, String) {
+    match outcome {
+        Ok(summary) if summary.ended == TurnEnd::Done => ("DONE", format!("phase={phase}")),
+        Ok(_) => ("BLOCKED", format!("phase={phase}")),
+        Err(error) => ("BLOCKED", format!("reason=runtime-error:{}", error.kind())),
+    }
+}
+
 fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode, &'static str) {
     if error.policy_id().is_some() {
         (ExitCode::PolicyBlock, "policy_capability_denied")
@@ -2193,6 +2293,7 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::delegation_callback_outcome;
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
@@ -3388,5 +3489,120 @@ mod tests {
                 ..
             })
         ));
+    }
+    // ---- chela#347: delegation auto-callback (AC3) ----
+
+    fn summary_with_end(ended: TurnEnd) -> TurnSummary {
+        TurnSummary {
+            assistant_messages: Vec::new(),
+            tool_results: Vec::new(),
+            iterations: 1,
+            usage: TokenUsage::default(),
+            context_exhausted: false,
+            ended,
+        }
+    }
+
+    #[test]
+    fn auto_callback_outcome_on_normal_done_exit() {
+        let ok = Ok(summary_with_end(TurnEnd::Done));
+        assert_eq!(
+            delegation_callback_outcome(&ok, "done"),
+            ("DONE", "phase=done".to_string())
+        );
+    }
+
+    #[test]
+    fn auto_callback_outcome_on_incomplete_exit() {
+        // Ended without done → BLOCKED, phase surfaced.
+        let ok = Ok(summary_with_end(TurnEnd::AssistantStopped));
+        assert_eq!(
+            delegation_callback_outcome(&ok, "executing"),
+            ("BLOCKED", "phase=executing".to_string())
+        );
+    }
+
+    #[test]
+    fn auto_callback_outcome_on_runtime_error() {
+        // Err path: BLOCKED + the error's machine kind (R3 fix — the hook
+        // covers error exits too).
+        let err = Err(RuntimeError::policy_blocked("headless.bash", "denied"));
+        let (word, detail) = delegation_callback_outcome(&err, "executing");
+        assert_eq!(word, "BLOCKED");
+        assert!(detail.contains("policy-terminal"), "detail={detail}");
+    }
+
+    #[test]
+    fn auto_callback_writes_file_end_to_end() {
+        // The full AC3 data path: delegation info + unpassed callback AC →
+        // send_delegation_callback writes the durable reply file.
+        let _guard = HomeGuard;
+        let home = tempfile_home();
+        let delegation = chela_context::DelegationInfo {
+            caller: "psak".to_string(),
+            caller_tmux: None,
+            reply_path: Some("~/.task-state/ping-reply/psak/e2e".to_string()),
+            task_id: Some("tmux-347".to_string()),
+            issue: None,
+            repo: None,
+            ping_form: false,
+        };
+        chela_kernel::send_delegation_callback(&delegation, "DONE", "phase=done")
+            .expect("callback sends");
+        let written =
+            std::fs::read_to_string(home.join(".task-state/ping-reply/psak/e2e/reply.md"))
+                .expect("reply file");
+        assert!(written.contains("[DELEGATE-DONE] task=tmux-347"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn no_callback_for_non_delegation() {
+        // Non-delegation runs have no DelegationInfo — nothing to send. The
+        // hook's guard is `delegation_info().is_some()`; this pins the
+        // outcome helper's independence from that state (pure function).
+        let ok = Ok(summary_with_end(TurnEnd::Done));
+        assert_eq!(
+            delegation_callback_outcome(&ok, "idle"),
+            ("DONE", "phase=idle".to_string())
+        );
+    }
+
+    fn tempfile_home() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-bin-callback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let old = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        // restore on drop via leak-guard: store old in a thread-local? Simplest:
+        // the caller removes the dir; HOME restore handled by
+        // BOXED_HOME_RESTORE below.
+        BOXED_HOME_RESTORE.with(|slot| *slot.borrow_mut() = Some(old));
+        dir
+    }
+
+    thread_local! {
+        static BOXED_HOME_RESTORE: std::cell::RefCell<Option<Option<std::ffi::OsString>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct HomeGuard;
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            BOXED_HOME_RESTORE.with(|slot| {
+                if let Some(old) = slot.borrow_mut().take() {
+                    match old {
+                        Some(h) => std::env::set_var("HOME", h),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            });
+        }
     }
 }

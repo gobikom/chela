@@ -1292,16 +1292,16 @@ impl SkillPreparer for ChelaToolExecutor {
             .get("skill")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::new("skill tool requires a \"skill\" field".to_string()))?;
-        let registry = self
-            .skill_registry
-            .as_ref()
-            .ok_or_else(|| ToolError::new("no skill registry configured".to_string()))?;
-        let skill = registry.get(skill_name).ok_or_else(|| {
-            let available = registry.skill_names().join(", ");
-            ToolError::new(format!(
-                "unknown skill: {skill_name}. Available: {available}"
-            ))
-        })?;
+        // chela#347 (AC7/AC8): resolution order — filesystem registry (PRP)
+        // FIRST, built-in fallback second. An installed PRP skill with the
+        // same name always wins over the compiled-in lite version.
+        let registry = self.skill_registry.as_ref();
+        let skill = match registry.and_then(|r| r.get(skill_name)) {
+            Some(skill) => skill,
+            None => {
+                return self.prepare_builtin_skill(skill_name, &value);
+            }
+        };
         // Review R1: cap the read. Skill files are local and .git-rooted, so
         // this is defense-in-depth, not a primary boundary — but a runaway
         // skill file should fail with a nameable error, not be slurped whole.
@@ -1347,6 +1347,46 @@ impl SkillPreparer for ChelaToolExecutor {
 }
 
 impl ChelaToolExecutor {
+    /// chela#347 (AC7): build a SkillExecution from built-in content when no
+    /// filesystem skill matched. Same parse and args handling as the file
+    /// path so downstream (runtime step execution, truncation) is identical.
+    fn prepare_builtin_skill(
+        &self,
+        skill_name: &str,
+        value: &Value,
+    ) -> Result<SkillExecution, ToolError> {
+        let content =
+            chela_kernel::builtin_skills::resolve_builtin(skill_name).ok_or_else(|| {
+                let mut available = self
+                    .skill_registry
+                    .as_ref()
+                    .map(|r| r.skill_names().join(", "))
+                    .unwrap_or_default();
+                if !available.is_empty() {
+                    available.push_str(", ");
+                }
+                available.push_str(&chela_kernel::BUILTIN_NAMES.join(", "));
+                ToolError::new(format!(
+                    "unknown skill: {skill_name}. Available: {available}"
+                ))
+            })?;
+        let args = value.get("args").and_then(Value::as_str).unwrap_or("");
+        let steps = skill_engine::parse_skill(content);
+        let has_bash_steps = steps
+            .iter()
+            .any(|s| matches!(s, skill_engine::SkillStep::Bash { .. }));
+        Ok(SkillExecution {
+            steps,
+            args: skill_engine::args_map_from(args),
+            raw_content: if args.is_empty() {
+                content.to_string()
+            } else {
+                format!("ARGUMENTS: {args}\n\n{content}")
+            },
+            has_bash_steps,
+        })
+    }
+
     /// Text-only path: a skill with no bash steps is returned as its raw
     /// (args-prefixed) content, exactly the pre-#303 behaviour — now capped
     /// by the same truncation every other tool result passes through
@@ -1600,21 +1640,36 @@ pub fn tool_specs_for_allowed_tools(allowed_tools: Option<&BTreeSet<String>>) ->
 
 /// Generate a dynamic `ToolSpec` for the skill tool when skills are available.
 ///
-/// Returns `None` when the registry is empty — no tool is registered, and the
-/// model never sees the skill surface. This is AC6: zero overhead when no
-/// skills are discovered.
+/// chela#347 (AC11): `has_builtins` keeps the tool registered even with an
+/// EMPTY filesystem registry — the built-in plan/implement/review skills are
+/// the out-of-the-box fallback, so the model always sees the skill surface.
+/// `None` only when there are no filesystem skills AND no built-ins (AC6's
+/// zero-overhead case still holds for embedders that disable built-ins).
 #[must_use]
-pub fn skill_tool_spec(registry: &SkillRegistry) -> Option<ToolSpec> {
-    if registry.is_empty() {
+pub fn skill_tool_spec(registry: Option<&SkillRegistry>, has_builtins: bool) -> Option<ToolSpec> {
+    let fs_skills: Vec<&str> = registry.map(|r| r.skill_names()).unwrap_or_default();
+    if fs_skills.is_empty() && !has_builtins {
         return None;
     }
-    let names = registry.skill_names().join(", ");
-    Some(ToolSpec {
-        name: "skill".to_string(),
-        description: format!(
+    let description = if !fs_skills.is_empty() {
+        let names = fs_skills.join(", ");
+        format!(
             "Invoke a skill by name. Available skills: {names}. \
              When user input starts with /<name>, call this tool with that skill."
-        ),
+        )
+    } else {
+        // chela#347: built-ins only — name them so the model can use them
+        // without a filesystem registry (AC11's description requirement).
+        let names = chela_kernel::BUILTIN_NAMES.join(", ");
+        format!(
+            "Invoke a skill by name. Built-in skills: {names}. \
+             Install PRP (.claude/commands) for more. When user input starts \
+             with /<name>, call this tool with that skill."
+        )
+    };
+    Some(ToolSpec {
+        name: "skill".to_string(),
+        description,
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2601,8 +2656,9 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        chela_tool_specs, convert_messages, execute_tool, tool_specs_for_allowed_tools,
-        AnthropicRuntimeClient, ChelaToolExecutor, DONE_TOOL,
+        chela_tool_specs, convert_messages, execute_tool, skill_tool_spec,
+        tool_specs_for_allowed_tools, AnthropicRuntimeClient, ChelaToolExecutor, SkillPreparer,
+        DONE_TOOL,
     };
     use chela_context::{ContentBlock, ConversationMessage, ToolOutputBudgets, NO_TRUNCATION};
     use chela_kernel::{LoopConfig, ToolExecutor};
@@ -3923,5 +3979,98 @@ mod tests {
         for name in &names {
             assert!(seen.insert(*name), "duplicate bridge_name: {name}");
         }
+    }
+    // ---- chela#347: skill tool registration + built-in fallback ----
+
+    fn empty_registry() -> chela_kernel::SkillRegistry {
+        // Discovery walks UP to the nearest .git — without one it escapes the
+        // fixture and picks up this machine's real skills. A .git marker (plus
+        // an empty .claude, created for symmetry) pins the walk to the fixture.
+        let dir = std::env::temp_dir().join(format!(
+            "chela-empty-skills-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).expect("mkdir git");
+        std::fs::create_dir_all(dir.join(".claude").join("commands")).expect("mkdir claude");
+        let reg = chela_kernel::SkillRegistry::discover(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(reg.is_empty(), "fixture must be empty");
+        reg
+    }
+
+    #[test]
+    fn skill_tool_present_with_empty_registry() {
+        // chela#347 AC11: empty filesystem registry + built-ins → tool exists.
+        let reg = empty_registry();
+        let spec = skill_tool_spec(Some(&reg), true).expect("spec with built-ins");
+        assert_eq!(spec.name, "skill");
+        // And the old zero-overhead contract still holds when built-ins are off.
+        assert!(skill_tool_spec(Some(&reg), false).is_none());
+        assert!(skill_tool_spec(None, false).is_none());
+    }
+
+    #[test]
+    fn skill_tool_lists_builtins_in_description() {
+        let reg = empty_registry();
+        let spec = skill_tool_spec(Some(&reg), true).expect("spec");
+        for name in chela_kernel::BUILTIN_NAMES {
+            assert!(
+                spec.description.contains(name),
+                "description must name {name}: {}",
+                spec.description
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_skill_prepares_from_empty_executor() {
+        // chela#347 AC7: no registry attached at all — built-in still resolves
+        // through prepare_skill.
+        let exec = ChelaToolExecutor::new();
+        let prepared = exec
+            .prepare_skill(r#"{"skill":"plan"}"#)
+            .expect("built-in plan resolves with no registry");
+        assert!(!prepared.raw_content.is_empty());
+        assert!(!prepared.has_bash_steps, "lite skills are instruction-only");
+    }
+
+    #[test]
+    fn filesystem_skill_overrides_builtin() {
+        // chela#347 AC8: registry entry named "plan" wins over the built-in.
+        let dir = std::env::temp_dir().join(format!(
+            "chela-fs-skill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let commands = dir.join(".claude").join("commands");
+        std::fs::create_dir_all(&commands).expect("mkdir");
+        // A .git marker makes discovery treat dir as the project root.
+        std::fs::create_dir_all(dir.join(".git")).expect("mkdir git");
+        std::fs::write(commands.join("plan.md"), "CUSTOM PLAN SKILL BODY").expect("write");
+        let reg = chela_kernel::SkillRegistry::discover(&dir);
+        assert_eq!(reg.len(), 1, "one skill discovered");
+        let exec = ChelaToolExecutor::new().with_skill_registry(reg);
+        let prepared = exec
+            .prepare_skill(r#"{"skill":"plan"}"#)
+            .expect("plan resolves");
+        assert_eq!(prepared.raw_content, "CUSTOM PLAN SKILL BODY");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_skill_error_lists_both_tiers() {
+        let exec = ChelaToolExecutor::new();
+        let err = exec
+            .prepare_skill(r#"{"skill":"nope"}"#)
+            .expect_err("unknown skill");
+        assert!(err.to_string().contains("unknown skill: nope"));
+        assert!(err.to_string().contains("plan"), "built-ins listed: {err}");
     }
 }
