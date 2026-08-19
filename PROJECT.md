@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.14.0 (2026-08-19): Task State Machine — v2 Track 1 (#285). TaskState/TaskPhase in kernel, 3 tools (set_task_goal, update_task_ac, task_phase), PhasePolicyLayer Plan/Act mode, verify-before-done gate, compaction survival. Also: max_iterations 50→200 (#277). v1.13.x: agent observability (#311/#312/#336/#338), fallback fixes (#328). Next: v2 remaining tracks (#286-#292).
+**Status:** active — v1.15.0 (2026-08-19): 3-tier Task Awareness + Built-in Skills (#347). Auto TaskState from delegation, turn-based nudge, edit-before-plan warning, 4 built-in skills (plan/implement/review-agents/review-fix), durable delegation callback with traversal-safe path validation, tmux pane title updates. 8 review rounds, verify-before-done gate hardened (done tool blocked before executor, empty ACs rejected, first-writer-wins reply). v1.14.0: Task State Machine (#285). v1.13.x: observability (#311/#312), fallback (#328). Next: #348 persistent status line, #350 dynamic loop termination, #352 callback log accuracy.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
