@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.16.0 (2026-08-22): Dynamic loop termination (#350): iteration cap is now a 10_000 safety backstop; context exhaustion is the operational terminator. Bridge-mode delegation callback credit (#346): agent/ ping_reply now satisfies the callback AC (scoped caller+reply_path match), closing the duplicate-auto-callback gap. Defensive logging (#356): bridge callback credit no-op paths now emit diagnostics. v1.15.0: 3-tier Task Awareness + Built-in Skills (#347). v1.14.0: Task State Machine (#285). v1.13.x: observability (#311/#312), fallback (#328). Next: #348 persistent status line, #352 callback log accuracy.
+**Status:** active — v1.17.0 (2026-08-22): Harness parity (agent-devops#1056): global `~/.claude/CLAUDE.md` discovery + `CLAUDE_CONFIG_HOME` env var (#360), serena+ck MCP config fixes. v1.16.0: Dynamic loop termination (#350), bridge-mode delegation callback (#346), defensive logging (#356). v1.15.0: 3-tier Task Awareness + Built-in Skills (#347). v1.14.0: Task State Machine (#285). v1.13.x: observability (#311/#312), fallback (#328). Next: #348 persistent status line, #352 callback log accuracy.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
