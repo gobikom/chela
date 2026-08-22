@@ -626,7 +626,7 @@ DELTA_TREE=$(fixture_tree)
   # raised 541 → 575; v1.2.0 bridge raised 575 → 579; v1.3.0 interactive raised 579 → 669;
   # chela#182 verbose flag raised 669 → 853; chela#226 output-format text raised 853 → 915;
   # chela#301/#302/#303 raised 1059 → 1070; chela#325 raised 1070 → 1223).
-  seq 1 1342 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
+  seq 1 1347 | sed 's/^/    const _T/;s/$/: u8 = 0;/'
   printf '}\n'
 } > "$DELTA_TREE/crates/chela/src/lib.rs"
 delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
@@ -638,7 +638,7 @@ delta_output=$(cd "$DELTA_TREE" && scripts/loc-gate.sh 2>&1 || true)
 # in CLI-parse initializers); 1070 -> 1223 (chela#325 fallback CLI tests) — fixture count
 # raised in step with it (1083 -> 1235 -> 1341) to hold the same +15-over-baseline delta;
 # fixture = 1341 consts + attr + mod + brace = 1344 = baseline + 15.
-if ! grep -q "test LOC +15 vs baseline 1330" <<<"$delta_output"; then
+if ! grep -q "test LOC +15 vs baseline 1335" <<<"$delta_output"; then
   rm -rf "$DELTA_TREE"
   echo "SELF-TEST FAIL: growth against the test baseline must be reported, got:"
   printf '%s\n' "$delta_output"; exit 1
@@ -675,14 +675,14 @@ expect_line() {
   fi
 }
 expect_line "chela-context = 2808 / 3500 (excluded 1628 test LOC"
-expect_line "chela-kernel = 4574 / 6000 (excluded 5264 test LOC"
+expect_line "chela-kernel = 4592 / 6000 (excluded 5264 test LOC"
 expect_line "chela-policy = 477 / 2500 (excluded 611 test LOC)"
 expect_line "chela-providers = 6572 / 6600 (excluded 5258 test LOC"
 expect_line "chela-rpc = 641 / 1500 (excluded 614 test LOC)"
-expect_line "chela-tools = 6166 / 6200 (excluded 4538 test LOC"
+expect_line "chela-tools = 6234 / 6270 (excluded 4766 test LOC"
 expect_line "chela-transport = 1235 / 1750 (excluded 1176 test LOC"
-expect_line "chela = 2596 / 2600 (excluded 1330 test LOC"
-expect_line "total = 25069 / 25100 (excluded 20419 test LOC)"
+expect_line "chela = 2596 / 2600 (excluded 1335 test LOC"
+expect_line "total = 25155 / 25170 (excluded 20652 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

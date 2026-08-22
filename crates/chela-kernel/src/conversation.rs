@@ -94,6 +94,13 @@ pub trait ApiClient {
     /// direct-mode behaviour.
     fn set_ping_context(&mut self, _ping: PingContext) {}
 
+    /// chela#346: hand the run's armed delegation to clients that dispatch
+    /// tools through their own bridge, so a bridge-mode `ping_reply` can be
+    /// correlated with the delegation and credit the callback AC exactly as
+    /// the direct path does. Default no-op: direct-API clients keep their
+    /// existing behaviour.
+    fn set_delegation_context(&mut self, _delegation: Option<chela_context::DelegationInfo>) {}
+
     /// Turn-boundary clear, mirroring [`ToolExecutor::clear_ping_context`].
     fn clear_ping_context(&mut self) {}
 }
@@ -117,6 +124,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn set_ping_context(&mut self, ping: PingContext) {
         (**self).set_ping_context(ping);
+    }
+
+    fn set_delegation_context(&mut self, delegation: Option<chela_context::DelegationInfo>) {
+        (**self).set_delegation_context(delegation);
     }
 
     fn clear_ping_context(&mut self) {
@@ -995,6 +1006,10 @@ where
         // interactive session (whose set_task_goal state has no "callback"
         // AC) be misreported to the PREVIOUS task's caller at its boundary.
         self.delegation_info = None;
+        // chela#346 review: forward the clear so a client-owned bridge drops
+        // its copy too — a stale armed delegation there could credit a later
+        // task's ping_reply to the PREVIOUS task's callback AC.
+        self.api_client.set_delegation_context(None);
         self.current_ping = None;
         self.usage_tracker =
             UsageTracker::from_session(&self.session).with_context_window(context_window);
@@ -1124,6 +1139,11 @@ where
         if self.task_state.is_none() {
             if let Some(delegation) = chela_context::parse_delegation(&user_input) {
                 self.auto_task_state_from_delegation(&delegation, &user_input);
+                // chela#346: forward the armed delegation so a bridge-mode
+                // ping_reply can credit the callback AC (the direct path
+                // applies the same credit in its dispatch loop).
+                self.api_client
+                    .set_delegation_context(self.delegation_info.clone());
             }
         }
         self.session

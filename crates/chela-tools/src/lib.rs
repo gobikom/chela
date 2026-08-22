@@ -1698,6 +1698,12 @@ pub struct PolicyAwareBridge {
     policy_context: Option<chela_policy::PolicyContext>,
     task_state_context: Option<TaskState>,
     task_state_update: Option<TaskState>,
+    /// chela#346: the delegation this run was launched by, forwarded from the
+    /// runtime (same source as the direct path's `delegation_info`). Lets a
+    /// successful bridge-mode `ping_reply` credit the system-managed callback
+    /// AC — without it, the exit safety net fires a duplicate auto-callback
+    /// right after the model already sent its real one.
+    delegation_info: Option<chela_context::DelegationInfo>,
     name_map: Vec<(String, String)>,
 }
 
@@ -1714,8 +1720,16 @@ impl PolicyAwareBridge {
             policy_context,
             task_state_context: None,
             task_state_update: None,
+            delegation_info: None,
             name_map,
         }
+    }
+
+    /// chela#346: arm/clear this run's delegation, mirroring the runtime's
+    /// `delegation_info`. Called by the ApiClient forwarder when the runtime
+    /// sets its own — the bridge has no other way to see the parsed prefix.
+    pub fn set_delegation_info(&mut self, delegation: Option<chela_context::DelegationInfo>) {
+        self.delegation_info = delegation;
     }
 
     pub fn invalidate_cache(&mut self) {
@@ -1745,6 +1759,42 @@ impl PolicyAwareBridge {
             ctx.phase_tag = Some(state.phase.as_str().to_string());
         }
         Some(ctx)
+    }
+
+    /// chela#346: whether the executor's live ping context is the armed
+    /// delegation's own callback channel — same caller and same reply path,
+    /// mirroring the direct path's `ping_matches_delegation` (R5 scoping).
+    fn ping_matches_delegation(&self) -> bool {
+        let (Some(delegation), Some(ping)) = (&self.delegation_info, self.executor.ping_context())
+        else {
+            return false;
+        };
+        // A delegation without a reply path has no file channel a ping could
+        // have satisfied — same rule as the direct path.
+        match &delegation.reply_path {
+            Some(path) => delegation.caller == ping.caller && *path == ping.reply_path,
+            None => false,
+        }
+    }
+
+    /// chela#346: flip the system-managed "callback" AC to Passed in the
+    /// bridge's pending task-state update (creating the slot from the live
+    /// context if this is the first mutation of the turn), so
+    /// `take_task_state_update` delivers the credit to the runtime — the
+    /// bridge twin of the kernel's `mark_callback_ac_passed`.
+    fn credit_callback_ac(&mut self) {
+        let mut state = self
+            .task_state_update
+            .take()
+            .or_else(|| self.task_state_context.clone());
+        if let Some(state) = state.as_mut() {
+            for ac in &mut state.acceptance_criteria {
+                if ac.id == "callback" {
+                    ac.status = chela_context::AcStatus::Passed;
+                }
+            }
+            self.task_state_update = Some(state.clone());
+        }
     }
 
     /// chela#302 (review R1 finding 4): agent/subprocess mode dispatches tool
@@ -1872,7 +1922,20 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
         match decision {
             chela_policy::PolicyDecision::Allow => {
                 match self.executor.execute(&internal_name, input) {
-                    Ok(output) => chela_kernel::BridgeCallResult::Ok(output),
+                    Ok(output) => {
+                        // chela#346: a successful bridge-mode ping_reply that
+                        // answers THIS run's delegation is the callback AC
+                        // being satisfied — credit it in task_state_update so
+                        // the runtime's take_task_state_update() lands the
+                        // same flip the direct path applies (chela#347 R4).
+                        // Scoped like direct-path R5: caller AND reply_path
+                        // must match; an unrelated ping or an errored reply
+                        // leaves the safety net armed.
+                        if internal_name == "ping_reply" && self.ping_matches_delegation() {
+                            self.credit_callback_ac();
+                        }
+                        chela_kernel::BridgeCallResult::Ok(output)
+                    }
                     Err(e) => chela_kernel::BridgeCallResult::ToolError(e.to_string()),
                 }
             }
@@ -2137,6 +2200,15 @@ impl ApiClient for AnthropicRuntimeClient {
     fn set_ping_context(&mut self, ping: chela_kernel::PingContext) {
         if let Some(ref mut bridge) = self.bridge {
             bridge.set_ping_context(ping);
+        }
+    }
+
+    /// chela#346: forward the armed delegation so the bridge can credit the
+    /// callback AC on a successful matching ping_reply (bridge twin of the
+    /// direct path's dispatch-loop credit).
+    fn set_delegation_context(&mut self, delegation: Option<chela_context::DelegationInfo>) {
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.set_delegation_info(delegation);
         }
     }
 
@@ -3117,6 +3189,252 @@ mod tests {
         use chela_kernel::{BridgeCallResult, BridgeToolHandler, TaskPhase, TaskState};
         use chela_policy::AllowAllPolicy;
         use std::path::PathBuf;
+
+        // ---------------- chela#346: bridge-mode ping_reply callback-AC credit
+
+        mod callback_credit_tests {
+            use super::super::super::test_env_lock;
+            use crate::file_ops::ConfinementContext;
+            use crate::{ChelaToolExecutor, PolicyAwareBridge};
+            use chela_context::{DelegationInfo, TaskPhase, TaskState};
+            use chela_kernel::{BridgeCallResult, BridgeToolHandler};
+            use chela_policy::AllowAllPolicy;
+            use std::path::PathBuf;
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            fn temp_dir(label: &str) -> PathBuf {
+                let unique = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("time should move forward")
+                    .as_nanos();
+                std::env::temp_dir().join(format!("chela-346-{label}-{unique}"))
+            }
+
+            fn delegation_with(reply_path: &str) -> DelegationInfo {
+                DelegationInfo {
+                    caller: "psak".to_string(),
+                    caller_tmux: None,
+                    reply_path: Some(reply_path.to_string()),
+                    task_id: Some("batch-346".to_string()),
+                    issue: None,
+                    repo: None,
+                    ping_form: true,
+                }
+            }
+
+            /// Bridge with: trusted confinement (so ping_reply can write the
+            /// reply file), a delegation-armed task state carrying the
+            /// system-managed callback AC, and a live ping context matching
+            /// (or not) the delegation.
+            fn bridge_for(
+                reply_path: &str,
+                delegation: Option<DelegationInfo>,
+                ping: Option<chela_kernel::PingContext>,
+            ) -> PolicyAwareBridge {
+                bridge_for_extra(reply_path, delegation, ping, Vec::new())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn bridge_for_extra(
+                reply_path: &str,
+                delegation: Option<DelegationInfo>,
+                ping: Option<chela_kernel::PingContext>,
+                extra_trusted: Vec<PathBuf>,
+            ) -> PolicyAwareBridge {
+                let trusted = PathBuf::from(reply_path);
+                std::fs::create_dir_all(&trusted).expect("seed trusted root");
+                let workspace = temp_dir("ws");
+                std::fs::create_dir_all(&workspace).expect("seed workspace");
+                let previous = std::env::current_dir().expect("cwd");
+                std::env::set_current_dir(&workspace).expect("enter workspace");
+
+                // `extra_trusted` lets the unrelated-ping test make the OTHER
+                // ping's reply dir writable too — the scenario needs a
+                // SUCCESSFUL unrelated ping, not an errored one.
+                let mut roots = vec![trusted.clone()];
+                roots.extend(extra_trusted.iter().cloned());
+                let confinement =
+                    ConfinementContext::with_trusted(roots).expect("ctx with trusted");
+                let executor = ChelaToolExecutor::new().with_confinement(confinement);
+                std::env::set_current_dir(previous).expect("restore cwd");
+
+                let policy_ctx = chela_policy::PolicyContext {
+                    has_credentials: false,
+                    confinement_active: false,
+                    credential_paths: [].into_iter().collect(),
+                    cwd: PathBuf::from("/tmp"),
+                    ..chela_policy::PolicyContext::default()
+                };
+                let mut bridge =
+                    PolicyAwareBridge::new(executor, Box::new(AllowAllPolicy), Some(policy_ctx));
+
+                // Task state as the runtime's auto-delegation would build it:
+                // goal + system-managed callback AC, phase Planning.
+                let mut state = TaskState::new("delegated goal".to_string());
+                state
+                    .acceptance_criteria
+                    .push(chela_context::AcceptanceCriterion {
+                        id: "callback".to_string(),
+                        description: "Send completion callback".to_string(),
+                        status: chela_context::AcStatus::Pending,
+                    });
+                state.phase = TaskPhase::Done;
+                bridge.set_task_state_context(Some(state));
+                bridge.set_delegation_info(delegation);
+                if let Some(ping) = ping {
+                    bridge.set_ping_context(ping);
+                }
+                bridge
+            }
+
+            fn matching_ping(reply_path: &str) -> chela_kernel::PingContext {
+                chela_kernel::PingContext {
+                    caller: "psak".to_string(),
+                    tmux_target: None,
+                    reply_path: reply_path.to_string(),
+                }
+            }
+
+            #[test]
+            fn successful_matching_ping_reply_credits_callback_ac() {
+                let _lock = test_env_lock();
+                let trusted = temp_dir("credit");
+                let reply_path = trusted.to_string_lossy().to_string();
+                let delegation = delegation_with(&reply_path);
+                let mut bridge = bridge_for(
+                    &reply_path,
+                    Some(delegation),
+                    Some(matching_ping(&reply_path)),
+                );
+
+                let result = bridge.call_tool(
+                    "ping_reply",
+                    r#"{"message":"[DELEGATE-DONE] task=batch-346"}"#,
+                );
+                assert!(
+                    matches!(&result, BridgeCallResult::Ok(_)),
+                    "ping_reply must succeed, got {result:?}"
+                );
+                let state = bridge
+                    .take_task_state_update()
+                    .expect("credit must surface as a state update");
+                let callback = state
+                    .acceptance_criteria
+                    .iter()
+                    .find(|ac| ac.id == "callback")
+                    .expect("callback AC present");
+                assert_eq!(
+                    callback.status,
+                    chela_context::AcStatus::Passed,
+                    "matching ping_reply must credit the callback AC"
+                );
+            }
+
+            #[test]
+            fn unrelated_ping_does_not_credit() {
+                let _lock = test_env_lock();
+                let trusted = temp_dir("unrelated");
+                let reply_path = trusted.to_string_lossy().to_string();
+                let delegation = delegation_with(&reply_path);
+                // Different reply path + caller: an unrelated mid-task ping.
+                let other = temp_dir("other");
+                std::fs::create_dir_all(&other).expect("seed other reply root");
+                let ping = chela_kernel::PingContext {
+                    caller: "vera".to_string(),
+                    tmux_target: None,
+                    reply_path: other.to_string_lossy().to_string(),
+                };
+                let mut bridge = bridge_for_extra(
+                    &reply_path,
+                    Some(delegation),
+                    Some(ping),
+                    vec![other.clone()],
+                );
+
+                let result = bridge.call_tool("ping_reply", r#"{"message":"status?"}"#);
+                assert!(matches!(&result, BridgeCallResult::Ok(_)));
+                let state = bridge.take_task_state_update();
+                // Either no update at all, or callback still Pending.
+                if let Some(state) = state {
+                    let callback = state
+                        .acceptance_criteria
+                        .iter()
+                        .find(|ac| ac.id == "callback")
+                        .expect("callback AC present");
+                    assert_eq!(
+                        callback.status,
+                        chela_context::AcStatus::Pending,
+                        "unrelated ping must NOT credit the delegation callback AC"
+                    );
+                }
+            }
+
+            #[test]
+            fn errored_ping_reply_does_not_credit() {
+                let _lock = test_env_lock();
+                let trusted = temp_dir("error-case");
+                let reply_path = trusted.to_string_lossy().to_string();
+                // Ping context present but the reply path is OUTSIDE the
+                // trusted root -> the executor's write fails -> ToolError.
+                let bad = temp_dir("outside");
+                let ping = chela_kernel::PingContext {
+                    caller: "psak".to_string(),
+                    tmux_target: None,
+                    reply_path: bad.join("sub").to_string_lossy().to_string(),
+                };
+                // delegation reply_path matches ping.reply_path so the match
+                // check passes; the WRITE inside ping_reply is what fails.
+                let delegation = DelegationInfo {
+                    reply_path: Some(bad.join("sub").to_string_lossy().to_string()),
+                    ..delegation_with(&reply_path)
+                };
+                let mut bridge = bridge_for(&reply_path, Some(delegation), Some(ping));
+
+                let result = bridge.call_tool("ping_reply", r#"{"message":"attempt"}"#);
+                assert!(
+                    matches!(&result, BridgeCallResult::ToolError(_)),
+                    "untrusted write must error, got {result:?}"
+                );
+                let state = bridge.take_task_state_update();
+                if let Some(state) = state {
+                    let callback = state
+                        .acceptance_criteria
+                        .iter()
+                        .find(|ac| ac.id == "callback")
+                        .expect("callback AC present");
+                    assert_eq!(
+                        callback.status,
+                        chela_context::AcStatus::Pending,
+                        "errored ping_reply must NOT credit"
+                    );
+                }
+            }
+
+            #[test]
+            fn no_delegation_context_no_credit() {
+                let _lock = test_env_lock();
+                let trusted = temp_dir("no-deleg");
+                let reply_path = trusted.to_string_lossy().to_string();
+                // No delegation armed — a plain ping answered politely.
+                let mut bridge = bridge_for(&reply_path, None, Some(matching_ping(&reply_path)));
+
+                let result = bridge.call_tool("ping_reply", r#"{"message":"hi"}"#);
+                assert!(matches!(&result, BridgeCallResult::Ok(_)));
+                let state = bridge.take_task_state_update();
+                if let Some(state) = state {
+                    let callback = state
+                        .acceptance_criteria
+                        .iter()
+                        .find(|ac| ac.id == "callback")
+                        .expect("callback AC present");
+                    assert_eq!(
+                        callback.status,
+                        chela_context::AcStatus::Pending,
+                        "no delegation -> no credit (state untouched by ping)"
+                    );
+                }
+            }
+        }
 
         fn bridge_with_planning_state() -> PolicyAwareBridge {
             let executor = ChelaToolExecutor::new();

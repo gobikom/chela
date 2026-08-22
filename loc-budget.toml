@@ -40,7 +40,16 @@ chela-kernel = 6000
 # PolicyAwareBridge, phase-aware policy_context_for_call, ApiClient forwarding on
 # AnthropicRuntimeClient (~55 prod LOC). The parsing itself lives in chela-kernel's
 # public apply_task_tool_call; what stays here is bridge glue that cannot move.
-chela-tools = 6200
+# 6200 -> 6270 (chela#346): bridge-mode delegation callback credit — the bridge
+# twin of the direct path's ping_reply->callback-AC credit (chela#347 R4/R5):
+# delegation_info field + setter on PolicyAwareBridge, scoped
+# ping_matches_delegation + credit_callback_ac helpers, the call_tool credit
+# hook, and the ApiClient set_delegation_context forwarder (~68 prod LOC, of
+# which ~30 are contract comments). Without it, agent/claude-* runs send their
+# real callback via ping_reply and then the exit safety net fires a DUPLICATE
+# auto-callback — the residual #346 failure class. The match/credit semantics
+# live here because the bridge owns tool dispatch in agent mode.
+chela-tools = 6270
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -101,8 +110,11 @@ chela = 2600
 # callback accounting (kernel+binary), write_reply_file defense-in-depth
 # (symlink/hardlink/mkdir-through-symlink), ping_reply correlation. Every
 # per-crate budget still holds individually; only the aggregate moved.
+# 25100 -> 25170 (chela#346): bridge-mode callback credit (see chela-tools
+# bump for the breakdown). Review-visible growth for closing the duplicate-
+# auto-callback gap in agent/ mode.
 [total]
-max = 25100
+max = 25170
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -216,7 +228,10 @@ chela-rpc = 614
 # mid-turn lift, no-state error (4 tests).
 # 4450 -> 4538 (chela#347): skill_tool_spec empty-registry/builtins tests,
 # prepare_skill built-in fallback + filesystem-override + unknown-error tiers.
-chela-tools = 4538
+# 4538 -> 4766 (chela#346): callback_credit_tests module — matching ping_reply
+# credits the callback AC, unrelated ping does not, errored reply does not,
+# no-delegation no credit (4 tests + bridge_for/trusted-root fixtures).
+chela-tools = 4766
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -250,4 +265,7 @@ chela-transport = 1176
 # incomplete / runtime-error kinds), end-to-end reply-file write, HomeGuard
 # + tempfile_home fixtures for the HOME-hermetic callback path.
 # 1329 -> 1330 (chela#347 R6): ping_form field in test DelegationInfo.
-chela = 1330
+# 1330 -> 1335 (chela#346 R2): auto_callback_writes_file_end_to_end takes
+# test_env_lock — the test swaps HOME and raced the policy-autodetect suite's
+# HOME guard under load (1-in-60 flake, reproduced on clean main).
+chela = 1335

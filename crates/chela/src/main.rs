@@ -3536,6 +3536,11 @@ mod tests {
     fn auto_callback_writes_file_end_to_end() {
         // The full AC3 data path: delegation info + unpassed callback AC →
         // send_delegation_callback writes the durable reply file.
+        // test_env_lock: this test swaps HOME; without the lock a sibling
+        // test's HOME mutation (EnvVarGuard in the policy-autodetect suite)
+        // can land between callback.rs's two HOME reads → "prefix not found"
+        // flakes under load (observed 1-in-60 on clean main, chela#346 R2).
+        let _lock = test_env_lock();
         let _guard = HomeGuard;
         let home = tempfile_home();
         let delegation = chela_context::DelegationInfo {
