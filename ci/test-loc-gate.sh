@@ -675,7 +675,7 @@ expect_line() {
   fi
 }
 expect_line "chela-context = 2808 / 3500 (excluded 1628 test LOC"
-expect_line "chela-kernel = 4592 / 6000 (excluded 5315 test LOC"
+expect_line "chela-kernel = 4592 / 6000 (excluded 5312 test LOC"
 expect_line "chela-policy = 477 / 2500 (excluded 611 test LOC)"
 expect_line "chela-providers = 6572 / 6600 (excluded 5258 test LOC"
 expect_line "chela-rpc = 641 / 1500 (excluded 614 test LOC)"

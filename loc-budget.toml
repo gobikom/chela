@@ -180,9 +180,10 @@ chela-context = 1628
 # enforces_the_iteration_ceiling reworded for backstop semantics (message +
 # error-kind assertions). Prod delta +15 (doc comments only, same budget).
 # 5262 -> 5264 (chela#350): kind-pinned fixture sync to backstop message.
-# 5264 -> 5315 (chela#356): set_delegation_context forwarding wiring test
-# (TrackingClient test-double + arm/clear assertions).
-chela-kernel = 5315
+# 5264 -> 5312 (chela#356): set_delegation_context forwarding wiring test
+# (TrackingClient test-double + arm/clear assertions). 5315 measured in
+# worktree; squash merge reformatted 3 lines → 5312 on main.
+chela-kernel = 5312
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
