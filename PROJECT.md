@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.15.0 (2026-08-19): 3-tier Task Awareness + Built-in Skills (#347). Auto TaskState from delegation, turn-based nudge, edit-before-plan warning, 4 built-in skills (plan/implement/review-agents/review-fix), durable delegation callback with traversal-safe path validation, tmux pane title updates. 8 review rounds, verify-before-done gate hardened (done tool blocked before executor, empty ACs rejected, first-writer-wins reply). v1.14.0: Task State Machine (#285). v1.13.x: observability (#311/#312), fallback (#328). Dynamic loop termination (#350): iteration cap is now a 10_000 safety backstop; context exhaustion is the operational terminator. Bridge-mode delegation callback credit (#346): agent/ ping_reply now satisfies the callback AC (scoped caller+reply_path match), closing the duplicate-auto-callback gap. Next: #348 persistent status line, #352 callback log accuracy.
+**Status:** active — v1.16.0 (2026-08-22): Dynamic loop termination (#350): iteration cap is now a 10_000 safety backstop; context exhaustion is the operational terminator. Bridge-mode delegation callback credit (#346): agent/ ping_reply now satisfies the callback AC (scoped caller+reply_path match), closing the duplicate-auto-callback gap. Defensive logging (#356): bridge callback credit no-op paths now emit diagnostics. v1.15.0: 3-tier Task Awareness + Built-in Skills (#347). v1.14.0: Task State Machine (#285). v1.13.x: observability (#311/#312), fallback (#328). Next: #348 persistent status line, #352 callback log accuracy.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
