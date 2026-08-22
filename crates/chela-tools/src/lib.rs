@@ -1788,12 +1788,26 @@ impl PolicyAwareBridge {
             .take()
             .or_else(|| self.task_state_context.clone());
         if let Some(state) = state.as_mut() {
-            for ac in &mut state.acceptance_criteria {
+            let found = state.acceptance_criteria.iter_mut().any(|ac| {
                 if ac.id == "callback" {
                     ac.status = chela_context::AcStatus::Passed;
+                    true
+                } else {
+                    false
                 }
+            });
+            if !found {
+                eprintln!(
+                    "chela: ping_matches_delegation was true but no 'callback' AC found \
+                     in task state — credit skipped"
+                );
             }
             self.task_state_update = Some(state.clone());
+        } else {
+            eprintln!(
+                "chela: ping_matches_delegation was true but no task state available \
+                 — callback AC credit skipped"
+            );
         }
     }
 
@@ -1931,8 +1945,16 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                         // Scoped like direct-path R5: caller AND reply_path
                         // must match; an unrelated ping or an errored reply
                         // leaves the safety net armed.
-                        if internal_name == "ping_reply" && self.ping_matches_delegation() {
-                            self.credit_callback_ac();
+                        if internal_name == "ping_reply" {
+                            if self.ping_matches_delegation() {
+                                self.credit_callback_ac();
+                            } else if self.delegation_info.is_some() {
+                                eprintln!(
+                                    "chela: bridge ping_reply succeeded but did not match \
+                                     delegation (caller or reply_path mismatch) — \
+                                     callback AC not credited"
+                                );
+                            }
                         }
                         chela_kernel::BridgeCallResult::Ok(output)
                     }

@@ -5227,6 +5227,59 @@ INSTRUCTIONS:
             );
         }
 
+        /// chela#356: verify set_delegation_context forwarding fires on the
+        /// ApiClient — arm on delegated turn, clear on reset.
+        #[test]
+        fn set_delegation_context_forwarded_to_api_client() {
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            struct TrackingClient {
+                inner: OneToolThenStop,
+                delegation_calls: Rc<RefCell<Vec<Option<String>>>>,
+            }
+            impl ApiClient for TrackingClient {
+                fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    self.inner.stream(request)
+                }
+                fn set_delegation_context(
+                    &mut self,
+                    delegation: Option<chela_context::DelegationInfo>,
+                ) {
+                    self.delegation_calls
+                        .borrow_mut()
+                        .push(delegation.map(|d| d.caller));
+                }
+            }
+
+            let calls: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+            let client = TrackingClient {
+                inner: OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                delegation_calls: calls.clone(),
+            };
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(client, exec);
+            runtime
+                .run_turn(DELEGATION_PROMPT)
+                .expect("delegated turn ok");
+
+            let log = calls.borrow();
+            assert!(
+                log.iter().any(|c| c.as_deref() == Some("psak")),
+                "set_delegation_context(Some) must be forwarded during delegated turn: {log:?}"
+            );
+            drop(log);
+
+            runtime.reset().expect("reset ok");
+            let log = calls.borrow();
+            assert!(
+                log.last() == Some(&None),
+                "set_delegation_context(None) must be forwarded on reset: {log:?}"
+            );
+        }
+
         /// Review R2 (at-most-once): mark_callback_ac_passed flips the guard.
         #[test]
         fn mark_callback_ac_passed_guards_second_send() {
