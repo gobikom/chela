@@ -32,12 +32,11 @@ jobs:
     # point (chela#36 — during PR #29 a harness bug made a mutation run hang instead of going
     # red, and it burned seven minutes before a manual kill).
     #
-    # Measured end-to-end on an 8-core host with a cold target dir: cargo check 19s, cargo
-    # test 26s, all gate self-tests ~65s — about two minutes. ubuntu-latest is 4 vCPU and
-    # slower, and there is no cache action here, so every run compiles from scratch. Ten
-    # minutes leaves roughly a 3x margin over the measured time. If a legitimate run ever
-    # approaches this, the answer is a cache step, not a bigger number.
-    timeout-minutes: 10
+    # Measured end-to-end on self-hosted (8-core, cold target dir): cargo check 19s, cargo
+    # test ~2m, all gate self-tests ~5m (gate-dependency self-test alone ~5m after chela#84
+    # vendor gates added). Total ~11m as of chela#350. 15 minutes keeps a ~1.4x margin;
+    # next growth should add a cargo cache step rather than bumping again.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the

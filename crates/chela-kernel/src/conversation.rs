@@ -1142,9 +1142,14 @@ where
 
         loop {
             iterations += 1;
+            // chela#350: SAFETY BACKSTOP only — the operational terminators
+            // are `done`, the model stopping, and context exhaustion
+            // (`should_compact_by_budget` below). Fires only on a provider
+            // that loops forever without reporting usage.
             if iterations > self.max_iterations {
                 return Err(RuntimeError::of_known_kind(
-                    "conversation loop exceeded the maximum number of iterations",
+                    "conversation loop hit the iteration safety backstop \
+                     (provider never terminated and never exhausted context)",
                     "max-iterations",
                 ));
             }
@@ -3637,6 +3642,11 @@ mod tests {
         assert_eq!(summary.ended, TurnEnd::ContextExhausted);
     }
 
+    /// chela#350: the cap is a SAFETY BACKSTOP for providers that loop
+    /// forever without reporting usage. Config/env overrides exist so tests
+    /// (like this one) can exercise the backstop in bounded time; production
+    /// runs sit at the 10_000 default and terminate operationally via `done`,
+    /// model stop, or context exhaustion.
     #[test]
     fn enforces_the_iteration_ceiling() {
         struct AlwaysToolUse;
@@ -3665,7 +3675,11 @@ mod tests {
         let error = runtime
             .run_turn("spin")
             .expect_err("runaway loop must be stopped");
-        assert!(error.to_string().contains("maximum number of iterations"));
+        assert!(
+            error.to_string().contains("safety backstop"),
+            "backstop error should say what fired: {error}"
+        );
+        assert_eq!(error.kind(), "max-iterations");
     }
 
     #[test]
@@ -5516,17 +5530,19 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
         #[test]
         fn runtime_error_kind_is_pinned() {
-            // The iteration ceiling is the production constructor call site.
+            // The iteration backstop is the production constructor call site
+            // (chela#350: message updated for backstop semantics).
             let ceiling = RuntimeError::of_known_kind(
-                "conversation loop exceeded the maximum number of iterations",
+                "conversation loop hit the iteration safety backstop (provider never terminated and never exhausted context)",
                 "max-iterations",
             );
             assert_eq!(ceiling.kind(), "max-iterations");
             // An unrelated error with the same WORDS in the message still
             // classifies as internal unless constructed with a kind — no
             // substring sniffing.
-            let imposter =
-                RuntimeError::new("conversation loop exceeded the maximum number of iterations");
+            let imposter = RuntimeError::new(
+                "conversation loop hit the iteration safety backstop (provider never terminated and never exhausted context)",
+            );
             assert_eq!(imposter.kind(), "internal");
             // Policy outranks everything; auth outranks known kinds.
             assert_eq!(

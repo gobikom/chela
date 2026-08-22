@@ -25,7 +25,13 @@ const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
 const ALLOW_PRIVATE_FETCH_ENV: &str = "CHELA_ALLOW_PRIVATE_FETCH";
 
 const DEFAULT_MODEL: &str = "claude-sonnet-5";
-const DEFAULT_MAX_ITERATIONS: usize = 200;
+/// chela#350: SAFETY BACKSTOP against a provider that never stops emitting tool
+/// calls and never reports usage (so context exhaustion cannot fire). This is
+/// NOT an operational limit — legitimate complex tasks routinely run hundreds
+/// of iterations (see #285 and #347, both killed by the old 200 cap with >75%
+/// context remaining). The operational terminator is context exhaustion
+/// (compaction flow); this backstop only catches true infinite loops.
+const DEFAULT_MAX_ITERATIONS: usize = 10_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
 
 #[derive(Debug)]
@@ -72,8 +78,12 @@ pub struct OAuthConfig {
 /// Bounds on the agentic loop and on provider requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopConfig {
-    /// Hard cap on tool-use round trips in a single turn. Guards against a
-    /// model that never stops calling tools.
+    /// chela#350: SAFETY BACKSTOP on tool-use round trips in a single turn —
+    /// a defense against true infinite loops in buggy providers that never
+    /// report usage (making context exhaustion unreachable). NOT an
+    /// operational limit: complex legitimate work terminates via `done`, the
+    /// model stopping, or context exhaustion. Override via config/env is
+    /// intended for TESTS, not production tuning.
     pub max_iterations: usize,
     /// `max_tokens` sent on every provider request.
     pub max_output_tokens: u32,
@@ -607,8 +617,9 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        ALLOW_PRIVATE_FETCH_ENV, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
-        DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MODEL_ENV,
+        LoopConfig, ALLOW_PRIVATE_FETCH_ENV, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS,
+        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
+        MODEL_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -677,6 +688,21 @@ mod tests {
         );
         assert!(config.oauth().is_none());
         assert!(!config.allow_private_fetch());
+    }
+
+    /// chela#350: the default is a SAFETY BACKSTOP, not an operational limit.
+    /// 10_000 is far above any legitimate iteration count (complex tasks run
+    /// in the hundreds; #285/#347 died at 200 with >75% context left) and
+    /// exists only to catch providers that loop forever without reporting
+    /// usage. Pinning the literal guards against an accidental regression to
+    /// a low "operational" cap — the class of change this issue exists to
+    /// prevent.
+    #[test]
+    fn default_max_iterations_is_the_safety_backstop() {
+        assert_eq!(DEFAULT_MAX_ITERATIONS, 10_000);
+        assert_eq!(LoopConfig::default().max_iterations, 10_000);
+        let config = ChelaConfig::defaults_in(nowhere());
+        assert_eq!(config.loop_config().max_iterations, 10_000);
     }
 
     #[test]

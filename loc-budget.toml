@@ -162,7 +162,11 @@ chela-context = 1628
 # 5159 -> 5237 (chela#347 review R5): ping/delegation correlation tests
 # (scoped credit + unrelated-ping no-credit).
 # 5237 -> 5238 (chela#347 R6): ping_form field in DelegationInfo test coverage.
-chela-kernel = 5238
+# 5238 -> 5262 (chela#350): backstop-default pin test (10_000 assertion) +
+# enforces_the_iteration_ceiling reworded for backstop semantics (message +
+# error-kind assertions). Prod delta +15 (doc comments only, same budget).
+# 5262 -> 5264 (chela#350): kind-pinned fixture sync to backstop message.
+chela-kernel = 5264
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
