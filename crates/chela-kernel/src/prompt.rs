@@ -247,6 +247,17 @@ fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
     directories.reverse();
 
     let mut files = Vec::new();
+
+    // Global user instructions: ~/.claude/CLAUDE.md (parity with claude CLI).
+    // CLAUDE_CONFIG_HOME overrides the default $HOME/.claude location.
+    // Inserted first so global rules appear before project-level overrides.
+    let claude_config_home = std::env::var_os("CLAUDE_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
+    if let Some(config_home) = claude_config_home {
+        push_context_file(&mut files, config_home.join("CLAUDE.md"))?;
+    }
+
     for dir in directories {
         let mut has_baseline = false;
 
@@ -567,6 +578,27 @@ mod tests {
         crate::test_env_lock()
     }
 
+    /// Suppress global `~/.claude/CLAUDE.md` discovery during tests by pointing
+    /// `CLAUDE_CONFIG_HOME` to a non-existent directory. Returns the previous
+    /// value; pass it to `restore_global_claude` when done. Caller MUST hold
+    /// `env_lock()` first.
+    fn suppress_global_claude() -> Option<String> {
+        let orig = std::env::var("CLAUDE_CONFIG_HOME").ok();
+        std::env::set_var(
+            "CLAUDE_CONFIG_HOME",
+            "/tmp/chela-test-no-global-does-not-exist",
+        );
+        orig
+    }
+
+    fn restore_global_claude(orig: Option<String>) {
+        if let Some(v) = orig {
+            std::env::set_var("CLAUDE_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("CLAUDE_CONFIG_HOME");
+        }
+    }
+
     #[test]
     fn discovers_instruction_files_from_ancestor_chain() {
         let root = temp_dir();
@@ -592,7 +624,11 @@ mod tests {
         )
         .expect("write nested instructions");
 
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&nested, "2026-03-31").expect("context should load");
+        restore_global_claude(orig);
+
         let contents = context
             .instruction_files
             .iter()
@@ -621,7 +657,11 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "same rules\n\n").expect("write root");
         fs::write(nested.join("CLAUDE.md"), "same rules\n").expect("write nested");
 
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&nested, "2026-03-31").expect("context should load");
+        restore_global_claude(orig);
+
         assert_eq!(context.instruction_files.len(), 1);
         assert_eq!(
             normalize_instruction_content(&context.instruction_files[0].content),
@@ -843,7 +883,10 @@ mod tests {
         let root = temp_dir();
         fs::create_dir_all(&root).expect("mkdir");
         fs::write(root.join("AGENTS.md"), "agent instructions").expect("write");
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
             .iter()
@@ -859,7 +902,10 @@ mod tests {
         fs::create_dir_all(&root).expect("mkdir");
         fs::write(root.join("CLAUDE.md"), "claude rules").expect("write claude");
         fs::write(root.join("AGENTS.md"), "agent rules").expect("write agents");
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
             .iter()
@@ -875,7 +921,10 @@ mod tests {
         fs::create_dir_all(&root).expect("mkdir");
         fs::write(root.join("CLAUDE.local.md"), "local additions").expect("write local");
         fs::write(root.join("AGENTS.md"), "agent rules").expect("write agents");
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
             .iter()
@@ -899,6 +948,8 @@ mod tests {
         fs::create_dir_all(&child).expect("mkdir");
         fs::write(root.join("CLAUDE.md"), "parent claude").expect("write parent");
         fs::write(child.join("AGENTS.md"), "child agents").expect("write child");
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&child, "2026-01-01").expect("discover");
         let contents: Vec<&str> = context
             .instruction_files
@@ -913,6 +964,7 @@ mod tests {
             contents.contains(&"child agents"),
             "child agents included (independent per-dir)"
         );
+        restore_global_claude(orig);
         fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -921,7 +973,10 @@ mod tests {
         let root = temp_dir();
         fs::create_dir_all(root.join(".claude")).expect("mkdir");
         fs::write(root.join(".claude").join("AGENTS.md"), "dot-claude agents").expect("write");
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
             .iter()
@@ -935,8 +990,46 @@ mod tests {
     fn neither_claude_nor_agents_produces_empty() {
         let root = temp_dir();
         fs::create_dir_all(&root).expect("mkdir");
+        let _guard = env_lock();
+        let orig = suppress_global_claude();
         let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        restore_global_claude(orig);
         assert!(context.instruction_files.is_empty());
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn discovers_global_user_claude_md() {
+        let fake_home = temp_dir();
+        let project = temp_dir();
+        fs::create_dir_all(fake_home.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(&project).expect("mkdir project");
+        fs::write(
+            fake_home.join(".claude").join("CLAUDE.md"),
+            "global user rules",
+        )
+        .expect("write global");
+        fs::write(project.join("CLAUDE.md"), "project rules").expect("write project");
+
+        let _guard = env_lock();
+        let original_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", &fake_home);
+
+        let context = ProjectContext::discover(&project, "2026-01-01").expect("discover");
+        let contents: Vec<&str> = context
+            .instruction_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+
+        if let Some(value) = original_home {
+            std::env::set_var("HOME", value);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        assert_eq!(contents, vec!["global user rules", "project rules"]);
+        fs::remove_dir_all(fake_home).expect("cleanup home");
+        fs::remove_dir_all(project).expect("cleanup project");
     }
 }
