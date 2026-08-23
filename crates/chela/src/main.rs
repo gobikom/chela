@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use chela_context::pricing_for_model;
 use chela_kernel::{
-    load_system_prompt, ChelaConfig, ConversationRuntime, Session, TurnEnd, TurnObserver,
+    load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TurnEnd,
+    TurnObserver, TurnSummary,
 };
 use chela_policy::{AllowAllPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyContext, PolicyEngine};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
@@ -1534,7 +1535,11 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         } else {
             None
         };
-        runtime.run_turn(options.prompt)
+        // chela#282: a panicking run_turn must still close both lifecycle
+        // levels before the panic continues out of the process.
+        run_turn_catching_panic(&emitter, 1, 0, &task_start, &process_start, || {
+            runtime.run_turn(options.prompt)
+        })
     };
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
@@ -1815,7 +1820,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             None
                         };
-                        runtime.run_turn_with_skill(&user_msg, &skill_context)
+                        run_turn_catching_panic(
+                            &emitter,
+                            task_number,
+                            tasks_completed,
+                            &task_start,
+                            &process_start,
+                            || runtime.run_turn_with_skill(&user_msg, &skill_context),
+                        )
                     }
                     Err(e) => {
                         if let Some(ref renderer) = text_renderer {
@@ -1834,7 +1846,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 } else {
                     None
                 };
-                runtime.run_turn(&prompt)
+                run_turn_catching_panic(
+                    &emitter,
+                    task_number,
+                    tasks_completed,
+                    &task_start,
+                    &process_start,
+                    || runtime.run_turn(&prompt),
+                )
             }
         } else {
             let _heartbeat = if text_renderer.is_none() {
@@ -1842,7 +1861,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             } else {
                 None
             };
-            runtime.run_turn(&prompt)
+            run_turn_catching_panic(
+                &emitter,
+                task_number,
+                tasks_completed,
+                &task_start,
+                &process_start,
+                || runtime.run_turn(&prompt),
+            )
         };
 
         match outcome {
@@ -2202,6 +2228,78 @@ fn fail_aware(
     }
 }
 
+/// chela#282: wrap one `run_turn*` call so a panic inside the runtime cannot
+/// truncate the NDJSON stream. Without this the panic unwinds past every
+/// lifecycle emission site, and a consumer sees ProcessStart/TaskStart with no
+/// close — indistinguishable from a hung process.
+///
+/// `AssertUnwindSafe` is honest here: the runtime is broken when this catches,
+/// and it is never resumed (the panic is re-raised below). The emitter is
+/// `Arc<Mutex>`-backed and still usable, the same post-panic emission
+/// `HeartbeatGuard::drop` already performs for its join (`chela-transport`
+/// src/lib.rs:512-528) — this extends that pattern from the heartbeat thread
+/// to the turn itself.
+///
+/// On `Err` (payload = panic): emit `Error{fatal}` + `TaskEnd` + `ProcessEnd`,
+/// then `resume_unwind` so the panic's exit behaviour (message, abort hook,
+/// code 101) is preserved exactly. The duration clocks are passed in by the
+/// caller because each mode owns its own `Instant`s.
+///
+/// Vocabulary note for consumers: the emitted `ProcessEnd.exit_code` is `10`
+/// (`ExitCode::Internal` — "internal error") by design, while the process's
+/// real `$?` is `101` (Rust's panic code, preserved via `resume_unwind`).
+/// Consumers cross-checking the exit status against the stream should treat
+/// either value as the same terminal condition; re-raising the panic rather
+/// than exiting cleanly was chosen so panic reporting (backtrace, abort hook)
+/// stays intact.
+fn run_turn_catching_panic<F>(
+    emitter: &StreamEmitter,
+    task_number: u32,
+    tasks_completed: u32,
+    task_start: &std::time::Instant,
+    process_start: &std::time::Instant,
+    run: F,
+) -> Result<TurnSummary, RuntimeError>
+where
+    F: FnOnce() -> Result<TurnSummary, RuntimeError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            // Mirrors HeartbeatGuard::drop's payload downcast — &str/String are
+            // what panic! produces for string payloads; anything else still
+            // gets a stable label instead of an empty message.
+            let message = payload.downcast_ref::<&str>().map_or_else(
+                || {
+                    payload
+                        .downcast_ref::<String>()
+                        .map_or("unknown panic payload".to_string(), |s| s.clone())
+                },
+                ToString::to_string,
+            );
+            emitter.emit_lossy(&Event::Error {
+                code: "panic".to_string(),
+                fatal: true,
+                message,
+            });
+            emitter.emit_lossy(&Event::TaskEnd {
+                task_number,
+                turns: 0,
+                cost_usd: 0.0,
+                duration_secs: task_start.elapsed().as_secs_f64(),
+                exit_reason: Some("panic".to_string()),
+            });
+            emitter.emit_lossy(&Event::ProcessEnd {
+                tasks_completed,
+                total_cost_usd: 0.0,
+                duration_secs: process_start.elapsed().as_secs_f64(),
+                exit_code: ExitCode::Internal.code(),
+            });
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
 ///
 /// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
@@ -2303,15 +2401,127 @@ mod tests {
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_format, resolve_policy_choice, stop_reason_for, today, truncate_prompt, Cli,
-        CommonOptions, LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd,
-        PROMPT_LOG_LIMIT,
+        resolve_format, resolve_policy_choice, run_turn_catching_panic, stop_reason_for, today,
+        truncate_prompt, Cli, CommonOptions, LineAction, OneShotOptions, OutputFormat,
+        PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Shared sink for chela#282 tests: records every emitted envelope line so
+    /// the tests can assert on the wire stream a consumer actually sees.
+    struct EventRecorder {
+        text: std::sync::Mutex<String>,
+    }
+
+    impl EventRecorder {
+        fn new() -> Self {
+            Self {
+                text: std::sync::Mutex::new(String::new()),
+            }
+        }
+
+        fn append(&self, buf: &[u8]) {
+            self.text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_str(&String::from_utf8_lossy(buf));
+        }
+
+        fn types(&self) -> Vec<String> {
+            self.text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("valid envelope JSON")
+                        ["type"]
+                        .as_str()
+                        .expect("type tag")
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    /// chela#282: a panicking run_turn must emit Error{fatal} + TaskEnd +
+    /// ProcessEnd BEFORE the panic is resumed — the exact sequence the issue
+    /// says is missing. `catch_unwind` here mirrors what the process boundary
+    /// would do, so `resume_unwind` can be observed without killing the test
+    /// harness.
+    #[test]
+    fn run_turn_panic_emits_lifecycle_close_before_resume() {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let task_start = std::time::Instant::now();
+        let process_start = std::time::Instant::now();
+
+        // Silence the default hook for the intentional panic (it fires inside
+        // catch_unwind, before any assert could), then restore it.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(|| {
+            run_turn_catching_panic(&emitter, 1, 0, &task_start, &process_start, || {
+                panic!("runtime exploded")
+            })
+        });
+        std::panic::set_hook(prev_hook);
+
+        assert!(caught.is_err(), "the panic must be resumed, not swallowed");
+        assert_eq!(
+            recorder.types(),
+            vec![
+                "error".to_string(),
+                "task_end".to_string(),
+                "process_end".to_string(),
+            ],
+            "lifecycle events must close the stream in order before resume_unwind"
+        );
+    }
+
+    /// chela#282 (happy path): a non-panicking turn passes through the wrapper
+    /// untouched — no synthetic events, outcome intact.
+    #[test]
+    fn run_turn_catching_panic_passes_outcome_through() {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let task_start = std::time::Instant::now();
+        let process_start = std::time::Instant::now();
+
+        let outcome = run_turn_catching_panic(&emitter, 1, 0, &task_start, &process_start, || {
+            Err(RuntimeError::new("ordinary failure"))
+        });
+
+        assert!(outcome.is_err());
+        assert!(
+            recorder.types().is_empty(),
+            "no lifecycle events may be emitted when the turn did not panic"
+        );
+    }
+
+    /// Sink that forwards to a shared EventRecorder — `StreamEmitter::new`
+    /// takes `Box<dyn Write + Send>` and the tests hold the reader side.
+    struct WriteInto(std::sync::Arc<EventRecorder>);
+
+    impl std::io::Write for WriteInto {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.append(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     // --- chela#280: prompt gate + truncation -----------------------------------------------
