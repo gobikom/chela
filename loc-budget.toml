@@ -105,7 +105,12 @@ chela-rpc = 1500
 # stays in the binary crate, same rationale as every bump above.
 # 2600 -> 2610 (chela#352): CallbackWriteOutcome match arms in exit hook
 # (~8 prod LOC: PreservedExisting arm + descriptive log message).
-chela = 2610
+# 2610 -> 2700 (chela#282): run_turn_catching_panic wrapper (~60 prod LOC) +
+# wrapping all four run_turn* call sites (one-shot 1, interactive 3: skill
+# turn, unknown slash command, plain prompt). Without it a panicking turn
+# truncates the stream with no TaskEnd/ProcessEnd — the exact silent-failure
+# gap the issue reports.
+chela = 2700
 
 # 25000 -> 25100 (chela#347 review rounds R1-R5): the multi-agent review
 # campaign's mandated hardening — delegation lifecycle + at-most-once
@@ -120,7 +125,7 @@ chela = 2610
 # 25200 -> 25220 (chela#352): CallbackWriteOutcome enum + gated tmux inject
 # (~16 prod LOC across chela-kernel callback.rs + chela main.rs).
 [total]
-max = 25220
+max = 25300 # 25220 -> 25300 (chela#282): chela-crate bump carries the total
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -281,4 +286,8 @@ chela-transport = 1176
 # 1330 -> 1335 (chela#346 R2): auto_callback_writes_file_end_to_end takes
 # test_env_lock — the test swaps HOME and raced the policy-autodetect suite's
 # HOME guard under load (1-in-60 flake, reproduced on clean main).
-chela = 1335
+# 1335 -> 1447 (chela#282): panic-lifecycle regression tests — recorded sink
+# (EventRecorder/WriteInto), resume_unwind observation via outer catch_unwind
+# with a silenced panic hook, and a passthrough test proving the wrapper adds
+# no events on the non-panic path.
+chela = 1447
