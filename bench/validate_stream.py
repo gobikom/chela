@@ -27,7 +27,8 @@ assumed stream shape:
   * `turn_start` is emitted PER LOOP ITERATION, so many are normal and none is required
     to be first.
   * `turn_end` is emitted ONCE, outside the loop, on every exit path including failure.
-    It is terminal: nothing may follow it.
+  * After `turn_end`, only lifecycle close events are allowed: `task_end` then
+    `process_end` (chela#372). Any other event after `turn_end` is still an error.
   * A run that fails BEFORE the first iteration emits `error` then `turn_end` and no
     `turn_start` at all. That is chela's real behaviour on an auth failure, so "a turn
     must have opened" is required only when the stream does not carry a fatal error.
@@ -46,6 +47,14 @@ SCHEMA = {
     "heartbeat": ({"ts"}, {"context_pct"}),
     "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted"}),
     "error": ({"code", "fatal", "message"}, set()),
+    "task_end": (
+        {"task_number", "turns", "cost_usd", "duration_secs"},
+        {"exit_reason"},
+    ),
+    "process_end": (
+        {"tasks_completed", "total_cost_usd", "duration_secs", "exit_code"},
+        set(),
+    ),
 }
 
 TYPES = {
@@ -56,7 +65,23 @@ TYPES = {
     "heartbeat": {"ts": int, "context_pct": int},
     "turn_end": {"stop_reason": str, "cost_usd": (int, float), "context_exhausted": bool},
     "error": {"code": str, "fatal": bool, "message": str},
+    "task_end": {
+        "task_number": int,
+        "turns": int,
+        "cost_usd": (int, float),
+        "duration_secs": (int, float),
+        "exit_reason": str,
+    },
+    "process_end": {
+        "tasks_completed": int,
+        "total_cost_usd": (int, float),
+        "duration_secs": (int, float),
+        "exit_code": int,
+    },
 }
+
+# Events allowed after turn_end (lifecycle close tail).
+_CLOSE_EVENTS = {"task_end", "process_end"}
 
 
 def _expects_number(expected):
@@ -103,14 +128,14 @@ def validate(stream):
             continue
         counts[kind] = counts.get(kind, 0) + 1
 
-        # `turn_end` CLOSES the stream; it does not merely appear in it. A consumer keying on
-        # it to stop reading will silently discard anything that follows, so a continuation is
-        # malformed in a way that costs the reader data rather than just tidiness.
+        # `turn_end` CLOSES the turn; lifecycle close events (task_end, process_end)
+        # may follow in the tail. Any other event after turn_end is malformed.
         if closed_at is not None:
-            errors.append(
-                f"line {lineno}: {kind} appears after turn_end (line {closed_at}) — "
-                "the turn is closed and a consumer will have stopped reading"
-            )
+            if kind not in _CLOSE_EVENTS:
+                errors.append(
+                    f"line {lineno}: {kind} appears after turn_end (line {closed_at}) — "
+                    "only task_end and process_end are allowed after the turn closes"
+                )
             continue
         if kind == "turn_end":
             closed_at = lineno
