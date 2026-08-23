@@ -103,7 +103,9 @@ chela-rpc = 1500
 # fallback eprintln, PLANNING_GUIDANCE push). The callback logic itself lives
 # in chela-kernel::callback per the plan; only the exit hook necessarily
 # stays in the binary crate, same rationale as every bump above.
-chela = 2600
+# 2600 -> 2610 (chela#352): CallbackWriteOutcome match arms in exit hook
+# (~8 prod LOC: PreservedExisting arm + descriptive log message).
+chela = 2610
 
 # 25000 -> 25100 (chela#347 review rounds R1-R5): the multi-agent review
 # campaign's mandated hardening — delegation lifecycle + at-most-once
@@ -115,8 +117,10 @@ chela = 2600
 # auto-callback gap in agent/ mode.
 # 25170 -> 25200 (chela#356): defensive logging in bridge callback credit
 # path (~22 prod LOC: 2 eprintln! diagnostics + restructured credit_callback_ac).
+# 25200 -> 25220 (chela#352): CallbackWriteOutcome enum + gated tmux inject
+# (~16 prod LOC across chela-kernel callback.rs + chela main.rs).
 [total]
-max = 25200
+max = 25220
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -185,7 +189,9 @@ chela-context = 1628
 # worktree; squash merge reformatted 3 lines → 5312 on main.
 # 5312 -> 5385 (chela#360): global ~/.claude/CLAUDE.md discovery test +
 # suppress/restore helpers for test isolation.
-chela-kernel = 5385
+# 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
+# callback tests + done-gate regression test.
+chela-kernel = 5433
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool

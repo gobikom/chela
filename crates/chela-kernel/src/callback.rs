@@ -98,6 +98,18 @@ pub fn validate_reply_path(reply_path: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+/// Whether `write_reply_file` actually wrote new content or preserved an
+/// existing first-writer-wins reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackWriteOutcome {
+    /// New reply.md created with the safety-net message.
+    Wrote,
+    /// A valid reply.md already existed (model wrote it first); preserved.
+    PreservedExisting,
+    /// No reply_path configured — tmux-only callback (no file written).
+    TmuxOnly,
+}
+
 /// Send a delegation callback: durable reply file first (primary), tmux
 /// inject second (best-effort). Matches `ping_reply`'s contract (chela#302):
 /// the file is the authoritative record, tmux is convenience.
@@ -108,28 +120,39 @@ pub fn send_delegation_callback(
     delegation: &DelegationInfo,
     outcome: &str,
     detail: &str,
-) -> Result<(), String> {
+) -> Result<CallbackWriteOutcome, String> {
     let msg = format!(
         "[DELEGATE-{outcome}] task={} {detail}",
         delegation.task_id.as_deref().unwrap_or("unknown"),
     );
 
     // 1. Durable reply file (PRIMARY — always written when a path exists).
-    if let Some(reply_path) = &delegation.reply_path {
+    let write_outcome = if let Some(reply_path) = &delegation.reply_path {
         let safe_path = validate_reply_path(reply_path)?;
-        write_reply_file(&safe_path, &msg)?;
-    }
+        write_reply_file(&safe_path, &msg)?
+    } else {
+        CallbackWriteOutcome::TmuxOnly
+    };
 
     // 2. tmux inject (SECONDARY — best-effort, never an error for the run,
     //    but its failure is REPORTED on stderr so a stale session name is
     //    diagnosable — review R1: silent discard hid every inject failure).
-    if let Some(tmux) = &delegation.caller_tmux {
-        if let Err(e) = inject_tmux_message(tmux, &msg) {
-            eprintln!("[chela] tmux inject failed (reply file still written): {e}");
+    //    chela#352 Finding 3: gate tmux on write outcome — skip inject when
+    //    first-writer-wins preserved an existing reply, preventing channel
+    //    divergence (tmux shows safety-net message, file has model's reply).
+    if write_outcome != CallbackWriteOutcome::PreservedExisting {
+        if let Some(tmux) = &delegation.caller_tmux {
+            if let Err(e) = inject_tmux_message(tmux, &msg) {
+                if write_outcome == CallbackWriteOutcome::Wrote {
+                    eprintln!("[chela] tmux inject failed (reply file still written): {e}");
+                } else {
+                    eprintln!("[chela] tmux inject failed (no reply file configured): {e}");
+                }
+            }
         }
     }
 
-    Ok(())
+    Ok(write_outcome)
 }
 
 /// Create the validated reply directory and write `reply.md` into it.
@@ -152,7 +175,7 @@ pub fn send_delegation_callback(
 /// it already has write access to the reply DIRECTORY and could forge the
 /// reply file directly; the checks stop every plant-ahead vector, which is
 /// the threat the model-fed path actually poses.
-fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<(), String> {
+fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<CallbackWriteOutcome, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
     let task_state_root = Path::new(&home).join(".task-state");
     std::fs::create_dir_all(&task_state_root).map_err(|e| format!("create reply dir: {e}"))?;
@@ -221,8 +244,7 @@ fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<(), String> {
                     reply_file.display()
                 ));
             }
-            // First-writer-wins: a valid existing reply is preserved.
-            return Ok(());
+            return Ok(CallbackWriteOutcome::PreservedExisting);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("stat {}: {e}", reply_file.display())),
@@ -230,13 +252,20 @@ fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<(), String> {
 
     // create_new: fails rather than follows anything that appeared at the
     // leaf path between the checks above and this open.
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&reply_file)
-        .map_err(|e| format!("create reply file: {e}"))?;
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(CallbackWriteOutcome::PreservedExisting);
+        }
+        Err(e) => return Err(format!("create reply file: {e}")),
+    };
     std::io::Write::write_all(&mut file, msg.as_bytes())
-        .map_err(|e| format!("write reply file: {e}"))
+        .map_err(|e| format!("write reply file: {e}"))?;
+    Ok(CallbackWriteOutcome::Wrote)
 }
 
 /// Best-effort tmux paste. Mirrors `ping_reply`'s inject: session-exists
@@ -535,8 +564,16 @@ mod tests {
             home.path().display()
         );
         let deleg = delegation_with_reply(&reply);
-        send_delegation_callback(&deleg, "BLOCKED", "phase=executing").expect("first callback ok");
-        send_delegation_callback(&deleg, "DONE", "pr=x review=0").expect("second callback ok");
+        let first = send_delegation_callback(&deleg, "BLOCKED", "phase=executing")
+            .expect("first callback ok");
+        assert_eq!(first, CallbackWriteOutcome::Wrote);
+        let second =
+            send_delegation_callback(&deleg, "DONE", "pr=x review=0").expect("second callback ok");
+        assert_eq!(
+            second,
+            CallbackWriteOutcome::PreservedExisting,
+            "second write must report preserved, not wrote"
+        );
         let written = std::fs::read_to_string(
             home.path()
                 .join(".task-state/ping-reply/psak/again/reply.md"),

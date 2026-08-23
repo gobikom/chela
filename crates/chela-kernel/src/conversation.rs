@@ -4923,6 +4923,47 @@ mod tests {
         assert_eq!(runtime.session.task_state, runtime.task_state);
     }
 
+    /// chela#352 Finding 1: regression test for the R7 done-gate. A direct
+    /// `done` tool call while task phase != Done must produce a single
+    /// is_error tool_result (not a 400) and leave the phase unchanged.
+    #[test]
+    fn done_tool_blocked_when_task_phase_is_not_done() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut session = Session::new();
+        session.task_state = Some(sample_task_state(TaskPhase::Executing));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            OneToolThenStop {
+                name: DONE_TOOL,
+                input: r#"{"summary":"all done"}"#.to_string(),
+                calls: 0,
+                observed_prompt: observed,
+            },
+            StaticToolExecutor::new()
+                .register(DONE_TOOL, |_input| Ok(r#"{"success":true}"#.to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        let summary = runtime.run_turn("finish up").expect("turn should succeed");
+        assert_eq!(
+            summary.tool_results.len(),
+            1,
+            "exactly one tool_result, not a double (400 bug)"
+        );
+        assert!(
+            matches!(
+                summary.tool_results[0].blocks[0],
+                ContentBlock::ToolResult { is_error: true, .. }
+            ),
+            "done must be rejected with is_error=true"
+        );
+        assert_eq!(
+            runtime.task_state.as_ref().unwrap().phase,
+            TaskPhase::Executing,
+            "phase must remain unchanged after blocked done"
+        );
+    }
+
     #[test]
     fn reset_clears_task_state() {
         let mut session = Session::new();

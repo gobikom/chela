@@ -2087,15 +2087,21 @@ fn send_pending_delegation_callback(
     }
     let (outcome_word, detail) = delegation_callback_outcome(outcome, state.phase.as_str());
     match chela_kernel::send_delegation_callback(delegation, outcome_word, &detail) {
-        Ok(()) => {
+        Ok(
+            chela_kernel::CallbackWriteOutcome::Wrote
+            | chela_kernel::CallbackWriteOutcome::TmuxOnly,
+        ) => {
             eprintln!(
                 "[chela] auto-callback sent to {} [{outcome_word}]",
                 delegation.caller
             );
-            // Review R2 (double-fire): record the send so a later evaluation
-            // of the same task (a failed reset() falling through to the
-            // process-exit safety net) does not send a second, contradictory
-            // callback for it.
+            runtime.mark_callback_ac_passed();
+        }
+        Ok(chela_kernel::CallbackWriteOutcome::PreservedExisting) => {
+            eprintln!(
+                "[chela] auto-callback skipped for {} — existing reply preserved (first-writer-wins)",
+                delegation.caller
+            );
             runtime.mark_callback_ac_passed();
         }
         Err(callback_error) => {

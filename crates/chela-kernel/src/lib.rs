@@ -24,7 +24,7 @@ pub mod skill_engine;
 pub mod skills;
 
 pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
-pub use callback::{send_delegation_callback, validate_reply_path};
+pub use callback::{send_delegation_callback, validate_reply_path, CallbackWriteOutcome};
 pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
     CompactionResult,
