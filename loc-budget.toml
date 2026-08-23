@@ -125,7 +125,7 @@ chela = 2700
 # 25200 -> 25220 (chela#352): CallbackWriteOutcome enum + gated tmux inject
 # (~16 prod LOC across chela-kernel callback.rs + chela main.rs).
 [total]
-max = 25300 # 25220 -> 25300 (chela#282): chela-crate bump carries the total
+max = 25320 # 25220 -> 25320 (chela#282): chela-crate bump carries the total (2610->2700 plus #363's kernel growth)
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -286,8 +286,9 @@ chela-transport = 1176
 # 1330 -> 1335 (chela#346 R2): auto_callback_writes_file_end_to_end takes
 # test_env_lock — the test swaps HOME and raced the policy-autodetect suite's
 # HOME guard under load (1-in-60 flake, reproduced on clean main).
-# 1335 -> 1447 (chela#282): panic-lifecycle regression tests — recorded sink
+# 1335 -> 1434 (chela#282): panic-lifecycle regression tests — recorded sink
 # (EventRecorder/WriteInto), resume_unwind observation via outer catch_unwind
 # with a silenced panic hook, and a passthrough test proving the wrapper adds
-# no events on the non-panic path.
-chela = 1447
+# no events on the non-panic path. (1434, not the 1447 first noted in the PR
+# description — measured after cargo fmt reflowed the new test code.)
+chela = 1434

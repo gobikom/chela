@@ -2244,6 +2244,14 @@ fn fail_aware(
 /// then `resume_unwind` so the panic's exit behaviour (message, abort hook,
 /// code 101) is preserved exactly. The duration clocks are passed in by the
 /// caller because each mode owns its own `Instant`s.
+///
+/// Vocabulary note for consumers: the emitted `ProcessEnd.exit_code` is `10`
+/// (`ExitCode::Internal` — "internal error") by design, while the process's
+/// real `$?` is `101` (Rust's panic code, preserved via `resume_unwind`).
+/// Consumers cross-checking the exit status against the stream should treat
+/// either value as the same terminal condition; re-raising the panic rather
+/// than exiting cleanly was chosen so panic reporting (backtrace, abort hook)
+/// stays intact.
 fn run_turn_catching_panic<F>(
     emitter: &StreamEmitter,
     task_number: u32,
