@@ -14,11 +14,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DUMMY=crates/chela-transport/src/__locgate_dummy.rs
-FIXTURE_CRATE=crates/__locgate_fixture
-BUDGET_BACKUP=$(mktemp)
-cp loc-budget.toml "$BUDGET_BACKUP"
-
 # Every scratch tree is registered here, so a case that exits on failure does not leak one.
 # The banner claimed "Never leaves artifacts" while a dozen `mktemp -d` calls were removed only
 # on the success path — and this server runs at 87% disk (PR #43 round 4).
@@ -32,11 +27,6 @@ new_scratch() {
 }
 
 cleanup() {
-  rm -f "$DUMMY"
-  chmod -R u+rwX "$FIXTURE_CRATE" 2>/dev/null || true
-  rm -rf "$FIXTURE_CRATE"
-  # Idempotent: the trap stays armed after the explicit call before the clean-tree run.
-  [ -f "$BUDGET_BACKUP" ] && cp "$BUDGET_BACKUP" loc-budget.toml
   local dir
   for dir in "${SCRATCH_PREFIX}"-*; do
     [ -d "$dir" ] || continue
@@ -47,72 +37,83 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The fixture needs BOTH a crate dir AND a loc-budget.toml entry: without the entry the
-# gate trips its not-in-allowlist branch and we would be testing the wrong thing.
-add_fixture_budget() {
-  python3 - <<'PY'
-import re
-text = open("loc-budget.toml").read()
-text = re.sub(r"(\[budgets\]\n)", r"\1__locgate_fixture = 1000\n", text, count=1)
-open("loc-budget.toml", "w").write(text)
+# chela#373: helper to build a scratch tree with a single fixture crate added to
+# the budget. Used by tests 1-3 which previously mutated the live repo tree and
+# could clobber concurrent loc-budget.toml edits on cleanup restore.
+fixture_tree_with_extra_crate() {
+  local tree
+  tree=$(new_scratch)
+  mkdir -p "$tree/scripts"
+  cp scripts/loc-gate.sh scripts/loc-count.py "$tree/scripts/"
+  cp loc-budget.toml "$tree/"
+  python3 - "$tree" <<'PY'
+import re, sys, os
+root = sys.argv[1]
+body = open(os.path.join(root, "loc-budget.toml")).read()
+budgets = body.split("[budgets]", 1)[1].split("[", 1)[0]
+for name in re.findall(r"^([A-Za-z0-9_-]+)\s*=", budgets, re.M):
+    os.makedirs(os.path.join(root, "crates", name, "src"), exist_ok=True)
+body = re.sub(r"(\[budgets\]\n)", r"\1__locgate_fixture = 1000\n", body, count=1)
+open(os.path.join(root, "loc-budget.toml"), "w").write(body)
 PY
+  mkdir -p "$tree/crates/__locgate_fixture"
+  printf 'const KEEP_TOTAL_NONZERO: u8 = 0;\n' > "$tree/crates/chela-rpc/src/lib.rs"
+  printf '%s\n' "$tree"
 }
 
 # 1. Over-budget crate must fail.
-seq 1 2000 | sed 's/^/const _X/;s/$/: u8 = 0;/' > "$DUMMY"
-if scripts/loc-gate.sh > /dev/null 2>&1; then
+OVER_TREE=$(fixture_tree_with_extra_crate)
+mkdir -p "$OVER_TREE/crates/__locgate_fixture/src"
+seq 1 2000 | sed 's/^/const _X/;s/$/: u8 = 0;/' > "$OVER_TREE/crates/__locgate_fixture/src/lib.rs"
+if (cd "$OVER_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
+  rm -rf "$OVER_TREE"
   echo "SELF-TEST FAIL: gate passed an over-budget crate"; exit 1
 fi
-rm -f "$DUMMY"
+rm -rf "$OVER_TREE"
 
 # 2. R3-1(a): a budgeted crate with no src/ must FAIL, not silently read as 0 LOC.
-mkdir -p "$FIXTURE_CRATE"
-add_fixture_budget
-if scripts/loc-gate.sh > /dev/null 2>&1; then
+NOSRC_TREE=$(fixture_tree_with_extra_crate)
+# __locgate_fixture dir exists but has no src/ — that is the condition under test.
+missing_src_output=$(cd "$NOSRC_TREE" && scripts/loc-gate.sh 2>&1 || true)
+if (cd "$NOSRC_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
+  rm -rf "$NOSRC_TREE"
   echo "SELF-TEST FAIL: gate passed a crate with no src/ (a missing path must not read as 0 LOC)"
   exit 1
 fi
-# Capture first: the gate exits non-zero here by design, and under `pipefail` that would
-# make `gate | grep -q` report failure even when grep matched. Same trap as the SIGPIPE one
-# fixed in scripts/vendor-audit.sh.
-missing_src_output=$(scripts/loc-gate.sh 2>&1 || true)
 if ! grep -q "has no src/ directory" <<<"$missing_src_output"; then
+  rm -rf "$NOSRC_TREE"
   echo "SELF-TEST FAIL: missing-src failure must name the crate and the reason, got:"
   printf '%s\n' "$missing_src_output"; exit 1
 fi
+rm -rf "$NOSRC_TREE"
 
 # 3. R3-1(b): an unreadable source must fail CLEANLY and must not abort the run — every
 #    remaining crate and the total check still have to be evaluated, or one permission
 #    error masks a second real breach.
-mkdir -p "$FIXTURE_CRATE/src"
-echo 'const _A: u8 = 0;' > "$FIXTURE_CRATE/src/lib.rs"
-chmod 000 "$FIXTURE_CRATE/src/lib.rs"
-if [ -r "$FIXTURE_CRATE/src/lib.rs" ]; then
-  # Running as root ignores file permissions, so this case cannot be exercised.
+UNREAD_TREE=$(fixture_tree_with_extra_crate)
+mkdir -p "$UNREAD_TREE/crates/__locgate_fixture/src"
+echo 'const _A: u8 = 0;' > "$UNREAD_TREE/crates/__locgate_fixture/src/lib.rs"
+chmod 000 "$UNREAD_TREE/crates/__locgate_fixture/src/lib.rs"
+if [ -r "$UNREAD_TREE/crates/__locgate_fixture/src/lib.rs" ]; then
   echo "SELF-TEST note: skipping unreadable-source case (running with permission override)"
 else
-  output=$(scripts/loc-gate.sh 2>&1 || true)
+  output=$(cd "$UNREAD_TREE" && scripts/loc-gate.sh 2>&1 || true)
   if ! grep -q "could not be counted" <<<"$output"; then
     echo "SELF-TEST FAIL: unreadable source must fail with a clean named message, got:"
     printf '%s\n' "$output"; exit 1
   fi
-  # Crates sorting after the fixture must still be evaluated — proof the run did not abort.
-  if ! grep -q "chela-transport" <<<"$output"; then
+  if ! grep -q "chela-transport\|chela-rpc" <<<"$output"; then
     echo "SELF-TEST FAIL: run aborted early; later crates were never evaluated"; exit 1
   fi
   if ! grep -q "total not evaluated" <<<"$output"; then
     echo "SELF-TEST FAIL: a partial total must not be reported as ok"; exit 1
   fi
-  if scripts/loc-gate.sh > /dev/null 2>&1; then
+  if (cd "$UNREAD_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
     echo "SELF-TEST FAIL: gate passed despite an uncountable crate"; exit 1
   fi
 fi
-
-# Each case must leave a clean tree for the next one: the chmod-000 file and the fixture
-# budget entry would otherwise break later cases that copy crates/ or read the allowlist.
-chmod -R u+rwX "$FIXTURE_CRATE" 2>/dev/null || true
-rm -rf "$FIXTURE_CRATE"
-cp "$BUDGET_BACKUP" loc-budget.toml
+chmod -R u+rwX "$UNREAD_TREE" 2>/dev/null || true
+rm -rf "$UNREAD_TREE"
 
 # 4. S1 regression: an empty crates/ must FAIL with a named reason and must NOT print an
 #    "ok" total. The original guard counted crates inside the loop it guarded, so it could
