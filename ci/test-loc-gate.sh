@@ -291,7 +291,6 @@ case "$CHELA_BUDGET" in (""|*[!0-9]*) echo "SELF-TEST FAIL: cannot read chela bu
 PROD_LINES=$((CHELA_BUDGET + 1))
 PROD_TREE=$(fixture_tree)
 seq 1 "$PROD_LINES" | sed 's/^/const _P/;s/$/: u8 = 0;/' > "$PROD_TREE/crates/chela/src/lib.rs"
-seq 1 "$PROD_LINES" | sed 's/^/const _P/;s/$/: u8 = 0;/' > "$PROD_TREE/crates/chela/src/lib.rs"
 prod_output=$(cd "$PROD_TREE" && scripts/loc-gate.sh 2>&1 || true)
 if (cd "$PROD_TREE" && scripts/loc-gate.sh > /dev/null 2>&1); then
   rm -rf "$PROD_TREE"
@@ -691,14 +690,14 @@ expect_line() {
   fi
 }
 expect_line "chela-context = 2808 / 3500 (excluded 1628 test LOC"
-expect_line "chela-kernel = 4754 / 6000 (excluded 5628 test LOC"
+expect_line "chela-kernel = 4769 / 6000 (excluded 5621 test LOC"
 expect_line "chela-policy = 477 / 2500 (excluded 611 test LOC)"
 expect_line "chela-providers = 6619 / 6720 (excluded 5406 test LOC"
 expect_line "chela-rpc = 641 / 1500 (excluded 614 test LOC)"
-expect_line "chela-tools = 6268 / 6270 (excluded 4857 test LOC"
+expect_line "chela-tools = 6312 / 6320 (excluded 4911 test LOC"
 expect_line "chela-transport = 1235 / 1750 (excluded 1176 test LOC"
 expect_line "chela = 2755 / 2760 (excluded 1450 test LOC"
-expect_line "total = 25557 / 25600 (excluded 21370 test LOC)"
+expect_line "total = 25616 / 25660 (excluded 21417 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line
@@ -766,7 +765,7 @@ seq 1 "$CHELA_BUDGET" | sed 's/^/const _D/;s/$/: u8 = 0;/' > "$SYMDIR_TREE/outsi
 ln -s ../../../outside "$SYMDIR_TREE/crates/chela/src/sub"
 printf 'const A: u8 = 0;\n' > "$SYMDIR_TREE/crates/chela/src/lib.rs"
 symdir_output=$(cd "$SYMDIR_TREE" && scripts/loc-gate.sh 2>&1 || true)
-if ! grep -q "chela = $PROD_LINES LOC > budget $CHELA_BUDGET" <<<"$prod_output"; then
+if ! grep -q "chela = $PROD_LINES LOC > budget $CHELA_BUDGET" <<<"$symdir_output"; then
   rm -rf "$SYMDIR_TREE"
   echo "SELF-TEST FAIL: a symlinked DIRECTORY must be descended, got:"
   printf '%s\n' "$symdir_output"; exit 1

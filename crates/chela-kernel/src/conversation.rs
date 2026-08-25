@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
+use std::io::Write;
 
 use chela_context::{
     AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, DelegationInfo, Session,
@@ -448,6 +449,8 @@ impl RuntimeError {
             "policy-terminal"
         } else if self.auth_failure {
             "provider"
+        } else if self.transient {
+            "transient"
         } else if let Some(kind) = self.known_kind {
             kind
         } else {
@@ -1209,6 +1212,9 @@ where
             Ok(summary) => Ok(summary),
             Err(error) if error.is_transient() => {
                 // Roll back EVERY per-turn mutation to the pre-turn snapshot.
+                // All rollback steps run BEFORE the diagnostic log so a
+                // stderr write failure (eprintln panics on broken pipe)
+                // cannot block recovery.
                 self.session.messages.truncate(snapshot.message_count);
                 self.turn_number = snapshot.turn_number;
                 // The annotation thread-local follows the counter it mirrors
@@ -1235,6 +1241,15 @@ where
                 // holds the partial failed turn; drop it. Stateless clients
                 // no-op.
                 self.api_client.rollback_failed_turn();
+                // Log AFTER rollback completes — non-panicking write so a
+                // closed stderr never defeats recovery.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] transient error on turn {} — rolled back to turn {}, \
+                     dropped provider state: {error}",
+                    snapshot.turn_number + 1,
+                    snapshot.turn_number,
+                );
                 Err(error)
             }
             Err(error) => Err(error),
@@ -5876,14 +5891,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     .unwrap()
                     .push(request.messages.len());
                 if self.call == self.fail_on {
-                    // Preserve the transient flag — the whole point of the
-                    // fixture. RuntimeError is not Clone, so rebuild through
-                    // the same constructor the stored error used.
-                    if self.error.is_transient() {
-                        Err(RuntimeError::transient(self.error.to_string()))
-                    } else {
-                        Err(RuntimeError::new(self.error.to_string()))
-                    }
+                    Err(self.error.clone())
                 } else {
                     Ok(ok_text("ok"))
                 }

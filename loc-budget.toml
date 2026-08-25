@@ -49,7 +49,12 @@ chela-kernel = 6000
 # real callback via ping_reply and then the exit safety net fires a DUPLICATE
 # auto-callback — the residual #346 failure class. The match/credit semantics
 # live here because the bridge owns tool dispatch in agent mode.
-chela-tools = 6270
+# 6270 -> 6320 (chela#378 review): classify_subprocess_error (~30 prod LOC) +
+# canonical map_provider_error call at AgentSession::spawn error path (~5 LOC).
+# Subprocess wire failures (pipe IO, stream timeout, control_response write)
+# now produce RuntimeError::transient — closing the gap where agent/ mode
+# still reset the conversation on transient errors despite PR #379.
+chela-tools = 6320
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -143,8 +148,10 @@ chela = 2760
 # TurnSnapshot rollback + ApiClient::rollback_failed_turn trait/forwarding) and
 # tools +12 (map_provider_error extraction + subprocess override). Aggregate of
 # the four per-crate bumps this same change records above.
+# 25600 -> 25660 (chela#378 review): classify_subprocess_error (+30 prod LOC in
+# chela-tools) + rollback writeln + kind() transient arm (+8 in chela-kernel).
 [total]
-max = 25600
+max = 25660
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -215,7 +222,7 @@ chela-context = 1628
 # suppress/restore helpers for test isolation.
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
-chela-kernel = 5628 # chela#378 tests +195 (transient-classification/rollback suites)
+chela-kernel = 5621 # chela#378 tests +188 (transient-classification/rollback suites, -7 from clone simplification)
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -268,7 +275,7 @@ chela-rpc = 614
 # 4538 -> 4766 (chela#346): callback_credit_tests module — matching ping_reply
 # credits the callback AC, unrelated ping does not, errored reply does not,
 # no-delegation no credit (4 tests + bridge_for/trusted-root fixtures).
-chela-tools = 4857 # chela#378 tests +91 (transient-classification/rollback suites)
+chela-tools = 4911 # chela#378 review tests +54 (classify_subprocess_error suite)
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

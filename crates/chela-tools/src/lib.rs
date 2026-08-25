@@ -2078,6 +2078,43 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
     }
 }
 
+/// chela#378 review finding #1: classify subprocess `RuntimeError`s that
+/// `agent_sdk` constructs as plain `::new()`. Wire-class failures (pipe
+/// IO, stream timeout, stdout read) are transient — the conversation is
+/// still valid, only the subprocess channel broke. Auth stays auth.
+/// Non-zero exits with no auth signal stay non-transient (the subprocess
+/// crashed or rejected the input deterministically).
+/// Deliberately excludes `"spawn claude"` — spawn failures include permanent
+/// causes (ENOENT, bad flags) that no retry can fix. Transient resource
+/// exhaustion (EMFILE/ENOMEM) would need `io::ErrorKind` inspection, but
+/// the message is already formatted at this point. Tracked as a known
+/// limitation, not a silent omission.
+fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
+    if error.is_auth_failure() || error.is_transient() {
+        return error;
+    }
+    const SUBPROCESS_WIRE_PATTERNS: &[&str] = &[
+        "write user message",
+        "write user newline",
+        "write initialize",
+        "write initialize newline",
+        "read stdout",
+        "stream timeout",
+        "read initialize",
+        "timed out waiting for initialize",
+        "no stdin handle",
+        "no stdout handle",
+        "wait after EOF",
+        "write control_response",
+    ];
+    let msg = error.to_string();
+    if SUBPROCESS_WIRE_PATTERNS.iter().any(|p| msg.contains(p)) {
+        RuntimeError::transient(msg)
+    } else {
+        error
+    }
+}
+
 impl ApiClient for AnthropicRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
@@ -2087,11 +2124,14 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut bridge = match self.bridge.take() {
                 Some(b) => b,
                 None => {
-                    return self.runtime.block_on(chela_providers::agent_sdk::stream(
-                        &self.model,
-                        system.as_deref(),
-                        &request.messages,
-                    ));
+                    return self
+                        .runtime
+                        .block_on(chela_providers::agent_sdk::stream(
+                            &self.model,
+                            system.as_deref(),
+                            &request.messages,
+                        ))
+                        .map_err(classify_subprocess_error);
                 }
             };
 
@@ -2115,7 +2155,7 @@ impl ApiClient for AnthropicRuntimeClient {
                     }
                     Err(e) => {
                         self.bridge = Some(bridge);
-                        return Err(e);
+                        return Err(classify_subprocess_error(e));
                     }
                 }
             }
@@ -2130,7 +2170,12 @@ impl ApiClient for AnthropicRuntimeClient {
                 self.session = session;
             }
 
-            return result;
+            // chela#378 review finding #1: agent_sdk only constructs
+            // RuntimeError::new/::auth — never ::transient. Classify
+            // subprocess wire failures (pipe IO, stream timeout) as
+            // transient so run_turn's rollback path fires for the
+            // stateful-subprocess mode this PR was designed for.
+            return result.map_err(classify_subprocess_error);
         }
 
         let mut tools: Vec<ToolDefinition> =
@@ -2764,9 +2809,9 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        chela_tool_specs, convert_messages, execute_tool, skill_tool_spec,
-        tool_specs_for_allowed_tools, AnthropicRuntimeClient, ChelaToolExecutor, SkillPreparer,
-        DONE_TOOL,
+        chela_tool_specs, classify_subprocess_error, convert_messages, execute_tool,
+        skill_tool_spec, tool_specs_for_allowed_tools, AnthropicRuntimeClient, ChelaToolExecutor,
+        SkillPreparer, DONE_TOOL,
     };
     use chela_context::{ContentBlock, ConversationMessage, ToolOutputBudgets, NO_TRUNCATION};
     use chela_kernel::{LoopConfig, ToolExecutor};
@@ -4500,6 +4545,65 @@ mod tests {
         let mapped = map_provider_error(bad_request);
         assert!(!mapped.is_transient());
         assert!(!mapped.is_auth_failure());
+    }
+
+    // ---- chela#378 review R2: classify_subprocess_error coverage ----
+
+    #[test]
+    fn classify_subprocess_wire_errors_as_transient() {
+        use chela_kernel::RuntimeError;
+        let wire_messages = [
+            "agent_sdk: write user message: broken pipe",
+            "agent_sdk: read stdout: connection reset",
+            "agent_sdk: stream timeout (300s)",
+            "agent_sdk: timed out waiting for initialize response",
+            "agent_sdk: no stdin handle",
+            "agent_sdk: no stdout handle",
+            "agent_sdk: wait after EOF: io error",
+            "agent_sdk: write initialize: broken pipe",
+            "agent_sdk: failed to write control_response: broken pipe",
+        ];
+        for msg in &wire_messages {
+            let err = RuntimeError::new(msg.to_string());
+            let classified = classify_subprocess_error(err);
+            assert!(
+                classified.is_transient(),
+                "{msg:?} should be transient but is not"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_subprocess_spawn_stays_non_transient() {
+        use chela_kernel::RuntimeError;
+        let err = RuntimeError::new("agent_sdk: spawn claude: No such file or directory");
+        let classified = classify_subprocess_error(err);
+        assert!(
+            !classified.is_transient(),
+            "spawn errors should NOT be transient"
+        );
+    }
+
+    #[test]
+    fn classify_subprocess_auth_passthrough() {
+        use chela_kernel::RuntimeError;
+        let err = RuntimeError::auth("agent_sdk: auth expired");
+        let classified = classify_subprocess_error(err);
+        assert!(classified.is_auth_failure(), "auth must pass through");
+        assert!(!classified.is_transient(), "auth must not become transient");
+    }
+
+    #[test]
+    fn classify_subprocess_non_zero_exit_stays_non_transient() {
+        use chela_kernel::RuntimeError;
+        let err = RuntimeError::new(
+            "agent_sdk: claude subprocess exited with exit status: 1 before emitting result event",
+        );
+        let classified = classify_subprocess_error(err);
+        assert!(
+            !classified.is_transient(),
+            "non-zero exit should NOT be transient"
+        );
     }
 
     /// chela#378: the subprocess-capable client drops its session on
