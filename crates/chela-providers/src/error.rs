@@ -121,12 +121,36 @@ impl ApiError {
         }
     }
 
+    /// Whether this error is worth retrying at the transport/stream level.
+    ///
+    /// chela#378: `is_body()` and `is_decode()` join connect/timeout/request.
+    /// failure (`error decoding response body`) means the CONNECTION was
+    /// established and the response was corrupt or truncated mid-stream — the
+    /// same "the wire failed, not the conversation" class as a reset
+    /// connection. It is the error that wiped a multi-turn session in the
+    /// issue's reproduction, so classifying it non-retryable here is what made
+    /// the interactive loop reset the whole conversation.
+    ///
+    /// `InvalidSseFrame` is retryable as a class: the variant is only ever
+    /// constructed for wire-level frame corruption (a truncated or mangled
+    /// event), never for a deterministic parser decision — a frame the parser
+    /// understands-but-rejects (unsupported event type) is DROPPED at the
+    /// parse site (`sse::parse_frame` returns `Ok(None)`), not raised as this
+    /// variant. So every value that exists says "the stream bytes were bad",
+    /// which a retry can fix by fetching them again.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Http(error) => error.is_connect() || error.is_timeout() || error.is_request(),
+            Self::Http(error) => {
+                error.is_connect()
+                    || error.is_timeout()
+                    || error.is_request()
+                    || error.is_body()
+                    || error.is_decode()
+            }
             Self::Api { retryable, .. } => *retryable,
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
+            Self::InvalidSseFrame(_) => true,
             Self::MissingApiKey
             | Self::MissingProviderKey { .. }
             | Self::MissingCodexAuth
@@ -136,7 +160,6 @@ impl ApiError {
             | Self::InvalidBaseUrl(_)
             | Self::Io(_)
             | Self::Json(_)
-            | Self::InvalidSseFrame(_)
             | Self::BackoffOverflow { .. } => false,
         }
     }
@@ -401,5 +424,96 @@ mod tests {
     fn missing_env_var_still_reports_usefully() {
         let error = ApiError::from(VarError::NotPresent);
         assert!(error.to_string().contains("not set"), "{error}");
+    }
+
+    // ---- chela#378: transport-class errors are retryable ----
+
+    /// A body-decode failure (`error decoding response body`) is the error
+    /// that wiped a multi-turn session in the issue's reproduction. It must
+    /// classify as retryable so the mapping site marks the RuntimeError
+    /// transient and the interactive loop preserves the conversation.
+    ///
+    /// Built through a real reqwest::Error because the type has no public
+    /// constructor: a loopback socket that closes mid-body produces exactly
+    /// the body/decode kind the live incident did.
+    #[test]
+    fn body_decode_http_error_is_retryable() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // Accept, answer with headers + a Content-Length larger than the body
+        // we send, then close — the client's body read fails mid-decode.
+        let truncate = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\nshort");
+                let _ = stream.flush();
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let result = runtime.block_on(async {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/truncated"))
+                .send()
+                .await
+                .expect("send should succeed (headers arrived)");
+            response.text().await
+        });
+        drop(truncate);
+
+        let error: ApiError = result
+            .expect_err("body read must fail — connection closed mid-body")
+            .into();
+        assert!(matches!(error, ApiError::Http(_)), "got: {error:?}");
+        assert!(
+            error.is_retryable(),
+            "a body-decode failure is transport-class and must be retryable: {error}"
+        );
+    }
+
+    /// `RetriesExhausted` delegates to its last error, so exhausting retries
+    /// over body-decode faults stays retryable-transitive (plan risk table).
+    #[test]
+    fn retries_exhausted_over_body_decode_is_retryable() {
+        let inner = ApiError::InvalidSseFrame("truncated event payload");
+        let wrapped = ApiError::RetriesExhausted {
+            attempts: 3,
+            last_error: Box::new(inner),
+        };
+        assert!(wrapped.is_retryable());
+    }
+
+    /// chela#378: `InvalidSseFrame` is only constructed for wire-level frame
+    /// corruption (a truncated or mangled event) — parser decisions the code
+    /// understands (unsupported event type) are DROPPED at the parse site,
+    /// not raised as this variant. So the class is retryable.
+    #[test]
+    fn invalid_sse_frame_is_retryable() {
+        assert!(ApiError::InvalidSseFrame("truncated data payload").is_retryable());
+    }
+
+    /// Auth failures stay non-retryable — the anchor of the classification.
+    #[test]
+    fn auth_error_stays_non_retryable() {
+        assert!(!ApiError::Auth("expired token".to_string()).is_retryable());
+    }
+
+    /// Server-reported retryable statuses stay retryable (regression guard
+    /// for the match-arm reshuffle).
+    #[test]
+    fn server_reported_retryable_stays_retryable() {
+        let error = ApiError::Api {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: true,
+        };
+        assert!(error.is_retryable());
     }
 }

@@ -318,6 +318,22 @@ impl ApiClient for FallbackApiClient {
         Ok(())
     }
 
+    /// chela#378: roll back EVERY candidate, not just the one that failed.
+    /// The fallback loop may have attempted several clients before returning
+    /// the error, and tracking exactly which were attempted is an
+    /// accident-prone second model of `stream()`'s control flow. Rolling
+    /// back all is safe by construction: stateless clients no-op, and any
+    /// subprocess that streamed part of a failed turn is dirty and MUST be
+    /// dropped. Unlike [`Self::reset_conversation`], the sticky
+    /// group/model position survives — the conversation continues.
+    fn rollback_failed_turn(&mut self) {
+        for group in &mut self.groups {
+            for model in &mut group.models {
+                model.client.rollback_failed_turn();
+            }
+        }
+    }
+
     fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
         self.current_task_state = task_state;
     }
@@ -418,6 +434,15 @@ enum Class {
 fn classify(error: &RuntimeError) -> Class {
     if error.is_auth_failure() {
         return Class::NonRetryable;
+    }
+    // chela#378: the structured transient flag outranks string sniffing.
+    // Errors marked transient at the ApiError→RuntimeError mapping site are
+    // always transport-class (the endpoint failed mid-stream), and
+    // "error decoding response body" matches NO transport phrase below —
+    // without this check fallback would treat a retryable body-decode fault
+    // as terminal because the words are unrecognised.
+    if error.is_transient() {
+        return Class::Provider;
     }
     let lower = error.to_string().to_lowercase();
     if PROVIDER_STATUSES
@@ -523,6 +548,8 @@ mod tests {
         attempts: Arc<Mutex<usize>>,
         pings: Arc<Mutex<Vec<String>>>,
         resets: Arc<Mutex<usize>>,
+        /// chela#378: how many times rollback_failed_turn reached this client.
+        rollbacks: Arc<Mutex<usize>>,
         /// Recorded goals from `set_task_state_context` pushes (None → "<none>").
         task_goals: Arc<Mutex<Vec<String>>>,
         /// A pending update `take_task_state_update` hands out once.
@@ -537,6 +564,7 @@ mod tests {
                 attempts: Arc::new(Mutex::new(0)),
                 pings: Arc::new(Mutex::new(Vec::new())),
                 resets: Arc::new(Mutex::new(0)),
+                rollbacks: Arc::new(Mutex::new(0)),
                 task_goals: Arc::new(Mutex::new(Vec::new())),
                 pending_update: Arc::new(Mutex::new(None)),
             }
@@ -584,6 +612,10 @@ mod tests {
         fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
             *self.resets.lock().unwrap() += 1;
             Ok(())
+        }
+
+        fn rollback_failed_turn(&mut self) {
+            *self.rollbacks.lock().unwrap() += 1;
         }
 
         fn set_ping_context(&mut self, ping: PingContext) {
@@ -1272,5 +1304,72 @@ mod tests {
         assert_eq!(provider_name_for_model("glm-5.2"), "zai");
         assert_eq!(provider_name_for_model("chatgpt-codex/gpt-5.5"), "codex");
         assert_eq!(provider_name_for_model("gpt-5.5"), "openai");
+    }
+
+    // ---- chela#378: transient flag outranks string sniffing ----
+
+    /// Plan validation: a transient-flagged body-decode error classifies as
+    /// Provider — the string "error decoding response body" matches NO
+    /// transport phrase, so without the structural check fallback would
+    /// treat it as NonRetryable (terminal) despite the flag.
+    #[test]
+    fn transient_flag_classifies_as_provider() {
+        let error = RuntimeError::transient("http error: error decoding response body");
+        assert!(matches!(classify(&error), Class::Provider));
+        assert!(is_retryable_error(&error));
+    }
+
+    /// Legacy errors WITHOUT the flag keep their old classification — the
+    /// flag is additive, not a behaviour change for unflagged errors.
+    #[test]
+    fn unflagged_body_decode_phrase_stays_non_retryable() {
+        let error = RuntimeError::new("http error: error decoding response body");
+        assert!(!is_retryable_error(&error));
+    }
+
+    /// Auth still outranks transient (and auth() never sets the flag anyway).
+    #[test]
+    fn auth_outranks_transient_in_classify() {
+        let error = RuntimeError::auth("expired token");
+        assert!(matches!(classify(&error), Class::NonRetryable));
+    }
+
+    /// Plan test #5b: FallbackApiClient::rollback_failed_turn reaches EVERY
+    /// candidate — stateless no-ops are harmless, and any subprocess that
+    /// streamed part of the failed turn must be dropped.
+    #[test]
+    fn rollback_failed_turn_reaches_all_clients() {
+        let a = ScriptedClient::new("a", vec![Err(err("status: 429 slow down"))]);
+        let b = ScriptedClient::new(
+            "b",
+            vec![Err(err("anthropic api returned 502 Bad Gateway"))],
+        );
+        let c = ScriptedClient::new("c", vec![Err(err("connection refused"))]);
+        let clients = vec![a.clone(), b.clone(), c.clone()];
+        let mut fb = wrapper(
+            clients,
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+
+        // Drain the ring so every client is attempted and the call fails.
+        let result = fb.stream(ApiRequest {
+            system_prompt: Vec::new(),
+            messages: Vec::new(),
+        });
+        assert!(result.is_err(), "fixture: the ring must exhaust");
+
+        fb.rollback_failed_turn();
+        for (client, name) in [(a.clone(), "a"), (b.clone(), "b"), (c.clone(), "c")] {
+            assert_eq!(
+                *client.rollbacks.lock().unwrap(),
+                1,
+                "rollback must reach client {name}"
+            );
+        }
+        // And it must NOT have reset the sticky position semantics —
+        // reset_conversation is the conversation-ENDING call; rollback is not.
+        assert_eq!(*a.resets.lock().unwrap(), 0);
     }
 }

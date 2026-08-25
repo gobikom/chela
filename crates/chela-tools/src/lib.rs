@@ -2061,6 +2061,23 @@ impl AnthropicRuntimeClient {
     }
 }
 
+/// chela#378: the canonical ApiError → RuntimeError mapping, shared by all
+/// three direct-provider stream sites (Anthropic Messages, OpenAI Chat,
+/// ChatGPT/Codex Responses). Auth outranks retryable — a 401 never becomes
+/// transient; retryable (transport-class) failures map to
+/// [`RuntimeError::transient`] so the runtime rolls the turn back instead of
+/// resetting the conversation. Extracted from the three inline closures so
+/// the mapping invariant is unit-testable rather than copy-pasted.
+fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
+    if error.is_auth_failure() {
+        RuntimeError::auth(error.to_string())
+    } else if error.is_retryable() {
+        RuntimeError::transient(error.to_string())
+    } else {
+        RuntimeError::new(error.to_string())
+    }
+}
+
 impl ApiClient for AnthropicRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
@@ -2148,13 +2165,7 @@ impl ApiClient for AnthropicRuntimeClient {
         };
 
         self.runtime.block_on(async {
-            let to_runtime_error = |error: chela_providers::ApiError| {
-                if error.is_auth_failure() {
-                    RuntimeError::auth(error.to_string())
-                } else {
-                    RuntimeError::new(error.to_string())
-                }
-            };
+            let to_runtime_error = map_provider_error;
 
             let mut stream = self
                 .client
@@ -2213,6 +2224,21 @@ impl ApiClient for AnthropicRuntimeClient {
             bridge.invalidate_cache();
         }
         Ok(())
+    }
+
+    /// chela#378: drop the subprocess WITHOUT ending the conversation. The
+    /// child's context holds the failed turn's partial exchange; the local
+    /// session was rolled back, so the next turn respawns fresh and rebuilds
+    /// from the rolled-back messages. Same body as
+    /// [`Self::reset_conversation`] minus the `Ok(())` — but deliberately a
+    /// separate method: this one PRESERVES the conversation, and a future
+    /// edit to either must not silently change the other's meaning. The
+    /// bridge cache is invalidated because it is per-subprocess.
+    fn rollback_failed_turn(&mut self) {
+        self.session = None;
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.invalidate_cache();
+        }
     }
 
     /// chela#302 (review R1 finding 4): agent mode dispatches `ping_reply`
@@ -2610,13 +2636,7 @@ impl ApiClient for OpenAIRuntimeClient {
         let (events, provider_finished) = self
             .runtime
             .block_on(self.client.stream_chat(&chat_request))
-            .map_err(|e| {
-                if e.is_auth_failure() {
-                    RuntimeError::auth(e.to_string())
-                } else {
-                    RuntimeError::new(e.to_string())
-                }
-            })?;
+            .map_err(map_provider_error)?;
 
         if !provider_finished {
             eprintln!(
@@ -2714,13 +2734,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         let (events, provider_finished) = self
             .runtime
             .block_on(self.client.stream(&responses_request))
-            .map_err(|e| {
-                if e.is_auth_failure() {
-                    RuntimeError::auth(e.to_string())
-                } else {
-                    RuntimeError::new(e.to_string())
-                }
-            })?;
+            .map_err(map_provider_error)?;
 
         if !provider_finished {
             eprintln!(
@@ -4412,5 +4426,106 @@ mod tests {
             .expect_err("unknown skill");
         assert!(err.to_string().contains("unknown skill: nope"));
         assert!(err.to_string().contains("plan"), "built-ins listed: {err}");
+    }
+
+    // ---- chela#378: ApiError → RuntimeError mapping invariant ----
+
+    use crate::map_provider_error;
+
+    /// Plan test #15: for every retryable ApiError the mapped RuntimeError
+    /// MUST be transient — that flag is what run_turn's rollback guard and
+    /// the interactive loop's no-reset branch read. Auth outranks retryable.
+    #[test]
+    fn map_provider_error_marks_retryable_as_transient() {
+        use chela_providers::ApiError;
+
+        // Server-reported retryable status.
+        let retryable_api = ApiError::Api {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: true,
+        };
+        assert!(retryable_api.is_retryable());
+        assert!(map_provider_error(retryable_api).is_transient());
+
+        // Corrupt SSE frame (retryable class).
+        let sse = ApiError::InvalidSseFrame("truncated data payload");
+        assert!(map_provider_error(sse).is_transient());
+
+        // RetriesExhausted over a retryable cause stays transient (transitive).
+        let exhausted = ApiError::RetriesExhausted {
+            attempts: 3,
+            last_error: Box::new(ApiError::InvalidSseFrame("truncated data payload")),
+        };
+        assert!(map_provider_error(exhausted).is_transient());
+    }
+
+    /// Auth outranks retryable: a 401 must never come back transient —
+    /// retrying an expired credential burns the conversation-preserving path
+    /// on an error that can never heal by repetition.
+    #[test]
+    fn map_provider_error_auth_outranks_transient() {
+        use chela_providers::ApiError;
+        // 401 with the provider ALSO saying retryable — auth wins.
+        let auth_api = ApiError::Api {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: true,
+        };
+        assert!(auth_api.is_auth_failure());
+        let mapped = map_provider_error(auth_api);
+        assert!(!mapped.is_transient());
+        assert!(mapped.is_auth_failure());
+
+        let plain_auth = ApiError::Auth("expired token".to_string());
+        assert!(!map_provider_error(plain_auth).is_transient());
+    }
+
+    /// Deterministic non-retryable errors stay plain RuntimeError::new —
+    /// no flag, no rollback, caller resets as before (AC3 zero change).
+    #[test]
+    fn map_provider_error_non_retryable_stays_plain() {
+        use chela_providers::ApiError;
+        let bad_request = ApiError::Api {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: false,
+        };
+        let mapped = map_provider_error(bad_request);
+        assert!(!mapped.is_transient());
+        assert!(!mapped.is_auth_failure());
+    }
+
+    /// chela#378: the subprocess-capable client drops its session on
+    /// rollback (dirty child context) WITHOUT invalidating the conversation
+    /// — verified through the trait so the override itself is pinned.
+    #[test]
+    fn anthropic_client_rollback_failed_turn_is_separate_from_reset() {
+        // rollback_failed_turn and reset_conversation share a body today;
+        // the CONTRACT differs (preserve vs end conversation). This test
+        // exists so a future merge of the two methods into one with a flag
+        // has to consciously touch it.
+        // Both are callable through the trait on a client built without
+        // spawning a subprocess (session is already None) — a no-op here,
+        // the behavioral pin lives in the kernel/fallback tests.
+        use chela_kernel::ApiClient as _;
+        use std::collections::BTreeSet;
+        let client = crate::AnthropicRuntimeClient::with_auth(
+            chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+                "test-token",
+            )),
+            "claude-sonnet-4-5",
+            crate::LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("client builds with a bearer token");
+        let mut boxed: Box<dyn chela_kernel::ApiClient> = Box::new(client);
+        boxed.rollback_failed_turn(); // must not panic, must not end the world
     }
 }

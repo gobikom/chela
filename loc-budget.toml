@@ -54,7 +54,14 @@ chela-tools = 6270
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
 # to make visible and reviewable, not to prevent.
-chela-providers = 6600
+# 6600 -> 6720 (chela#378): transient-error classification — is_body()/is_decode()
+# join is_retryable's transport arm (reqwest maps the production string "error
+# decoding response body" to Kind::Decode, verified by a truncating-loopback test)
+# + InvalidSseFrame retryable + fallback classify()'s structural is_transient()
+# check before string sniffing + FallbackApiClient::rollback_failed_turn (~47 prod
+# LOC, mostly contract comments). A transient error now preserves the conversation
+# instead of resetting it — the exact failure the issue reports.
+chela-providers = 6720
 chela-context = 3500
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -110,7 +117,14 @@ chela-rpc = 1500
 # turn, unknown slash command, plain prompt). Without it a panicking turn
 # truncates the stream with no TaskEnd/ProcessEnd — the exact silent-failure
 # gap the issue reports.
-chela = 2700
+# 2610 -> 2700 (chela#282) ... continued above.
+# 2700 -> 2760 (chela#378): run_interactive transient-error branch — checked
+# BEFORE Event::TaskEnd: render the turn_error code with the context-preserved
+# hint, skip TaskEnd/reset_session/runtime.reset/delegation-callback/tasks_completed,
+# continue the loop with the session intact (~33 prod LOC incl. comments). The
+# kernel's rollback (snapshot + restore) does the heavy lifting; this is the
+# loop-side decision only.
+chela = 2760
 
 # 25000 -> 25100 (chela#347 review rounds R1-R5): the multi-agent review
 # campaign's mandated hardening — delegation lifecycle + at-most-once
@@ -124,8 +138,13 @@ chela = 2700
 # path (~22 prod LOC: 2 eprintln! diagnostics + restructured credit_callback_ac).
 # 25200 -> 25220 (chela#352): CallbackWriteOutcome enum + gated tmux inject
 # (~16 prod LOC across chela-kernel callback.rs + chela main.rs).
+# 25320 -> 25600 (chela#378): transient errors preserve the conversation —
+# providers +120, chela +60, kernel +121 (RuntimeError transient flag +
+# TurnSnapshot rollback + ApiClient::rollback_failed_turn trait/forwarding) and
+# tools +12 (map_provider_error extraction + subprocess override). Aggregate of
+# the four per-crate bumps this same change records above.
 [total]
-max = 25320 # 25220 -> 25320 (chela#282): chela-crate bump carries the total (2610->2700 plus #363's kernel growth)
+max = 25600
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -196,7 +215,7 @@ chela-context = 1628
 # suppress/restore helpers for test isolation.
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
-chela-kernel = 5433
+chela-kernel = 5628 # chela#378 tests +195 (transient-classification/rollback suites)
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -211,7 +230,7 @@ chela-policy = 611
 # tests — context reaches active and same-turn-fallback candidates, update
 # flows back exactly once, None preserved, reset drops stored state, plus the
 # ScriptedClient recording hooks those tests assert against.
-chela-providers = 5258
+chela-providers = 5406 # chela#378 tests +148 (transient-classification/rollback suites)
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
@@ -249,7 +268,7 @@ chela-rpc = 614
 # 4538 -> 4766 (chela#346): callback_credit_tests module — matching ping_reply
 # credits the callback AC, unrelated ping does not, errored reply does not,
 # no-delegation no credit (4 tests + bridge_for/trusted-root fixtures).
-chela-tools = 4766
+chela-tools = 4857 # chela#378 tests +91 (transient-classification/rollback suites)
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -291,4 +310,4 @@ chela-transport = 1176
 # with a silenced panic hook, and a passthrough test proving the wrapper adds
 # no events on the non-panic path. (1434, not the 1447 first noted in the PR
 # description — measured after cargo fmt reflowed the new test code.)
-chela = 1434
+chela = 1450 # chela#378 tests +16 (transient-classification/rollback suites)

@@ -103,6 +103,21 @@ pub trait ApiClient {
 
     /// Turn-boundary clear, mirroring [`ToolExecutor::clear_ping_context`].
     fn clear_ping_context(&mut self) {}
+
+    /// chela#378: drop any server-side state a FAILED turn left behind,
+    /// WITHOUT ending the conversation. Called from the runtime's
+    /// transient-error rollback path — the wire failed mid-turn, the local
+    /// session was rolled back to its pre-turn snapshot, and a STATEFUL
+    /// client (a subprocess whose child holds the partial turn in its own
+    /// context) must discard that child so the next turn rebuilds from the
+    /// rolled-back local messages.
+    ///
+    /// Default no-op: stateless clients (Anthropic/OpenAI/Codex direct HTTP)
+    /// send the full message array per request and hold nothing server-side,
+    /// so there is nothing to roll back. This is deliberately NOT
+    /// [`Self::reset_conversation`] — that one ends the conversation; this
+    /// one preserves it.
+    fn rollback_failed_turn(&mut self) {}
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -132,6 +147,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn clear_ping_context(&mut self) {
         (**self).clear_ping_context();
+    }
+
+    fn rollback_failed_turn(&mut self) {
+        (**self).rollback_failed_turn();
     }
 }
 
@@ -311,6 +330,14 @@ pub struct RuntimeError {
     /// Review R1: `kind()` previously sniffed `message` substrings, so any
     /// rewording silently reclassified the auto-callback's BLOCKED detail.
     known_kind: Option<&'static str>,
+    /// chela#378: set when the underlying provider error was transient
+    /// (transport failure, body-decode error, corrupt SSE frame). A transient
+    /// error means the WIRE failed, not the conversation — `run_turn` rolls
+    /// back its per-turn mutations and the interactive loop keeps the session
+    /// instead of resetting it. Set at the `ApiError → RuntimeError` mapping
+    /// sites from `ApiError::is_retryable()`, so there is exactly one source
+    /// of truth for the classification.
+    transient: bool,
 }
 
 impl RuntimeError {
@@ -321,6 +348,7 @@ impl RuntimeError {
             policy_id: None,
             auth_failure: false,
             known_kind: None,
+            transient: false,
         }
     }
 
@@ -334,6 +362,7 @@ impl RuntimeError {
             policy_id: None,
             auth_failure: false,
             known_kind: Some(kind),
+            transient: false,
         }
     }
 
@@ -345,6 +374,25 @@ impl RuntimeError {
             policy_id: None,
             auth_failure: true,
             known_kind: None,
+            transient: false,
+        }
+    }
+
+    /// chela#378: a TRANSIENT error — the transport failed mid-turn (network
+    /// hiccup, body-decode fault, corrupt SSE frame), the conversation is
+    /// still valid. Constructed only at the `ApiError → RuntimeError` mapping
+    /// sites, from [`chela_providers::ApiError::is_retryable`]; `auth()`
+    /// outranks it because a 401 never becomes retryable by repetition.
+    /// Callers use [`Self::is_transient`] to decide between rolling the turn
+    /// back (keeping the session) and resetting.
+    #[must_use]
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: None,
+            transient: true,
         }
     }
 
@@ -363,6 +411,7 @@ impl RuntimeError {
             policy_id: Some(policy_id.to_string()),
             auth_failure: false,
             known_kind: None,
+            transient: false,
         }
     }
 
@@ -376,6 +425,13 @@ impl RuntimeError {
     #[must_use]
     pub fn is_auth_failure(&self) -> bool {
         self.auth_failure
+    }
+
+    /// chela#378: whether the underlying failure was transient — the wire
+    /// failed, the conversation did not. See [`Self::transient`].
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        self.transient
     }
 
     /// A short machine-readable classification (chela#347 AC3): used by the
@@ -634,6 +690,25 @@ pub struct ConversationRuntime<C, T> {
     /// satisfies the delegation's callback AC — an unrelated mid-task ping
     /// answered politely must not silence the delegation's safety net.
     current_ping: Option<PingContext>,
+}
+
+/// chela#378: the pre-turn snapshot a transient-error rollback restores.
+///
+/// `run_turn` dirties more than `session.messages` before the provider call
+/// can fail: the turn counter, the ping context, and (for a delegation input)
+/// `task_state`/`delegation_info` are all mutated up front. Truncating
+/// messages alone would leave an orphan armed delegation and a turn counter
+/// that has counted a turn that no longer exists. Deliberately NOT
+/// snapshotted: the observer (append-only telemetry — a phantom turn-start
+/// event is harmless) and the usage tracker (the tokens were spent on the
+/// wire even though the response was corrupt; rolling them back would
+/// undercount and risk real context exhaustion later).
+struct TurnSnapshot {
+    message_count: usize,
+    turn_number: u32,
+    current_ping: Option<PingContext>,
+    task_state: Option<TaskState>,
+    delegation_info: Option<DelegationInfo>,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -1113,7 +1188,63 @@ where
         result
     }
 
+    /// chela#378: one turn, with a transient-error rollback guard.
+    ///
+    /// A transient failure means the WIRE failed, not the conversation: this
+    /// wrapper snapshots every per-turn mutation before the body runs and
+    /// restores them all when the body returns a transient error, then hands
+    /// the error to the caller — who keeps the session instead of resetting
+    /// it. Non-transient errors (auth, policy, iteration ceiling) skip the
+    /// rollback: the caller's existing reset path is correct for them, and
+    /// rolling back would only hide what reset is about to clear anyway.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        let snapshot = TurnSnapshot {
+            message_count: self.session.messages.len(),
+            turn_number: self.turn_number,
+            current_ping: self.current_ping.clone(),
+            task_state: self.task_state.clone(),
+            delegation_info: self.delegation_info.clone(),
+        };
+        match self.run_turn_inner(user_input) {
+            Ok(summary) => Ok(summary),
+            Err(error) if error.is_transient() => {
+                // Roll back EVERY per-turn mutation to the pre-turn snapshot.
+                self.session.messages.truncate(snapshot.message_count);
+                self.turn_number = snapshot.turn_number;
+                // The annotation thread-local follows the counter it mirrors
+                // (review R1 suggestion): without this the cell keeps the
+                // failed turn's number until the next turn overwrites it.
+                CURRENT_TURN.with(|cell| cell.set(snapshot.turn_number));
+                self.current_ping = snapshot.current_ping;
+                self.task_state = snapshot.task_state;
+                self.delegation_info = snapshot.delegation_info;
+                // The session's task_state mirror must follow the runtime
+                // field, or save/compaction would see a task the rollback
+                // just undid.
+                self.sync_task_state_to_session();
+                // Ping context is turn-scoped on both executors — clear what
+                // this turn's prefix set.
+                self.tool_executor.clear_ping_context();
+                self.api_client.clear_ping_context();
+                // Restore the delegation context to its pre-turn value so a
+                // bridge cannot credit a later task's ping_reply against the
+                // rolled-back delegation.
+                self.api_client
+                    .set_delegation_context(self.delegation_info.clone());
+                // Provider-side dirty state: a stateful client (subprocess)
+                // holds the partial failed turn; drop it. Stateless clients
+                // no-op.
+                self.api_client.rollback_failed_turn();
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn run_turn_inner(
+        &mut self,
+        user_input: impl Into<String>,
+    ) -> Result<TurnSummary, RuntimeError> {
         self.turn_number += 1;
         // chela#347 (AC4): publish the turn counter for the annotation path —
         // the dispatch loop's closure cannot borrow self while mutating it.
@@ -5702,6 +5833,222 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             // Same-crate test access: the field is private but we are in the
             // crate's own test module.
             runtime.task_state_for_tests()
+        }
+    }
+
+    // ---- chela#378: transient errors preserve the conversation ----
+
+    mod transient_378 {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        /// Local copy of the ping-delegation fixture shape used by the
+        /// chela#347 tests — that constant lives in a sibling nested mod.
+        const PING_PROMPT_378: &str = concat!(
+            "[Ping from psak | reply:~/.task-state/ping-reply/psak/378-delegate]\n",
+            "IMPLEMENT TASK: verify transient rollback.\n"
+        );
+
+        fn ok_text(text: &str) -> StreamOutcome {
+            finished(vec![
+                AssistantEvent::TextDelta(text.to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+
+        /// Scripted API: succeeds N times, then fails once with the given
+        /// error, then succeeds again. Records every request's message count
+        /// so context preservation is assertable, and counts
+        /// rollback_failed_turn calls.
+        struct FlakyClient {
+            fail_on: usize,
+            call: usize,
+            error: RuntimeError,
+            seen_message_counts: Arc<Mutex<Vec<usize>>>,
+            rollbacks: Arc<Mutex<usize>>,
+        }
+
+        impl ApiClient for FlakyClient {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.call += 1;
+                self.seen_message_counts
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.len());
+                if self.call == self.fail_on {
+                    // Preserve the transient flag — the whole point of the
+                    // fixture. RuntimeError is not Clone, so rebuild through
+                    // the same constructor the stored error used.
+                    if self.error.is_transient() {
+                        Err(RuntimeError::transient(self.error.to_string()))
+                    } else {
+                        Err(RuntimeError::new(self.error.to_string()))
+                    }
+                } else {
+                    Ok(ok_text("ok"))
+                }
+            }
+
+            fn rollback_failed_turn(&mut self) {
+                *self.rollbacks.lock().unwrap() += 1;
+            }
+        }
+
+        fn runtime_with(
+            client: FlakyClient,
+        ) -> ConversationRuntime<FlakyClient, StaticToolExecutor> {
+            ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test prompt".to_string()],
+            )
+        }
+
+        /// Plan test #7/#8: 3 successful turns, transient failure on turn 4,
+        /// turn 5 succeeds with turns 1-3 still in context.
+        #[test]
+        fn transient_error_rolls_back_messages_and_preserves_context() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rollbacks = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 4,
+                call: 0,
+                // The exact production error from the issue (via the mapping
+                // site it arrives flagged transient; here the flag is what
+                // run_turn's guard reads, so construct it the same way).
+                error: RuntimeError::transient("http error: error decoding response body"),
+                seen_message_counts: seen.clone(),
+                rollbacks: rollbacks.clone(),
+            };
+            let mut runtime = runtime_with(client);
+
+            for i in 1..=3 {
+                runtime
+                    .run_turn(format!("turn {i}"))
+                    .unwrap_or_else(|e| panic!("turn {i} should succeed: {e}"));
+            }
+            let after_three = runtime.session().messages.len();
+            assert!(after_three >= 6, "3 turns × (user+assistant) = 6 messages");
+
+            let err = runtime
+                .run_turn("turn 4 (will fail)")
+                .expect_err("turn 4 must fail");
+            assert!(err.is_transient(), "error must be flagged transient");
+
+            // AC4: partial turn-4 messages rolled back to the pre-turn count.
+            assert_eq!(
+                runtime.session().messages.len(),
+                after_three,
+                "transient error must roll back the failed turn's partial messages"
+            );
+            // Turn counter rolled back too.
+            // (turn_number is private; observable via summary of next turn:
+            // a rolled-back counter means turn 5 is counted as the 4th turn
+            // attempt, verified indirectly by the session state below.)
+
+            // AC2: turn 5 continues with turns 1-3 context intact.
+            runtime
+                .run_turn("turn 5 (retry)")
+                .expect("turn 5 must succeed after transient failure");
+
+            let counts = seen.lock().unwrap().clone();
+            // Turn 5's request must carry MORE than turn 1's did — prior
+            // turns' messages are still in context (AC2), and the failed
+            // turn-4 exchange must NOT be there (rolled back), so exactly
+            // the messages of turns 1-3 plus turn 5's user message.
+            let turn5_request_len = counts[4];
+            assert_eq!(
+                turn5_request_len,
+                after_three + 1,
+                "turn 5 request must contain turns 1-3 plus its own user message \
+                 (got {turn5_request_len}, expected {})",
+                after_three + 1
+            );
+            assert_eq!(*rollbacks.lock().unwrap(), 1);
+        }
+
+        /// Plan test #9: non-transient errors keep the old behaviour — no
+        /// rollback, caller resets.
+        #[test]
+        fn non_transient_error_does_not_roll_back() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rollbacks = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 2,
+                call: 0,
+                error: RuntimeError::new("permanent failure"),
+                seen_message_counts: seen,
+                rollbacks,
+            };
+            let mut runtime = runtime_with(client);
+            runtime.run_turn("turn 1").expect("turn 1 ok");
+            let before = runtime.session().messages.len();
+
+            let err = runtime.run_turn("turn 2").expect_err("turn 2 fails");
+            assert!(!err.is_transient());
+            // No rollback: the failed turn's user message stays (caller will
+            // reset the whole session — old behaviour, zero change).
+            assert!(
+                runtime.session().messages.len() > before,
+                "non-transient failure keeps its partial messages; reset is the caller's job"
+            );
+        }
+
+        /// Plan test #10: delegation/ping state restored to PRE-TURN values,
+        /// asserted against the snapshot (not hard-coded None).
+        #[test]
+        fn transient_rollback_restores_delegation_and_ping_state() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rollbacks = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 2,
+                call: 0,
+                error: RuntimeError::transient("http error: connection reset"),
+                seen_message_counts: seen,
+                rollbacks,
+            };
+            let mut runtime = runtime_with(client);
+
+            // Turn 1 arms a delegation via the [Ping from ...] prefix — both
+            // task_state and delegation_info become Some(..).
+            runtime
+                .run_turn(PING_PROMPT_378)
+                .expect("turn 1 arms the delegation");
+            let pre_turn_task_state = runtime.task_state().cloned();
+            let pre_turn_delegation = runtime.delegation_info().cloned();
+            assert!(
+                pre_turn_task_state.is_some() && pre_turn_delegation.is_some(),
+                "fixture: turn 1 must arm task_state + delegation_info"
+            );
+
+            // Turn 2 fails transiently mid-turn.
+            let err = runtime
+                .run_turn("continue the work")
+                .expect_err("turn 2 must fail transiently");
+            assert!(err.is_transient());
+
+            // Rollback restores PRE-TURN values (Some, not hard-coded None).
+            assert_eq!(
+                runtime.task_state().cloned(),
+                pre_turn_task_state,
+                "task_state must be restored to the pre-turn snapshot"
+            );
+            assert_eq!(
+                runtime.delegation_info().cloned(),
+                pre_turn_delegation,
+                "delegation_info must be restored to the pre-turn snapshot — \
+                 an orphan armed delegation would misfire at a later boundary"
+            );
+        }
+
+        /// RuntimeError flag semantics (plan validation 1-3).
+        #[test]
+        fn runtime_error_transient_flag_semantics() {
+            assert!(RuntimeError::transient("network blip").is_transient());
+            assert!(!RuntimeError::new("something else").is_transient());
+            assert!(!RuntimeError::auth("expired token").is_transient());
         }
     }
 }

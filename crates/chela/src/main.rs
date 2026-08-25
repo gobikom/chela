@@ -1966,6 +1966,62 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             Err(error) => {
                 let (code, error_code) = exit_outcome_for_turn_error(&error);
+                // chela#378: a TRANSIENT error is not a task boundary. The
+                // wire failed mid-turn; run_turn already rolled its partial
+                // messages back, and the conversation — turns 1..N-1 — is
+                // still valid. Show the error, keep the session, let the user
+                // retry with full context. Checked BEFORE the TaskEnd pair:
+                // no TaskEnd, no session summary, no reset, no delegation
+                // callback (the task is still live), and not counted as a
+                // completed task.
+                if error.is_transient() {
+                    // NOT fail_aware: that helper's Error event carries
+                    // `fatal: true`, which was accurate when every turn error
+                    // ended the session — a transient one continues it, and a
+                    // stream-json consumer reading `fatal: true` would treat
+                    // a recoverable blip as process-terminal. Non-fatal Error
+                    // events already have precedent (mcp_init_failed,
+                    // policy_waived). The TurnEnd keeps the lifecycle pair
+                    // closed (chela#280) with the same stop_reason every
+                    // turn error uses.
+                    if output_format == OutputFormat::Text {
+                        if let Some(renderer) = text_renderer.as_ref() {
+                            lock_renderer(renderer).render_error(
+                                "turn_error",
+                                &format!(
+                                    "{error} (retryable — your context is preserved; \
+                                     re-send your message to try again)"
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    emitter.emit_lossy(&Event::Error {
+                        code: "turn_error".to_string(),
+                        fatal: false,
+                        message: format!(
+                            "{error} (retryable — your context is preserved; \
+                             re-send your message to try again)"
+                        ),
+                    });
+                    emitter.emit_lossy(&Event::TurnEnd {
+                        stop_reason: "error".to_string(),
+                        cost_usd: None,
+                        context_exhausted: false,
+                    });
+                    // Delivery failure is infrastructure-fatal on this path
+                    // too — a broken pipe does not heal because the turn was
+                    // retriable.
+                    let text_failed = text_renderer
+                        .as_ref()
+                        .is_some_and(|r| lock_renderer(r).delivery_failed());
+                    if emitter.delivery_failed() || text_failed {
+                        final_code = ExitCode::Internal;
+                        render_end(&text_renderer);
+                        break;
+                    }
+                    continue;
+                }
                 let outcome = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
@@ -3825,5 +3881,22 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// chela#378: a transient error must map to the SAME exit classification
+    /// as before (TaskFailed/turn_failed) — the transient branch in
+    /// run_interactive reads `error.is_transient()` directly, not this
+    /// mapping — but the interactive loop renders it as `turn_error` with no
+    /// TaskEnd, no reset. This test pins the exit-mapping invariance so the
+    /// new branch cannot silently change exit codes.
+    #[test]
+    fn exit_outcome_maps_transient_error_to_task_failed_unchanged() {
+        let error = RuntimeError::transient("http error: error decoding response body");
+        // The transient flag is read by run_interactive's no-reset branch,
+        // NOT by this mapper — verify the mapper stays behaviour-neutral.
+        assert!(error.is_transient());
+        let (code, error_code) = exit_outcome_for_turn_error(&error);
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(error_code, "turn_failed");
     }
 }
