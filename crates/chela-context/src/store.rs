@@ -13,6 +13,22 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::json::JsonValue;
 use crate::session::{ConversationMessage, Session, SessionError};
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedTaskRecord {
+    pub task_number: u32,
+    pub started_at_unix_secs: u64,
+    pub ended_at_unix_secs: u64,
+    pub start_turn: u32,
+    pub end_turn: u32,
+    pub start_cost_usd: f64,
+    pub end_cost_usd: f64,
+    pub turns: u32,
+    pub cost_usd: f64,
+    pub outcome: String,
+    pub task_state_json: Option<String>,
+    pub delegation_json: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Io(std::io::Error),
@@ -188,6 +204,44 @@ impl SessionStore {
         sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
         tx.execute(
             "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        self.degraded = false;
+        Ok(())
+    }
+
+    pub fn archive_and_save(
+        &mut self,
+        task: &ArchivedTaskRecord,
+        session: &Session,
+        turn: u32,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
+        tx.execute(
+            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                self.session_id,
+                task.task_number,
+                task.started_at_unix_secs,
+                task.ended_at_unix_secs,
+                task.start_turn,
+                task.end_turn,
+                task.start_cost_usd,
+                task.end_cost_usd,
+                task.turns,
+                task.cost_usd,
+                task.outcome,
+                task.task_state_json,
+                task.delegation_json,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), task_count=(SELECT COUNT(*) FROM tasks WHERE session_id=?1 AND ended_at IS NOT NULL) WHERE id=?1 AND owner_token=?2",
             params![self.session_id, self.owner_token],
         )?;
         if tx.changes() != 1 {
@@ -491,6 +545,54 @@ mod tests {
         let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
         assert!(SessionStore::resume_latest(&path, cwd).unwrap().is_none());
         drop(store);
+    }
+
+    #[test]
+    fn archive_and_save_persists_task_and_cleared_session_atomically() {
+        let path = temp_db("archive-save");
+        let cwd = "/tmp/chela-store-archive-save";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("context survives task done"));
+        session.task_state = None;
+        let task = ArchivedTaskRecord {
+            task_number: 1,
+            started_at_unix_secs: 1_700_000_000,
+            ended_at_unix_secs: 1_700_000_060,
+            start_turn: 0,
+            end_turn: 2,
+            start_cost_usd: 0.0,
+            end_cost_usd: 0.25,
+            turns: 2,
+            cost_usd: 0.25,
+            outcome: "done".to_string(),
+            task_state_json: Some(r#"{"goal":"g"}"#.to_string()),
+            delegation_json: Some(r#"{"caller":"psak"}"#.to_string()),
+        };
+
+        store.archive_and_save(&task, &session, 2).unwrap();
+
+        let state = store.load_runtime_state().unwrap();
+        assert_eq!(state.completed_tasks, vec!["task 1: done"]);
+        assert_eq!(state.next_task_number, 2);
+        assert_eq!(state.turn_number, 2);
+        assert_eq!(
+            state.session.messages[0].plain_text(),
+            "context survives task done"
+        );
+        assert!(state.session.task_state.is_none());
+        let (turns, cost, task_state_json, delegation_json): (u32, f64, String, String) = store
+            .db
+            .query_row(
+                "SELECT turns, cost_usd, task_state_json, delegation_json FROM tasks WHERE session_id=?1 AND task_number=1",
+                params![store.session_id()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(turns, 2);
+        assert_eq!(cost, 0.25);
+        assert!(task_state_json.contains("goal"));
+        assert!(delegation_json.contains("psak"));
     }
 
     #[test]

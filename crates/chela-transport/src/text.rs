@@ -368,6 +368,23 @@ impl TextRenderer {
     /// skill/MCP counts, and — critically — the `delivery_failed` flag, which is
     /// infrastructure-fatal regardless of task boundary (a broken stdout pipe does not
     /// heal on a task boundary).
+    pub fn render_task_separator(
+        &mut self,
+        task_number: u32,
+        turns: u32,
+        cost_usd: f64,
+        outcome: &str,
+    ) {
+        let cost = if cost_usd > 0.0 {
+            format!("${cost_usd:.2}")
+        } else {
+            "$0.00".to_string()
+        };
+        self.write_line(&format!(
+            "── Task {task_number} complete ── {turns} turns · {cost} · {outcome} ──"
+        ));
+    }
+
     pub fn reset_session(&mut self) {
         self.stop_spinner();
         self.turn = 0;

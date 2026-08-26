@@ -37,8 +37,8 @@ pub use conversation::{
     apply_task_tool_call, done_reported_success, evaluate_policy, is_task_state_tool,
     parse_ping_prefix, ApiClient, ApiRequest, AssistantEvent, BridgeCallResult, BridgeTool,
     BridgeToolHandler, ConversationRuntime, NoopObserver, PingContext, RuntimeError,
-    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor,
-    TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
+    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskOutcome, ToolError,
+    ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{

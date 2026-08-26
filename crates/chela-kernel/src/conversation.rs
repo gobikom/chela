@@ -8,10 +8,12 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chela_context::{
-    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, DelegationInfo, Session,
-    SessionStore, TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
+    AcStatus, AcceptanceCriterion, ArchivedTaskRecord, ContentBlock, ConversationMessage,
+    DelegationInfo, Session, SessionStore, TaskPhase, TaskState, TokenBudget, TokenUsage,
+    UsageTracker,
 };
 
 use chela_policy::{
@@ -664,6 +666,50 @@ pub trait TurnObserver {
 pub struct NoopObserver;
 impl TurnObserver for NoopObserver {}
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskBookmark {
+    pub task_number: u32,
+    pub started_at: SystemTime,
+    pub start_turn: u32,
+    pub start_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedTask {
+    pub task_number: u32,
+    pub started_at: SystemTime,
+    pub ended_at: SystemTime,
+    pub start_turn: u32,
+    pub end_turn: u32,
+    pub turns: u32,
+    pub cost_usd: f64,
+    pub outcome: TaskOutcome,
+    pub task_state: Option<TaskState>,
+    pub delegation_info: Option<DelegationInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskOutcome {
+    Done,
+    Failed,
+    Exhausted,
+    AuthExpired,
+    PolicyDenied,
+}
+
+impl TaskOutcome {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Exhausted => "exhausted",
+            Self::AuthExpired => "auth_expired",
+            Self::PolicyDenied => "policy_denied",
+        }
+    }
+}
+
 pub struct ConversationRuntime<C, T> {
     session: Session,
     api_client: C,
@@ -693,7 +739,73 @@ pub struct ConversationRuntime<C, T> {
     /// satisfies the delegation's callback AC — an unrelated mid-task ping
     /// answered politely must not silence the delegation's safety net.
     current_ping: Option<PingContext>,
+    current_task_bookmark: Option<TaskBookmark>,
+    completed_task_offset: u32,
+    completed_tasks: Vec<CompletedTask>,
     session_store: Option<SessionStore>,
+}
+
+impl CompletedTask {
+    fn to_archived_record(&self, start_cost_usd: f64, end_cost_usd: f64) -> ArchivedTaskRecord {
+        ArchivedTaskRecord {
+            task_number: self.task_number,
+            started_at_unix_secs: unix_secs(self.started_at),
+            ended_at_unix_secs: unix_secs(self.ended_at),
+            start_turn: self.start_turn,
+            end_turn: self.end_turn,
+            start_cost_usd,
+            end_cost_usd,
+            turns: self.turns,
+            cost_usd: self.cost_usd,
+            outcome: self.outcome.as_str().to_string(),
+            task_state_json: self.task_state.as_ref().map(task_state_json),
+            delegation_json: self.delegation_info.as_ref().map(delegation_json),
+        }
+    }
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn task_state_json(state: &TaskState) -> String {
+    let acs = state
+        .acceptance_criteria
+        .iter()
+        .map(|ac| {
+            serde_json::json!({
+                "id": ac.id,
+                "description": ac.description,
+                "status": match ac.status {
+                    AcStatus::Pending => "pending",
+                    AcStatus::Passed => "passed",
+                    AcStatus::Failed => "failed",
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "goal": state.goal,
+        "plan": state.plan,
+        "acceptance_criteria": acs,
+        "phase": state.phase.as_str(),
+    })
+    .to_string()
+}
+
+fn delegation_json(delegation: &DelegationInfo) -> String {
+    serde_json::json!({
+        "caller": delegation.caller,
+        "caller_tmux": delegation.caller_tmux,
+        "reply_path": delegation.reply_path,
+        "task_id": delegation.task_id,
+        "issue": delegation.issue,
+        "repo": delegation.repo,
+        "ping_form": delegation.ping_form,
+    })
+    .to_string()
 }
 
 /// chela#378: the pre-turn snapshot a transient-error rollback restores.
@@ -754,6 +866,9 @@ where
             task_state,
             delegation_info: None,
             current_ping: None,
+            current_task_bookmark: None,
+            completed_task_offset: 0,
+            completed_tasks: Vec::new(),
             session_store: None,
         }
     }
@@ -767,6 +882,30 @@ where
     pub fn set_turn_number(&mut self, turn: u32) {
         self.turn_number = turn;
         CURRENT_TURN.with(|cell| cell.set(turn));
+    }
+
+    pub fn set_completed_task_count(&mut self, count: u32) {
+        self.completed_tasks.clear();
+        self.completed_task_offset = count;
+        self.current_task_bookmark = Some(TaskBookmark {
+            task_number: count.saturating_add(1),
+            started_at: SystemTime::now(),
+            start_turn: self.turn_number,
+            start_cost_usd: self.cumulative_cost_usd(),
+        });
+    }
+
+    #[must_use]
+    pub fn current_task_number(&self) -> u32 {
+        self.current_task_bookmark
+            .as_ref()
+            .map(|bookmark| bookmark.task_number)
+            .unwrap_or_else(|| self.completed_task_offset + self.completed_tasks.len() as u32 + 1)
+    }
+
+    #[must_use]
+    pub fn completed_tasks(&self) -> &[CompletedTask] {
+        &self.completed_tasks
     }
 
     /// Replace the policy engine wholesale.
@@ -1072,11 +1211,72 @@ where
         self.usage_tracker.should_compact()
     }
 
+    fn ensure_task_bookmark(&mut self) {
+        if self.current_task_bookmark.is_none() {
+            self.current_task_bookmark = Some(TaskBookmark {
+                task_number: self.completed_task_offset + self.completed_tasks.len() as u32 + 1,
+                started_at: SystemTime::now(),
+                start_turn: self.turn_number,
+                start_cost_usd: self.cumulative_cost_usd(),
+            });
+        }
+    }
+
+    fn cumulative_cost_usd(&self) -> f64 {
+        self.usage_tracker
+            .cumulative_usage()
+            .estimate_cost_usd()
+            .total_cost_usd()
+    }
+
+    pub fn archive_completed_task(&mut self, outcome: TaskOutcome) {
+        let bookmark = self
+            .current_task_bookmark
+            .take()
+            .unwrap_or_else(|| TaskBookmark {
+                task_number: self.completed_task_offset + self.completed_tasks.len() as u32 + 1,
+                started_at: SystemTime::now(),
+                start_turn: self.turn_number,
+                start_cost_usd: self.cumulative_cost_usd(),
+            });
+        let ended_at = SystemTime::now();
+        let end_cost = self.cumulative_cost_usd();
+        let completed = CompletedTask {
+            task_number: bookmark.task_number,
+            started_at: bookmark.started_at,
+            ended_at,
+            start_turn: bookmark.start_turn,
+            end_turn: self.turn_number,
+            turns: self.turn_number.saturating_sub(bookmark.start_turn),
+            cost_usd: (end_cost - bookmark.start_cost_usd).max(0.0),
+            outcome,
+            task_state: self.task_state.take(),
+            delegation_info: self.delegation_info.take(),
+        };
+        self.completed_tasks.push(completed.clone());
+
+        self.sync_task_state_to_session();
+        self.api_client.set_delegation_context(None);
+        self.api_client.set_task_state_context(None);
+        self.current_ping = None;
+        self.tool_executor.clear_ping_context();
+        self.api_client.clear_ping_context();
+
+        if let Some(store) = &mut self.session_store {
+            let record = completed.to_archived_record(bookmark.start_cost_usd, end_cost);
+            if let Err(error) = store.archive_and_save(&record, &self.session, self.turn_number) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: failed to persist task archive + session: {error} — session persistence degraded"
+                );
+                store.mark_degraded();
+            }
+        }
+    }
+
     /// Reset conversation state for a new task in a persistent (interactive) session.
     ///
-    /// Preserves the runtime infrastructure — the API client object itself (connections,
-    /// auth), the tool executor (MCP connections), the policy engine, the system prompt,
-    /// compaction config, and the observer — but clears the session, turn counter, usage
+    /// Preserves runtime infrastructure but clears session, turn counter, usage
     /// tracker, tool cache, and any server-side conversation state held by the API client.
     ///
     /// The context window is captured and re-applied so a model-specific window (e.g. 1M
@@ -1273,6 +1473,7 @@ where
         &mut self,
         user_input: impl Into<String>,
     ) -> Result<TurnSummary, RuntimeError> {
+        self.ensure_task_bookmark();
         self.turn_number += 1;
         // chela#347 (AC4): publish the turn counter for the annotation path —
         // the dispatch loop's closure cannot borrow self while mutating it.

@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use chela_context::{pricing_for_model, SessionStore};
 use chela_kernel::{
-    load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TurnEnd,
-    TurnObserver, TurnSummary,
+    load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TaskOutcome,
+    TurnEnd, TurnObserver, TurnSummary,
 };
 use chela_policy::{AllowAllPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyContext, PolicyEngine};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
@@ -1476,11 +1476,19 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     } else {
         open_fresh_session_store()
     };
+    let mut resumed_completed_count = 0_u32;
     let (initial_session, initial_turn) = if let Some(store) = &session_store {
         if resumed_session_store {
-            eprintln!("[chela] NOTE: task history not yet persisted (Layer 2)");
             match store.load_runtime_state() {
-                Ok(state) => (state.session, state.turn_number),
+                Ok(state) => {
+                    eprintln!(
+                        "[chela] NOTE: resumed {} completed task(s); next task #{}",
+                        state.completed_tasks.len(),
+                        state.next_task_number
+                    );
+                    resumed_completed_count = state.next_task_number.saturating_sub(1);
+                    (state.session, state.turn_number)
+                }
                 Err(error) => {
                     eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
                     session_store = open_fresh_session_store();
@@ -1504,6 +1512,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     .with_policy_context(policy_context)
     .with_max_iterations(config.loop_config().max_iterations);
     runtime.set_turn_number(initial_turn);
+    if resumed_completed_count > 0 {
+        runtime.set_completed_task_count(resumed_completed_count);
+    }
     if let Some(store) = session_store.take() {
         runtime = runtime.with_session_store(store);
     }
@@ -1776,7 +1787,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
 
     // Process-level lifecycle (chela#280): once per chela process.
     let process_start = std::time::Instant::now();
-    let mut tasks_sent: u32 = 0;
     let mut tasks_completed: u32 = 0;
     let mut total_cost_usd: f64 = 0.0;
     emitter.emit_lossy(&Event::ProcessStart {
@@ -1870,8 +1880,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
 
         // Task-level lifecycle (chela#280): one TaskStart/TaskEnd pair per user
         // prompt, nested inside the single ProcessStart/ProcessEnd pair.
-        tasks_sent += 1;
-        let task_number = tasks_sent;
+        let task_number = runtime.current_task_number();
         let task_start = std::time::Instant::now();
         let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt, log_prompts);
         emitter.emit_lossy(&Event::TaskStart {
@@ -2025,36 +2034,29 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     });
                     tasks_completed += 1;
                     total_cost_usd += cost.unwrap_or(0.0);
-                    // Task completed — render the
-                    // session summary, reset conversation state, and loop back for the
-                    // next task. The process stays alive.
-                    render_end(&text_renderer);
+                    // chela#347 (AC3): task boundary in interactive mode —
+                    // send any pending delegation callback BEFORE archive takes
+                    // task_state/delegation_info.
+                    let outcome_for_archive = task_outcome_for(summary.ended);
+                    send_pending_delegation_callback(&mut runtime, &Ok(summary));
+                    runtime.archive_completed_task(outcome_for_archive);
                     if let Some(ref renderer) = text_renderer {
-                        lock_renderer(renderer).reset_session();
+                        let completed = runtime
+                            .completed_tasks()
+                            .last()
+                            .expect("just archived task");
+                        lock_renderer(renderer).render_task_separator(
+                            completed.task_number,
+                            completed.turns,
+                            completed.cost_usd,
+                            completed.outcome.as_str(),
+                        );
                     }
-                    // Re-check delivery after render_end/reset_session — a write
-                    // failure during session summary is otherwise invisible until
-                    // the next turn's checkpoint.
                     let text_failed = text_renderer
                         .as_ref()
                         .is_some_and(|r| lock_renderer(r).delivery_failed());
                     if emitter.delivery_failed() || text_failed {
                         final_code = ExitCode::Internal;
-                        break;
-                    }
-                    // chela#347 (AC3): task boundary in interactive mode —
-                    // send any pending delegation callback BEFORE reset()
-                    // clears task_state (review R1: previously lost here).
-                    send_pending_delegation_callback(&mut runtime, &Ok(summary));
-                    if let Err(e) = runtime.reset() {
-                        final_code = fail_aware(
-                            &emitter,
-                            text_renderer.as_ref(),
-                            output_format,
-                            ExitCode::Internal,
-                            "runtime_reset_failed",
-                            &e.to_string(),
-                        );
                         break;
                     }
                 }
@@ -2145,47 +2147,41 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     render_end(&text_renderer);
                     break;
                 }
-                // Auth failure is unrecoverable — exit.
-                if code == ExitCode::ProviderAuth {
-                    tasks_completed += 1;
-                    final_code = outcome;
-                    render_end(&text_renderer);
-                    break;
-                }
-                // Terminal policy denial — caller must terminate (chela-policy
-                // DenyTerminal invariant, design §7).
-                if code == ExitCode::PolicyBlock {
-                    tasks_completed += 1;
-                    final_code = outcome;
-                    render_end(&text_renderer);
-                    break;
-                }
-                // Other errors (task failure): the task completed with an error.
+                // Map error to task outcome for archival.
+                let error_outcome = match code {
+                    ExitCode::ProviderAuth => TaskOutcome::AuthExpired,
+                    ExitCode::PolicyBlock => TaskOutcome::PolicyDenied,
+                    _ => TaskOutcome::Failed,
+                };
                 tasks_completed += 1;
-                // Other errors (task failure): reset and continue.
-                render_end(&text_renderer);
+                // chela#382 L2: archive the failed task (callback before archive
+                // takes task_state/delegation_info — same ordering as success path).
+                send_pending_delegation_callback(&mut runtime, &Err(error));
+                runtime.archive_completed_task(error_outcome);
                 if let Some(ref renderer) = text_renderer {
-                    lock_renderer(renderer).reset_session();
+                    let completed = runtime
+                        .completed_tasks()
+                        .last()
+                        .expect("just archived task");
+                    lock_renderer(renderer).render_task_separator(
+                        completed.task_number,
+                        completed.turns,
+                        completed.cost_usd,
+                        completed.outcome.as_str(),
+                    );
                 }
-                // Re-check delivery after render_end/reset_session.
+                // Auth/policy: exit after archive (conversation persisted, resumable).
+                if code == ExitCode::ProviderAuth || code == ExitCode::PolicyBlock {
+                    final_code = outcome;
+                    render_end(&text_renderer);
+                    break;
+                }
+                // Other errors: continue with conversation preserved.
                 let text_failed = text_renderer
                     .as_ref()
                     .is_some_and(|r| lock_renderer(r).delivery_failed());
                 if emitter.delivery_failed() || text_failed {
                     final_code = ExitCode::Internal;
-                    break;
-                }
-                // chela#347 (AC3): error task boundary — callback before reset.
-                send_pending_delegation_callback(&mut runtime, &Err(error));
-                if let Err(e) = runtime.reset() {
-                    final_code = fail_aware(
-                        &emitter,
-                        text_renderer.as_ref(),
-                        output_format,
-                        ExitCode::Internal,
-                        "runtime_reset_failed",
-                        &e.to_string(),
-                    );
                     break;
                 }
             }
@@ -2331,6 +2327,15 @@ fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
         TurnEnd::Done | TurnEnd::AssistantStopped => ExitCode::Clean,
         TurnEnd::ContextExhausted => ExitCode::ContextExhausted,
         TurnEnd::DoneFailed => ExitCode::TaskFailed,
+    }
+}
+
+fn task_outcome_for(ended: TurnEnd) -> TaskOutcome {
+    match ended {
+        TurnEnd::Done => TaskOutcome::Done,
+        TurnEnd::DoneFailed => TaskOutcome::Failed,
+        TurnEnd::AssistantStopped => TaskOutcome::Done,
+        TurnEnd::ContextExhausted => TaskOutcome::Exhausted,
     }
 }
 

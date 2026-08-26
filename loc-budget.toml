@@ -134,6 +134,10 @@ chela-rpc = 1500
 # and resumed turn/session wiring. SQLite implementation lives in chela-context.
 chela = 2860
 
+# 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
+# task metadata while preserving the conversation (kernel + context store +
+# renderer + CLI loop). Aggregate-only bump; per-crate budgets still hold.
+#
 # 25000 -> 25100 (chela#347 review rounds R1-R5): the multi-agent review
 # campaign's mandated hardening — delegation lifecycle + at-most-once
 # callback accounting (kernel+binary), write_reply_file defense-in-depth
@@ -158,7 +162,7 @@ chela = 2860
 # 26100 -> 26200 (chela#382 L1 review fixes): UmaskGuard struct (+18),
 # OwnershipLost variant (+4), heartbeat backoff refactor (+20 net).
 [total]
-max = 26200
+max = 26450
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -179,7 +183,8 @@ max = 26200
 # field extraction, strictness) + shared extract_prefix_field helper tests.
 # 1628 -> 1670 (chela#382 L1): SessionStore SQLite/FTS regression tests.
 # 1672 -> 1693 (chela#382 L1 review): resume race/runtime task regression tests.
-chela-context = 1693
+# 1693 -> 1738 (chela#382 L2): archive_and_save task metadata persistence tests.
+chela-context = 1738
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
