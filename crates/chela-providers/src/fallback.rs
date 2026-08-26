@@ -38,6 +38,8 @@
 //! explicit `status:`/`http` contexts. Bare numbers never match (R4: a body
 //! containing "502" is not a status).
 
+use std::io::Write;
+
 use chela_kernel::{ApiClient, ApiRequest, PingContext, RuntimeError, StreamOutcome, TaskState};
 
 use crate::provider::ProviderKind;
@@ -334,6 +336,43 @@ impl ApiClient for FallbackApiClient {
         }
     }
 
+    fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        let mut last_error = None;
+        let mut any_ok = false;
+        let mut active_failed = false;
+        for (gi, group) in self.groups.iter_mut().enumerate() {
+            for (mi, model) in group.models.iter_mut().enumerate() {
+                match model.client.reload_credentials() {
+                    Ok(()) => any_ok = true,
+                    Err(error) => {
+                        if gi == self.active_group && mi == self.active_model {
+                            active_failed = true;
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[chela] WARNING: credential reload failed for ACTIVE model {}: {error}",
+                                model.model_name
+                            );
+                        } else {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[chela] WARNING: credential reload failed for {}: {error}",
+                                model.model_name
+                            );
+                        }
+                        last_error = Some(error);
+                    }
+                }
+            }
+        }
+        if active_failed {
+            Err(last_error.unwrap_or_else(|| RuntimeError::new("active model reload failed")))
+        } else if any_ok {
+            Ok(())
+        } else {
+            Err(last_error.unwrap_or_else(|| RuntimeError::new("no providers to reload")))
+        }
+    }
+
     fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
         self.current_task_state = task_state;
     }
@@ -548,6 +587,8 @@ mod tests {
         attempts: Arc<Mutex<usize>>,
         pings: Arc<Mutex<Vec<String>>>,
         resets: Arc<Mutex<usize>>,
+        reloads: Arc<Mutex<usize>>,
+        reload_error: Arc<Mutex<Option<String>>>,
         /// chela#378: how many times rollback_failed_turn reached this client.
         rollbacks: Arc<Mutex<usize>>,
         /// Recorded goals from `set_task_state_context` pushes (None → "<none>").
@@ -564,6 +605,8 @@ mod tests {
                 attempts: Arc::new(Mutex::new(0)),
                 pings: Arc::new(Mutex::new(Vec::new())),
                 resets: Arc::new(Mutex::new(0)),
+                reloads: Arc::new(Mutex::new(0)),
+                reload_error: Arc::new(Mutex::new(None)),
                 rollbacks: Arc::new(Mutex::new(0)),
                 task_goals: Arc::new(Mutex::new(Vec::new())),
                 pending_update: Arc::new(Mutex::new(None)),
@@ -593,6 +636,14 @@ mod tests {
         fn stage_update(&self, goal: &str) {
             *self.pending_update.lock().unwrap() = Some(TaskState::new(goal));
         }
+
+        fn fail_reload(&self, message: &str) {
+            *self.reload_error.lock().unwrap() = Some(message.to_string());
+        }
+
+        fn reloads(&self) -> usize {
+            *self.reloads.lock().unwrap()
+        }
     }
 
     impl ApiClient for ScriptedClient {
@@ -616,6 +667,14 @@ mod tests {
 
         fn rollback_failed_turn(&mut self) {
             *self.rollbacks.lock().unwrap() += 1;
+        }
+
+        fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+            *self.reloads.lock().unwrap() += 1;
+            match self.reload_error.lock().unwrap().clone() {
+                Some(error) => Err(RuntimeError::auth(error)),
+                None => Ok(()),
+            }
         }
 
         fn set_ping_context(&mut self, ping: PingContext) {
@@ -1296,6 +1355,46 @@ mod tests {
         assert_eq!(normalize_model_name("sonnet"), "claude-sonnet-5");
         assert_eq!(normalize_model_name("haiku"), "claude-haiku-4-5");
         assert_eq!(normalize_model_name("glm-5.2"), "glm-5.2");
+    }
+
+    #[test]
+    fn reload_credentials_reaches_all_clients_best_effort() {
+        let a = ScriptedClient::new("a", vec![Ok(ok_outcome())]);
+        let b = ScriptedClient::new("b", vec![Ok(ok_outcome())]);
+        b.fail_reload("expired");
+        let c = ScriptedClient::new("c", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![a.clone(), b.clone(), c.clone()],
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+
+        fb.reload_credentials()
+            .expect("one successful reload is enough");
+
+        assert_eq!(a.reloads(), 1);
+        assert_eq!(b.reloads(), 1);
+        assert_eq!(c.reloads(), 1);
+    }
+
+    #[test]
+    fn reload_credentials_fails_when_all_candidates_fail() {
+        let a = ScriptedClient::new("a", vec![Ok(ok_outcome())]);
+        let b = ScriptedClient::new("b", vec![Ok(ok_outcome())]);
+        a.fail_reload("a expired");
+        b.fail_reload("b expired");
+        let mut fb = wrapper(
+            vec![a, b],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+
+        let error = fb
+            .reload_credentials()
+            .expect_err("all failed means reload fails");
+        assert!(error.is_auth_failure());
     }
 
     #[test]

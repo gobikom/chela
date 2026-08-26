@@ -14,7 +14,7 @@
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1789,6 +1789,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let process_start = std::time::Instant::now();
     let mut tasks_completed: u32 = 0;
     let mut total_cost_usd: f64 = 0.0;
+    let mut auth_fail_count: u32 = 0;
     emitter.emit_lossy(&Event::ProcessStart {
         model: model_for_pricing.clone(),
         cwd: std::env::current_dir()
@@ -1978,6 +1979,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
 
         match outcome {
             Ok(summary) => {
+                auth_fail_count = 0;
                 let cost = pricing_for_model(&model_for_pricing).map(|p| {
                     summary
                         .usage
@@ -2120,13 +2122,28 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
+                let error_message = match code {
+                    ExitCode::ProviderAuth => {
+                        "Authentication expired — re-run `chela login` in another terminal, \
+                         then re-send your message. Your conversation is preserved."
+                            .to_string()
+                    }
+                    ExitCode::PolicyBlock => {
+                        "This action is denied by policy (terminal). Your conversation has \
+                         been saved — resume with `chela --resume`."
+                            .to_string()
+                    }
+                    _ => format!(
+                        "{error} — your conversation is preserved; re-send your message to retry"
+                    ),
+                };
                 let outcome = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
                     output_format,
                     code,
                     error_code,
-                    &error.to_string(),
+                    &error_message,
                 );
                 // The task ended — with an error. Close the pair before any
                 // break/continue decision (chela#280).
@@ -2170,12 +2187,35 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         completed.outcome.as_str(),
                     );
                 }
-                // Auth/policy: exit after archive (conversation persisted, resumable).
-                if code == ExitCode::ProviderAuth || code == ExitCode::PolicyBlock {
+                if code == ExitCode::ProviderAuth {
+                    if let Err(error) = runtime.reload_credentials() {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[chela] WARNING: credential reload failed: {error}"
+                        );
+                    }
+                    auth_fail_count += 1;
+                    if auth_fail_count >= 3 {
+                        final_code = fail_aware(
+                            &emitter,
+                            text_renderer.as_ref(),
+                            output_format,
+                            ExitCode::ProviderAuth,
+                            "auth_persistent",
+                            "Authentication has failed 3 times. Conversation saved — \
+                             resume with `chela --resume` after fixing credentials.",
+                        );
+                        render_end(&text_renderer);
+                        break;
+                    }
+                    continue;
+                }
+                if code == ExitCode::PolicyBlock {
                     final_code = outcome;
                     render_end(&text_renderer);
                     break;
                 }
+                auth_fail_count = 0;
                 // Other errors: continue with conversation preserved.
                 let text_failed = text_renderer
                     .as_ref()

@@ -121,6 +121,12 @@ pub trait ApiClient {
     /// [`Self::reset_conversation`] — that one ends the conversation; this
     /// one preserves it.
     fn rollback_failed_turn(&mut self) {}
+
+    /// Re-read credentials for the next provider call after an authentication
+    /// failure. Default no-op: clients with no cached credentials remain valid.
+    fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -154,6 +160,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn rollback_failed_turn(&mut self) {
         (**self).rollback_failed_turn();
+    }
+
+    fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        (**self).reload_credentials()
     }
 }
 
@@ -1410,9 +1420,9 @@ where
     /// wrapper snapshots every per-turn mutation before the body runs and
     /// restores them all when the body returns a transient error, then hands
     /// the error to the caller — who keeps the session instead of resetting
-    /// it. Non-transient errors (auth, policy, iteration ceiling) skip the
-    /// rollback: the caller's existing reset path is correct for them, and
-    /// rolling back would only hide what reset is about to clear anyway.
+    /// it. All other failures are also failed turns, not failed sessions:
+    /// roll back this turn's partial local/provider state and let the
+    /// interactive loop archive the task or continue as appropriate.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         let snapshot = TurnSnapshot {
             message_count: self.session.messages.len(),
@@ -1428,28 +1438,7 @@ where
                 // All rollback steps run BEFORE the diagnostic log so a
                 // stderr write failure (eprintln panics on broken pipe)
                 // cannot block recovery.
-                self.session.messages.truncate(snapshot.message_count);
-                self.turn_number = snapshot.turn_number;
-                // The annotation thread-local follows the counter it mirrors
-                // (review R1 suggestion): without this the cell keeps the
-                // failed turn's number until the next turn overwrites it.
-                CURRENT_TURN.with(|cell| cell.set(snapshot.turn_number));
-                self.current_ping = snapshot.current_ping;
-                self.task_state = snapshot.task_state;
-                self.delegation_info = snapshot.delegation_info;
-                // The session's task_state mirror must follow the runtime
-                // field, or save/compaction would see a task the rollback
-                // just undid.
-                self.sync_task_state_to_session();
-                // Ping context is turn-scoped on both executors — clear what
-                // this turn's prefix set.
-                self.tool_executor.clear_ping_context();
-                self.api_client.clear_ping_context();
-                // Restore the delegation context to its pre-turn value so a
-                // bridge cannot credit a later task's ping_reply against the
-                // rolled-back delegation.
-                self.api_client
-                    .set_delegation_context(self.delegation_info.clone());
+                self.rollback_to_snapshot(&snapshot);
                 // Provider-side dirty state: a stateful client (subprocess)
                 // holds the partial failed turn; drop it. Stateless clients
                 // no-op.
@@ -1465,8 +1454,39 @@ where
                 );
                 Err(error)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.rollback_to_snapshot(&snapshot);
+                self.api_client.rollback_failed_turn();
+                Err(error)
+            }
         }
+    }
+
+    pub fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        self.api_client.reload_credentials()
+    }
+
+    fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
+        self.session.messages.truncate(snapshot.message_count);
+        self.turn_number = snapshot.turn_number;
+        CURRENT_TURN.with(|cell| cell.set(snapshot.turn_number));
+        self.current_ping = snapshot.current_ping.clone();
+        // Preserve newly-armed task_state/delegation_info: if the snapshot
+        // had None (arming happened THIS turn via auto_task_state_from_delegation),
+        // keep the armed values so archive_completed_task and the delegation
+        // callback can still access them. Reverting to None would silently
+        // drop the callback — the exact bug chela#346 fixed for the success path.
+        if snapshot.task_state.is_some() {
+            self.task_state = snapshot.task_state.clone();
+        }
+        if snapshot.delegation_info.is_some() {
+            self.delegation_info = snapshot.delegation_info.clone();
+        }
+        self.sync_task_state_to_session();
+        self.tool_executor.clear_ping_context();
+        self.api_client.clear_ping_context();
+        self.api_client
+            .set_delegation_context(self.delegation_info.clone());
     }
 
     fn run_turn_inner(
@@ -4494,6 +4514,38 @@ mod tests {
     }
 
     #[test]
+    fn boxed_api_client_forwards_reload_credentials() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct TrackingClient {
+            reload_called: Arc<AtomicBool>,
+        }
+        impl ApiClient for TrackingClient {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+            fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+                self.reload_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut boxed: Box<dyn ApiClient> = Box::new(TrackingClient {
+            reload_called: flag.clone(),
+        });
+        boxed.reload_credentials().unwrap();
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "reload must reach inner client through Box"
+        );
+    }
+
+    #[test]
     fn reset_invokes_cache_invalidation_and_api_reset() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -6200,10 +6252,10 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert_eq!(*rollbacks.lock().unwrap(), 1);
         }
 
-        /// Plan test #9: non-transient errors keep the old behaviour — no
-        /// rollback, caller resets.
+        /// chela#382 L3: non-transient errors also roll back the failed turn;
+        /// the caller archives/continues with prior conversation intact.
         #[test]
-        fn non_transient_error_does_not_roll_back() {
+        fn non_transient_error_rolls_back_failed_turn() {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let rollbacks = Arc::new(Mutex::new(0));
             let client = FlakyClient {
@@ -6219,11 +6271,10 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
             let err = runtime.run_turn("turn 2").expect_err("turn 2 fails");
             assert!(!err.is_transient());
-            // No rollback: the failed turn's user message stays (caller will
-            // reset the whole session — old behaviour, zero change).
-            assert!(
-                runtime.session().messages.len() > before,
-                "non-transient failure keeps its partial messages; reset is the caller's job"
+            assert_eq!(
+                runtime.session().messages.len(),
+                before,
+                "non-transient failure must roll back the failed turn's partial messages"
             );
         }
 

@@ -690,14 +690,14 @@ expect_line() {
   fi
 }
 expect_line "chela-context = 3274 / 3500 (excluded 1738 test LOC"
-expect_line "chela-kernel = 4974 / 6000 (excluded 5621 test LOC"
+expect_line "chela-kernel = 4990 / 6000 (excluded 5649 test LOC"
 expect_line "chela-policy = 477 / 2500 (excluded 611 test LOC)"
-expect_line "chela-providers = 6619 / 6720 (excluded 5406 test LOC"
+expect_line "chela-providers = 6656 / 6720 (excluded 5458 test LOC"
 expect_line "chela-rpc = 641 / 1500 (excluded 614 test LOC)"
-expect_line "chela-tools = 6312 / 6320 (excluded 4911 test LOC"
+expect_line "chela-tools = 6360 / 6360 (excluded 4911 test LOC"
 expect_line "chela-transport = 1251 / 1750 (excluded 1176 test LOC"
-expect_line "chela = 2853 / 2860 (excluded 1462 test LOC"
-expect_line "total = 26401 / 26450 (excluded 21539 test LOC)"
+expect_line "chela = 2893 / 2900 (excluded 1462 test LOC"
+expect_line "total = 26542 / 26600 (excluded 21619 test LOC)"
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
 #     line-granular exclusion masks character-level truncation: truncating at `()` on a one-line

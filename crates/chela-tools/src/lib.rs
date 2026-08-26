@@ -2116,6 +2116,21 @@ fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
 }
 
 impl ApiClient for AnthropicRuntimeClient {
+    fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        let auth = chela_providers::resolve_startup_auth(&self.model)
+            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?;
+        let client = AnthropicClient::from_auth(auth);
+        self.client = if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+            client
+        } else {
+            client.with_base_url(read_base_url().map_err(|error| {
+                RuntimeError::new(format!("credential reload base url: {error}"))
+            })?)
+        };
+        self.session = None;
+        Ok(())
+    }
+
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             let system =
@@ -2625,6 +2640,22 @@ impl OpenAIRuntimeClient {
 }
 
 impl ApiClient for OpenAIRuntimeClient {
+    fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        let kind = chela_providers::ProviderKind::detect(&self.model);
+        match chela_providers::resolve_startup_auth(&self.model)
+            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?
+        {
+            AuthSource::ApiKey(api_key) => {
+                self.client = chela_providers::openai::OpenAIClient::new(api_key)
+                    .with_base_url(kind.resolve_base_url());
+                Ok(())
+            }
+            _ => Err(RuntimeError::auth(format!(
+                "credential reload: {kind:?} requires API key auth"
+            ))),
+        }
+    }
+
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         let system =
             (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
@@ -2743,6 +2774,26 @@ impl ChatGptCodexRuntimeClient {
 }
 
 impl ApiClient for ChatGptCodexRuntimeClient {
+    fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        let codex_auth = self
+            .runtime
+            .block_on(chela_providers::codex_auth_store::resolve_for_profile(
+                "default",
+            ))
+            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?
+            .ok_or_else(|| {
+                RuntimeError::auth(
+                    "credential reload: no ChatGPT/Codex auth found — run `chela login codex`",
+                )
+            })?;
+        self.client = chela_providers::responses_api::ResponsesApiClient::new(
+            chela_providers::Credential::new(codex_auth.access_token),
+            codex_auth.account_id,
+        )
+        .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url());
+        Ok(())
+    }
+
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         let system =
             (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
