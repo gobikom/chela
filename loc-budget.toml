@@ -129,7 +129,10 @@ chela-rpc = 1500
 # continue the loop with the session intact (~33 prod LOC incl. comments). The
 # kernel's rollback (snapshot + restore) does the heavy lifting; this is the
 # loop-side decision only.
-chela = 2760
+# 2760 -> 2860 (chela#382 L1): interactive persistence CLI glue —
+# --resume/--sessions parsing, SessionStore initialization, degraded warnings,
+# and resumed turn/session wiring. SQLite implementation lives in chela-context.
+chela = 2860
 
 # 25000 -> 25100 (chela#347 review rounds R1-R5): the multi-agent review
 # campaign's mandated hardening — delegation lifecycle + at-most-once
@@ -150,8 +153,12 @@ chela = 2760
 # the four per-crate bumps this same change records above.
 # 25600 -> 25660 (chela#378 review): classify_subprocess_error (+30 prod LOC in
 # chela-tools) + rollback writeln + kind() transient arm (+8 in chela-kernel).
+# 25660 -> 26100 (chela#382 L1): SQLite session persistence foundation
+# (chela-context store + chela/chela-kernel wiring).
+# 26100 -> 26200 (chela#382 L1 review fixes): UmaskGuard struct (+18),
+# OwnershipLost variant (+4), heartbeat backoff refactor (+20 net).
 [total]
-max = 25660
+max = 26200
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -170,7 +177,9 @@ max = 25660
 # 1453 -> 1457 (chela#290): glob_search/http_fetch budget-table test lines.
 # 1540 -> 1628 (chela#347): delegation parser suite (all four prefix forms,
 # field extraction, strictness) + shared extract_prefix_field helper tests.
-chela-context = 1628
+# 1628 -> 1670 (chela#382 L1): SessionStore SQLite/FTS regression tests.
+# 1672 -> 1693 (chela#382 L1 review): resume race/runtime task regression tests.
+chela-context = 1693
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
@@ -317,4 +326,4 @@ chela-transport = 1176
 # with a silenced panic hook, and a passthrough test proving the wrapper adds
 # no events on the non-panic path. (1434, not the 1447 first noted in the PR
 # description — measured after cargo fmt reflowed the new test code.)
-chela = 1450 # chela#378 tests +16 (transient-classification/rollback suites)
+chela = 1462 # chela#382 L1 parse initializer field coverage +12

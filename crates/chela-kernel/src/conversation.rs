@@ -11,7 +11,7 @@ use std::io::Write;
 
 use chela_context::{
     AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, DelegationInfo, Session,
-    TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
+    SessionStore, TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
 };
 
 use chela_policy::{
@@ -693,6 +693,7 @@ pub struct ConversationRuntime<C, T> {
     /// satisfies the delegation's callback AC — an unrelated mid-task ping
     /// answered politely must not silence the delegation's safety net.
     current_ping: Option<PingContext>,
+    session_store: Option<SessionStore>,
 }
 
 /// chela#378: the pre-turn snapshot a transient-error rollback restores.
@@ -753,7 +754,19 @@ where
             task_state,
             delegation_info: None,
             current_ping: None,
+            session_store: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_session_store(mut self, store: SessionStore) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    pub fn set_turn_number(&mut self, turn: u32) {
+        self.turn_number = turn;
+        CURRENT_TURN.with(|cell| cell.set(turn));
     }
 
     /// Replace the policy engine wholesale.
@@ -1651,6 +1664,15 @@ where
         let context_exhausted =
             is_context_exhausted(&self.session, self.compaction_target_tokens());
 
+        if let Some(store) = &mut self.session_store {
+            if let Err(error) = store.save_turn(&self.session, self.turn_number) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: session save failed: {error} — persistence degraded"
+                );
+                store.mark_degraded();
+            }
+        }
         Ok(TurnSummary {
             assistant_messages,
             tool_results,

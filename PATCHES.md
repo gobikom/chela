@@ -52,6 +52,14 @@ Discovered during extraction, not in the plan's table, verdict assigned here:
 | 2026-07-25 | crates/chela-tools/src/file_ops.rs | Deleted `write_file`, `glob_search`, `WriteFileOutput`, `GlobSearchOutput`, `normalize_path_allow_missing`, and the now-unused `Reverse`/`Instant` imports; rewrote the test module against the three surviving primitives and added coverage for edit-miss and no-op-edit rejection | Neither `write_file` nor `glob_search` is a v0 tool. The old tests used `write_file` as a fixture helper, so they were rewritten to seed files directly rather than keeping dead production code alive for tests |
 | 2026-07-25 | crates/chela-tools/src/sandbox.rs | Deleted `ContainerEnvironment`, `SandboxDetectionInputs`, `detect_container_environment*`, `resolve_sandbox_status`, and the `in_container`/`container_markers` fields of `SandboxStatus`; `SandboxConfig` defaults `enabled` and `namespace_restrictions` to **false** (were true); renamed `CLAWD_SANDBOX_*` env vars to `CHELA_SANDBOX_*` | Plan verdict is "COPY (slimmed) — subprocess exec path only; profile machinery stripped to v1". Benchmark isolation is an external bwrap wrapper (Phase 0, PR#7/#13); a second nested isolation layer inside chela produces confusing failures and skews wall-clock. Env-var rename avoids colliding with a real claw-code install on the same machine |
 
+### chela#382 L1 session persistence foundation (2026-08-26)
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-08-26 | crates/chela-context/src/store.rs | Added fresh SQLite WAL SessionStore with sessions/messages/tasks schema, FTS5 sync triggers, snapshot-sync save_turn, resume_latest, search, private directory/file permissions, and owner-token heartbeat thread | Layer 1 of continuous conversation (#382): persist interactive conversation state to disk without changing task-boundary semantics yet |
+| 2026-08-26 | crates/chela-kernel/src/conversation.rs | Added optional SessionStore owned by ConversationRuntime and non-fatal save_turn after successful turns | Interactive persistence should degrade with warnings, not abort turns |
+| 2026-08-26 | crates/chela/src/main.rs | Added --resume/--sessions CLI plumbing and SessionStore construction for interactive mode only; one-shot remains stateless | Enables crash/restart recovery and session listing while preserving one-shot behaviour |
+
 ## R1 review fixes — PR #20 round 1 (2026-07-25)
 
 Eight findings from the multi-agent review (3 high / 3 medium / 2 low, 0 critical).

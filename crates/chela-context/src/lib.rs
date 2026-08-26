@@ -12,6 +12,7 @@ pub mod delegation;
 pub mod json;
 pub mod render;
 pub mod session;
+pub mod store;
 pub mod tool_cache;
 pub mod usage;
 
@@ -30,6 +31,7 @@ pub use session::{
     AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, MessageRole, Session,
     SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
+pub use store::{ResumedState, SearchResult, SessionStore, SessionSummary, StoreError};
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,
     ToolResultCache,

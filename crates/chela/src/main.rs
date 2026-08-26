@@ -19,7 +19,7 @@ use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chela_context::pricing_for_model;
+use chela_context::{pricing_for_model, SessionStore};
 use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TurnEnd,
     TurnObserver, TurnSummary,
@@ -178,6 +178,9 @@ struct CommonOptions {
     /// is rate-limited. `agent/` models are rejected at parse time — they
     /// are subprocess-based, not a direct `ApiClient`.
     fallback_models: Vec<String>,
+    resume: bool,
+    sessions: bool,
+    persist: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -253,6 +256,8 @@ impl Cli {
         let mut policy = None;
         let mut auth = None;
         let mut interactive = false;
+        let mut sessions = false;
+        let mut resume = false;
         let mut verbose = false;
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
@@ -272,6 +277,16 @@ impl Cli {
                     index += 2;
                 }
                 "--interactive" => {
+                    interactive = true;
+                    index += 1;
+                }
+                "--sessions" => {
+                    sessions = true;
+                    interactive = true;
+                    index += 1;
+                }
+                "--resume" => {
+                    resume = true;
                     interactive = true;
                     index += 1;
                 }
@@ -393,6 +408,9 @@ impl Cli {
                 verbose,
                 trusted_paths,
                 fallback_models,
+                resume,
+                sessions,
+                persist: true,
             }));
         }
 
@@ -1018,6 +1036,29 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         }
     };
 
+    let store_path = SessionStore::default_path();
+    if options.sessions {
+        match SessionStore::list(&store_path, Some(&cwd.to_string_lossy())) {
+            Ok(rows) => {
+                for row in rows {
+                    println!(
+                        "{}	{}	{}	{}	tasks={}",
+                        row.id, row.updated_at, row.model, row.status, row.task_count
+                    );
+                }
+                return Err(ExitCode::Clean);
+            }
+            Err(error) => {
+                return Err(fail(
+                    &emitter,
+                    ExitCode::Internal,
+                    "sessions",
+                    &error.to_string(),
+                ))
+            }
+        }
+    }
+
     // chela#301: trusted write roots. Default is `~/.task-state` ONLY —
     // `/tmp` was in the issue draft and is deliberately NOT here (R3 review:
     // world-writable, and every trusted root is standing authority for the
@@ -1405,8 +1446,56 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             use_subscription_auth,
         );
 
+    let cwd_str = cwd.to_string_lossy();
+    let open_fresh_session_store = || {
+        SessionStore::open_or_create(&store_path, &model_for_pricing, &cwd_str)
+            .map(Some)
+            .unwrap_or_else(|error| {
+                eprintln!("[chela] WARNING: session persistence unavailable: {error}");
+                None
+            })
+    };
+    let mut resumed_session_store = false;
+    let mut session_store = if !options.persist {
+        None
+    } else if options.resume {
+        match SessionStore::resume_latest(&store_path, &cwd_str) {
+            Ok(Some(store)) => {
+                resumed_session_store = true;
+                Some(store)
+            }
+            Ok(None) => {
+                eprintln!("[chela] WARNING: no resumable session found — starting fresh");
+                open_fresh_session_store()
+            }
+            Err(error) => {
+                eprintln!("[chela] WARNING: resume failed: {error} — starting fresh session");
+                open_fresh_session_store()
+            }
+        }
+    } else {
+        open_fresh_session_store()
+    };
+    let (initial_session, initial_turn) = if let Some(store) = &session_store {
+        if resumed_session_store {
+            eprintln!("[chela] NOTE: task history not yet persisted (Layer 2)");
+            match store.load_runtime_state() {
+                Ok(state) => (state.session, state.turn_number),
+                Err(error) => {
+                    eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
+                    session_store = open_fresh_session_store();
+                    (Session::new(), 0)
+                }
+            }
+        } else {
+            (Session::new(), 0)
+        }
+    } else {
+        (Session::new(), 0)
+    };
+
     let mut runtime = ConversationRuntime::new(
-        Session::new(),
+        initial_session,
         api_client,
         executor,
         policy_engine,
@@ -1414,6 +1503,10 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     )
     .with_policy_context(policy_context)
     .with_max_iterations(config.loop_config().max_iterations);
+    runtime.set_turn_number(initial_turn);
+    if let Some(store) = session_store.take() {
+        runtime = runtime.with_session_store(store);
+    }
     let context_gauge = Arc::new(AtomicU8::new(0));
 
     // Observer wiring: text mode uses TextObserver (renders to stdout),
@@ -1484,6 +1577,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         verbose: options.verbose,
         trusted_paths: options.trusted_paths,
         fallback_models: options.fallback_models,
+        resume: false,
+        sessions: false,
+        persist: false,
     }) {
         Ok(b) => b,
         Err(code) => return code,
@@ -3374,6 +3470,9 @@ mod tests {
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                resume: false,
+                sessions: false,
+                persist: true,
             })
         );
     }
@@ -3392,6 +3491,9 @@ mod tests {
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                resume: false,
+                sessions: false,
+                persist: true,
             })
         );
     }
@@ -3423,6 +3525,9 @@ mod tests {
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                resume: false,
+                sessions: false,
+                persist: true,
             })
         );
     }
@@ -3636,6 +3741,9 @@ mod tests {
                 verbose: true,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                resume: false,
+                sessions: false,
+                persist: true,
             })
         );
     }

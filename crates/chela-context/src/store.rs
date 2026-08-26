@@ -1,0 +1,509 @@
+use std::collections::HashSet;
+use std::fmt::{Display, Formatter};
+use std::fs;
+use std::io::{stderr, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::json::JsonValue;
+use crate::session::{ConversationMessage, Session, SessionError};
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Sql(rusqlite::Error),
+    Session(SessionError),
+    OwnershipLost,
+}
+
+impl Display for StoreError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Sql(e) => write!(f, "{e}"),
+            Self::Session(e) => write!(f, "{e}"),
+            Self::OwnershipLost => write!(f, "session ownership was taken by another chela process (heartbeat lapsed >120s) — this session's persistence is now read-only"),
+        }
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sql(e)
+    }
+}
+impl From<SessionError> for StoreError {
+    fn from(e: SessionError) -> Self {
+        Self::Session(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub updated_at: String,
+    pub model: String,
+    pub cwd: String,
+    pub status: String,
+    pub task_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchResult {
+    pub session_id: String,
+    pub message_id: u64,
+    pub plain_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumedState {
+    pub session: Session,
+    pub completed_tasks: Vec<String>,
+    pub next_task_number: u32,
+    pub turn_number: u32,
+}
+
+pub struct SessionStore {
+    db: Connection,
+    db_path: PathBuf,
+    session_id: String,
+    owner_token: String,
+    degraded: bool,
+    heartbeat_stop: Option<Arc<AtomicBool>>,
+    heartbeat_handle: Option<JoinHandle<()>>,
+}
+
+impl SessionStore {
+    pub fn default_path() -> PathBuf {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("chela/sessions.db")
+    }
+
+    pub fn open_or_create(path: &Path, model: &str, cwd: &str) -> Result<Self> {
+        #[cfg(unix)]
+        let _umask_guard = UmaskGuard::restrictive();
+        ensure_private_parent(path)?;
+        let db = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        init_db(&db)?;
+        let id = make_token();
+        let owner_token = make_token();
+        db.execute(
+            "INSERT INTO sessions (id, created_at, updated_at, model, cwd, status, owner_token, heartbeat_at) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, 'active', ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            params![id, model, cwd, owner_token],
+        )?;
+        let mut store = Self::from_existing(db, path.to_path_buf(), id, owner_token);
+        store.start_heartbeat();
+        Ok(store)
+    }
+
+    pub fn resume_latest(path: &Path, cwd: &str) -> Result<Option<Self>> {
+        #[cfg(unix)]
+        let _umask_guard = UmaskGuard::restrictive();
+        ensure_private_parent(path)?;
+        let db = Connection::open(path)?;
+        init_db(&db)?;
+        let row: Option<String> = db
+            .query_row(
+                "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC LIMIT 1",
+                [cwd],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = row else {
+            return Ok(None);
+        };
+        let owner_token = make_token();
+        db.execute(
+            "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
+            params![owner_token, id],
+        )?;
+        if db.changes() != 1 {
+            return Ok(None);
+        }
+        let mut store = Self::from_existing(db, path.to_path_buf(), id, owner_token);
+        store.start_heartbeat();
+        Ok(Some(store))
+    }
+
+    pub fn list(path: &Path, cwd: Option<&str>) -> Result<Vec<SessionSummary>> {
+        #[cfg(unix)]
+        let _umask_guard = UmaskGuard::restrictive();
+        ensure_private_parent(path)?;
+        let db = Connection::open(path)?;
+        init_db(&db)?;
+        let (sql, bind): (&str, Vec<String>) = if let Some(cwd) = cwd {
+            ("SELECT id, updated_at, model, cwd, status, task_count FROM sessions WHERE cwd=?1 ORDER BY updated_at DESC LIMIT 50", vec![cwd.to_string()])
+        } else {
+            ("SELECT id, updated_at, model, cwd, status, task_count FROM sessions ORDER BY updated_at DESC LIMIT 50", vec![])
+        };
+        let mut stmt = db.prepare(sql)?;
+        let rows = if bind.is_empty() {
+            stmt.query_map([], row_to_summary)?
+        } else {
+            stmt.query_map([&bind[0]], row_to_summary)?
+        };
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    fn from_existing(
+        db: Connection,
+        db_path: PathBuf,
+        session_id: String,
+        owner_token: String,
+    ) -> Self {
+        Self {
+            db,
+            db_path,
+            session_id,
+            owner_token,
+            degraded: false,
+            heartbeat_stop: None,
+            heartbeat_handle: None,
+        }
+    }
+
+    pub fn save_turn(&mut self, session: &Session, turn: u32) -> Result<()> {
+        let tx = self.db.transaction()?;
+        sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        self.degraded = false;
+        Ok(())
+    }
+
+    pub fn load_session(&self) -> Result<Session> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT message_json FROM messages WHERE session_id=?1 ORDER BY message_id")?;
+        let messages = stmt
+            .query_map([&self.session_id], |r| r.get::<_, String>(0))?
+            .map(|s| -> Result<ConversationMessage> {
+                Ok(ConversationMessage::from_json(
+                    &JsonValue::parse(&s?).map_err(SessionError::Json)?,
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Session::with_messages(1, messages))
+    }
+
+    pub fn load_runtime_state(&self) -> Result<ResumedState> {
+        let session = self.load_session()?;
+        let turn_number = self.db.query_row(
+            "SELECT COALESCE(MAX(turn_number), 0) FROM messages WHERE session_id=?1",
+            [&self.session_id],
+            |r| r.get::<_, u32>(0),
+        )?;
+        let completed_tasks = self
+            .db
+            .prepare(
+                "SELECT task_number, COALESCE(outcome, 'completed') FROM tasks WHERE session_id=?1 AND ended_at IS NOT NULL ORDER BY task_number",
+            )?
+            .query_map([&self.session_id], |r| {
+                Ok(format!(
+                    "task {}: {}",
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let next_task_number = self.db.query_row(
+            "SELECT COALESCE(MAX(task_number), 0) + 1 FROM tasks WHERE session_id=?1",
+            [&self.session_id],
+            |r| r.get::<_, u32>(0),
+        )?;
+        Ok(ResumedState {
+            session,
+            completed_tasks,
+            next_task_number,
+            turn_number,
+        })
+    }
+
+    pub fn search_messages(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let mut stmt = self.db.prepare("SELECT m.session_id, m.message_id, m.plain_text FROM messages_fts f JOIN messages m ON m.rowid=f.rowid JOIN sessions s ON s.id=m.session_id WHERE messages_fts MATCH ?1 AND s.cwd=(SELECT cwd FROM sessions WHERE id=?2) ORDER BY rank LIMIT 20")?;
+        let rows = stmt.query_map(params![query, self.session_id], |r| {
+            Ok(SearchResult {
+                session_id: r.get(0)?,
+                message_id: r.get(1)?,
+                plain_text: r.get(2)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_degraded(&mut self) {
+        self.degraded = true;
+    }
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn start_heartbeat(&mut self) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let path = self.db_path.clone();
+        let id = self.session_id.clone();
+        let owner_token = self.owner_token.clone();
+        self.heartbeat_stop = Some(stop);
+        let handle = std::thread::Builder::new()
+            .name("chela-heartbeat".into())
+            .spawn(move || {
+                let mut consecutive_failures: u32 = 0;
+                let mut was_failing = false;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let sleep_secs = if consecutive_failures == 0 { 1 } else { (1u64 << consecutive_failures.min(2)).min(4) };
+                    std::thread::sleep(Duration::from_secs(sleep_secs));
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ok = Connection::open(&path)
+                        .and_then(|db| {
+                            db.pragma_update(None, "busy_timeout", 5000)?;
+                            db.execute(
+                                "UPDATE sessions SET heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+                                params![id, owner_token],
+                            )?;
+                            Ok(())
+                        });
+                    match ok {
+                        Ok(()) => {
+                            if was_failing {
+                                let _ = writeln!(stderr(), "[chela] NOTE: session heartbeat recovered after {consecutive_failures} failures");
+                            }
+                            consecutive_failures = 0;
+                            was_failing = false;
+                        }
+                        Err(error) => {
+                            consecutive_failures += 1;
+                            if !was_failing {
+                                let _ = writeln!(stderr(), "[chela] WARNING: session heartbeat failed: {error}");
+                                was_failing = true;
+                            }
+                        }
+                    }
+                }
+            });
+        match handle {
+            Ok(h) => self.heartbeat_handle = Some(h),
+            Err(error) => {
+                let _ = writeln!(stderr(), "[chela] WARNING: heartbeat thread spawn failed: {error} — persistence degraded");
+                self.degraded = true;
+            }
+        }
+    }
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.heartbeat_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.heartbeat_handle.take() {
+            if let Err(payload) = handle.join() {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                let _ = writeln!(
+                    stderr(),
+                    "[chela] WARNING: heartbeat thread panicked: {msg}"
+                );
+            }
+        }
+        if let Err(error) = self.db.execute("UPDATE sessions SET status='completed', owner_token=NULL, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2", params![self.session_id, self.owner_token]) {
+            let _ = writeln!(stderr(), "[chela] WARNING: session cleanup failed: {error}");
+        }
+    }
+}
+
+fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        id: r.get(0)?,
+        updated_at: r.get(1)?,
+        model: r.get(2)?,
+        cwd: r.get(3)?,
+        status: r.get(4)?,
+        task_count: r.get(5)?,
+    })
+}
+
+#[cfg(unix)]
+struct UmaskGuard {
+    prev: libc::mode_t,
+}
+
+#[cfg(unix)]
+impl UmaskGuard {
+    fn restrictive() -> Self {
+        Self {
+            prev: unsafe { libc::umask(0o077) },
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        unsafe { libc::umask(self.prev) };
+    }
+}
+
+fn ensure_private_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn init_db(db: &Connection) -> Result<()> {
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "busy_timeout", 5000)?;
+    db.execute_batch(r#"
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL, status TEXT DEFAULT 'active', task_count INTEGER DEFAULT 0, owner_token TEXT, heartbeat_at TEXT, subprocess_session_id TEXT);
+CREATE TABLE IF NOT EXISTS messages (rowid INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), message_id INTEGER NOT NULL, message_json TEXT NOT NULL, plain_text TEXT NOT NULL, turn_number INTEGER, created_at TEXT NOT NULL, UNIQUE(session_id, message_id));
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(plain_text, content=messages, content_rowid=rowid);
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); INSERT INTO messages_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END;
+CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), task_number INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, start_turn INTEGER, end_turn INTEGER, start_cost_usd REAL, end_cost_usd REAL, turns INTEGER, cost_usd REAL, outcome TEXT, task_state_json TEXT, delegation_json TEXT);
+"#)?;
+    Ok(())
+}
+
+fn sync_messages_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    session: &Session,
+    turn: u32,
+) -> Result<()> {
+    let ids: HashSet<u64> = session.messages.iter().map(|m| m.id).collect();
+    let ids_json = serde_json::to_string(&ids.into_iter().collect::<Vec<_>>())
+        .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+    tx.execute("DELETE FROM messages WHERE session_id=?1 AND message_id NOT IN (SELECT value FROM json_each(?2))", params![session_id, ids_json])?;
+    let mut stmt = tx.prepare("INSERT INTO messages (session_id, message_id, message_json, plain_text, turn_number, created_at) VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ON CONFLICT(session_id, message_id) DO UPDATE SET message_json=excluded.message_json, plain_text=excluded.plain_text")?;
+    for msg in &session.messages {
+        stmt.execute(params![
+            session_id,
+            msg.id,
+            msg.to_json().render(),
+            msg.plain_text(),
+            turn
+        ])?;
+    }
+    Ok(())
+}
+
+fn make_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{nanos}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chela-store-{name}-{}", make_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("sessions.db")
+    }
+
+    #[test]
+    fn save_load_and_fts_update_delete() {
+        let path = temp_db("fts");
+        let cwd = "/tmp/chela-store-test";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha text"));
+        store.save_turn(&session, 1).unwrap();
+        assert_eq!(store.search_messages("alpha").unwrap().len(), 1);
+        session.messages[0] = ConversationMessage {
+            id: 1,
+            ..ConversationMessage::user_text("beta text")
+        };
+        store.save_turn(&session, 2).unwrap();
+        assert_eq!(store.search_messages("beta").unwrap().len(), 1);
+        assert_eq!(store.search_messages("alpha").unwrap().len(), 0);
+        session.messages.clear();
+        store.save_turn(&session, 3).unwrap();
+        assert_eq!(store.search_messages("beta").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn resume_latest_after_drop_loads_session() {
+        let path = temp_db("resume");
+        let cwd = "/tmp/chela-store-resume";
+        {
+            let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            let mut s = Session::new();
+            s.push(ConversationMessage::user_text("persist me"));
+            store.save_turn(&s, 7).unwrap();
+        }
+        let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        let state = store.load_runtime_state().unwrap();
+        assert_eq!(state.turn_number, 7);
+        assert_eq!(state.session.messages[0].plain_text(), "persist me");
+    }
+
+    #[test]
+    fn resume_latest_returns_none_when_owner_is_fresh() {
+        let path = temp_db("resume-fresh-owner");
+        let cwd = "/tmp/chela-store-resume-fresh-owner";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert!(SessionStore::resume_latest(&path, cwd).unwrap().is_none());
+        drop(store);
+    }
+
+    #[test]
+    fn runtime_state_uses_persisted_task_rows() {
+        let path = temp_db("runtime-tasks");
+        let cwd = "/tmp/chela-store-runtime-tasks";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store.db.execute(
+            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, outcome) VALUES (?1, 3, '2026-08-26T00:00:00Z', '2026-08-26T00:00:00Z', 'ok')",
+            params![store.session_id()],
+        ).unwrap();
+        let state = store.load_runtime_state().unwrap();
+        assert_eq!(state.completed_tasks, vec!["task 3: ok"]);
+        assert_eq!(state.next_task_number, 4);
+    }
+}
