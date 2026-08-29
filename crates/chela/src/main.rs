@@ -1693,18 +1693,34 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     });
 
     let outcome = {
-        // Text mode: no heartbeat (TextRenderer has its own spinner).
-        // Stream-json mode: heartbeat as before.
-        let _heartbeat = if text_renderer.is_none() {
-            Some(emitter.start_heartbeat(context_gauge))
-        } else {
-            None
-        };
         // chela#282: a panicking run_turn must still close both lifecycle
         // levels before the panic continues out of the process.
-        run_turn_catching_panic(&emitter, 1, 0, &task_start, &process_start, || {
-            runtime.run_turn(options.prompt)
-        })
+        // chela#366: the heartbeat guard lives INSIDE the closure so its Drop
+        // joins the heartbeat thread before the panic path emits the close
+        // events — the same no-heartbeat-after-turn_end guarantee the normal
+        // path has. Outside the closure the guard would only drop during the
+        // unwind, leaving a window where a heartbeat lands after process_end.
+        // Text mode: no heartbeat (TextRenderer has its own spinner).
+        // chela#369: by-value snapshot — no prior tasks exist in one-shot
+        // mode, and the panicking task's own spend is unknowable, so 0.0 is
+        // the honest accumulated figure at this point (a lower bound).
+        let total_cost_usd_now = 0.0;
+        run_turn_catching_panic(
+            &emitter,
+            1,
+            0,
+            total_cost_usd_now,
+            &task_start,
+            &process_start,
+            || {
+                let _heartbeat = if text_renderer.is_none() {
+                    Some(emitter.start_heartbeat(context_gauge))
+                } else {
+                    None
+                };
+                runtime.run_turn(options.prompt)
+            },
+        )
     };
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
@@ -1979,18 +1995,24 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             format!("ARGUMENTS:\n{skill_args}")
                         };
-                        let _heartbeat = if text_renderer.is_none() {
-                            Some(emitter.start_heartbeat(context_gauge.clone()))
-                        } else {
-                            None
-                        };
                         run_turn_catching_panic(
                             &emitter,
                             task_number,
                             tasks_completed,
+                            total_cost_usd,
                             &task_start,
                             &process_start,
-                            || runtime.run_turn_with_skill(&user_msg, &skill_context),
+                            || {
+                                // chela#366: guard inside the closure — Drop joins
+                                // the heartbeat thread before any panic-path close
+                                // events land (see the one-shot site for rationale).
+                                let _heartbeat = if text_renderer.is_none() {
+                                    Some(emitter.start_heartbeat(context_gauge.clone()))
+                                } else {
+                                    None
+                                };
+                                runtime.run_turn_with_skill(&user_msg, &skill_context)
+                            },
                         )
                     }
                     Err(e) => {
@@ -2005,33 +2027,45 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                 }
             } else {
-                let _heartbeat = if text_renderer.is_none() {
-                    Some(emitter.start_heartbeat(context_gauge.clone()))
-                } else {
-                    None
-                };
                 run_turn_catching_panic(
                     &emitter,
                     task_number,
                     tasks_completed,
+                    total_cost_usd,
                     &task_start,
                     &process_start,
-                    || runtime.run_turn(&prompt),
+                    || {
+                        // chela#366: guard inside the closure — Drop joins the
+                        // heartbeat thread before any panic-path close events
+                        // land (see the one-shot site for rationale).
+                        let _heartbeat = if text_renderer.is_none() {
+                            Some(emitter.start_heartbeat(context_gauge.clone()))
+                        } else {
+                            None
+                        };
+                        runtime.run_turn(&prompt)
+                    },
                 )
             }
         } else {
-            let _heartbeat = if text_renderer.is_none() {
-                Some(emitter.start_heartbeat(context_gauge.clone()))
-            } else {
-                None
-            };
             run_turn_catching_panic(
                 &emitter,
                 task_number,
                 tasks_completed,
+                total_cost_usd,
                 &task_start,
                 &process_start,
-                || runtime.run_turn(&prompt),
+                || {
+                    // chela#366: guard inside the closure — Drop joins the
+                    // heartbeat thread before any panic-path close events
+                    // land (see the one-shot site for rationale).
+                    let _heartbeat = if text_renderer.is_none() {
+                        Some(emitter.start_heartbeat(context_gauge.clone()))
+                    } else {
+                        None
+                    };
+                    runtime.run_turn(&prompt)
+                },
             )
         };
 
@@ -2495,22 +2529,30 @@ fn fail_aware(
 /// src/lib.rs:512-528) — this extends that pattern from the heartbeat thread
 /// to the turn itself.
 ///
-/// On `Err` (payload = panic): emit `Error{fatal}` + `TaskEnd` + `ProcessEnd`,
-/// then `resume_unwind` so the panic's exit behaviour (message, abort hook,
-/// code 101) is preserved exactly. The duration clocks are passed in by the
-/// caller because each mode owns its own `Instant`s.
+/// On `Err` (payload = panic): emit `Error{fatal}` + `TurnEnd` + `TaskEnd` +
+/// `ProcessEnd`, then `resume_unwind` so the panic's exit behaviour (message,
+/// abort hook, code 101) is preserved exactly. The duration clocks and the
+/// accumulated cost are passed in by the caller because each mode owns its
+/// own `Instant`s and cost accumulator.
 ///
-/// Vocabulary note for consumers: the emitted `ProcessEnd.exit_code` is `10`
-/// (`ExitCode::Internal` — "internal error") by design, while the process's
-/// real `$?` is `101` (Rust's panic code, preserved via `resume_unwind`).
-/// Consumers cross-checking the exit status against the stream should treat
-/// either value as the same terminal condition; re-raising the panic rather
-/// than exiting cleanly was chosen so panic reporting (backtrace, abort hook)
-/// stays intact.
+/// chela#367: `TurnEnd{stop_reason: "panic"}` closes the turn the same way
+/// `fail()` closes one for a fatal error — a consumer keying on `turn_end`
+/// sees the turn close instead of an unclosed turn indistinguishable from a
+/// crash.
+///
+/// chela#370 (devlead ruling): `ProcessEnd.exit_code` is the literal `101` —
+/// Rust's panic exit code, which `resume_unwind` guarantees the process will
+/// actually report as `$?`. This scopes the fix to the panic path: normal
+/// delivery-failure handling can still rewrite the process return after a
+/// `ProcessEnd` was already emitted, so consumers must not treat wire/`$?`
+/// equality as a universal invariant. `101` is deliberately not an `ExitCode`
+/// variant (it is not a code chela *chooses* to exit with; it is the runtime's
+/// panic code reported faithfully), and DESIGN.md §7 documents the exception.
 fn run_turn_catching_panic<F>(
     emitter: &StreamEmitter,
     task_number: u32,
     tasks_completed: u32,
+    total_cost_usd: f64,
     task_start: &std::time::Instant,
     process_start: &std::time::Instant,
     run: F,
@@ -2537,6 +2579,16 @@ where
                 fatal: true,
                 message,
             });
+            // chela#367: close the turn before closing the task/process — same
+            // convention as fail(). cost_usd is None (unknown at panic time);
+            // context_exhausted is false for the same reason fail() emits false.
+            emitter.emit_lossy(&Event::TurnEnd {
+                stop_reason: "panic".to_string(),
+                cost_usd: None,
+                context_exhausted: false,
+            });
+            // The panicking task's own partial spend is unknowable without
+            // a pre-armed usage snapshot, so this TaskEnd cost remains 0.0.
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number,
                 turns: 0,
@@ -2544,11 +2596,17 @@ where
                 duration_secs: task_start.elapsed().as_secs_f64(),
                 exit_reason: Some("panic".to_string()),
             });
+            // chela#369: report the accumulated spend of tasks completed before
+            // this one instead of a hard ProcessEnd total 0.0 that reads as
+            // corrupted data. The panicking task's spend remains a lower bound.
             emitter.emit_lossy(&Event::ProcessEnd {
                 tasks_completed,
-                total_cost_usd: 0.0,
+                total_cost_usd,
                 duration_secs: process_start.elapsed().as_secs_f64(),
-                exit_code: ExitCode::Internal.code(),
+                // chela#370: the panic exit code the process WILL report via
+                // resume_unwind — literal, not ExitCode::Internal (10), so the
+                // wire matches `$?` exactly.
+                exit_code: 101,
             });
             std::panic::resume_unwind(payload)
         }
@@ -2688,26 +2746,35 @@ mod tests {
         }
 
         fn types(&self) -> Vec<String> {
+            self.events()
+                .map(|v| v["type"].as_str().expect("type tag").to_string())
+                .collect()
+        }
+
+        /// Parsed envelopes in emission order — field-level assertions
+        /// (chela#369/#370) read values out of these.
+        fn events(&self) -> impl Iterator<Item = serde_json::Value> {
             self.text
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .lines()
                 .map(|line| {
                     serde_json::from_str::<serde_json::Value>(line).expect("valid envelope JSON")
-                        ["type"]
-                        .as_str()
-                        .expect("type tag")
-                        .to_string()
                 })
-                .collect()
+                .collect::<Vec<_>>()
+                .into_iter()
         }
     }
 
-    /// chela#282: a panicking run_turn must emit Error{fatal} + TaskEnd +
-    /// ProcessEnd BEFORE the panic is resumed — the exact sequence the issue
-    /// says is missing. `catch_unwind` here mirrors what the process boundary
-    /// would do, so `resume_unwind` can be observed without killing the test
-    /// harness.
+    /// chela#282: a panicking run_turn must emit Error{fatal} + TurnEnd +
+    /// TaskEnd + ProcessEnd BEFORE the panic is resumed — the exact sequence
+    /// the issue says is missing. `catch_unwind` here mirrors what the process
+    /// boundary would do, so `resume_unwind` can be observed without killing
+    /// the test harness.
+    ///
+    /// chela#367 pins turn_end{stop_reason: "panic"} in the sequence;
+    /// chela#369 pins the threaded accumulated cost; chela#370 pins
+    /// exit_code == 101 (the code resume_unwind guarantees as $?).
     #[test]
     fn run_turn_panic_emits_lifecycle_close_before_resume() {
         let recorder = std::sync::Arc::new(EventRecorder::new());
@@ -2723,7 +2790,7 @@ mod tests {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let caught = std::panic::catch_unwind(|| {
-            run_turn_catching_panic(&emitter, 1, 0, &task_start, &process_start, || {
+            run_turn_catching_panic(&emitter, 1, 0, 12.5, &task_start, &process_start, || {
                 panic!("runtime exploded")
             })
         });
@@ -2734,10 +2801,39 @@ mod tests {
             recorder.types(),
             vec![
                 "error".to_string(),
+                "turn_end".to_string(),
                 "task_end".to_string(),
                 "process_end".to_string(),
             ],
             "lifecycle events must close the stream in order before resume_unwind"
+        );
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        // Positional reads below depend on the full event-order assertion above:
+        // if the sequence changes, update that assertion before indexing here.
+        // chela#367: the turn closes with stop_reason "panic" — cost unknown
+        // (None → omitted from the wire), context not measured (false → omitted).
+        let turn_end = &events[1];
+        assert_eq!(turn_end["stop_reason"], "panic", "turn_end.stop_reason");
+        assert!(
+            turn_end.get("cost_usd").is_none(),
+            "cost_usd omitted on panic"
+        );
+        assert!(
+            turn_end.get("context_exhausted").is_none(),
+            "context_exhausted omitted on panic"
+        );
+        // chela#369: the accumulated spend of PRIOR tasks is threaded through,
+        // not a hardcoded 0.0 that reads as corrupted data.
+        let process_end = &events[3];
+        assert_eq!(
+            process_end["total_cost_usd"], 12.5,
+            "prior-task cost threads through"
+        );
+        // chela#370: wire exit_code matches what $? will be (101, Rust's panic
+        // code) — not ExitCode::Internal (10).
+        assert_eq!(
+            process_end["exit_code"], 101,
+            "panic-path exit_code must match $?"
         );
     }
 
@@ -2753,14 +2849,214 @@ mod tests {
         let task_start = std::time::Instant::now();
         let process_start = std::time::Instant::now();
 
-        let outcome = run_turn_catching_panic(&emitter, 1, 0, &task_start, &process_start, || {
-            Err(RuntimeError::new("ordinary failure"))
-        });
+        let outcome =
+            run_turn_catching_panic(&emitter, 1, 0, 0.0, &task_start, &process_start, || {
+                Err(RuntimeError::new("ordinary failure"))
+            });
 
         assert!(outcome.is_err());
         assert!(
             recorder.types().is_empty(),
             "no lifecycle events may be emitted when the turn did not panic"
+        );
+    }
+
+    /// chela#366: a guard owned by the `run_turn_catching_panic` closure
+    /// must drop before the wrapper's panic-path close events. `DropHeartbeat`
+    /// stands in for `HeartbeatGuard`: if a future edit moves the guard outside
+    /// the closure, this heartbeat lands after `process_end` and the order pin
+    /// below fails.
+    #[test]
+    fn closure_owned_guard_drops_before_panic_close_events() {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let task_start = std::time::Instant::now();
+        let process_start = std::time::Instant::now();
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(|| {
+            run_turn_catching_panic(&emitter, 1, 0, 0.0, &task_start, &process_start, || {
+                let _guard = DropHeartbeat {
+                    emitter: emitter.clone(),
+                };
+                panic!("runtime exploded with live guard")
+            })
+        });
+        std::panic::set_hook(prev_hook);
+
+        assert!(caught.is_err(), "the panic must be resumed, not swallowed");
+        assert_eq!(
+            recorder.types(),
+            vec![
+                "heartbeat".to_string(),
+                "error".to_string(),
+                "turn_end".to_string(),
+                "task_end".to_string(),
+                "process_end".to_string(),
+            ],
+            "closure-owned guards must drop before panic close events"
+        );
+    }
+
+    struct DropHeartbeat {
+        emitter: chela_transport::StreamEmitter,
+    }
+
+    impl Drop for DropHeartbeat {
+        fn drop(&mut self) {
+            self.emitter.emit_lossy(&chela_transport::Event::Heartbeat {
+                heartbeat_unix_secs: 1,
+                context_pct: None,
+            });
+        }
+    }
+
+    /// chela#366: all four production call sites must create the heartbeat
+    /// guard inside the closure passed to `run_turn_catching_panic`, before the
+    /// actual runtime turn call. This is a source-level closure-body check (not
+    /// a line-order window): hoisting or deleting any production guard makes
+    /// that wrapper's closure body miss `start_heartbeat(` and fails.
+    #[test]
+    fn production_heartbeat_guards_are_inside_panic_catcher_closures() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let bytes = prod.as_bytes();
+        let mut sites = 0usize;
+        let needle = "run_turn_catching_panic(";
+        let mut cursor = 0usize;
+        while let Some(rel) = prod[cursor..].find(needle) {
+            let start = cursor + rel;
+            let line_start = prod[..start].rfind('\n').map_or(0, |i| i + 1);
+            let line = &prod[line_start..start];
+            if line.trim_start().starts_with("fn ") || line.trim_start().starts_with("///") {
+                cursor = start + needle.len();
+                continue;
+            }
+            let call_end = matching_delimiter(bytes, start + needle.len() - 1, b'(', b')')
+                .expect("wrapper call has balanced parens");
+            let call = &prod[start..=call_end];
+            let closure_rel = call
+                .find("|| {")
+                .expect("wrapper call passes a block closure");
+            let closure_open = start + closure_rel + "|| ".len();
+            let closure_close = matching_delimiter(bytes, closure_open, b'{', b'}')
+                .expect("closure body has balanced braces");
+            let body = &prod[closure_open + 1..closure_close];
+            let heartbeat = body
+                .find("start_heartbeat(")
+                .expect("heartbeat guard must be created inside the wrapper closure");
+            let turn = body
+                .find("runtime.run_turn")
+                .expect("runtime turn call must be inside the wrapper closure");
+            assert!(
+                heartbeat < turn,
+                "heartbeat guard must be created before the runtime turn at wrapper byte {start}"
+            );
+            sites += 1;
+            cursor = call_end + 1;
+        }
+        assert_eq!(sites, 4, "expected the 4 production wrapper call sites");
+    }
+
+    fn matching_delimiter(src: &[u8], open: usize, left: u8, right: u8) -> Option<usize> {
+        assert_eq!(
+            src[open], left,
+            "matching_delimiter called at the opening delimiter"
+        );
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < src.len() {
+            match src[i] {
+                b'/' if src.get(i + 1) == Some(&b'/') => {
+                    i += 2;
+                    while i < src.len() && src[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'/' if src.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'\'' | b'"' => {
+                    let quote = src[i];
+                    i += 1;
+                    while i < src.len() {
+                        if src[i] == b'\\' {
+                            i += 2;
+                        } else if src[i] == quote {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                b if b == left => depth += 1,
+                b if b == right => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// chela#368: every production `run_turn*` call must go through
+    /// `run_turn_catching_panic` — protected by a source-level assertion,
+    /// not convention. A future CLI path calling `runtime.run_turn(...)`
+    /// directly re-opens the chela#282 truncated-stream class with nothing
+    /// failing; this test is what fails.
+    ///
+    /// Invariant: in the production portion of this file (everything before
+    /// `#[cfg(test)]`), the number of `.run_turn`/`.run_turn_with_skill`
+    /// method calls EQUALS the number of `run_turn_catching_panic(` call
+    /// sites (the `fn` definition and doc comments excluded from that
+    /// count). Every legitimate new turn site adds one to each side; an
+    /// unwrapped site normally adds only to the left and trips this test. This
+    /// is a pragmatic source tripwire, not a Rust lexer; keep the shape simple
+    /// and add a real wrapper site for every new turn execution path.
+    #[test]
+    fn run_turn_production_calls_are_wrapped_by_panic_catcher() {
+        const SRC: &str = include_str!("main.rs");
+        let prod: &str = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let mut wrapped = 0usize;
+        let mut direct = 0usize;
+        for line in prod.lines() {
+            let t = line.trim_start();
+            if t.starts_with("fn run_turn_catching_panic") || t.starts_with("///") {
+                continue; // definition + doc comments, not call sites
+            }
+            if line.contains("run_turn_catching_panic(") {
+                wrapped += 1;
+            }
+            if line.contains(".run_turn") {
+                direct += 1;
+            }
+        }
+        assert!(
+            wrapped >= 4,
+            "expected >= 4 run_turn_catching_panic production call sites, found {wrapped}"
+        );
+        assert_eq!(
+            direct, wrapped,
+            "every production .run_turn* call must sit inside a \
+run_turn_catching_panic closure (chela#282/#368): {direct} direct calls vs \
+{wrapped} wrapped sites — an unwrapped call site re-opens the \
+truncated-stream gap"
         );
     }
 

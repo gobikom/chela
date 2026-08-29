@@ -141,7 +141,7 @@ chela-rpc = 1500
 # 2891 -> 2900 (chela#382 L3 review): auth retry cap break + error-outcome
 # mapping moved inline (+2 LOC).
 # 2900 -> 2930 (chela#390): user hook config parsing + HookPolicyEngine wiring.
-chela = 2960
+chela = 3020
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -174,7 +174,7 @@ chela = 2960
 # ApiClient reload hooks, universal failed-turn rollback, and interactive
 # auth/policy/error loop handling.
 [total]
-max = 26950
+max = 27020
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

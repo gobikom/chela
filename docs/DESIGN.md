@@ -233,11 +233,15 @@ resume(session_id) -> session                           # reattach from SQLite s
   `claude -p --output-format stream-json` where fields overlap; chela-specific events are
   additive so the existing multi-agents parser degrades gracefully.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
-    `done_failure`, `assistant_stopped`, `context_exhausted`, `error`, or (v1)
-    `interrupted`. `done_failure` is a
+    `done_failure`, `assistant_stopped`, `context_exhausted`, `error`, `panic`, or
+    (v1) `interrupted`. `done_failure` is a
     `done` call whose `success` field said the agent did not accomplish the task; it is
     additive, so `done` keeps its existing meaning and every consumer matching it still
-    works. `turn_end.context_exhausted` is a
+    works. `panic` is additive in the same direction (chela#367): it is emitted only
+    on the run_turn panic path, where the wrapper closes the turn before
+    `resume_unwind` so a consumer keying on `turn_end` does not see an unclosed turn;
+    the terminal `error {code: "panic", fatal: true}` beside it carries the payload
+    message — the stop_reason names the ending, the error event carries the detail. `turn_end.context_exhausted` is a
     separate boolean, omitted when false. The two are independent facts and one string could
     only carry one of them — until chela#35 an exhausted turn reported
     `stop_reason: "context_exhausted"` and the ending was discarded, so a grader could not
@@ -252,7 +256,17 @@ resume(session_id) -> session                           # reattach from SQLite s
     boolean set, exactly as chela#35 left it.
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
   3 = credential could not be resolved at startup, 4 = context exhausted after compaction,
-  10 = internal error.
+  10 = internal error. One exception to the code list itself: a turn that PANICS emits
+  `process_end.exit_code: 101` (chela#370) — the Rust panic exit code the process will
+  actually report as `$?`, not `10`. This is scoped to the panic path: delivery failures
+  can still rewrite the process return after a `ProcessEnd` has already been emitted, so
+  consumers must not treat wire/`$?` equality as a universal invariant. The panic is then
+  re-raised (`resume_unwind`), which preserves the panic hook's message/backtrace; the
+  wrapper emits `error {code: "panic", fatal: true}` +
+  `turn_end {stop_reason: "panic"}` + `task_end {exit_reason: "panic"}` before it goes.
+  `total_cost_usd` on that path is the spend accumulated by tasks completed before the
+  panicking one — a lower bound, since the panicking task's own partial spend is unknowable
+  (chela#369).
   - Two of these are narrower than this list once read as a promise, and are stated as they
     are rather than as they were planned. **3** has two producers: a credential that could
     not be resolved before the run started, and a failed `chela login`. An auth failure that lands
