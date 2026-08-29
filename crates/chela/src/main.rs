@@ -179,6 +179,7 @@ struct CommonOptions {
     /// are subprocess-based, not a direct `ApiClient`.
     fallback_models: Vec<String>,
     resume: bool,
+    continue_session: bool,
     sessions: bool,
     persist: bool,
 }
@@ -258,6 +259,7 @@ impl Cli {
         let mut interactive = false;
         let mut sessions = false;
         let mut resume = false;
+        let mut continue_session = false;
         let mut verbose = false;
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
@@ -287,6 +289,11 @@ impl Cli {
                 }
                 "--resume" => {
                     resume = true;
+                    interactive = true;
+                    index += 1;
+                }
+                "--continue" => {
+                    continue_session = true;
                     interactive = true;
                     index += 1;
                 }
@@ -409,6 +416,7 @@ impl Cli {
                 trusted_paths,
                 fallback_models,
                 resume,
+                continue_session,
                 sessions,
                 persist: true,
             }));
@@ -1473,6 +1481,18 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 open_fresh_session_store()
             }
         }
+    } else if options.continue_session {
+        match SessionStore::resume_latest(&store_path, &cwd_str) {
+            Ok(Some(store)) => {
+                resumed_session_store = true;
+                Some(store)
+            }
+            Ok(None) => open_fresh_session_store(),
+            Err(error) => {
+                eprintln!("[chela] WARNING: continue failed: {error} — starting fresh");
+                open_fresh_session_store()
+            }
+        }
     } else {
         open_fresh_session_store()
     };
@@ -1589,6 +1609,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         trusted_paths: options.trusted_paths,
         fallback_models: options.fallback_models,
         resume: false,
+        continue_session: false,
         sessions: false,
         persist: false,
     }) {
@@ -3516,6 +3537,7 @@ mod tests {
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 resume: false,
+                continue_session: false,
                 sessions: false,
                 persist: true,
             })
@@ -3537,6 +3559,7 @@ mod tests {
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 resume: false,
+                continue_session: false,
                 sessions: false,
                 persist: true,
             })
@@ -3571,6 +3594,7 @@ mod tests {
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 resume: false,
+                continue_session: false,
                 sessions: false,
                 persist: true,
             })
@@ -3787,6 +3811,7 @@ mod tests {
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 resume: false,
+                continue_session: false,
                 sessions: false,
                 persist: true,
             })

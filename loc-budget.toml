@@ -139,7 +139,7 @@ chela-rpc = 1500
 # with persistent-auth guidance; terminal policy remains the only error exit.
 # 2891 -> 2900 (chela#382 L3 review): auth retry cap break + error-outcome
 # mapping moved inline (+2 LOC).
-chela = 2900
+chela = 2920
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -172,7 +172,7 @@ chela = 2900
 # ApiClient reload hooks, universal failed-turn rollback, and interactive
 # auth/policy/error loop handling.
 [total]
-max = 26600
+max = 26650
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
