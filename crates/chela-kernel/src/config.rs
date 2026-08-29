@@ -109,6 +109,7 @@ pub struct ChelaConfig {
     /// private/loopback addresses. Never exposed as a tool argument — the model
     /// cannot vote itself past the SSRF policy. Defaults to `false`.
     allow_private_fetch: bool,
+    hooks: serde_json::Value,
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -135,6 +136,7 @@ impl ChelaConfig {
             oauth: None,
             mcp_servers: HashMap::new(),
             allow_private_fetch: false,
+            hooks: serde_json::Value::Null,
         }
     }
 
@@ -216,6 +218,9 @@ impl ChelaConfig {
                 message: "expected a boolean".to_string(),
             })?;
         }
+        if let Some(hooks) = object.get("hooks") {
+            self.hooks = hooks.clone();
+        }
         Ok(())
     }
 
@@ -292,6 +297,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn allow_private_fetch(&self) -> bool {
         self.allow_private_fetch
+    }
+
+    #[must_use]
+    pub fn hooks(&self) -> &serde_json::Value {
+        &self.hooks
     }
 
     #[must_use]

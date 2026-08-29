@@ -16,6 +16,7 @@ use chela_context::{
     UsageTracker,
 };
 
+use chela_hooks::HookEngine;
 use chela_policy::{
     PolicyContext, PolicyDecision, PolicyEngine, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL,
     UPDATE_TASK_AC_TOOL,
@@ -725,6 +726,7 @@ pub struct ConversationRuntime<C, T> {
     api_client: C,
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
+    hook_engine: Option<HookEngine>,
     /// `None` means never measured — distinct from `Some(PolicyContext::default())`, which
     /// an explicit `.with_policy_context(..)` call chose. See the [`PolicyEngine::check`]
     /// trait doc for why a credential-aware engine must be able to tell the two apart.
@@ -866,6 +868,7 @@ where
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
+            hook_engine: None,
             policy_context: None,
             system_prompt,
             max_iterations: usize::MAX,
@@ -922,6 +925,12 @@ where
     #[must_use]
     pub fn with_policy_engine(mut self, policy_engine: Box<dyn PolicyEngine>) -> Self {
         self.policy_engine = policy_engine;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hook_engine(mut self, hook_engine: HookEngine) -> Self {
+        self.hook_engine = Some(hook_engine);
         self
     }
 
@@ -1843,6 +1852,17 @@ where
                     ..
                 }) = result_message.blocks.first()
                 {
+                    // Phase 1 hook scope: direct ConversationRuntime tool dispatch only.
+                    // agent/ bridge subprocess tools are handled by PolicyAwareBridge and
+                    // will get PostToolUse hooks in Phase 2.
+                    if let Some(hook_engine) = &self.hook_engine {
+                        hook_engine.run_post_tool_use(
+                            tool_name_for_annotation.as_str(),
+                            &input,
+                            output,
+                            *is_error,
+                        );
+                    }
                     self.observer.on_tool_result(tool_use_id, output, *is_error);
                     // A FAILED `done` is not terminal: malformed input comes back as an
                     // error result, and the model must be able to see it and call again.

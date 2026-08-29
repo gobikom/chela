@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chela_context::{pricing_for_model, SessionStore};
+use chela_hooks::{validate_hooks, HookEngine, HookPolicyEngine, HooksSection};
 use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TaskOutcome,
     TurnEnd, TurnObserver, TurnSummary,
@@ -976,6 +977,41 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ))
         }
     };
+    let hooks_section: HooksSection = if config.hooks().is_null() {
+        HooksSection::default()
+    } else {
+        serde_json::from_value(config.hooks().clone()).map_err(|error| {
+            fail(
+                &emitter,
+                ExitCode::Internal,
+                "config",
+                &format!("invalid hooks config: {error}"),
+            )
+        })?
+    };
+    validate_hooks(&hooks_section.pre_tool_use).map_err(|error| {
+        fail(
+            &emitter,
+            ExitCode::Internal,
+            "config",
+            &format!("invalid PreToolUse hooks: {error}"),
+        )
+    })?;
+    validate_hooks(&hooks_section.post_tool_use).map_err(|error| {
+        fail(
+            &emitter,
+            ExitCode::Internal,
+            "config",
+            &format!("invalid PostToolUse hooks: {error}"),
+        )
+    })?;
+    let hook_engine = HookEngine::new(hooks_section);
+    let policy_engine: Box<dyn PolicyEngine> = if hook_engine.has_hooks() {
+        Box::new(HookPolicyEngine::new(policy_engine, hook_engine.clone()))
+    } else {
+        policy_engine
+    };
+
     let model = {
         let raw = options.model.unwrap_or_else(|| config.model().to_string());
         raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
@@ -1530,6 +1566,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         system_prompt,
     )
     .with_policy_context(policy_context)
+    .with_hook_engine(hook_engine)
     .with_max_iterations(config.loop_config().max_iterations);
     runtime.set_turn_number(initial_turn);
     if resumed_completed_count > 0 {

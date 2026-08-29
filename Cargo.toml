@@ -18,6 +18,7 @@ libc = "0.2"
 # ANTHROPIC_BASE_URL check (chela#31 item 4) that hand-rolled parsing gets wrong.
 url = "2"
 chela-context = { path = "crates/chela-context" }
+chela-hooks = { path = "crates/chela-hooks" }
 chela-kernel = { path = "crates/chela-kernel" }
 chela-policy = { path = "crates/chela-policy" }
 chela-providers = { path = "crates/chela-providers" }
@@ -41,3 +42,4 @@ tokio = { version = "1", features = [
     "time",
 ] }
 walkdir = "2"
+wait-timeout = "0.2"

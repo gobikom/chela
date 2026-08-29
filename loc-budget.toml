@@ -71,6 +71,7 @@ chela-tools = 6360
 # instead of resetting it — the exact failure the issue reports.
 chela-providers = 6720
 chela-context = 3500
+chela-hooks = 300
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 chela-transport = 1750
@@ -139,7 +140,8 @@ chela-rpc = 1500
 # with persistent-auth guidance; terminal policy remains the only error exit.
 # 2891 -> 2900 (chela#382 L3 review): auth retry cap break + error-outcome
 # mapping moved inline (+2 LOC).
-chela = 2920
+# 2900 -> 2930 (chela#390): user hook config parsing + HookPolicyEngine wiring.
+chela = 2960
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -172,7 +174,7 @@ chela = 2920
 # ApiClient reload hooks, universal failed-turn rollback, and interactive
 # auth/policy/error loop handling.
 [total]
-max = 26650
+max = 26950
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -195,6 +197,7 @@ max = 26650
 # 1672 -> 1693 (chela#382 L1 review): resume race/runtime task regression tests.
 # 1693 -> 1738 (chela#382 L2): archive_and_save task metadata persistence tests.
 chela-context = 1738
+chela-hooks = 190
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
