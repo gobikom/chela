@@ -647,6 +647,26 @@ impl TurnObserver for CompositeObserver {
         self.a.on_phase_change(from, to, step, total, label);
         call_b_safe!(self, on_phase_change, from, to, step, total, label);
     }
+    fn on_verify_started(&mut self, attempt: u32) {
+        self.a.on_verify_started(attempt);
+        call_b_safe!(self, on_verify_started, attempt);
+    }
+    fn on_verify_result(&mut self, passed: bool, failures: &[String]) {
+        self.a.on_verify_result(passed, failures);
+        call_b_safe!(self, on_verify_result, passed, failures);
+    }
+    fn on_verify_skip(&mut self, reason: &str) {
+        self.a.on_verify_skip(reason);
+        call_b_safe!(self, on_verify_skip, reason);
+    }
+    fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
+        self.a.on_verify_max_attempts(current, max);
+        call_b_safe!(self, on_verify_max_attempts, current, max);
+    }
+    fn on_verify_command(&mut self, command: &str) {
+        self.a.on_verify_command(command);
+        call_b_safe!(self, on_verify_command, command);
+    }
 }
 
 /// Prints tool calls, results, and assistant text inline to stderr when `--verbose` is active.
@@ -750,6 +770,34 @@ impl TurnObserver for VerboseObserver {
             self.dim(&format!("[compact] {before} → {after} tokens"))
         );
     }
+    fn on_verify_started(&mut self, attempt: u32) {
+        eprintln!("{}", self.dim(&format!("[verify] attempt {attempt}")));
+    }
+    fn on_verify_result(&mut self, passed: bool, failures: &[String]) {
+        if passed {
+            eprintln!("{}", self.dim("[verify] all checks passed"));
+        } else {
+            eprintln!(
+                "{}",
+                self.dim(&format!("[verify] {} check(s) failed", failures.len()))
+            );
+        }
+    }
+    fn on_verify_skip(&mut self, reason: &str) {
+        eprintln!("{}", self.dim(&format!("[verify:skip] {reason}")));
+    }
+    fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
+        eprintln!(
+            "{}",
+            self.dim(&format!(
+                "[verify] max attempts reached ({current}/{max}) — accepting done"
+            ))
+        );
+    }
+    fn on_verify_command(&mut self, command: &str) {
+        let display = self.truncate(command, "[verify:cmd] ".len());
+        eprintln!("{}{display}", self.dim("[verify:cmd] "));
+    }
 }
 
 /// Lock the text renderer, recovering from a poisoned mutex with a one-time
@@ -803,6 +851,25 @@ impl TurnObserver for TextObserver {
     }
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
+    }
+    fn on_verify_started(&mut self, attempt: u32) {
+        eprintln!("[verify] starting verification (attempt {attempt})");
+    }
+    fn on_verify_result(&mut self, passed: bool, failures: &[String]) {
+        if passed {
+            eprintln!("[verify] all checks passed");
+        } else {
+            eprintln!("[verify] {} check(s) failed", failures.len());
+        }
+    }
+    fn on_verify_skip(&mut self, reason: &str) {
+        eprintln!("[verify] skipped: {reason}");
+    }
+    fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
+        eprintln!("[verify] max attempts reached ({current}/{max}) — accepting done");
+    }
+    fn on_verify_command(&mut self, command: &str) {
+        eprintln!("[verify] running: {command}");
     }
 }
 
@@ -1567,7 +1634,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     )
     .with_policy_context(policy_context)
     .with_hook_engine(hook_engine)
-    .with_max_iterations(config.loop_config().max_iterations);
+    .with_max_iterations(config.loop_config().max_iterations)
+    .with_verify_config(config.verify_config().clone());
     runtime.set_turn_number(initial_turn);
     if resumed_completed_count > 0 {
         runtime.set_completed_task_count(resumed_completed_count);

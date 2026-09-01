@@ -23,6 +23,10 @@ const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
 /// chela#290: operator-only SSRF carve-out for the `http_fetch` tool. When
 /// "1"/"true", `http_fetch` may reach private/loopback/link-local addresses.
 const ALLOW_PRIVATE_FETCH_ENV: &str = "CHELA_ALLOW_PRIVATE_FETCH";
+const VERIFY_BEFORE_DONE_ENV: &str = "CHELA_VERIFY_BEFORE_DONE";
+const VERIFY_COMMANDS_ENV: &str = "CHELA_VERIFY_COMMANDS";
+const TEST_AFTER_EDIT_ENV: &str = "CHELA_TEST_AFTER_EDIT";
+const MAX_VERIFY_ATTEMPTS_ENV: &str = "CHELA_MAX_VERIFY_ATTEMPTS";
 
 const DEFAULT_MODEL: &str = "claude-sonnet-5";
 /// chela#350: SAFETY BACKSTOP against a provider that never stops emitting tool
@@ -33,6 +37,7 @@ const DEFAULT_MODEL: &str = "claude-sonnet-5";
 /// (compaction flow); this backstop only catches true infinite loops.
 const DEFAULT_MAX_ITERATIONS: usize = 10_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
+const DEFAULT_MAX_VERIFY_ATTEMPTS: u32 = 5;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -98,6 +103,28 @@ impl Default for LoopConfig {
     }
 }
 
+/// chela#287: verification checks that must pass before the `done` tool ends a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyConfig {
+    pub verify_before_done: bool,
+    pub verify_commands: Vec<String>,
+    pub verify_require_all_acs: bool,
+    pub max_verify_attempts: u32,
+    pub test_after_edit: Option<String>,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            verify_before_done: false,
+            verify_commands: Vec::new(),
+            verify_require_all_acs: true,
+            max_verify_attempts: DEFAULT_MAX_VERIFY_ATTEMPTS,
+            test_after_edit: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChelaConfig {
     home: PathBuf,
@@ -110,6 +137,7 @@ pub struct ChelaConfig {
     /// cannot vote itself past the SSRF policy. Defaults to `false`.
     allow_private_fetch: bool,
     hooks: serde_json::Value,
+    verify: VerifyConfig,
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -137,6 +165,7 @@ impl ChelaConfig {
             mcp_servers: HashMap::new(),
             allow_private_fetch: false,
             hooks: serde_json::Value::Null,
+            verify: VerifyConfig::default(),
         }
     }
 
@@ -221,6 +250,9 @@ impl ChelaConfig {
         if let Some(hooks) = object.get("hooks") {
             self.hooks = hooks.clone();
         }
+        if let Some(verify) = object.get("verify") {
+            self.verify = parse_verify_config(verify)?;
+        }
         Ok(())
     }
 
@@ -259,6 +291,38 @@ impl ChelaConfig {
                     });
                 }
             };
+        }
+        if let Some(raw) = non_empty_env(VERIFY_BEFORE_DONE_ENV) {
+            match raw.as_str() {
+                "1" | "true" | "TRUE" | "True" => self.verify.verify_before_done = true,
+                "0" | "false" | "FALSE" | "False" => self.verify.verify_before_done = false,
+                other => {
+                    return Err(ConfigError::Field {
+                        key: VERIFY_BEFORE_DONE_ENV,
+                        message: format!(
+                            "expected 1/true/0/false, got {other:?} — refusing to guess"
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(raw) = non_empty_env(VERIFY_COMMANDS_ENV) {
+            self.verify.verify_commands = raw
+                .split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(raw) = non_empty_env(TEST_AFTER_EDIT_ENV) {
+            self.verify.test_after_edit = Some(raw);
+        }
+        if let Some(raw) = non_empty_env(MAX_VERIFY_ATTEMPTS_ENV) {
+            let parsed = env_u64(&raw, MAX_VERIFY_ATTEMPTS_ENV)?;
+            self.verify.max_verify_attempts =
+                u32::try_from(parsed).map_err(|_| ConfigError::Field {
+                    key: MAX_VERIFY_ATTEMPTS_ENV,
+                    message: format!("{parsed} is out of range"),
+                })?;
         }
         Ok(())
     }
@@ -302,6 +366,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn hooks(&self) -> &serde_json::Value {
         &self.hooks
+    }
+
+    #[must_use]
+    pub fn verify_config(&self) -> &VerifyConfig {
+        &self.verify
     }
 
     #[must_use]
@@ -569,6 +638,63 @@ fn parse_oauth(value: &Value) -> Result<OAuthConfig, ConfigError> {
     })
 }
 
+fn parse_verify_config(value: &Value) -> Result<VerifyConfig, ConfigError> {
+    let object = value.as_object().ok_or_else(|| ConfigError::Field {
+        key: "verify",
+        message: "expected an object".to_string(),
+    })?;
+    let mut config = VerifyConfig::default();
+    if let Some(enabled) = object.get("verify_before_done") {
+        config.verify_before_done = enabled.as_bool().ok_or_else(|| ConfigError::Field {
+            key: "verify.verify_before_done",
+            message: "expected a boolean".to_string(),
+        })?;
+    }
+    if let Some(commands) = object.get("verify_commands") {
+        config.verify_commands = commands
+            .as_array()
+            .ok_or_else(|| ConfigError::Field {
+                key: "verify.verify_commands",
+                message: "expected an array of strings".to_string(),
+            })?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| ConfigError::Field {
+                        key: "verify.verify_commands",
+                        message: "each command must be a string".to_string(),
+                    })
+                    .map(ToOwned::to_owned)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    if let Some(require) = object.get("verify_require_all_acs") {
+        config.verify_require_all_acs = require.as_bool().ok_or_else(|| ConfigError::Field {
+            key: "verify.verify_require_all_acs",
+            message: "expected a boolean".to_string(),
+        })?;
+    }
+    if let Some(max) = object.get("max_verify_attempts") {
+        let raw = json_u64(max, "verify.max_verify_attempts")?;
+        config.max_verify_attempts = u32::try_from(raw).map_err(|_| ConfigError::Field {
+            key: "verify.max_verify_attempts",
+            message: format!("{raw} is out of range"),
+        })?;
+    }
+    if let Some(test_cmd) = object.get("test_after_edit") {
+        config.test_after_edit = Some(
+            test_cmd
+                .as_str()
+                .ok_or_else(|| ConfigError::Field {
+                    key: "verify.test_after_edit",
+                    message: "expected a string".to_string(),
+                })?
+                .to_string(),
+        );
+    }
+    Ok(config)
+}
+
 // Integer parsing is split into "get a u64 from this source" and "narrow it to the
 // target type, rejecting zero". Both the file path and the env path share the second
 // half, so a bound can never be validated one way from JSON and another from the
@@ -627,9 +753,10 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        LoopConfig, ALLOW_PRIVATE_FETCH_ENV, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS,
-        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
-        MODEL_ENV,
+        LoopConfig, VerifyConfig, ALLOW_PRIVATE_FETCH_ENV, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS,
+        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_VERIFY_ATTEMPTS, DEFAULT_MODEL, MAX_ITERATIONS_ENV,
+        MAX_OUTPUT_TOKENS_ENV, MAX_VERIFY_ATTEMPTS_ENV, MODEL_ENV, TEST_AFTER_EDIT_ENV,
+        VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -663,6 +790,11 @@ mod tests {
             "CHELA_SESSION_NAME",
             "CHELA_LOG_PROMPTS",
             ALLOW_PRIVATE_FETCH_ENV,
+            // Verify vars (chela#287).
+            VERIFY_BEFORE_DONE_ENV,
+            VERIFY_COMMANDS_ENV,
+            TEST_AFTER_EDIT_ENV,
+            MAX_VERIFY_ATTEMPTS_ENV,
         ];
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
@@ -1340,5 +1472,170 @@ mod tests {
             )
             .expect_err("string timeout_secs must be rejected");
         assert!(error.to_string().contains("timeout_secs"));
+    }
+
+    // ---------------------------------------------------------- verify config (#287)
+
+    #[test]
+    fn verify_config_defaults() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        let verify = config.verify_config();
+        assert!(!verify.verify_before_done);
+        assert!(verify.verify_commands.is_empty());
+        assert!(verify.verify_require_all_acs);
+        assert_eq!(verify.max_verify_attempts, DEFAULT_MAX_VERIFY_ATTEMPTS);
+        assert!(verify.test_after_edit.is_none());
+    }
+
+    #[test]
+    fn verify_config_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "verify": {
+                        "verify_before_done": true,
+                        "verify_commands": ["cargo test", "cargo clippy"],
+                        "verify_require_all_acs": false,
+                        "max_verify_attempts": 3,
+                        "test_after_edit": "cargo check"
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("verify config should apply");
+
+        let verify = config.verify_config();
+        assert!(verify.verify_before_done);
+        assert_eq!(verify.verify_commands, vec!["cargo test", "cargo clippy"]);
+        assert!(!verify.verify_require_all_acs);
+        assert_eq!(verify.max_verify_attempts, 3);
+        assert_eq!(verify.test_after_edit.as_deref(), Some("cargo check"));
+    }
+
+    #[test]
+    fn verify_config_partial_file_keeps_defaults() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "verify": {
+                        "verify_before_done": true
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("partial verify config should apply");
+
+        let verify = config.verify_config();
+        assert!(verify.verify_before_done);
+        assert!(verify.verify_commands.is_empty());
+        assert!(verify.verify_require_all_acs);
+        assert_eq!(verify.max_verify_attempts, DEFAULT_MAX_VERIFY_ATTEMPTS);
+        assert!(verify.test_after_edit.is_none());
+    }
+
+    #[test]
+    fn verify_config_rejects_non_object() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"verify": "not-an-object"}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("non-object verify must be rejected");
+        assert!(error.to_string().contains("expected an object"));
+    }
+
+    #[test]
+    fn verify_config_rejects_non_string_command() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"verify": {"verify_commands": [42]}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("non-string command must be rejected");
+        assert!(error.to_string().contains("must be a string"));
+    }
+
+    #[test]
+    fn verify_env_enables_verify() {
+        with_env(&[(VERIFY_BEFORE_DONE_ENV, Some("1"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert!(config.verify_config().verify_before_done);
+        });
+        with_env(&[(VERIFY_BEFORE_DONE_ENV, Some("false"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert!(!config.verify_config().verify_before_done);
+        });
+    }
+
+    #[test]
+    fn verify_env_rejects_invalid_bool() {
+        with_env(&[(VERIFY_BEFORE_DONE_ENV, Some("yes"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let error = config.apply_env().expect_err("must reject invalid bool");
+            assert!(error.to_string().contains("refusing to guess"));
+        });
+    }
+
+    #[test]
+    fn verify_env_commands_split_on_semicolon() {
+        with_env(
+            &[(VERIFY_COMMANDS_ENV, Some("cargo test ; cargo clippy"))],
+            || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config.apply_env().expect("env should apply");
+                assert_eq!(
+                    config.verify_config().verify_commands,
+                    vec!["cargo test", "cargo clippy"]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn verify_env_test_after_edit() {
+        with_env(&[(TEST_AFTER_EDIT_ENV, Some("cargo check"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert_eq!(
+                config.verify_config().test_after_edit.as_deref(),
+                Some("cargo check")
+            );
+        });
+    }
+
+    #[test]
+    fn verify_env_max_attempts() {
+        with_env(&[(MAX_VERIFY_ATTEMPTS_ENV, Some("3"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert_eq!(config.verify_config().max_verify_attempts, 3);
+        });
+    }
+
+    #[test]
+    fn verify_env_max_attempts_allows_zero() {
+        with_env(&[(MAX_VERIFY_ATTEMPTS_ENV, Some("0"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_env()
+                .expect("zero must be accepted for verify — it disables the gate");
+            assert_eq!(config.verify_config().max_verify_attempts, 0);
+        });
+    }
+
+    #[test]
+    fn verify_config_absent_in_file_stays_default() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(&json!({"model": "test"}), &PathBuf::from("config.json"))
+            .expect("config without verify should apply");
+        assert!(!config.verify_config().verify_before_done);
+        assert!(config.verify_config().verify_commands.is_empty());
     }
 }

@@ -57,7 +57,8 @@ chela-kernel = 6000
 # 6320 -> 6360 (chela#382 L3): reload_credentials forwarding for
 # runtime provider wrappers — Anthropic re-resolves auth and drops agent/
 # subprocess state; OpenAI/GLM and ChatGPT/Codex rebuild cached credentials.
-chela-tools = 6360
+# 6360 -> 6370 (chela#287): skip_verify field in DoneInput + done tool schema.
+chela-tools = 6370
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
 # from thClaws. A second provider family is exactly the growth this budget exists
@@ -141,7 +142,9 @@ chela-rpc = 1500
 # 2891 -> 2900 (chela#382 L3 review): auth retry cap break + error-outcome
 # mapping moved inline (+2 LOC).
 # 2900 -> 2930 (chela#390): user hook config parsing + HookPolicyEngine wiring.
-chela = 3020
+# 3020 -> 3080 (chela#287): on_verify_* observer implementations in
+# TextObserver, VerboseObserver, and CompositeObserver + verify config wiring.
+chela = 3080
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -173,8 +176,12 @@ chela = 3020
 # 26450 -> 26519 (chela#382 L3): non-destructive error handling across
 # ApiClient reload hooks, universal failed-turn rollback, and interactive
 # auth/policy/error loop handling.
+# 27020 -> 27300 (chela#287): verify-before-done gate — VerifyConfig (~65),
+# VerifyCommandRunner + verify gate + auto-test hook (~240), skip_verify (~8).
+# 27300 -> 27450 (chela#287 review fixes): timeout-aware VerifyCommandRunner (+40),
+# observer implementations in binary (+56), callback AC filter, exhaustion annotation.
 [total]
-max = 27020
+max = 27450
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -249,7 +256,7 @@ chela-hooks = 190
 # suppress/restore helpers for test isolation.
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
-chela-kernel = 5649 # chela#382 L3: non-transient rollback update + Box<dyn> reload forwarding test
+chela-kernel = 6112 # chela#287: verify-before-done integration tests (+463 test LOC)
 chela-policy = 611
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool

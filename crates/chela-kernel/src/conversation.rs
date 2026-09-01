@@ -489,6 +489,131 @@ impl std::error::Error for RuntimeError {}
 /// fifth of the window unused, which is what an earlier version of this did.
 const CRITICAL_OCCUPANCY_PCT: f32 = 95.0;
 
+/// chela#287: structured result from a verification command run via
+/// `execute_bash` directly (bypassing model tool policy).
+struct VerifyCommandResult {
+    stdout: String,
+    stderr: String,
+    return_code: Option<i32>,
+    timed_out: bool,
+    #[allow(dead_code)]
+    truncated: bool,
+}
+
+/// chela#287: run a verification command directly via `std::process::Command`,
+/// bypassing tool_executor (intentionally no policy gate, no cache interaction).
+/// Operator-configured commands are kernel-internal, not model-initiated.
+/// 120s timeout matching the bash tool's default — a hung command is killed.
+fn run_verify_command(command: &str) -> VerifyCommandResult {
+    use std::io::Read;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let mut child = match Command::new("bash")
+        .arg("-c")
+        .arg(command)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            return VerifyCommandResult {
+                stdout: String::new(),
+                stderr: e.to_string(),
+                return_code: Some(-1),
+                timed_out: false,
+                truncated: false,
+            };
+        }
+    };
+
+    // Drain stdout/stderr on background threads to prevent pipe-buffer
+    // deadlock (Linux default 64KB). Without this, a child writing >64KB
+    // blocks on write() and never exits, causing a spurious timeout.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let timeout = Duration::from_secs(120);
+    let start = Instant::now();
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_thread.join().unwrap_or_default();
+                let stderr = stderr_thread.join().unwrap_or_default();
+                let return_code = if status.success() {
+                    None
+                } else {
+                    Some(status.code().unwrap_or(-1))
+                };
+                return VerifyCommandResult {
+                    stdout,
+                    stderr,
+                    return_code,
+                    timed_out: false,
+                    truncated: false,
+                };
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stdout = stdout_thread.join().unwrap_or_default();
+                    let stderr = stderr_thread.join().unwrap_or_default();
+                    return VerifyCommandResult {
+                        stdout,
+                        stderr,
+                        return_code: None,
+                        timed_out: true,
+                        truncated: false,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return VerifyCommandResult {
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                    return_code: Some(-1),
+                    timed_out: false,
+                    truncated: false,
+                };
+            }
+        }
+    }
+}
+
+/// chela#287: outcome of the verify-before-done gate.
+enum VerifyResult {
+    Passed,
+    Failed(Vec<String>),
+}
+
+/// chela#287: append text to a tool result message's output field.
+fn append_to_tool_result(msg: &mut ConversationMessage, text: &str) {
+    if let Some(ContentBlock::ToolResult { output, .. }) = msg.blocks.first_mut() {
+        output.push_str(text);
+    }
+}
+
 /// Name of the tool whose successful call ends the turn.
 ///
 /// Defined here rather than in `chela-tools` because the loop is what gives it meaning;
@@ -671,6 +796,16 @@ pub trait TurnObserver {
         _label: Option<&str>,
     ) {
     }
+    /// chela#287: verify-before-done gate started a verification pass.
+    fn on_verify_started(&mut self, _attempt: u32) {}
+    /// chela#287: verify-before-done gate completed.
+    fn on_verify_result(&mut self, _passed: bool, _failures: &[String]) {}
+    /// chela#287: model requested skip_verify — audit-logged.
+    fn on_verify_skip(&mut self, _reason: &str) {}
+    /// chela#287: max verify attempts reached — done accepted with warning.
+    fn on_verify_max_attempts(&mut self, _current: u32, _max: u32) {}
+    /// chela#287: an operator-configured verify command is about to run.
+    fn on_verify_command(&mut self, _command: &str) {}
 }
 
 /// Observer that discards everything, for callers that do not stream.
@@ -755,6 +890,10 @@ pub struct ConversationRuntime<C, T> {
     completed_task_offset: u32,
     completed_tasks: Vec<CompletedTask>,
     session_store: Option<SessionStore>,
+    /// chela#287: operator-configured verify-before-done settings.
+    verify_config: crate::config::VerifyConfig,
+    /// chela#287: how many times verify failed in the current turn.
+    verify_attempt_count: u32,
 }
 
 impl CompletedTask {
@@ -883,6 +1022,8 @@ where
             completed_task_offset: 0,
             completed_tasks: Vec::new(),
             session_store: None,
+            verify_config: crate::config::VerifyConfig::default(),
+            verify_attempt_count: 0,
         }
     }
 
@@ -953,6 +1094,90 @@ where
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.max_iterations = max_iterations;
         self
+    }
+
+    /// chela#287: configure verify-before-done gate.
+    #[must_use]
+    pub fn with_verify_config(mut self, config: crate::config::VerifyConfig) -> Self {
+        self.verify_config = config;
+        self
+    }
+
+    /// chela#287: whether the verify gate should run before accepting `done`.
+    fn should_verify_done(&self, skip_verify: bool) -> bool {
+        if !self.verify_config.verify_before_done {
+            return false;
+        }
+        if skip_verify {
+            return false;
+        }
+        if self.verify_attempt_count >= self.verify_config.max_verify_attempts {
+            return false;
+        }
+        true
+    }
+
+    /// chela#287: run all configured verification checks.
+    fn run_verify_checks(&mut self) -> VerifyResult {
+        if let Some(ref mut ts) = self.task_state {
+            ts.phase = TaskPhase::Verifying;
+        }
+        self.observer
+            .on_verify_started(self.verify_attempt_count + 1);
+
+        let mut failures = Vec::new();
+
+        // Check 1: AC status (conditional — only when TaskState exists)
+        if self.verify_config.verify_require_all_acs {
+            if let Some(ref ts) = self.task_state {
+                for ac in &ts.acceptance_criteria {
+                    // The system-managed callback AC is excluded: the model
+                    // cannot self-certify it — the binary's safety net owns
+                    // delivery. Matches apply_task_phase's filter.
+                    if ac.id == "callback" {
+                        continue;
+                    }
+                    if ac.status != AcStatus::Passed {
+                        failures.push(format!(
+                            "AC {} ({}) is {:?}, expected Passed",
+                            ac.id, ac.description, ac.status
+                        ));
+                    }
+                }
+            } else {
+                self.observer.on_verify_skip(
+                    "verify_require_all_acs enabled but no TaskState tracked — AC check skipped",
+                );
+            }
+        }
+
+        // Check 2: verify_commands via VerifyCommandRunner (bypasses policy)
+        for cmd in &self.verify_config.verify_commands.clone() {
+            self.observer.on_verify_command(cmd);
+            let result = run_verify_command(cmd);
+            if result.timed_out {
+                failures.push(format!("verify command timed out: `{cmd}`"));
+            } else if let Some(code) = result.return_code {
+                let output_preview = if result.stderr.is_empty() {
+                    result.stdout.chars().take(500).collect::<String>()
+                } else {
+                    result.stderr.chars().take(500).collect::<String>()
+                };
+                failures.push(format!(
+                    "verify command failed (exit {}): `{cmd}`\n{}",
+                    code, output_preview
+                ));
+            }
+        }
+
+        self.observer
+            .on_verify_result(failures.is_empty(), &failures);
+
+        if failures.is_empty() {
+            VerifyResult::Passed
+        } else {
+            VerifyResult::Failed(failures)
+        }
     }
 
     /// chela#303: execute a skill's bash steps under runtime policy.
@@ -1502,6 +1727,7 @@ where
         &mut self,
         user_input: impl Into<String>,
     ) -> Result<TurnSummary, RuntimeError> {
+        self.verify_attempt_count = 0;
         self.ensure_task_bookmark();
         self.turn_number += 1;
         // chela#347 (AC4): publish the turn counter for the annotation path —
@@ -1845,6 +2071,28 @@ where
                         tool_name_for_annotation.as_str(),
                     );
                 }
+                // chela#287 AC9: auto-test hook after edit/write (informational, not blocking)
+                if (tool_name_for_annotation == "edit_file"
+                    || tool_name_for_annotation == "write_file")
+                    && !result_is_error(&result_message)
+                    && self.verify_config.test_after_edit.is_some()
+                {
+                    let test_cmd = self.verify_config.test_after_edit.as_ref().unwrap();
+                    let test_result = run_verify_command(test_cmd);
+                    let test_output = if test_result.timed_out {
+                        format!("\n\n[auto-test: `{test_cmd}` TIMED OUT]")
+                    } else if let Some(code) = test_result.return_code {
+                        let preview = if test_result.stderr.is_empty() {
+                            test_result.stdout.chars().take(500).collect::<String>()
+                        } else {
+                            test_result.stderr.chars().take(500).collect::<String>()
+                        };
+                        format!("\n\n[auto-test: `{test_cmd}` FAILED (exit {code})]\n{preview}")
+                    } else {
+                        format!("\n\n[auto-test: `{test_cmd}` PASSED]")
+                    };
+                    append_to_tool_result(&mut result_message, &test_output);
+                }
                 if let Some(ContentBlock::ToolResult {
                     tool_use_id,
                     output,
@@ -1871,11 +2119,77 @@ where
                     // The FIRST successful `done` in a batch decides. A second one cannot
                     // overwrite a reported failure with a success, which is the direction
                     // that would launder a bad run into exit 0.
+                    //
+                    // chela#287: verify-before-done gate. When enabled, a successful
+                    // `done` runs verification checks before the turn is accepted.
                     if is_done_tool && !*is_error && done_outcome.is_none() {
-                        // done_blocked_by_task_state is checked ABOVE as a
-                        // match arm — if we reach here, phase is Done (or no
-                        // task_state exists), so it's safe to accept.
-                        done_outcome = Some(done_reported_success(reported_success_field(&input)));
+                        let reported_success =
+                            done_reported_success(reported_success_field(&input));
+
+                        if !reported_success {
+                            // AC13: success:false bypasses verify entirely
+                            done_outcome = Some(false);
+                        } else {
+                            // AC7: parse skip_verify from Value, not raw string
+                            let skip_verify = serde_json::from_str::<serde_json::Value>(&input)
+                                .ok()
+                                .and_then(|v| v.get("skip_verify")?.as_bool())
+                                .unwrap_or(false);
+
+                            if self.should_verify_done(skip_verify) {
+                                match self.run_verify_checks() {
+                                    VerifyResult::Passed => {
+                                        if let Some(ref mut ts) = self.task_state {
+                                            ts.phase = TaskPhase::Done;
+                                        }
+                                        done_outcome = Some(true);
+                                    }
+                                    VerifyResult::Failed(failures) => {
+                                        self.verify_attempt_count += 1;
+                                        if let Some(ref mut ts) = self.task_state {
+                                            ts.phase = TaskPhase::Executing;
+                                        }
+                                        let error_msg = format!(
+                                            "Verification failed (attempt {}/{}):\n{}",
+                                            self.verify_attempt_count,
+                                            self.verify_config.max_verify_attempts,
+                                            failures.join("\n")
+                                        );
+                                        let error_result = ConversationMessage::tool_result(
+                                            tool_use_id.clone(),
+                                            tool_name_for_annotation.clone(),
+                                            error_msg,
+                                            true,
+                                        );
+                                        self.session.push(error_result.clone());
+                                        tool_results.push(error_result);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                if skip_verify {
+                                    self.observer
+                                        .on_verify_skip("skip_verify flag set by model");
+                                }
+                                if self.verify_attempt_count
+                                    >= self.verify_config.max_verify_attempts
+                                    && self.verify_config.verify_before_done
+                                    && self.verify_config.max_verify_attempts > 0
+                                {
+                                    self.observer.on_verify_max_attempts(
+                                        self.verify_attempt_count,
+                                        self.verify_config.max_verify_attempts,
+                                    );
+                                    let warning = format!(
+                                        "\n\n[verify: gave up after {}/{} attempts — verification never passed]",
+                                        self.verify_attempt_count,
+                                        self.verify_config.max_verify_attempts,
+                                    );
+                                    append_to_tool_result(&mut result_message, &warning);
+                                }
+                                done_outcome = Some(true);
+                            }
+                        }
                     }
                 }
 
@@ -6351,6 +6665,355 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert!(RuntimeError::transient("network blip").is_transient());
             assert!(!RuntimeError::new("something else").is_transient());
             assert!(!RuntimeError::auth("expired token").is_transient());
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // chela#287: verify-before-done tests
+    // ----------------------------------------------------------------
+
+    mod verify_before_done_tests {
+        use super::super::{
+            ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
+            SkillPreparer, StaticToolExecutor, StreamOutcome, ToolExecutor, TurnEnd, DONE_TOOL,
+        };
+        use crate::config::VerifyConfig;
+        use crate::permissions::PermissionPolicy;
+        use chela_context::{
+            AcStatus, AcceptanceCriterion, ContentBlock, Session, TaskPhase, TaskState,
+        };
+
+        fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+            StreamOutcome {
+                events,
+                provider_finished: true,
+            }
+        }
+
+        /// API client that emits a `done` tool call on the first request,
+        /// then plain text on all subsequent ones (so the loop stops).
+        struct DoneApi {
+            done_input: String,
+            calls: usize,
+        }
+
+        impl DoneApi {
+            fn success() -> Self {
+                Self {
+                    done_input: r#"{"summary":"all done"}"#.to_string(),
+                    calls: 0,
+                }
+            }
+            fn success_false() -> Self {
+                Self {
+                    done_input: r#"{"summary":"giving up","success":false}"#.to_string(),
+                    calls: 0,
+                }
+            }
+            fn with_skip_verify() -> Self {
+                Self {
+                    done_input: r#"{"summary":"all done","skip_verify":true}"#.to_string(),
+                    calls: 0,
+                }
+            }
+        }
+
+        impl ApiClient for DoneApi {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-done".to_string(),
+                            name: DONE_TOOL.to_string(),
+                            input: self.done_input.clone(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]))
+                } else {
+                    Ok(finished(vec![
+                        AssistantEvent::TextDelta("ok".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+        }
+
+        fn done_executor() -> StaticToolExecutor {
+            StaticToolExecutor::new().register(DONE_TOOL, |input| {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(input).unwrap_or(serde_json::json!({}));
+                let success = parsed
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                Ok(serde_json::json!({
+                    "done": true,
+                    "success": success,
+                    "summary": parsed.get("summary").and_then(|v| v.as_str()).unwrap_or("done"),
+                })
+                .to_string())
+            })
+        }
+
+        fn verify_config_with_failing_cmd() -> VerifyConfig {
+            VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["false".to_string()],
+                verify_require_all_acs: true,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            }
+        }
+
+        fn verify_config_with_passing_cmd() -> VerifyConfig {
+            VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["true".to_string()],
+                verify_require_all_acs: true,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            }
+        }
+
+        /// AC3: verify enabled + command fails → done is blocked, model gets error.
+        /// The loop continues (calls == 2: first done blocked, then text stop).
+        #[test]
+        fn verify_done_blocks_when_verify_enabled_and_command_fails() {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(verify_config_with_failing_cmd());
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            // The turn continues past the blocked done — 2 iterations.
+            assert_eq!(summary.iterations, 2, "done blocked → loop continues");
+            assert_eq!(
+                summary.ended,
+                TurnEnd::AssistantStopped,
+                "turn ends by assistant stop, not Done"
+            );
+
+            // The first tool result should be an error about verification failure.
+            assert!(matches!(
+                &summary.tool_results[0].blocks[0],
+                ContentBlock::ToolResult { is_error: true, output, .. }
+                    if output.contains("Verification failed")
+            ));
+        }
+
+        /// AC4: verify enabled + command succeeds → done accepted normally.
+        #[test]
+        fn verify_done_passes_when_commands_succeed() {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(verify_config_with_passing_cmd());
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(summary.iterations, 1, "done accepted on first try");
+            assert_eq!(summary.ended, TurnEnd::Done);
+        }
+
+        /// AC7: skip_verify flag bypasses the verify gate even with failing commands.
+        #[test]
+        fn verify_skip_verify_bypasses_gate() {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::with_skip_verify(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(verify_config_with_failing_cmd());
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(summary.ended, TurnEnd::Done, "skip_verify bypasses gate");
+            assert_eq!(summary.iterations, 1);
+        }
+
+        /// AC8: max_verify_attempts=0 means verify is effectively disabled.
+        #[test]
+        fn verify_max_attempts_zero_disables_gate() {
+            let config = VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["false".to_string()],
+                max_verify_attempts: 0,
+                ..VerifyConfig::default()
+            };
+
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(config);
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(
+                summary.ended,
+                TurnEnd::Done,
+                "max_attempts=0 → verify disabled"
+            );
+            assert_eq!(summary.iterations, 1);
+        }
+
+        /// AC11: verify works without TaskState — commands run, AC check is skipped.
+        #[test]
+        fn verify_works_without_task_state() {
+            // No task state, verify enabled with failing command → still blocked.
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(verify_config_with_failing_cmd());
+
+            assert!(runtime.task_state().is_none(), "no task state");
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(
+                summary.ended,
+                TurnEnd::AssistantStopped,
+                "verify_commands fail → done blocked even without TaskState"
+            );
+        }
+
+        /// AC13: done(success:false) bypasses verify entirely.
+        #[test]
+        fn verify_success_false_bypasses_verify() {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success_false(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(verify_config_with_failing_cmd());
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(
+                summary.ended,
+                TurnEnd::DoneFailed,
+                "success:false → DoneFailed, verify not run"
+            );
+            assert_eq!(summary.iterations, 1);
+        }
+
+        /// Verify is disabled by default (verify_before_done: false).
+        #[test]
+        fn verify_disabled_by_default() {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            );
+            // No .with_verify_config() → default VerifyConfig
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(summary.ended, TurnEnd::Done, "default = no verify");
+            assert_eq!(summary.iterations, 1);
+        }
+
+        /// AC6: When TaskState exists with failing ACs AND verify_require_all_acs is
+        /// true, the AC check blocks done (in addition to verify_commands).
+        /// This test uses TaskState with phase=Done (so the task-state gate passes)
+        /// and a passing command, but a failing AC.
+        #[test]
+        fn verify_ac_check_blocks_when_ac_not_passed() {
+            let mut session = Session::new();
+            let mut state = TaskState {
+                goal: "test".to_string(),
+                plan: vec![],
+                acceptance_criteria: vec![AcceptanceCriterion {
+                    id: "AC1".to_string(),
+                    description: "must pass".to_string(),
+                    status: AcStatus::Pending,
+                }],
+                phase: TaskPhase::Done,
+            };
+            session.task_state = Some(state.clone());
+
+            let config = VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["true".to_string()],
+                verify_require_all_acs: true,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            };
+
+            let mut runtime = ConversationRuntime::new(
+                session,
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(config);
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(
+                summary.ended,
+                TurnEnd::AssistantStopped,
+                "AC not passed → done blocked despite passing command"
+            );
+            assert!(matches!(
+                &summary.tool_results[0].blocks[0],
+                ContentBlock::ToolResult { is_error: true, output, .. }
+                    if output.contains("AC1") && output.contains("Pending")
+            ));
+        }
+
+        /// AC6 + AC11: verify_require_all_acs with NO TaskState → AC check
+        /// is silently skipped, only verify_commands matter.
+        #[test]
+        fn verify_ac_check_skipped_when_no_task_state() {
+            let config = VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["true".to_string()],
+                verify_require_all_acs: true,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            };
+
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(config);
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(
+                summary.ended,
+                TurnEnd::Done,
+                "no TaskState → AC check skipped, command passes → done accepted"
+            );
         }
     }
 }

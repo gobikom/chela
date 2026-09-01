@@ -417,7 +417,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string" },
-                    "success": { "type": "boolean" }
+                    "success": { "type": "boolean" },
+                    "skip_verify": { "type": "boolean" }
                 },
                 "required": ["summary"],
                 "additionalProperties": false
@@ -1127,6 +1128,11 @@ struct DoneInput {
     /// this stays an `Option` all the way there rather than being defaulted here.
     #[serde(default, deserialize_with = "literal_bool")]
     success: Option<bool>,
+    /// chela#287: model-requested verify bypass (audit-logged by kernel).
+    /// Read by serde's `deny_unknown_fields` gate — not accessed directly.
+    #[serde(default)]
+    #[allow(dead_code)]
+    skip_verify: Option<bool>,
 }
 
 /// Deserialises a present `success` as a literal boolean, so `null` fails here rather than
