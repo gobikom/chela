@@ -146,7 +146,9 @@ chela-rpc = 1500
 # TextObserver, VerboseObserver, and CompositeObserver + verify config wiring.
 # 3080 -> 3110 (chela#286): PolicyChain + GitSafetyPolicy + BudgetPolicy wiring,
 # budget_max_output_tokens in build_policy_context.
-chela = 3110
+# 3110 -> 3140 (chela#365): make_panic_delegation_callback + panic_callback param
+# at all 4 production run_turn_catching_panic call sites.
+chela = 3140
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -357,4 +359,4 @@ chela-transport = 1176
 # with a silenced panic hook, and a passthrough test proving the wrapper adds
 # no events on the non-panic path. (1434, not the 1447 first noted in the PR
 # description — measured after cargo fmt reflowed the new test code.)
-chela = 1462 # chela#382 L1 parse initializer field coverage +12
+chela = 1717 # chela#287+#286: observer on_verify_* impls + PolicyChain wiring tests +255

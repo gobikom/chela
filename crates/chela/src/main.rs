@@ -1799,6 +1799,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         // mode, and the panicking task's own spend is unknowable, so 0.0 is
         // the honest accumulated figure at this point (a lower bound).
         let total_cost_usd_now = 0.0;
+        let panic_cb = make_panic_delegation_callback(&runtime);
         run_turn_catching_panic(
             &emitter,
             1,
@@ -1806,6 +1807,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             total_cost_usd_now,
             &task_start,
             &process_start,
+            panic_cb,
             || {
                 let _heartbeat = if text_renderer.is_none() {
                     Some(emitter.start_heartbeat(context_gauge))
@@ -2089,6 +2091,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             format!("ARGUMENTS:\n{skill_args}")
                         };
+                        let panic_cb = make_panic_delegation_callback(&runtime);
                         run_turn_catching_panic(
                             &emitter,
                             task_number,
@@ -2096,6 +2099,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             total_cost_usd,
                             &task_start,
                             &process_start,
+                            panic_cb,
                             || {
                                 // chela#366: guard inside the closure — Drop joins
                                 // the heartbeat thread before any panic-path close
@@ -2121,6 +2125,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                 }
             } else {
+                let panic_cb = make_panic_delegation_callback(&runtime);
                 run_turn_catching_panic(
                     &emitter,
                     task_number,
@@ -2128,6 +2133,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     total_cost_usd,
                     &task_start,
                     &process_start,
+                    panic_cb,
                     || {
                         // chela#366: guard inside the closure — Drop joins the
                         // heartbeat thread before any panic-path close events
@@ -2142,6 +2148,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 )
             }
         } else {
+            let panic_cb = make_panic_delegation_callback(&runtime);
             run_turn_catching_panic(
                 &emitter,
                 task_number,
@@ -2149,6 +2156,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 total_cost_usd,
                 &task_start,
                 &process_start,
+                panic_cb,
                 || {
                     // chela#366: guard inside the closure — Drop joins the
                     // heartbeat thread before any panic-path close events
@@ -2510,6 +2518,25 @@ fn send_pending_delegation_callback(
     }
 }
 
+/// chela#365: pre-capture delegation info for the panic path callback.
+/// Returns `None` when no delegation is active (interactive mode without delegation).
+/// The returned closure sends a best-effort BLOCKED callback using only the
+/// pre-captured DelegationInfo — it does NOT touch the runtime (which may be
+/// in an inconsistent state mid-unwind).
+fn make_panic_delegation_callback(
+    runtime: &ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+) -> Option<Box<dyn FnOnce()>> {
+    let delegation = runtime.delegation_info()?.clone();
+    let caller = delegation.caller.clone();
+    Some(Box::new(move || {
+        let detail = "PANIC — turn panicked before completion";
+        match chela_kernel::send_delegation_callback(&delegation, "BLOCKED", detail) {
+            Ok(_) => eprintln!("[chela] panic-path auto-callback sent to {caller} [BLOCKED]"),
+            Err(e) => eprintln!("[chela] panic-path auto-callback failed: {e}"),
+        }
+    }))
+}
+
 /// Maps a failed turn onto its exit code and `error.code` (see the module doc for the L1/L2 split).
 /// chela#347 (AC3): the auto-callback's (outcome, detail) pair for a finished
 /// turn. DONE only for a `done`-ended success; everything else — including
@@ -2649,6 +2676,7 @@ fn run_turn_catching_panic<F>(
     total_cost_usd: f64,
     task_start: &std::time::Instant,
     process_start: &std::time::Instant,
+    panic_callback: Option<Box<dyn FnOnce()>>,
     run: F,
 ) -> Result<TurnSummary, RuntimeError>
 where
@@ -2702,6 +2730,12 @@ where
                 // wire matches `$?` exactly.
                 exit_code: 101,
             });
+            // chela#365: best-effort delegation callback on panic path —
+            // the normal send_pending_delegation_callback runs AFTER this
+            // function returns, but resume_unwind means it never executes.
+            if let Some(callback) = panic_callback {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));
+            }
             std::panic::resume_unwind(payload)
         }
     }
@@ -2884,9 +2918,16 @@ mod tests {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let caught = std::panic::catch_unwind(|| {
-            run_turn_catching_panic(&emitter, 1, 0, 12.5, &task_start, &process_start, || {
-                panic!("runtime exploded")
-            })
+            run_turn_catching_panic(
+                &emitter,
+                1,
+                0,
+                12.5,
+                &task_start,
+                &process_start,
+                None,
+                || panic!("runtime exploded"),
+            )
         });
         std::panic::set_hook(prev_hook);
 
@@ -2943,10 +2984,16 @@ mod tests {
         let task_start = std::time::Instant::now();
         let process_start = std::time::Instant::now();
 
-        let outcome =
-            run_turn_catching_panic(&emitter, 1, 0, 0.0, &task_start, &process_start, || {
-                Err(RuntimeError::new("ordinary failure"))
-            });
+        let outcome = run_turn_catching_panic(
+            &emitter,
+            1,
+            0,
+            0.0,
+            &task_start,
+            &process_start,
+            None,
+            || Err(RuntimeError::new("ordinary failure")),
+        );
 
         assert!(outcome.is_err());
         assert!(
@@ -2973,12 +3020,21 @@ mod tests {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let caught = std::panic::catch_unwind(|| {
-            run_turn_catching_panic(&emitter, 1, 0, 0.0, &task_start, &process_start, || {
-                let _guard = DropHeartbeat {
-                    emitter: emitter.clone(),
-                };
-                panic!("runtime exploded with live guard")
-            })
+            run_turn_catching_panic(
+                &emitter,
+                1,
+                0,
+                0.0,
+                &task_start,
+                &process_start,
+                None,
+                || {
+                    let _guard = DropHeartbeat {
+                        emitter: emitter.clone(),
+                    };
+                    panic!("runtime exploded with live guard")
+                },
+            )
         });
         std::panic::set_hook(prev_hook);
 

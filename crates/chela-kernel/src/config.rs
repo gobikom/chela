@@ -29,7 +29,7 @@ const TEST_AFTER_EDIT_ENV: &str = "CHELA_TEST_AFTER_EDIT";
 const MAX_VERIFY_ATTEMPTS_ENV: &str = "CHELA_MAX_VERIFY_ATTEMPTS";
 const BUDGET_MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_BUDGET_MAX_OUTPUT_TOKENS";
 
-const DEFAULT_MODEL: &str = "claude-sonnet-5";
+const DEFAULT_MODEL: &str = "gpt-5.5";
 /// chela#350: SAFETY BACKSTOP against a provider that never stops emitting tool
 /// calls and never reports usage (so context exhaustion cannot fire). This is
 /// NOT an operational limit — legitimate complex tasks routinely run hundreds
