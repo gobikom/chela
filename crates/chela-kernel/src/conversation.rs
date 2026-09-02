@@ -1940,6 +1940,12 @@ where
             self.tool_executor
                 .set_context_pct(self.usage_tracker.context_usage_pct() as u8);
 
+            // chela#286: update budget snapshot before policy evaluation.
+            if let Some(ref mut ctx) = self.policy_context {
+                ctx.budget_spent_output_tokens =
+                    u64::from(self.usage_tracker.cumulative_usage().output_tokens);
+            }
+
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);

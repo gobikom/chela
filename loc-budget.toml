@@ -144,7 +144,9 @@ chela-rpc = 1500
 # 2900 -> 2930 (chela#390): user hook config parsing + HookPolicyEngine wiring.
 # 3020 -> 3080 (chela#287): on_verify_* observer implementations in
 # TextObserver, VerboseObserver, and CompositeObserver + verify config wiring.
-chela = 3080
+# 3080 -> 3110 (chela#286): PolicyChain + GitSafetyPolicy + BudgetPolicy wiring,
+# budget_max_output_tokens in build_policy_context.
+chela = 3110
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -180,8 +182,12 @@ chela = 3080
 # VerifyCommandRunner + verify gate + auto-test hook (~240), skip_verify (~8).
 # 27300 -> 27450 (chela#287 review fixes): timeout-aware VerifyCommandRunner (+40),
 # observer implementations in binary (+56), callback AC filter, exhaustion annotation.
+# 27450 -> 27700 (chela#286): PolicyChain + GitSafetyPolicy + BudgetPolicy (~210 policy),
+# config budget_max_output_tokens (~10 kernel), chain wiring in binary (~20).
+# 27700 -> 27800 (chela#286 review fixes): GitSafetyPolicy bypass fixes (+30 policy),
+# empty-command deny, +refspec detection, safe-merge token check, zero-budget reject.
 [total]
-max = 27450
+max = 27800
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -256,8 +262,8 @@ chela-hooks = 190
 # suppress/restore helpers for test isolation.
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
-chela-kernel = 6112 # chela#287: verify-before-done integration tests (+463 test LOC)
-chela-policy = 611
+chela-kernel = 6170 # chela#286 review: budget zero-reject tests (+15 test LOC)
+chela-policy = 882 # chela#286 review: bypass fix tests (+39 test LOC)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).

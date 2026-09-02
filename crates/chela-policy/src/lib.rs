@@ -49,6 +49,11 @@ pub struct PolicyContext {
     /// a caller that predates #285) — a `PhasePolicyLayer` treats it as "no
     /// phase restriction", so old callers keep their old behaviour.
     pub phase_tag: Option<String>,
+    /// chela#286: budget cap (output tokens). `None` = no cap.
+    /// Updated by the kernel from `UsageTracker` before each tool evaluation.
+    pub budget_max_output_tokens: Option<u64>,
+    /// chela#286: cumulative output tokens spent so far.
+    pub budget_spent_output_tokens: u64,
 }
 
 /// Decides whether a tool call is permitted.
@@ -326,6 +331,259 @@ impl PolicyEngine for PhasePolicyLayer {
     }
 }
 
+// chela#286: blanket impl so `Box<dyn PolicyEngine>` can be used as inner in
+// PolicyChain and PhasePolicyLayer construction sites.
+impl PolicyEngine for Box<dyn PolicyEngine> {
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+        (**self).check(tool_name, input, ctx)
+    }
+    fn policy_id(&self) -> &'static str {
+        (**self).policy_id()
+    }
+}
+
+/// chela#286: evaluates N policies in registration order. First Deny or
+/// DenyTerminal wins; if all Allow, the chain Allows. Empty chain → Allow
+/// (fail-open, same as AllowAllPolicy).
+pub struct PolicyChain {
+    policies: Vec<Box<dyn PolicyEngine>>,
+}
+
+impl PolicyChain {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            policies: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn push(mut self, policy: impl PolicyEngine + 'static) -> Self {
+        self.policies.push(Box::new(policy));
+        self
+    }
+
+    #[must_use]
+    pub fn push_boxed(mut self, policy: Box<dyn PolicyEngine>) -> Self {
+        self.policies.push(policy);
+        self
+    }
+}
+
+impl PolicyEngine for PolicyChain {
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+        for policy in &self.policies {
+            let decision = policy.check(tool_name, input, ctx);
+            if !matches!(decision, PolicyDecision::Allow) {
+                return decision;
+            }
+        }
+        PolicyDecision::Allow
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "chain"
+    }
+}
+
+/// chela#286: blocks `git push` to main/master, `git push --force`, and
+/// direct `gh pr merge` (require safe-merge). Only inspects `bash` tool
+/// calls — non-bash tools pass through.
+///
+/// # Known Limitations (same class as HeadlessPolicy L2)
+///
+/// This policy operates on whitespace-tokenized command strings, NOT parsed
+/// shell AST. The following bypass classes are structurally undetectable:
+/// - Variable indirection: `REF=main; git push origin $REF`
+/// - Shell quoting: `git push origin "main"`
+/// - Line continuation: `git \\\npush origin main`
+/// - Path-qualified binary: `/usr/bin/git push origin main`
+///
+/// Text-level command scanning is a best-effort guardrail, not a security
+/// boundary. For stronger enforcement, use git server-side hooks or branch
+/// protection rules.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GitSafetyPolicy;
+
+impl PolicyEngine for GitSafetyPolicy {
+    fn check(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        _ctx: Option<&PolicyContext>,
+    ) -> PolicyDecision {
+        if tool_name != "bash" {
+            return PolicyDecision::Allow;
+        }
+        let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if command.is_empty() {
+            return PolicyDecision::Deny {
+                policy_id: self.sub_id("unreadable"),
+                reason: "git-safety cannot inspect this bash call's command — \
+                         denying rather than guessing"
+                    .to_string(),
+            };
+        }
+
+        if is_push_to_protected(command) {
+            return PolicyDecision::Deny {
+                policy_id: self.sub_id("push-main"),
+                reason: "blocked: pushing to main/master is not allowed. \
+                         Recovery: create a PR branch instead — \
+                         git checkout -b fix/xxx"
+                    .to_string(),
+            };
+        }
+
+        if is_force_push(command) {
+            return PolicyDecision::Deny {
+                policy_id: self.sub_id("force-push"),
+                reason: "blocked: --force push is not allowed. \
+                         Recovery: use --force-with-lease or create a new commit"
+                    .to_string(),
+            };
+        }
+
+        if is_direct_pr_merge(command) {
+            return PolicyDecision::Deny {
+                policy_id: self.sub_id("direct-merge"),
+                reason: "blocked: direct `gh pr merge` is not allowed. \
+                         Recovery: use safe-merge instead"
+                    .to_string(),
+            };
+        }
+
+        PolicyDecision::Allow
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "git-safety"
+    }
+}
+
+fn is_push_to_protected(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "git" && i + 1 < tokens.len() && tokens[i + 1] == "push" {
+            let mut saw_delete = false;
+            for &token in &tokens[i + 2..] {
+                if token == "--delete" || token == "-d" {
+                    saw_delete = true;
+                }
+                if token.starts_with('-') {
+                    continue;
+                }
+                if !saw_delete && is_protected_ref(token) {
+                    return true;
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_protected_ref(token: &str) -> bool {
+    // Strip leading '+' (git force-push shorthand: +main = force push to main)
+    let token = token.strip_prefix('+').unwrap_or(token);
+    let ref_part = if let Some((_src, dst)) = token.split_once(':') {
+        dst
+    } else {
+        token
+    };
+    // Also strip '+' from dst side of refspec (e.g. HEAD:+main)
+    let ref_part = ref_part.strip_prefix('+').unwrap_or(ref_part);
+    matches!(
+        ref_part,
+        "main" | "master" | "refs/heads/main" | "refs/heads/master"
+    )
+}
+
+fn is_force_push(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "git" && i + 1 < tokens.len() && tokens[i + 1] == "push" {
+            for &token in &tokens[i + 2..] {
+                if token == "--force" || token == "-f" {
+                    return true;
+                }
+                // +refspec is git's force-push shorthand (e.g. +feat/xxx)
+                if token.starts_with('+') && token.len() > 1 && !token.starts_with("+-") {
+                    return true;
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_direct_pr_merge(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    // safe-merge as an actual command token (not substring) exempts the call.
+    if tokens
+        .iter()
+        .any(|&t| t == "safe-merge" || t.ends_with("/safe-merge"))
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "gh"
+            && i + 2 < tokens.len()
+            && tokens[i + 1] == "pr"
+            && tokens[i + 2] == "merge"
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// chela#286: denies all tools when budget exhausted. Uses output tokens
+/// as cost proxy (different models have different pricing; v2 uses tokens,
+/// not USD). Returns DenyTerminal with recovery hint.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BudgetPolicy;
+
+impl PolicyEngine for BudgetPolicy {
+    fn check(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> PolicyDecision {
+        let Some(ctx) = ctx else {
+            return PolicyDecision::Allow;
+        };
+        let Some(max) = ctx.budget_max_output_tokens else {
+            return PolicyDecision::Allow;
+        };
+        if ctx.budget_spent_output_tokens >= max {
+            PolicyDecision::DenyTerminal {
+                policy_id: self.sub_id("exhausted"),
+                reason: format!(
+                    "budget exhausted ({} / {} output tokens used). \
+                     Recovery: checkpoint task state, save session, and handoff to \
+                     a fresh session or escalate to the operator.",
+                    ctx.budget_spent_output_tokens, max
+                ),
+            }
+        } else {
+            PolicyDecision::Allow
+        }
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "budget"
+    }
+}
+
 /// L2: does `input`'s `command` field reference one of `ctx.credential_paths`? `None`
 /// means clean; `Some(reason)` names what matched.
 ///
@@ -511,9 +769,10 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AllowAllPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyContext, PolicyDecision,
-        PolicyEngine, PLANNING_ALLOWED_TOOLS,
+        AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer,
+        PolicyChain, PolicyContext, PolicyDecision, PolicyEngine, PLANNING_ALLOWED_TOOLS,
     };
+    use serde_json::Value;
     use std::path::PathBuf;
 
     fn ctx() -> PolicyContext {
@@ -860,6 +1119,7 @@ mod tests {
             .collect(),
             cwd: PathBuf::from("/tmp"),
             phase_tag: None,
+            ..PolicyContext::default()
         }
     }
 
@@ -1172,5 +1432,311 @@ mod tests {
             "must not claim an explicit flag caused this: {message}"
         );
         assert!(message.contains("auto-detect"), "{message}");
+    }
+
+    // ---- PolicyChain (#286 Step 1) -------------------------------------------------------
+
+    struct DenyMock(&'static str);
+    impl PolicyEngine for DenyMock {
+        fn check(
+            &self,
+            _tool_name: &str,
+            _input: &Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            PolicyDecision::Deny {
+                policy_id: self.0.to_string(),
+                reason: "mock denial".to_string(),
+            }
+        }
+        fn policy_id(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    struct DenyTerminalMock;
+    impl PolicyEngine for DenyTerminalMock {
+        fn check(
+            &self,
+            _tool_name: &str,
+            _input: &Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            PolicyDecision::DenyTerminal {
+                policy_id: "terminal-mock".to_string(),
+                reason: "terminal mock".to_string(),
+            }
+        }
+        fn policy_id(&self) -> &'static str {
+            "terminal-mock"
+        }
+    }
+
+    #[test]
+    fn chain_deny_wins_over_allow() {
+        let chain = PolicyChain::new()
+            .push(AllowAllPolicy)
+            .push(DenyMock("deny-1"));
+        let decision = chain.check("bash", &serde_json::json!({}), None);
+        assert!(
+            matches!(decision, PolicyDecision::Deny { policy_id, .. } if policy_id == "deny-1")
+        );
+    }
+
+    #[test]
+    fn chain_all_allow_returns_allow() {
+        let chain = PolicyChain::new().push(AllowAllPolicy).push(AllowAllPolicy);
+        assert_eq!(
+            chain.check("bash", &serde_json::json!({}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn chain_first_deny_wins() {
+        let chain = PolicyChain::new()
+            .push(DenyMock("first"))
+            .push(AllowAllPolicy);
+        let decision = chain.check("bash", &serde_json::json!({}), None);
+        assert!(matches!(decision, PolicyDecision::Deny { policy_id, .. } if policy_id == "first"));
+    }
+
+    #[test]
+    fn chain_empty_allows() {
+        let chain = PolicyChain::new();
+        assert_eq!(
+            chain.check("bash", &serde_json::json!({}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn chain_deny_terminal_propagates() {
+        let chain = PolicyChain::new()
+            .push(AllowAllPolicy)
+            .push(DenyTerminalMock);
+        let decision = chain.check("bash", &serde_json::json!({}), None);
+        assert!(matches!(decision, PolicyDecision::DenyTerminal { .. }));
+    }
+
+    #[test]
+    fn chain_push_boxed_works() {
+        let inner: Box<dyn PolicyEngine> = Box::new(DenyMock("boxed"));
+        let chain = PolicyChain::new().push_boxed(inner);
+        let decision = chain.check("bash", &serde_json::json!({}), None);
+        assert!(matches!(decision, PolicyDecision::Deny { policy_id, .. } if policy_id == "boxed"));
+    }
+
+    // ---- GitSafetyPolicy (#286 Step 2) ---------------------------------------------------
+
+    use serde_json::json;
+
+    fn git_check(command: &str) -> PolicyDecision {
+        GitSafetyPolicy.check("bash", &json!({"command": command}), None)
+    }
+
+    #[test]
+    fn git_safety_blocks_push_to_main() {
+        assert!(matches!(
+            git_check("git push origin main"),
+            PolicyDecision::Deny { policy_id, reason }
+                if policy_id == "git-safety.push-main" && reason.contains("Recovery")
+        ));
+    }
+
+    #[test]
+    fn git_safety_blocks_push_to_master() {
+        assert!(matches!(
+            git_check("git push origin master"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.push-main"
+        ));
+    }
+
+    #[test]
+    fn git_safety_allows_push_to_feature_branch() {
+        assert_eq!(git_check("git push origin feat/xxx"), PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn git_safety_blocks_force_push() {
+        assert!(matches!(
+            git_check("git push --force origin feat/xxx"),
+            PolicyDecision::Deny { policy_id, reason }
+                if policy_id == "git-safety.force-push" && reason.contains("Recovery")
+        ));
+    }
+
+    #[test]
+    fn git_safety_blocks_force_push_short_flag() {
+        assert!(matches!(
+            git_check("git push -f origin feat/xxx"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.force-push"
+        ));
+    }
+
+    #[test]
+    fn git_safety_allows_force_with_lease() {
+        assert_eq!(
+            git_check("git push --force-with-lease origin feat/xxx"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn git_safety_blocks_direct_gh_pr_merge() {
+        assert!(matches!(
+            git_check("gh pr merge 42"),
+            PolicyDecision::Deny { policy_id, reason }
+                if policy_id == "git-safety.direct-merge" && reason.contains("safe-merge")
+        ));
+    }
+
+    #[test]
+    fn git_safety_allows_safe_merge() {
+        assert_eq!(git_check("safe-merge 42"), PolicyDecision::Allow);
+        assert_eq!(git_check("safe-merge --squash 42"), PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn git_safety_allows_push_delete() {
+        assert_eq!(
+            git_check("git push --delete origin stale-branch"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn git_safety_blocks_refspec_to_main() {
+        assert!(matches!(
+            git_check("git push origin HEAD:main"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.push-main"
+        ));
+    }
+
+    #[test]
+    fn git_safety_blocks_full_ref_to_main() {
+        assert!(matches!(
+            git_check("git push origin refs/heads/main"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.push-main"
+        ));
+    }
+
+    #[test]
+    fn git_safety_allows_non_bash_tools() {
+        assert_eq!(
+            GitSafetyPolicy.check("read_file", &json!({}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    // ---- BudgetPolicy (#286 Step 3) ------------------------------------------------------
+
+    #[test]
+    fn budget_allows_when_no_context() {
+        assert_eq!(
+            BudgetPolicy.check("bash", &json!({}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn budget_allows_when_no_cap_set() {
+        let ctx = PolicyContext::default();
+        assert_eq!(
+            BudgetPolicy.check("bash", &json!({}), Some(&ctx)),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn budget_allows_when_under_cap() {
+        let ctx = PolicyContext {
+            budget_max_output_tokens: Some(1000),
+            budget_spent_output_tokens: 999,
+            ..PolicyContext::default()
+        };
+        assert_eq!(
+            BudgetPolicy.check("bash", &json!({}), Some(&ctx)),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn budget_denies_terminal_when_exhausted() {
+        let ctx = PolicyContext {
+            budget_max_output_tokens: Some(1000),
+            budget_spent_output_tokens: 1000,
+            ..PolicyContext::default()
+        };
+        let decision = BudgetPolicy.check("bash", &json!({}), Some(&ctx));
+        assert!(matches!(
+            decision,
+            PolicyDecision::DenyTerminal { policy_id, reason }
+                if policy_id == "budget.exhausted" && reason.contains("Recovery")
+        ));
+    }
+
+    #[test]
+    fn budget_denies_terminal_when_over_cap() {
+        let ctx = PolicyContext {
+            budget_max_output_tokens: Some(1000),
+            budget_spent_output_tokens: 1500,
+            ..PolicyContext::default()
+        };
+        assert!(matches!(
+            BudgetPolicy.check("bash", &json!({}), Some(&ctx)),
+            PolicyDecision::DenyTerminal { .. }
+        ));
+    }
+
+    // ---- Review fix tests (#286 fix round) --------------------------------------------------
+
+    #[test]
+    fn git_safety_blocks_plus_refspec_to_main() {
+        assert!(matches!(
+            git_check("git push origin +main"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.push-main"
+        ));
+    }
+
+    #[test]
+    fn git_safety_blocks_plus_refspec_force_push() {
+        assert!(matches!(
+            git_check("git push origin +feat/xxx"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.force-push"
+        ));
+    }
+
+    #[test]
+    fn git_safety_substring_safe_merge_no_longer_bypasses() {
+        assert!(matches!(
+            git_check("echo safe-merge; gh pr merge 42"),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.direct-merge"
+        ));
+    }
+
+    #[test]
+    fn git_safety_safe_merge_token_still_allows() {
+        assert_eq!(git_check("safe-merge 42"), PolicyDecision::Allow);
+        assert_eq!(
+            git_check("/usr/local/bin/safe-merge 42"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn git_safety_denies_empty_command() {
+        assert!(matches!(
+            git_check(""),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.unreadable"
+        ));
+    }
+
+    #[test]
+    fn git_safety_denies_missing_command_field() {
+        assert!(matches!(
+            GitSafetyPolicy.check("bash", &json!({}), None),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.unreadable"
+        ));
     }
 }

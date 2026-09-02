@@ -25,7 +25,10 @@ use chela_kernel::{
     load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TaskOutcome,
     TurnEnd, TurnObserver, TurnSummary,
 };
-use chela_policy::{AllowAllPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyContext, PolicyEngine};
+use chela_policy::{
+    AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
+    PolicyContext, PolicyEngine,
+};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
@@ -960,6 +963,7 @@ fn build_policy_context(
     cwd: &std::path::Path,
     credential_paths: HashSet<std::path::PathBuf>,
     has_credentials: bool,
+    budget_max_output_tokens: Option<u64>,
 ) -> PolicyContext {
     PolicyContext {
         has_credentials,
@@ -974,6 +978,9 @@ fn build_policy_context(
         // chela#285: the kernel sets the phase tag per turn from its task
         // state; the CLI's baseline context carries no phase.
         phase_tag: None,
+        // chela#286: budget cap. Kernel updates budget_spent before each evaluation.
+        budget_max_output_tokens,
+        budget_spent_output_tokens: 0,
     }
 }
 
@@ -1016,11 +1023,17 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
     let policy_was_explicit = options.policy.is_some();
     let policy_choice = resolve_policy_choice(options.policy, has_credentials);
-    let policy_engine: Box<dyn PolicyEngine> = match policy_choice {
+    let selected_policy: Box<dyn PolicyEngine> = match policy_choice {
         PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
         PolicyChoice::Headless => Box::new(HeadlessPolicy),
     };
-    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(policy_engine));
+    // chela#286: compose git safety + budget + selected policy into a chain,
+    // then wrap with PhasePolicyLayer for plan/act mode.
+    let chain = PolicyChain::new()
+        .push(GitSafetyPolicy)
+        .push(BudgetPolicy)
+        .push_boxed(selected_policy);
+    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(Box::new(chain)));
 
     if let Some(dir) = &options.cwd {
         if let Err(error) = std::env::set_current_dir(dir) {
@@ -1320,7 +1333,12 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         (None, Vec::new())
     };
 
-    let policy_context = build_policy_context(&cwd, credential_paths.clone(), has_credentials);
+    let policy_context = build_policy_context(
+        &cwd,
+        credential_paths.clone(),
+        has_credentials,
+        config.budget_max_output_tokens(),
+    );
     if let Some(message) = chela_policy::allow_all_waiver_message(
         policy_choice == PolicyChoice::AllowAll,
         policy_was_explicit,
@@ -1349,12 +1367,20 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 .with_allow_private_fetch(config.allow_private_fetch())
                 .with_confinement(confinement.clone())
                 .with_mcp_registry(registry, handle);
-            let bridge_policy: Box<dyn PolicyEngine> = match policy_choice {
+            let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
                 PolicyChoice::Headless => Box::new(HeadlessPolicy),
             };
+            let bridge_chain = PolicyChain::new()
+                .push(GitSafetyPolicy)
+                .push(BudgetPolicy)
+                .push_boxed(bridge_selected);
             let bridge_policy: Box<dyn PolicyEngine> =
-                Box::new(PhasePolicyLayer::new(bridge_policy));
+                Box::new(PhasePolicyLayer::new(Box::new(bridge_chain)));
+            // TODO(#286): budget_spent_output_tokens is never updated after
+            // construction in bridge mode — BudgetPolicy is a no-op for agent/*
+            // sessions. Needs set_budget_spent() on PolicyAwareBridge, called
+            // from the kernel's usage tracking path. Tracked as follow-up.
             let bridge = chela_tools::PolicyAwareBridge::new(
                 bridge_executor,
                 bridge_policy,
@@ -3766,7 +3792,7 @@ truncated-stream gap"
             resolve_policy_choice(None, has_credentials),
             PolicyChoice::AllowAll
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials);
+        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials, None);
         assert!(!ctx.has_credentials, "nothing written yet: {ctx:?}");
 
         // Only the Claude Code fallback gets a credential.
@@ -3779,7 +3805,7 @@ truncated-stream gap"
             PolicyChoice::Headless,
             "trigger must cover the fallback store, not only chela's own"
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials);
+        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials, None);
         assert!(
             ctx.has_credentials,
             "the fallback credential must be visible to the policy context: {ctx:?}"
@@ -3819,7 +3845,7 @@ truncated-stream gap"
             resolve_policy_choice(None, has_credentials),
             PolicyChoice::Headless
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials);
+        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials, None);
         assert!(ctx.has_credentials);
         assert!(ctx
             .credential_paths

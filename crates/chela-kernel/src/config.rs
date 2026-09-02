@@ -27,6 +27,7 @@ const VERIFY_BEFORE_DONE_ENV: &str = "CHELA_VERIFY_BEFORE_DONE";
 const VERIFY_COMMANDS_ENV: &str = "CHELA_VERIFY_COMMANDS";
 const TEST_AFTER_EDIT_ENV: &str = "CHELA_TEST_AFTER_EDIT";
 const MAX_VERIFY_ATTEMPTS_ENV: &str = "CHELA_MAX_VERIFY_ATTEMPTS";
+const BUDGET_MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_BUDGET_MAX_OUTPUT_TOKENS";
 
 const DEFAULT_MODEL: &str = "claude-sonnet-5";
 /// chela#350: SAFETY BACKSTOP against a provider that never stops emitting tool
@@ -138,6 +139,8 @@ pub struct ChelaConfig {
     allow_private_fetch: bool,
     hooks: serde_json::Value,
     verify: VerifyConfig,
+    /// chela#286: budget cap (output tokens). `None` = no cap.
+    budget_max_output_tokens: Option<u64>,
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -166,6 +169,7 @@ impl ChelaConfig {
             allow_private_fetch: false,
             hooks: serde_json::Value::Null,
             verify: VerifyConfig::default(),
+            budget_max_output_tokens: None,
         }
     }
 
@@ -253,6 +257,17 @@ impl ChelaConfig {
         if let Some(verify) = object.get("verify") {
             self.verify = parse_verify_config(verify)?;
         }
+        if let Some(budget) = object.get("budget_max_output_tokens") {
+            let raw = json_u64(budget, "budget_max_output_tokens")?;
+            if raw == 0 {
+                return Err(ConfigError::Field {
+                    key: "budget_max_output_tokens",
+                    message: "must be greater than zero (omit the field to disable budget cap)"
+                        .to_string(),
+                });
+            }
+            self.budget_max_output_tokens = Some(raw);
+        }
         Ok(())
     }
 
@@ -324,6 +339,17 @@ impl ChelaConfig {
                     message: format!("{parsed} is out of range"),
                 })?;
         }
+        if let Some(raw) = non_empty_env(BUDGET_MAX_OUTPUT_TOKENS_ENV) {
+            let parsed = env_u64(&raw, BUDGET_MAX_OUTPUT_TOKENS_ENV)?;
+            if parsed == 0 {
+                return Err(ConfigError::Field {
+                    key: BUDGET_MAX_OUTPUT_TOKENS_ENV,
+                    message: "must be greater than zero (unset the variable to disable budget cap)"
+                        .to_string(),
+                });
+            }
+            self.budget_max_output_tokens = Some(parsed);
+        }
         Ok(())
     }
 
@@ -371,6 +397,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn verify_config(&self) -> &VerifyConfig {
         &self.verify
+    }
+
+    #[must_use]
+    pub fn budget_max_output_tokens(&self) -> Option<u64> {
+        self.budget_max_output_tokens
     }
 
     #[must_use]
@@ -753,10 +784,11 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        LoopConfig, VerifyConfig, ALLOW_PRIVATE_FETCH_ENV, CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS,
-        DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_VERIFY_ATTEMPTS, DEFAULT_MODEL, MAX_ITERATIONS_ENV,
-        MAX_OUTPUT_TOKENS_ENV, MAX_VERIFY_ATTEMPTS_ENV, MODEL_ENV, TEST_AFTER_EDIT_ENV,
-        VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
+        LoopConfig, VerifyConfig, ALLOW_PRIVATE_FETCH_ENV, BUDGET_MAX_OUTPUT_TOKENS_ENV,
+        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
+        DEFAULT_MAX_VERIFY_ATTEMPTS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
+        MAX_VERIFY_ATTEMPTS_ENV, MODEL_ENV, TEST_AFTER_EDIT_ENV, VERIFY_BEFORE_DONE_ENV,
+        VERIFY_COMMANDS_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -795,6 +827,8 @@ mod tests {
             VERIFY_COMMANDS_ENV,
             TEST_AFTER_EDIT_ENV,
             MAX_VERIFY_ATTEMPTS_ENV,
+            // Budget var (chela#286).
+            BUDGET_MAX_OUTPUT_TOKENS_ENV,
         ];
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
@@ -830,6 +864,7 @@ mod tests {
         );
         assert!(config.oauth().is_none());
         assert!(!config.allow_private_fetch());
+        assert!(config.budget_max_output_tokens().is_none());
     }
 
     /// chela#350: the default is a SAFETY BACKSTOP, not an operational limit.
@@ -1637,5 +1672,66 @@ mod tests {
             .expect("config without verify should apply");
         assert!(!config.verify_config().verify_before_done);
         assert!(config.verify_config().verify_commands.is_empty());
+    }
+
+    // -------------------------------------------------- budget config (#286)
+
+    #[test]
+    fn budget_config_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"budget_max_output_tokens": 500000}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("budget config should apply");
+        assert_eq!(config.budget_max_output_tokens(), Some(500_000));
+    }
+
+    #[test]
+    fn budget_config_from_env() {
+        with_env(&[(BUDGET_MAX_OUTPUT_TOKENS_ENV, Some("250000"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config.apply_env().expect("env should apply");
+            assert_eq!(config.budget_max_output_tokens(), Some(250_000));
+        });
+    }
+
+    #[test]
+    fn budget_config_absent_is_none() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        assert!(config.budget_max_output_tokens().is_none());
+    }
+
+    #[test]
+    fn budget_config_env_rejects_non_numeric() {
+        with_env(&[(BUDGET_MAX_OUTPUT_TOKENS_ENV, Some("lots"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let error = config.apply_env().expect_err("must reject non-numeric");
+            assert!(error.to_string().contains("positive integer"), "{error}");
+        });
+    }
+
+    #[test]
+    fn budget_config_rejects_zero_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"budget_max_output_tokens": 0}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("zero budget must be rejected");
+        assert!(error.to_string().contains("greater than zero"), "{error}");
+    }
+
+    #[test]
+    fn budget_config_rejects_zero_from_env() {
+        with_env(&[(BUDGET_MAX_OUTPUT_TOKENS_ENV, Some("0"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let error = config
+                .apply_env()
+                .expect_err("zero budget must be rejected");
+            assert!(error.to_string().contains("greater than zero"), "{error}");
+        });
     }
 }
