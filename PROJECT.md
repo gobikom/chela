@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.18.1 (2026-08-26): Transient-error conversation preservation (#378) — network hiccups no longer wipe interactive sessions; `TurnSnapshot` rollback + `ApiClient::rollback_failed_turn()` trait + fallback classifier structural `is_transient()` check. v1.18.0 (2026-08-23): Bug cleanup: callback log accuracy + done-gate regression test (#352/#363), panic lifecycle close events (#282/#364), loc-gate self-test isolation (#373/#374), bench stream validator lifecycle coverage (#372/#376). v1.17.0: Harness parity — global `~/.claude/CLAUDE.md` discovery + `CLAUDE_CONFIG_HOME` (#360). Next: #348 persistent status line, #291 SQLite session persistence.
+**Status:** active — v1.21.0 (2026-09-02): Two v2 Smarter Core tracks shipped. (1) Verify-Before-Done gate (#287, PR #395) — kernel refuses `done` until configurable checks pass (verify_commands, AC status, skip_verify escape hatch, auto-test hook, 120s timeout). (2) Policy Engine Steps 1-3 (#286, PR #396) — PolicyChain composition, GitSafetyPolicy (block push main/force/direct merge), BudgetPolicy (output token cap). v1.20.0: panic-path hardening. Next: #286 Steps 4-7 (AuditLogger, TierPolicy, OverridePolicy), #397 bridge budget fix, #348 persistent status line.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
