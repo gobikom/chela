@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.21.0 (2026-09-02): Two v2 Smarter Core tracks shipped. (1) Verify-Before-Done gate (#287, PR #395) — kernel refuses `done` until configurable checks pass (verify_commands, AC status, skip_verify escape hatch, auto-test hook, 120s timeout). (2) Policy Engine Steps 1-3 (#286, PR #396) — PolicyChain composition, GitSafetyPolicy (block push main/force/direct merge), BudgetPolicy (output token cap). v1.20.0: panic-path hardening. Next: #286 Steps 4-7 (AuditLogger, TierPolicy, OverridePolicy), #397 bridge budget fix, #348 persistent status line.
+**Status:** active — v1.21.0+ (2026-09-03): Policy Engine nearly complete. (1) BudgetPolicy bridge fix (PR #404, closes #397) — budget_spent now wired through bridge+fallback mode. (2) TierPolicy 3-tier classification (PR #405) — auto_allow/require_approval/forbidden per tool via config, default_tier for whitelist posture, startup tool-name validation. (3) AUTH-NEGATIVE CI fix (PR #403, closes #402). Earlier: Verify-Before-Done (#287), PolicyChain+GitSafety+Budget (#396). Next: #286 remaining (OverridePolicy, recovery path), #348 persistent status line.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
