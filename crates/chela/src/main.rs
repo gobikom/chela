@@ -1027,13 +1027,6 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
         PolicyChoice::Headless => Box::new(HeadlessPolicy),
     };
-    // chela#286: compose git safety + budget + selected policy into a chain,
-    // then wrap with PhasePolicyLayer for plan/act mode.
-    let chain = PolicyChain::new()
-        .push(GitSafetyPolicy)
-        .push(BudgetPolicy)
-        .push_boxed(selected_policy);
-    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(Box::new(chain)));
 
     if let Some(dir) = &options.cwd {
         if let Err(error) = std::env::set_current_dir(dir) {
@@ -1057,6 +1050,19 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ))
         }
     };
+
+    // chela#286: compose git safety + budget + tier + selected policy into a chain,
+    // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
+    // because TierPolicy reads tool_tiers from config.
+    let tier_policy =
+        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier());
+    let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
+    if !tier_policy.is_empty() {
+        chain = chain.push(tier_policy);
+    }
+    let chain = chain.push_boxed(selected_policy);
+    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(Box::new(chain)));
+
     let hooks_section: HooksSection = if config.hooks().is_null() {
         HooksSection::default()
     } else {
@@ -1284,6 +1290,15 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         allowed.insert("skill".to_string());
     }
 
+    for tool_name in config.tool_tiers().keys() {
+        if !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) {
+            eprintln!(
+                "[policy] WARNING: tool_tiers lists `{tool_name}` but no built-in tool \
+                 with that name exists — the tier will never match. Check for typos."
+            );
+        }
+    }
+
     // MCP server startup
     let mcp_servers = config.mcp_servers();
     let mut mcp_server_count: usize = 0;
@@ -1371,10 +1386,12 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
                 PolicyChoice::Headless => Box::new(HeadlessPolicy),
             };
-            let bridge_chain = PolicyChain::new()
-                .push(GitSafetyPolicy)
-                .push(BudgetPolicy)
-                .push_boxed(bridge_selected);
+            let bridge_tier = chela_policy::TierPolicy::new(config.tool_tiers().clone());
+            let mut bridge_chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
+            if !bridge_tier.is_empty() {
+                bridge_chain = bridge_chain.push(bridge_tier);
+            }
+            let bridge_chain = bridge_chain.push_boxed(bridge_selected);
             let bridge_policy: Box<dyn PolicyEngine> =
                 Box::new(PhasePolicyLayer::new(Box::new(bridge_chain)));
             let bridge = chela_tools::PolicyAwareBridge::new(

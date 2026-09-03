@@ -6,7 +6,7 @@
 //! (chela#103/chela#24) adds [`HeadlessPolicy`]: structural `bash` capability denial
 //! (L1) plus a best-effort credential-negative argument matrix (L2).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -345,6 +345,7 @@ impl PolicyEngine for Box<dyn PolicyEngine> {
 /// chela#286: evaluates N policies in registration order. First Deny or
 /// DenyTerminal wins; if all Allow, the chain Allows. Empty chain → Allow
 /// (fail-open, same as AllowAllPolicy).
+#[derive(Default)]
 pub struct PolicyChain {
     policies: Vec<Box<dyn PolicyEngine>>,
 }
@@ -352,9 +353,7 @@ pub struct PolicyChain {
 impl PolicyChain {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            policies: Vec::new(),
-        }
+        Self::default()
     }
 
     #[must_use]
@@ -584,6 +583,97 @@ impl PolicyEngine for BudgetPolicy {
     }
 }
 
+/// chela#286: 3-tier tool classification.
+///
+/// Tools are classified into three tiers:
+/// - `AutoAllow`: the tool is allowed without restriction (default for unlisted tools)
+/// - `RequireApproval`: the tool is denied with a message telling the model to ask the
+///   user for explicit permission before retrying. The model receives the denial as a
+///   tool error and can relay the request to the user in its response.
+/// - `Forbidden`: the tool is categorically denied for the entire run (DenyTerminal).
+///
+/// Classifications come from the operator's config (`tool_tiers` in config.json).
+/// Unlisted tools default to `AutoAllow` — the tier policy is additive, not a whitelist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolTier {
+    AutoAllow,
+    RequireApproval,
+    Forbidden,
+}
+
+impl std::str::FromStr for ToolTier {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto_allow" => Ok(Self::AutoAllow),
+            "require_approval" => Ok(Self::RequireApproval),
+            "forbidden" => Ok(Self::Forbidden),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TierPolicy {
+    tiers: HashMap<String, ToolTier>,
+    default_tier: ToolTier,
+}
+
+impl Default for TierPolicy {
+    fn default() -> Self {
+        Self {
+            tiers: HashMap::new(),
+            default_tier: ToolTier::AutoAllow,
+        }
+    }
+}
+
+impl TierPolicy {
+    pub fn new(tiers: HashMap<String, ToolTier>, default_tier: ToolTier) -> Self {
+        Self {
+            tiers,
+            default_tier,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiers.is_empty() && self.default_tier == ToolTier::AutoAllow
+    }
+}
+
+impl PolicyEngine for TierPolicy {
+    fn check(
+        &self,
+        tool_name: &str,
+        _input: &Value,
+        _ctx: Option<&PolicyContext>,
+    ) -> PolicyDecision {
+        let tier = self
+            .tiers
+            .get(tool_name)
+            .copied()
+            .unwrap_or(self.default_tier);
+        match tier {
+            ToolTier::AutoAllow => PolicyDecision::Allow,
+            ToolTier::RequireApproval => PolicyDecision::Deny {
+                policy_id: self.sub_id("approval-required"),
+                reason: format!(
+                    "tool `{tool_name}` requires explicit user approval before use. \
+                     Ask the user for permission and retry only if they approve."
+                ),
+            },
+            ToolTier::Forbidden => PolicyDecision::DenyTerminal {
+                policy_id: self.sub_id("forbidden"),
+                reason: format!("tool `{tool_name}` is forbidden by operator policy."),
+            },
+        }
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "tier"
+    }
+}
+
 /// L2: does `input`'s `command` field reference one of `ctx.credential_paths`? `None`
 /// means clean; `Some(reason)` names what matched.
 ///
@@ -770,9 +860,11 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 mod tests {
     use super::{
         AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer,
-        PolicyChain, PolicyContext, PolicyDecision, PolicyEngine, PLANNING_ALLOWED_TOOLS,
+        PolicyChain, PolicyContext, PolicyDecision, PolicyEngine, TierPolicy, ToolTier,
+        PLANNING_ALLOWED_TOOLS,
     };
     use serde_json::Value;
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     fn ctx() -> PolicyContext {
@@ -1738,5 +1830,89 @@ mod tests {
             GitSafetyPolicy.check("bash", &json!({}), None),
             PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.unreadable"
         ));
+    }
+
+    // ---- TierPolicy (#286 Step 5) -----------------------------------------------------------
+
+    fn tier_policy(tiers: &[(&str, ToolTier)]) -> TierPolicy {
+        TierPolicy::new(
+            tiers.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            ToolTier::AutoAllow,
+        )
+    }
+
+    #[test]
+    fn tier_unlisted_tool_is_auto_allow() {
+        let p = tier_policy(&[("bash", ToolTier::Forbidden)]);
+        assert_eq!(
+            p.check("read_file", &json!({"path": "a.txt"}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn tier_auto_allow_passes() {
+        let p = tier_policy(&[("bash", ToolTier::AutoAllow)]);
+        assert_eq!(
+            p.check("bash", &json!({"command": "echo hi"}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn tier_require_approval_denies_non_terminal() {
+        let p = tier_policy(&[("bash", ToolTier::RequireApproval)]);
+        let d = p.check("bash", &json!({"command": "echo hi"}), None);
+        assert!(
+            matches!(d, PolicyDecision::Deny { ref policy_id, .. } if policy_id == "tier.approval-required"),
+            "require_approval must produce Deny (non-terminal), got {d:?}"
+        );
+    }
+
+    #[test]
+    fn tier_forbidden_denies_terminal() {
+        let p = tier_policy(&[("bash", ToolTier::Forbidden)]);
+        let d = p.check("bash", &json!({"command": "echo hi"}), None);
+        assert!(
+            matches!(d, PolicyDecision::DenyTerminal { ref policy_id, .. } if policy_id == "tier.forbidden"),
+            "forbidden must produce DenyTerminal, got {d:?}"
+        );
+    }
+
+    #[test]
+    fn tier_empty_allows_everything() {
+        let p = TierPolicy::default();
+        assert!(p.is_empty());
+        assert_eq!(
+            p.check("bash", &json!({"command": "rm -rf /"}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn tier_default_forbidden_blocks_unlisted() {
+        let p = TierPolicy::new(HashMap::new(), ToolTier::Forbidden);
+        assert!(!p.is_empty());
+        let d = p.check("bash", &json!({"command": "echo hi"}), None);
+        assert!(
+            matches!(d, PolicyDecision::DenyTerminal { .. }),
+            "default_tier=Forbidden should block unlisted tools, got {d:?}"
+        );
+    }
+
+    #[test]
+    fn tier_default_forbidden_allows_whitelisted() {
+        let mut tiers = HashMap::new();
+        tiers.insert("bash".to_string(), ToolTier::AutoAllow);
+        let p = TierPolicy::new(tiers, ToolTier::Forbidden);
+        assert_eq!(
+            p.check("bash", &json!({"command": "echo hi"}), None),
+            PolicyDecision::Allow
+        );
+        let d = p.check("read_file", &json!({"path": "a.txt"}), None);
+        assert!(
+            matches!(d, PolicyDecision::DenyTerminal { .. }),
+            "unlisted tool under default=Forbidden should block, got {d:?}"
+        );
     }
 }

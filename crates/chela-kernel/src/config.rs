@@ -141,6 +141,10 @@ pub struct ChelaConfig {
     verify: VerifyConfig,
     /// chela#286: budget cap (output tokens). `None` = no cap.
     budget_max_output_tokens: Option<u64>,
+    /// chela#286: 3-tier tool classification. Maps tool names to tiers.
+    tool_tiers: std::collections::HashMap<String, chela_policy::ToolTier>,
+    /// chela#286: default tier for tools not listed in tool_tiers.
+    default_tier: chela_policy::ToolTier,
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -170,6 +174,8 @@ impl ChelaConfig {
             hooks: serde_json::Value::Null,
             verify: VerifyConfig::default(),
             budget_max_output_tokens: None,
+            tool_tiers: std::collections::HashMap::new(),
+            default_tier: chela_policy::ToolTier::AutoAllow,
         }
     }
 
@@ -267,6 +273,40 @@ impl ChelaConfig {
                 });
             }
             self.budget_max_output_tokens = Some(raw);
+        }
+        if let Some(tiers) = object.get("tool_tiers") {
+            let obj = tiers.as_object().ok_or(ConfigError::Field {
+                key: "tool_tiers",
+                message: "must be an object mapping tool names to tiers".to_string(),
+            })?;
+            for (tool, tier_val) in obj {
+                let tier_str = tier_val.as_str().ok_or(ConfigError::Field {
+                    key: "tool_tiers",
+                    message: format!("tier for `{tool}` must be a string"),
+                })?;
+                let tier: chela_policy::ToolTier =
+                    tier_str.parse().map_err(|()| ConfigError::Field {
+                        key: "tool_tiers",
+                        message: format!(
+                            "unknown tier `{tier_str}` for tool `{tool}` — \
+                             valid values: auto_allow, require_approval, forbidden"
+                        ),
+                    })?;
+                self.tool_tiers.insert(tool.clone(), tier);
+            }
+        }
+        if let Some(default) = object.get("default_tier") {
+            let tier_str = default.as_str().ok_or(ConfigError::Field {
+                key: "default_tier",
+                message: "must be a string".to_string(),
+            })?;
+            self.default_tier = tier_str.parse().map_err(|()| ConfigError::Field {
+                key: "default_tier",
+                message: format!(
+                    "unknown tier `{tier_str}` — \
+                     valid values: auto_allow, require_approval, forbidden"
+                ),
+            })?;
         }
         Ok(())
     }
@@ -402,6 +442,16 @@ impl ChelaConfig {
     #[must_use]
     pub fn budget_max_output_tokens(&self) -> Option<u64> {
         self.budget_max_output_tokens
+    }
+
+    #[must_use]
+    pub fn tool_tiers(&self) -> &std::collections::HashMap<String, chela_policy::ToolTier> {
+        &self.tool_tiers
+    }
+
+    #[must_use]
+    pub fn default_tier(&self) -> chela_policy::ToolTier {
+        self.default_tier
     }
 
     #[must_use]
@@ -1733,5 +1783,54 @@ mod tests {
                 .expect_err("zero budget must be rejected");
             assert!(error.to_string().contains("greater than zero"), "{error}");
         });
+    }
+
+    // ---- TierPolicy config (#286 Step 5) ------------------------------------------------
+
+    #[test]
+    fn tool_tiers_parsed_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "tool_tiers": {
+                        "bash": "require_approval",
+                        "http_fetch": "forbidden",
+                        "read_file": "auto_allow"
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("tool_tiers should parse");
+        assert_eq!(
+            config.tool_tiers().get("bash"),
+            Some(&chela_policy::ToolTier::RequireApproval)
+        );
+        assert_eq!(
+            config.tool_tiers().get("http_fetch"),
+            Some(&chela_policy::ToolTier::Forbidden)
+        );
+        assert_eq!(
+            config.tool_tiers().get("read_file"),
+            Some(&chela_policy::ToolTier::AutoAllow)
+        );
+    }
+
+    #[test]
+    fn tool_tiers_rejects_unknown_tier() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let err = config
+            .apply_file(
+                &json!({"tool_tiers": {"bash": "maybe"}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("unknown tier must be rejected");
+        assert!(err.to_string().contains("unknown tier"), "{err}");
+    }
+
+    #[test]
+    fn tool_tiers_absent_is_empty() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        assert!(config.tool_tiers().is_empty());
     }
 }
