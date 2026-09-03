@@ -1377,10 +1377,6 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 .push_boxed(bridge_selected);
             let bridge_policy: Box<dyn PolicyEngine> =
                 Box::new(PhasePolicyLayer::new(Box::new(bridge_chain)));
-            // TODO(#286): budget_spent_output_tokens is never updated after
-            // construction in bridge mode — BudgetPolicy is a no-op for agent/*
-            // sessions. Needs set_budget_spent() on PolicyAwareBridge, called
-            // from the kernel's usage tracking path. Tracked as follow-up.
             let bridge = chela_tools::PolicyAwareBridge::new(
                 bridge_executor,
                 bridge_policy,

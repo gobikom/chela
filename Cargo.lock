@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "chela"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "chela-context"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "libc",
  "rusqlite",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "chela-hooks"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "chela-policy",
  "regex",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "chela-kernel"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -145,14 +145,14 @@ dependencies = [
 
 [[package]]
 name = "chela-policy"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "chela-providers"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "base64",
  "chela-context",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "chela-rpc"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "libc",
  "serde",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "chela-tools"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "chela-context",
  "chela-kernel",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "chela-transport"
-version = "1.20.0"
+version = "1.21.0"
 dependencies = [
  "libc",
  "serde",

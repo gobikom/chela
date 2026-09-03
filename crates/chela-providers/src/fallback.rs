@@ -111,6 +111,9 @@ pub struct FallbackApiClient {
     /// but every mutation dies in the wrapper and nothing persists —
     /// chela#285 review H1.
     current_task_state: Option<TaskState>,
+    /// chela#397: mirrors the kernel's budget snapshot so BudgetPolicy fires
+    /// in bridge mode even when wrapped by FallbackApiClient.
+    current_budget_spent: u64,
 }
 
 impl FallbackApiClient {
@@ -128,6 +131,7 @@ impl FallbackApiClient {
             sleeper: Box::new(RealSleeper),
             current_ping: None,
             current_task_state: None,
+            current_budget_spent: 0,
         }
     }
 
@@ -192,6 +196,9 @@ impl FallbackApiClient {
                 .client
                 .set_task_state_context(None);
         }
+        self.groups[group_idx].models[model_idx]
+            .client
+            .set_budget_spent(self.current_budget_spent);
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
             let outcome = self.groups[group_idx].models[model_idx]
@@ -386,6 +393,10 @@ impl ApiClient for FallbackApiClient {
         self.groups[self.active_group].models[self.active_model]
             .client
             .take_task_state_update()
+    }
+
+    fn set_budget_spent(&mut self, spent: u64) {
+        self.current_budget_spent = spent;
     }
 
     fn set_ping_context(&mut self, ping: PingContext) {

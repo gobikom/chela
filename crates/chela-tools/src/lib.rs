@@ -1710,6 +1710,9 @@ pub struct PolicyAwareBridge {
     /// AC — without it, the exit safety net fires a duplicate auto-callback
     /// right after the model already sent its real one.
     delegation_info: Option<chela_context::DelegationInfo>,
+    /// chela#397: cumulative output-token spend, updated by the kernel each
+    /// turn so BudgetPolicy fires in bridge/agent mode.
+    budget_spent: u64,
     name_map: Vec<(String, String)>,
 }
 
@@ -1727,6 +1730,7 @@ impl PolicyAwareBridge {
             task_state_context: None,
             task_state_update: None,
             delegation_info: None,
+            budget_spent: 0,
             name_map,
         }
     }
@@ -1751,6 +1755,10 @@ impl PolicyAwareBridge {
         self.task_state_update.take()
     }
 
+    pub fn set_budget_spent(&mut self, spent: u64) {
+        self.budget_spent = spent;
+    }
+
     /// Static base context with the CURRENT task phase overlaid so
     /// PhasePolicyLayer engages in bridge mode as on the direct path (H2).
     fn policy_context_for_call(&self) -> Option<chela_policy::PolicyContext> {
@@ -1764,6 +1772,9 @@ impl PolicyAwareBridge {
         if let Some(state) = state {
             ctx.phase_tag = Some(state.phase.as_str().to_string());
         }
+        // chela#397: mirror the kernel's budget snapshot so BudgetPolicy
+        // evaluates the real spend, not the construction-time zero.
+        ctx.budget_spent_output_tokens = self.budget_spent;
         Some(ctx)
     }
 
@@ -2329,6 +2340,12 @@ impl ApiClient for AnthropicRuntimeClient {
     fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
         if let Some(ref mut bridge) = self.bridge {
             bridge.set_task_state_context(task_state);
+        }
+    }
+
+    fn set_budget_spent(&mut self, spent: u64) {
+        if let Some(ref mut bridge) = self.bridge {
+            bridge.set_budget_spent(spent);
         }
     }
 
@@ -3318,6 +3335,38 @@ mod tests {
                 panic!("headless L2 confinement-override must return PolicyDenied, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn bridge_budget_spent_propagates_to_policy_context() {
+        use chela_kernel::BridgeToolHandler;
+        let executor = ChelaToolExecutor::new();
+        let ctx = chela_policy::PolicyContext {
+            budget_max_output_tokens: Some(1000),
+            budget_spent_output_tokens: 0,
+            ..chela_policy::PolicyContext::default()
+        };
+        let chain = chela_policy::PolicyChain::new()
+            .push(chela_policy::BudgetPolicy)
+            .push(chela_policy::AllowAllPolicy);
+        let mut bridge = super::PolicyAwareBridge::new(executor, Box::new(chain), Some(ctx));
+
+        bridge.set_budget_spent(500);
+        let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::Ok(_)),
+            "500 < 1000 budget — should allow"
+        );
+
+        bridge.set_budget_spent(1000);
+        let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
+        assert!(
+            matches!(
+                result,
+                chela_kernel::BridgeCallResult::PolicyDeniedTerminal { .. }
+            ),
+            "1000 >= 1000 budget — BudgetPolicy must deny terminally"
+        );
     }
 
     // ------------------------------- chela#285 review H1/H2: task tools in bridge mode

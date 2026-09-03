@@ -128,6 +128,10 @@ pub trait ApiClient {
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         Ok(())
     }
+
+    /// chela#397: pass cumulative output-token spend to bridge clients so
+    /// BudgetPolicy can enforce the cap in agent/subprocess mode.
+    fn set_budget_spent(&mut self, _spent: u64) {}
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -165,6 +169,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         (**self).reload_credentials()
+    }
+
+    fn set_budget_spent(&mut self, spent: u64) {
+        (**self).set_budget_spent(spent);
     }
 }
 
@@ -1941,10 +1949,13 @@ where
                 .set_context_pct(self.usage_tracker.context_usage_pct() as u8);
 
             // chela#286: update budget snapshot before policy evaluation.
+            let budget_spent = u64::from(self.usage_tracker.cumulative_usage().output_tokens);
             if let Some(ref mut ctx) = self.policy_context {
-                ctx.budget_spent_output_tokens =
-                    u64::from(self.usage_tracker.cumulative_usage().output_tokens);
+                ctx.budget_spent_output_tokens = budget_spent;
             }
+            // chela#397: mirror the spend to bridge clients so BudgetPolicy
+            // fires in agent/subprocess mode too.
+            self.api_client.set_budget_spent(budget_spent);
 
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
