@@ -21,6 +21,12 @@ SENTINEL="sk-ant-oat01-SENTINEL-DO-NOT-PRINT-8f3a1c"
 SCRATCH=$(mktemp -d)
 trap 'rm -rf "$SCRATCH"' EXIT
 
+# Pinned model + non-Anthropic provider env vars to unset. Defined ONCE so all
+# invocations (run_case + inline cases) stay in sync with ProviderKind's enum
+# at crates/chela-providers/src/provider.rs:api_key_env().
+AUTH_NEG_MODEL="claude-sonnet-4-20250514"
+NON_ANTHROPIC_UNSETS=(-u OPENAI_API_KEY -u GLM_API_KEY -u CHATGPT_CODEX_TOKEN)
+
 echo "AUTH-NEGATIVE: building chela"
 cargo build --quiet -p chela
 BIN=$(pwd)/target/debug/chela
@@ -45,9 +51,11 @@ run_case() { # $1 = case name, $2 = CHELA_HOME
   local name=$1 home=$2
   local out="$SCRATCH/$name.out" err="$SCRATCH/$name.err" rc=0
   env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+      "${NON_ANTHROPIC_UNSETS[@]}" \
       CHELA_HOME="$home" \
       CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store" \
       "$BIN" -p "reply exactly OK" --output-format stream-json --policy allow-all \
+      --model "$AUTH_NEG_MODEL" \
       > "$out" 2> "$err" || rc=$?
   printf '%s' "$rc"
 }
@@ -87,7 +95,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
     if not line:
         continue
     event = json.loads(line)
-    if event.get("type") == "error":
+    if event.get("type") == "error" and event.get("fatal"):
         print(event.get("code", ""))
         break
 PY
@@ -171,10 +179,12 @@ HOME_BADENV="$SCRATCH/home-badenv"
 mkdir -p "$HOME_BADENV"
 rc=0
 env -u ANTHROPIC_AUTH_TOKEN \
+    "${NON_ANTHROPIC_UNSETS[@]}" \
     CHELA_HOME="$HOME_BADENV" \
     CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store" \
     "ANTHROPIC_API_KEY=$(printf '%s\xff' "$SENTINEL")" \
     "$BIN" -p "reply exactly OK" --output-format stream-json --policy allow-all \
+    --model "$AUTH_NEG_MODEL" \
     > "$SCRATCH/badenv.out" 2> "$SCRATCH/badenv.err" || rc=$?
 assert_case badenv "$rc" credential_unreadable \
   "non-UTF8 credential env var → exit 3, credential_unreadable, value withheld"
@@ -280,9 +290,11 @@ JSON
 chmod 600 "$CLAUDE_STORE_DIR/.credentials.json"
 rc=0
 env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+    "${NON_ANTHROPIC_UNSETS[@]}" \
     CHELA_HOME="$HOME_NO_CHELA" \
     CLAUDE_CONFIG_HOME="$CLAUDE_STORE_DIR" \
     "$BIN" -p "reply exactly OK" --output-format stream-json --policy allow-all \
+    --model "$AUTH_NEG_MODEL" \
     > "$SCRATCH/claudecode.out" 2> "$SCRATCH/claudecode.err" || rc=$?
 assert_case claudecode "$rc" provider_auth \
   "Claude Code's store is present, valid and IGNORED -> exit 3, provider_auth, no token"
