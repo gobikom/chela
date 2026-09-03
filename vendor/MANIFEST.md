@@ -185,6 +185,7 @@ traceability.
 | crates/chela-context/src/delegation.rs | Delegation instruction parsing (chela#347) — DelegationInfo + parse_delegation for the four delegation prefixes, shared extract_prefix_field helper reused by the kernel's ping parser. No claw-code counterpart |
 | crates/chela-kernel/src/builtin_skills.rs | Built-in skill fallback (chela#347) — plan/implement/review-agents/review-fix compiled via include_str! from src/skills/*.md, alias resolution (short/PRP/namespaced). No claw-code counterpart |
 | crates/chela-kernel/src/callback.rs | Durable delegation callback (chela#347) — traversal/symlink-safe validate_reply_path + send_delegation_callback (reply file primary, tmux best-effort). No claw-code counterpart |
+| crates/chela-hooks/src/lib.rs | Hook system Phase 1 (chela#390) — PreToolUse/PostToolUse hooks with bash execution, config parsing, timeout + output cap. Written fresh; upstream claw-code hooks.rs was explicitly DELETED (see mapping table above). No claw-code counterpart |
 
 ## Rules
 
