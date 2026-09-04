@@ -15,7 +15,10 @@
 # A crate dir not listed here fails the gate (allowlist).
 
 [budgets]
-chela-kernel = 6000
+# 6000 -> 6150 (chela#288): Memory as Loop Phase — MemoryConfig (+50),
+# recall/learn/observer events/argument builders (+360), AutoSkillTrigger (+10),
+# review fixes: stored runtime, None warnings, char-boundary safety (+90).
+chela-kernel = 6200 # chela#288: learn-side observer events (+28 over 6150, headroom 39)
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -151,7 +154,10 @@ chela-rpc = 1500
 # at all 4 production run_turn_catching_panic call sites.
 # 3140 -> 3260 (chela#286 Steps 4-6): PolicyEvaluated + PolicyOverride observer impls,
 # TierPolicy wiring, OverridePolicy chain construction (both direct + bridge paths).
-chela = 3260
+# 3260 -> 3340 (chela#288): memory recall/learn wiring in build_runtime
+# (memory_mcp connection, with_memory_config, CompositeObserver fan-out,
+# name-mismatch warnings, structured Event::Error).
+chela = 3340
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -193,8 +199,11 @@ chela = 3260
 # empty-command deny, +refspec detection, safe-merge token check, zero-budget reject.
 # 27800 -> 28400 (chela#286 Steps 4-6): TierPolicy (+100), PolicyEvaluated event (+55),
 # OverridePolicy + git verify + thread-local + config parsing (+380), wiring (+65).
+# 28400 -> 29000 (chela#288): Memory as Loop Phase — kernel +526 (config, recall,
+# learn, observer events, stored runtime, char-boundary safety, None warnings),
+# rpc +15 (call_raw), bin +74 (wiring, CompositeObserver, name-mismatch warnings).
 [total]
-max = 28400
+max = 29100 # chela#288: learn-side observer events lifted kernel ceiling
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -269,7 +278,7 @@ chela-hooks = 190
 # suppress/restore helpers for test isolation.
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
-chela-kernel = 6215 # chela#286 Steps 4+6: on_policy_evaluated + on_policy_override observer tests (+45)
+chela-kernel = 6414 # chela#288: memory config + validation tests (+199, -1 unused mut)
 chela-policy = 1110 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool

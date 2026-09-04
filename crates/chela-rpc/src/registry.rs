@@ -113,6 +113,22 @@ impl McpRegistry {
         client.call_tool(&original_tool, arguments).await
     }
 
+    /// Kernel-internal call by server name + tool name, bypassing exposed-name
+    /// dispatch. No policy evaluation, no tool cache, no observer events.
+    /// Used by memory recall/learn (#288) and code intelligence enrichment (#292).
+    pub async fn call_raw(
+        &mut self,
+        server: &str,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<String, McpError> {
+        let client = self
+            .clients
+            .get_mut(server)
+            .ok_or_else(|| McpError::ToolCall(format!("server '{server}' not connected")))?;
+        client.call_tool(tool, arguments).await
+    }
+
     /// Graceful shutdown of all servers.
     pub async fn shutdown_all(&mut self) {
         for client in self.clients.values_mut() {

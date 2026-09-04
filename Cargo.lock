@@ -140,7 +140,9 @@ dependencies = [
  "chela-context",
  "chela-hooks",
  "chela-policy",
+ "chela-rpc",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

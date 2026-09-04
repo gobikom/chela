@@ -31,7 +31,8 @@ pub use compact::{
 };
 pub use config::{
     agent_config, default_home, event_log_config_if_enabled, event_log_path, ChelaConfig,
-    ConfigError, EventLogConfig, LoopConfig, OAuthConfig, VerifyConfig, CHELA_HOME_ENV,
+    ConfigError, EventLogConfig, LoopConfig, MemoryConfig, MemoryServerConfig, OAuthConfig,
+    VerifyConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
     apply_task_tool_call, done_reported_success, evaluate_policy, is_task_state_tool,

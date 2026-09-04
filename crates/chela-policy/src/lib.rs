@@ -678,7 +678,7 @@ impl PolicyEngine for TierPolicy {
 // ---- chela#286 Step 6: OverridePolicy + thread-local + git-verified config overrides ----
 
 thread_local! {
-    static LAST_OVERRIDE: RefCell<Option<OverrideInfo>> = RefCell::new(None);
+    static LAST_OVERRIDE: RefCell<Option<OverrideInfo>> = const { RefCell::new(None) };
 }
 
 pub struct OverrideInfo {
@@ -741,7 +741,7 @@ impl ConfigOverrides {
         self.entries
             .iter()
             .filter(|e| e.policy_id == policy_id)
-            .filter(|e| e.expires.map_or(true, |exp| exp > now))
+            .filter(|e| e.expires.is_none_or(|exp| exp > now))
             .map(|e| e.reason.as_str())
             .next()
     }

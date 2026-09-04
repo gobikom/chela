@@ -742,6 +742,18 @@ impl TurnObserver for CompositeObserver {
         self.a.on_verify_command(command);
         call_b_safe!(self, on_verify_command, command);
     }
+    fn on_memory_recall(&mut self, event: &chela_kernel::conversation::MemoryRecallEvent) {
+        self.a.on_memory_recall(event);
+        call_b_safe!(self, on_memory_recall, event);
+    }
+    fn on_memory_learn(&mut self, event: &chela_kernel::conversation::MemoryLearnEvent) {
+        self.a.on_memory_learn(event);
+        call_b_safe!(self, on_memory_learn, event);
+    }
+    fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
+        self.a.on_memory_error(event);
+        call_b_safe!(self, on_memory_error, event);
+    }
 }
 
 /// Prints tool calls, results, and assistant text inline to stderr when `--verbose` is active.
@@ -1784,7 +1796,73 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     .with_policy_context(policy_context)
     .with_hook_engine(hook_engine)
     .with_max_iterations(config.loop_config().max_iterations)
-    .with_verify_config(config.verify_config().clone());
+    .with_verify_config(config.verify_config().clone())
+    .with_memory_config(config.memory().clone());
+
+    // chela#288: connect a separate McpRegistry for kernel-internal memory calls.
+    // Only memory servers (a subset of mcp_servers) are connected; call_raw bypasses
+    // policy/cache. Separate from the tool executor's registry to avoid confusion.
+    if !config.memory().servers.is_empty() {
+        let memory_server_names: std::collections::HashSet<&str> = config
+            .memory()
+            .servers
+            .iter()
+            .map(|s| s.server.as_str())
+            .collect();
+        if mcp_servers.is_empty() {
+            eprintln!(
+                "[memory] WARNING: memory_servers configured but no mcp_servers defined — \
+                 memory recall/learn will be skipped"
+            );
+        } else {
+            // Warn about memory server names not found in mcp_servers.
+            for name in &memory_server_names {
+                if !mcp_servers.contains_key(*name) {
+                    eprintln!(
+                        "[memory] WARNING: memory server '{name}' not found in mcp_servers — \
+                         check config.json for typos"
+                    );
+                }
+            }
+        }
+        let memory_mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
+            mcp_servers
+                .iter()
+                .filter(|(name, _)| memory_server_names.contains(name.as_str()))
+                .map(|(name, entry)| {
+                    (
+                        name.clone(),
+                        chela_rpc::McpServerConfig {
+                            command: entry.command.clone(),
+                            args: entry.args.clone(),
+                            env: entry.env.clone(),
+                            cwd: entry.cwd.clone(),
+                            timeout_secs: entry.timeout_secs,
+                        },
+                    )
+                })
+                .collect();
+        if !memory_mcp_configs.is_empty() {
+            let memory_rt = tokio::runtime::Runtime::new().expect("tokio runtime for memory MCP");
+            match memory_rt.block_on(chela_rpc::McpRegistry::from_config(&memory_mcp_configs)) {
+                Ok(registry) => {
+                    let n = registry.server_count();
+                    eprintln!("[memory] connected to {n} memory server(s)");
+                    runtime = runtime
+                        .with_memory_mcp(registry)
+                        .with_memory_runtime(memory_rt);
+                }
+                Err(e) => {
+                    emitter.emit_lossy(&Event::Error {
+                        code: "memory_mcp_init_failed".to_string(),
+                        fatal: false,
+                        message: format!("Memory MCP failed to initialize: {e}"),
+                    });
+                }
+            }
+        }
+    }
+
     runtime.set_turn_number(initial_turn);
     if resumed_completed_count > 0 {
         runtime.set_completed_task_count(resumed_completed_count);
@@ -2792,6 +2870,7 @@ fn fail_aware(
 /// equality as a universal invariant. `101` is deliberately not an `ExitCode`
 /// variant (it is not a code chela *chooses* to exit with; it is the runtime's
 /// panic code reported faithfully), and DESIGN.md §7 documents the exception.
+#[allow(clippy::too_many_arguments)]
 fn run_turn_catching_panic<F>(
     emitter: &StreamEmitter,
     task_number: u32,

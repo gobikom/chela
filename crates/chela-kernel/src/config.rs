@@ -28,6 +28,9 @@ const VERIFY_COMMANDS_ENV: &str = "CHELA_VERIFY_COMMANDS";
 const TEST_AFTER_EDIT_ENV: &str = "CHELA_TEST_AFTER_EDIT";
 const MAX_VERIFY_ATTEMPTS_ENV: &str = "CHELA_MAX_VERIFY_ATTEMPTS";
 const BUDGET_MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_BUDGET_MAX_OUTPUT_TOKENS";
+const MEMORY_RECALL_ENV: &str = "CHELA_MEMORY_RECALL";
+const MEMORY_LEARN_ENV: &str = "CHELA_MEMORY_LEARN";
+const RECALL_MAX_CHARS_ENV: &str = "CHELA_RECALL_MAX_CHARS";
 
 const DEFAULT_MODEL: &str = "gpt-5.5";
 /// chela#350: SAFETY BACKSTOP against a provider that never stops emitting tool
@@ -145,6 +148,8 @@ pub struct ChelaConfig {
     tool_tiers: std::collections::HashMap<String, chela_policy::ToolTier>,
     /// chela#286: default tier for tools not listed in tool_tiers.
     default_tier: chela_policy::ToolTier,
+    /// chela#288: memory recall/learn configuration.
+    memory: MemoryConfig,
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -158,6 +163,40 @@ pub struct McpServerEntry {
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_secs: Option<u64>,
+}
+
+/// chela#288: per-server memory configuration — tool names and argument templates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryServerConfig {
+    pub server: String,
+    pub recall_tool: String,
+    pub recall_args: serde_json::Value,
+    pub learn_tool: String,
+    pub learn_args: serde_json::Value,
+}
+
+/// chela#288: kernel-internal memory recall/learn configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryConfig {
+    pub servers: Vec<MemoryServerConfig>,
+    pub recall_enabled: bool,
+    pub learn_enabled: bool,
+    pub recall_max_chars: usize,
+    pub recall_timeout_secs: u64,
+    pub learn_timeout_secs: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            recall_enabled: true,
+            learn_enabled: false,
+            recall_max_chars: 2048,
+            recall_timeout_secs: 3,
+            learn_timeout_secs: 5,
+        }
+    }
 }
 
 impl ChelaConfig {
@@ -176,6 +215,7 @@ impl ChelaConfig {
             budget_max_output_tokens: None,
             tool_tiers: std::collections::HashMap::new(),
             default_tier: chela_policy::ToolTier::AutoAllow,
+            memory: MemoryConfig::default(),
         }
     }
 
@@ -308,6 +348,28 @@ impl ChelaConfig {
                 ),
             })?;
         }
+        if let Some(mem) = object.get("memory_servers") {
+            self.memory.servers = parse_memory_servers(mem)?;
+            if !self.memory.servers.is_empty() {
+                self.memory.recall_enabled = true;
+            }
+        }
+        if let Some(recall) = object.get("memory_recall") {
+            self.memory.recall_enabled = recall.as_bool().ok_or_else(|| ConfigError::Field {
+                key: "memory_recall",
+                message: "expected a boolean".to_string(),
+            })?;
+        }
+        if let Some(learn) = object.get("memory_learn") {
+            self.memory.learn_enabled = learn.as_bool().ok_or_else(|| ConfigError::Field {
+                key: "memory_learn",
+                message: "expected a boolean".to_string(),
+            })?;
+        }
+        if let Some(max) = object.get("recall_max_chars") {
+            self.memory.recall_max_chars =
+                positive_usize(json_u64(max, "recall_max_chars")?, "recall_max_chars")?;
+        }
         Ok(())
     }
 
@@ -390,6 +452,16 @@ impl ChelaConfig {
             }
             self.budget_max_output_tokens = Some(parsed);
         }
+        if let Some(raw) = non_empty_env(MEMORY_RECALL_ENV) {
+            self.memory.recall_enabled = parse_bool_env(&raw, MEMORY_RECALL_ENV)?;
+        }
+        if let Some(raw) = non_empty_env(MEMORY_LEARN_ENV) {
+            self.memory.learn_enabled = parse_bool_env(&raw, MEMORY_LEARN_ENV)?;
+        }
+        if let Some(raw) = non_empty_env(RECALL_MAX_CHARS_ENV) {
+            self.memory.recall_max_chars =
+                positive_usize(env_u64(&raw, RECALL_MAX_CHARS_ENV)?, RECALL_MAX_CHARS_ENV)?;
+        }
         Ok(())
     }
 
@@ -452,6 +524,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn default_tier(&self) -> chela_policy::ToolTier {
         self.default_tier
+    }
+
+    #[must_use]
+    pub fn memory(&self) -> &MemoryConfig {
+        &self.memory
     }
 
     #[must_use]
@@ -823,6 +900,75 @@ fn reject_zero(is_zero: bool, key: &'static str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn parse_bool_env(raw: &str, key: &'static str) -> Result<bool, ConfigError> {
+    match raw {
+        "1" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "false" | "FALSE" | "False" => Ok(false),
+        other => Err(ConfigError::Field {
+            key,
+            message: format!("expected 1/true/0/false, got {other:?} — refusing to guess"),
+        }),
+    }
+}
+
+fn parse_memory_servers(value: &Value) -> Result<Vec<MemoryServerConfig>, ConfigError> {
+    let object = value.as_object().ok_or_else(|| ConfigError::Field {
+        key: "memory_servers",
+        message: "expected an object".to_string(),
+    })?;
+    let mut servers = Vec::new();
+    for (name, entry) in object {
+        let entry_obj = entry.as_object().ok_or_else(|| ConfigError::Field {
+            key: "memory_servers",
+            message: format!("server '{name}' must be an object"),
+        })?;
+        let recall_tool = entry_obj
+            .get("recall_tool")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ConfigError::Field {
+                key: "memory_servers",
+                message: format!("server '{name}' missing 'recall_tool' string"),
+            })?
+            .to_string();
+        let learn_tool = entry_obj
+            .get("learn_tool")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ConfigError::Field {
+                key: "memory_servers",
+                message: format!("server '{name}' missing 'learn_tool' string"),
+            })?
+            .to_string();
+        let recall_args = match entry_obj.get("recall_args") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Err(ConfigError::Field {
+                    key: "memory_servers",
+                    message: format!("server '{name}' recall_args must be an object"),
+                });
+            }
+        };
+        let learn_args = match entry_obj.get("learn_args") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Err(ConfigError::Field {
+                    key: "memory_servers",
+                    message: format!("server '{name}' learn_args must be an object"),
+                });
+            }
+        };
+        servers.push(MemoryServerConfig {
+            server: name.clone(),
+            recall_tool,
+            recall_args,
+            learn_tool,
+            learn_args,
+        });
+    }
+    Ok(servers)
+}
+
 fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -834,11 +980,11 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        LoopConfig, VerifyConfig, ALLOW_PRIVATE_FETCH_ENV, BUDGET_MAX_OUTPUT_TOKENS_ENV,
-        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
-        DEFAULT_MAX_VERIFY_ATTEMPTS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
-        MAX_VERIFY_ATTEMPTS_ENV, MODEL_ENV, TEST_AFTER_EDIT_ENV, VERIFY_BEFORE_DONE_ENV,
-        VERIFY_COMMANDS_ENV,
+        LoopConfig, ALLOW_PRIVATE_FETCH_ENV, BUDGET_MAX_OUTPUT_TOKENS_ENV, CHELA_HOME_ENV,
+        DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_VERIFY_ATTEMPTS,
+        DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MAX_VERIFY_ATTEMPTS_ENV,
+        MEMORY_LEARN_ENV, MEMORY_RECALL_ENV, MODEL_ENV, RECALL_MAX_CHARS_ENV, TEST_AFTER_EDIT_ENV,
+        VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
     use serde_json::json;
     use std::path::PathBuf;
@@ -879,6 +1025,10 @@ mod tests {
             MAX_VERIFY_ATTEMPTS_ENV,
             // Budget var (chela#286).
             BUDGET_MAX_OUTPUT_TOKENS_ENV,
+            // Memory vars (chela#288).
+            MEMORY_RECALL_ENV,
+            MEMORY_LEARN_ENV,
+            RECALL_MAX_CHARS_ENV,
         ];
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
@@ -1832,5 +1982,216 @@ mod tests {
     fn tool_tiers_absent_is_empty() {
         let config = ChelaConfig::defaults_in(nowhere());
         assert!(config.tool_tiers().is_empty());
+    }
+
+    // ---- Memory config (#288) ------------------------------------------------
+
+    #[test]
+    fn memory_config_defaults() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        let mem = config.memory();
+        assert!(mem.servers.is_empty());
+        assert!(mem.recall_enabled);
+        assert!(!mem.learn_enabled);
+        assert_eq!(mem.recall_max_chars, 2048);
+        assert_eq!(mem.recall_timeout_secs, 3);
+        assert_eq!(mem.learn_timeout_secs, 5);
+    }
+
+    #[test]
+    fn memory_servers_parsed_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "memory_servers": {
+                        "oracle-v3": {
+                            "recall_tool": "arra_search",
+                            "recall_args": {"limit": 3},
+                            "learn_tool": "arra_learn",
+                            "learn_args": {"project": "agent:chela"}
+                        },
+                        "soul-mcp": {
+                            "recall_tool": "session_resume",
+                            "recall_args": {"project": "agent:chela"},
+                            "learn_tool": "session_handoff",
+                            "learn_args": {"project": "agent:chela", "handoff_type": "checkpoint"}
+                        }
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("memory_servers should parse");
+
+        let mem = config.memory();
+        assert_eq!(mem.servers.len(), 2);
+        assert!(mem.recall_enabled);
+
+        let oracle = mem
+            .servers
+            .iter()
+            .find(|s| s.server == "oracle-v3")
+            .unwrap();
+        assert_eq!(oracle.recall_tool, "arra_search");
+        assert_eq!(oracle.learn_tool, "arra_learn");
+        assert_eq!(oracle.recall_args["limit"], 3);
+
+        let soul = mem.servers.iter().find(|s| s.server == "soul-mcp").unwrap();
+        assert_eq!(soul.recall_tool, "session_resume");
+        assert_eq!(soul.learn_args["handoff_type"], "checkpoint");
+    }
+
+    #[test]
+    fn memory_servers_missing_recall_tool_rejected() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let err = config
+            .apply_file(
+                &json!({"memory_servers": {"bad": {"learn_tool": "x"}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("missing recall_tool must be rejected");
+        assert!(err.to_string().contains("recall_tool"), "{err}");
+    }
+
+    #[test]
+    fn memory_servers_missing_learn_tool_rejected() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let err = config
+            .apply_file(
+                &json!({"memory_servers": {"bad": {"recall_tool": "x"}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("missing learn_tool must be rejected");
+        assert!(err.to_string().contains("learn_tool"), "{err}");
+    }
+
+    #[test]
+    fn memory_recall_args_default_to_empty_object() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "memory_servers": {
+                        "minimal": {
+                            "recall_tool": "search",
+                            "learn_tool": "save"
+                        }
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("should parse");
+        let srv = &config.memory().servers[0];
+        assert!(srv.recall_args.is_object());
+        assert!(srv.learn_args.is_object());
+    }
+
+    #[test]
+    fn memory_recall_args_rejects_non_object() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let err = config
+            .apply_file(
+                &json!({
+                    "memory_servers": {
+                        "bad": {
+                            "recall_tool": "search",
+                            "learn_tool": "save",
+                            "recall_args": ["not", "an", "object"]
+                        }
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("non-object recall_args must be rejected");
+        assert!(
+            err.to_string().contains("recall_args must be an object"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn memory_learn_args_rejects_non_object() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let err = config
+            .apply_file(
+                &json!({
+                    "memory_servers": {
+                        "bad": {
+                            "recall_tool": "search",
+                            "learn_tool": "save",
+                            "learn_args": "not-an-object"
+                        }
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("non-object learn_args must be rejected");
+        assert!(
+            err.to_string().contains("learn_args must be an object"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn memory_recall_disabled_by_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"memory_recall": false}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("should parse");
+        assert!(!config.memory().recall_enabled);
+    }
+
+    #[test]
+    fn memory_learn_enabled_by_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"memory_learn": true}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("should parse");
+        assert!(config.memory().learn_enabled);
+    }
+
+    #[test]
+    fn memory_recall_max_chars_from_file() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"recall_max_chars": 4096}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("should parse");
+        assert_eq!(config.memory().recall_max_chars, 4096);
+    }
+
+    #[test]
+    fn memory_env_overrides() {
+        with_env(
+            &[
+                (MEMORY_RECALL_ENV, Some("0")),
+                (MEMORY_LEARN_ENV, Some("1")),
+                (RECALL_MAX_CHARS_ENV, Some("1024")),
+            ],
+            || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config.apply_env().expect("env should apply");
+                assert!(!config.memory().recall_enabled);
+                assert!(config.memory().learn_enabled);
+                assert_eq!(config.memory().recall_max_chars, 1024);
+            },
+        );
+    }
+
+    #[test]
+    fn memory_env_rejects_invalid_bool() {
+        with_env(&[(MEMORY_RECALL_ENV, Some("yes"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let err = config.apply_env().expect_err("must reject invalid bool");
+            assert!(err.to_string().contains("refusing to guess"));
+        });
     }
 }
