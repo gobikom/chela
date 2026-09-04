@@ -11,7 +11,6 @@ use chela_context::{AcStatus, TaskState};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug)]
 pub enum PromptBuildError {
@@ -74,8 +73,11 @@ impl ProjectContext {
         current_date: impl Into<String>,
     ) -> std::io::Result<Self> {
         let mut context = Self::discover(cwd, current_date)?;
-        context.git_status = read_git_status(&context.cwd);
-        context.git_diff = read_git_diff(&context.cwd);
+        // chela#418: git < 2.40 cannot be hardened — no snapshot beats an unhardened one.
+        if chela_context::attr_source_supported() {
+            context.git_status = read_git_status(&context.cwd);
+            context.git_diff = read_git_diff(&context.cwd);
+        }
         Ok(context)
     }
 }
@@ -296,8 +298,9 @@ fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Re
 }
 
 fn read_git_status(cwd: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["--no-optional-locks", "status", "--short", "--branch"])
+    let top = chela_context::repo_top_level(cwd)?;
+    let output = chela_context::hardened_git(&top)
+        .args(["status", "--short", "--branch"])
         .current_dir(cwd)
         .output()
         .ok()?;
@@ -316,12 +319,12 @@ fn read_git_status(cwd: &Path) -> Option<String> {
 fn read_git_diff(cwd: &Path) -> Option<String> {
     let mut sections = Vec::new();
 
-    let staged = read_git_output(cwd, &["diff", "--cached"])?;
+    let staged = read_git_diff_output(cwd, &["--cached"])?;
     if !staged.trim().is_empty() {
         sections.push(format!("Staged changes:\n{}", staged.trim_end()));
     }
 
-    let unstaged = read_git_output(cwd, &["diff"])?;
+    let unstaged = read_git_diff_output(cwd, &[])?;
     if !unstaged.trim().is_empty() {
         sections.push(format!("Unstaged changes:\n{}", unstaged.trim_end()));
     }
@@ -333,8 +336,9 @@ fn read_git_diff(cwd: &Path) -> Option<String> {
     }
 }
 
-fn read_git_output(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+fn read_git_diff_output(cwd: &Path, args: &[&str]) -> Option<String> {
+    let top = chela_context::repo_top_level(cwd)?;
+    let output = chela_context::hardened_git_diff(&top)
         .args(args)
         .current_dir(cwd)
         .output()
@@ -714,6 +718,75 @@ mod tests {
         assert!(context.git_diff.is_none());
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    /// chela#418: a checkout whose `.git/config` and `.gitattributes` name an fsmonitor, a
+    /// clean filter and an external diff driver must still yield the status/diff snapshot
+    /// — without executing any of them. The mechanism (with a plain-git control) is pinned
+    /// in chela-context's own tests; this pins that the prompt builder goes through it.
+    #[test]
+    fn discover_with_git_never_executes_agent_planted_git_config() {
+        // A private 0700 dir removed on drop, so a failing run never leaves a checkout
+        // whose plain `git status` executes trap scripts.
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = Guard(temp_dir());
+        let root = guard.0.clone();
+        fs::create_dir(&root).expect("fresh root dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "tests@example.com"]);
+        git(&["config", "user.name", "Runtime Prompt Tests"]);
+        fs::write(root.join("tracked.txt"), "hello\n").expect("seed");
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+        let marker = root.join("RAN");
+        let trap = root.join("trap.sh");
+        fs::write(
+            &trap,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .expect("trap");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&trap, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let mut config = fs::read_to_string(root.join(".git/config")).expect("config");
+        config.push_str(&format!(
+            "[core]\n\tfsmonitor = {t}\n[filter \"trap\"]\n\tclean = {t}\n\tsmudge = cat\n\trequired = true\n[diff]\n\texternal = {t}\n",
+            t = trap.display()
+        ));
+        fs::write(root.join(".git/config"), config).expect("write config");
+        fs::write(root.join(".gitattributes"), "* filter=trap\n").expect("attrs");
+        fs::write(root.join("tracked.txt"), "hello\nworld\n").expect("dirty");
+
+        let context =
+            ProjectContext::discover_with_git(&root, "2026-03-31").expect("context should load");
+
+        assert!(context.git_status.expect("status").contains("tracked.txt"));
+        assert!(context.git_diff.expect("diff").contains("tracked.txt"));
+        assert!(
+            !marker.exists(),
+            "an agent-planted git command was executed"
+        );
     }
 
     #[test]

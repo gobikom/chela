@@ -778,48 +778,82 @@ pub fn load_config_overrides(chela_home: &Path) -> ConfigOverrides {
     }
 }
 
+/// chela#418: twin of `chela_context::hardened_git` (see its module doc; chela-policy depends on
+/// nothing chela — keep in step). No version probe, SHA-1 only: failures are LOGGED, fail closed.
+fn hardened_git(top_level: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesfile=/dev/null",
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: getuid(2) cannot fail and takes no arguments.
+        let uid = unsafe { libc::getuid() };
+        if std::fs::metadata(top_level).is_ok_and(|m| m.uid() == uid) {
+            cmd.arg("-c")
+                .arg(format!("safe.directory={}", top_level.display()));
+        }
+    }
+    cmd.arg("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    cmd.arg("--no-optional-locks");
+    cmd.env_remove("GIT_EXTERNAL_DIFF");
+    cmd
+}
+
 fn is_committed_and_clean(path: &Path) -> bool {
-    use std::process::Command;
     let canonical = match path.canonicalize() {
         Ok(p) => p,
         Err(_) => return false,
     };
-    let parent = match canonical.parent() {
-        Some(p) => p,
+    // Walk up, not `rev-parse`: it would run before `safe.directory` could be pinned to its root.
+    let mut root = match canonical.parent() {
+        Some(p) => p.to_path_buf(),
         None => return false,
     };
-    let root_output = Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    let root = match root_output {
-        Ok(o) if o.status.success() => {
-            let raw = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string());
-            match raw.canonicalize() {
-                Ok(r) => r,
-                Err(_) => return false,
-            }
+    while !root.join(".git").exists() {
+        if !root.pop() {
+            return false;
         }
-        _ => return false,
-    };
+    }
     let rel = match canonical.strip_prefix(&root) {
         Ok(r) => r.to_path_buf(),
         Err(_) => return false,
     };
+    // Exit 1 is git's answer (untracked / dirty); anything else is logged, never masked.
     let check = |args: &[&str]| -> bool {
-        Command::new("git")
+        let out = hardened_git(&root)
             .arg("-C")
             .arg(&root)
             .args(args)
             .arg(&rel)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => true,
+            Ok(o) if o.status.code() == Some(1) => false,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                eprintln!(
+                    "[policy] WARNING: git {} failed ({}): {err}",
+                    args.join(" "),
+                    o.status
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("[policy] WARNING: cannot run git {}: {e}", args.join(" "));
+                false
+            }
+        }
     };
     check(&["ls-files", "--error-unmatch", "--"])
-        && check(&["diff", "--quiet", "--"])
-        && check(&["diff", "--cached", "--quiet", "--"])
+        && check(&["diff", "--quiet", "--no-ext-diff", "--"])
+        && check(&["diff", "--cached", "--quiet", "--no-ext-diff", "--"])
 }
 
 /// Wraps an inner policy chain. On Deny/DenyTerminal, checks config + env overrides.
@@ -1092,6 +1126,85 @@ mod tests {
 
     fn phase_layer() -> PhasePolicyLayer {
         PhasePolicyLayer::new(Box::new(AllowAllPolicy))
+    }
+
+    /// chela#418: the committed+clean check runs `diff --quiet` in an agent-writable
+    /// checkout. A planted clean filter / fsmonitor / external diff must not execute, and
+    /// the verdict must still be right (a committed clean file → true; a dirty one → false).
+    #[test]
+    fn committed_and_clean_check_never_executes_planted_git_config() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = Guard(std::env::temp_dir().join(format!("chela-policy-git-{unique}")));
+        let root = guard.0.clone();
+        std::fs::create_dir(&root).expect("fresh root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        let overrides = root.join("policy-overrides.json");
+        std::fs::write(&overrides, "{\"overrides\":[]}\n").expect("seed");
+        std::fs::write(root.join("dirty.json"), "{}\n").expect("seed dirty");
+        git(&["add", "policy-overrides.json", "dirty.json"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+        let marker = root.join("RAN");
+        let trap = root.join("trap.sh");
+        std::fs::write(
+            &trap,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .expect("trap");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        let mut config = std::fs::read_to_string(root.join(".git/config")).expect("config");
+        config.push_str(&format!(
+            "[core]\n\tfsmonitor = {t}\n[filter \"trap\"]\n\tclean = {t}\n\tsmudge = cat\n\trequired = true\n[diff]\n\texternal = {t}\n",
+            t = trap.display()
+        ));
+        std::fs::write(root.join(".git/config"), config).expect("write config");
+        std::fs::write(root.join(".gitattributes"), "* filter=trap\n").expect("attrs");
+        std::fs::write(root.join("dirty.json"), "{\"changed\":true}\n").expect("dirty");
+
+        assert!(
+            super::is_committed_and_clean(&overrides),
+            "clean committed file"
+        );
+        assert!(
+            !super::is_committed_and_clean(&root.join("dirty.json")),
+            "dirty file"
+        );
+        assert!(
+            !super::is_committed_and_clean(&root.join("missing.json")),
+            "untracked"
+        );
+        assert!(
+            !marker.exists(),
+            "an agent-planted git command was executed"
+        );
     }
 
     #[test]

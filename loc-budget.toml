@@ -64,7 +64,11 @@ chela-kernel = 6260
 # runtime provider wrappers — Anthropic re-resolves auth and drops agent/
 # subprocess state; OpenAI/GLM and ChatGPT/Codex rebuild cached credentials.
 # 6360 -> 6370 (chela#287): skip_verify field in DoneInput + done tool schema.
-chela-tools = 6400
+# 6400 -> 6440 (chela#418): refuse_git_internals — .git/** and .gitattributes are never
+# writable through the file tools (create, update, edit, mkdir paths; checked as spelled
+# and after symlink resolution) (~40 prod LOC incl. the rationale). Approved bump:
+# นุด 2026-09-05.
+chela-tools = 6440
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -81,7 +85,13 @@ chela-providers = 6720
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
-chela-context = 3580
+# 3580 -> 3700 (chela#418): git_cmd module — repo_top_level + hardened_git/_diff (hooks,
+# fsmonitor, attributes via --attr-source per object format, --no-ext-diff, ownership-gated
+# safe.directory, --no-optional-locks, git-version probe with a one-time warning) shared by
+# every harness git shell-out; worker_result's own copy folded in. +130 prod LOC after
+# review round 1 (security: diff.external, safe.directory scope, SHA-256; silent-failure:
+# old-git degradation). Approved: นุด 2026-09-05 (+200 total headroom for #418/#421).
+chela-context = 3700
 chela-hooks = 300
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -213,8 +223,12 @@ chela = 3520
 # rpc +15 (call_raw), bin +74 (wiring, CompositeObserver, name-mismatch warnings).
 # 29100 -> 29500 (chela#412 P1): WorkerResult + --result across chela/chela-context.
 # Approved bump: นุด 2026-09-04.
+# 29500 -> 29700 (chela#418): hardened git shell-outs — context +130 (git_cmd), tools +34
+# (refuse_git_internals), policy +33 (hardened_git twin, logged failures), kernel +4. The
+# whole +200 headroom นุด approved 2026-09-05 for #418/#421; #421's random-suffix half must
+# fit inside this ceiling or get its own row.
 [total]
-max = 29500
+max = 29700
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -237,7 +251,10 @@ max = 29500
 # 1672 -> 1693 (chela#382 L1 review): resume race/runtime task regression tests.
 # 1693 -> 1738 (chela#382 L2): archive_and_save task metadata persistence tests.
 # 1738 -> 2004 (chela#412 P1): worker_result module tests + store ensure_column/save tests.
-chela-context = 2004
+# 2004 -> 2255 (chela#418): git_cmd tests — version parse, repo_top_level walk-up,
+# planted fsmonitor/filter/external-diff never run + index untouched (plain-git control),
+# SHA-256 repository.
+chela-context = 2255
 chela-hooks = 190
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
@@ -291,8 +308,10 @@ chela-hooks = 190
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
 # 6414 -> 6505 (chela#412 P1): done_summary, session_store_degraded, save_current_task_result tests.
-chela-kernel = 6505
-chela-policy = 1110 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
+# 6505 -> 6571 (chela#418): discover_with_git never executes agent-planted git config.
+chela-kernel = 6571
+# 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
+chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -344,7 +363,9 @@ chela-rpc = 614
 # 4538 -> 4766 (chela#346): callback_credit_tests module — matching ping_reply
 # credits the callback AC, unrelated ping does not, errored reply does not,
 # no-delegation no credit (4 tests + bridge_for/trusted-root fixtures).
-chela-tools = 4940 # chela#286 Step 6: bridge override drain test (+29))
+# 4940 -> 4993 (chela#418): write/edit refuse .git/** and .gitattributes (9 spellings +
+# look-alikes stay writable).
+chela-tools = 4993 # chela#286 Step 6: bridge override drain test (+29))
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

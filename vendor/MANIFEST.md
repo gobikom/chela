@@ -187,6 +187,7 @@ traceability.
 | crates/chela-kernel/src/callback.rs | Durable delegation callback (chela#347) — traversal/symlink-safe validate_reply_path + send_delegation_callback (reply file primary, tmux best-effort). No claw-code counterpart |
 | crates/chela-hooks/src/lib.rs | Hook system Phase 1 (chela#390) — PreToolUse/PostToolUse hooks with bash execution, config parsing, timeout + output cap. Written fresh; upstream claw-code hooks.rs was explicitly DELETED (see mapping table above). No claw-code counterpart |
 | crates/chela-context/src/worker_result.rs | WorkerResult schema + atomic file write + size caps + git state (chela#412 Phase 1). Written fresh. No claw-code counterpart |
+| crates/chela-context/src/git_cmd.rs | Hardened git invocation shared by every harness shell-out — hooks, fsmonitor and attribute-driven filters disabled, safe.directory pinned to the repo top-level (chela#418). Written fresh. No claw-code counterpart |
 
 ## Rules
 

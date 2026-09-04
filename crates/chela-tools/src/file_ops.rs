@@ -733,6 +733,7 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
 /// Same guarantee as [`open_confined`], for a read-write handle.
 fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(File, PathBuf)> {
     let checked = normalize_path(path, ctx)?;
+    refuse_git_internals(&checked)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -787,6 +788,9 @@ fn create_file_confined_with_ctx(
     let parent = candidate
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    // chela#418: refuse git internals on the path AS SPELLED before any directory is created
+    // for it (else `other/.gitattributes` leaves an empty `other/`); resolved again below.
+    refuse_git_internals(&candidate)?;
     // Cycle 2: component-wise confined creation — `create_dir_all` on the raw
     // path could walk `..` segments outside the root (see create_dirs_confined).
     create_dirs_confined(parent, ctx)?;
@@ -809,6 +813,7 @@ fn create_file_confined_with_ctx(
     let leaf_cstr = CString::new(leaf.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))?;
     let target = parent_canonical.join(leaf);
+    refuse_git_internals(&target)?; // canonical parent: a symlink into `.git/` is caught here
 
     // SAFETY: `openat(2)` with O_CREAT|O_EXCL|O_NOFOLLOW relative to the
     // verified parent FD. O_NOFOLLOW refuses a leaf that is a symlink, closing
@@ -877,6 +882,8 @@ fn create_file_confined_with_ctx(
     let parent = candidate
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    refuse_git_internals(&candidate)?; // chela#418, as the unix arm
+
     create_dirs_confined(parent, ctx)?;
     let parent_canonical = parent.canonicalize().map_err(|error| {
         io::Error::new(
@@ -888,6 +895,7 @@ fn create_file_confined_with_ctx(
     let parent_dir = File::open(&parent_canonical)?;
     verify_handle_matches_path(&parent_dir, &parent_canonical, ctx)?;
     let target = parent_canonical.join(leaf);
+    refuse_git_internals(&target)?;
     match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -951,8 +959,13 @@ fn create_dirs_confined(parent: &Path, ctx: &ConfinementContext) -> io::Result<(
     let mut current = current;
     for component in relative {
         current.push(component);
+        // chela#418: no directories under `.git/` either (`.git/hooks/` is where a planted
+        // hook would live) — as spelled every iteration, resolved when it already exists.
+        refuse_git_internals(&current)?;
         if current.exists() {
-            confine(&current.canonicalize()?, ctx)?;
+            let resolved = current.canonicalize()?;
+            refuse_git_internals(&resolved)?;
+            confine(&resolved, ctx)?;
             continue;
         }
         match fs::create_dir(&current) {
@@ -1086,6 +1099,29 @@ fn read_confined_file(path: &Path) -> Option<String> {
     Some(buffer)
 }
 
+/// chela#418: nothing under `.git/` and no `.gitattributes` is writable through the file
+/// tools (workspace or trusted root) — both are executable configuration for the UNCONFINED
+/// harness (fsmonitor, hooksPath, clean filters, external diff, attribute bindings); its git
+/// calls are hardened (`chela_context::hardened_git`), refusing the write closes the source.
+/// Component-wise on the path as opened (`sub/.git/x`, a symlink into `.git/`, any
+/// `.gitattributes` refused; `.github/`/`.gitignore` stay writable). Bash: policy engine.
+fn refuse_git_internals(path: &Path) -> io::Result<()> {
+    let hit = path.components().any(|component| {
+        let name = component.as_os_str();
+        name == ".git" || name == ".gitattributes"
+    });
+    if hit {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write {}: .git/** and .gitattributes are executable git configuration (chela#418)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Reject an already-canonicalized path outside the workspace root AND every
 /// trusted root (chela#301).
 fn confine(canonical: &Path, ctx: &ConfinementContext) -> io::Result<PathBuf> {
@@ -1215,6 +1251,62 @@ mod tests {
             let error =
                 write_file("../../etc/passwd", "no").expect_err("a `../` escape must be refused");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    /// chela#418: `.git/**` and `.gitattributes` are executable configuration for the
+    /// unconfined harness's own git calls; the tools must refuse to write them however
+    /// the path is spelled.
+    #[test]
+    fn write_and_edit_refuse_git_internals_and_gitattributes() {
+        in_workspace("git-internals", |root| {
+            std::fs::create_dir_all(root.join(".git/hooks")).expect("fake .git");
+            std::fs::write(root.join(".git/config"), "[core]\n").expect("seed config");
+            seed(root, ".gitattributes", "* text\n");
+            seed(root, "sub/.gitattributes", "* text\n");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join(".git"), root.join("link")).expect("symlink");
+
+            let denied = [
+                ".git/config",              // update through open_confined_for_write
+                ".git/hooks/pre-commit",    // create under an existing .git dir
+                ".git/info/attributes",     // create with a new directory under .git
+                "sub/.git/config",          // nested repo
+                ".gitattributes",           // update
+                "sub/.gitattributes",       // update, nested
+                "other/.gitattributes",     // create, nested
+                "link/config",              // symlink resolving into .git
+                "link/hooks/post-checkout", // symlink + nested create
+            ];
+            for path in denied {
+                let error = write_file(path, "x").expect_err(path);
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{path}: {error}"
+                );
+                assert!(error.to_string().contains("chela#418"), "{path}: {error}");
+            }
+            let error = edit_file(".gitattributes", "text", "binary", false).expect_err("edit");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            let error = edit_file(".git/config", "core", "x", false).expect_err("edit");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            // Nothing was written or created.
+            assert_eq!(
+                std::fs::read_to_string(root.join(".git/config")).expect("config"),
+                "[core]\n"
+            );
+            assert!(!root.join(".git/hooks/pre-commit").exists());
+            assert!(!root.join(".git/info").exists());
+            assert!(!root.join("other").exists());
+            assert!(!root.join("sub/.git").exists());
+            assert!(!root.join(".git/hooks/post-checkout").exists());
+
+            // Look-alikes stay writable: `.github/` is not `.git`, and a file merely
+            // named after git is just a file.
+            write_file(".github/workflows/ci.yml", "x").expect(".github is not .git");
+            write_file("gitattributes.md", "x").expect("plain name");
+            write_file("notes/.gitignore", "x").expect(".gitignore is inert");
         });
     }
 

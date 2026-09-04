@@ -9,6 +9,7 @@
 
 pub mod compaction;
 pub mod delegation;
+pub mod git_cmd;
 pub mod json;
 pub mod render;
 pub mod session;
@@ -17,6 +18,7 @@ pub mod tool_cache;
 pub mod usage;
 pub mod worker_result;
 
+pub use git_cmd::{attr_source_supported, hardened_git, hardened_git_diff, repo_top_level};
 pub use worker_result::{WorkerResult, WorkerStatus};
 
 pub use compaction::{

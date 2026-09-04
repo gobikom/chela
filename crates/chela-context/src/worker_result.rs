@@ -226,24 +226,9 @@ impl WorkerResult {
 }
 
 pub fn git_state_from_cwd(cwd: &std::path::Path) -> Option<GitState> {
-    let mut dir = std::fs::canonicalize(cwd).ok()?;
-    while !dir.join(".git").exists() {
-        if !dir.pop() {
-            return None;
-        }
-    }
-    let sd_arg = format!("safe.directory={}", dir.to_string_lossy());
+    let dir = crate::git_cmd::repo_top_level(cwd)?;
     let run = |a: &[&str]| -> Option<String> {
-        let o = std::process::Command::new("git")
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                &sd_arg,
-                "--no-optional-locks",
-            ])
+        let o = crate::git_cmd::hardened_git(&dir)
             .args(a)
             .current_dir(cwd)
             .output()

@@ -150,6 +150,7 @@ dependencies = [
 name = "chela-policy"
 version = "1.23.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]
