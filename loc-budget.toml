@@ -91,7 +91,11 @@ chela-providers = 6720
 # every harness git shell-out; worker_result's own copy folded in. +130 prod LOC after
 # review round 1 (security: diff.external, safe.directory scope, SHA-256; silent-failure:
 # old-git degradation). Approved: นุด 2026-09-05 (+200 total headroom for #418/#421).
-chela-context = 3700
+# 3700 -> 3740 (chela#421, random-suffix half): tmp_suffix() — 32 random bits in the
+# WorkerResult tmp name (/dev/urandom, sha256(time,pid) fallback) + retry with a fresh name
+# instead of deleting a foreign file; review round 1 added the suffix seam, a guarded retry
+# cleanup and logged cleanup failures (+41 prod LOC). Approved: นุด 2026-09-05 (+50 total).
+chela-context = 3740
 chela-hooks = 300
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -227,8 +231,10 @@ chela = 3520
 # (refuse_git_internals), policy +33 (hardened_git twin, logged failures), kernel +4. The
 # whole +200 headroom นุด approved 2026-09-05 for #418/#421; #421's random-suffix half must
 # fit inside this ceiling or get its own row.
+# 29700 -> 29750 (chela#421 random-suffix half): +41 in chela-context, see above.
+# Approved: นุด 2026-09-05 (issue 421 comment 5546251594).
 [total]
-max = 29700
+max = 29750
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -254,7 +260,9 @@ max = 29700
 # 2004 -> 2255 (chela#418): git_cmd tests — version parse, repo_top_level walk-up,
 # planted fsmonitor/filter/external-diff never run + index untouched (plain-git control),
 # SHA-256 repository.
-chela-context = 2255
+# 2255 -> 2320 (chela#421): planted-predictable-tmp regression, forced-collision retry test
+# (symlink at the real name, two collisions), tmp_suffix shape/variance tests.
+chela-context = 2320
 chela-hooks = 190
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.

@@ -185,6 +185,16 @@ impl WorkerResult {
     }
 
     pub fn write_atomic(&self, path: &Path) -> std::io::Result<()> {
+        self.write_atomic_with(path, &mut tmp_suffix)
+    }
+
+    /// [`write_atomic`](Self::write_atomic) with the tmp-name suffix source injected, so
+    /// tests can force a collision at the REAL name and pin what the retry does.
+    fn write_atomic_with(
+        &self,
+        path: &Path,
+        next_suffix: &mut dyn FnMut() -> String,
+    ) -> std::io::Result<()> {
         use std::io::Write;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let file_name = path
@@ -193,7 +203,14 @@ impl WorkerResult {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
             })?
             .to_string_lossy();
-        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+        // chela#421: the tmp name carries 32 random bits, so a peer sharing the result
+        // directory cannot pre-create it and force the create_new below to fail (a
+        // `<name>.<pid>.tmp` scheme was predictable). One retry with a FRESH name covers
+        // the astronomically unlikely collision. Only a file WE created is ever removed:
+        // an AlreadyExists means create_new opened nothing, so that path is a peer's.
+        let tmp_for = |suffix: String| {
+            path.with_file_name(format!("{file_name}.{}.{suffix}.tmp", std::process::id()))
+        };
 
         let create_and_write = |p: &Path| -> std::io::Result<()> {
             let mut opts = std::fs::OpenOptions::new();
@@ -209,20 +226,46 @@ impl WorkerResult {
             std::fs::rename(p, path)
         };
 
+        // NotFound is the common case: the open itself failed and nothing was ever created.
+        let remove_own = |p: &Path| match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "[chela] WARNING: leaked tmp result file {}: {e}",
+                    p.display()
+                );
+            }
+            _ => {}
+        };
+        let tmp = tmp_for(next_suffix());
         match create_and_write(&tmp) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&tmp);
-                create_and_write(&tmp).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp);
+                let retry = tmp_for(next_suffix());
+                create_and_write(&retry).inspect_err(|e| {
+                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                        remove_own(&retry);
+                    }
                 })
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
+                remove_own(&tmp);
                 Err(e)
             }
         }
     }
+}
+
+/// Eight lowercase hex chars a peer cannot predict. `RandomState` is keyed from the OS RNG
+/// via std's `hashmap_random_keys` (`getrandom`, with std's own urandom fallback — no
+/// hand-rolled weaker path here); the per-process counter keeps consecutive draws distinct.
+fn tmp_suffix() -> String {
+    use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DRAW: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    DRAW.fetch_add(1, Ordering::Relaxed).hash(&mut h);
+    std::process::id().hash(&mut h);
+    format!("{:08x}", h.finish() as u32)
 }
 
 pub fn git_state_from_cwd(cwd: &std::path::Path) -> Option<GitState> {
@@ -410,28 +453,95 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// chela#421: the old predictable `<name>.<pid>.tmp` is never used any more, so a peer's
+    /// file or symlink planted there neither blocks the write nor is touched. (The
+    /// symlink-refusal property itself is pinned by the forced-collision test below.)
     #[cfg(unix)]
     #[test]
-    fn write_atomic_symlink_at_tmp_path_not_followed() {
-        let dir = std::env::temp_dir().join(format!("chela-wr-symlink-{}", std::process::id()));
+    fn write_atomic_ignores_a_peer_planted_predictable_tmp_name() {
+        let dir = std::env::temp_dir().join(format!("chela-wr-planted-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("result.json");
         let target = dir.join("should_not_be_written");
         std::fs::write(&target, "original").unwrap();
-
-        let tmp_name = format!("result.json.{}.tmp", std::process::id());
-        let tmp_path = dir.join(&tmp_name);
-        std::os::unix::fs::symlink(&target, &tmp_path).unwrap();
+        let planted_file = dir.join(format!("result.json.{}.tmp", std::process::id()));
+        std::fs::write(&planted_file, "peer").unwrap();
+        let planted_link = dir.join(format!("result.json.{}.link.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&target, &planted_link).unwrap();
 
         sample_result().write_atomic(&path).unwrap();
 
-        let target_content = std::fs::read_to_string(&target).unwrap();
-        assert_eq!(
-            target_content, "original",
-            "symlink target should not be modified"
-        );
-
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&planted_file).unwrap(), "peer");
+        assert!(std::fs::symlink_metadata(&planted_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let loaded: WorkerResult =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded, sample_result());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// chela#421: the retry path, forced through the suffix seam. A collision at the REAL
+    /// name — a peer's file, or a symlink to something we must not touch — is survived by
+    /// retrying with the next name, and the peer's entry is neither written through nor
+    /// removed. Two collisions in a row are an error, still with nothing of the peer's
+    /// removed.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_retries_a_collision_at_the_real_name_and_never_removes_a_peer_file() {
+        let dir = std::env::temp_dir().join(format!("chela-wr-collide-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.json");
+        let pid = std::process::id();
+        let at = |s: &str| dir.join(format!("result.json.{pid}.{s}.tmp"));
+        let target = dir.join("should_not_be_written");
+        std::fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink(&target, at("aaaaaaaa")).unwrap();
+        std::fs::write(at("bbbbbbbb"), "peer").unwrap();
+
+        // First name is the planted symlink: create_new refuses it, the retry (a FRESH name)
+        // succeeds. A retry that reused the first name would collide again and fail here.
+        let mut seq = vec!["aaaaaaaa", "cccccccc"].into_iter().map(String::from);
+        sample_result()
+            .write_atomic_with(&path, &mut || seq.next().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert!(std::fs::symlink_metadata(at("aaaaaaaa"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!at("cccccccc").exists(), "our own tmp must be renamed away");
+
+        // Both names taken: an error, and the peer's file and symlink are untouched.
+        let mut seq = vec!["aaaaaaaa", "bbbbbbbb"].into_iter().map(String::from);
+        let err = sample_result()
+            .write_atomic_with(&path, &mut || seq.next().unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(at("bbbbbbbb")).unwrap(), "peer");
+        assert!(std::fs::symlink_metadata(at("aaaaaaaa"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tmp_suffix_is_eight_hex_chars_and_varies() {
+        let a = super::tmp_suffix();
+        let b = super::tmp_suffix();
+        for s in [&a, &b] {
+            assert_eq!(s.len(), 8, "{s}");
+            assert!(
+                s.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "{s}"
+            );
+        }
+        assert_ne!(a, b, "two suffixes in a row must not repeat");
     }
 
     #[test]
