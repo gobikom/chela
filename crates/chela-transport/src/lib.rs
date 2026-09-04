@@ -83,6 +83,14 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         input_summary: Option<String>,
     },
+    /// chela#286: structured override metadata when OverridePolicy converts a denial to Allow.
+    PolicyOverride {
+        tool_name: String,
+        original_policy_id: String,
+        /// "config-signed" | "human-token"
+        override_source: String,
+        override_reason: String,
+    },
     Message {
         text: String,
     },
@@ -189,6 +197,7 @@ impl Event {
             Self::ToolResult { .. } => "tool_result",
             Self::PolicyBlock { .. } => "policy_block",
             Self::PolicyEvaluated { .. } => "policy_evaluated",
+            Self::PolicyOverride { .. } => "policy_override",
             Self::Message { .. } => "message",
             Self::Heartbeat { .. } => "heartbeat",
             Self::TurnEnd { .. } => "turn_end",

@@ -6,6 +6,7 @@
 //! (chela#103/chela#24) adds [`HeadlessPolicy`]: structural `bash` capability denial
 //! (L1) plus a best-effort credential-negative argument matrix (L2).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -674,6 +675,217 @@ impl PolicyEngine for TierPolicy {
     }
 }
 
+// ---- chela#286 Step 6: OverridePolicy + thread-local + git-verified config overrides ----
+
+thread_local! {
+    static LAST_OVERRIDE: RefCell<Option<OverrideInfo>> = RefCell::new(None);
+}
+
+pub struct OverrideInfo {
+    pub original_policy_id: String,
+    pub override_source: String,
+    pub override_reason: String,
+    pub tool_name: String,
+}
+
+pub fn take_last_override() -> Option<OverrideInfo> {
+    LAST_OVERRIDE.with(|cell| cell.borrow_mut().take())
+}
+
+fn set_last_override(info: OverrideInfo) {
+    LAST_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(info));
+}
+
+fn clear_last_override() {
+    LAST_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct OverrideEntry {
+    pub policy_id: String,
+    pub reason: String,
+    pub expires: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverrideFile {
+    #[serde(default)]
+    overrides: Vec<OverrideEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigOverrides {
+    entries: Vec<OverrideEntry>,
+}
+
+impl ConfigOverrides {
+    pub fn new(entries: Vec<OverrideEntry>) -> Self {
+        let entries = entries
+            .into_iter()
+            .filter(|e| !e.policy_id.trim().is_empty())
+            .collect();
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn reason_for(&self, policy_id: &str) -> Option<&str> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+        self.entries
+            .iter()
+            .filter(|e| e.policy_id == policy_id)
+            .filter(|e| e.expires.map_or(true, |exp| exp > now))
+            .map(|e| e.reason.as_str())
+            .next()
+    }
+}
+
+pub fn load_config_overrides(chela_home: &Path) -> ConfigOverrides {
+    let path = chela_home.join("policy-overrides.json");
+    if !path.exists() {
+        return ConfigOverrides::default();
+    }
+    if path
+        .symlink_metadata()
+        .map_or(true, |m| m.file_type().is_symlink())
+    {
+        eprintln!("[policy] WARNING: {path:?} is a symlink — overrides rejected");
+        return ConfigOverrides::default();
+    }
+    if !is_committed_and_clean(&path) {
+        eprintln!("[policy] WARNING: {path:?} is not committed+clean — overrides ignored");
+        return ConfigOverrides::default();
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(content) => match serde_json::from_str::<OverrideFile>(&content) {
+            Ok(parsed) => ConfigOverrides::new(parsed.overrides),
+            Err(e) => {
+                eprintln!("[policy] WARNING: invalid {path:?}: {e} — overrides ignored");
+                ConfigOverrides::default()
+            }
+        },
+        Err(e) => {
+            eprintln!("[policy] WARNING: cannot read {path:?}: {e} — overrides ignored");
+            ConfigOverrides::default()
+        }
+    }
+}
+
+fn is_committed_and_clean(path: &Path) -> bool {
+    use std::process::Command;
+    let canonical = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let parent = match canonical.parent() {
+        Some(p) => p,
+        None => return false,
+    };
+    let root_output = Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    let root = match root_output {
+        Ok(o) if o.status.success() => {
+            let raw = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string());
+            match raw.canonicalize() {
+                Ok(r) => r,
+                Err(_) => return false,
+            }
+        }
+        _ => return false,
+    };
+    let rel = match canonical.strip_prefix(&root) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => return false,
+    };
+    let check = |args: &[&str]| -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .arg(&rel)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    check(&["ls-files", "--error-unmatch", "--"])
+        && check(&["diff", "--quiet", "--"])
+        && check(&["diff", "--cached", "--quiet", "--"])
+}
+
+/// Wraps an inner policy chain. On Deny/DenyTerminal, checks config + env overrides.
+/// Override metadata stored in thread-local, consumed by kernel via take_last_override().
+///
+/// **Invariant:** OverridePolicy wraps inner safety chain (git/budget/tier).
+/// PhasePolicyLayer wraps OverridePolicy — phase restrictions CANNOT be overridden.
+pub struct OverridePolicy {
+    inner: Box<dyn PolicyEngine>,
+    config_overrides: ConfigOverrides,
+    human_override: Option<String>,
+}
+
+impl OverridePolicy {
+    pub fn new(
+        inner: Box<dyn PolicyEngine>,
+        config_overrides: ConfigOverrides,
+        human_override: Option<String>,
+    ) -> Self {
+        let human_override = human_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            inner,
+            config_overrides,
+            human_override,
+        }
+    }
+}
+
+impl PolicyEngine for OverridePolicy {
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+        clear_last_override();
+        let decision = self.inner.check(tool_name, input, ctx);
+        match &decision {
+            PolicyDecision::Deny { policy_id, .. }
+            | PolicyDecision::DenyTerminal { policy_id, .. } => {
+                if let Some(override_reason) = self.config_overrides.reason_for(policy_id) {
+                    set_last_override(OverrideInfo {
+                        original_policy_id: policy_id.clone(),
+                        override_source: "config-signed".into(),
+                        override_reason: override_reason.to_string(),
+                        tool_name: tool_name.to_string(),
+                    });
+                    return PolicyDecision::Allow;
+                }
+                if self.human_override.as_deref() == Some(policy_id.as_str()) {
+                    set_last_override(OverrideInfo {
+                        original_policy_id: policy_id.clone(),
+                        override_source: "human-token".into(),
+                        override_reason: format!("CHELA_POLICY_OVERRIDE={policy_id}"),
+                        tool_name: tool_name.to_string(),
+                    });
+                    return PolicyDecision::Allow;
+                }
+                decision
+            }
+            _ => decision,
+        }
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "override"
+    }
+}
+
 /// L2: does `input`'s `command` field reference one of `ctx.credential_paths`? `None`
 /// means clean; `Some(reason)` names what matched.
 ///
@@ -859,9 +1071,9 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer,
-        PolicyChain, PolicyContext, PolicyDecision, PolicyEngine, TierPolicy, ToolTier,
-        PLANNING_ALLOWED_TOOLS,
+        AllowAllPolicy, BudgetPolicy, ConfigOverrides, GitSafetyPolicy, HeadlessPolicy,
+        OverrideEntry, OverridePolicy, PhasePolicyLayer, PolicyChain, PolicyContext,
+        PolicyDecision, PolicyEngine, TierPolicy, ToolTier, PLANNING_ALLOWED_TOOLS,
     };
     use serde_json::Value;
     use std::collections::HashMap;
@@ -1913,6 +2125,171 @@ mod tests {
         assert!(
             matches!(d, PolicyDecision::DenyTerminal { .. }),
             "unlisted tool under default=Forbidden should block, got {d:?}"
+        );
+    }
+
+    // ---- OverridePolicy (#286 Step 6) -------------------------------------------------------
+
+    fn deny_bash_policy() -> Box<dyn PolicyEngine> {
+        Box::new(GitSafetyPolicy)
+    }
+
+    fn config_override(policy_id: &str, reason: &str) -> ConfigOverrides {
+        ConfigOverrides::new(vec![OverrideEntry {
+            policy_id: policy_id.to_string(),
+            reason: reason.to_string(),
+            expires: None,
+        }])
+    }
+
+    #[test]
+    fn override_matches_deny_returns_allow() {
+        let op = OverridePolicy::new(
+            deny_bash_policy(),
+            config_override("git-safety.push-main", "hotfix"),
+            None,
+        );
+        let d = op.check("bash", &json!({"command": "git push origin main"}), None);
+        assert_eq!(d, PolicyDecision::Allow);
+        let info = super::take_last_override().expect("override should be set");
+        assert_eq!(info.original_policy_id, "git-safety.push-main");
+        assert_eq!(info.override_source, "config-signed");
+        assert_eq!(info.override_reason, "hotfix");
+        assert_eq!(info.tool_name, "bash");
+    }
+
+    #[test]
+    fn override_matches_deny_terminal_returns_allow() {
+        let chain = PolicyChain::new().push(BudgetPolicy);
+        let ctx = PolicyContext {
+            budget_max_output_tokens: Some(100),
+            budget_spent_output_tokens: 200,
+            ..PolicyContext::default()
+        };
+        let op = OverridePolicy::new(
+            Box::new(chain),
+            config_override("budget.exhausted", "testing"),
+            None,
+        );
+        let d = op.check("bash", &json!({"command": "echo hi"}), Some(&ctx));
+        assert_eq!(d, PolicyDecision::Allow);
+        assert!(super::take_last_override().is_some());
+    }
+
+    #[test]
+    fn override_wrong_policy_id_unchanged() {
+        let op = OverridePolicy::new(
+            deny_bash_policy(),
+            config_override("some-other-policy", "reason"),
+            None,
+        );
+        let d = op.check("bash", &json!({"command": "git push origin main"}), None);
+        assert!(
+            matches!(d, PolicyDecision::Deny { .. }),
+            "wrong policy_id should not override, got {d:?}"
+        );
+        assert!(super::take_last_override().is_none());
+    }
+
+    #[test]
+    fn override_expired_entry_unchanged() {
+        let overrides = ConfigOverrides::new(vec![OverrideEntry {
+            policy_id: "git-safety.push-main".to_string(),
+            reason: "expired hotfix".to_string(),
+            expires: Some(1), // unix epoch 1 = long expired
+        }]);
+        let op = OverridePolicy::new(deny_bash_policy(), overrides, None);
+        let d = op.check("bash", &json!({"command": "git push origin main"}), None);
+        assert!(matches!(d, PolicyDecision::Deny { .. }));
+        assert!(super::take_last_override().is_none());
+    }
+
+    #[test]
+    fn override_empty_config_unchanged() {
+        let op = OverridePolicy::new(deny_bash_policy(), ConfigOverrides::default(), None);
+        let d = op.check("bash", &json!({"command": "git push origin main"}), None);
+        assert!(matches!(d, PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn override_human_env_matches() {
+        let op = OverridePolicy::new(
+            deny_bash_policy(),
+            ConfigOverrides::default(),
+            Some("git-safety.push-main".to_string()),
+        );
+        let d = op.check("bash", &json!({"command": "git push origin main"}), None);
+        assert_eq!(d, PolicyDecision::Allow);
+        let info = super::take_last_override().expect("override should be set");
+        assert_eq!(info.override_source, "human-token");
+    }
+
+    #[test]
+    fn override_human_env_trimmed_empty_inactive() {
+        let op = OverridePolicy::new(
+            deny_bash_policy(),
+            ConfigOverrides::default(),
+            Some("  ".to_string()),
+        );
+        let d = op.check("bash", &json!({"command": "git push origin main"}), None);
+        assert!(matches!(d, PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn override_thread_local_no_leak() {
+        let op = OverridePolicy::new(
+            deny_bash_policy(),
+            config_override("git-safety.push-main", "hotfix"),
+            None,
+        );
+        // First call: override fires
+        let _ = op.check("bash", &json!({"command": "git push origin main"}), None);
+        let _ = super::take_last_override(); // consume
+
+        // Second call: no override (different policy_id)
+        let _ = op.check("bash", &json!({"command": "echo hi"}), None);
+        assert!(
+            super::take_last_override().is_none(),
+            "thread-local should not leak between calls"
+        );
+    }
+
+    #[test]
+    fn override_deny_terminal_path_no_leak() {
+        let chain = PolicyChain::new().push(BudgetPolicy);
+        let ctx = PolicyContext {
+            budget_max_output_tokens: Some(100),
+            budget_spent_output_tokens: 200,
+            ..PolicyContext::default()
+        };
+        // No override configured for budget.exhausted
+        let op = OverridePolicy::new(Box::new(chain), ConfigOverrides::default(), None);
+        let d = op.check("bash", &json!({"command": "echo hi"}), Some(&ctx));
+        assert!(matches!(d, PolicyDecision::DenyTerminal { .. }));
+        assert!(
+            super::take_last_override().is_none(),
+            "DenyTerminal without override should not set thread-local"
+        );
+    }
+
+    #[test]
+    fn override_inside_phase_layer_cannot_bypass_phase() {
+        let chain = PolicyChain::new().push(AllowAllPolicy);
+        let op = OverridePolicy::new(
+            Box::new(chain),
+            config_override("phase-policy.plan-mode", "bypass attempt"),
+            None,
+        );
+        let phase = PhasePolicyLayer::new(Box::new(op));
+        let ctx = PolicyContext {
+            phase_tag: Some("planning".to_string()),
+            ..PolicyContext::default()
+        };
+        // bash is denied in planning phase by PhasePolicyLayer
+        let d = phase.check("bash", &json!({"command": "echo hi"}), Some(&ctx));
+        assert!(
+            matches!(d, PolicyDecision::Deny { ref policy_id, .. } if policy_id.starts_with("phase-policy")),
+            "phase restrictions must NOT be overridable, got {d:?}"
         );
     }
 }

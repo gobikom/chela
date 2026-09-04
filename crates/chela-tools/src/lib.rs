@@ -1950,6 +1950,15 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
             input,
             self.policy_context_for_call().as_ref(),
         );
+        // Drain thread-local override state so it doesn't leak to the next call.
+        // Bridge has no observer, so we log to stderr (same pattern as policy
+        // blocks — see PolicyAwareBridge doc comment at struct def).
+        if let Some(info) = chela_policy::take_last_override() {
+            eprintln!(
+                "[policy-override] tool={} original_policy={} source={} reason={}",
+                info.tool_name, info.original_policy_id, info.override_source, info.override_reason
+            );
+        }
         match decision {
             chela_policy::PolicyDecision::Allow => {
                 match self.executor.execute(&internal_name, input) {

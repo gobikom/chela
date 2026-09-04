@@ -803,6 +803,15 @@ pub trait TurnObserver {
         _input_summary: Option<&str>,
     ) {
     }
+    /// chela#286: structured override event when OverridePolicy converts a denial to Allow.
+    fn on_policy_override(
+        &mut self,
+        _tool_name: &str,
+        _original_policy_id: &str,
+        _override_source: &str,
+        _override_reason: &str,
+    ) {
+    }
     fn on_context_usage(&mut self, _pct: u8) {}
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
     fn on_phase_change(
@@ -1397,6 +1406,14 @@ where
                         let summary = truncate_with_marker(&bash_input, 200);
                         self.observer
                             .on_policy_evaluated("bash", v, pid, reason, Some(&summary));
+                        if let Some(info) = chela_policy::take_last_override() {
+                            self.observer.on_policy_override(
+                                &info.tool_name,
+                                &info.original_policy_id,
+                                &info.override_source,
+                                &info.override_reason,
+                            );
+                        }
                     }
                     match decision {
                         PolicyDecision::Allow => {
@@ -2010,6 +2027,14 @@ where
                     let summary = truncate_with_marker(&input, 200);
                     self.observer
                         .on_policy_evaluated(&tool_name, v, pid, reason, Some(&summary));
+                    if let Some(info) = chela_policy::take_last_override() {
+                        self.observer.on_policy_override(
+                            &info.tool_name,
+                            &info.original_policy_id,
+                            &info.override_source,
+                            &info.override_reason,
+                        );
+                    }
                 }
                 // chela#347 R6: intercept done when task_state exists
                 // and phase != Done. MUST happen BEFORE executor dispatch

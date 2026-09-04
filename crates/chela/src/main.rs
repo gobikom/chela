@@ -568,6 +568,20 @@ impl TurnObserver for StreamObserver {
             input_summary: input_summary.map(|s| s.to_string()),
         });
     }
+    fn on_policy_override(
+        &mut self,
+        tool_name: &str,
+        original_policy_id: &str,
+        override_source: &str,
+        override_reason: &str,
+    ) {
+        self.emitter.emit_lossy(&Event::PolicyOverride {
+            tool_name: tool_name.to_string(),
+            original_policy_id: original_policy_id.to_string(),
+            override_source: override_source.to_string(),
+            override_reason: override_reason.to_string(),
+        });
+    }
     fn on_context_usage(&mut self, pct: u8) {
         self.context_gauge.store(pct.max(1), Ordering::Relaxed);
     }
@@ -665,6 +679,28 @@ impl TurnObserver for CompositeObserver {
             policy_id,
             reason,
             input_summary
+        );
+    }
+    fn on_policy_override(
+        &mut self,
+        tool_name: &str,
+        original_policy_id: &str,
+        override_source: &str,
+        override_reason: &str,
+    ) {
+        self.a.on_policy_override(
+            tool_name,
+            original_policy_id,
+            override_source,
+            override_reason,
+        );
+        call_b_safe!(
+            self,
+            on_policy_override,
+            tool_name,
+            original_policy_id,
+            override_source,
+            override_reason
         );
     }
     fn on_context_usage(&mut self, pct: u8) {
@@ -1108,7 +1144,21 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         chain = chain.push(tier_policy);
     }
     let chain = chain.push_boxed(selected_policy);
-    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(Box::new(chain)));
+    // chela#286 Step 6: wrap inner chain with OverridePolicy, then PhasePolicyLayer.
+    // Invariant: phase restrictions wrap overrides → phase cannot be overridden.
+    let config_overrides = chela_policy::load_config_overrides(config.home());
+    let human_override = std::env::var("CHELA_POLICY_OVERRIDE").ok();
+    let with_overrides: Box<dyn PolicyEngine> =
+        if !config_overrides.is_empty() || human_override.is_some() {
+            Box::new(chela_policy::OverridePolicy::new(
+                Box::new(chain),
+                config_overrides,
+                human_override,
+            ))
+        } else {
+            Box::new(chain)
+        };
+    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(with_overrides));
 
     let hooks_section: HooksSection = if config.hooks().is_null() {
         HooksSection::default()
@@ -1440,8 +1490,20 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 bridge_chain = bridge_chain.push(bridge_tier);
             }
             let bridge_chain = bridge_chain.push_boxed(bridge_selected);
+            let bridge_overrides = chela_policy::load_config_overrides(config.home());
+            let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
+            let bridge_with_overrides: Box<dyn PolicyEngine> =
+                if !bridge_overrides.is_empty() || bridge_human.is_some() {
+                    Box::new(chela_policy::OverridePolicy::new(
+                        Box::new(bridge_chain),
+                        bridge_overrides,
+                        bridge_human,
+                    ))
+                } else {
+                    Box::new(bridge_chain)
+                };
             let bridge_policy: Box<dyn PolicyEngine> =
-                Box::new(PhasePolicyLayer::new(Box::new(bridge_chain)));
+                Box::new(PhasePolicyLayer::new(bridge_with_overrides));
             let bridge = chela_tools::PolicyAwareBridge::new(
                 bridge_executor,
                 bridge_policy,
