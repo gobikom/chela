@@ -428,6 +428,12 @@ runs:
       run: echo "$ACTOR"
 YAML
 ln -s .. "$SCRATCH/cyclic/up"
+# The count below is "the fixture workflow and the action" — so the scratch tree must hold
+# ONLY the fixture workflow. The repo's real workflows were copied in at the top for the
+# earlier cases, and leaving them here coupled this assertion to how many workflows the
+# repo happens to have: it read "2" only while ci.yml was the sole workflow, and went red the
+# day a second one was added (chela#417) for a reason that had nothing to do with cycles.
+rm -f "$SCRATCH"/.github/workflows/*.yml "$SCRATCH"/.github/workflows/*.yaml
 cat > "$SCRATCH/.github/workflows/ci.yml" <<'YAML'
 name: ci
 on: [pull_request]

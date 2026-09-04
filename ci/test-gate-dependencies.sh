@@ -76,6 +76,7 @@ EXTERNAL_TOOLS="jq yq"
 #                                reason instead. See the indeterminate branch below.
 #   test-policy-headless-enforcement.sh   bash + cargo + grep only, no python at all. Same
 #                                shape as test-auth-negative.sh above (chela#103 M1b).
+#   test-gate-rules-guard.sh     wraps gate-rules-guard.sh, pure bash + git (chela#417)
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -86,6 +87,7 @@ scripts/claim-drift-gate.sh
 ci/test-claim-drift.sh
 ci/test-auth-negative.sh
 ci/test-policy-headless-enforcement.sh
+ci/test-gate-rules-guard.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
@@ -95,8 +97,10 @@ ci/test-policy-headless-enforcement.sh
 # third-party module, so there is nothing to test.
 #
 #   bench-separation-gate.sh  needs <base-ref> <head-ref>; pure bash + git
+#   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
 NOT_DEPENDENCY_TESTABLE="
 scripts/bench-separation-gate.sh
+scripts/gate-rules-guard.sh
 "
 
 for module in $THIRD_PARTY_MODULES; do

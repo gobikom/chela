@@ -1,0 +1,82 @@
+name: gate-rules-guard
+# chela#417 — a PR that edits `.claude/skills/gate/**` (the rules safe-merge and the gate
+# skill enforce on THIS repo, and the code that loads them), or the guard itself, must carry
+# the `gate-rules-change` label.
+#
+# `pull_request_target`, not `pull_request`, on purpose: the event runs the workflow file AND
+# checks out the code from the BASE branch, so a PR cannot neuter the guard in the same diff
+# it wants waved through (PR #425 security review). This is safe here — and ONLY here —
+# because nothing from the PR head is ever executed: the head is fetched as git objects and
+# read through `git diff --name-only`. Do not add a step that checks out or runs PR code in
+# this workflow; that is the classic pull_request_target hole.
+#
+# `ubuntu-latest`, not `[self-hosted, openclaw]`, also on purpose: the base-branch guarantee
+# above is process-level only. On the shared self-hosted runners a sibling ci.yml job runs
+# head code as the same user in the same workspace and $HOME, and could plant a global git
+# hook that fires inside this job's own checkout, rewriting the base-checked-out guard before
+# it runs. A fresh GitHub-hosted VM removes that whole persistence class; the job needs only
+# git and gh and finishes in seconds. Moving it back to self-hosted reopens the hole — see
+# LIMIT 4 in scripts/gate-rules-guard.sh.
+#
+# A separate workflow, not a job in ci.yml: it has to re-evaluate on `labeled`/`unlabeled`
+# (adding the label after the push is the normal flow) and on `edited` (retargeting the PR's
+# base changes what `base...head` contains — a check computed against a feature branch that
+# already carried the gate change would otherwise stay green after a retarget to main), and
+# widening ci.yml's trigger to those events would re-run the 11-minute `check` job every time
+# a label or the title changes.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+permissions:
+  contents: read
+  pull-requests: read
+
+# SECURITY: never interpolate `${{ ... }}` inside a `run:` block — see the note at the top of
+# ci.yml. Refs and identifiers arrive as env values; bash treats them as data.
+
+jobs:
+  gate-rules-guard:
+    runs-on: ubuntu-latest
+    # A fetch, a git diff and a bash self-test — seconds. Five minutes is ample headroom.
+    timeout-minutes: 5
+    steps:
+      # On pull_request_target the default ref is the BASE branch: trusted workflow, trusted
+      # guard. fetch-depth 0 so the merge-base with the PR head exists locally.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: fetch PR head (objects only — never checked out, never executed)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git -c core.hooksPath=/dev/null fetch --no-tags --quiet origin "$HEAD_SHA"
+      # Bootstrap note: GitHub takes a pull_request_target workflow from the BASE branch, so the
+      # PR that introduces this file gets no run from it (the base has no such workflow yet).
+      # The script and the workflow land in the same commit, so once main carries the workflow
+      # it always carries the guard too — and removing the guard from main is itself a guarded
+      # change. Verified after the introducing merge with a throwaway rules-edit PR (chela#417).
+      - name: gate-rules guard
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        # The label is read LIVE from the PR, not from the event payload: a `synchronize` run
+        # and a `labeled` run can race, and a payload snapshot taken before the label existed
+        # reported `false` minutes after it was added (PR #425). A failed `gh` call fails this
+        # step outright (`shell: bash` below makes the run shell `bash -eo pipefail`; the
+        # unnamed default is `bash -e` without pipefail) before the guard ever runs. The
+        # filter is not covered by the self-test (which stays jq-free on purpose), so its
+        # contract — a bare `true` or `false` — is asserted here, on the evaluator that is
+        # actually used, every run. Because this workflow is taken from the base branch, a
+        # PR that breaks the filter surfaces on the NEXT PR, fail-closed, not on its own.
+        shell: bash
+        run: |
+          HAS_LABEL=$(gh pr view "$PR_NUMBER" -R "$GH_REPO" --json labels --jq 'any(.labels[]; .name == "gate-rules-change")')
+          case "$HAS_LABEL" in
+            true|false) ;;
+            *) echo "GATE-RULES-GUARD FAIL: label lookup returned '$HAS_LABEL', expected true or false"; exit 1 ;;
+          esac
+          HAS_LABEL="$HAS_LABEL" scripts/gate-rules-guard.sh "$BASE_SHA" "$HEAD_SHA"
+      - name: gate-rules guard self-test
+        run: ci/test-gate-rules-guard.sh
