@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (≤25K LOC), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.22.0 (2026-09-04): **Memory as Loop Phase SHIPPED** (#288 Track 4, PR #411+#413). Auto recall-before-act + learn-after-done via MCP memory_servers config. Observer events (MemoryRecall/Learn/Error), cold-start timeout 8s. E2E verified with Soul MCP. Also: Policy Engine complete (#286 Track 2). Epic #283 ~29/31. Next: Tracks 5-8 (Model Routing, Context Intelligence, Code Intelligence), #348 persistent status line.
+**Status:** active — v1.23.0 (2026-09-05): **Session Orchestration Phase 1 — Worker protocol SHIPPED** (#412, PR #420 → 520476d). `chela -p … --result <path>` writes a schema-1 `WorkerResult` JSON (atomic, 0600, size-capped, `persisted` flag) + the same JSON on the SQLite `tasks.result_json` row; documented exit-code contract (0/1/2/3/4/10, panic 101 = no file); hardened `git_state` (rev-parse only); `test-hooks` cargo feature for the panic-arm CI case. Gated: Warden pre-implement r3 + dev-local PASS, 4 review rounds to 0/0/0, merger-bot approved. Before that: v1.22.0 Memory as Loop Phase (#288, PR #411+#413) and Policy Engine (#286). Epic #283 ~29/31. Next: #412 Phase 2 (`--continue`, compact-then-migrate, `--supervise`) — needs its own plan + LOC approval row; deferred hardening #421; Tracks 5-8; #348 status line.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
@@ -21,7 +21,9 @@
 openclaw gateway (keep) → soul-orchestra/pool (keep) → **chela kernel (new)** → providers (vendored) → learning loop (Oracle/Soul MCP + auto-skills)
 
 ## Constraints
-- Binary ≤ 25K LOC, per-crate budgets CI-enforced (loc-budget.toml) — feature overflow goes to MCP servers, never in-binary
+- Per-crate + total LOC budgets CI-enforced (loc-budget.toml; total cap 29 500 as of v1.23.0, raised only by นุด with a per-issue justification row — see `.claude/skills/gate/rules/chela.yaml` `dev_process.loc_budget`) — feature overflow goes to MCP servers, never in-binary. Estimate LOC post-`cargo fmt` on a scratch branch; plan estimates have run 2.3× low.
+- Gate rules for this repo: `.claude/skills/gate/rules/chela.yaml` (G0 local / G1 CI / G2 VPS headless — no staging/prod). Every new `crates/` file needs a `vendor/MANIFEST.md` written-fresh row (vendor-audit gate).
+- Session store lives under `XDG_DATA_HOME/chela/sessions.db` (default `~/.local/share/chela`), not `CHELA_HOME` (credentials/config).
 - MCP-only list: memory, code-intel, channels, media, browser, SSO, dashboards
 - Baselines on trusted-SUT scope only until #3-thread adversarial follow-ups land
 
