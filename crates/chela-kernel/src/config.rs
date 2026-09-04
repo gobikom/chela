@@ -193,7 +193,7 @@ impl Default for MemoryConfig {
             recall_enabled: true,
             learn_enabled: false,
             recall_max_chars: 2048,
-            recall_timeout_secs: 3,
+            recall_timeout_secs: 8,
             learn_timeout_secs: 5,
         }
     }
@@ -1994,7 +1994,7 @@ mod tests {
         assert!(mem.recall_enabled);
         assert!(!mem.learn_enabled);
         assert_eq!(mem.recall_max_chars, 2048);
-        assert_eq!(mem.recall_timeout_secs, 3);
+        assert_eq!(mem.recall_timeout_secs, 8);
         assert_eq!(mem.learn_timeout_secs, 5);
     }
 
