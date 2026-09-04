@@ -252,6 +252,24 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn save_task_result(&mut self, task_number: u32, result_json: &str) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET result_json=?1 WHERE session_id=?2 AND task_number=?3",
+            params![result_json, self.session_id, task_number],
+        )?;
+        let updated = tx.changes() == 1;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn load_session(&self) -> Result<Session> {
         let mut stmt = self
             .db
@@ -446,6 +464,27 @@ fn ensure_private_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_column(
+    db: &Connection,
+    table: &'static str,
+    column: &'static str,
+    decl: &'static str,
+) -> Result<()> {
+    let has_column = db
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.as_deref() == Ok(column));
+    if !has_column {
+        let ddl = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
+        match db.execute_batch(&ddl) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 fn init_db(db: &Connection) -> Result<()> {
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "busy_timeout", 5000)?;
@@ -458,6 +497,7 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT I
 CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); INSERT INTO messages_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END;
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), task_number INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, start_turn INTEGER, end_turn INTEGER, start_cost_usd REAL, end_cost_usd REAL, turns INTEGER, cost_usd REAL, outcome TEXT, task_state_json TEXT, delegation_json TEXT);
 "#)?;
+    ensure_column(db, "tasks", "result_json", "TEXT")?;
     Ok(())
 }
 
@@ -607,5 +647,95 @@ mod tests {
         let state = store.load_runtime_state().unwrap();
         assert_eq!(state.completed_tasks, vec!["task 3: ok"]);
         assert_eq!(state.next_task_number, 4);
+    }
+
+    #[test]
+    fn ensure_column_idempotent_on_second_open() {
+        let path = temp_db("ensure-col");
+        let cwd = "/tmp/chela-store-ensure-col";
+        {
+            let _store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        }
+        let store2 = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let has_col: bool = store2
+            .db
+            .prepare("PRAGMA table_info(tasks)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.as_deref() == Ok("result_json"));
+        assert!(has_col, "result_json column should exist");
+    }
+
+    #[test]
+    fn ensure_column_tolerates_duplicate_alter() {
+        let path = temp_db("ensure-dup");
+        let cwd = "/tmp/chela-store-ensure-dup";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store
+            .db
+            .execute_batch("ALTER TABLE tasks ADD COLUMN result_json TEXT")
+            .unwrap_or(());
+        drop(store);
+        let _store2 = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+    }
+
+    #[test]
+    fn save_task_result_round_trips() {
+        let path = temp_db("save-result");
+        let cwd = "/tmp/chela-store-save-result";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO tasks (session_id, task_number, started_at, ended_at, outcome) VALUES (?1, 1, '2026-09-04T00:00:00Z', '2026-09-04T00:01:00Z', 'done')",
+                params![store.session_id()],
+            )
+            .unwrap();
+        let result = store
+            .save_task_result(1, r#"{"status":"completed"}"#)
+            .unwrap();
+        assert!(result, "should update exactly one row");
+        let json: String = store
+            .db
+            .query_row(
+                "SELECT result_json FROM tasks WHERE session_id=?1 AND task_number=?2",
+                params![store.session_id(), 1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(json, r#"{"status":"completed"}"#);
+    }
+
+    #[test]
+    fn save_task_result_unknown_task_returns_false() {
+        let path = temp_db("save-result-miss");
+        let cwd = "/tmp/chela-store-save-result-miss";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let result = store.save_task_result(999, r#"{}"#).unwrap();
+        assert!(!result, "no row should be updated");
+    }
+
+    #[test]
+    fn save_task_result_ownership_lost() {
+        let path = temp_db("save-result-owner");
+        let cwd = "/tmp/chela-store-save-result-owner";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO tasks (session_id, task_number, started_at, ended_at, outcome) VALUES (?1, 1, '2026-09-04T00:00:00Z', '2026-09-04T00:01:00Z', 'done')",
+                params![store.session_id()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                params![store.session_id()],
+            )
+            .unwrap();
+        let err = store.save_task_result(1, r#"{}"#);
+        assert!(matches!(err, Err(StoreError::OwnershipLost)));
     }
 }

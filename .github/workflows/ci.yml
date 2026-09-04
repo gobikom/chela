@@ -201,6 +201,8 @@ jobs:
         run: ci/test-vendor-ordering-redproof.sh
       - name: auth negative test (AC4)
         run: ci/test-auth-negative.sh
+      - name: worker result contract test (chela#412 P1)
+        run: ci/test-worker-result.sh
       - name: policy headless enforcement test (chela#103 M1b)
         run: ci/test-policy-headless-enforcement.sh
 

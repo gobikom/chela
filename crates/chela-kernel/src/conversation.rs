@@ -739,6 +739,27 @@ pub struct TurnSummary {
     pub ended: TurnEnd,
 }
 
+impl TurnSummary {
+    #[must_use]
+    pub fn done_summary(&self) -> Option<String> {
+        self.assistant_messages
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .find_map(|block| {
+                if let ContentBlock::ToolUse { name, input, .. } = block {
+                    if name == DONE_TOOL {
+                        let parsed: serde_json::Value = serde_json::from_str(input).ok()?;
+                        return parsed
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                    }
+                }
+                None
+            })
+    }
+}
+
 /// Known fields for report_phase input validation. Fields outside this
 /// set are rejected to match the tool schema's `additionalProperties: false`.
 const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label"];
@@ -1158,6 +1179,27 @@ where
     #[must_use]
     pub fn completed_tasks(&self) -> &[CompletedTask] {
         &self.completed_tasks
+    }
+
+    pub fn session_store_id(&self) -> Option<&str> {
+        self.session_store.as_ref().map(SessionStore::session_id)
+    }
+
+    pub fn save_current_task_result_json(
+        &mut self,
+        json: &str,
+    ) -> std::result::Result<bool, chela_context::StoreError> {
+        let task_number = self.completed_task_offset + self.completed_tasks.len() as u32;
+        match self.session_store.as_mut() {
+            Some(store) => store.save_task_result(task_number, json),
+            None => Ok(false),
+        }
+    }
+
+    pub fn session_store_degraded(&self) -> bool {
+        self.session_store
+            .as_ref()
+            .is_some_and(SessionStore::is_degraded)
     }
 
     /// Replace the policy engine wholesale.
@@ -1812,23 +1854,8 @@ where
             return;
         }
 
-        // Extract done summary from assistant_messages' done tool call input.
         let done_summary = turn_summary
-            .assistant_messages
-            .iter()
-            .flat_map(|m| m.blocks.iter())
-            .find_map(|block| {
-                if let ContentBlock::ToolUse { name, input, .. } = block {
-                    if name == DONE_TOOL {
-                        let parsed: serde_json::Value = serde_json::from_str(input).ok()?;
-                        return parsed
-                            .get("summary")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                    }
-                }
-                None
-            })
+            .done_summary()
             .unwrap_or_else(|| "(no summary)".to_string());
 
         // Collect deduplicated tool names.
@@ -2220,6 +2247,10 @@ where
         &mut self,
         user_input: impl Into<String>,
     ) -> Result<TurnSummary, RuntimeError> {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var("CHELA_TEST_PANIC_TURN").as_deref() == Ok("1") {
+            panic!("chela test-hooks: CHELA_TEST_PANIC_TURN");
+        }
         self.verify_attempt_count = 0;
         self.ensure_task_bookmark();
         self.turn_number += 1;
@@ -3494,7 +3525,7 @@ mod tests {
     use super::{
         done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
         ConversationRuntime, RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor,
-        StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver, DONE_TOOL,
+        StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -7549,6 +7580,102 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 TurnEnd::Done,
                 "no TaskState → AC check skipped, command passes → done accepted"
             );
+        }
+    }
+
+    mod worker_result_tests {
+        use super::*;
+
+        #[test]
+        fn done_summary_returns_some_when_done_tool_present() {
+            let summary = TurnSummary {
+                assistant_messages: vec![ConversationMessage {
+                    id: 1,
+                    role: MessageRole::Assistant,
+                    blocks: vec![ContentBlock::ToolUse {
+                        id: "t1".to_string(),
+                        name: DONE_TOOL.to_string(),
+                        input: r#"{"summary":"task completed"}"#.to_string(),
+                    }],
+                    usage: None,
+                }],
+                tool_results: vec![],
+                iterations: 1,
+                usage: TokenUsage::default(),
+                context_exhausted: false,
+                ended: TurnEnd::Done,
+            };
+            assert_eq!(summary.done_summary(), Some("task completed".to_string()));
+        }
+
+        #[test]
+        fn done_summary_returns_none_when_no_done_tool() {
+            let summary = TurnSummary {
+                assistant_messages: vec![ConversationMessage {
+                    id: 1,
+                    role: MessageRole::Assistant,
+                    blocks: vec![ContentBlock::Text {
+                        text: "hello".to_string(),
+                    }],
+                    usage: None,
+                }],
+                tool_results: vec![],
+                iterations: 1,
+                usage: TokenUsage::default(),
+                context_exhausted: false,
+                ended: TurnEnd::AssistantStopped,
+            };
+            assert_eq!(summary.done_summary(), None);
+        }
+
+        #[test]
+        fn session_store_degraded_false_without_store() {
+            let api_client = SimpleApi;
+            let tool_executor = StaticToolExecutor::new();
+            let system_prompt = SystemPromptBuilder::new()
+                .with_project_context(ProjectContext {
+                    cwd: PathBuf::from("/tmp"),
+                    current_date: "2026-09-04".to_string(),
+                    git_status: None,
+                    git_diff: None,
+                    instruction_files: Vec::new(),
+                })
+                .with_os("linux", "6.8")
+                .build();
+            let runtime = ConversationRuntime::new(
+                Session::new(),
+                api_client,
+                tool_executor,
+                PermissionPolicy::allow_all(),
+                system_prompt,
+            );
+            assert!(!runtime.session_store_degraded());
+            assert!(runtime.session_store_id().is_none());
+        }
+
+        #[test]
+        fn save_current_task_result_json_returns_false_without_store() {
+            let api_client = SimpleApi;
+            let tool_executor = StaticToolExecutor::new();
+            let system_prompt = SystemPromptBuilder::new()
+                .with_project_context(ProjectContext {
+                    cwd: PathBuf::from("/tmp"),
+                    current_date: "2026-09-04".to_string(),
+                    git_status: None,
+                    git_diff: None,
+                    instruction_files: Vec::new(),
+                })
+                .with_os("linux", "6.8")
+                .build();
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                api_client,
+                tool_executor,
+                PermissionPolicy::allow_all(),
+                system_prompt,
+            );
+            let result = runtime.save_current_task_result_json(r#"{"test":true}"#);
+            assert!(!result.unwrap());
         }
     }
 }

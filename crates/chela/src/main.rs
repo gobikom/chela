@@ -58,6 +58,7 @@ OPTIONS:
         --cwd <dir>           Run with this working directory
         --policy <p>          Policy engine: allow-all | headless. Default:
                           headless if a known credential store exists, else allow-all
+        --result <path>       Write a WorkerResult JSON (schema 1) at exit — see EXIT CODES
         --verbose             Print thinking, tool calls, and results inline to stderr.
                           Also enabled by CHELA_VERBOSE=1.
     -h, --help                Print this help
@@ -72,12 +73,13 @@ AUTH:
     chela's own or otherwise.
 
 EXIT CODES:
-    0   clean
-    1   task failed: the agent reported it via done, or the turn errored
-    2   policy capability denied (L1)
-    3   credential unresolved at startup or mid-run (401/403), or login failed
-    4   context exhausted: compaction could not free enough room to continue
-    10  internal error
+    0   clean (completed/stopped)    1   task failed (done_failure/turn_failed)
+    2   policy denied                3   credential unresolved (provider_auth/startup)
+    4   context exhausted            10  internal error (--result write / validation)
+    101 panic (no result file)
+
+    With --result: $? is authoritative; file exit_code matches $?. Missing file +
+    non-zero $? is the signal. SQLite row is best-effort (may lag on write failure).
 ";
 
 /// chela#309/#310: resolve the agent YAML directory. `CHELA_AGENTS_DIR`
@@ -203,6 +205,8 @@ struct OneShotOptions {
     /// is rate-limited. `agent/` models are rejected at parse time — they
     /// are subprocess-based, not a direct `ApiClient`.
     fallback_models: Vec<String>,
+    /// chela#412: write WorkerResult JSON at exit.
+    result_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -267,6 +271,7 @@ impl Cli {
         let mut verbose = false;
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
+        let mut result_path: Option<std::path::PathBuf> = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -342,6 +347,10 @@ impl Cli {
                     output_format = Some(value("--output-format")?);
                     index += 2;
                 }
+                "--result" => {
+                    result_path = Some(std::path::PathBuf::from(value("--result")?));
+                    index += 2;
+                }
                 "--policy" => {
                     let raw = value("--policy")?;
                     policy = Some(match raw.as_str() {
@@ -385,6 +394,9 @@ impl Cli {
 
         if interactive && prompt.is_some() {
             return Err("--interactive and -p/--prompt are mutually exclusive".to_string());
+        }
+        if interactive && result_path.is_some() {
+            return Err("--result requires -p".to_string());
         }
 
         // Env supplement, merged AFTER argv so either source can add: split on
@@ -441,6 +453,7 @@ impl Cli {
             verbose,
             trusted_paths,
             fallback_models,
+            result_path,
         }))
     }
 }
@@ -1929,8 +1942,91 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     })
 }
 
+fn validate_result_path(
+    raw: &std::path::Path,
+    chela_home: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let parent = raw
+        .parent()
+        .ok_or_else(|| "--result: path has no parent directory".to_string())?;
+    let cp = std::fs::canonicalize(parent)
+        .map_err(|_| format!("--result: parent not found: {}", parent.display()))?;
+    let home = chela_home.ok_or_else(|| "--result: cannot resolve CHELA_HOME".to_string())?;
+    if cp.starts_with(home) {
+        return Err(format!("--result: inside CHELA_HOME: {}", cp.display()));
+    }
+    let resolved = cp.join(raw.file_name().unwrap_or_default());
+    if resolved.metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(format!("--result: is a directory: {}", resolved.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(&cp)
+            .map_err(|e| format!("--result: cannot stat parent: {e}"))?
+            .permissions()
+            .mode();
+        if m & 0o022 != 0 && m & 0o1000 == 0 {
+            return Err(format!(
+                "--result: parent directory is writable by others and not sticky: {}",
+                cp.display()
+            ));
+        }
+    }
+    if resolved.exists() {
+        std::fs::remove_file(&resolved)
+            .map_err(|e| format!("--result: cannot remove stale result: {e}"))?;
+    }
+    Ok(resolved)
+}
+
+fn current_cwd_string() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
+    match ended {
+        chela_kernel::TurnEnd::Done => chela_context::WorkerStatus::Completed,
+        chela_kernel::TurnEnd::AssistantStopped => chela_context::WorkerStatus::Stopped,
+        chela_kernel::TurnEnd::DoneFailed => chela_context::WorkerStatus::Failed,
+        chela_kernel::TurnEnd::ContextExhausted => chela_context::WorkerStatus::ContextExhausted,
+    }
+}
+
+fn write_result_or_fail(
+    result: &chela_context::WorkerResult,
+    path: &std::path::Path,
+) -> Option<ExitCode> {
+    if let Err(e) = result.write_atomic(path) {
+        eprintln!(
+            "[chela] ERROR: could not write --result {}: {e}",
+            path.display()
+        );
+        return Some(ExitCode::Internal);
+    }
+    None
+}
+
 fn run_one_shot(options: OneShotOptions) -> ExitCode {
+    let process_start_for_result = std::time::Instant::now();
     let output_format = options.output_format;
+    let result_path = options.result_path.clone();
+    let prompt_for_result = options.prompt.clone();
+    let validated_result_path = if let Some(ref raw) = result_path {
+        let chela_home = chela_kernel::default_home().ok();
+        match validate_result_path(raw, chela_home.as_deref()) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                let EmitterConfig { emitter, .. } = build_emitter(output_format);
+                return fail(&emitter, ExitCode::Internal, "result_path", &msg);
+            }
+        }
+    } else {
+        None
+    };
+
     let bundle = match build_runtime(CommonOptions {
         model: options.model,
         cwd: options.cwd,
@@ -1943,10 +2039,31 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         resume: false,
         continue_session: false,
         sessions: false,
-        persist: false,
+        persist: validated_result_path.is_some(),
     }) {
         Ok(b) => b,
-        Err(code) => return code,
+        Err(code) => {
+            if let Some(ref rp) = validated_result_path {
+                use chela_context::worker_result::{CostSummary, NewResult, WorkerResult};
+                let r = WorkerResult::new_capped(NewResult {
+                    status: chela_context::WorkerStatus::Error,
+                    exit_reason: "startup",
+                    exit_code: code.code(),
+                    summary: "startup failed (see stream error event)".to_string(),
+                    session_id: None,
+                    pending: vec![],
+                    ctx_pct: 0,
+                    cost: CostSummary::ZERO,
+                    duration_secs: process_start_for_result.elapsed().as_secs_f64(),
+                    prompt: &prompt_for_result,
+                    cwd: &current_cwd_string(),
+                });
+                if let Some(c) = write_result_or_fail(&r, rp) {
+                    return c;
+                }
+            }
+            return code;
+        }
     };
     let RuntimeBundle {
         mut runtime,
@@ -2011,7 +2128,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             panic_cb,
             || {
                 let _heartbeat = if text_renderer.is_none() {
-                    Some(emitter.start_heartbeat(context_gauge))
+                    Some(emitter.start_heartbeat(context_gauge.clone()))
                 } else {
                     None
                 };
@@ -2027,8 +2144,6 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     match outcome {
         Ok(summary) => {
-            // Omit cost_usd when pricing is unknown rather than emitting a wrong
-            // number at default Sonnet rates (chela#126). Token counts are unaffected.
             let cost = pricing_for_model(&model_for_pricing).map(|p| {
                 summary
                     .usage
@@ -2037,7 +2152,6 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             });
             let stop_reason = stop_reason_for(&summary);
 
-            // Text mode: render the turn summary to stdout via TextRenderer.
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_turn_end(
                     stop_reason,
@@ -2046,16 +2160,11 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     summary.iterations,
                 );
             }
-            // Still emit to emitter (log-only in text mode, stdout in stream-json mode).
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
                 cost_usd: cost,
                 context_exhausted: summary.context_exhausted,
             });
-            // Delivery outranks the reported outcome. Exit 0 must mean the stream ARRIVED,
-            // not merely that the turn logically succeeded: a consumer whose stdout hit
-            // ENOSPC saw no turn_end at all, and any code describing the task would tell it
-            // about a run it never received.
             let text_failed = text_renderer
                 .as_ref()
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
@@ -2064,7 +2173,6 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             } else {
                 exit_code_for_completed_turn(summary.ended)
             };
-            // Task-level close: one pair per prompt (chela#280). One-shot = single task.
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number: 1,
                 turns: 1,
@@ -2072,22 +2180,74 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 duration_secs: task_start.elapsed().as_secs_f64(),
                 exit_reason: None,
             });
-            // Process-level close (chela#280).
             emitter.emit_lossy(&Event::ProcessEnd {
                 tasks_completed: 1,
                 total_cost_usd: cost.unwrap_or(0.0),
                 duration_secs: process_start.elapsed().as_secs_f64(),
                 exit_code: final_code.code(),
             });
-            if emitter.delivery_failed() {
+
+            let returned_code = if emitter.delivery_failed() || text_failed {
                 ExitCode::Internal
             } else {
                 final_code
+            };
+
+            runtime.archive_completed_task(task_outcome_for(summary.ended));
+            if let Some(ref rp) = validated_result_path {
+                use chela_context::worker_result::{CostSummary, NewResult, WorkerResult};
+                let pending: Vec<String> = runtime
+                    .completed_tasks()
+                    .last()
+                    .and_then(|t| t.task_state.as_ref())
+                    .map(|ts| {
+                        ts.acceptance_criteria
+                            .iter()
+                            .filter(|ac| ac.status != chela_context::AcStatus::Passed)
+                            .map(|ac| format!("{}: {}", ac.id, ac.description))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cwd_now = current_cwd_string();
+                let mut result = WorkerResult::new_capped(NewResult {
+                    status: status_for(summary.ended),
+                    exit_reason: stop_reason,
+                    exit_code: returned_code.code(),
+                    summary: summary.done_summary().unwrap_or_default(),
+                    session_id: runtime.session_store_id().map(str::to_string),
+                    pending,
+                    ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
+                    cost: CostSummary {
+                        input_tokens: summary.usage.input_tokens,
+                        output_tokens: summary.usage.output_tokens,
+                        usd: cost,
+                    },
+                    duration_secs: process_start_for_result.elapsed().as_secs_f64(),
+                    prompt: &prompt_for_result,
+                    cwd: &cwd_now,
+                });
+                let json = match result.to_json_string() {
+                    Ok(j) => j,
+                    Err(e) => {
+                        eprintln!("[chela] ERROR: result serialization: {e}");
+                        return ExitCode::Internal;
+                    }
+                };
+                let save = runtime.save_current_task_result_json(&json);
+                if let Err(e) = &save {
+                    eprintln!("[chela] WARNING: result not saved: {e}");
+                } else if matches!(save, Ok(false)) && runtime.session_store_id().is_some() {
+                    eprintln!("[chela] WARNING: no task row for result");
+                }
+                result.persisted = matches!(save, Ok(true)) && !runtime.session_store_degraded();
+                if let Some(c) = write_result_or_fail(&result, rp) {
+                    return c;
+                }
             }
+            returned_code
         }
         Err(error) => {
             let (code, error_code) = exit_outcome_for_turn_error(&error);
-            // The task ended — with an error. Both lifecycle levels still close (chela#280).
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number: 1,
                 turns: 0,
@@ -2101,14 +2261,39 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 duration_secs: process_start.elapsed().as_secs_f64(),
                 exit_code: code.code(),
             });
-            fail_aware(
+            let returned = fail_aware(
                 &emitter,
                 text_renderer.as_ref(),
                 output_format,
                 code,
                 error_code,
                 &error.to_string(),
-            )
+            );
+            if let Some(ref rp) = validated_result_path {
+                use chela_context::worker_result::{
+                    truncate_at_char_boundary, CostSummary, NewResult, WorkerResult, SUMMARY_MAX,
+                };
+                let es = error.to_string();
+                let (t, _) = truncate_at_char_boundary(&es, SUMMARY_MAX);
+                let cwd_now = current_cwd_string();
+                let r = WorkerResult::new_capped(NewResult {
+                    status: chela_context::WorkerStatus::Error,
+                    exit_reason: error_code,
+                    exit_code: returned.code(),
+                    summary: t.to_string(),
+                    session_id: runtime.session_store_id().map(str::to_string),
+                    pending: vec![],
+                    ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
+                    cost: CostSummary::ZERO,
+                    duration_secs: process_start_for_result.elapsed().as_secs_f64(),
+                    prompt: &prompt_for_result,
+                    cwd: &cwd_now,
+                });
+                if let Some(c) = write_result_or_fail(&r, rp) {
+                    return c;
+                }
+            }
+            returned
         }
     }
 }
@@ -3044,9 +3229,9 @@ mod tests {
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_format, resolve_policy_choice, run_turn_catching_panic, stop_reason_for, today,
-        truncate_prompt, Cli, CommonOptions, LineAction, OneShotOptions, OutputFormat,
-        PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
+        resolve_format, resolve_policy_choice, run_turn_catching_panic, status_for,
+        stop_reason_for, today, truncate_prompt, validate_result_path, Cli, CommonOptions,
+        LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
     use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
@@ -3745,6 +3930,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
     }
@@ -3773,6 +3959,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
     }
@@ -3802,6 +3989,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: vec!["claude-opus-4-6".to_string()],
+                result_path: None,
             })
         );
     }
@@ -3831,6 +4019,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
+                result_path: None,
             })
         );
     }
@@ -3940,6 +4129,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
 
@@ -3956,6 +4146,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
     }
@@ -4407,6 +4598,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
     }
@@ -4430,6 +4622,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
     }
@@ -4451,6 +4644,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
+                result_path: None,
             })
         );
     }
@@ -4761,5 +4955,276 @@ truncated-stream gap"
         let (code, error_code) = exit_outcome_for_turn_error(&error);
         assert_eq!(code, ExitCode::TaskFailed);
         assert_eq!(error_code, "turn_failed");
+    }
+
+    #[test]
+    fn worker_contract_is_exhaustive() {
+        use chela_context::WorkerStatus;
+        let table: Vec<(TurnEnd, WorkerStatus, i32, &str)> = vec![
+            (TurnEnd::Done, WorkerStatus::Completed, 0, "done"),
+            (
+                TurnEnd::AssistantStopped,
+                WorkerStatus::Stopped,
+                0,
+                "assistant_stopped",
+            ),
+            (TurnEnd::DoneFailed, WorkerStatus::Failed, 1, "done_failure"),
+            (
+                TurnEnd::ContextExhausted,
+                WorkerStatus::ContextExhausted,
+                4,
+                "context_exhausted",
+            ),
+        ];
+        for ended in all_endings() {
+            let status = status_for(ended);
+            let exit = exit_code_for_completed_turn(ended);
+            let reason = stop_reason_for(&summary(ended, false));
+            let expected = table
+                .iter()
+                .find(|(e, _, _, _)| *e == ended)
+                .unwrap_or_else(|| panic!("missing table entry for {ended:?}"));
+            assert_eq!(status, expected.1, "status mismatch for {ended:?}");
+            assert_eq!(exit.code(), expected.2, "exit code mismatch for {ended:?}");
+            assert_eq!(reason, expected.3, "exit_reason mismatch for {ended:?}");
+        }
+        // Error arms
+        let policy_error = RuntimeError::policy_blocked("cap", "no read");
+        let (code, reason) = exit_outcome_for_turn_error(&policy_error);
+        assert_eq!(code, ExitCode::PolicyBlock);
+        assert_eq!(reason, "policy_capability_denied");
+
+        let auth_error = RuntimeError::auth("no key");
+        let (code, reason) = exit_outcome_for_turn_error(&auth_error);
+        assert_eq!(code, ExitCode::ProviderAuth);
+        assert_eq!(reason, "provider_auth");
+
+        let other_error = RuntimeError::transient("something broke");
+        let (code, reason) = exit_outcome_for_turn_error(&other_error);
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(reason, "turn_failed");
+    }
+
+    #[test]
+    fn worker_result_parse_result_ok_with_prompt() {
+        let cli = Cli::parse(&args(&["-p", "hello", "--result", "/tmp/test.json"])).unwrap();
+        match cli {
+            Cli::OneShot(opts) => {
+                assert!(opts.result_path.is_some());
+                assert_eq!(
+                    opts.result_path.unwrap().to_str().unwrap(),
+                    "/tmp/test.json"
+                );
+            }
+            _ => panic!("expected OneShot"),
+        }
+    }
+
+    #[test]
+    fn worker_result_parse_result_rejected_with_interactive() {
+        let err = Cli::parse(&args(&["--interactive", "--result", "/tmp/test.json"]));
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("requires -p"));
+    }
+
+    #[test]
+    fn worker_result_status_for_exhaustive_over_all_endings() {
+        for ended in all_endings() {
+            let _ = status_for(ended);
+        }
+    }
+
+    #[test]
+    fn worker_result_validate_result_path_rejects_nonexistent_parent() {
+        let err = validate_result_path(
+            std::path::Path::new("/nonexistent-dir-chela-412/result.json"),
+            Some(std::path::Path::new("/home")),
+        );
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("parent not found"));
+        assert!(!std::path::Path::new("/nonexistent-dir-chela-412").exists());
+    }
+
+    #[test]
+    fn worker_result_validate_result_path_rejects_directory() {
+        let dir = std::env::temp_dir().join(format!("chela-412-valdir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = validate_result_path(&dir, Some(std::path::Path::new("/.chela-nonexistent")));
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("is a directory"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_result_validate_result_path_rejects_inside_chela_home() {
+        let home = std::env::temp_dir().join(format!("chela-412-home-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let result_path = home.join("result.json");
+        let err = validate_result_path(&result_path, Some(&home));
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("CHELA_HOME"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_result_validate_result_path_rejects_group_writable_no_sticky() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("chela-412-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = validate_result_path(
+            &dir.join("r.json"),
+            Some(std::path::Path::new("/.chela-nonexistent")),
+        );
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("writable by others"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_result_validate_result_path_removes_stale_file() {
+        let dir = std::env::temp_dir().join(format!("chela-412-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.join("result.json");
+        std::fs::write(&path, "stale").unwrap();
+        assert!(path.exists());
+        let resolved =
+            validate_result_path(&path, Some(std::path::Path::new("/.chela-nonexistent")));
+        assert!(resolved.is_ok(), "should succeed: {resolved:?}");
+        assert!(!path.exists(), "stale file should be removed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_result_validate_result_path_symlink_to_dir_rejected() {
+        let dir = std::env::temp_dir().join(format!("chela-412-symd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target_dir = dir.join("subdir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let link = dir.join("result.json");
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+        let err = validate_result_path(&link, Some(std::path::Path::new("/.chela-nonexistent")));
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("is a directory"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    mod hook_a_integration {
+        use chela_context::SessionStore;
+        use chela_kernel::{
+            ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, PermissionPolicy,
+            RuntimeError, Session, StreamOutcome, SystemPromptBuilder, TaskOutcome, TokenUsage,
+            TurnEnd, DONE_TOOL,
+        };
+        use std::path::PathBuf;
+
+        struct DoneApiClient;
+        impl ApiClient for DoneApiClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(StreamOutcome {
+                    events: vec![
+                        AssistantEvent::ToolUse {
+                            id: "t1".to_string(),
+                            name: DONE_TOOL.to_string(),
+                            input: r#"{"summary":"x","success":true}"#.to_string(),
+                        },
+                        AssistantEvent::Usage(TokenUsage::default()),
+                        AssistantEvent::MessageStop,
+                    ],
+                    provider_finished: true,
+                })
+            }
+        }
+
+        fn temp_store(name: &str) -> (PathBuf, SessionStore) {
+            let dir =
+                std::env::temp_dir().join(format!("chela-412-hook-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("sessions.db");
+            let store = SessionStore::open_or_create(&path, "m", "/tmp").unwrap();
+            (dir, store)
+        }
+
+        fn make_runtime(
+            store: Option<SessionStore>,
+        ) -> ConversationRuntime<DoneApiClient, chela_kernel::StaticToolExecutor> {
+            let prompt = SystemPromptBuilder::new()
+                .with_project_context(chela_kernel::ProjectContext {
+                    cwd: PathBuf::from("/tmp"),
+                    current_date: "2026-09-04".to_string(),
+                    git_status: None,
+                    git_diff: None,
+                    instruction_files: Vec::new(),
+                })
+                .with_os("linux", "6.8")
+                .build();
+            let executor = chela_kernel::StaticToolExecutor::new()
+                .register(DONE_TOOL, |_| Ok("done".to_string()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApiClient,
+                executor,
+                PermissionPolicy::allow_all(),
+                prompt,
+            );
+            if let Some(s) = store {
+                runtime = runtime.with_session_store(s);
+            }
+            runtime
+        }
+
+        fn run_turn_guarded(
+            runtime: &mut ConversationRuntime<DoneApiClient, chela_kernel::StaticToolExecutor>,
+        ) -> chela_kernel::TurnSummary {
+            let t0 = std::time::Instant::now();
+            let result = runtime.run_turn("do the thing").expect("turn");
+            let secs = t0.elapsed().as_secs();
+            assert!(secs < 30, "run_turn took {secs}s — mock missing DONE_TOOL?");
+            result
+        }
+
+        #[test]
+        fn hook_a_with_store_persists_result() {
+            let (dir, store) = temp_store("persist");
+            let session_id = store.session_id().to_string();
+            let mut runtime = make_runtime(Some(store));
+
+            let summary = run_turn_guarded(&mut runtime);
+            assert_eq!(summary.ended, TurnEnd::Done);
+            assert_eq!(summary.done_summary(), Some("x".to_string()));
+
+            runtime.archive_completed_task(TaskOutcome::Done);
+            assert_eq!(runtime.completed_tasks().len(), 1);
+
+            let json = r#"{"test":"result"}"#;
+            let saved = runtime.save_current_task_result_json(json).unwrap();
+            assert!(saved, "should save to task row — proves AC-412-B");
+            assert!(!runtime.session_store_degraded());
+            assert_eq!(runtime.session_store_id(), Some(session_id.as_str()));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn hook_a_without_store_not_persisted() {
+            let mut runtime = make_runtime(None);
+
+            let summary = run_turn_guarded(&mut runtime);
+            assert_eq!(summary.ended, TurnEnd::Done);
+
+            runtime.archive_completed_task(TaskOutcome::Done);
+
+            let saved = runtime.save_current_task_result_json(r#"{}"#).unwrap();
+            assert!(!saved, "no store → Ok(false)");
+            assert!(runtime.session_store_id().is_none());
+        }
     }
 }

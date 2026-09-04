@@ -41,6 +41,35 @@ python3 bench/run.py --tasks bench/tasks/smoke --max-runs 2 --harness claude-cod
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
 
+## Worker result (`--result`)
+
+When given `--result <path>`, a one-shot run writes a `WorkerResult` JSON file
+(schema 1) atomically at exit — on success, error, and startup-failure paths.
+A parent process reads `$?` first, then the file:
+
+```bash
+chela -p "implement step 3" --result r.json > log.ndjson
+echo "exit=$?"
+jq .status r.json   # completed | failed | stopped | context_exhausted | error
+```
+
+The file is the contract: `$?` is authoritative, and a missing file with
+`$? != 0` is itself the signal. The same JSON is persisted on the SQLite
+task row when a session store is open (`persisted` field reports whether
+that succeeded).
+
+### Exit-code contract
+
+| Code | Status | Exit reason |
+|------|--------|-------------|
+| 0 | completed / stopped | done / assistant_stopped |
+| 1 | failed / error | done_failure / turn_failed |
+| 2 | error | policy_capability_denied |
+| 3 | error | provider_auth / startup |
+| 4 | context_exhausted | context_exhausted |
+| 10 | — | internal error (write failure / validation) |
+| 101 | — | panic (no result file; documented gap) |
+
 ## Event log (JSONL)
 
 chela always streams NDJSON events to stdout. Set `CHELA_EVENT_LOG=1` to also tee every

@@ -18,7 +18,10 @@
 # 6000 -> 6150 (chela#288): Memory as Loop Phase — MemoryConfig (+50),
 # recall/learn/observer events/argument builders (+360), AutoSkillTrigger (+10),
 # review fixes: stored runtime, None warnings, char-boundary safety (+90).
-chela-kernel = 6200 # chela#288: learn-side observer events (+28 over 6150, headroom 39)
+# 6200 -> 6260 (chela#412 P1): done_summary() method, session_store_id(),
+# save_current_task_result_json(), session_store_degraded() + test-hooks feature.
+# Approved bump: นุด 2026-09-04, caps frozen in approved plan.
+chela-kernel = 6260
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -75,7 +78,10 @@ chela-tools = 6400
 # LOC, mostly contract comments). A transient error now preserves the conversation
 # instead of resetting it — the exact failure the issue reports.
 chela-providers = 6720
-chela-context = 3500
+# 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
+# git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
+# Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
+chela-context = 3580
 chela-hooks = 300
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -157,7 +163,10 @@ chela-rpc = 1500
 # 3260 -> 3340 (chela#288): memory recall/learn wiring in build_runtime
 # (memory_mcp connection, with_memory_config, CompositeObserver fan-out,
 # name-mismatch warnings, structured Event::Error).
-chela = 3340
+# 3340 -> 3520 (chela#412 P1): --result flag, validate_result_path, WorkerResult assembly
+# on 3 exit arms, git_state, finish_one_shot_result (~270 prod LOC post-rustfmt; plan
+# estimated ~120). Approved bump: นุด 2026-09-04 (revised from 3460 after trim pass).
+chela = 3520
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -202,8 +211,10 @@ chela = 3340
 # 28400 -> 29000 (chela#288): Memory as Loop Phase — kernel +526 (config, recall,
 # learn, observer events, stored runtime, char-boundary safety, None warnings),
 # rpc +15 (call_raw), bin +74 (wiring, CompositeObserver, name-mismatch warnings).
+# 29100 -> 29500 (chela#412 P1): WorkerResult + --result across chela/chela-context.
+# Approved bump: นุด 2026-09-04.
 [total]
-max = 29100 # chela#288: learn-side observer events lifted kernel ceiling
+max = 29500
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -225,7 +236,8 @@ max = 29100 # chela#288: learn-side observer events lifted kernel ceiling
 # 1628 -> 1670 (chela#382 L1): SessionStore SQLite/FTS regression tests.
 # 1672 -> 1693 (chela#382 L1 review): resume race/runtime task regression tests.
 # 1693 -> 1738 (chela#382 L2): archive_and_save task metadata persistence tests.
-chela-context = 1738
+# 1738 -> 2004 (chela#412 P1): worker_result module tests + store ensure_column/save tests.
+chela-context = 2004
 chela-hooks = 190
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
@@ -278,7 +290,8 @@ chela-hooks = 190
 # suppress/restore helpers for test isolation.
 # 5385 -> 5433 (chela#352): CallbackWriteOutcome assertions in existing
 # callback tests + done-gate regression test.
-chela-kernel = 6414 # chela#288: memory config + validation tests (+199, -1 unused mut)
+# 6414 -> 6505 (chela#412 P1): done_summary, session_store_degraded, save_current_task_result tests.
+chela-kernel = 6505
 chela-policy = 1110 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
@@ -373,4 +386,6 @@ chela-transport = 1176
 # with a silenced panic hook, and a passthrough test proving the wrapper adds
 # no events on the non-panic path. (1434, not the 1447 first noted in the PR
 # description — measured after cargo fmt reflowed the new test code.)
-chela = 1717 # chela#287+#286: observer on_verify_* impls + PolicyChain wiring tests +255
+# 1717 -> 1972 (chela#412 P1): worker contract test, parse tests, validate_result_path tests,
+# Hook A integration tests (DoneApiClient + SessionStore round-trip).
+chela = 1972

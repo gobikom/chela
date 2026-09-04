@@ -15,6 +15,9 @@ pub mod session;
 pub mod store;
 pub mod tool_cache;
 pub mod usage;
+pub mod worker_result;
+
+pub use worker_result::{WorkerResult, WorkerStatus};
 
 pub use compaction::{
     compact, drop_unmatched_results, estimate_message_tokens, estimate_messages_tokens,
