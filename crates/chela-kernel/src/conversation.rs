@@ -793,6 +793,16 @@ pub trait TurnObserver {
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
+    /// chela#286: every tool-call policy outcome (allow AND deny) for audit.
+    fn on_policy_evaluated(
+        &mut self,
+        _tool_name: &str,
+        _verdict: &str,
+        _policy_id: &str,
+        _reason: Option<&str>,
+        _input_summary: Option<&str>,
+    ) {
+    }
     fn on_context_usage(&mut self, _pct: u8) {}
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
     fn on_phase_change(
@@ -1372,6 +1382,22 @@ where
                         &bash_input,
                         policy_context.as_ref(),
                     );
+                    {
+                        let (v, pid, reason) = match &decision {
+                            PolicyDecision::Allow => {
+                                ("allow", self.policy_engine.policy_id(), None)
+                            }
+                            PolicyDecision::Deny { policy_id, reason } => {
+                                ("deny", policy_id.as_str(), Some(reason.as_str()))
+                            }
+                            PolicyDecision::DenyTerminal { policy_id, reason } => {
+                                ("deny_terminal", policy_id.as_str(), Some(reason.as_str()))
+                            }
+                        };
+                        let summary = truncate_with_marker(&bash_input, 200);
+                        self.observer
+                            .on_policy_evaluated("bash", v, pid, reason, Some(&summary));
+                    }
                     match decision {
                         PolicyDecision::Allow => {
                             let step_id = format!("{tool_use_id}-skill-bash-{line}");
@@ -1971,6 +1997,20 @@ where
                     &input,
                     policy_context.as_ref(),
                 );
+                {
+                    let (v, pid, reason) = match &decision {
+                        PolicyDecision::Allow => ("allow", self.policy_engine.policy_id(), None),
+                        PolicyDecision::Deny { policy_id, reason } => {
+                            ("deny", policy_id.as_str(), Some(reason.as_str()))
+                        }
+                        PolicyDecision::DenyTerminal { policy_id, reason } => {
+                            ("deny_terminal", policy_id.as_str(), Some(reason.as_str()))
+                        }
+                    };
+                    let summary = truncate_with_marker(&input, 200);
+                    self.observer
+                        .on_policy_evaluated(&tool_name, v, pid, reason, Some(&summary));
+                }
                 // chela#347 R6: intercept done when task_state exists
                 // and phase != Done. MUST happen BEFORE executor dispatch
                 // to avoid double tool_result (the bug that caused 400).
@@ -2832,6 +2872,16 @@ fn apply_task_phase(
         state.phase = target;
     }
     (format!("Task phase: {}", target.as_str()), false, true)
+}
+
+fn truncate_with_marker(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…[truncated]")
+    } else {
+        truncated
+    }
 }
 
 /// Parse `input` and hand it to `engine`, denying rather than allowing or panicking

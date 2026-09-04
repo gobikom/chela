@@ -70,6 +70,19 @@ pub enum Event {
         policy_id: String,
         reason: String,
     },
+    /// chela#286: every tool-call policy outcome — allows AND denials — for audit trail.
+    /// `PolicyBlock` is kept for backward compat (denials only).
+    PolicyEvaluated {
+        tool_name: String,
+        /// "allow" | "deny" | "deny_terminal"
+        verdict: String,
+        /// For allows: "policy-chain". For denials: the specific engine id.
+        policy_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_summary: Option<String>,
+    },
     Message {
         text: String,
     },
@@ -175,6 +188,7 @@ impl Event {
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::PolicyBlock { .. } => "policy_block",
+            Self::PolicyEvaluated { .. } => "policy_evaluated",
             Self::Message { .. } => "message",
             Self::Heartbeat { .. } => "heartbeat",
             Self::TurnEnd { .. } => "turn_end",

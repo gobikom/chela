@@ -552,6 +552,22 @@ impl TurnObserver for StreamObserver {
             reason: reason.to_string(),
         });
     }
+    fn on_policy_evaluated(
+        &mut self,
+        tool_name: &str,
+        verdict: &str,
+        policy_id: &str,
+        reason: Option<&str>,
+        input_summary: Option<&str>,
+    ) {
+        self.emitter.emit_lossy(&Event::PolicyEvaluated {
+            tool_name: tool_name.to_string(),
+            verdict: verdict.to_string(),
+            policy_id: policy_id.to_string(),
+            reason: reason.map(|s| s.to_string()),
+            input_summary: input_summary.map(|s| s.to_string()),
+        });
+    }
     fn on_context_usage(&mut self, pct: u8) {
         self.context_gauge.store(pct.max(1), Ordering::Relaxed);
     }
@@ -630,6 +646,26 @@ impl TurnObserver for CompositeObserver {
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         self.a.on_policy_block(policy_id, reason);
         call_b_safe!(self, on_policy_block, policy_id, reason);
+    }
+    fn on_policy_evaluated(
+        &mut self,
+        tool_name: &str,
+        verdict: &str,
+        policy_id: &str,
+        reason: Option<&str>,
+        input_summary: Option<&str>,
+    ) {
+        self.a
+            .on_policy_evaluated(tool_name, verdict, policy_id, reason, input_summary);
+        call_b_safe!(
+            self,
+            on_policy_evaluated,
+            tool_name,
+            verdict,
+            policy_id,
+            reason,
+            input_summary
+        );
     }
     fn on_context_usage(&mut self, pct: u8) {
         self.a.on_context_usage(pct);
@@ -767,6 +803,17 @@ impl TurnObserver for VerboseObserver {
         eprintln!("{}{body}", self.dim(&prefix));
     }
 
+    fn on_policy_evaluated(
+        &mut self,
+        tool_name: &str,
+        verdict: &str,
+        policy_id: &str,
+        _reason: Option<&str>,
+        _input_summary: Option<&str>,
+    ) {
+        let prefix = format!("[policy] {tool_name}: {verdict} ({policy_id})");
+        eprintln!("{}", self.dim(&prefix));
+    }
     fn on_compact(&mut self, before: usize, after: usize) {
         eprintln!(
             "{}",
@@ -1386,7 +1433,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
                 PolicyChoice::Headless => Box::new(HeadlessPolicy),
             };
-            let bridge_tier = chela_policy::TierPolicy::new(config.tool_tiers().clone());
+            let bridge_tier =
+                chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier());
             let mut bridge_chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
             if !bridge_tier.is_empty() {
                 bridge_chain = bridge_chain.push(bridge_tier);
