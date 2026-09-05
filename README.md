@@ -3,7 +3,7 @@
 **The lean, learning agent harness.**
 
 chela replaces Claude Code / Codex CLI as the runtime for OpenClaw pool agents:
-a Rust kernel ≤ 25K LOC (CI-enforced) that moves guardrails, task state, and
+a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling 29 750) that moves guardrails, task state, and
 verify-before-done from prompt prose into kernel code. Full rationale and
 architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 
@@ -24,6 +24,10 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 | M4 — Provider Selection (env-only) | ✅ shipped (#124) |
 | M5 — Per-tool Output Truncation | ✅ shipped (#130) |
 | M6 — Tool-result Cache | ✅ shipped (#135) |
+| v2 Smarter Core tracks (#283, v1.14–v1.22) | ✅ ~29/31 |
+| v1.23.0 — Session Orchestration Phase 1: worker protocol `--result` (#412) | ✅ shipped (PR #420) |
+| Post-Phase-1 hardening: gate-rules guard (#417), hardened git (#418), random tmp suffix (#421) | ✅ shipped (PRs #425/#428/#429) |
+| #412 Phase 2 — `--continue`, `--supervise` | ⏳ next |
 
 ## Layout
 
