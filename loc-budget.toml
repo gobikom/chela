@@ -95,7 +95,10 @@ chela-providers = 6720
 # WorkerResult tmp name (/dev/urandom, sha256(time,pid) fallback) + retry with a fresh name
 # instead of deleting a foreign file; review round 1 added the suffix seam, a guarded retry
 # cleanup and logged cleanup failures (+41 prod LOC). Approved: นุด 2026-09-05 (+50 total).
-chela-context = 3740
+# 3740 -> 3760 (chela#423/#424/#431 Phase 1 follow-ups): CostSummary cache token fields (+6),
+# SessionStore CHELA_HOME check (+3), context_window_for_model test-hook override (+5),
+# is_zero_u32 helper (+3). Approved: นุด 2026-09-05 (within +200 total headroom).
+chela-context = 3760
 chela-hooks = 300
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
@@ -180,7 +183,9 @@ chela-rpc = 1500
 # 3340 -> 3520 (chela#412 P1): --result flag, validate_result_path, WorkerResult assembly
 # on 3 exit arms, git_state, finish_one_shot_result (~270 prod LOC post-rustfmt; plan
 # estimated ~120). Approved bump: นุด 2026-09-04 (revised from 3460 after trim pass).
-chela = 3520
+# 3520 -> 3530 (chela#423): summary fallback logging (+6 LOC unwrap_or_else with WARNING),
+# cache token wiring (+2). Within +200 total headroom.
+chela = 3530
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -233,8 +238,11 @@ chela = 3520
 # fit inside this ceiling or get its own row.
 # 29700 -> 29750 (chela#421 random-suffix half): +41 in chela-context, see above.
 # Approved: นุด 2026-09-05 (issue 421 comment 5546251594).
+# 29750 -> 29800 (chela#423/#424/#431): Phase 1 follow-ups — done bridging removes 6 LOC
+# from tools (DONE_TOOL skip) but adds ~21 across context (CostSummary, store, usage hook)
+# and +29 in kernel (last_assistant_text). Net +44, within +200 headroom.
 [total]
-max = 29750
+max = 29800
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -262,7 +270,8 @@ max = 29750
 # SHA-256 repository.
 # 2255 -> 2320 (chela#421): planted-predictable-tmp regression, forced-collision retry test
 # (symlink at the real name, two collisions), tmp_suffix shape/variance tests.
-chela-context = 2320
+# 2320 -> 2322 (chela#423/#424/#431): CostSummary test helper updated.
+chela-context = 2322
 chela-hooks = 190
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.

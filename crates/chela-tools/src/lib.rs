@@ -1847,9 +1847,6 @@ impl PolicyAwareBridge {
         let mut seen = std::collections::HashMap::new();
         let mut map = Vec::new();
         for spec in chela_tool_specs() {
-            if spec.name == DONE_TOOL {
-                continue;
-            }
             seen.insert(spec.name.to_string(), spec.name.to_string());
             map.push((spec.name.to_string(), spec.name.to_string()));
         }
@@ -1894,9 +1891,6 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
     fn list_tools(&self) -> Vec<chela_kernel::BridgeTool> {
         let mut tools = Vec::new();
         for spec in chela_tool_specs() {
-            if spec.name == DONE_TOOL {
-                continue;
-            }
             tools.push(chela_kernel::BridgeTool {
                 bridge_name: spec.name.to_string(),
                 internal_name: spec.name.to_string(),
@@ -3257,15 +3251,15 @@ mod tests {
     // ---- PolicyAwareBridge ----------------------------------------------------------------
 
     #[test]
-    fn bridge_excludes_done_from_tool_list() {
+    fn bridge_includes_done_in_tool_list() {
         use chela_kernel::BridgeToolHandler;
         let executor = ChelaToolExecutor::new();
         let policy = chela_policy::AllowAllPolicy;
         let bridge = super::PolicyAwareBridge::new(executor, Box::new(policy), None);
         let tools = bridge.list_tools();
         assert!(
-            !tools.iter().any(|t| t.bridge_name == "done"),
-            "done must not appear in the bridge tool list"
+            tools.iter().any(|t| t.bridge_name == "done"),
+            "done must appear in the bridge tool list (chela#423)"
         );
         assert!(tools.iter().any(|t| t.bridge_name == "bash"));
         assert!(tools.iter().any(|t| t.bridge_name == "read_file"));

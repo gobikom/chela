@@ -48,13 +48,23 @@ pub struct GitState {
 pub struct CostSummary {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cache_creation_tokens: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cache_read_tokens: u32,
     pub usd: Option<f64>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl CostSummary {
     pub const ZERO: Self = Self {
         input_tokens: 0,
         output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
         usd: None,
     };
 }
@@ -328,6 +338,8 @@ mod tests {
             cost: CostSummary {
                 input_tokens: 100,
                 output_tokens: 50,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
                 usd: Some(0.01),
             },
             duration_secs: 10.0,

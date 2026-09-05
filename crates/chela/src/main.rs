@@ -2195,7 +2195,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
             runtime.archive_completed_task(task_outcome_for(summary.ended));
             if let Some(ref rp) = validated_result_path {
-                use chela_context::worker_result::{CostSummary, NewResult, WorkerResult};
+                use chela_context::worker_result::{
+                    CostSummary, NewResult, WorkerResult, SUMMARY_MAX,
+                };
                 let pending: Vec<String> = runtime
                     .completed_tasks()
                     .last()
@@ -2213,13 +2215,24 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     status: status_for(summary.ended),
                     exit_reason: stop_reason,
                     exit_code: returned_code.code(),
-                    summary: summary.done_summary().unwrap_or_default(),
+                    summary: summary
+                        .done_summary()
+                        .or_else(|| summary.last_assistant_text(SUMMARY_MAX))
+                        .unwrap_or_else(|| {
+                            eprintln!(
+                                "[chela] WARNING: no summary extractable from turn (ended={:?})",
+                                summary.ended
+                            );
+                            String::new()
+                        }),
                     session_id: runtime.session_store_id().map(str::to_string),
                     pending,
                     ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
                     cost: CostSummary {
                         input_tokens: summary.usage.input_tokens,
                         output_tokens: summary.usage.output_tokens,
+                        cache_creation_tokens: summary.usage.cache_creation_input_tokens,
+                        cache_read_tokens: summary.usage.cache_read_input_tokens,
                         usd: cost,
                     },
                     duration_secs: process_start_for_result.elapsed().as_secs_f64(),

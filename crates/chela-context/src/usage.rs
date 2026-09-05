@@ -194,7 +194,20 @@ pub fn format_usd(amount: f64) -> String {
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 1_000_000;
 
 /// Context window size for a known model, falling back to [`DEFAULT_CONTEXT_WINDOW`].
+///
+/// Under `test-hooks`, `CHELA_TEST_CONTEXT_WINDOW` overrides the model-based lookup
+/// so CI can exercise the context-exhaustion path without burning real tokens.
 pub fn context_window_for_model(model: &str) -> u32 {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(val) = std::env::var("CHELA_TEST_CONTEXT_WINDOW") {
+        match val.parse::<u32>() {
+            Ok(n) => return n,
+            Err(e) => panic!(
+                "CHELA_TEST_CONTEXT_WINDOW={val:?} is not a valid u32: {e} — \
+                 test-hook misconfiguration must fail loud"
+            ),
+        }
+    }
     let name = model
         .strip_prefix("agent/")
         .or_else(|| model.strip_prefix("chela/"))

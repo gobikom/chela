@@ -748,7 +748,13 @@ impl TurnSummary {
             .find_map(|block| {
                 if let ContentBlock::ToolUse { name, input, .. } = block {
                     if name == DONE_TOOL {
-                        let parsed: serde_json::Value = serde_json::from_str(input).ok()?;
+                        let parsed: serde_json::Value = match serde_json::from_str(input) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("[chela] WARNING: done tool input unparseable: {e}");
+                                return None;
+                            }
+                        };
                         return parsed
                             .get("summary")
                             .and_then(|v| v.as_str())
@@ -756,6 +762,27 @@ impl TurnSummary {
                     }
                 }
                 None
+            })
+    }
+
+    #[must_use]
+    pub fn last_assistant_text(&self, max_chars: usize) -> Option<String> {
+        self.assistant_messages
+            .iter()
+            .rev()
+            .flat_map(|m| m.blocks.iter().rev())
+            .find_map(|block| {
+                if let ContentBlock::Text { text } = block {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let (s, _) =
+                        chela_context::worker_result::truncate_at_char_boundary(trimmed, max_chars);
+                    Some(s.to_string())
+                } else {
+                    None
+                }
             })
     }
 }
