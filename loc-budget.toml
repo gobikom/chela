@@ -100,6 +100,9 @@ chela-providers = 6720
 # is_zero_u32 helper (+3). Approved: นุด 2026-09-05 (within +200 total headroom).
 chela-context = 3760
 chela-hooks = 300
+# chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
+# ~180 LOC estimated (design v2.1 §2). Approved: นุด 2026-09-04 (issue 412 kickoff).
+chela-orchestrate = 250
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 chela-transport = 1750
@@ -241,8 +244,10 @@ chela = 3530
 # 29750 -> 29800 (chela#423/#424/#431): Phase 1 follow-ups — done bridging removes 6 LOC
 # from tools (DONE_TOOL skip) but adds ~21 across context (CostSummary, store, usage hook)
 # and +29 in kernel (last_assistant_text). Net +44, within +200 headroom.
+# 29800 -> 30050 (chela#412 Phase 2): --continue + --supervise + compact-then-migrate.
+# New crate chela-orchestrate (250 budget). Approved: นุด 2026-09-04 (issue 412 kickoff).
 [total]
-max = 29800
+max = 30050
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -273,6 +278,8 @@ max = 29800
 # 2320 -> 2322 (chela#423/#424/#431): CostSummary test helper updated.
 chela-context = 2322
 chela-hooks = 190
+# chela#412 Phase 2: new crate, starts at 0.
+chela-orchestrate = 0
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
