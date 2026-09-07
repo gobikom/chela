@@ -650,7 +650,7 @@ fn task_state_to_json(state: &TaskState) -> JsonValue {
     JsonValue::Object(object)
 }
 
-fn task_state_from_json(value: &JsonValue) -> Result<TaskState, SessionError> {
+pub fn task_state_from_json(value: &JsonValue) -> Result<TaskState, SessionError> {
     let object = value
         .as_object()
         .ok_or_else(|| SessionError::Format("task_state must be an object".to_string()))?;

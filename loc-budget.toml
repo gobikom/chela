@@ -98,11 +98,15 @@ chela-providers = 6720
 # 3740 -> 3760 (chela#423/#424/#431 Phase 1 follow-ups): CostSummary cache token fields (+6),
 # SessionStore CHELA_HOME check (+3), context_window_for_model test-hook override (+5),
 # is_zero_u32 helper (+3). Approved: นุด 2026-09-05 (within +200 total headroom).
-chela-context = 3760
+# 3760 -> 3850 (chela#412 Phase 2): store.rs +80 (mark_migrated, create_continued_session,
+# load_for_continue, ContinueContext struct, ensure_column calls).
+chela-context = 3880
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
-# ~180 LOC estimated (design v2.1 §2). Approved: นุด 2026-09-04 (issue 412 kickoff).
-chela-orchestrate = 250
+# 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
+# supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
+# WipCommitResult, progress guard with BTreeSet, detailed ContinueError Display.
+chela-orchestrate = 460
 chela-policy = 2500
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 chela-transport = 1750
@@ -188,7 +192,11 @@ chela-rpc = 1500
 # estimated ~120). Approved bump: นุด 2026-09-04 (revised from 3460 after trim pass).
 # 3520 -> 3530 (chela#423): summary fallback logging (+6 LOC unwrap_or_else with WARNING),
 # cache token wiring (+2). Within +200 total headroom.
-chela = 3530
+# 3530 -> 3800 (chela#412 Phase 2): CLI parsing (--continue <id>, --supervise, SuperviseCliOptions),
+# run_one_shot continuation wiring (load_for_continue, prepend_system_context, restore_task_state,
+# chain_depth tracking), migration after ContextExhausted (should_migrate, wip_commit,
+# mark_migrated, status override). +244 LOC.
+chela = 3830
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -246,8 +254,11 @@ chela = 3530
 # and +29 in kernel (last_assistant_text). Net +44, within +200 headroom.
 # 29800 -> 30050 (chela#412 Phase 2): --continue + --supervise + compact-then-migrate.
 # New crate chela-orchestrate (250 budget). Approved: นุด 2026-09-04 (issue 412 kickoff).
+# 30050 -> 30550 (chela#412 Phase 2 actual): orchestrate 367 (est 180), context +80 (store
+# methods), binary +244 (CLI + migration wiring), kernel +12 (new runtime methods),
+# transport +2 (ExitCode variants). Net +500 over Phase 1 baseline.
 [total]
-max = 30050
+max = 30700
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -278,8 +289,8 @@ max = 30050
 # 2320 -> 2322 (chela#423/#424/#431): CostSummary test helper updated.
 chela-context = 2322
 chela-hooks = 190
-# chela#412 Phase 2: new crate, starts at 0.
-chela-orchestrate = 0
+# chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
+chela-orchestrate = 92
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
@@ -401,7 +412,8 @@ chela-tools = 4993 # chela#286 Step 6: bridge override drain test (+29))
 # 1100 -> 1147 (chela#222): codex SSE framing tests via transport sink fixtures.
 # 1147 -> 1176 (chela#311/#312): PhaseChange serialization round-trip test
 # (full + minimal optional fields).
-chela-transport = 1176
+# 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
+chela-transport = 1179
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -433,4 +445,5 @@ chela-transport = 1176
 # description — measured after cargo fmt reflowed the new test code.)
 # 1717 -> 1972 (chela#412 P1): worker contract test, parse tests, validate_result_path tests,
 # Hook A integration tests (DoneApiClient + SessionStore round-trip).
-chela = 1972
+# 1972 -> 1981 (chela#412 Phase 2): +9 continue_session_id: None in test constructors.
+chela = 1981

@@ -344,6 +344,108 @@ impl SessionStore {
         &self.session_id
     }
 
+    /// Mark a session as migrated: record the handoff summary and optional WIP commit SHA.
+    /// Only updates the row if it belongs to this store's owner_token.
+    pub fn mark_migrated(
+        &self,
+        session_id: &str,
+        summary: &str,
+        commit_sha: Option<&str>,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE sessions SET status='migrated', migrated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), handoff_summary=?1, handoff_commit_sha=?2 WHERE id=?3 AND owner_token=?4",
+            params![summary, commit_sha, session_id, self.owner_token],
+        )?;
+        Ok(())
+    }
+
+    /// Update the parent and chain_depth on an existing session row.
+    /// Used by the `--continue` path in main.rs, where `build_runtime` already
+    /// created the session and `seed_from_prior` is not called.
+    pub fn update_chain_info(
+        &self,
+        session_id: &str,
+        parent: &str,
+        chain_depth: u32,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE sessions SET parent=?1, chain_depth=?2 WHERE id=?3 AND owner_token=?4",
+            params![parent, chain_depth, session_id, self.owner_token],
+        )?;
+        Ok(())
+    }
+
+    /// Create a continuation session linked to a parent. Returns `(new_session_id, owner_token)`.
+    pub fn create_continued_session(
+        &self,
+        parent_id: &str,
+        parent_chain_depth: u32,
+        model: &str,
+        cwd: &str,
+    ) -> Result<(String, String)> {
+        let id = make_token();
+        let owner_token = make_token();
+        let chain_depth = parent_chain_depth + 1;
+        self.db.execute(
+            "INSERT INTO sessions (id, created_at, updated_at, model, cwd, status, owner_token, heartbeat_at, parent, chain_depth) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, 'active', ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5, ?6)",
+            params![id, model, cwd, owner_token, parent_id, chain_depth],
+        )?;
+        Ok((id, owner_token))
+    }
+
+    /// Load the continuation context from a prior (migrated) session.
+    pub fn load_for_continue(&self, session_id: &str) -> Result<ContinueContext> {
+        let (handoff_summary, handoff_commit_sha, chain_depth): (Option<String>, Option<String>, u32) =
+            self.db.query_row(
+                "SELECT handoff_summary, handoff_commit_sha, COALESCE(chain_depth, 0) FROM sessions WHERE id=?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::Io(
+                    std::io::Error::new(std::io::ErrorKind::NotFound, format!("session {session_id} not found")),
+                ),
+                other => StoreError::Sql(other),
+            })?;
+
+        // Load the most recent task_state_json from the prior session's tasks.
+        let task_state_json: Option<String> = self.db.query_row(
+            "SELECT task_state_json FROM tasks WHERE session_id=?1 ORDER BY task_number DESC LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        ).optional()?.flatten();
+
+        let task_state = task_state_json.as_deref().and_then(|json| {
+            let value = match crate::json::JsonValue::parse(json) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        stderr(),
+                        "[chela] WARNING: load_for_continue({session_id}): task_state JSON parse failed: {e}"
+                    );
+                    return None;
+                }
+            };
+            match crate::session::task_state_from_json(&value) {
+                Ok(ts) => Some(ts),
+                Err(e) => {
+                    let _ = writeln!(
+                        stderr(),
+                        "[chela] WARNING: load_for_continue({session_id}): task_state deserialization failed: {e}"
+                    );
+                    None
+                }
+            }
+        });
+
+        Ok(ContinueContext {
+            parent_id: session_id.to_string(),
+            handoff_summary,
+            task_state,
+            handoff_commit_sha,
+            chain_depth,
+        })
+    }
+
     fn start_heartbeat(&mut self) {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -397,6 +499,16 @@ impl SessionStore {
             }
         }
     }
+}
+
+/// Context loaded from a prior session for `--continue`.
+#[derive(Debug, Clone)]
+pub struct ContinueContext {
+    pub parent_id: String,
+    pub handoff_summary: Option<String>,
+    pub task_state: Option<crate::session::TaskState>,
+    pub handoff_commit_sha: Option<String>,
+    pub chain_depth: u32,
 }
 
 impl Drop for SessionStore {
@@ -501,6 +613,12 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT I
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), task_number INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, start_turn INTEGER, end_turn INTEGER, start_cost_usd REAL, end_cost_usd REAL, turns INTEGER, cost_usd REAL, outcome TEXT, task_state_json TEXT, delegation_json TEXT);
 "#)?;
     ensure_column(db, "tasks", "result_json", "TEXT")?;
+    // chela#412 Phase 2: continuation columns
+    ensure_column(db, "sessions", "parent", "TEXT")?;
+    ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
+    ensure_column(db, "sessions", "migrated_at", "TEXT")?;
+    ensure_column(db, "sessions", "handoff_summary", "TEXT")?;
+    ensure_column(db, "sessions", "handoff_commit_sha", "TEXT")?;
     Ok(())
 }
 

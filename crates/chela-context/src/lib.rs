@@ -33,11 +33,12 @@ pub use render::{
     QUARTER_ABOVE_PCT,
 };
 pub use session::{
-    AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, MessageRole, Session,
-    SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
+    task_state_from_json, AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage,
+    MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
 pub use store::{
-    ArchivedTaskRecord, ResumedState, SearchResult, SessionStore, SessionSummary, StoreError,
+    ArchivedTaskRecord, ContinueContext, ResumedState, SearchResult, SessionStore, SessionSummary,
+    StoreError,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,

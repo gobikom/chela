@@ -102,6 +102,7 @@ dependencies = [
  "chela-context",
  "chela-hooks",
  "chela-kernel",
+ "chela-orchestrate",
  "chela-policy",
  "chela-providers",
  "chela-rpc",
@@ -144,6 +145,16 @@ dependencies = [
  "chela-rpc",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "chela-orchestrate"
+version = "1.23.0"
+dependencies = [
+ "chela-context",
+ "chela-transport",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

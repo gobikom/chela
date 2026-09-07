@@ -1,0 +1,171 @@
+//! chela#412 Phase 2 — session continuation: load a prior (migrated) session's
+//! context and seed a new session from it.
+
+use std::fmt;
+
+use chela_context::store::SessionStore;
+use chela_context::TaskState;
+
+/// Everything the caller needs to launch a continuation session.
+#[derive(Debug, Clone)]
+pub struct ContinueSetup {
+    /// System-context text to inject (handoff summary + task-state digest).
+    pub system_context: String,
+    /// Restored task state from the prior session (if any).
+    pub task_state: Option<TaskState>,
+    /// How deep in the continuation chain this session is.
+    pub chain_depth: u32,
+    /// The new session's ID.
+    pub session_id: String,
+    /// The new session's owner token.
+    pub owner_token: String,
+}
+
+/// Errors that can occur during continuation setup.
+#[derive(Debug)]
+pub enum ContinueError {
+    /// The prior session was not found in the store.
+    NotFound(String),
+    /// The working directory's HEAD does not match the handoff commit SHA.
+    HeadMismatch { expected: String, actual: String },
+    /// Chain depth would exceed the configured maximum.
+    DepthExceeded { current_depth: u32, max_depth: u32 },
+    /// A store error occurred.
+    Store(chela_context::StoreError),
+}
+
+impl fmt::Display for ContinueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "session {id} not found"),
+            Self::HeadMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "git HEAD mismatch: handoff recorded {expected}, cwd is at {actual}"
+                )
+            }
+            Self::DepthExceeded {
+                current_depth,
+                max_depth,
+            } => {
+                write!(
+                    f,
+                    "chain depth {current_depth} would exceed max {max_depth}"
+                )
+            }
+            Self::Store(e) => write!(f, "store error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ContinueError {}
+
+impl From<chela_context::StoreError> for ContinueError {
+    fn from(e: chela_context::StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// Load the prior session's context and create a new continuation session.
+///
+/// Steps:
+/// 1. Load `ContinueContext` from the store.
+/// 2. If `handoff_commit_sha` is `Some`, verify the cwd's git HEAD matches.
+/// 3. If `chain_depth + 1 >= max_chain_depth`, error.
+/// 4. Create a new session row linked to the parent.
+/// 5. Build a system-context string from the handoff summary + task state.
+/// 6. Return `ContinueSetup`.
+pub fn seed_from_prior(
+    store: &SessionStore,
+    prior_id: &str,
+    model: &str,
+    cwd: &str,
+    max_chain_depth: u32,
+) -> Result<ContinueSetup, ContinueError> {
+    let ctx = store.load_for_continue(prior_id)?;
+
+    // Verify git HEAD matches the handoff commit SHA (when present).
+    if let Some(ref expected_sha) = ctx.handoff_commit_sha {
+        let cwd_path = std::path::Path::new(cwd);
+        let actual_head = chela_context::repo_top_level(cwd_path)
+            .and_then(|top| {
+                let output = chela_context::hardened_git(&top)
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(cwd_path)
+                    .output()
+                    .ok()?;
+                output
+                    .status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            })
+            .unwrap_or_default();
+
+        if !actual_head.is_empty()
+            && !actual_head.starts_with(expected_sha)
+            && !expected_sha.starts_with(&actual_head)
+        {
+            return Err(ContinueError::HeadMismatch {
+                expected: expected_sha.clone(),
+                actual: actual_head,
+            });
+        }
+    }
+
+    // Check chain depth.
+    let new_depth = ctx.chain_depth + 1;
+    if new_depth >= max_chain_depth {
+        return Err(ContinueError::DepthExceeded {
+            current_depth: new_depth,
+            max_depth: max_chain_depth,
+        });
+    }
+
+    // Create the continuation session row.
+    let (session_id, owner_token) =
+        store.create_continued_session(prior_id, ctx.chain_depth, model, cwd)?;
+
+    // Build the system context string.
+    let mut system_context = String::new();
+    system_context.push_str("## Continuation Context\n\n");
+    system_context.push_str(&format!(
+        "This is a continuation of session `{prior_id}` (chain depth {new_depth}).\n\n"
+    ));
+
+    if let Some(ref summary) = ctx.handoff_summary {
+        system_context.push_str("### Prior Session Summary\n\n");
+        system_context.push_str(summary);
+        system_context.push('\n');
+    }
+
+    if let Some(ref state) = ctx.task_state {
+        system_context.push_str("\n### Restored Task State\n\n");
+        system_context.push_str(&format!("**Goal:** {}\n", state.goal));
+        if !state.plan.is_empty() {
+            system_context.push_str("**Plan:**\n");
+            for (i, step) in state.plan.iter().enumerate() {
+                system_context.push_str(&format!("  {}. {step}\n", i + 1));
+            }
+        }
+        if !state.acceptance_criteria.is_empty() {
+            system_context.push_str("**Acceptance Criteria:**\n");
+            for ac in &state.acceptance_criteria {
+                let status = match ac.status {
+                    chela_context::AcStatus::Pending => "[ ]",
+                    chela_context::AcStatus::Passed => "[x]",
+                    chela_context::AcStatus::Failed => "[!]",
+                };
+                system_context.push_str(&format!("  {status} {}: {}\n", ac.id, ac.description));
+            }
+        }
+        system_context.push_str(&format!("**Phase:** {:?}\n", state.phase));
+    }
+
+    Ok(ContinueSetup {
+        system_context,
+        task_state: ctx.task_state,
+        chain_depth: new_depth,
+        session_id,
+        owner_token,
+    })
+}

@@ -235,6 +235,8 @@ pub enum ExitCode {
     PolicyBlock = 2,
     ProviderAuth = 3,
     ContextExhausted = 4,
+    Migrated = 5,
+    Blocked = 7,
     Internal = 10,
 }
 
@@ -991,6 +993,9 @@ mod tests {
         assert_eq!(ExitCode::TaskFailed.code(), 1);
         assert_eq!(ExitCode::PolicyBlock.code(), 2);
         assert_eq!(ExitCode::ProviderAuth.code(), 3);
+        assert_eq!(ExitCode::ContextExhausted.code(), 4);
+        assert_eq!(ExitCode::Migrated.code(), 5);
+        assert_eq!(ExitCode::Blocked.code(), 7);
         assert_eq!(ExitCode::Internal.code(), 10);
     }
 

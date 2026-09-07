@@ -188,6 +188,10 @@ traceability.
 | crates/chela-hooks/src/lib.rs | Hook system Phase 1 (chela#390) — PreToolUse/PostToolUse hooks with bash execution, config parsing, timeout + output cap. Written fresh; upstream claw-code hooks.rs was explicitly DELETED (see mapping table above). No claw-code counterpart |
 | crates/chela-context/src/worker_result.rs | WorkerResult schema + atomic file write + size caps + git state (chela#412 Phase 1). Written fresh. No claw-code counterpart |
 | crates/chela-context/src/git_cmd.rs | Hardened git invocation shared by every harness shell-out — hooks, fsmonitor and attribute-driven filters disabled, safe.directory pinned to the repo top-level (chela#418). Written fresh. No claw-code counterpart |
+| crates/chela-orchestrate/src/lib.rs | Orchestrate crate root — module re-exports (chela#412 Phase 2). Written fresh. No claw-code counterpart |
+| crates/chela-orchestrate/src/migrate.rs | Compact-then-migrate logic — MigrateConfig, should_migrate decision, progress guard, WIP commit via hardened_git (chela#412 Phase 2). Written fresh. No claw-code counterpart |
+| crates/chela-orchestrate/src/continue_session.rs | Session continuation — seed_from_prior, HEAD validation, system context injection (chela#412 Phase 2). Written fresh. No claw-code counterpart |
+| crates/chela-orchestrate/src/supervise.rs | Thin Rust supervise loop — spawn worker, on exit 5 spawn --continue, repeat (chela#412 Phase 2). Written fresh. No claw-code counterpart |
 
 ## Rules
 

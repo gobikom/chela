@@ -11,6 +11,7 @@ test-hooks = ["chela-kernel/test-hooks"]
 chela-context = { workspace = true }
 chela-hooks = { workspace = true }
 chela-kernel = { workspace = true }
+chela-orchestrate = { workspace = true }
 chela-policy = { workspace = true }
 chela-providers = { workspace = true }
 chela-rpc = { workspace = true }

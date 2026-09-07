@@ -21,6 +21,8 @@ pub enum WorkerStatus {
     Stopped,
     Failed,
     ContextExhausted,
+    Migrated,
+    Blocked,
     Error,
 }
 
@@ -32,6 +34,8 @@ impl WorkerStatus {
             Self::Stopped => "stopped",
             Self::Failed => "failed",
             Self::ContextExhausted => "context_exhausted",
+            Self::Migrated => "migrated",
+            Self::Blocked => "blocked",
             Self::Error => "error",
         }
     }

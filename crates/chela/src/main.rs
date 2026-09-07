@@ -119,6 +119,19 @@ fn main() -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
+        Ok(Cli::Supervise(opts)) => {
+            let chela_bin =
+                std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("chela"));
+            let args = chela_orchestrate::supervise::SuperviseArgs {
+                chela_bin,
+                prompt: opts.prompt,
+                result_dir: opts.result_dir,
+                passthrough: opts.passthrough,
+            };
+            ProcessExitCode::from(
+                u8::try_from(chela_orchestrate::supervise::run_supervise(args)).unwrap_or(10),
+            )
+        }
         Err(message) => {
             eprintln!("chela: {message}\n");
             eprint!("{USAGE}");
@@ -207,6 +220,16 @@ struct OneShotOptions {
     fallback_models: Vec<String>,
     /// chela#412: write WorkerResult JSON at exit.
     result_path: Option<std::path::PathBuf>,
+    /// chela#412: one-shot continuation of a prior (migrated) session.
+    continue_session_id: Option<String>,
+}
+
+/// chela#412: options for the `--supervise` respawn loop.
+#[derive(Debug, PartialEq)]
+struct SuperviseCliOptions {
+    prompt: String,
+    result_dir: std::path::PathBuf,
+    passthrough: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -218,6 +241,7 @@ enum Cli {
     Logs(logs::LogsOptions),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
+    Supervise(SuperviseCliOptions),
 }
 
 impl Cli {
@@ -268,6 +292,8 @@ impl Cli {
         let mut sessions = false;
         let mut resume = false;
         let mut continue_session = false;
+        let mut continue_session_id: Option<String> = None;
+        let mut supervise = false;
         let mut verbose = false;
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
@@ -303,7 +329,23 @@ impl Cli {
                 }
                 "--continue" => {
                     continue_session = true;
-                    interactive = true;
+                    // chela#412: --continue <id> provides a session ID for
+                    // one-shot continuation; --continue alone stays interactive.
+                    if let Some(next) = args.get(index + 1) {
+                        if !next.starts_with('-') {
+                            continue_session_id = Some(next.clone());
+                            index += 2;
+                        } else {
+                            interactive = true;
+                            index += 1;
+                        }
+                    } else {
+                        interactive = true;
+                        index += 1;
+                    }
+                }
+                "--supervise" => {
+                    supervise = true;
                     index += 1;
                 }
                 "--model" => {
@@ -392,6 +434,77 @@ impl Cli {
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
+        // chela#412: --supervise requires -p and --result.
+        if supervise {
+            let prompt = prompt.ok_or_else(|| "--supervise requires -p/--prompt".to_string())?;
+            if prompt.trim().is_empty() {
+                return Err("-p/--prompt must not be empty".to_string());
+            }
+            let result_dir =
+                result_path.ok_or_else(|| "--supervise requires --result <dir>".to_string())?;
+            // Collect remaining passthrough arguments for the child workers.
+            let mut passthrough = Vec::new();
+            if let Some(ref m) = model {
+                passthrough.push("--model".to_string());
+                passthrough.push(m.clone());
+            }
+            if let Some(ref c) = cwd {
+                passthrough.push("--cwd".to_string());
+                passthrough.push(c.clone());
+            }
+            if let Some(ref p) = policy {
+                passthrough.push("--policy".to_string());
+                passthrough.push(match p {
+                    PolicyChoice::AllowAll => "allow-all".to_string(),
+                    PolicyChoice::Headless => "headless".to_string(),
+                });
+            }
+            if verbose {
+                passthrough.push("--verbose".to_string());
+            }
+            for tp in &trusted_paths {
+                passthrough.push("--trusted-path".to_string());
+                passthrough.push(tp.clone());
+            }
+            return Ok(Self::Supervise(SuperviseCliOptions {
+                prompt,
+                result_dir,
+                passthrough,
+            }));
+        }
+
+        // chela#412: --continue <id> with --result routes to one-shot (not interactive).
+        if continue_session_id.is_some() && result_path.is_some() {
+            // One-shot continuation: the prompt is synthesized from the prior
+            // session's context, so -p is not required (and is an error if present).
+            if prompt.is_some() {
+                return Err(
+                    "--continue <id> with --result is mutually exclusive with -p/--prompt"
+                        .to_string(),
+                );
+            }
+            // Use a placeholder prompt — the actual task context comes from
+            // seed_from_prior's system_context.
+            return Ok(Self::OneShot(OneShotOptions {
+                prompt: "[continuation]".to_string(),
+                model,
+                cwd,
+                policy,
+                auth,
+                output_format: resolved_format,
+                verbose,
+                trusted_paths,
+                fallback_models,
+                result_path,
+                continue_session_id,
+            }));
+        }
+
+        // --continue without an id falls through to interactive (set above).
+        if continue_session_id.is_some() && !interactive {
+            interactive = true;
+        }
+
         if interactive && prompt.is_some() {
             return Err("--interactive and -p/--prompt are mutually exclusive".to_string());
         }
@@ -454,6 +567,7 @@ impl Cli {
             trusted_paths,
             fallback_models,
             result_path,
+            continue_session_id: None,
         }))
     }
 }
@@ -2014,6 +2128,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     let output_format = options.output_format;
     let result_path = options.result_path.clone();
     let prompt_for_result = options.prompt.clone();
+    let continue_session_id = options.continue_session_id.clone();
     let validated_result_path = if let Some(ref raw) = result_path {
         let chela_home = chela_kernel::default_home().ok();
         match validate_result_path(raw, chela_home.as_deref()) {
@@ -2081,6 +2196,99 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         mcp_server_count,
     } = bundle;
     let skill_count = skill_summaries.len();
+
+    // chela#412: seed from a prior session when --continue <id> is given.
+    // Uses load_for_continue directly (not seed_from_prior) because
+    // build_runtime already created a session row — seed_from_prior would
+    // create a second, orphaned one.
+    let mut chain_depth: u32 = 0;
+    if let Some(ref prior_id) = continue_session_id {
+        if let Some(store) = runtime.session_store() {
+            match store.load_for_continue(prior_id) {
+                Ok(ctx) => {
+                    // HEAD check (AC-J): verify worktree matches the handoff SHA.
+                    if let Some(ref expected_sha) = ctx.handoff_commit_sha {
+                        let cwd_str = std::env::current_dir()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let actual_head =
+                            chela_context::git_cmd::repo_top_level(std::path::Path::new(&cwd_str))
+                                .and_then(|top| {
+                                    chela_context::git_cmd::hardened_git(&top)
+                                        .args(["rev-parse", "HEAD"])
+                                        .current_dir(&cwd_str)
+                                        .output()
+                                        .ok()
+                                })
+                                .and_then(|o| {
+                                    o.status.success().then(|| {
+                                        String::from_utf8_lossy(&o.stdout).trim().to_string()
+                                    })
+                                });
+                        if let Some(ref actual) = actual_head {
+                            if !actual.starts_with(expected_sha)
+                                && !expected_sha.starts_with(actual)
+                            {
+                                eprintln!(
+                                    "[chela] ERROR: --continue {prior_id}: worktree HEAD {actual} \
+                                     != handoff SHA {expected_sha} — aborting"
+                                );
+                                return ExitCode::PolicyBlock;
+                            }
+                        }
+                    }
+
+                    let migrate_config = chela_orchestrate::migrate::MigrateConfig::default();
+                    let new_depth = ctx.chain_depth + 1;
+                    if new_depth >= migrate_config.max_chain_depth {
+                        eprintln!(
+                            "[chela] WARNING: chain depth {new_depth} exceeds max {} — running fresh",
+                            migrate_config.max_chain_depth
+                        );
+                    } else {
+                        chain_depth = new_depth;
+
+                        // Persist parent + chain_depth on the current session row (AC-L).
+                        let current_sid =
+                            runtime.session_store_id().unwrap_or("unknown").to_string();
+                        if let Err(e) = store.update_chain_info(&current_sid, prior_id, chain_depth)
+                        {
+                            eprintln!(
+                                "[chela] WARNING: update_chain_info failed: {e} — chain depth not persisted"
+                            );
+                        }
+
+                        // Build the system context string.
+                        let mut system_context = String::new();
+                        system_context.push_str("## Continuation Context\n\n");
+                        system_context.push_str(&format!(
+                            "This is a continuation of session `{prior_id}` (chain depth {new_depth}).\n\n"
+                        ));
+                        if let Some(ref summary) = ctx.handoff_summary {
+                            system_context.push_str("### Prior Session Summary\n\n");
+                            system_context.push_str(summary);
+                            system_context.push('\n');
+                        }
+
+                        runtime.prepend_system_context(&system_context);
+                        if let Some(task_state) = ctx.task_state {
+                            runtime.restore_task_state(task_state);
+                        }
+                        eprintln!(
+                            "[chela] continued from session {prior_id} (chain depth {chain_depth})"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[chela] WARNING: could not load session {prior_id}: {e} — running fresh"
+                    );
+                }
+            }
+        } else {
+            eprintln!("[chela] WARNING: no session store for --continue — running fresh");
+        }
+    }
 
     let process_start = std::time::Instant::now();
     // Process-level lifecycle: once per chela process (chela#280).
@@ -2173,6 +2381,109 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             } else {
                 exit_code_for_completed_turn(summary.ended)
             };
+
+            // chela#412: migration decision when context is exhausted.
+            // Must run BEFORE TaskEnd/ProcessEnd so the events carry the
+            // correct (potentially overridden) exit code.
+            let (returned_code, result_status, result_exit_reason, result_exit_code) = if summary
+                .ended
+                == TurnEnd::ContextExhausted
+            {
+                let ctx_pct = context_gauge.load(std::sync::atomic::Ordering::Relaxed);
+                let migrate_config = chela_orchestrate::migrate::MigrateConfig::default();
+                match chela_orchestrate::migrate::should_migrate(
+                    ctx_pct,
+                    true,
+                    chain_depth,
+                    &migrate_config,
+                    None, // TODO: wire prior ProgressSnapshot from ContinueContext
+                    None, // TODO: wire current ProgressSnapshot from runtime state
+                ) {
+                    chela_orchestrate::migrate::MigrateDecision::Migrate => {
+                        let cwd_path = std::env::current_dir().unwrap_or_default();
+                        let session_id_str =
+                            runtime.session_store_id().unwrap_or("unknown").to_string();
+                        let wip =
+                            chela_orchestrate::migrate::wip_commit(&cwd_path, &session_id_str);
+                        let summary_text = summary
+                            .done_summary()
+                            .or_else(|| {
+                                summary
+                                    .last_assistant_text(chela_context::worker_result::SUMMARY_MAX)
+                            })
+                            .unwrap_or_else(|| "context exhausted — migrating".to_string());
+                        if let Some(store) = runtime.session_store() {
+                            if let Err(e) = store.mark_migrated(
+                                &session_id_str,
+                                &summary_text,
+                                wip.sha.as_deref(),
+                            ) {
+                                eprintln!("[chela] WARNING: mark_migrated failed: {e}");
+                            }
+                        } else {
+                            eprintln!("[chela] WARNING: migration decided but no session store — continuation will fail downstream");
+                        }
+                        eprintln!(
+                                "[chela] context exhausted — migrating (chain depth {chain_depth}, wip_sha={:?})",
+                                wip.sha
+                            );
+                        let code = if emitter.delivery_failed() || text_failed {
+                            ExitCode::Internal
+                        } else {
+                            ExitCode::Migrated
+                        };
+                        (
+                            code,
+                            chela_context::WorkerStatus::Migrated,
+                            "context_migration",
+                            ExitCode::Migrated.code(),
+                        )
+                    }
+                    chela_orchestrate::migrate::MigrateDecision::DepthExceeded => {
+                        eprintln!(
+                                "[chela] context exhausted — chain depth exceeded (depth {chain_depth})"
+                            );
+                        let code = if emitter.delivery_failed() || text_failed {
+                            ExitCode::Internal
+                        } else {
+                            ExitCode::ContextExhausted
+                        };
+                        (code, status_for(summary.ended), stop_reason, code.code())
+                    }
+                    chela_orchestrate::migrate::MigrateDecision::Blocked(reason) => {
+                        eprintln!("[chela] context exhausted — blocked: {reason}");
+                        let code = if emitter.delivery_failed() || text_failed {
+                            ExitCode::Internal
+                        } else {
+                            ExitCode::Blocked
+                        };
+                        (
+                            code,
+                            chela_context::WorkerStatus::Blocked,
+                            "no_progress",
+                            ExitCode::Blocked.code(),
+                        )
+                    }
+                    chela_orchestrate::migrate::MigrateDecision::NoMigration => {
+                        // Below threshold and not exhausted — shouldn't
+                        // reach here since exhausted=true, but fall through.
+                        let code = if emitter.delivery_failed() || text_failed {
+                            ExitCode::Internal
+                        } else {
+                            final_code
+                        };
+                        (code, status_for(summary.ended), stop_reason, code.code())
+                    }
+                }
+            } else {
+                let code = if emitter.delivery_failed() || text_failed {
+                    ExitCode::Internal
+                } else {
+                    final_code
+                };
+                (code, status_for(summary.ended), stop_reason, code.code())
+            };
+
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number: 1,
                 turns: 1,
@@ -2184,14 +2495,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 tasks_completed: 1,
                 total_cost_usd: cost.unwrap_or(0.0),
                 duration_secs: process_start.elapsed().as_secs_f64(),
-                exit_code: final_code.code(),
+                exit_code: returned_code.code(),
             });
-
-            let returned_code = if emitter.delivery_failed() || text_failed {
-                ExitCode::Internal
-            } else {
-                final_code
-            };
 
             runtime.archive_completed_task(task_outcome_for(summary.ended));
             if let Some(ref rp) = validated_result_path {
@@ -2212,9 +2517,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     .unwrap_or_default();
                 let cwd_now = current_cwd_string();
                 let mut result = WorkerResult::new_capped(NewResult {
-                    status: status_for(summary.ended),
-                    exit_reason: stop_reason,
-                    exit_code: returned_code.code(),
+                    status: result_status,
+                    exit_reason: result_exit_reason,
+                    exit_code: result_exit_code,
                     summary: summary
                         .done_summary()
                         .or_else(|| summary.last_assistant_text(SUMMARY_MAX))
@@ -2239,6 +2544,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
+                result.chain_depth = chain_depth;
                 let json = match result.to_json_string() {
                     Ok(j) => j,
                     Err(e) => {
@@ -3944,6 +4250,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -3973,6 +4280,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -4003,6 +4311,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: vec!["claude-opus-4-6".to_string()],
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -4033,6 +4342,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -4143,6 +4453,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
 
@@ -4160,6 +4471,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -4612,6 +4924,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -4636,6 +4949,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }
@@ -4658,6 +4972,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 fallback_models: Vec::new(),
                 result_path: None,
+                continue_session_id: None,
             })
         );
     }

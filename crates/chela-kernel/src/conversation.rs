@@ -1179,6 +1179,21 @@ where
         self
     }
 
+    /// chela#412: prepend continuation context to the system prompt.
+    pub fn prepend_system_context(&mut self, context: &str) {
+        self.system_prompt.insert(0, context.to_string());
+    }
+
+    /// chela#412: restore task state from a prior session.
+    pub fn restore_task_state(&mut self, state: TaskState) {
+        self.task_state = Some(state);
+    }
+
+    /// chela#412: access the session store (if any) for continuation/migration queries.
+    pub fn session_store(&self) -> Option<&SessionStore> {
+        self.session_store.as_ref()
+    }
+
     pub fn set_turn_number(&mut self, turn: u32) {
         self.turn_number = turn;
         CURRENT_TURN.with(|cell| cell.set(turn));
