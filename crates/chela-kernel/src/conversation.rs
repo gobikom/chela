@@ -2293,6 +2293,17 @@ where
         if std::env::var("CHELA_TEST_PANIC_TURN").as_deref() == Ok("1") {
             panic!("chela test-hooks: CHELA_TEST_PANIC_TURN");
         }
+        #[cfg(feature = "test-hooks")]
+        if std::env::var("CHELA_TEST_FORCE_EXHAUST").as_deref() == Ok("1") {
+            return Ok(TurnSummary {
+                assistant_messages: vec![],
+                tool_results: vec![],
+                iterations: 0,
+                usage: chela_context::TokenUsage::default(),
+                context_exhausted: true,
+                ended: TurnEnd::ContextExhausted,
+            });
+        }
         self.verify_attempt_count = 0;
         self.ensure_task_bookmark();
         self.turn_number += 1;
