@@ -236,6 +236,8 @@ pub enum ExitCode {
     ProviderAuth = 3,
     ContextExhausted = 4,
     Migrated = 5,
+    /// Phase 2b: run-level budget exhausted (--run-budget).
+    Budget = 6,
     Blocked = 7,
     Internal = 10,
 }
@@ -995,6 +997,7 @@ mod tests {
         assert_eq!(ExitCode::ProviderAuth.code(), 3);
         assert_eq!(ExitCode::ContextExhausted.code(), 4);
         assert_eq!(ExitCode::Migrated.code(), 5);
+        assert_eq!(ExitCode::Budget.code(), 6);
         assert_eq!(ExitCode::Blocked.code(), 7);
         assert_eq!(ExitCode::Internal.code(), 10);
     }

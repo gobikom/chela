@@ -501,6 +501,45 @@ impl SessionStore {
     }
 }
 
+// ---- chela#412 Phase 2b: run-level budget tracking ----
+
+/// Creates a new run row. Returns the run ID.
+pub fn create_run(db: &rusqlite::Connection, run_id: &str, budget_max: Option<u64>) -> Result<()> {
+    db.execute(
+        "INSERT INTO runs (id, budget_max_tokens) VALUES (?1, ?2)",
+        params![run_id, budget_max],
+    )?;
+    Ok(())
+}
+
+/// Adds cost tokens to a run and increments its chain_links count.
+pub fn add_run_cost(db: &rusqlite::Connection, run_id: &str, tokens: u64) -> Result<()> {
+    db.execute(
+        "UPDATE runs SET budget_spent_tokens = budget_spent_tokens + ?1, chain_links = chain_links + 1 WHERE id = ?2",
+        params![tokens, run_id],
+    )?;
+    Ok(())
+}
+
+/// Returns remaining budget tokens, or None if no budget cap.
+pub fn run_budget_remaining(db: &rusqlite::Connection, run_id: &str) -> Result<Option<u64>> {
+    let row: (Option<u64>, u64) = db.query_row(
+        "SELECT budget_max_tokens, budget_spent_tokens FROM runs WHERE id = ?1",
+        params![run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(row.0.map(|max| max.saturating_sub(row.1)))
+}
+
+/// Mark a run as ended.
+pub fn end_run(db: &rusqlite::Connection, run_id: &str, status: &str) -> Result<()> {
+    db.execute(
+        "UPDATE runs SET ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), status = ?1 WHERE id = ?2",
+        params![status, run_id],
+    )?;
+    Ok(())
+}
+
 /// Context loaded from a prior session for `--continue`.
 #[derive(Debug, Clone)]
 pub struct ContinueContext {
@@ -600,6 +639,13 @@ fn ensure_column(
     Ok(())
 }
 
+/// Ensure the full schema (sessions, messages, tasks, runs) exists on an
+/// already-opened connection. Idempotent — safe to call on every open.
+/// Used by `supervise.rs` which opens a raw `Connection` outside `SessionStore`.
+pub fn ensure_schema(db: &Connection) -> Result<()> {
+    init_db(db)
+}
+
 fn init_db(db: &Connection) -> Result<()> {
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "busy_timeout", 5000)?;
@@ -613,6 +659,20 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT I
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), task_number INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, start_turn INTEGER, end_turn INTEGER, start_cost_usd REAL, end_cost_usd REAL, turns INTEGER, cost_usd REAL, outcome TEXT, task_state_json TEXT, delegation_json TEXT);
 "#)?;
     ensure_column(db, "tasks", "result_json", "TEXT")?;
+    // chela#412 Phase 2b: run-level budget tracking
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    ended_at TEXT,
+    budget_max_tokens INTEGER,
+    budget_spent_tokens INTEGER DEFAULT 0,
+    chain_links INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'active'
+);
+    "#,
+    )?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;

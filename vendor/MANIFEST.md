@@ -192,6 +192,7 @@ traceability.
 | crates/chela-orchestrate/src/migrate.rs | Compact-then-migrate logic — MigrateConfig, should_migrate decision, progress guard, WIP commit via hardened_git (chela#412 Phase 2). Written fresh. No claw-code counterpart |
 | crates/chela-orchestrate/src/continue_session.rs | Session continuation — seed_from_prior, HEAD validation, system context injection (chela#412 Phase 2). Written fresh. No claw-code counterpart |
 | crates/chela-orchestrate/src/supervise.rs | Thin Rust supervise loop — spawn worker, on exit 5 spawn --continue, repeat (chela#412 Phase 2). Written fresh. No claw-code counterpart |
+| crates/chela-orchestrate/src/run_log.rs | JSONL run log writer — RunEvent enum + RunLog struct for structured supervise observability (chela#412 Phase 2b). Written fresh. No claw-code counterpart |
 
 ## Rules
 

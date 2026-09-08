@@ -100,14 +100,19 @@ chela-providers = 6720
 # is_zero_u32 helper (+3). Approved: นุด 2026-09-05 (within +200 total headroom).
 # 3760 -> 3850 (chela#412 Phase 2): store.rs +80 (mark_migrated, create_continued_session,
 # load_for_continue, ContinueContext struct, ensure_column calls).
-chela-context = 3880
+# 3880 -> 3940 (chela#412 Phase 2b): runs table + CRUD functions + ensure_schema wrapper (+48 prod LOC).
+chela-context = 3940
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
 # supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
 # WipCommitResult, progress guard with BTreeSet, detailed ContinueError Display.
-chela-orchestrate = 460
-chela-policy = 2500
+# 460 -> 700 (chela#412 Phase 2b+3): run-level budget tracking, JSONL run log,
+# Phase 3 --orchestrate task list loop. Approved: นุด 2026-09-09.
+chela-orchestrate = 700
+# 2500 -> 2700 (chela#412 Phase 2b): policy profile presets (plan/review/implement
+# TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
+chela-policy = 2700
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 chela-transport = 1750
 chela-rpc = 1500
@@ -196,7 +201,9 @@ chela-rpc = 1500
 # run_one_shot continuation wiring (load_for_continue, prepend_system_context, restore_task_state,
 # chain_depth tracking), migration after ContextExhausted (should_migrate, wip_commit,
 # mark_migrated, status override). +244 LOC.
-chela = 3830
+# 3830 -> 4030 (chela#412 Phase 2b): --profile flag, --mcp allowlist flag, MCP filter
+# wiring in build_runtime, JSONL run log CLI glue. Approved: นุด 2026-09-09.
+chela = 4030
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -257,8 +264,10 @@ chela = 3830
 # 30050 -> 30550 (chela#412 Phase 2 actual): orchestrate 367 (est 180), context +80 (store
 # methods), binary +244 (CLI + migration wiring), kernel +12 (new runtime methods),
 # transport +2 (ExitCode variants). Net +500 over Phase 1 baseline.
+# 30700 -> 33000 (chela#412 Phase 2b+3): policy profiles, MCP allowlist, run budget,
+# JSONL log, and Phase 3 --orchestrate. Approved: นุด 2026-09-09.
 [total]
-max = 30700
+max = 33000
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

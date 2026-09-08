@@ -675,6 +675,33 @@ impl PolicyEngine for TierPolicy {
     }
 }
 
+// ---- chela#412 Phase 2b: policy profiles (--profile) ----
+
+/// Predefined TierPolicy presets for common worker roles.
+/// Returns None for unknown profile names.
+pub fn profile_tiers(name: &str) -> Option<HashMap<String, ToolTier>> {
+    let forbidden = |names: &[&str]| -> HashMap<String, ToolTier> {
+        names
+            .iter()
+            .map(|n| (n.to_string(), ToolTier::Forbidden))
+            .collect()
+    };
+    match name {
+        "plan" => {
+            let mut m = forbidden(&["edit_file", "write_file", "bash", "agent_send"]);
+            m.insert("done".into(), ToolTier::AutoAllow);
+            Some(m)
+        }
+        "review" => {
+            let mut m = forbidden(&["edit_file", "write_file"]);
+            m.insert("bash".into(), ToolTier::RequireApproval);
+            Some(m)
+        }
+        "implement" => Some(HashMap::new()),
+        _ => None,
+    }
+}
+
 // ---- chela#286 Step 6: OverridePolicy + thread-local + git-verified config overrides ----
 
 thread_local! {

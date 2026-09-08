@@ -127,6 +127,11 @@ fn main() -> ProcessExitCode {
                 prompt: opts.prompt,
                 result_dir: opts.result_dir,
                 passthrough: opts.passthrough,
+                budget_max_tokens: opts.run_budget,
+                db_path: Some(chela_context::store::SessionStore::default_path()),
+                chela_home: chela_context::store::SessionStore::default_path()
+                    .parent()
+                    .map(|p| p.to_path_buf()),
             };
             ProcessExitCode::from(
                 u8::try_from(chela_orchestrate::supervise::run_supervise(args)).unwrap_or(10),
@@ -201,6 +206,10 @@ struct CommonOptions {
     continue_session: bool,
     sessions: bool,
     persist: bool,
+    /// chela#412 Phase 2b: policy profile preset (plan/review/implement).
+    profile: Option<String>,
+    /// chela#412 Phase 2b: MCP server allowlist (None = all, Some(vec![]) = none).
+    mcp_allowlist: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -222,6 +231,10 @@ struct OneShotOptions {
     result_path: Option<std::path::PathBuf>,
     /// chela#412: one-shot continuation of a prior (migrated) session.
     continue_session_id: Option<String>,
+    /// chela#412 Phase 2b: policy profile preset (plan/review/implement).
+    profile: Option<String>,
+    /// chela#412 Phase 2b: MCP server allowlist (None = all, Some(vec![]) = none).
+    mcp_allowlist: Option<Vec<String>>,
 }
 
 /// chela#412: options for the `--supervise` respawn loop.
@@ -230,6 +243,9 @@ struct SuperviseCliOptions {
     prompt: String,
     result_dir: std::path::PathBuf,
     passthrough: Vec<String>,
+    run_budget: Option<u64>,
+    profile: Option<String>,
+    mcp_allowlist: Option<Vec<String>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -298,6 +314,9 @@ impl Cli {
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
         let mut result_path: Option<std::path::PathBuf> = None;
+        let mut run_budget: Option<u64> = None;
+        let mut profile: Option<String> = None;
+        let mut mcp_allowlist: Option<Vec<String>> = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -422,6 +441,33 @@ impl Cli {
                     });
                     index += 2;
                 }
+                "--run-budget" => {
+                    run_budget = Some(
+                        value("--run-budget")?
+                            .parse::<u64>()
+                            .map_err(|_| "--run-budget must be a positive integer".to_string())?,
+                    );
+                    index += 2;
+                }
+                "--profile" => {
+                    let name = value("--profile")?;
+                    if chela_policy::profile_tiers(&name).is_none() {
+                        return Err(format!(
+                            "unknown --profile {name:?}; supported: plan, review, implement"
+                        ));
+                    }
+                    profile = Some(name);
+                    index += 2;
+                }
+                "--mcp" => {
+                    let raw = value("--mcp")?;
+                    mcp_allowlist = Some(if raw == "none" {
+                        vec![]
+                    } else {
+                        raw.split(',').map(|s| s.trim().to_string()).collect()
+                    });
+                    index += 2;
+                }
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
@@ -466,10 +512,30 @@ impl Cli {
                 passthrough.push("--trusted-path".to_string());
                 passthrough.push(tp.clone());
             }
+            if let Some(ref p) = profile {
+                passthrough.push("--profile".to_string());
+                passthrough.push(p.clone());
+            }
+            if let Some(ref mcp) = mcp_allowlist {
+                passthrough.push("--mcp".to_string());
+                if mcp.is_empty() {
+                    passthrough.push("none".to_string());
+                } else {
+                    passthrough.push(mcp.join(","));
+                }
+            }
+            let run_budget = run_budget.or_else(|| {
+                std::env::var("CHELA_RUN_BUDGET")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            });
             return Ok(Self::Supervise(SuperviseCliOptions {
                 prompt,
                 result_dir,
                 passthrough,
+                run_budget,
+                profile,
+                mcp_allowlist,
             }));
         }
 
@@ -497,6 +563,8 @@ impl Cli {
                 fallback_models,
                 result_path,
                 continue_session_id,
+                profile: profile.clone(),
+                mcp_allowlist: mcp_allowlist.clone(),
             }));
         }
 
@@ -548,6 +616,8 @@ impl Cli {
                 continue_session,
                 sessions,
                 persist: true,
+                profile: profile.clone(),
+                mcp_allowlist: mcp_allowlist.clone(),
             }));
         }
 
@@ -568,6 +638,8 @@ impl Cli {
             fallback_models,
             result_path,
             continue_session_id: None,
+            profile,
+            mcp_allowlist,
         }))
     }
 }
@@ -1279,6 +1351,14 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     let tier_policy =
         chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier());
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
+    if let Some(ref profile_name) = options.profile {
+        if let Some(tiers) = chela_policy::profile_tiers(profile_name) {
+            chain = chain.push(chela_policy::TierPolicy::new(
+                tiers,
+                chela_policy::ToolTier::AutoAllow,
+            ));
+        }
+    }
     if !tier_policy.is_empty() {
         chain = chain.push(tier_policy);
     }
@@ -1536,7 +1616,25 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     }
 
     // MCP server startup
-    let mcp_servers = config.mcp_servers();
+    let all_mcp_servers = config.mcp_servers();
+    let mcp_servers = if let Some(ref allowlist) = options.mcp_allowlist {
+        let filtered: std::collections::HashMap<_, _> = all_mcp_servers
+            .iter()
+            .filter(|(name, _)| allowlist.iter().any(|a| a == name.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for name in allowlist {
+            if !all_mcp_servers.contains_key(name) {
+                eprintln!(
+                    "[chela] WARNING: --mcp names '{name}' but no server with that name is configured"
+                );
+            }
+        }
+        filtered
+    } else {
+        all_mcp_servers.clone()
+    };
+    let mcp_servers = &mcp_servers;
     let mut mcp_server_count: usize = 0;
     let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
         let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
@@ -2155,6 +2253,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         continue_session: false,
         sessions: false,
         persist: validated_result_path.is_some(),
+        profile: options.profile,
+        mcp_allowlist: options.mcp_allowlist,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -4251,6 +4351,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4281,6 +4383,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4312,6 +4416,8 @@ truncated-stream gap"
                 fallback_models: vec!["claude-opus-4-6".to_string()],
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4343,6 +4449,8 @@ truncated-stream gap"
                 fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4454,6 +4562,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
 
@@ -4472,6 +4582,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4741,6 +4853,8 @@ truncated-stream gap"
                 continue_session: false,
                 sessions: false,
                 persist: true,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4763,6 +4877,8 @@ truncated-stream gap"
                 continue_session: false,
                 sessions: false,
                 persist: true,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4798,6 +4914,8 @@ truncated-stream gap"
                 continue_session: false,
                 sessions: false,
                 persist: true,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4925,6 +5043,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4950,6 +5070,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -4973,6 +5095,8 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
@@ -5021,6 +5145,8 @@ truncated-stream gap"
                 continue_session: false,
                 sessions: false,
                 persist: true,
+                profile: None,
+                mcp_allowlist: None,
             })
         );
     }
