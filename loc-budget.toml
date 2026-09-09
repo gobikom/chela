@@ -101,7 +101,8 @@ chela-providers = 6720
 # 3760 -> 3850 (chela#412 Phase 2): store.rs +80 (mark_migrated, create_continued_session,
 # load_for_continue, ContinueContext struct, ensure_column calls).
 # 3880 -> 3940 (chela#412 Phase 2b): runs table + CRUD functions + ensure_schema wrapper (+48 prod LOC).
-chela-context = 3940
+# 3940 -> 4010 (chela#421): ParentDirGuard struct + open/verify methods (+65 prod LOC).
+chela-context = 4010
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),

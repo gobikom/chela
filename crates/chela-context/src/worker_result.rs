@@ -6,6 +6,71 @@ use std::path::Path;
 
 pub const WORKER_RESULT_SCHEMA: u32 = 1;
 
+/// Pins the parent directory's inode at validation time so a TOCTOU swap
+/// between `validate_result_path` (startup) and `write_atomic` (end of run)
+/// is detected. The fd keeps the original directory reachable even if the
+/// path is unlinked; `verify` compares dev+ino of the fd against the
+/// current path to detect replacement. (chela#421 item 1)
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ParentDirGuard {
+    #[allow(dead_code)] // held for Drop: keeps the fd alive so the pinned inode stays reachable
+    dir: std::fs::File,
+    expected_dev: u64,
+    expected_ino: u64,
+    parent_path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ParentDirGuard {
+    pub fn open(parent: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        let m = dir.metadata()?;
+        Ok(Self {
+            dir,
+            expected_dev: m.dev(),
+            expected_ino: m.ino(),
+            parent_path: parent.to_path_buf(),
+        })
+    }
+
+    /// Returns Ok(()) if the parent path still resolves to the same inode
+    /// that was pinned at validation time. Returns Err if the directory was
+    /// replaced, moved, or is no longer stat-able.
+    pub fn verify(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let current = std::fs::metadata(&self.parent_path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "--result parent {} gone since validation: {e}",
+                    self.parent_path.display()
+                ),
+            )
+        })?;
+        if current.dev() != self.expected_dev || current.ino() != self.expected_ino {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "--result parent {} was replaced since validation \
+                     (expected dev:ino {}:{}, found {}:{})",
+                    self.parent_path.display(),
+                    self.expected_dev,
+                    self.expected_ino,
+                    current.dev(),
+                    current.ino()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub const SUMMARY_MAX: usize = 500;
 pub const DECISIONS_MAX: usize = 5;
 pub const PENDING_MAX: usize = 10;
@@ -591,5 +656,55 @@ mod tests {
             "truncated flag should be set when pending overflow"
         );
         assert_eq!(capped.pending.len(), PENDING_MAX);
+    }
+
+    #[cfg(unix)]
+    fn unique_test_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("chela-guard-test-{label}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_guard_verify_succeeds_on_untouched_dir() {
+        let dir = unique_test_dir("ok");
+        let guard = ParentDirGuard::open(&dir).unwrap();
+        assert!(guard.verify().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_guard_verify_detects_replacement() {
+        let root = unique_test_dir("swap");
+        let parent = root.join("result-parent");
+        std::fs::create_dir(&parent).unwrap();
+        let guard = ParentDirGuard::open(&parent).unwrap();
+        let stash = root.join("stash");
+        std::fs::rename(&parent, &stash).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        let err = guard.verify().unwrap_err();
+        assert!(
+            err.to_string().contains("replaced since validation"),
+            "expected replacement detection, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_guard_verify_detects_deletion() {
+        let root = unique_test_dir("del");
+        let parent = root.join("result-parent");
+        std::fs::create_dir(&parent).unwrap();
+        let guard = ParentDirGuard::open(&parent).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        assert!(guard.verify().is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

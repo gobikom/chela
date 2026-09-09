@@ -2154,10 +2154,17 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     })
 }
 
+#[derive(Debug)]
+struct ValidatedResult {
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    parent_guard: Option<chela_context::ParentDirGuard>,
+}
+
 fn validate_result_path(
     raw: &std::path::Path,
     chela_home: Option<&std::path::Path>,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<ValidatedResult, String> {
     let parent = raw
         .parent()
         .ok_or_else(|| "--result: path has no parent directory".to_string())?;
@@ -2189,7 +2196,28 @@ fn validate_result_path(
         std::fs::remove_file(&resolved)
             .map_err(|e| format!("--result: cannot remove stale result: {e}"))?;
     }
-    Ok(resolved)
+    // chela#421: pin the parent inode so a swap between now and write_atomic
+    // is detected. Suspicious errors (ELOOP, ENOTDIR) are hard failures —
+    // they indicate the path was replaced between canonicalize and open.
+    #[cfg(unix)]
+    let parent_guard = match chela_context::ParentDirGuard::open(&cp) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            let raw = e.raw_os_error().unwrap_or(0);
+            if raw == libc::ELOOP || raw == libc::ENOTDIR {
+                return Err(format!(
+                    "--result: parent directory changed between validation and pin: {e}"
+                ));
+            }
+            eprintln!("[chela] WARNING: could not pin parent dir for TOCTOU guard: {e}");
+            None
+        }
+    };
+    Ok(ValidatedResult {
+        path: resolved,
+        #[cfg(unix)]
+        parent_guard,
+    })
 }
 
 fn current_cwd_string() -> String {
@@ -2209,12 +2237,20 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
 
 fn write_result_or_fail(
     result: &chela_context::WorkerResult,
-    path: &std::path::Path,
+    validated: &ValidatedResult,
 ) -> Option<ExitCode> {
-    if let Err(e) = result.write_atomic(path) {
+    // chela#421: verify the parent dir hasn't been swapped since validation.
+    #[cfg(unix)]
+    if let Some(ref guard) = validated.parent_guard {
+        if let Err(e) = guard.verify() {
+            eprintln!("[chela] ERROR: {e}");
+            return Some(ExitCode::Internal);
+        }
+    }
+    if let Err(e) = result.write_atomic(&validated.path) {
         eprintln!(
             "[chela] ERROR: could not write --result {}: {e}",
-            path.display()
+            validated.path.display()
         );
         return Some(ExitCode::Internal);
     }
