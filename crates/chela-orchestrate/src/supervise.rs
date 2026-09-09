@@ -41,6 +41,8 @@ pub fn run_supervise(args: SuperviseArgs) -> i32 {
     let mut chain_link: u32 = 0;
     let mut continue_session_id: Option<String> = None;
     let mut total_cost_tokens: u64 = 0;
+    let mut kill_recoveries: u32 = 0;
+    const MAX_KILL_RECOVERIES: u32 = 3;
 
     let run_id = format!(
         "run-{}",
@@ -147,6 +149,7 @@ pub fn run_supervise(args: SuperviseArgs) -> i32 {
             }
         };
 
+        let is_signal_death = status.code().is_none();
         let exit_code = match status.code() {
             Some(c) => c,
             None => {
@@ -192,6 +195,121 @@ pub fn run_supervise(args: SuperviseArgs) -> i32 {
         // Update run cost in DB.
         if let Some(ref db) = db {
             let _ = chela_context::store::add_run_cost(db, &run_id, cost_tokens.unwrap_or(0));
+        }
+
+        // Kill-9 recovery: if worker was killed by signal, attempt to resume
+        // from the latest SQLite session instead of aborting.
+        if is_signal_death && exit_code >= 128 {
+            let signal = exit_code - 128;
+            if kill_recoveries >= MAX_KILL_RECOVERIES {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela-supervise] worker killed by signal {signal}, max recoveries ({MAX_KILL_RECOVERIES}) exceeded — aborting"
+                );
+                if let Some(ref mut log) = run_log {
+                    let _ = log.event(&RunEvent::WorkerKilled {
+                        link: chain_link,
+                        signal,
+                        recovery: "abort_max_retries",
+                        session_id: None,
+                    });
+                }
+                finalize_run(
+                    &db,
+                    &mut run_log,
+                    &run_id,
+                    chain_link + 1,
+                    total_cost_tokens,
+                    exit_code,
+                    "killed",
+                );
+                return exit_code;
+            }
+
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela-supervise] worker killed by signal {signal}, attempting recovery ({}/{})",
+                kill_recoveries + 1,
+                MAX_KILL_RECOVERIES
+            );
+
+            // Try result file first (worker may have flushed before death).
+            let recovered_session = read_session_id_from_result(&result_path).or_else(|| {
+                let cwd = std::env::current_dir().ok()?.to_string_lossy().to_string();
+                db.as_ref().and_then(|db| {
+                    chela_context::store::latest_active_session(db, &cwd)
+                        .ok()
+                        .flatten()
+                })
+            });
+
+            if let Some(session_id) = recovered_session {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela-supervise] recovered session {session_id} — spawning --continue"
+                );
+                if let Some(ref mut log) = run_log {
+                    let _ = log.event(&RunEvent::WorkerKilled {
+                        link: chain_link,
+                        signal,
+                        recovery: "resume_session",
+                        session_id: Some(session_id.clone()),
+                    });
+                }
+                // Budget check before recovery (same fail-closed policy as migration path).
+                let budget_blocked = db.as_ref().map_or(false, |db| {
+                    match chela_context::store::run_budget_remaining(db, &run_id) {
+                        Ok(Some(0)) => true,
+                        Ok(_) => false,
+                        Err(e) => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[chela-supervise] ERROR: budget check failed during kill-recovery, aborting (fail-closed): {e}"
+                            );
+                            true
+                        }
+                    }
+                });
+                if budget_blocked {
+                    finalize_run(
+                        &db,
+                        &mut run_log,
+                        &run_id,
+                        chain_link + 1,
+                        total_cost_tokens,
+                        EXIT_BUDGET,
+                        "budget_exhausted",
+                    );
+                    return EXIT_BUDGET;
+                }
+                continue_session_id = Some(session_id);
+                kill_recoveries += 1;
+                chain_link += 1;
+                continue;
+            }
+
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela-supervise] no recoverable session found — aborting"
+            );
+            if let Some(ref mut log) = run_log {
+                let _ = log.event(&RunEvent::WorkerKilled {
+                    link: chain_link,
+                    signal,
+                    recovery: "abort_no_session",
+                    session_id: None,
+                });
+            }
+            finalize_run(
+                &db,
+                &mut run_log,
+                &run_id,
+                chain_link + 1,
+                total_cost_tokens,
+                exit_code,
+                "killed",
+            );
+            return exit_code;
         }
 
         if exit_code != EXIT_MIGRATED {

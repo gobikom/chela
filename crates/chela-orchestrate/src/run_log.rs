@@ -21,6 +21,13 @@ pub enum RunEvent {
         cost_tokens: Option<u64>,
         result_present: bool,
     },
+    #[serde(rename = "worker_killed")]
+    WorkerKilled {
+        link: u32,
+        signal: i32,
+        recovery: &'static str,
+        session_id: Option<String>,
+    },
     #[serde(rename = "run_end")]
     RunEnd {
         total_links: u32,

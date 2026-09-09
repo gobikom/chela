@@ -540,6 +540,23 @@ pub fn end_run(db: &rusqlite::Connection, run_id: &str, status: &str) -> Result<
     Ok(())
 }
 
+/// Find the most recent non-completed, non-owned session for a given cwd.
+/// Used by the supervise loop to recover after kill-9 (no result file available).
+/// Includes a heartbeat staleness guard (same as `resume_latest`) to avoid
+/// grabbing a session that another live chela process is actively using.
+pub fn latest_active_session(db: &rusqlite::Connection, cwd: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    db.query_row(
+        "SELECT id FROM sessions WHERE cwd = ?1 AND status IN ('active', 'migrated') \
+         AND (heartbeat_at IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds')) \
+         ORDER BY updated_at DESC LIMIT 1",
+        params![cwd],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 /// Context loaded from a prior session for `--continue`.
 #[derive(Debug, Clone)]
 pub struct ContinueContext {
