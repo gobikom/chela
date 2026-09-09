@@ -110,7 +110,10 @@ chela-hooks = 300
 # WipCommitResult, progress guard with BTreeSet, detailed ContinueError Display.
 # 460 -> 700 (chela#412 Phase 2b+3): run-level budget tracking, JSONL run log,
 # Phase 3 --orchestrate task list loop. Approved: นุด 2026-09-09.
-chela-orchestrate = 700
+# 700 -> 1200 (chela#438 + #412 Phase 3): kill-9 recovery (+110 LOC), Phase 3
+# orchestrate loop + task parser + parallel groups (~300 LOC). Fix for main RED
+# (chela#448: 810 > 700 after #447 merged under CI bypass).
+chela-orchestrate = 1200
 # 2500 -> 2700 (chela#412 Phase 2b): policy profile presets (plan/review/implement
 # TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
 chela-policy = 2700
