@@ -119,6 +119,27 @@ fn main() -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
+        Ok(Cli::Orchestrate(opts)) => {
+            let chela_bin = std::env::var_os("CHELA_BIN")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("chela"))
+                });
+            let args = chela_orchestrate::orchestrate::OrchestrateArgs {
+                chela_bin,
+                tasks_path: opts.tasks_path,
+                result_dir: opts.result_dir,
+                passthrough: opts.passthrough,
+                max_parallel: opts.max_parallel,
+                db_path: Some(chela_context::store::SessionStore::default_path()),
+                chela_home: chela_context::store::SessionStore::default_path()
+                    .parent()
+                    .map(|p| p.to_path_buf()),
+            };
+            ProcessExitCode::from(
+                u8::try_from(chela_orchestrate::orchestrate::run_orchestrate(args)).unwrap_or(10),
+            )
+        }
         Ok(Cli::Supervise(opts)) => {
             let chela_bin =
                 std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("chela"));
@@ -258,6 +279,16 @@ enum Cli {
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
     Supervise(SuperviseCliOptions),
+    Orchestrate(OrchestrateCliOptions),
+}
+
+/// chela#412 Phase 3: options for `--orchestrate --tasks`.
+#[derive(Debug, PartialEq)]
+struct OrchestrateCliOptions {
+    tasks_path: std::path::PathBuf,
+    result_dir: std::path::PathBuf,
+    passthrough: Vec<String>,
+    max_parallel: usize,
 }
 
 impl Cli {
@@ -310,6 +341,9 @@ impl Cli {
         let mut continue_session = false;
         let mut continue_session_id: Option<String> = None;
         let mut supervise = false;
+        let mut orchestrate = false;
+        let mut tasks_path: Option<std::path::PathBuf> = None;
+        let mut max_parallel: usize = 3;
         let mut verbose = false;
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
@@ -366,6 +400,23 @@ impl Cli {
                 "--supervise" => {
                     supervise = true;
                     index += 1;
+                }
+                "--orchestrate" => {
+                    orchestrate = true;
+                    index += 1;
+                }
+                "--tasks" => {
+                    tasks_path = Some(std::path::PathBuf::from(value("--tasks")?));
+                    index += 2;
+                }
+                "--max-parallel" => {
+                    max_parallel = value("--max-parallel")?
+                        .parse::<usize>()
+                        .map_err(|_| "--max-parallel must be a positive integer".to_string())?;
+                    if max_parallel == 0 {
+                        return Err("--max-parallel must be at least 1".to_string());
+                    }
+                    index += 2;
                 }
                 "--model" => {
                     model = Some(value("--model")?);
@@ -453,7 +504,7 @@ impl Cli {
                     let name = value("--profile")?;
                     if chela_policy::profile_tiers(&name).is_none() {
                         return Err(format!(
-                            "unknown --profile {name:?}; supported: plan, review, implement"
+                            "unknown --profile {name:?}; supported: plan, review, implement, orchestrate"
                         ));
                     }
                     profile = Some(name);
@@ -479,6 +530,67 @@ impl Cli {
             || std::env::var("CHELA_VERBOSE")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+        // chela#412 Phase 3: --orchestrate requires --tasks.
+        if orchestrate {
+            let tasks =
+                tasks_path.ok_or_else(|| "--orchestrate requires --tasks <file>".to_string())?;
+            if !tasks.exists() {
+                return Err(format!("--tasks file does not exist: {}", tasks.display()));
+            }
+            let result_dir = result_path.unwrap_or_else(|| {
+                let home = chela_context::store::SessionStore::default_path()
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let run_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis().to_string())
+                    .unwrap_or_else(|_| "0".into());
+                home.join("orchestrate").join(format!("orch-{run_ts}"))
+            });
+            let mut passthrough = Vec::new();
+            if let Some(ref m) = model {
+                passthrough.push("--model".to_string());
+                passthrough.push(m.clone());
+            }
+            if let Some(ref c) = cwd {
+                passthrough.push("--cwd".to_string());
+                passthrough.push(c.clone());
+            }
+            if let Some(ref p) = policy {
+                passthrough.push("--policy".to_string());
+                passthrough.push(match p {
+                    PolicyChoice::AllowAll => "allow-all".to_string(),
+                    PolicyChoice::Headless => "headless".to_string(),
+                });
+            }
+            if verbose {
+                passthrough.push("--verbose".to_string());
+            }
+            for tp in &trusted_paths {
+                passthrough.push("--trusted-path".to_string());
+                passthrough.push(tp.clone());
+            }
+            if let Some(ref p) = profile {
+                passthrough.push("--profile".to_string());
+                passthrough.push(p.clone());
+            }
+            if let Some(ref mcp) = mcp_allowlist {
+                passthrough.push("--mcp".to_string());
+                if mcp.is_empty() {
+                    passthrough.push("none".to_string());
+                } else {
+                    passthrough.push(mcp.join(","));
+                }
+            }
+            return Ok(Self::Orchestrate(OrchestrateCliOptions {
+                tasks_path: tasks,
+                result_dir,
+                passthrough,
+                max_parallel,
+            }));
+        }
 
         // chela#412: --supervise requires -p and --result.
         if supervise {
@@ -1355,7 +1467,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         if let Some(tiers) = chela_policy::profile_tiers(profile_name) {
             chain = chain.push(chela_policy::TierPolicy::new(
                 tiers,
-                chela_policy::ToolTier::AutoAllow,
+                chela_policy::profile_default_tier(profile_name),
             ));
         }
     }

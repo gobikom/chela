@@ -102,7 +102,8 @@ chela-providers = 6720
 # load_for_continue, ContinueContext struct, ensure_column calls).
 # 3880 -> 3940 (chela#412 Phase 2b): runs table + CRUD functions + ensure_schema wrapper (+48 prod LOC).
 # 3940 -> 4010 (chela#421): ParentDirGuard struct + open/verify methods (+65 prod LOC).
-chela-context = 4010
+# 4010 -> 4060 (chela#412 Phase 3): orchestrate_tasks table + untrusted data validation.
+chela-context = 4060
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -113,7 +114,9 @@ chela-hooks = 300
 # 700 -> 1200 (chela#438 + #412 Phase 3): kill-9 recovery (+110 LOC), Phase 3
 # orchestrate loop + task parser + parallel groups (~300 LOC). Fix for main RED
 # (chela#448: 810 > 700 after #447 merged under CI bypass).
-chela-orchestrate = 1200
+# 1200 -> 1500 -> 1520 (chela#412 Phase 3 + review fix round): orchestrate.rs
+# grew +6 from case-preserving strip_breakout + labeled-break finalization.
+chela-orchestrate = 1520
 # 2500 -> 2700 (chela#412 Phase 2b): policy profile presets (plan/review/implement
 # TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
 chela-policy = 2700
@@ -207,7 +210,8 @@ chela-rpc = 1500
 # mark_migrated, status override). +244 LOC.
 # 3830 -> 4030 (chela#412 Phase 2b): --profile flag, --mcp allowlist flag, MCP filter
 # wiring in build_runtime, JSONL run log CLI glue. Approved: นุด 2026-09-09.
-chela = 4030
+# 4030 -> 4100 (chela#412 Phase 3): --orchestrate CLI + OrchestrateArgs wiring.
+chela = 4100
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

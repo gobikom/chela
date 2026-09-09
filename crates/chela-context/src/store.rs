@@ -557,6 +557,32 @@ pub fn latest_active_session(db: &rusqlite::Connection, cwd: &str) -> Result<Opt
     .map_err(Into::into)
 }
 
+// ---- chela#412 Phase 3: orchestrate task completion ----
+
+pub fn is_task_completed(db: &rusqlite::Connection, dedupe_id: &str) -> Result<bool> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestrate_tasks WHERE dedupe_id = ?1 AND exit_code = 0)",
+        params![dedupe_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+pub fn mark_task_completed(
+    db: &rusqlite::Connection,
+    dedupe_id: &str,
+    worker_task_id: &str,
+    run_id: &str,
+    exit_code: i32,
+    result_path: Option<&str>,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO orchestrate_tasks (dedupe_id, worker_task_id, run_id, exit_code, result_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![dedupe_id, worker_task_id, run_id, exit_code, result_path],
+    )?;
+    Ok(())
+}
+
 /// Context loaded from a prior session for `--continue`.
 #[derive(Debug, Clone)]
 pub struct ContinueContext {
@@ -687,6 +713,19 @@ CREATE TABLE IF NOT EXISTS runs (
     budget_spent_tokens INTEGER DEFAULT 0,
     chain_links INTEGER DEFAULT 0,
     status TEXT DEFAULT 'active'
+);
+    "#,
+    )?;
+    // chela#412 Phase 3: orchestrate task completion tracking
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS orchestrate_tasks (
+    dedupe_id TEXT PRIMARY KEY,
+    worker_task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    completed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    exit_code INTEGER NOT NULL,
+    result_path TEXT
 );
     "#,
     )?;

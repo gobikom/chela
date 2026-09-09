@@ -257,7 +257,7 @@ pub fn run_supervise(args: SuperviseArgs) -> i32 {
                     });
                 }
                 // Budget check before recovery (same fail-closed policy as migration path).
-                let budget_blocked = db.as_ref().map_or(false, |db| {
+                let budget_blocked = db.as_ref().is_some_and(|db| {
                     match chela_context::store::run_budget_remaining(db, &run_id) {
                         Ok(Some(0)) => true,
                         Ok(_) => false,

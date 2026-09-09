@@ -677,6 +677,16 @@ impl PolicyEngine for TierPolicy {
 
 // ---- chela#412 Phase 2b: policy profiles (--profile) ----
 
+/// The default tier for unlisted tools in a profile.
+/// Profiles like `orchestrate` are allowlist-based (default Forbidden);
+/// others are denylist-based (default AutoAllow).
+pub fn profile_default_tier(name: &str) -> ToolTier {
+    match name {
+        "orchestrate" => ToolTier::Forbidden,
+        _ => ToolTier::AutoAllow,
+    }
+}
+
 /// Predefined TierPolicy presets for common worker roles.
 /// Returns None for unknown profile names.
 pub fn profile_tiers(name: &str) -> Option<HashMap<String, ToolTier>> {
@@ -698,6 +708,25 @@ pub fn profile_tiers(name: &str) -> Option<HashMap<String, ToolTier>> {
             Some(m)
         }
         "implement" => Some(HashMap::new()),
+        "orchestrate" => {
+            let mut m = forbidden(&[
+                "read_file",
+                "write_file",
+                "edit_file",
+                "grep_search",
+                "glob_search",
+                "bash",
+                "http_fetch",
+                "agent_send",
+                "skill",
+                "ping_reply",
+            ]);
+            m.insert("done".into(), ToolTier::AutoAllow);
+            m.insert("set_task_goal".into(), ToolTier::AutoAllow);
+            m.insert("update_task_ac".into(), ToolTier::AutoAllow);
+            m.insert("task_phase".into(), ToolTier::AutoAllow);
+            Some(m)
+        }
         _ => None,
     }
 }
