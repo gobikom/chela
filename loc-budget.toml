@@ -21,7 +21,9 @@
 # 6200 -> 6260 (chela#412 P1): done_summary() method, session_store_id(),
 # save_current_task_result_json(), session_store_degraded() + test-hooks feature.
 # Approved bump: นุด 2026-09-04, caps frozen in approved plan.
-chela-kernel = 6260
+# 6260 -> 6300 (chela#440): content store — ContentStore open + pass to tools (+40).
+# Approved: นุด 2026-09-09.
+chela-kernel = 6300
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -68,7 +70,10 @@ chela-kernel = 6260
 # writable through the file tools (create, update, edit, mkdir paths; checked as spelled
 # and after symlink resolution) (~40 prod LOC incl. the rationale). Approved bump:
 # นุด 2026-09-05.
-chela-tools = 6440
+# 6440 -> 6890 (chela#440): content store tools — content_store/peek/load specs,
+# dispatch arms, input structs, run functions, agent_send ref field (+450).
+# Approved: นุด 2026-09-09.
+chela-tools = 6890
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -117,7 +122,13 @@ chela-hooks = 300
 # 1200 -> 1500 -> 1520 (chela#412 Phase 3 + review fix round): orchestrate.rs
 # grew +6 from case-preserving strip_breakout + labeled-break finalization.
 # 1520 -> 1560 (chela#453 + Phase 4): run_with_timeout, passthrough_without.
-chela-orchestrate = 1560
+# 1560 -> 1690 (chela#440): content store — orchestrate ref integration (+130).
+# Approved: นุด 2026-09-09.
+chela-orchestrate = 1690
+# NEW (chela#440): content-addressable blob store with SQLite metadata.
+# SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
+# Approved: นุด 2026-09-09.
+chela-store = 700
 # 2500 -> 2700 (chela#412 Phase 2b): policy profile presets (plan/review/implement
 # TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
 chela-policy = 2700
@@ -213,7 +224,10 @@ chela-rpc = 1500
 # wiring in build_runtime, JSONL run log CLI glue. Approved: นุด 2026-09-09.
 # 4030 -> 4100 (chela#412 Phase 3): --orchestrate CLI + OrchestrateArgs wiring.
 # 4100 -> 4160 (chela#412 Phase 4): --recall CLI + build_runtime memory override.
-chela = 4160
+# 4160 -> 4360 (chela#440): content store — `chela store` CLI subcommand (+200).
+# 4360 -> 4380 (chela#440 review fix): run_store() + arg parsing slightly over estimate (+20).
+# Approved: นุด 2026-09-09.
+chela = 4380
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -276,8 +290,10 @@ chela = 4160
 # transport +2 (ExitCode variants). Net +500 over Phase 1 baseline.
 # 30700 -> 33000 (chela#412 Phase 2b+3): policy profiles, MCP allowlist, run budget,
 # JSONL log, and Phase 3 --orchestrate. Approved: นุด 2026-09-09.
+# 33000 -> 34600 (chela#440): content store — +1,600 ceiling (700 new crate +
+# 450 tools + 200 CLI + 130 orchestrate + 40 kernel + headroom). Approved: นุด 2026-09-09.
 [total]
-max = 33000
+max = 34600
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -312,6 +328,9 @@ chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 chela-orchestrate = 233
+# NEW (chela#440): content store tests — put/peek/load/gc lifecycle, blob dedup,
+# concurrent writes, degraded mode, ref_id uniqueness, GC 2-step, SHA verify.
+chela-store = 414
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
@@ -421,7 +440,8 @@ chela-rpc = 614
 # no-delegation no credit (4 tests + bridge_for/trusted-root fixtures).
 # 4940 -> 4993 (chela#418): write/edit refuse .git/** and .gitattributes (9 spellings +
 # look-alikes stay writable).
-chela-tools = 4993 # chela#286 Step 6: bridge override drain test (+29))
+# 4993 -> 4997 (chela#440): content_store/peek/load tool dispatch tests.
+chela-tools = 4997
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

@@ -698,7 +698,13 @@ pub fn profile_tiers(name: &str) -> Option<HashMap<String, ToolTier>> {
     };
     match name {
         "plan" => {
-            let mut m = forbidden(&["edit_file", "write_file", "bash", "agent_send"]);
+            let mut m = forbidden(&[
+                "edit_file",
+                "write_file",
+                "bash",
+                "agent_send",
+                "content_store",
+            ]);
             m.insert("done".into(), ToolTier::AutoAllow);
             Some(m)
         }

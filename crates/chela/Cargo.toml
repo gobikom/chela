@@ -15,6 +15,7 @@ chela-orchestrate = { workspace = true }
 chela-policy = { workspace = true }
 chela-providers = { workspace = true }
 chela-rpc = { workspace = true }
+chela-store = { workspace = true }
 chela-tools = { workspace = true }
 chela-transport = { workspace = true }
 tokio = { workspace = true }

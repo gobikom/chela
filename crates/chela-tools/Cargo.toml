@@ -10,6 +10,7 @@ chela-kernel = { workspace = true }
 chela-policy = { workspace = true }
 chela-providers = { workspace = true }
 chela-rpc = { workspace = true }
+chela-store = { workspace = true }
 futures-util = "0.3"
 glob = { workspace = true }
 libc = { workspace = true }

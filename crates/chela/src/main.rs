@@ -117,6 +117,7 @@ fn main() -> ProcessExitCode {
             Err(code) => exit(code),
         },
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
+        Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
         Ok(Cli::Orchestrate(opts)) => {
@@ -281,10 +282,36 @@ enum Cli {
     Login,
     LoginCodex,
     Logs(logs::LogsOptions),
+    Store(StoreSubcommand),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
     Supervise(SuperviseCliOptions),
     Orchestrate(OrchestrateCliOptions),
+}
+
+#[derive(Debug, PartialEq)]
+enum StoreSubcommand {
+    Put {
+        file: String,
+        summary: Option<String>,
+        ttl_hours: Option<u32>,
+    },
+    Peek {
+        ref_id: String,
+    },
+    Get {
+        ref_id: String,
+        offset: Option<u64>,
+        max_bytes: Option<u64>,
+    },
+    List {
+        agent: Option<String>,
+        since_hours: Option<u32>,
+    },
+    Gc,
+    Delete {
+        ref_id: String,
+    },
 }
 
 /// chela#412 Phase 3: options for `--orchestrate --tasks`.
@@ -333,6 +360,10 @@ impl Cli {
         if args[0] == "logs" {
             let options = logs::LogsOptions::parse(&args[1..])?;
             return Ok(Self::Logs(options));
+        }
+        if args[0] == "store" {
+            let cmd = Self::parse_store(&args[1..])?;
+            return Ok(Self::Store(cmd));
         }
 
         let mut prompt = None;
@@ -779,6 +810,214 @@ impl Cli {
             mcp_allowlist,
             recall_server,
         }))
+    }
+
+    fn parse_store(args: &[String]) -> Result<StoreSubcommand, String> {
+        if args.is_empty() {
+            return Err("store: subcommand required (put, peek, get, list, gc, delete)".into());
+        }
+        match args[0].as_str() {
+            "put" => {
+                let file = args.get(1).ok_or("store put: <file> required")?.clone();
+                let mut summary = None;
+                let mut ttl_hours = None;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--summary" => {
+                            summary = args.get(i + 1).cloned();
+                            i += 2;
+                        }
+                        "--ttl-hours" => {
+                            ttl_hours = args.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
+                        _ => return Err(format!("store put: unknown flag {}", args[i])),
+                    }
+                }
+                Ok(StoreSubcommand::Put {
+                    file,
+                    summary,
+                    ttl_hours,
+                })
+            }
+            "peek" => {
+                let ref_id = args.get(1).ok_or("store peek: <ref> required")?.clone();
+                Ok(StoreSubcommand::Peek { ref_id })
+            }
+            "get" => {
+                let ref_id = args.get(1).ok_or("store get: <ref> required")?.clone();
+                let mut offset = None;
+                let mut max_bytes = None;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--offset" => {
+                            offset = args.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
+                        "--max-bytes" => {
+                            max_bytes = args.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
+                        _ => return Err(format!("store get: unknown flag {}", args[i])),
+                    }
+                }
+                Ok(StoreSubcommand::Get {
+                    ref_id,
+                    offset,
+                    max_bytes,
+                })
+            }
+            "list" => {
+                let mut agent = None;
+                let mut since_hours = None;
+                let mut i = 1;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--by" => {
+                            agent = args.get(i + 1).cloned();
+                            i += 2;
+                        }
+                        "--since" => {
+                            since_hours = args.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
+                        _ => return Err(format!("store list: unknown flag {}", args[i])),
+                    }
+                }
+                Ok(StoreSubcommand::List { agent, since_hours })
+            }
+            "gc" => Ok(StoreSubcommand::Gc),
+            "delete" => {
+                let ref_id = args.get(1).ok_or("store delete: <ref> required")?.clone();
+                Ok(StoreSubcommand::Delete { ref_id })
+            }
+            other => Err(format!("store: unknown subcommand {other}")),
+        }
+    }
+}
+
+fn run_store(cmd: StoreSubcommand) -> ExitCode {
+    let store_dir = chela_context::store::SessionStore::default_path();
+    let data_dir = store_dir.parent().unwrap_or(std::path::Path::new("."));
+    let mut store = chela_store::ContentStore::open(data_dir);
+    if store.is_degraded() {
+        eprintln!("chela store: store is degraded — cannot proceed");
+        return ExitCode::Internal;
+    }
+    match cmd {
+        StoreSubcommand::Put {
+            file,
+            summary,
+            ttl_hours,
+        } => {
+            let opts = chela_store::PutOpts {
+                summary,
+                ttl_hours,
+                ..Default::default()
+            };
+            match store.put_file(std::path::Path::new(&file), &opts) {
+                Ok(manifest) => {
+                    println!("{manifest}");
+                    ExitCode::Clean
+                }
+                Err(e) => {
+                    eprintln!("chela store put: {e}");
+                    ExitCode::Internal
+                }
+            }
+        }
+        StoreSubcommand::Peek { ref_id } => match store.peek(&ref_id) {
+            Ok(manifest) => {
+                println!("{manifest}");
+                ExitCode::Clean
+            }
+            Err(e) => {
+                eprintln!("chela store peek: {e}");
+                ExitCode::Internal
+            }
+        },
+        StoreSubcommand::Get {
+            ref_id,
+            offset,
+            max_bytes,
+        } => {
+            let range = match (offset, max_bytes) {
+                (Some(o), Some(m)) => Some(chela_store::LoadRange {
+                    offset: o,
+                    max_bytes: m,
+                }),
+                (Some(o), None) => Some(chela_store::LoadRange {
+                    offset: o,
+                    max_bytes: 262_144,
+                }),
+                (None, Some(m)) => Some(chela_store::LoadRange {
+                    offset: 0,
+                    max_bytes: m,
+                }),
+                (None, None) => None,
+            };
+            match store.load(&ref_id, range.as_ref()) {
+                Ok(data) => {
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(&data);
+                    ExitCode::Clean
+                }
+                Err(e) => {
+                    eprintln!("chela store get: {e}");
+                    ExitCode::Internal
+                }
+            }
+        }
+        StoreSubcommand::List { agent, since_hours } => {
+            let filter = chela_store::ListFilter {
+                agent_id: agent,
+                since_hours,
+                ..Default::default()
+            };
+            match store.list(&filter) {
+                Ok(manifests) => {
+                    for m in &manifests {
+                        println!("{m}\n");
+                    }
+                    if manifests.is_empty() {
+                        println!("(no refs)");
+                    }
+                    ExitCode::Clean
+                }
+                Err(e) => {
+                    eprintln!("chela store list: {e}");
+                    ExitCode::Internal
+                }
+            }
+        }
+        StoreSubcommand::Gc => {
+            store.last_gc_force();
+            match store.gc() {
+                Ok(stats) => {
+                    println!(
+                        "GC: {} refs expired, {} blobs removed, {} bytes freed",
+                        stats.refs_expired, stats.blobs_removed, stats.bytes_freed
+                    );
+                    ExitCode::Clean
+                }
+                Err(e) => {
+                    eprintln!("chela store gc: {e}");
+                    ExitCode::Internal
+                }
+            }
+        }
+        StoreSubcommand::Delete { ref_id } => match store.delete_ref(&ref_id) {
+            Ok(()) => {
+                println!("deleted ref {ref_id}");
+                ExitCode::Clean
+            }
+            Err(e) => {
+                eprintln!("chela store delete: {e}");
+                ExitCode::Internal
+            }
+        },
     }
 }
 
@@ -1841,6 +2080,14 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     let model_for_pricing = model.clone();
     let provider_kind = chela_providers::ProviderKind::detect(&model);
 
+    // chela#440: content store for reference-based IPC.
+    let content_store = {
+        let data_dir = store_path.parent().unwrap_or(std::path::Path::new("."));
+        std::sync::Arc::new(std::sync::Mutex::new(chela_store::ContentStore::open(
+            data_dir,
+        )))
+    };
+
     // Build the bridge for agent/ + MCP: the bridge owns the executor + policy
     // so it can dispatch tool calls from the subprocess. The ConversationRuntime
     // gets a plain executor (unused in agent/ mode).
@@ -1853,6 +2100,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
                 .with_confinement(confinement.clone())
+                .with_content_store(content_store.clone())
                 .with_mcp_registry(registry, handle);
             let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
@@ -1889,7 +2137,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 ChelaToolExecutor::new()
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
-                    .with_confinement(confinement.clone()),
+                    .with_confinement(confinement.clone())
+                    .with_content_store(content_store.clone()),
             )
         }
         Some((registry, rt)) => {
@@ -1901,6 +2150,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
                     .with_confinement(confinement.clone())
+                    .with_content_store(content_store.clone())
                     .with_mcp_registry(registry, handle),
             )
         }
@@ -1909,7 +2159,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
-                .with_confinement(confinement.clone()),
+                .with_confinement(confinement.clone())
+                .with_content_store(content_store.clone()),
         ),
     };
     // Capture summaries + file paths before the registry is moved into the executor.

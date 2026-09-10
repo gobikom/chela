@@ -311,6 +311,11 @@ impl Default for ToolOutputBudgets {
                 ("update_task_ac", 20_000),
                 ("task_phase", 20_000),
                 ("agent_status", 20_000),
+                // chela#440: content store tools — peek/store return small
+                // manifests; load returns full content (hard-capped in the tool).
+                ("content_store", 2_000),
+                ("content_peek", 2_000),
+                ("content_load", NO_TRUNCATION),
                 ("done", NO_TRUNCATION),
             ]
             .into_iter()

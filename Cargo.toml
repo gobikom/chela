@@ -21,6 +21,7 @@ chela-context = { path = "crates/chela-context" }
 chela-hooks = { path = "crates/chela-hooks" }
 chela-kernel = { path = "crates/chela-kernel" }
 chela-orchestrate = { path = "crates/chela-orchestrate" }
+chela-store = { path = "crates/chela-store" }
 chela-policy = { path = "crates/chela-policy" }
 chela-providers = { path = "crates/chela-providers" }
 chela-rpc = { path = "crates/chela-rpc" }

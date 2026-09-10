@@ -286,6 +286,10 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     "message": {
                         "type": "string",
                         "description": "Message to send"
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Optional content store reference to attach (chela://... or bare ref_id)"
                     }
                 },
                 "required": ["target", "message"],
@@ -404,6 +408,80 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["target"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        // chela#440: content store tools — reference-over-inline IPC.
+        ToolSpec {
+            name: "content_store".to_string(),
+            description: "Store content in the content store and return a reference. \
+                          Other agents receive the lightweight reference instead of \
+                          the full content.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Path to the file to store"
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "One-line summary of the content (auto-generated if omitted)"
+                    },
+                    "ttl_hours": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Hours until the reference expires (default: 168 = 7 days)"
+                    }
+                },
+                "required": ["file"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
+        ToolSpec {
+            name: "content_peek".to_string(),
+            description: "Look up a content reference without loading the full content. \
+                          Returns the manifest: size, type, summary, and blob path.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Content reference (chela://... or bare ref_id)"
+                    }
+                },
+                "required": ["ref"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "content_load".to_string(),
+            description: "Load content from the store into context. Use only when \
+                          you need to reason about the full content — peek first to \
+                          check if the summary is sufficient.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Content reference (chela://... or bare ref_id)"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Byte offset to start reading from"
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 262144,
+                        "description": "Maximum bytes to load (capped at 256KB)"
+                    }
+                },
+                "required": ["ref"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -1189,6 +1267,8 @@ pub struct ChelaToolExecutor {
     /// `agent_list` enrichment and `agent_send` id→session resolution.
     /// `None` disables both YAML paths (tmux-only discovery).
     agents_dir: Option<std::path::PathBuf>,
+    /// chela#440: content store for reference-based IPC.
+    content_store: Option<std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1278,6 +1358,138 @@ impl ChelaToolExecutor {
     pub fn with_agents_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.agents_dir = Some(dir);
         self
+    }
+
+    #[must_use]
+    pub fn with_content_store(
+        mut self,
+        store: std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>,
+    ) -> Self {
+        self.content_store = Some(store);
+        self
+    }
+
+    fn try_content_tool(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> Option<Result<(RenderedOutput, ContentWitness), String>> {
+        match name {
+            "content_store" => Some(self.run_content_store_tool(input)),
+            "content_peek" => Some(self.run_content_peek_tool(input)),
+            "content_load" => Some(self.run_content_load_tool(input)),
+            _ => None,
+        }
+    }
+
+    fn content_store_or_err(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, chela_store::ContentStore>, String> {
+        let store = self
+            .content_store
+            .as_ref()
+            .ok_or_else(|| "content store unavailable — not initialized".to_string())?;
+        let guard = store
+            .lock()
+            .map_err(|e| format!("content store lock: {e}"))?;
+        if guard.is_degraded() {
+            return Err("content store unavailable — store in degraded mode".to_string());
+        }
+        Ok(guard)
+    }
+
+    fn run_content_store_tool(
+        &self,
+        input: &Value,
+    ) -> Result<(RenderedOutput, ContentWitness), String> {
+        let file = input
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required field: file".to_string())?;
+        let summary = input
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let ttl_hours = input
+            .get("ttl_hours")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
+
+        let path = std::path::Path::new(file);
+        let canonical = path
+            .canonicalize()
+            .map_err(|e| format!("content_store: cannot resolve {file}: {e}"))?;
+        if let Some(ctx) = &self.confinement {
+            if !canonical.starts_with(&ctx.root)
+                && !ctx.trusted_paths.iter().any(|t| canonical.starts_with(t))
+            {
+                return Err(format!(
+                    "content_store: path {} is outside workspace and trusted roots",
+                    canonical.display()
+                ));
+            }
+        }
+
+        let mut guard = self.content_store_or_err()?;
+        let opts = chela_store::PutOpts {
+            summary,
+            ttl_hours,
+            ..Default::default()
+        };
+        let manifest = guard
+            .put_file(path, &opts)
+            .map_err(|e| format!("content_store: {e}"))?;
+
+        let output = format!("{manifest}");
+        Ok((truncate_output(output, 2000), ContentWitness::NotFileScoped))
+    }
+
+    fn run_content_peek_tool(
+        &self,
+        input: &Value,
+    ) -> Result<(RenderedOutput, ContentWitness), String> {
+        let ref_id = input
+            .get("ref")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required field: ref".to_string())?;
+
+        let guard = self.content_store_or_err()?;
+        let manifest = guard
+            .peek(ref_id)
+            .map_err(|e| format!("content_peek: {e}"))?;
+
+        let output = format!("{manifest}");
+        Ok((truncate_output(output, 2000), ContentWitness::NotFileScoped))
+    }
+
+    fn run_content_load_tool(
+        &self,
+        input: &Value,
+    ) -> Result<(RenderedOutput, ContentWitness), String> {
+        let ref_id = input
+            .get("ref")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required field: ref".to_string())?;
+        let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let max_bytes = input
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|v| v.min(262_144))
+            .unwrap_or(262_144);
+
+        let range = Some(chela_store::LoadRange { offset, max_bytes });
+
+        let guard = self.content_store_or_err()?;
+        let data = guard
+            .load(ref_id, range.as_ref())
+            .map_err(|e| format!("content_load: {e}"))?;
+
+        let output = if let Ok(text) = std::str::from_utf8(&data) {
+            text.to_string()
+        } else {
+            format!("[binary content: {} bytes]", data.len())
+        };
+        Ok((truncate_output(output, 0), ContentWitness::NotFileScoped))
     }
 }
 
@@ -1549,13 +1761,17 @@ impl ToolExecutor for ChelaToolExecutor {
             return Ok(stub);
         }
 
-        let outcome = execute_tool(
-            tool_name,
-            &value,
-            &self.budgets.tightened(self.context_pct),
-            self.allow_private_fetch,
-            self.confinement.as_ref(),
-        );
+        let outcome = if let Some(result) = self.try_content_tool(tool_name, &value) {
+            result
+        } else {
+            execute_tool(
+                tool_name,
+                &value,
+                &self.budgets.tightened(self.context_pct),
+                self.allow_private_fetch,
+                self.confinement.as_ref(),
+            )
+        };
 
         // Bump AFTER the call and REGARDLESS of its outcome. A failed `bash` may
         // still have written half a file before it died, and a failed `edit_file`
@@ -2901,7 +3117,8 @@ mod tests {
         // chela#290 took the surface 5 -> 8; chela#302 added ping_reply
         // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11);
         // chela#311/#312 add report_phase + agent_status (11 -> 13);
-        // chela#285 adds task state tools (13 -> 16).
+        // chela#285 adds task state tools (13 -> 16);
+        // chela#440 adds content_store/peek/load (16 -> 19).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -2925,6 +3142,9 @@ mod tests {
                 "update_task_ac",
                 "task_phase",
                 "agent_status",
+                "content_store",
+                "content_peek",
+                "content_load",
                 "done"
             ]
         );
@@ -3152,7 +3372,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 16);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 19);
     }
 
     struct RestoreBaseUrl(Option<String>);
