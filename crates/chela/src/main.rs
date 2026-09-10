@@ -232,6 +232,8 @@ struct CommonOptions {
     profile: Option<String>,
     /// chela#412 Phase 2b: MCP server allowlist (None = all, Some(vec![]) = none).
     mcp_allowlist: Option<Vec<String>>,
+    /// chela#412 Phase 4: memory recall server override for --continue sessions.
+    recall_server: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -257,6 +259,8 @@ struct OneShotOptions {
     profile: Option<String>,
     /// chela#412 Phase 2b: MCP server allowlist (None = all, Some(vec![]) = none).
     mcp_allowlist: Option<Vec<String>>,
+    /// chela#412 Phase 4: memory recall server override for --continue sessions.
+    recall_server: Option<String>,
 }
 
 /// chela#412: options for the `--supervise` respawn loop.
@@ -353,6 +357,7 @@ impl Cli {
         let mut run_budget: Option<u64> = None;
         let mut profile: Option<String> = None;
         let mut mcp_allowlist: Option<Vec<String>> = None;
+        let mut recall_server: Option<String> = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -521,6 +526,10 @@ impl Cli {
                     });
                     index += 2;
                 }
+                "--recall" => {
+                    recall_server = Some(value("--recall")?);
+                    index += 2;
+                }
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
@@ -586,6 +595,10 @@ impl Cli {
                     passthrough.push(mcp.join(","));
                 }
             }
+            if let Some(ref r) = recall_server {
+                passthrough.push("--recall".to_string());
+                passthrough.push(r.clone());
+            }
             let timeout_secs = std::env::var("CHELA_TASK_TIMEOUT")
                 .ok()
                 .and_then(|v| v.parse().ok());
@@ -642,6 +655,10 @@ impl Cli {
                     passthrough.push(mcp.join(","));
                 }
             }
+            if let Some(ref r) = recall_server {
+                passthrough.push("--recall".to_string());
+                passthrough.push(r.clone());
+            }
             let run_budget = run_budget.or_else(|| {
                 std::env::var("CHELA_RUN_BUDGET")
                     .ok()
@@ -683,6 +700,7 @@ impl Cli {
                 continue_session_id,
                 profile: profile.clone(),
                 mcp_allowlist: mcp_allowlist.clone(),
+                recall_server: recall_server.clone(),
             }));
         }
 
@@ -736,6 +754,7 @@ impl Cli {
                 persist: true,
                 profile: profile.clone(),
                 mcp_allowlist: mcp_allowlist.clone(),
+                recall_server: recall_server.clone(),
             }));
         }
 
@@ -758,6 +777,7 @@ impl Cli {
             continue_session_id: None,
             profile,
             mcp_allowlist,
+            recall_server,
         }))
     }
 }
@@ -2139,39 +2159,70 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     .with_policy_context(policy_context)
     .with_hook_engine(hook_engine)
     .with_max_iterations(config.loop_config().max_iterations)
-    .with_verify_config(config.verify_config().clone())
-    .with_memory_config(config.memory().clone());
+    .with_verify_config(config.verify_config().clone());
+
+    // chela#412 Phase 4: apply --recall override BEFORE memory connection.
+    let effective_memory = if let Some(ref recall_name) = options.recall_server {
+        let base = config.memory();
+        if base.servers.iter().any(|s| s.server == *recall_name) {
+            let mut mc = base.clone();
+            mc.recall_enabled = true;
+            mc.servers.retain(|s| s.server == *recall_name);
+            mc
+        } else {
+            eprintln!("[chela] recall=skipped: '{recall_name}' not in memory_servers config");
+            config.memory().clone()
+        }
+    } else {
+        config.memory().clone()
+    };
+
+    runtime = runtime.with_memory_config(effective_memory.clone());
 
     // chela#288: connect a separate McpRegistry for kernel-internal memory calls.
-    // Only memory servers (a subset of mcp_servers) are connected; call_raw bypasses
-    // policy/cache. Separate from the tool executor's registry to avoid confusion.
-    if !config.memory().servers.is_empty() {
-        let memory_server_names: std::collections::HashSet<&str> = config
-            .memory()
+    // chela#412 Phase 4: uses effective_memory (respects --recall override).
+    if !effective_memory.servers.is_empty() {
+        let memory_server_names: std::collections::HashSet<&str> = effective_memory
             .servers
             .iter()
             .map(|s| s.server.as_str())
             .collect();
-        if mcp_servers.is_empty() {
-            eprintln!(
-                "[memory] WARNING: memory_servers configured but no mcp_servers defined — \
-                 memory recall/learn will be skipped"
-            );
+        // chela#412 Phase 4 (C1): intersect with (mcp_allowlist ∪ {recall_server})
+        // so --mcp none without --recall → 0 memory servers (fan-out preserved),
+        // but --mcp none --recall oracle → oracle admitted for memory only.
+        let admitted_names: std::collections::HashSet<&str> =
+            if let Some(ref allowlist) = options.mcp_allowlist {
+                let mut set: std::collections::HashSet<&str> =
+                    allowlist.iter().map(|s| s.as_str()).collect();
+                if let Some(ref recall) = options.recall_server {
+                    set.insert(recall.as_str());
+                }
+                memory_server_names.intersection(&set).copied().collect()
+            } else {
+                memory_server_names.clone()
+            };
+        if admitted_names.is_empty() {
+            if options.recall_server.is_some() {
+                eprintln!("[chela] recall=skipped: no mcp_servers configured");
+            }
         } else {
-            // Warn about memory server names not found in mcp_servers.
-            for name in &memory_server_names {
-                if !mcp_servers.contains_key(*name) {
-                    eprintln!(
-                        "[memory] WARNING: memory server '{name}' not found in mcp_servers — \
-                         check config.json for typos"
-                    );
+            for name in &admitted_names {
+                if !all_mcp_servers.contains_key(*name) {
+                    if options.recall_server.as_deref() == Some(*name) {
+                        eprintln!("[chela] recall=skipped: '{name}' has no mcp_servers entry");
+                    } else {
+                        eprintln!(
+                            "[memory] WARNING: memory server '{name}' not found in mcp_servers — \
+                             check config.json for typos"
+                        );
+                    }
                 }
             }
         }
         let memory_mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
-            mcp_servers
+            all_mcp_servers
                 .iter()
-                .filter(|(name, _)| memory_server_names.contains(name.as_str()))
+                .filter(|(name, _)| admitted_names.contains(name.as_str()))
                 .map(|(name, entry)| {
                     (
                         name.clone(),
@@ -2196,6 +2247,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                         .with_memory_runtime(memory_rt);
                 }
                 Err(e) => {
+                    if options.recall_server.is_some() {
+                        eprintln!("[chela] recall=skipped: memory MCP failed to initialize: {e}");
+                    }
                     emitter.emit_lossy(&Event::Error {
                         code: "memory_mcp_init_failed".to_string(),
                         fatal: false,
@@ -2409,6 +2463,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         persist: validated_result_path.is_some(),
         profile: options.profile,
         mcp_allowlist: options.mcp_allowlist,
+        recall_server: options.recall_server,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -4507,6 +4562,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -4539,6 +4595,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -4572,6 +4629,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -4605,6 +4663,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -4718,6 +4777,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
 
@@ -4738,6 +4798,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5009,6 +5070,7 @@ truncated-stream gap"
                 persist: true,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5033,6 +5095,7 @@ truncated-stream gap"
                 persist: true,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5070,6 +5133,7 @@ truncated-stream gap"
                 persist: true,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5199,6 +5263,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5226,6 +5291,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5251,6 +5317,7 @@ truncated-stream gap"
                 continue_session_id: None,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }
@@ -5301,6 +5368,7 @@ truncated-stream gap"
                 persist: true,
                 profile: None,
                 mcp_allowlist: None,
+                recall_server: None,
             })
         );
     }

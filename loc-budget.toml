@@ -212,7 +212,8 @@ chela-rpc = 1500
 # 3830 -> 4030 (chela#412 Phase 2b): --profile flag, --mcp allowlist flag, MCP filter
 # wiring in build_runtime, JSONL run log CLI glue. Approved: นุด 2026-09-09.
 # 4030 -> 4100 (chela#412 Phase 3): --orchestrate CLI + OrchestrateArgs wiring.
-chela = 4100
+# 4100 -> 4160 (chela#412 Phase 4): --recall CLI + build_runtime memory override.
+chela = 4160
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
