@@ -135,6 +135,7 @@ fn main() -> ProcessExitCode {
                 chela_home: chela_context::store::SessionStore::default_path()
                     .parent()
                     .map(|p| p.to_path_buf()),
+                timeout_secs: opts.timeout_secs,
             };
             ProcessExitCode::from(
                 u8::try_from(chela_orchestrate::orchestrate::run_orchestrate(args)).unwrap_or(10),
@@ -289,6 +290,7 @@ struct OrchestrateCliOptions {
     result_dir: std::path::PathBuf,
     passthrough: Vec<String>,
     max_parallel: usize,
+    timeout_secs: Option<u64>,
 }
 
 impl Cli {
@@ -584,11 +586,15 @@ impl Cli {
                     passthrough.push(mcp.join(","));
                 }
             }
+            let timeout_secs = std::env::var("CHELA_TASK_TIMEOUT")
+                .ok()
+                .and_then(|v| v.parse().ok());
             return Ok(Self::Orchestrate(OrchestrateCliOptions {
                 tasks_path: tasks,
                 result_dir,
                 passthrough,
                 max_parallel,
+                timeout_secs,
             }));
         }
 

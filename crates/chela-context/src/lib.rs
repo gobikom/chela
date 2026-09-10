@@ -21,7 +21,7 @@ pub mod worker_result;
 pub use git_cmd::{attr_source_supported, hardened_git, hardened_git_diff, repo_top_level};
 #[cfg(unix)]
 pub use worker_result::ParentDirGuard;
-pub use worker_result::{WorkerResult, WorkerStatus};
+pub use worker_result::{truncate_at_char_boundary, WorkerResult, WorkerStatus};
 
 pub use compaction::{
     compact, drop_unmatched_results, estimate_message_tokens, estimate_messages_tokens,

@@ -78,6 +78,8 @@ EXTERNAL_TOOLS="jq yq"
 #                                shape as test-auth-negative.sh above (chela#103 M1b).
 #   test-gate-rules-guard.sh     wraps gate-rules-guard.sh, pure bash + git (chela#417)
 #   test-ci-integrity-guard.sh   pure bash + git, no third-party module (chela#426)
+#   test-orchestrate.sh          pure bash, invokes stub-chela-orchestrate.sh (chela#412 P3)
+#   stub-chela-orchestrate.sh    pure bash, writes canned JSON — no cargo/python
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -90,6 +92,8 @@ ci/test-auth-negative.sh
 ci/test-policy-headless-enforcement.sh
 ci/test-gate-rules-guard.sh
 ci/test-ci-integrity-guard.sh
+ci/test-orchestrate.sh
+ci/stub-chela-orchestrate.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so

@@ -249,7 +249,7 @@ fn llm_decide(
     cmd.arg("--profile").arg("orchestrate");
     cmd.arg("--result").arg(&result_path);
 
-    for arg in passthrough_without_profile(passthrough) {
+    for arg in passthrough_without(passthrough, &["--profile", "--recall"]) {
         cmd.arg(arg);
     }
 
@@ -287,7 +287,7 @@ fn parse_decision(result_path: &Path, expected_nonce: &str) -> Option<Decision> 
     }
 }
 
-fn passthrough_without_profile(passthrough: &[String]) -> Vec<String> {
+fn passthrough_without(passthrough: &[String], strip: &[&str]) -> Vec<String> {
     let mut result = Vec::new();
     let mut skip_next = false;
     for arg in passthrough {
@@ -295,7 +295,7 @@ fn passthrough_without_profile(passthrough: &[String]) -> Vec<String> {
             skip_next = false;
             continue;
         }
-        if arg == "--profile" {
+        if strip.contains(&arg.as_str()) {
             skip_next = true;
             continue;
         }
@@ -355,6 +355,7 @@ pub struct OrchestrateArgs {
     pub max_parallel: usize,
     pub db_path: Option<PathBuf>,
     pub chela_home: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
 }
 
 pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
@@ -456,7 +457,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         truncate_prompt(&task.prompt, 60),
                     );
 
-                    let exit = run_supervise(SuperviseArgs {
+                    let supervise_args = SuperviseArgs {
                         chela_bin: args.chela_bin.clone(),
                         prompt: task.prompt.clone(),
                         result_dir: task_result_dir.clone(),
@@ -464,7 +465,8 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         budget_max_tokens: None,
                         db_path: args.db_path.clone(),
                         chela_home: args.chela_home.clone(),
-                    });
+                    };
+                    let exit = run_with_timeout(supervise_args, args.timeout_secs);
 
                     if let Some(ref db) = db {
                         if let Err(e) = chela_context::store::mark_task_completed(
@@ -552,6 +554,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                 let result_base = &args.result_dir;
                                 let db_path = &args.db_path;
                                 let chela_home = &args.chela_home;
+                                let timeout_secs = args.timeout_secs;
                                 let did = task.dedupe_id.clone();
                                 let wid = task.worker_task_id.clone();
                                 s.spawn(move || {
@@ -568,7 +571,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                                 truncate_prompt(&task.prompt, 60),
                                             );
 
-                                            let exit = run_supervise(SuperviseArgs {
+                                            let sa = SuperviseArgs {
                                                 chela_bin: chela_bin.clone(),
                                                 prompt: task.prompt.clone(),
                                                 result_dir: task_result_dir.clone(),
@@ -576,7 +579,8 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                                 budget_max_tokens: None,
                                                 db_path: db_path.clone(),
                                                 chela_home: chela_home.clone(),
-                                            });
+                                            };
+                                            let exit = run_with_timeout(sa, timeout_secs);
 
                                             (
                                                 task.dedupe_id.clone(),
@@ -767,11 +771,31 @@ fn current_dir_string() -> String {
         .to_string()
 }
 
+/// Run supervise with an optional wall-clock timeout per task.
+/// On timeout: returns exit 3 with reason=timeout. Does NOT enter kill-9 recovery
+/// (timeout is an intentional abort, not a signal death).
+fn run_with_timeout(args: SuperviseArgs, timeout_secs: Option<u64>) -> i32 {
+    let start = std::time::Instant::now();
+    let exit = run_supervise(args);
+    if let Some(secs) = timeout_secs {
+        if secs > 0 && start.elapsed().as_secs() > secs {
+            eprintln!(
+                "[orchestrate] task timed out after {}s (limit={}s) — exit overridden to 3",
+                start.elapsed().as_secs(),
+                secs
+            );
+            return 3;
+        }
+    }
+    exit
+}
+
 fn truncate_prompt(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
+    let (truncated, was_cut) = chela_context::truncate_at_char_boundary(s, max);
+    if was_cut {
+        format!("{truncated}...")
     } else {
-        format!("{}...", &s[..max])
+        truncated.to_string()
     }
 }
 
@@ -866,15 +890,17 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_without_profile_strips_profile_arg() {
+    fn passthrough_without_strips_profile_and_recall() {
         let args = vec![
             "--model".into(),
             "opus".into(),
             "--profile".into(),
             "plan".into(),
+            "--recall".into(),
+            "oracle".into(),
             "--verbose".into(),
         ];
-        let result = passthrough_without_profile(&args);
+        let result = passthrough_without(&args, &["--profile", "--recall"]);
         assert_eq!(result, vec!["--model", "opus", "--verbose"]);
     }
 

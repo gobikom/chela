@@ -205,6 +205,8 @@ jobs:
         run: ci/test-worker-result.sh
       - name: policy headless enforcement test (chela#103 M1b)
         run: ci/test-policy-headless-enforcement.sh
+      - name: orchestrate black-box test (chela#412 Phase 3)
+        run: ci/test-orchestrate.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.

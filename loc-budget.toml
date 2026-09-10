@@ -116,7 +116,8 @@ chela-hooks = 300
 # (chela#448: 810 > 700 after #447 merged under CI bypass).
 # 1200 -> 1500 -> 1520 (chela#412 Phase 3 + review fix round): orchestrate.rs
 # grew +6 from case-preserving strip_breakout + labeled-break finalization.
-chela-orchestrate = 1520
+# 1520 -> 1560 (chela#453 + Phase 4): run_with_timeout, passthrough_without.
+chela-orchestrate = 1560
 # 2500 -> 2700 (chela#412 Phase 2b): policy profile presets (plan/review/implement
 # TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
 chela-policy = 2700
@@ -304,10 +305,12 @@ max = 33000
 # 2255 -> 2320 (chela#421): planted-predictable-tmp regression, forced-collision retry test
 # (symlink at the real name, two collisions), tmp_suffix shape/variance tests.
 # 2320 -> 2322 (chela#423/#424/#431): CostSummary test helper updated.
-chela-context = 2322
+# 2322 -> 2368 (chela#412 Phase 2b + #421): runs table tests + ParentDirGuard tests.
+chela-context = 2368
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
-chela-orchestrate = 92
+# 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
+chela-orchestrate = 233
 # 2874 -> 3034 (chela#187): skills.rs unit tests (discovery, namespacing, frontmatter parsing).
 # 3063 -> 3153 (chela#276): reset() + Box<dyn ApiClient> forwarding + reset-invocation tests.
 # 3153 -> 3241 (chela#280): event_log_config_if_enabled tests (agent id, log prompts gate,
@@ -430,7 +433,8 @@ chela-tools = 4993 # chela#286 Step 6: bridge override drain test (+29))
 # 1147 -> 1176 (chela#311/#312): PhaseChange serialization round-trip test
 # (full + minimal optional fields).
 # 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
-chela-transport = 1179
+# 1179 -> 1180 (chela#412 Phase 2b): ExitCode::Budget test.
+chela-transport = 1180
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -463,4 +467,5 @@ chela-transport = 1179
 # 1717 -> 1972 (chela#412 P1): worker contract test, parse tests, validate_result_path tests,
 # Hook A integration tests (DoneApiClient + SessionStore round-trip).
 # 1972 -> 1981 (chela#412 Phase 2): +9 continue_session_id: None in test constructors.
-chela = 1981
+# 1981 -> 2007 (chela#412 Phase 2b/3): profile/mcp/recall/orchestrate fields in test constructors.
+chela = 2007

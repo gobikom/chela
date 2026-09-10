@@ -6,6 +6,7 @@
 # STUB_STATUS: WorkerResult status (default "completed")
 # STUB_SUMMARY: summary text (default "task done")
 # STUB_NONCE_FROM_PROMPT: if "1", extract nonce from -p arg for decision tests
+# STUB_SLEEP: sleep this many seconds before exit (for timeout tests)
 set -euo pipefail
 
 RESULT_PATH=""
@@ -47,5 +48,9 @@ if [ -n "$RESULT_PATH" ]; then
     cat > "$RESULT_FILE" <<EOJSON
 {"schema":1,"task_id":"stub12345678","session_id":"s_stub","status":"${STUB_STATUS:-completed}","exit_reason":"done","exit_code":$EXIT_CODE,"summary":"${SUMMARY}","artifacts":[],"decisions":[],"pending":[],"truncated":false,"cost":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0},"git":{"branch":"main","head":"abc1234","dirty":false},"persisted":true,"chain_depth":0,"context_pct_at_exit":15,"duration_secs":1.5}
 EOJSON
+fi
+# Optional sleep for timeout tests
+if [ -n "${STUB_SLEEP:-}" ]; then
+    sleep "$STUB_SLEEP"
 fi
 exit "$EXIT_CODE"

@@ -351,7 +351,7 @@ NOT_A_GATE = {
 
 # Invoked BY another gate rather than directly by CI.
 INDIRECT = {
-    # "scripts/x.sh": "run by ci/test-x.sh against a scratch clone",
+    "ci/stub-chela-orchestrate.sh": "invoked by ci/test-orchestrate.sh as CHELA_BIN stub",
 }
 
 # Both lists are declared sets, so both are checked against reality. An entry naming a file
