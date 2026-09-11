@@ -400,7 +400,8 @@ chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # tests — context reaches active and same-turn-fallback candidates, update
 # flows back exactly once, None preserved, reset drops stored state, plus the
 # ScriptedClient recording hooks those tests assert against.
-chela-providers = 5458 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
+# 5458 -> 5562 (chela#463): sticky-reset regression tests — model-gone reset, request-shaped error keeps sticky, is_model_gone table (+104). Re-baselined with ci/update-loc-baselines.sh (chela#462).
+chela-providers = 5562 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot

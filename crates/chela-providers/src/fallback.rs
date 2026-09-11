@@ -26,9 +26,13 @@
 //! ## Sticky semantics
 //!
 //! `active_group`/`active_model` persist across turns after a success (F5) and
-//! reset to the primary on [`ApiClient::reset_conversation`] (F11). Retry
-//! counts are local to each `stream()` call (F4): 3 attempts per model with
-//! 200/400 ms backoff (F15, injectable [`Sleeper`]).
+//! reset to the primary on [`ApiClient::reset_conversation`] (F11) — or when
+//! the sticky model itself reports it is GONE (404 / model not found; F17,
+//! chela#442): a fallback model removed upstream must not lock the session, so
+//! the next turn re-probes the primary. Other non-retryable errors (content
+//! policy, 400, parse) say nothing about model health and keep the position.
+//! Retry counts are local to each `stream()` call (F4): 3 attempts per model
+//! with 200/400 ms backoff (F15, injectable [`Sleeper`]).
 //!
 //! ## Error strings
 //!
@@ -250,7 +254,23 @@ impl ApiClient for FallbackApiClient {
         // 1. Sticky model, 3 attempts.
         match self.try_model(start_group, start_model, &request) {
             Ok(outcome) => return Ok(outcome),
-            Err(ModelFailure::NonRetryable(error)) => return Err(error),
+            Err(ModelFailure::NonRetryable(error)) => {
+                // chela#442 (F17): only a GONE sticky model resets the position —
+                // retrying it next turn can never succeed. Request-shaped errors
+                // (content policy, 400, parse) keep sticky: resetting on those
+                // would re-probe a down primary (3 attempts + backoff) every turn.
+                if is_model_gone(&error) {
+                    let gone = self.active_model_name();
+                    self.active_group = 0;
+                    self.active_model = 0;
+                    let primary = self.active_model_name();
+                    eprintln!(
+                        "[chela] fallback: sticky model {gone} is gone ({error}) — \
+                         next turn starts at primary {primary}"
+                    );
+                }
+                return Err(error);
+            }
             Err(ModelFailure::ProviderDown(error)) => last_error = Some(error),
             Err(ModelFailure::ModelExhausted(error)) => {
                 last_error = Some(error);
@@ -333,8 +353,10 @@ impl ApiClient for FallbackApiClient {
     /// accident-prone second model of `stream()`'s control flow. Rolling
     /// back all is safe by construction: stateless clients no-op, and any
     /// subprocess that streamed part of a failed turn is dirty and MUST be
-    /// dropped. Unlike [`Self::reset_conversation`], the sticky
-    /// group/model position survives — the conversation continues.
+    /// dropped. Unlike [`Self::reset_conversation`], this never moves the
+    /// sticky group/model position — the conversation continues. (The one
+    /// cross-turn reset is the model-gone case inside `stream()`, F17 /
+    /// chela#442, which has already run by the time the kernel calls this.)
     fn rollback_failed_turn(&mut self) {
         for group in &mut self.groups {
             for model in &mut group.models {
@@ -456,6 +478,23 @@ fn has_status_context(lower: &str, code: &str) -> bool {
     STATUS_CONTEXTS
         .iter()
         .any(|ctx| lower.contains(&format!("{ctx}{code}")))
+}
+
+/// chela#442 (F17): the model itself no longer exists at the provider — the
+/// one NonRetryable class where staying sticky can never recover. Matches the
+/// strings the providers render for a removed/unknown model plus a contextual
+/// 404 (a bare "404" in a body never matches, same rule as the status table).
+const MODEL_GONE_PHRASES: &[&str] = &[
+    "model_not_found",
+    "model not found",
+    "does not exist or you do not have access",
+    "no such model",
+    "unknown model",
+];
+
+fn is_model_gone(error: &RuntimeError) -> bool {
+    let lower = error.to_string().to_lowercase();
+    has_status_context(&lower, "404") || MODEL_GONE_PHRASES.iter().any(|p| lower.contains(p))
 }
 
 /// Whether the error is worth retrying at all (model OR provider level).
@@ -957,6 +996,113 @@ mod tests {
         // Ring order from glm: opus (next), then gpt (wrap). All tried 3x.
         assert_eq!(opus.attempts(), 3);
         assert_eq!(gpt.attempts(), 3);
+    }
+
+    #[test]
+    fn non_retryable_resets_sticky_to_primary() {
+        // chela#442: sticky on gpt (index 2) after GLM outage. gpt returns 404
+        // (NonRetryable). Next turn must start at primary (glm, index 0), not
+        // retry gpt forever.
+        let glm = ScriptedClient::new(
+            "glm",
+            vec![
+                Err(err("status: 429 rate limit")), // turn 1: exhaust
+                Err(err("status: 429 rate limit")),
+                Err(err("status: 429 rate limit")),
+                Ok(ok_outcome()), // turn 3: primary works again
+            ],
+        );
+        let sonnet = ScriptedClient::new(
+            "sonnet",
+            vec![
+                Err(err("status: 429 rate limit")), // turn 1: exhaust
+                Err(err("status: 429 rate limit")),
+                Err(err("status: 429 rate limit")),
+            ],
+        );
+        let gpt = ScriptedClient::new(
+            "gpt",
+            vec![
+                Ok(ok_outcome()),                             // turn 1: succeeds → sticky
+                Err(err("status: 404 model does not exist")), // turn 2: NonRetryable
+            ],
+        );
+        let mut fb = wrapper(
+            vec![glm.clone(), sonnet.clone(), gpt.clone()],
+            vec![2, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(
+            fb.stream(request()).is_ok(),
+            "turn 1: gpt fallback succeeds"
+        );
+        assert!(fb.stream(request()).is_err(), "turn 2: gpt 404 fails");
+        let (glm_t2, sonnet_t2, gpt_t2) = (glm.attempts(), sonnet.attempts(), gpt.attempts());
+        // Key assertion: sticky reset to primary, so turn 3 starts AND ends at glm —
+        // nothing else is touched, and the dead gpt is never retried.
+        assert!(fb.stream(request()).is_ok(), "turn 3: glm primary works");
+        assert_eq!(glm.attempts(), glm_t2 + 1, "turn 3 must start at glm");
+        assert_eq!(sonnet.attempts(), sonnet_t2, "turn 3 must not reach sonnet");
+        assert_eq!(gpt.attempts(), gpt_t2, "turn 3 must not retry the dead gpt");
+    }
+
+    #[test]
+    fn non_retryable_request_error_keeps_sticky() {
+        // chela#442 review: a request-shaped NonRetryable error (content policy)
+        // on the sticky model says nothing about the model's health — sticky
+        // must NOT reset, or a down primary gets re-probed (3 attempts + backoff)
+        // on every subsequent turn.
+        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
+        let gpt = ScriptedClient::new(
+            "gpt",
+            vec![
+                Ok(ok_outcome()),           // turn 1: succeeds via ring → sticky
+                Err(err("content policy")), // turn 2: NonRetryable, request-shaped
+                Ok(ok_outcome()),           // turn 3: still sticky on gpt
+            ],
+        );
+        let mut fb = wrapper(
+            vec![glm.clone(), gpt.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(
+            fb.stream(request()).is_ok(),
+            "turn 1: gpt via ring succeeds"
+        );
+        let glm_t1 = glm.attempts();
+        assert!(
+            fb.stream(request()).is_err(),
+            "turn 2: content policy fails"
+        );
+        assert!(fb.stream(request()).is_ok(), "turn 3: gpt still sticky");
+        assert_eq!(
+            glm.attempts(),
+            glm_t1,
+            "turn 3 must not re-probe the down primary"
+        );
+        assert_eq!(gpt.attempts(), 3, "turn 3 starts at the sticky gpt");
+    }
+
+    #[test]
+    fn is_model_gone_classification() {
+        for gone in [
+            "status: 404 model does not exist",
+            "anthropic api returned 404 Not Found: The model `gpt-5.5` does not exist or you do not have access to it.",
+            "model_not_found",
+        ] {
+            assert!(is_model_gone(&err(gone)), "case: {gone}");
+        }
+        for kept in [
+            "content policy",
+            "status: 400 bad request",
+            "json parse error",
+            "token 404 in body",
+        ] {
+            assert!(!is_model_gone(&err(kept)), "case: {kept}");
+        }
     }
 
     #[test]
