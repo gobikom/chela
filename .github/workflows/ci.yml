@@ -22,7 +22,7 @@ env:
   # `env -i PATH=<this PATH> unshare --user --map-root-user --mount ... pivot_root` — exit
   # 127, `pivot_root: not found` — versus exit 0 with `/usr/sbin` appended. The runner
   # itself has always been able to confine (`kernel.unprivileged_userns_clone=1`).
-  PATH: /home/openclaw/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
+  PATH: /home/goko/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
 
 jobs:
   check:

@@ -27,7 +27,7 @@ HARNESSES = {
     "claude-code": lambda prompt: ["claude", "-p", prompt, "--model", "claude-sonnet-5", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
     "codex":       lambda prompt: ["codex", "exec", "--full-auto", "--skip-git-repo-check", prompt],
     "thclaws":     lambda prompt: ["thclaws", "-p", prompt, "-m", "agent/claude-sonnet-5"],
-    "chela":       lambda prompt: ["/home/openclaw/repos/agents/chela/target/release/chela", "-p", prompt, "--output-format", "stream-json", "--model", "agent/claude-sonnet-5", "--policy", "allow-all"],
+    "chela":       lambda prompt: ["/home/goko/repos/agents/chela/target/release/chela", "-p", prompt, "--output-format", "stream-json", "--model", "agent/claude-sonnet-5", "--policy", "allow-all"],
     "dummy":       lambda prompt: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
 VERIFY_ALLOWLIST = {"cargo", "npm", "pnpm", "npx", "pytest", "python3", "vitest", "grep", "test", "diff"}
