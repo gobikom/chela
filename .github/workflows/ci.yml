@@ -99,6 +99,10 @@ jobs:
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
         run: ci/test-loc-gate.sh
+      - name: LOC baselines in sync (chela#223)
+        # Exit 3 = a PR moved LOC without re-baselining; the message names the
+        # command to run. Same drift test-loc-gate.sh would catch, with a hint.
+        run: ci/update-loc-baselines.sh --check
       - name: vendor verify (digest + audit share one BLOBS.sha read — chela#84)
         # Expected SHA-256 of vendor/<pin>/BLOBS.sha, read from the EXPECTED_BLOBS_SHA256
         # repository variable (Settings > Actions > Variables on gobikom/chela), not from a

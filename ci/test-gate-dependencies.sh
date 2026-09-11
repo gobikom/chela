@@ -80,6 +80,10 @@ EXTERNAL_TOOLS="jq yq"
 #   test-ci-integrity-guard.sh   pure bash + git, no third-party module (chela#426)
 #   test-orchestrate.sh          pure bash, invokes stub-chela-orchestrate.sh (chela#412 P3)
 #   stub-chela-orchestrate.sh    pure bash, writes canned JSON — no cargo/python
+#   update-loc-baselines.sh      bash + python3 stdlib (re/sys) over loc-gate.sh output; no
+#                                third-party module. No-arg run is check-only (exit 3 on
+#                                drift, never writes), so running it under the shim here is
+#                                side-effect-free (chela#223 / #462).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -94,6 +98,7 @@ ci/test-gate-rules-guard.sh
 ci/test-ci-integrity-guard.sh
 ci/test-orchestrate.sh
 ci/stub-chela-orchestrate.sh
+ci/update-loc-baselines.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
