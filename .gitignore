@@ -38,7 +38,14 @@ AGENTS.md
 .prp-output/reviews/review-metrics.jsonl
 
 # PRP Framework - local clone (not a submodule)
+.prp
 .prp/
 
 # PRP workflow artifacts (plans/reports/reviews/state)
 .prp-output/
+
+# thclaws agent state
+.thclaws/
+
+# prp-framework install.sh drops an absolute-path symlink here; chela CI (gates-wired) requires every scripts/*.sh to be a wired gate, so keep it untracked
+scripts/gen-ai-context.sh
