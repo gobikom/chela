@@ -239,7 +239,7 @@ fn llm_decide(
     let result_dir = std::env::temp_dir().join(format!(
         "chela-orch-decision-{}-{}",
         std::process::id(),
-        &task.dedupe_id
+        task.dedupe_id
     ));
     let _ = std::fs::create_dir_all(&result_dir);
     let result_path = result_dir.join("result-0.json");
