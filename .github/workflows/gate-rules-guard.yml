@@ -1,7 +1,9 @@
 name: gate-rules-guard
-# chela#417 — a PR that edits `.claude/skills/gate/**` (the rules safe-merge and the gate
-# skill enforce on THIS repo, and the code that loads them), or the guard itself, must carry
-# the `gate-rules-change` label.
+# chela#417 — a PR that edits a gate skill tree (`<root>/skills/{gate,gate-update,gate-audit-artifact}/**`)
+# or a gate entry-point pointer (`<root>/{commands,prompts}/**/gate*`) at ANY depth in the repo (a symlinked agent root or container too)
+# (matched structurally in scripts/gate-rules-guard.sh — the rules safe-merge and the gate skill
+# enforce on THIS repo, and the code that loads them), or the guard itself, must carry the
+# `gate-rules-change` label.
 #
 # `pull_request_target`, not `pull_request`, on purpose: the event runs the workflow file AND
 # checks out the code from the BASE branch, so a PR cannot neuter the guard in the same diff

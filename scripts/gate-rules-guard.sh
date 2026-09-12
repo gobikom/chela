@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Gate-rules guard (chela#417) — the rules that gate this repo live INSIDE it.
 #
-# `.claude/skills/gate/` holds the rules (`rules/*.yaml`: `merge.required`, the LOC-budget
+# `<root>/skills/gate/` under any agent root (`.claude/`, `.codex/`, … — matched structurally, see is_gate_path) holds the rules (`rules/*.yaml`: `merge.required`, the LOC-budget
 # policy, the review-artifact requirement) AND the code that loads and enforces them
 # (`scripts/*.ts`, `SKILL.md`). All of it is force-added (`.claude/` is gitignored), so the
 # same executor PR it constrains can edit it, and nothing mechanical noticed. This guard
@@ -57,7 +57,21 @@ BASE=$1
 HEAD=$2
 [ -n "$BASE" ] && [ -n "$HEAD" ] || usage
 
-GATE_PREFIX='.claude/skills/gate/'
+# STRUCTURAL match, not an enumeration of agent trees. Every runtime the skill installer
+# can target (soul-skills src/cli/agents.ts: 19 trees today — .claude .codex .opencode
+# .gemini .agents .agent .cursor .kilocode .roo .goose .factory .windsurf .cline .aider
+# .continue .zed, .github/skills, bare skills/ …) lays the gate skill out as
+# <root>/skills/<gate-skill>/ with an entry-point pointer <root>/commands/gate* or
+# <root>/prompts/gate* (Codex: prompts/*.md; Gemini: commands/*.toml). Four review rounds
+# (chela#465 → #470 r1 → r2 → r3) each found one more tree a hand-kept list had missed, so
+# the list is gone: strip at most one leading root component and match the layout. Gate
+# skills = the rules + loader (`gate`) and the skills that select/run the loader
+# (`gate-update`, `gate-audit-artifact`). A pointer that picks the loader is the loader.
+GATE_SKILLS=(gate gate-update gate-audit-artifact)
+POINTER_DIRS=(commands command prompts prompt)
+[ "${#GATE_SKILLS[@]}" -ge 1 ] && [ "${#POINTER_DIRS[@]}" -ge 1 ] \
+  || { echo "GATE-RULES-GUARD FAIL: GATE_SKILLS/POINTER_DIRS built empty — refusing to run a guard with no coverage"; exit 1; }
+GATE_PREFIX_LIST="**/skills/{$(IFS=,; echo "${GATE_SKILLS[*]}")}/, **/{commands,prompts}/**/gate*, .claude-plugin manifests, or a symlinked agent root/container"
 LABEL='gate-rules-change'
 # The guard's own files. A change to any of them is a change to what gets gated. Matched
 # whole — `scripts/gate-rules-guard.sh.bak` or `docs/scripts/gate-rules-guard.sh` is not one.
@@ -77,20 +91,70 @@ if ! git_ro -c core.quotepath=false diff --no-renames --name-only -z "$BASE...$H
   exit 1
 fi
 
+# is_gate_path <path>: suffix match at ANY depth (leading "/" added so one pattern covers
+# the repo root and any nesting) — no root stripping. Why any depth: a repo-local Claude
+# plugin source (`plugins/<n>/skills/gate/`, activated by `.claude-plugin/marketplace.json`
+# `source:`) and the tree behind a symlinked agent root both sit deeper than one component
+# (#470 round 4). Arms, all case-insensitive:
+#   …/skills/<gate-skill>/…  and the bare …/skills/<gate-skill>   (directory → symlink swap)
+#   …/skills | commands | command | prompts | prompt   bare containers (container → symlink)
+#   …/{commands,command,prompts,prompt}/**/<basename gate*>   any depth, any extension
+#   …/{commands,command,prompts,prompt}/<gate-skill>/…   a namespaced command (/gate:<x>)
+#   …/.claude-plugin/{marketplace,plugin}.json          the manifest that activates a plugin tree
+# Look-alikes that must NOT match: skills/gate-notes/, commands/gate-sub/nested.md,
+# prompts/gates/. A second copy of the gate layout ANYWHERE in the repo is a gate change.
+is_gate_path() {
+  local p s d base
+  p=/${1,,}
+  for s in "${GATE_SKILLS[@]}"; do
+    case "$p" in */skills/"$s"/?* | */skills/"$s") return 0 ;; esac
+  done
+  case "$p" in */skills) return 0 ;; esac
+  for d in "${POINTER_DIRS[@]}"; do
+    case "$p" in
+      */"$d") return 0 ;;
+      */"$d"/*)
+        base=${p##*/}
+        case "$base" in gate*) return 0 ;; esac
+        for s in "${GATE_SKILLS[@]}"; do
+          case "$p" in */"$d"/"$s"/*) return 0 ;; esac
+        done
+        ;;
+    esac
+  done
+  case "$p" in */.claude-plugin/marketplace.json | */.claude-plugin/plugin.json) return 0 ;; esac
+  return 1
+}
+
+# is_shallow_symlink <path>: a symlink (mode 120000 at HEAD) at depth ≤ 2 is a change to
+# WHERE an agent loads skills from — a brand-new root added as a single symlinked entry
+# (`ln -s /elsewhere .cursor`) produces a diff naming only `.cursor`, which no layout arm can
+# see, and everything behind it never enters this repo's history (#470 round 4). Deleted
+# paths are not at HEAD (ls-tree prints nothing) and fall through to the layout arms.
+# A gitlink (submodule, 160000) counts too — versioned, fetchable content is strictly more
+# functional than a link outside the repo. Read at HEAD, else at BASE, so REMOVING a
+# symlinked/gitlinked root is a gate change as well. `--literal-pathspecs` + `--format`:
+# no pathspec magic on a `:`-leading name, no line-splitting on a newline-bearing name.
+# Depth ≤ 2 by design: every layout-bearing deeper symlink is caught by name (`…/skills/gate`),
+# and chela loads instruction files from cwd ancestors, never descendant roots.
+is_shallow_symlink() {
+  case "$1" in */*/*) return 1 ;; esac
+  local mode
+  mode=$(git_ro --literal-pathspecs ls-tree -z --format='%(objectmode)' "$HEAD" -- "$1" 2>/dev/null | tr -d '\0')
+  [ -n "$mode" ] || mode=$(git_ro --literal-pathspecs ls-tree -z --format='%(objectmode)' "$BASE" -- "$1" 2>/dev/null | tr -d '\0')
+  case "$mode" in 120000 | 160000) return 0 ;; esac
+  return 1
+}
+
 MATCHED=()
 TOTAL=0
 while IFS= read -r -d '' path; do
   TOTAL=$((TOTAL + 1))
-  case "$path" in
-    # Anything under the tree, and the bare path itself (a directory turned into a symlink
-    # shows up as an added entry with no trailing slash).
-    "$GATE_PREFIX"?* | "${GATE_PREFIX%/}") MATCHED+=("$path") ;;
-    *) if is_guarded_file "$path"; then MATCHED+=("$path"); fi ;;
-  esac
+  if is_gate_path "$path" || is_guarded_file "$path" || is_shallow_symlink "$path"; then MATCHED+=("$path"); fi
 done < "$LIST"
 
 if [ "${#MATCHED[@]}" -eq 0 ]; then
-  echo "GATE-RULES-GUARD ok: $TOTAL changed file(s) between $BASE and $HEAD, none under $GATE_PREFIX or among the guard's own files"
+  echo "GATE-RULES-GUARD ok: $TOTAL changed file(s) between $BASE and $HEAD, none under $GATE_PREFIX_LIST or among the guard's own files"
   exit 0
 fi
 
@@ -100,7 +164,7 @@ if [ "${HAS_LABEL:-}" = "true" ]; then
   exit 0
 fi
 
-echo "GATE-RULES-GUARD FAIL: this PR changes the gate that constrains this repo ($GATE_PREFIX or the guard itself) without the '$LABEL' label:"
+echo "GATE-RULES-GUARD FAIL: this PR changes the gate that constrains this repo ($GATE_PREFIX_LIST or the guard itself) without the '$LABEL' label:"
 printf '    %q\n' "${MATCHED[@]}"
 echo "  Gate rules and the code that enforces them are config that constrains the executor. A"
 echo "  change to them must be visible as such on the PR, not ride along in an unrelated diff."
