@@ -36,6 +36,14 @@ use chela_transport::{Event, ExitCode, StreamEmitter};
 
 mod logs;
 
+/// `--auth subscription` is an Anthropic OAuth credential (chela#103 M4). Before chela#473 it
+/// replaced the startup credential for EVERY provider, so a GLM primary died with "GLM provider
+/// requires API key auth" — in exactly the run where the flag was meant to give the Anthropic
+/// `--fallback` candidate its token. Only Anthropic models (bare or `agent/`) take it.
+fn subscription_auth_applies(model: &str) -> bool {
+    chela_providers::ProviderKind::detect(model) == chela_providers::ProviderKind::Anthropic
+}
+
 const USAGE: &str = "\
 chela — the lean, learning agent harness
 
@@ -70,7 +78,10 @@ AUTH:
     official Codex CLI's ~/.codex/auth.json; tokens are stored at
     $CHELA_HOME/codex-auth/default.json and refreshed automatically. Otherwise:
     ANTHROPIC_API_KEY, else ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read —
-    chela's own or otherwise.
+    chela's own or otherwise — unless --auth subscription: then a bare Anthropic model (and
+    every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
+    in Claude Code's shape (identity system line + oauth beta header), which Anthropic
+    requires for that token. Non-Anthropic primaries ignore the flag (chela#247, #473).
 
 EXIT CODES:
     0   clean (completed/stopped)    1   task failed (done_failure/turn_failed)
@@ -1802,7 +1813,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     // Resolved separately from every other startup step so an auth failure is exit 3, not a
     // generic internal error. Model-aware: an `agent/` run authenticates via the subprocess.
     // --auth subscription: explicit opt-in to stored OAuth token (chela#103 M4 invariant).
-    let auth = if options.auth == Some(AuthChoice::Subscription) {
+    let auth = if options.auth == Some(AuthChoice::Subscription)
+        && subscription_auth_applies(&model)
+    {
         let oauth_config = config
             .oauth()
             .cloned()
@@ -1820,9 +1833,20 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                         "stored OAuth token is expired — run `chela login` to refresh",
                     ));
                 }
-                chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
-                    tokens.access_token,
-                ))
+                let auth = chela_providers::AuthSource::BearerToken(
+                    chela_providers::Credential::new(tokens.access_token),
+                );
+                // Forward guard (review, chela#247): the Claude Code request shape is keyed on
+                // the token prefix. If Anthropic ever changes the format, say so here instead
+                // of letting the operator meet the opaque 429 again.
+                if !auth.is_subscription_oauth() {
+                    eprintln!(
+                        "[auth] WARNING: stored OAuth token does not look like an Anthropic \
+                         subscription token (expected sk-ant-oat…); the request will not get \
+                         the Claude Code shape and will likely be refused (chela#247)"
+                    );
+                }
+                auth
             }
             Ok(None) => {
                 return Err(fail(
@@ -1838,6 +1862,12 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             }
         }
     } else {
+        if options.auth == Some(AuthChoice::Subscription) {
+            eprintln!(
+                "[auth] --auth subscription applies to Anthropic models only — {model} keeps its own \
+                 credential; Anthropic --fallback candidates still use the stored token (chela#473)"
+            );
+        }
         match resolve_startup_auth(&model) {
             Ok(auth) => auth,
             Err(error) => {
@@ -4104,6 +4134,16 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    /// chela#473: the subscription flag must not hijack a GLM/OpenAI/Codex primary.
+    #[test]
+    fn subscription_auth_is_anthropic_only() {
+        assert!(super::subscription_auth_applies("claude-sonnet-5"));
+        assert!(super::subscription_auth_applies("agent/claude-opus-4-6"));
+        assert!(!super::subscription_auth_applies("glm-5.2"));
+        assert!(!super::subscription_auth_applies("gpt-5.5"));
+        assert!(!super::subscription_auth_applies("chatgpt-codex/gpt-5.5"));
+    }
+
     use super::delegation_callback_outcome;
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,

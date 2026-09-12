@@ -86,7 +86,10 @@ chela-tools = 6890
 # check before string sniffing + FallbackApiClient::rollback_failed_turn (~47 prod
 # LOC, mostly contract comments). A transient error now preserves the conversation
 # instead of resetting it — the exact failure the issue reports.
-chela-providers = 6720
+# 6720 -> 6800 (chela#247/#473): subscription request shape — SystemPrompt string|blocks
+# type, OAuth-token detection on the credential, Claude Code identity block + oauth beta
+# header in build_raw_request (+~70).
+chela-providers = 6800
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -227,7 +230,8 @@ chela-rpc = 1500
 # 4160 -> 4360 (chela#440): content store — `chela store` CLI subcommand (+200).
 # 4360 -> 4380 (chela#440 review fix): run_store() + arg parsing slightly over estimate (+20).
 # Approved: นุด 2026-09-09.
-chela = 4380
+# 4380 -> 4400 (chela#473): --auth subscription is Anthropic-only — helper + notice + help text.
+chela = 4400
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -401,7 +405,7 @@ chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # flows back exactly once, None preserved, reset drops stored state, plus the
 # ScriptedClient recording hooks those tests assert against.
 # 5458 -> 5562 (chela#463): sticky-reset regression tests — model-gone reset, request-shaped error keeps sticky, is_model_gone table (+104). Re-baselined with ci/update-loc-baselines.sh (chela#462).
-chela-providers = 5562 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
+chela-providers = 5669 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
@@ -491,4 +495,4 @@ chela-transport = 1180
 # 1972 -> 1981 (chela#412 Phase 2): +9 continue_session_id: None in test constructors.
 # 1981 -> 2007 (chela#412 Phase 2b/3): profile/mcp/recall/orchestrate fields in test constructors.
 # 2007 -> 2020 (chela#462): reconciled by ci/update-loc-baselines.sh — 13 test lines already on main; the gate had warned "+13 vs baseline" since.
-chela = 2020
+chela = 2029

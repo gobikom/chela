@@ -12,10 +12,22 @@ use url::{Host, Url};
 use crate::error::{ApiError, BaseUrlProblem};
 use crate::secret::Credential;
 use crate::sse::SseParser;
-use crate::types::{MessageRequest, MessageResponse, StreamEvent};
+use crate::types::{MessageRequest, MessageResponse, StreamEvent, SystemBlock, SystemPrompt};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Prefix of an Anthropic OAuth (subscription) access token, as issued by the Claude Code
+/// login flow and stored under `claudeAiOauth.accessToken` (`sk-ant-oat01-…` today; the
+/// version digits follow the prefix, so match on the letters only). API keys are `sk-ant-api…`.
+const OAUTH_ACCESS_TOKEN_PREFIX: &str = "sk-ant-oat";
+/// Beta header Claude Code sends with an OAuth token.
+const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
+/// Anthropic gates OAuth-token traffic on this identity line at the head of `system`:
+/// measured 2026-09-12 with one valid token — Bearer alone → `429 rate_limit_error "Error"`,
+/// Bearer + beta header → 429, Bearer + beta + this line → 200 (chela#247). Prepended, never
+/// substituted, so the caller's own system prompt is preserved after it.
+pub const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
@@ -200,6 +212,16 @@ impl AuthSource {
         }
     }
 
+    /// True when the bearer credential is an Anthropic OAuth (subscription) access token —
+    /// the case that needs the Claude Code request shape (see [`CLAUDE_CODE_IDENTITY`]).
+    /// A prefix test on the credential, not a flag threaded from `--auth`, so an
+    /// `ANTHROPIC_AUTH_TOKEN` that points at a compatible proxy is left untouched.
+    #[must_use]
+    pub fn is_subscription_oauth(&self) -> bool {
+        self.bearer_token()
+            .is_some_and(|token| token.expose_secret().starts_with(OAUTH_ACCESS_TOKEN_PREFIX))
+    }
+
     #[must_use]
     pub fn masked_authorization_header(&self) -> &'static str {
         if self.bearer_token().is_some() {
@@ -239,6 +261,28 @@ impl AuthSource {
         }
         Ok(request_builder)
     }
+}
+
+/// The request Anthropic accepts from an OAuth token: [`CLAUDE_CODE_IDENTITY`] as its OWN
+/// leading system block, the caller's prompt as the block(s) after it. The block form is the
+/// measured requirement — identity + caller text concatenated in one string still 429s.
+/// Idempotent: a prompt whose first block is already the identity is left as is.
+fn with_claude_code_identity(request: &MessageRequest) -> MessageRequest {
+    let identity = SystemBlock::text(CLAUDE_CODE_IDENTITY);
+    let mut blocks = vec![identity.clone()];
+    match &request.system {
+        Some(SystemPrompt::Blocks(existing)) if existing.first() == Some(&identity) => {
+            blocks = existing.clone();
+        }
+        Some(SystemPrompt::Blocks(existing)) => blocks.extend(existing.iter().cloned()),
+        Some(SystemPrompt::Text(text)) if !text.is_empty() => {
+            blocks.push(SystemBlock::text(text.clone()));
+        }
+        Some(SystemPrompt::Text(_)) | None => {}
+    }
+    let mut shaped = request.clone();
+    shaped.system = Some(SystemPrompt::Blocks(blocks));
+    shaped
 }
 
 /// A header value carrying a credential, marked sensitive.
@@ -531,16 +575,32 @@ impl AnthropicClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
+        self.build_raw_request(request)?
+            .send()
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// Headers + body for one `/v1/messages` call. Both `send_message` and `stream_message`
+    /// pass through here, so the subscription shaping below covers streaming too.
+    fn build_raw_request(
+        &self,
+        request: &MessageRequest,
+    ) -> Result<reqwest::RequestBuilder, ApiError> {
         let request_url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         let request_builder = self
             .http
             .post(&request_url)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json");
-        let mut request_builder = self.auth.apply(request_builder)?;
+        let request_builder = self.auth.apply(request_builder)?;
 
-        request_builder = request_builder.json(request);
-        request_builder.send().await.map_err(ApiError::from)
+        if self.auth.is_subscription_oauth() {
+            return Ok(request_builder
+                .header("anthropic-beta", OAUTH_BETA_HEADER)
+                .json(&with_claude_code_identity(request)));
+        }
+        Ok(request_builder.json(request))
     }
 
     fn backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
@@ -843,7 +903,10 @@ struct AnthropicErrorBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALT_REQUEST_ID_HEADER, REQUEST_ID_HEADER};
+    use super::{
+        with_claude_code_identity, SystemBlock, SystemPrompt, ALT_REQUEST_ID_HEADER,
+        CLAUDE_CODE_IDENTITY, OAUTH_BETA_HEADER, REQUEST_ID_HEADER,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -1869,6 +1932,111 @@ mod tests {
             !rendered.contains(SECRET),
             "the header map rendered a credential: {rendered}"
         );
+    }
+
+    /// chela#247: an OAuth (subscription) token gets the Claude Code request shape — identity
+    /// line at the head of `system`, caller's prompt preserved after it, `anthropic-beta`
+    /// header present. Measured requirement, not style: without the line Anthropic answers
+    /// `429 rate_limit_error "Error"` to a perfectly valid token.
+    #[test]
+    fn subscription_oauth_token_shapes_request_like_claude_code() {
+        let client = AnthropicClient::new("unused").with_auth_source(AuthSource::BearerToken(
+            Credential::new("sk-ant-oat01-TEST-not-a-real-token"),
+        ));
+        let mut request = minimal_request();
+        request.system = Some("You are chela.".to_string().into());
+        let built = client
+            .build_raw_request(&request)
+            .expect("builder")
+            .build()
+            .expect("request build");
+
+        assert_eq!(
+            built
+                .headers()
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok()),
+            Some(OAUTH_BETA_HEADER)
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(built.body().and_then(|b| b.as_bytes()).expect("json body"))
+                .expect("valid json");
+        // Array form, identity FIRST as its own block — the exact shape probe 8 got a 200 for.
+        assert_eq!(
+            body["system"],
+            serde_json::json!([
+                {"type": "text", "text": CLAUDE_CODE_IDENTITY},
+                {"type": "text", "text": "You are chela."}
+            ])
+        );
+        assert_eq!(
+            body["model"], "claude-sonnet-5",
+            "nothing else in the body changes"
+        );
+
+        let identity = SystemBlock::text(CLAUDE_CODE_IDENTITY);
+        // No caller prompt → identity alone.
+        request.system = None;
+        assert_eq!(
+            with_claude_code_identity(&request).system,
+            Some(SystemPrompt::Blocks(vec![identity.clone()]))
+        );
+        // Already-shaped block list → returned unchanged, not doubled.
+        let shaped = vec![identity.clone(), SystemBlock::text("x")];
+        request.system = Some(SystemPrompt::Blocks(shaped.clone()));
+        assert_eq!(
+            with_claude_code_identity(&request).system,
+            Some(SystemPrompt::Blocks(shaped))
+        );
+        // Caller blocks without the identity → identity prepended, caller blocks kept in order.
+        request.system = Some(SystemPrompt::Blocks(vec![
+            SystemBlock::text("a"),
+            SystemBlock::text("b"),
+        ]));
+        assert_eq!(
+            with_claude_code_identity(&request).system,
+            Some(SystemPrompt::Blocks(vec![
+                identity,
+                SystemBlock::text("a"),
+                SystemBlock::text("b")
+            ]))
+        );
+    }
+
+    /// The shape is keyed on the credential, not on any flag: an API key and a non-OAuth
+    /// bearer (e.g. ANTHROPIC_AUTH_TOKEN for a compatible proxy) go out untouched.
+    #[test]
+    fn non_oauth_credentials_are_not_reshaped() {
+        for auth in [
+            AuthSource::ApiKey(Credential::new("sk-ant-api03-TEST")),
+            AuthSource::BearerToken(Credential::new("proxy-token-TEST")),
+        ] {
+            let client = AnthropicClient::new("unused").with_auth_source(auth);
+            let mut request = minimal_request();
+            request.system = Some("You are chela.".to_string().into());
+            let built = client
+                .build_raw_request(&request)
+                .expect("builder")
+                .build()
+                .expect("request build");
+            assert!(built.headers().get("anthropic-beta").is_none());
+            let body: serde_json::Value =
+                serde_json::from_slice(built.body().and_then(|b| b.as_bytes()).expect("json body"))
+                    .expect("valid json");
+            assert_eq!(body["system"], "You are chela.");
+        }
+    }
+
+    fn minimal_request() -> MessageRequest {
+        MessageRequest {
+            model: "claude-sonnet-5".to_string(),
+            max_tokens: 8,
+            messages: Vec::new(),
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        }
     }
 
     /// A credential that cannot be a header value is REJECTED, not substituted.

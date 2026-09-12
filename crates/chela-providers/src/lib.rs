@@ -64,7 +64,7 @@ pub use types::{
     ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
     InputContentBlock, InputMessage, MessageDelta, MessageDeltaEvent, MessageRequest,
     MessageResponse, MessageStartEvent, MessageStopEvent, OutputContentBlock, StreamEvent,
-    ToolChoice, ToolDefinition, ToolResultContentBlock, Usage,
+    SystemBlock, SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock, Usage,
 };
 
 /// Runs `body`, which MUST panic, and returns the panic message.

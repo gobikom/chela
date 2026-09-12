@@ -1289,7 +1289,11 @@ mod tests {
         // `expose_secret_returns_the_value` that the boundary actually returns the value —
         // without which every caller could be broken and no redaction test would notice.
         const KNOWN_CALL_SITES: &[(&str, usize)] = &[
-            ("crates/chela-providers/src/client.rs", 4),
+            // client.rs: 2 header constructions in `AuthSource::apply` + 2 oauth-crossing
+            // sites in `load_saved_oauth_token` (chela#79) + `AuthSource::is_subscription_oauth`
+            // (chela#247), which reads the credential only to test its `sk-ant-oat` prefix —
+            // nothing leaves the function; the byte string is never formatted or stored.
+            ("crates/chela-providers/src/client.rs", 5),
             ("crates/chela-providers/src/oauth.rs", 9),
             // openai.rs:59 — sends API key as Bearer token in Authorization header
             ("crates/chela-providers/src/openai.rs", 1),

@@ -2454,7 +2454,8 @@ impl ApiClient for AnthropicRuntimeClient {
             model: api_model,
             max_tokens: self.loop_config.max_output_tokens,
             messages: convert_messages(&request.messages),
-            system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n")),
+            system: (!request.system_prompt.is_empty())
+                .then(|| request.system_prompt.join("\n\n").into()),
             tools: (!tools.is_empty()).then_some(tools),
             tool_choice: (!self.allowed_tools.is_empty()).then_some(ToolChoice::Auto),
             stream: true,
