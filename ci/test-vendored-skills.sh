@@ -5,8 +5,10 @@
 # broken script, drops the repo-local rules from one agent tree, or bakes a foreign checkout
 # path into the .codex pointers would merge green. This test fails closed on each of those.
 #
-#   0. No symlink or gitlink anywhere under .claude or .codex (disk and index), and the
-#      three vendored trees are actually tracked.
+#   0. No symlink or gitlink committed anywhere under .claude or .codex (index), no disk
+#      symlink at the .claude/.codex roots or inside the three vendored trees (.claude/skills,
+#      .codex/skills, .codex/prompts) — dev-local untracked symlinks elsewhere are allowed
+#      (#476) — and the three vendored trees are tracked.
 #   1. The vendored gate tests run and pass (both agent trees), in a private TMPDIR.
 #   2. .codex/skills/gate/rules/ is byte-identical to .claude/skills/gate/rules/ — the
 #      Codex runtime resolves rules relative to ITS OWN script dir (detect-project.ts), so a
@@ -43,15 +45,16 @@ PROMPTS=.codex/prompts
 for d in "$CLAUDE/gate" "$CODEX/gate" "$CLAUDE/gate/rules" "$CODEX/gate/rules" "$CLAUDE/gate/scripts/__tests__" "$CODEX/gate/scripts/__tests__" "$PROMPTS"; do
   [ -d "$d" ] || fail "$d missing — a check that would have covered it cannot run"
 done
-# 0. No symlink anywhere under the agent roots .claude and .codex — the root itself, a
-# skill directory, a prompt file or deeper. A symlinked component is resolved by the kernel
-# before any check below stats it, so every check would run against content that is not in
-# the repository (round-3/4 security review: a committed `.codex -> /elsewhere` made every
-# arm below read the foreign tree and pass). Checked on disk AND in the index (mode 120000 /
-# 160000), so a link committed but not checked out is caught too; a tool error here is a
-# failure with its stderr shown, never "no links found".
-if ! links=$(find .claude .codex -type l 2>&1); then fail "find failed while scanning for symlinks: $links"; fi
-[ -z "$links" ] || { printf '%s\n' "$links" | sed -n '1,5p'; fail "symlink inside a vendored agent root"; }
+# 0. DISK: no symlink at the roots themselves (.claude/.codex) or inside the vendored trees
+# (.claude/skills, .codex/skills, .codex/prompts). Dev-local untracked symlinks under
+# .claude/agents/, .claude/commands/, .claude/hooks/ (PRP framework installs) are allowed —
+# they are gitignored and never reach CI (chela#476).
+# INDEX: full .claude/.codex scan (mode 120000/160000) — committed symlinks anywhere are bad.
+for root in .claude .codex; do
+  [ ! -L "$root" ] || fail "$root itself is a symlink"
+done
+if ! links=$(find "$CLAUDE" "$CODEX" "$PROMPTS" -type l 2>&1); then fail "find failed while scanning for symlinks: $links"; fi
+[ -z "$links" ] || { printf '%s\n' "$links" | sed -n '1,5p'; fail "symlink inside a vendored skill tree"; }
 if ! index=$(git ls-files -s -- .claude .codex 2>&1); then fail "git ls-files failed: $index"; fi
 ilinks=$(printf '%s\n' "$index" | awk '$1 == "120000" || $1 == "160000" {print $4}' | sed -n '1,5p')
 [ -z "$ilinks" ] || { printf '%s\n' "$ilinks"; fail "symlink or gitlink committed inside a vendored agent root"; }
