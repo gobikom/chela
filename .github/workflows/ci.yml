@@ -22,7 +22,10 @@ env:
   # `env -i PATH=<this PATH> unshare --user --map-root-user --mount ... pivot_root` — exit
   # 127, `pivot_root: not found` — versus exit 0 with `/usr/sbin` appended. The runner
   # itself has always been able to confine (`kernel.unprivileged_userns_clone=1`).
-  PATH: /home/goko/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
+  # `/home/goko/.bun/bin` for the vendored-skills gate (`bun test` over .claude/skills/gate);
+  # the gate hard-fails when bun is missing rather than skipping, so the PATH entry is
+  # load-bearing (chela#465 review).
+  PATH: /home/goko/.cargo/bin:/home/goko/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
 
 jobs:
   check:
@@ -70,6 +73,12 @@ jobs:
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
         run: ci/test-claim-drift.sh
+      # The vendored gate skill (.claude/skills/gate + .codex mirror) is the config that
+      # constrains this repo's merges; a skill sync replaces it wholesale and nothing else here
+      # executes it. Runs its tests, asserts the .codex rules mirror and canonical pointer
+      # paths (chela#465 review).
+      - name: vendored-skills gate
+        run: ci/test-vendored-skills.sh
       # Before cargo check, because a formatting failure is the cheapest one to report and
       # needs no build. The tree was swept fmt-clean in the same PR that added this step:
       # a gate without a sweep fails on its first run, and a sweep without a gate drifts

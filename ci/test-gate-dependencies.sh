@@ -84,6 +84,10 @@ EXTERNAL_TOOLS="jq yq"
 #                                third-party module. No-arg run is check-only (exit 3 on
 #                                drift, never writes), so running it under the shim here is
 #                                side-effect-free (chela#223 / #462).
+#   test-vendored-skills.sh      bash + bun + coreutils diff/find/grep/awk; bun is a hard
+#                                dependency the gate fails closed on (`command -v bun`),
+#                                and is not shimmed here. No third-party Python module, no
+#                                jq/yq — verified exit 0 under the shim (chela#465).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -99,6 +103,7 @@ ci/test-ci-integrity-guard.sh
 ci/test-orchestrate.sh
 ci/stub-chela-orchestrate.sh
 ci/update-loc-baselines.sh
+ci/test-vendored-skills.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
