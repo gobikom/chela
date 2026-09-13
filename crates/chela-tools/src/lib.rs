@@ -2637,6 +2637,7 @@ pub fn assistant_events_from_stream(
     // BTreeMap, not HashMap: the flush below must be deterministic in index order.
     let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut saw_stop = false;
+    let mut dropped = 0u32;
     // ONE usage figure per assistant message, accumulated across the frames that carry
     // pieces of it and emitted once at the end. See `merge_usage` for why, and for what
     // emitting two of these would do.
@@ -2654,13 +2655,15 @@ pub fn assistant_events_from_stream(
                 // index it has. Normally empty — a tool call here would be unusual.
                 for (position, block) in start.message.content.into_iter().enumerate() {
                     let index = u32::try_from(position).unwrap_or(u32::MAX);
-                    if let Some(tool) = push_output_block(block, &mut events, true) {
+                    if let Some(tool) = push_output_block(block, &mut events, true, &mut dropped) {
                         pending_tools.insert(index, tool);
                     }
                 }
             }
             ApiStreamEvent::ContentBlockStart(start) => {
-                if let Some(tool) = push_output_block(start.content_block, &mut events, true) {
+                if let Some(tool) =
+                    push_output_block(start.content_block, &mut events, true, &mut dropped)
+                {
                     pending_tools.insert(start.index, tool);
                 }
             }
@@ -2675,6 +2678,13 @@ pub fn assistant_events_from_stream(
                         input.push_str(&partial_json);
                     }
                 }
+                // Thinking is not rendered and not replayed (chela#475): the block's own
+                // `content_block_start` returned None from `push_output_block`, so there is
+                // no pending entry for this index and nothing to append to. Same for a
+                // delta type serde did not recognise.
+                ContentBlockDelta::ThinkingDelta { .. }
+                | ContentBlockDelta::SignatureDelta { .. }
+                | ContentBlockDelta::Unknown => {}
             },
             ApiStreamEvent::ContentBlockStop(stop) => {
                 if let Some((id, name, input)) = pending_tools.remove(&stop.index) {
@@ -2699,6 +2709,7 @@ pub fn assistant_events_from_stream(
     for (_, (id, name, input)) in std::mem::take(&mut pending_tools) {
         events.push(AssistantEvent::ToolUse { id, name, input });
     }
+    warn_if_only_dropped(&events, dropped);
 
     // EXACTLY ONE Usage event, and that is not tidiness. `build_assistant_message` in
     // the kernel does `usage = Some(value)` — last event wins — so emitting one from
@@ -2805,6 +2816,7 @@ fn push_output_block(
     block: OutputContentBlock,
     events: &mut Vec<AssistantEvent>,
     streaming_tool_input: bool,
+    dropped: &mut u32,
 ) -> Option<(String, String, String)> {
     match block {
         OutputContentBlock::Text { text } => {
@@ -2824,17 +2836,48 @@ fn push_output_block(
             };
             Some((id, name, initial_input))
         }
+        // Dropped on purpose (chela#475): chela never requests extended thinking, the block
+        // arrives unprompted, and replaying it requires its signature. Before this arm existed
+        // the enum rejected the whole message and the turn failed with `unknown variant
+        // thinking` — every later turn of a sticky-fallback session with it. `Unknown` is
+        // any block type serde did not recognise, kept alive for the same reason. Counted so
+        // a turn that had NOTHING else can say why it came back empty (see `warn_if_only_dropped`).
+        OutputContentBlock::Thinking { .. }
+        | OutputContentBlock::RedactedThinking { .. }
+        | OutputContentBlock::Unknown => {
+            *dropped += 1;
+            None
+        }
+    }
+}
+
+/// A turn whose only content was dropped blocks reaches the kernel empty and fails there
+/// with "assistant stream produced no content" — true, but it hides the actual cause. Say
+/// it here, once, and only in that case: every ordinary thinking+text turn stays quiet.
+fn warn_if_only_dropped(events: &[AssistantEvent], dropped: u32) {
+    let visible = events.iter().any(|event| {
+        matches!(event, AssistantEvent::TextDelta(text) if !text.is_empty())
+            || matches!(event, AssistantEvent::ToolUse { .. })
+    });
+    if dropped > 0 && !visible {
+        eprintln!(
+            "[chela] turn carried only {dropped} thinking/unknown content block(s) and no text or tool_use — \
+             the kernel will report it as an empty turn (chela#475)"
+        );
     }
 }
 
 fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
     let mut events = Vec::new();
+    let mut dropped = 0u32;
 
     for block in response.content {
-        if let Some((id, name, input)) = push_output_block(block, &mut events, false) {
+        if let Some((id, name, input)) = push_output_block(block, &mut events, false, &mut dropped)
+        {
             events.push(AssistantEvent::ToolUse { id, name, input });
         }
     }
+    warn_if_only_dropped(&events, dropped);
 
     // A non-streaming response states the whole usage in one object, so there is nothing
     // to accumulate — but it goes through the same conversion so the two paths cannot
@@ -3112,6 +3155,255 @@ mod tests {
     use chela_providers::AuthSource;
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    /// chela#475: thinking blocks are parsed and DROPPED — the surrounding text and tool
+    /// blocks survive on both the streaming and the non-streaming path, and the turn no
+    /// longer fails. Before: `unknown variant thinking` on the first frame, every turn.
+    #[test]
+    fn thinking_blocks_are_dropped_and_the_rest_of_the_turn_survives() {
+        use super::{assistant_events_from_stream, response_to_events, AssistantEvent};
+        use chela_providers::{
+            ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+            ContentBlockStopEvent, MessageResponse, MessageStopEvent, OutputContentBlock,
+            StreamEvent, Usage,
+        };
+
+        let stream = vec![
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 0,
+                content_block: OutputContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: None,
+                },
+            }),
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: 0,
+                delta: ContentBlockDelta::ThinkingDelta {
+                    thinking: "private reasoning".to_string(),
+                },
+            }),
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: 0,
+                delta: ContentBlockDelta::SignatureDelta {
+                    signature: "sig".to_string(),
+                },
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 0 }),
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 1,
+                content_block: OutputContentBlock::RedactedThinking {
+                    data: "opaque".to_string(),
+                },
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 1 }),
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 2,
+                content_block: OutputContentBlock::Text {
+                    text: String::new(),
+                },
+            }),
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: 2,
+                delta: ContentBlockDelta::TextDelta {
+                    text: "visible answer".to_string(),
+                },
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 2 }),
+            StreamEvent::MessageStop(MessageStopEvent {}),
+        ];
+        let (events, finished) = assistant_events_from_stream(stream);
+        assert!(finished, "the provider's message_stop must still be seen");
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::TextDelta("visible answer".to_string()),
+                AssistantEvent::MessageStop,
+            ],
+            "only the text block reaches the kernel; no thinking text leaks: {events:?}"
+        );
+
+        let response = MessageResponse {
+            id: "msg_1".to_string(),
+            kind: "message".to_string(),
+            role: "assistant".to_string(),
+            content: vec![
+                OutputContentBlock::Thinking {
+                    thinking: "private".to_string(),
+                    signature: Some("sig".to_string()),
+                },
+                OutputContentBlock::Text {
+                    text: "answer".to_string(),
+                },
+            ],
+            model: "claude-sonnet-5".to_string(),
+            stop_reason: Some("end_turn".to_string()),
+            stop_sequence: None,
+            usage: Usage {
+                input_tokens: 1,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 1,
+            },
+            request_id: None,
+        };
+        let events = response_to_events(response);
+        assert!(
+            matches!(events.first(), Some(AssistantEvent::TextDelta(t)) if t == "answer"),
+            "non-streaming path keeps the text and drops the thinking: {events:?}"
+        );
+        assert!(
+            !format!("{events:?}").contains("private"),
+            "thinking text must not reach the kernel: {events:?}"
+        );
+    }
+
+    /// The riskier shapes (chela#478 review): a turn that is ONLY thinking, a turn that is
+    /// thinking + tool_use with no text, and a block type serde has never heard of. A real
+    /// stream opens with message_start, so that frame is present here too.
+    #[test]
+    fn thinking_only_and_unknown_block_turns_stay_well_formed() {
+        use super::{assistant_events_from_stream, AssistantEvent};
+        use chela_providers::{
+            ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+            ContentBlockStopEvent, MessageResponse, MessageStartEvent, MessageStopEvent,
+            OutputContentBlock, StreamEvent, Usage,
+        };
+
+        let start = || {
+            StreamEvent::MessageStart(MessageStartEvent {
+                message: MessageResponse {
+                    id: "msg_2".to_string(),
+                    kind: "message".to_string(),
+                    role: "assistant".to_string(),
+                    content: vec![],
+                    model: "claude-sonnet-5".to_string(),
+                    stop_reason: None,
+                    stop_sequence: None,
+                    usage: Usage {
+                        input_tokens: 10,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                        output_tokens: 0,
+                    },
+                    request_id: None,
+                },
+            })
+        };
+        let thinking_block = |index: u32| {
+            vec![
+                StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                    index,
+                    content_block: OutputContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: None,
+                    },
+                }),
+                StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                    index,
+                    delta: ContentBlockDelta::ThinkingDelta {
+                        thinking: "hidden".to_string(),
+                    },
+                }),
+                StreamEvent::ContentBlockStop(ContentBlockStopEvent { index }),
+            ]
+        };
+
+        // 1. thinking only, provider finished: a well-formed but EMPTY turn — usage still
+        //    counted (thinking tokens are billed), message_stop still seen, no synthesis
+        //    needed. The kernel reports "no content"; `warn_if_only_dropped` names the cause.
+        let mut only = vec![start()];
+        only.extend(thinking_block(0));
+        only.push(StreamEvent::MessageStop(MessageStopEvent {}));
+        let (events, finished) = assistant_events_from_stream(only);
+        assert!(finished);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AssistantEvent::TextDelta(_) | AssistantEvent::ToolUse { .. }
+            )),
+            "nothing visible must be invented for a thinking-only turn: {events:?}"
+        );
+        // Order is [MessageStop, Usage] here: the organic stop is pushed as it arrives and
+        // the single merged Usage after the loop (chela#108) — the kernel takes either order.
+        assert!(
+            events.iter().any(|e| matches!(e, AssistantEvent::Usage(_)))
+                && events
+                    .iter()
+                    .any(|e| matches!(e, AssistantEvent::MessageStop)),
+            "usage and message_stop survive: {events:?}"
+        );
+
+        // 2. thinking + tool_use, no text: the tool call must be emitted intact.
+        let mut with_tool = vec![start()];
+        with_tool.extend(thinking_block(0));
+        with_tool.extend([
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 1,
+                content_block: OutputContentBlock::ToolUse {
+                    id: "toolu_1".to_string(),
+                    name: "bash".to_string(),
+                    input: serde_json::json!({}),
+                },
+            }),
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: 1,
+                delta: ContentBlockDelta::InputJsonDelta {
+                    partial_json: r#"{"command":"true"}"#.to_string(),
+                },
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 1 }),
+            StreamEvent::MessageStop(MessageStopEvent {}),
+        ]);
+        let (events, finished) = assistant_events_from_stream(with_tool);
+        assert!(finished);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AssistantEvent::ToolUse { id, name, input }
+                    if id == "toolu_1" && name == "bash" && input == r#"{"command":"true"}"#
+            )),
+            "tool call next to a thinking block must survive intact: {events:?}"
+        );
+        assert!(!format!("{events:?}").contains("hidden"));
+
+        // 3. an unknown block type parses to `Unknown` and is dropped like thinking.
+        let unknown: OutputContentBlock = serde_json::from_str(
+            r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}"#,
+        )
+        .expect("unknown block types must not fail deserialisation (chela#475 class)");
+        assert_eq!(unknown, OutputContentBlock::Unknown);
+        let unknown_delta: ContentBlockDelta =
+            serde_json::from_str(r#"{"type":"citations_delta","citation":{}}"#)
+                .expect("unknown delta types must not fail deserialisation");
+        assert_eq!(unknown_delta, ContentBlockDelta::Unknown);
+        let (events, finished) = assistant_events_from_stream(vec![
+            start(),
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 0,
+                content_block: OutputContentBlock::Unknown,
+            }),
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: 0,
+                delta: ContentBlockDelta::Unknown,
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 0 }),
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 1,
+                content_block: OutputContentBlock::Text {
+                    text: "still here".to_string(),
+                },
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 1 }),
+            StreamEvent::MessageStop(MessageStopEvent {}),
+        ]);
+        assert!(finished);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AssistantEvent::TextDelta(t) if t == "still here")),
+            "text next to an unknown block survives: {events:?}"
+        );
+    }
 
     #[test]
     fn exposes_exactly_the_thirteen_v0_tools() {

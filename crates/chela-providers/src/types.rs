@@ -169,6 +169,19 @@ pub enum OutputContentBlock {
         name: String,
         input: Value,
     },
+    // Extended thinking (chela#475): parsed so neighbouring blocks survive; consumers drop it.
+    Thinking {
+        thinking: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    RedactedThinking {
+        data: String,
+    },
+    // Any block type chela does not know (server_tool_use, mcp_tool_use, whatever ships
+    // next). #475's real bug was structural: an unrecognised `type` failed the whole turn.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,8 +235,20 @@ pub struct ContentBlockDeltaEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlockDelta {
-    TextDelta { text: String },
-    InputJsonDelta { partial_json: String },
+    TextDelta {
+        text: String,
+    },
+    InputJsonDelta {
+        partial_json: String,
+    },
+    ThinkingDelta {
+        thinking: String,
+    },
+    SignatureDelta {
+        signature: String,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +272,67 @@ pub enum StreamEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::Usage;
+    use super::{ContentBlockDelta, OutputContentBlock, StreamEvent, Usage};
+
+    /// chela#475 regression, kept here rather than in sse.rs because sse.rs is a
+    /// byte-identical vendor COPY (vendor/MANIFEST.md) and the failing step was the JSON
+    /// payload, not the frame framing. These are the documented wire shapes for extended
+    /// thinking; before the variants existed the first one failed with `unknown variant
+    /// thinking` and took the whole turn down (merger's sonnet fallback hop, 2026-09-12).
+    #[test]
+    fn thinking_payloads_deserialize_instead_of_rejecting_the_turn() {
+        let start: StreamEvent = serde_json::from_str(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        )
+        .expect("thinking block start parses");
+        assert!(matches!(
+            start,
+            StreamEvent::ContentBlockStart(ref e)
+                if e.index == 0
+                    && e.content_block
+                        == OutputContentBlock::Thinking { thinking: String::new(), signature: None }
+        ));
+
+        let delta: StreamEvent = serde_json::from_str(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me check"}}"#,
+        )
+        .expect("thinking delta parses");
+        assert!(matches!(
+            delta,
+            StreamEvent::ContentBlockDelta(ref e)
+                if e.delta == ContentBlockDelta::ThinkingDelta { thinking: "Let me check".to_string() }
+        ));
+
+        let signature: StreamEvent = serde_json::from_str(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCgIYAhIM"}}"#,
+        )
+        .expect("signature delta parses");
+        assert!(matches!(
+            signature,
+            StreamEvent::ContentBlockDelta(ref e)
+                if e.delta == ContentBlockDelta::SignatureDelta { signature: "EqQBCgIYAhIM".to_string() }
+        ));
+
+        let redacted: StreamEvent = serde_json::from_str(
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"EmwKAhgBEgy3"}}"#,
+        )
+        .expect("redacted thinking parses");
+        assert!(matches!(
+            redacted,
+            StreamEvent::ContentBlockStart(ref e)
+                if e.content_block == OutputContentBlock::RedactedThinking { data: "EmwKAhgBEgy3".to_string() }
+        ));
+
+        // A full non-streaming message with a thinking block ahead of the text — the exact
+        // shape merger's event log recorded — must parse too.
+        let message: super::MessageResponse = serde_json::from_str(
+            r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5",
+                "content":[{"type":"thinking","thinking":"hidden","signature":"sig"},{"type":"text","text":"ok"}],
+                "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        )
+        .expect("message with a thinking block parses");
+        assert_eq!(message.content.len(), 2);
+    }
 
     #[test]
     fn total_tokens_saturates_instead_of_overflowing() {

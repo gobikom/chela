@@ -89,7 +89,12 @@ chela-tools = 6890
 # 6720 -> 6800 (chela#247/#473): subscription request shape — SystemPrompt string|blocks
 # type, OAuth-token detection on the credential, Claude Code identity block + oauth beta
 # header in build_raw_request (+~70).
-chela-providers = 6800
+# 6800 -> 6820 (chela#475): thinking / redacted_thinking output blocks, thinking_delta /
+# signature_delta deltas, and a serde(other) Unknown arm on both enums so an unknown
+# block type never fails a turn again (+~20 after rustfmt). Bump flagged in PR #478.
+# (No square brackets in this section: ci/test-loc-gate.sh's fixture parser ends the
+# budgets block at the first one.)
+chela-providers = 6820
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -405,7 +410,8 @@ chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # flows back exactly once, None preserved, reset drops stored state, plus the
 # ScriptedClient recording hooks those tests assert against.
 # 5458 -> 5562 (chela#463): sticky-reset regression tests — model-gone reset, request-shaped error keeps sticky, is_model_gone table (+104). Re-baselined with ci/update-loc-baselines.sh (chela#462).
-chela-providers = 5669 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
+# 5669 -> 5737 (chela#475): sse thinking/redacted_thinking frame fixtures (+68).
+chela-providers = 5724 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
@@ -446,7 +452,9 @@ chela-rpc = 614
 # 4940 -> 4993 (chela#418): write/edit refuse .git/** and .gitattributes (9 spellings +
 # look-alikes stay writable).
 # 4993 -> 4997 (chela#440): content_store/peek/load tool dispatch tests.
-chela-tools = 4997
+# 4997 -> 5238 (chela#475): thinking / unknown content-block drop tests (streaming +
+# non-streaming, thinking-only, thinking+tool_use, unknown block/delta types).
+chela-tools = 5238
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
