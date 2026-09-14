@@ -433,6 +433,10 @@ impl ApiClient for FallbackApiClient {
             }
         }
     }
+
+    fn active_model(&self) -> Option<&str> {
+        Some(&self.groups[self.active_group].models[self.active_model].model_name)
+    }
 }
 
 /// Provider statuses: the endpoint itself is failing.
@@ -473,6 +477,12 @@ const MODEL_PHRASES: &[&str] = &[
     "overloaded",
     "at capacity",
 ];
+/// chela#472: request-level errors that no fallback can fix — the conversation
+/// itself is the problem. Checked BEFORE provider/model phrases so a wrapper
+/// status (e.g. 502 "bad gateway" from the Responses API) does not mask them.
+/// Uses the shared constant from chela-context to stay in sync with
+/// `RuntimeError::is_context_overflow()` in chela-kernel.
+use chela_context::CONTEXT_OVERFLOW_PHRASES as REQUEST_ERROR_PHRASES;
 
 fn has_status_context(lower: &str, code: &str) -> bool {
     STATUS_CONTEXTS
@@ -524,6 +534,15 @@ fn classify(error: &RuntimeError) -> Class {
     if error.is_auth_failure() {
         return Class::NonRetryable;
     }
+    // chela#472: context_length_exceeded is a REQUEST error (conversation too
+    // large), not a provider outage. Checked before BOTH is_transient() and
+    // PROVIDER_PHRASES: the Responses API wraps it in a 502 "bad gateway"
+    // that triggers the transient flag via is_server_error(), and "bad gateway"
+    // matches PROVIDER_PHRASES. Both would mask a permanent request condition.
+    let lower = error.to_string().to_lowercase();
+    if REQUEST_ERROR_PHRASES.iter().any(|p| lower.contains(p)) {
+        return Class::NonRetryable;
+    }
     // chela#378: the structured transient flag outranks string sniffing.
     // Errors marked transient at the ApiError→RuntimeError mapping site are
     // always transport-class (the endpoint failed mid-stream), and
@@ -533,7 +552,6 @@ fn classify(error: &RuntimeError) -> Class {
     if error.is_transient() {
         return Class::Provider;
     }
-    let lower = error.to_string().to_lowercase();
     if PROVIDER_STATUSES
         .iter()
         .any(|s| has_status_context(&lower, s))
@@ -1432,6 +1450,39 @@ mod tests {
     fn non_retryable_content_refusal() {
         for case in ["content policy", "request was refused", "json parse error"] {
             assert!(!is_retryable_error(&err(case)), "case: {case}");
+        }
+    }
+
+    #[test]
+    fn non_retryable_context_length_exceeded_despite_502_wrapper() {
+        // chela#472: the Responses API wraps context_length_exceeded in a 502
+        // "bad gateway". Without the REQUEST_ERROR_PHRASES check, "bad gateway"
+        // matches PROVIDER_PHRASES and the fallback skips the entire group.
+        let error_msg = "anthropic api returned 502 Bad Gateway \
+            (responses_stream_error): error (context_length_exceeded): \
+            Your input exceeds the context window of this model.";
+        assert!(
+            !is_retryable_error(&err(error_msg)),
+            "context_length_exceeded must be NonRetryable, not Provider"
+        );
+        assert!(
+            !is_provider_error(&err(error_msg)),
+            "context_length_exceeded must not be classified as provider-wide"
+        );
+    }
+
+    #[test]
+    fn non_retryable_context_length_variants() {
+        for case in [
+            "context_length_exceeded",
+            "error: context length exceeded",
+            "Your input exceeds the context window of this model",
+            "maximum context length is 1000000 tokens",
+        ] {
+            assert!(
+                !is_retryable_error(&err(case)),
+                "case must be NonRetryable: {case}"
+            );
         }
     }
 

@@ -11,9 +11,9 @@ use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chela_context::{
-    AcStatus, AcceptanceCriterion, ArchivedTaskRecord, ContentBlock, ConversationMessage,
-    DelegationInfo, Session, SessionStore, TaskPhase, TaskState, TokenBudget, TokenUsage,
-    UsageTracker,
+    context_window_for_model, AcStatus, AcceptanceCriterion, ArchivedTaskRecord, ContentBlock,
+    ConversationMessage, DelegationInfo, Session, SessionStore, TaskPhase, TaskState, TokenBudget,
+    TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
 
 use chela_hooks::HookEngine;
@@ -132,6 +132,14 @@ pub trait ApiClient {
     /// chela#397: pass cumulative output-token spend to bridge clients so
     /// BudgetPolicy can enforce the cap in agent/subprocess mode.
     fn set_budget_spent(&mut self, _spent: u64) {}
+
+    /// chela#472: the model name that actually serviced the last `stream()`
+    /// call. Fallback clients override this — it may differ from the primary
+    /// `--model` when a fallback fired. The conversation loop uses it to
+    /// re-derive the context window after a model switch.
+    fn active_model(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -173,6 +181,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn set_budget_spent(&mut self, spent: u64) {
         (**self).set_budget_spent(spent);
+    }
+
+    fn active_model(&self) -> Option<&str> {
+        (**self).active_model()
     }
 }
 
@@ -454,6 +466,15 @@ impl RuntimeError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         self.transient
+    }
+
+    /// chela#472: whether the provider rejected the request because the
+    /// conversation exceeded the model's context window. Used by `run_turn`
+    /// to compact and retry once instead of failing the task.
+    #[must_use]
+    pub fn is_context_overflow(&self) -> bool {
+        let lower = self.message.to_lowercase();
+        CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
     }
 
     /// A short machine-readable classification (chela#347 AC3): used by the
@@ -2229,18 +2250,61 @@ where
                 self.perform_learn(&summary);
                 Ok(summary)
             }
-            Err(error) if error.is_transient() => {
-                // Roll back EVERY per-turn mutation to the pre-turn snapshot.
-                // All rollback steps run BEFORE the diagnostic log so a
-                // stderr write failure (eprintln panics on broken pipe)
-                // cannot block recovery.
+            // chela#472: context overflow — compact the session and retry once.
+            // Checked BEFORE is_transient(): a context overflow delivered as a
+            // 5xx status gets the transient flag from map_provider_error, but
+            // it is a permanent request-shaped condition, not a transport hiccup.
+            Err(error) if error.is_context_overflow() => {
                 self.rollback_to_snapshot(&snapshot);
-                // Provider-side dirty state: a stateful client (subprocess)
-                // holds the partial failed turn; drop it. Stateless clients
-                // no-op.
                 self.api_client.rollback_failed_turn();
-                // Log AFTER rollback completes — non-panicking write so a
-                // closed stderr never defeats recovery.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] context_length_exceeded on turn {} — compacting and retrying once",
+                    snapshot.turn_number + 1,
+                );
+                // compact_now() returns true when EXHAUSTED (stop), false
+                // when it freed room (or the session is not critically full).
+                let exhausted = self.compact_now();
+                if !exhausted {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] compaction freed room — retrying turn {}",
+                        snapshot.turn_number + 1,
+                    );
+                    let retry_snapshot = TurnSnapshot {
+                        message_count: self.session.messages.len(),
+                        turn_number: self.turn_number,
+                        current_ping: self.current_ping.clone(),
+                        task_state: self.task_state.clone(),
+                        delegation_info: self.delegation_info.clone(),
+                    };
+                    let retry = self.run_turn_inner(&input_str);
+                    match retry {
+                        Ok(summary) => {
+                            self.perform_learn(&summary);
+                            Ok(summary)
+                        }
+                        Err(retry_error) => {
+                            self.rollback_to_snapshot(&retry_snapshot);
+                            self.api_client.rollback_failed_turn();
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[chela] retry after compaction also failed: {retry_error}",
+                            );
+                            Err(retry_error)
+                        }
+                    }
+                } else {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] compaction could not free room — failing turn",
+                    );
+                    Err(error)
+                }
+            }
+            Err(error) if error.is_transient() => {
+                self.rollback_to_snapshot(&snapshot);
+                self.api_client.rollback_failed_turn();
                 let _ = writeln!(
                     std::io::stderr(),
                     "[chela] transient error on turn {} — rolled back to turn {}, \
@@ -2436,6 +2500,12 @@ where
                 }
 
                 if let Some(usage) = usage {
+                    if let Some(model) = self.api_client.active_model() {
+                        let new_window = context_window_for_model(model);
+                        if new_window != self.usage_tracker.context_window_size() {
+                            self.usage_tracker.set_context_window(new_window);
+                        }
+                    }
                     self.usage_tracker.record(usage);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     self.observer
@@ -2468,6 +2538,13 @@ where
             // Direct API path (unchanged)
             let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)?;
             if let Some(usage) = usage {
+                // chela#472: re-derive context window when fallback switches models.
+                if let Some(model) = self.api_client.active_model() {
+                    let new_window = context_window_for_model(model);
+                    if new_window != self.usage_tracker.context_window_size() {
+                        self.usage_tracker.set_context_window(new_window);
+                    }
+                }
                 self.usage_tracker.record(usage);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 self.observer

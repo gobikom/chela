@@ -193,6 +193,17 @@ pub fn format_usd(amount: f64) -> String {
 /// Fallback context window when no model-specific size is known.
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 1_000_000;
 
+/// chela#472: phrases that identify a context-overflow error regardless of
+/// provider. Shared between `fallback::classify()` (error routing) and
+/// `RuntimeError::is_context_overflow()` (compact+retry trigger) so both
+/// layers agree on what constitutes an overflow.
+pub const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
+    "context_length_exceeded",
+    "context length exceeded",
+    "input exceeds the context window",
+    "maximum context length",
+];
+
 /// Context window size for a known model, falling back to [`DEFAULT_CONTEXT_WINDOW`].
 ///
 /// Under `test-hooks`, `CHELA_TEST_CONTEXT_WINDOW` overrides the model-based lookup

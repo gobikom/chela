@@ -23,7 +23,11 @@
 # Approved bump: นุด 2026-09-04, caps frozen in approved plan.
 # 6260 -> 6300 (chela#440): content store — ContentStore open + pass to tools (+40).
 # Approved: นุด 2026-09-09.
-chela-kernel = 6300
+# 6300 -> 6320 (chela#472): context overflow handling — is_context_overflow() (+12),
+# compact+retry arm in run_turn (+46), active_model trait+delegation (+12),
+# context window re-derivation at both record() sites (+12). Net +82 before
+# review round; review round moved is_context_overflow to shared constant (-3).
+chela-kernel = 6320
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -94,7 +98,9 @@ chela-tools = 6890
 # block type never fails a turn again (+~20 after rustfmt). Bump flagged in PR #478.
 # (No square brackets in this section: ci/test-loc-gate.sh's fixture parser ends the
 # budgets block at the first one.)
-chela-providers = 6820
+# 6820 -> 6840 (chela#472): context overflow classification — REQUEST_ERROR_PHRASES
+# import alias (+4), classify() reorder (+7), active_model() override (+4).
+chela-providers = 6840
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -411,7 +417,7 @@ chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # ScriptedClient recording hooks those tests assert against.
 # 5458 -> 5562 (chela#463): sticky-reset regression tests — model-gone reset, request-shaped error keeps sticky, is_model_gone table (+104). Re-baselined with ci/update-loc-baselines.sh (chela#462).
 # 5669 -> 5737 (chela#475): sse thinking/redacted_thinking frame fixtures (+68).
-chela-providers = 5724 # chela#382 L3: FallbackApiClient reload_credentials best-effort/all-fail tests +52
+chela-providers = 5755 # chela#472: +31 (context_length_exceeded classification tests)
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
