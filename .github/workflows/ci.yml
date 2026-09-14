@@ -29,7 +29,7 @@ env:
 
 jobs:
   check:
-    runs-on: [self-hosted, openclaw]
+    runs-on: [self-hosted, goko]
     # A backstop, not a performance target. Per-test defences only cover the failure modes
     # someone anticipated; a job-level bound covers the ones nobody did, which is the whole
     # point (chela#36 — during PR #29 a harness bug made a mutation run hang instead of going
@@ -90,7 +90,7 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets
       - name: cargo test
-        # This runner (`[self-hosted, openclaw]`, not GitHub's `ubuntu-latest` — that was
+        # This runner (`[self-hosted, goko]`, not GitHub's `ubuntu-latest` — that was
         # never what `runs-on:` above named) CAN create unprivileged user namespaces
         # (`kernel.unprivileged_userns_clone=1`). `CHELA_EXPECT_CONFINEMENT: unavailable`
         # was passing here for the wrong reason: the job PATH carried neither `/sbin` nor
@@ -225,7 +225,7 @@ jobs:
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
   bench-separation:
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, openclaw]
+    runs-on: [self-hosted, goko]
     # No compilation in this job — a git diff and a bash self-test, both a few seconds. Five
     # minutes is already an order of magnitude of headroom.
     timeout-minutes: 5

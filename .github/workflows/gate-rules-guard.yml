@@ -12,7 +12,7 @@ name: gate-rules-guard
 # read through `git diff --name-only`. Do not add a step that checks out or runs PR code in
 # this workflow; that is the classic pull_request_target hole.
 #
-# `ubuntu-latest`, not `[self-hosted, openclaw]`, also on purpose: the base-branch guarantee
+# `ubuntu-latest`, not `[self-hosted, goko]`, also on purpose: the base-branch guarantee
 # above is process-level only. On the shared self-hosted runners a sibling ci.yml job runs
 # head code as the same user in the same workspace and $HOME, and could plant a global git
 # hook that fires inside this job's own checkout, rewriting the base-checked-out guard before
