@@ -2967,10 +2967,6 @@ impl ApiClient for OpenAIRuntimeClient {
         let openai_messages =
             chela_providers::openai::messages_to_openai(system.as_deref(), &request.messages);
 
-        let is_reasoning = self.model.starts_with("o1-")
-            || self.model.starts_with("o3-")
-            || self.model.starts_with("o4-");
-
         let chat_request = chela_providers::openai::OpenAIChatRequest {
             model: self.model.clone(),
             messages: openai_messages,
@@ -2979,16 +2975,8 @@ impl ApiClient for OpenAIRuntimeClient {
             } else {
                 Some(openai_tools)
             },
-            max_tokens: if is_reasoning {
-                None
-            } else {
-                Some(self.loop_config.max_output_tokens)
-            },
-            max_completion_tokens: if is_reasoning {
-                Some(self.loop_config.max_output_tokens)
-            } else {
-                None
-            },
+            max_tokens: None,
+            max_completion_tokens: Some(self.loop_config.max_output_tokens),
             stream: true,
             stream_options: Some(chela_providers::openai::StreamOptions {
                 include_usage: true,
