@@ -37,9 +37,11 @@ jobs:
     #
     # Measured end-to-end on self-hosted (8-core, cold target dir): cargo check 19s, cargo
     # test ~2m, all gate self-tests ~5m (gate-dependency self-test alone ~5m after chela#84
-    # vendor gates added). Total ~11m as of chela#350. 15 minutes keeps a ~1.4x margin;
-    # next growth should add a cargo cache step rather than bumping again.
-    timeout-minutes: 15
+    # vendor gates added). Total ~12m as of chela#484 (was ~11m at chela#350). Runner
+    # contention (concurrent PR jobs sharing the same self-hosted runner) adds ~3-4m,
+    # pushing past 15m consistently. 20 minutes keeps a ~1.4x margin over the contended
+    # case; next growth should add a cargo cache step rather than bumping again.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
@@ -86,9 +88,9 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo check
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --locked
       - name: cargo test
         # This runner (`[self-hosted, goko]`, not GitHub's `ubuntu-latest` — that was
         # never what `runs-on:` above named) CAN create unprivileged user namespaces
@@ -103,7 +105,7 @@ jobs:
         # CI runs the confinement tests to completion instead of stepping over them.
         env:
           CHELA_REQUIRE_CONFINEMENT: "1"
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
