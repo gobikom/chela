@@ -342,7 +342,8 @@ chela-context = 2368
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
-chela-orchestrate = 233
+# 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
+chela-orchestrate = 280
 # NEW (chela#440): content store tests — put/peek/load/gc lifecycle, blob dedup,
 # concurrent writes, degraded mode, ref_id uniqueness, GC 2-step, SHA verify.
 chela-store = 414

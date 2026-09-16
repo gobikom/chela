@@ -6,6 +6,7 @@
 //! reasoning goes through a `chela` subprocess with `--profile orchestrate`.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -211,6 +212,29 @@ enum Decision {
     Abort,
 }
 
+#[derive(Debug)]
+enum ParseDecisionError {
+    NoFile(std::io::Error),
+    BadJson(serde_json::Error),
+    MissingSummary,
+    NonceMismatch,
+    UnrecognizedVerdict(String),
+}
+
+impl fmt::Display for ParseDecisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoFile(e) => write!(f, "result file unreadable: {e}"),
+            Self::BadJson(e) => write!(f, "result file is not valid JSON: {e}"),
+            Self::MissingSummary => write!(f, "result JSON has no \"summary\" string field"),
+            Self::NonceMismatch => {
+                write!(f, "nonce not found in summary (stale or wrong result file)")
+            }
+            Self::UnrecognizedVerdict(v) => write!(f, "unrecognized verdict after nonce: {v:?}"),
+        }
+    }
+}
+
 fn llm_decide(
     chela_bin: &Path,
     worker_result: Option<&chela_context::worker_result::WorkerResult>,
@@ -241,7 +265,14 @@ fn llm_decide(
         std::process::id(),
         task.dedupe_id
     ));
-    let _ = std::fs::create_dir_all(&result_dir);
+    if let Err(e) = std::fs::create_dir_all(&result_dir) {
+        eprintln!(
+            "[orchestrate] ERROR: could not create decision result dir {}: {e} — defaulting to ABORT for task {}",
+            result_dir.display(),
+            task.dedupe_id,
+        );
+        return Decision::Abort;
+    }
     let result_path = result_dir.join("result-0.json");
 
     let mut cmd = Command::new(chela_bin);
@@ -263,27 +294,45 @@ fn llm_decide(
     };
 
     let _ = status; // exit code doesn't matter — we parse the result file
-    let decision = parse_decision(&result_path, &nonce).unwrap_or(Decision::Abort);
+    let decision = match parse_decision(&result_path, &nonce) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "[orchestrate] ERROR: defaulting to ABORT — could not read decision result for task {}: {e}",
+                task.dedupe_id,
+            );
+            Decision::Abort
+        }
+    };
     let _ = std::fs::remove_dir_all(&result_dir);
     decision
 }
 
-fn parse_decision(result_path: &Path, expected_nonce: &str) -> Option<Decision> {
-    let content = std::fs::read_to_string(result_path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let summary = value.get("summary")?.as_str()?;
+fn parse_decision(
+    result_path: &Path,
+    expected_nonce: &str,
+) -> Result<Decision, ParseDecisionError> {
+    let content = std::fs::read_to_string(result_path).map_err(ParseDecisionError::NoFile)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&content).map_err(ParseDecisionError::BadJson)?;
+    let summary = value
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .ok_or(ParseDecisionError::MissingSummary)?;
 
     let prefix = format!("DECISION:{expected_nonce}:");
     let suffix = summary
         .find(&prefix)
-        .map(|pos| &summary[pos + prefix.len()..])?;
+        .map(|pos| &summary[pos + prefix.len()..])
+        .ok_or(ParseDecisionError::NonceMismatch)?;
 
     if suffix.starts_with("SKIP") {
-        Some(Decision::Skip)
+        Ok(Decision::Skip)
     } else if suffix.starts_with("ABORT") {
-        Some(Decision::Abort)
+        Ok(Decision::Abort)
     } else {
-        None
+        let verdict = suffix.split_whitespace().next().unwrap_or(suffix);
+        Err(ParseDecisionError::UnrecognizedVerdict(verdict.to_string()))
     }
 }
 
@@ -399,7 +448,9 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
     );
 
     if let Some(ref db) = db {
-        let _ = chela_context::store::create_run(db, &run_id, None);
+        if let Err(e) = chela_context::store::create_run(db, &run_id, None) {
+            eprintln!("[orchestrate] ERROR: could not create run record run_id={run_id}: {e}");
+        }
     }
 
     let mut run_log = args.chela_home.as_ref().and_then(|home| {
@@ -417,7 +468,13 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
         });
     }
 
-    let _ = std::fs::create_dir_all(&args.result_dir);
+    if let Err(e) = std::fs::create_dir_all(&args.result_dir) {
+        eprintln!(
+            "[orchestrate] ERROR: could not create result dir {}: {e}",
+            args.result_dir.display(),
+        );
+        return 10;
+    }
 
     let mut completed_ids: HashSet<String> = HashSet::new();
     let mut final_exit: i32 = 0;
@@ -449,7 +506,14 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                     }
 
                     let task_result_dir = args.result_dir.join(&task.dedupe_id);
-                    let _ = std::fs::create_dir_all(&task_result_dir);
+                    if let Err(e) = std::fs::create_dir_all(&task_result_dir) {
+                        eprintln!(
+                            "[orchestrate] ERROR: could not create task result dir {}: {e} — aborting (fail-closed)",
+                            task_result_dir.display(),
+                        );
+                        final_exit = 10;
+                        break 'groups;
+                    }
 
                     eprintln!(
                         "[orchestrate] running task dedupe={} prompt={:?}",
@@ -562,8 +626,21 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                         std::panic::AssertUnwindSafe(|| {
                                             let task_result_dir =
                                                 result_base.join(&task.dedupe_id);
-                                            let _ =
-                                                std::fs::create_dir_all(&task_result_dir);
+                                            if let Err(e) =
+                                                std::fs::create_dir_all(&task_result_dir)
+                                            {
+                                                eprintln!(
+                                                    "[orchestrate] ERROR: could not create parallel task result dir {}: {e} — aborting task {}",
+                                                    task_result_dir.display(),
+                                                    task.dedupe_id,
+                                                );
+                                                return (
+                                                    task.dedupe_id.clone(),
+                                                    task.worker_task_id.clone(),
+                                                    10,
+                                                    task_result_dir,
+                                                );
+                                            }
 
                                             eprintln!(
                                                 "[orchestrate] running parallel task dedupe={} prompt={:?}",
@@ -676,7 +753,9 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
         } else {
             "failed"
         };
-        let _ = chela_context::store::end_run(db, &run_id, status);
+        if let Err(e) = chela_context::store::end_run(db, &run_id, status) {
+            eprintln!("[orchestrate] ERROR: could not finalize run record run_id={run_id}: {e}");
+        }
     }
 
     if let Some(ref mut log) = run_log {
@@ -926,7 +1005,7 @@ mod tests {
             format!(r#"{{"summary":"DECISION:{nonce}:SKIP","schema":1}}"#),
         )
         .unwrap();
-        assert_eq!(parse_decision(&path, nonce), Some(Decision::Skip));
+        assert_eq!(parse_decision(&path, nonce).unwrap(), Decision::Skip);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -936,7 +1015,58 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("result-0.json");
         std::fs::write(&path, r#"{"summary":"DECISION:wrong:SKIP","schema":1}"#).unwrap();
-        assert_eq!(parse_decision(&path, "expected"), None);
+        assert!(matches!(
+            parse_decision(&path, "expected"),
+            Err(ParseDecisionError::NonceMismatch)
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_decision_reports_no_file() {
+        let path = std::env::temp_dir().join("chela-dec-nonexistent-result.json");
+        assert!(matches!(
+            parse_decision(&path, "nonce"),
+            Err(ParseDecisionError::NoFile(_))
+        ));
+    }
+
+    #[test]
+    fn parse_decision_reports_bad_json() {
+        let dir = std::env::temp_dir().join(format!("chela-dec-badjson-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result-0.json");
+        std::fs::write(&path, "not json at all").unwrap();
+        assert!(matches!(
+            parse_decision(&path, "nonce"),
+            Err(ParseDecisionError::BadJson(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_decision_reports_missing_summary() {
+        let dir = std::env::temp_dir().join(format!("chela-dec-nosum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result-0.json");
+        std::fs::write(&path, r#"{"schema":1}"#).unwrap();
+        assert!(matches!(
+            parse_decision(&path, "nonce"),
+            Err(ParseDecisionError::MissingSummary)
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_decision_reports_unrecognized_verdict() {
+        let dir = std::env::temp_dir().join(format!("chela-dec-badverdict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result-0.json");
+        std::fs::write(&path, r#"{"summary":"DECISION:nonce:MAYBE","schema":1}"#).unwrap();
+        assert!(matches!(
+            parse_decision(&path, "nonce"),
+            Err(ParseDecisionError::UnrecognizedVerdict(ref v)) if v == "MAYBE"
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
