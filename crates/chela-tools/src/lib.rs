@@ -2243,7 +2243,8 @@ impl AnthropicRuntimeClient {
         allowed_tools: BTreeSet<String>,
     ) -> Result<Self, String> {
         let model = model.into();
-        let client = AnthropicClient::from_auth(auth);
+        let client = AnthropicClient::from_auth(auth)
+            .with_provider_label(chela_providers::provider_name_for_model(&model));
         // agent/ models route to agent_sdk::stream, never touch the HTTP client.
         // Skip base-URL validation so a stale ANTHROPIC_BASE_URL cannot break
         // the subscription path (chela#128).
@@ -2355,7 +2356,8 @@ impl ApiClient for AnthropicRuntimeClient {
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         let auth = chela_providers::resolve_startup_auth(&self.model)
             .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?;
-        let client = AnthropicClient::from_auth(auth);
+        let client = AnthropicClient::from_auth(auth)
+            .with_provider_label(chela_providers::provider_name_for_model(&self.model));
         self.client = if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             client
         } else {
@@ -5101,6 +5103,7 @@ mod tests {
             message: None,
             body: String::new(),
             retryable: true,
+            provider: None,
         };
         assert!(retryable_api.is_retryable());
         assert!(map_provider_error(retryable_api).is_transient());
@@ -5113,6 +5116,7 @@ mod tests {
         let exhausted = ApiError::RetriesExhausted {
             attempts: 3,
             last_error: Box::new(ApiError::InvalidSseFrame("truncated data payload")),
+            provider: None,
         };
         assert!(map_provider_error(exhausted).is_transient());
     }
@@ -5130,6 +5134,7 @@ mod tests {
             message: None,
             body: String::new(),
             retryable: true,
+            provider: None,
         };
         assert!(auth_api.is_auth_failure());
         let mapped = map_provider_error(auth_api);
@@ -5151,6 +5156,7 @@ mod tests {
             message: None,
             body: String::new(),
             retryable: false,
+            provider: None,
         };
         let mapped = map_provider_error(bad_request);
         assert!(!mapped.is_transient());

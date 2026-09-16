@@ -131,6 +131,7 @@ impl ResponsesApiClient {
                 message: Some(body_text.clone()),
                 body: body_text,
                 retryable: status.is_server_error(),
+                provider: Some("codex".to_string()),
             });
         }
 
@@ -182,6 +183,7 @@ impl ResponsesApiClient {
                 message: Some(reason.clone()),
                 body: reason,
                 retryable: false,
+                provider: Some("codex".to_string()),
             });
         }
 

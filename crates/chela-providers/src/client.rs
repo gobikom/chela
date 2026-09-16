@@ -373,6 +373,8 @@ pub struct AnthropicClient {
     max_retries: u32,
     initial_backoff: Duration,
     max_backoff: Duration,
+    /// Label used in error messages to identify which provider returned the error (chela#486).
+    provider_label: Option<String>,
 }
 
 impl AnthropicClient {
@@ -385,6 +387,7 @@ impl AnthropicClient {
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
+            provider_label: None,
         }
     }
 
@@ -397,7 +400,14 @@ impl AnthropicClient {
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
+            provider_label: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_provider_label(mut self, label: impl Into<String>) -> Self {
+        self.provider_label = Some(label.into());
+        self
     }
 
     #[must_use]
@@ -507,7 +517,7 @@ impl AnthropicClient {
             .send()
             .await
             .map_err(ApiError::from)?;
-        let response = expect_success(response).await?;
+        let response = expect_success(response, None).await?;
         response
             .json::<OAuthTokenSet>()
             .await
@@ -528,7 +538,7 @@ impl AnthropicClient {
             .send()
             .await
             .map_err(ApiError::from)?;
-        let response = expect_success(response).await?;
+        let response = expect_success(response, None).await?;
         response
             .json::<OAuthTokenSet>()
             .await
@@ -545,13 +555,15 @@ impl AnthropicClient {
         loop {
             attempts += 1;
             match self.send_raw_request(request).await {
-                Ok(response) => match expect_success(response).await {
-                    Ok(response) => return Ok(response),
-                    Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
-                        last_error = Some(error);
+                Ok(response) => {
+                    match expect_success(response, self.provider_label.as_deref()).await {
+                        Ok(response) => return Ok(response),
+                        Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
+                            last_error = Some(error);
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
                 Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
                     last_error = Some(error);
                 }
@@ -568,6 +580,7 @@ impl AnthropicClient {
         Err(ApiError::RetriesExhausted {
             attempts,
             last_error: Box::new(last_error.expect("retry loop must capture an error")),
+            provider: self.provider_label.clone(),
         })
     }
 
@@ -862,7 +875,10 @@ impl MessageStream {
     }
 }
 
-async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response, ApiError> {
+async fn expect_success(
+    response: reqwest::Response,
+    provider_label: Option<&str>,
+) -> Result<reqwest::Response, ApiError> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -882,6 +898,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
             .map(|error| error.error.message.clone()),
         body,
         retryable,
+        provider: provider_label.map(String::from),
     })
 }
 

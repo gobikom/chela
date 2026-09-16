@@ -87,6 +87,7 @@ impl OpenAIClient {
                 message: Some(body_text.clone()),
                 body: body_text,
                 retryable: status.is_server_error(),
+                provider: Some("openai".to_string()),
             });
         }
 

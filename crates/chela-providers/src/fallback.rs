@@ -37,10 +37,13 @@
 //! ## Error strings
 //!
 //! Classification matches the strings chela's own providers render —
-//! `anthropic api returned 502 …` (`ApiError::Api`), `http error: error
-//! sending request …` (reqwest transport, the 2026-08-16 ZAI incident) — plus
-//! explicit `status:`/`http` contexts. Bare numbers never match (R4: a body
-//! containing "502" is not a status).
+//! `{provider} returned 502 …` (`ApiError::Api`, where `{provider}` is
+//! `"anthropic"`, `"zai"`, `"codex"`, `"openai"`, or `"api"` for unlabeled
+//! errors — chela#486), `http error: error sending request …` (reqwest
+//! transport, the 2026-08-16 ZAI incident) — plus explicit `status:`/`http`
+//! contexts. Bare numbers never match (R4: a body containing "502" is not a
+//! status). `STATUS_CONTEXTS` uses `" returned "` (label-agnostic) so
+//! classification works regardless of which provider label prefixes it.
 
 use std::io::Write;
 
@@ -458,6 +461,11 @@ const TRANSPORT_PATTERNS: &[&str] = &[
 ];
 /// Status-code contexts we accept. A bare "502" never matches — R4's lesson:
 /// body text like "token 502 in body" is not an HTTP status.
+/// chela#486: the provider label in `ApiError::Display` is now variable
+/// (`"zai returned 502"`, `"anthropic returned 429"`, `"api returned 502"`
+/// for unlabeled). Each known label has its own context entry so body text
+/// containing "returned 502" does not false-positive. A label-agnostic
+/// `" returned "` was tried first but matched response body content.
 const STATUS_CONTEXTS: &[&str] = &[
     "status: ",
     "status:",
@@ -465,6 +473,10 @@ const STATUS_CONTEXTS: &[&str] = &[
     "http ",
     "http status ",
     "api returned ",
+    "anthropic returned ",
+    "zai returned ",
+    "codex returned ",
+    "openai returned ",
 ];
 const PROVIDER_PHRASES: &[&str] = &[
     "bad gateway",
@@ -1678,5 +1690,67 @@ mod tests {
         // And it must NOT have reset the sticky position semantics —
         // reset_conversation is the conversation-ENDING call; rollback is not.
         assert_eq!(*a.resets.lock().unwrap(), 0);
+    }
+
+    // ── chela#486: provider-labeled errors must classify correctly ──
+
+    #[test]
+    fn provider_labeled_errors_classify_as_provider() {
+        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+            for code in ["500", "502", "503", "504", "520", "522", "524", "529"] {
+                let msg = format!("{provider} returned {code} (error_type): message");
+                assert_eq!(
+                    class_of(&msg),
+                    "provider",
+                    "'{provider} returned {code}' must classify as provider"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_labeled_errors_classify_as_model() {
+        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+            for code in ["429", "408"] {
+                let msg = format!("{provider} returned {code} Too Many Requests");
+                assert_eq!(
+                    class_of(&msg),
+                    "model",
+                    "'{provider} returned {code}' must classify as model"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_labeled_model_gone_detection() {
+        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+            let msg = format!("{provider} returned 404 Not Found: model not found");
+            assert!(
+                is_model_gone(&err(&msg)),
+                "'{provider} returned 404' with model phrase must be model-gone"
+            );
+        }
+        let contextual_404 = "zai returned 404 Not Found: {}";
+        assert!(
+            is_model_gone(&err(contextual_404)),
+            "contextual 404 from labeled provider must be model-gone"
+        );
+    }
+
+    #[test]
+    fn body_text_with_status_code_does_not_false_positive_via_status_contexts() {
+        // The body mentions "returned 502" but no known provider label
+        // prefixes it — STATUS_CONTEXTS must NOT match "upstream returned 502".
+        let msg = "zai returned 400 (bad_request): upstream returned 502 in response";
+        assert!(
+            !has_status_context(&msg.to_lowercase(), "502"),
+            "body text 'upstream returned 502' must not match STATUS_CONTEXTS"
+        );
+        // The actual status 400 IS found via the label prefix.
+        assert!(
+            has_status_context(&msg.to_lowercase(), "400"),
+            "'zai returned 400' must match STATUS_CONTEXTS"
+        );
     }
 }

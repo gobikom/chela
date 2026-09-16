@@ -86,10 +86,15 @@ pub enum ApiError {
         message: Option<String>,
         body: String,
         retryable: bool,
+        /// Which provider returned this error (e.g. "zai", "openai", "codex").
+        /// `None` displays as "api" (chela#486).
+        provider: Option<String>,
     },
     RetriesExhausted {
         attempts: u32,
         last_error: Box<ApiError>,
+        /// Provider label for the retry wrapper message (chela#486).
+        provider: Option<String>,
     },
     InvalidSseFrame(&'static str),
     BackoffOverflow {
@@ -208,23 +213,25 @@ impl Display for ApiError {
                 error_type,
                 message,
                 body,
+                provider,
                 ..
-            } => match (error_type, message) {
-                (Some(error_type), Some(message)) => {
-                    write!(
-                        f,
-                        "anthropic api returned {status} ({error_type}): {message}"
-                    )
+            } => {
+                let label = provider.as_deref().unwrap_or("api");
+                match (error_type, message) {
+                    (Some(error_type), Some(message)) => {
+                        write!(f, "{label} returned {status} ({error_type}): {message}")
+                    }
+                    _ => write!(f, "{label} returned {status}: {body}"),
                 }
-                _ => write!(f, "anthropic api returned {status}: {body}"),
-            },
+            }
             Self::RetriesExhausted {
                 attempts,
                 last_error,
-            } => write!(
-                f,
-                "anthropic api failed after {attempts} attempts: {last_error}"
-            ),
+                provider,
+            } => {
+                let label = provider.as_deref().unwrap_or("api");
+                write!(f, "{label} failed after {attempts} attempts: {last_error}")
+            }
             Self::InvalidSseFrame(message) => write!(f, "invalid sse frame: {message}"),
             Self::BackoffOverflow {
                 attempt,
@@ -484,6 +491,7 @@ mod tests {
         let wrapped = ApiError::RetriesExhausted {
             attempts: 3,
             last_error: Box::new(inner),
+            provider: None,
         };
         assert!(wrapped.is_retryable());
     }
@@ -513,7 +521,69 @@ mod tests {
             message: None,
             body: String::new(),
             retryable: true,
+            provider: None,
         };
         assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn provider_label_appears_in_display() {
+        let error = ApiError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            error_type: Some("rate_limit_error".to_string()),
+            message: Some("rate limited".to_string()),
+            body: String::new(),
+            retryable: true,
+            provider: Some("zai".to_string()),
+        };
+        let displayed = error.to_string();
+        assert!(
+            displayed.starts_with("zai returned"),
+            "expected provider label in display: {displayed}"
+        );
+        assert!(!displayed.contains("anthropic"), "{displayed}");
+    }
+
+    #[test]
+    fn missing_provider_falls_back_to_generic_api() {
+        let error = ApiError::Api {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            error_type: None,
+            message: None,
+            body: "upstream error".to_string(),
+            retryable: true,
+            provider: None,
+        };
+        let displayed = error.to_string();
+        assert!(
+            displayed.starts_with("api returned"),
+            "expected 'api' fallback: {displayed}"
+        );
+    }
+
+    #[test]
+    fn retries_exhausted_carries_provider_label() {
+        let inner = ApiError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: true,
+            provider: Some("codex".to_string()),
+        };
+        let error = ApiError::RetriesExhausted {
+            attempts: 3,
+            last_error: Box::new(inner),
+            provider: Some("codex".to_string()),
+        };
+        let displayed = error.to_string();
+        assert!(
+            displayed.starts_with("codex failed after 3 attempts"),
+            "expected provider in retries wrapper: {displayed}"
+        );
+        assert!(
+            displayed.contains("codex returned"),
+            "inner error should also show provider: {displayed}"
+        );
     }
 }

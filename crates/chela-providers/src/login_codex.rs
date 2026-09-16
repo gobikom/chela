@@ -62,6 +62,7 @@ pub async fn start_device_flow() -> Result<
             message: Some(body.clone()),
             body,
             retryable: status.is_server_error(),
+            provider: Some("codex".to_string()),
         });
     }
 
@@ -156,6 +157,7 @@ async fn poll_for_auth(
             message: Some(body.clone()),
             body,
             retryable: status.is_server_error(),
+            provider: Some("codex".to_string()),
         });
     }
 }
@@ -191,6 +193,7 @@ async fn exchange_code(
             message: Some(body.clone()),
             body,
             retryable: status.is_server_error(),
+            provider: Some("codex".to_string()),
         });
     }
 
