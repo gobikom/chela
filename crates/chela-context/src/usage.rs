@@ -80,7 +80,13 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     if normalized.contains("sonnet") {
         return Some(ModelPricing::default_sonnet_tier());
     }
-    if normalized.contains("glm-5.2") || normalized.contains("glm-5.1") {
+    // glm-5.3: seeded at the 5.2 tier pending official z.ai pricing — TODO(chela#492):
+    // split into its own branch when rates land. Keep this condition ahead of the
+    // glm-5/glm-4 branch: "glm-5.3".contains("glm-5") would match the old tier.
+    if normalized.contains("glm-5.3")
+        || normalized.contains("glm-5.2")
+        || normalized.contains("glm-5.1")
+    {
         return Some(ModelPricing {
             input_cost_per_million: 1.40,
             output_cost_per_million: 4.40,
@@ -500,6 +506,34 @@ mod tests {
         let opus_cost = usage.estimate_cost_usd_with_pricing(opus);
         assert_eq!(format_usd(haiku_cost.total_cost_usd()), "$3.50");
         assert_eq!(format_usd(opus_cost.total_cost_usd()), "$52.50");
+    }
+
+    #[test]
+    fn glm_5_3_pricing_not_basketed_with_old_tier() {
+        // 5.3 is SEEDED at the 5.2 tier pending official z.ai pricing (chela#492):
+        // assert tier equality so the eventual rate split is a one-site update.
+        let p53 = pricing_for_model("glm-5.3").expect("glm-5.3 pricing");
+        let p52 = pricing_for_model("glm-5.2").expect("glm-5.2 pricing");
+        assert_eq!(p53.input_cost_per_million, p52.input_cost_per_million);
+        assert_eq!(p53.output_cost_per_million, p52.output_cost_per_million);
+        assert_eq!(
+            p53.cache_creation_cost_per_million,
+            p52.cache_creation_cost_per_million
+        );
+        assert_eq!(
+            p53.cache_read_cost_per_million,
+            p52.cache_read_cost_per_million
+        );
+        // flash/flashx variants share the tier via contains().
+        let flash = pricing_for_model("glm-5.3-flash").expect("glm-5.3-flash pricing");
+        let flashx = pricing_for_model("glm-5.3-flashx").expect("glm-5.3-flashx pricing");
+        assert_eq!(flash.input_cost_per_million, p53.input_cost_per_million);
+        assert_eq!(flashx.output_cost_per_million, p53.output_cost_per_million);
+        // Substring trap (chela#492): "glm-5.3".contains("glm-5") is true —
+        // without a specific branch first, 5.3 lands in the old glm-5/4 tier.
+        let p_old = pricing_for_model("glm-4.6").expect("glm-4.6 pricing");
+        assert_eq!(p_old.input_cost_per_million, 1.00); // old tier unchanged
+        assert_eq!(p_old.output_cost_per_million, 3.20);
     }
 
     #[test]
