@@ -7362,6 +7362,23 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert!(!RuntimeError::new("something else").is_transient());
             assert!(!RuntimeError::auth("expired token").is_transient());
         }
+
+        /// chela#488: 413 Payload Too Large must be classified as context overflow.
+        #[test]
+        fn runtime_error_413_is_context_overflow() {
+            let err = RuntimeError::new(
+                "anthropic api returned 413 Payload Too Large: \
+                 Failed to buffer the request body: length limit exceeded",
+            );
+            assert!(
+                err.is_context_overflow(),
+                "413 error must trigger compact+retry path"
+            );
+            assert!(
+                !err.is_transient(),
+                "413 is not transient — it is a context overflow"
+            );
+        }
     }
 
     // ----------------------------------------------------------------

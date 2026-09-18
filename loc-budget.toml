@@ -125,7 +125,8 @@ chela-providers = 6880
 # 3880 -> 3940 (chela#412 Phase 2b): runs table + CRUD functions + ensure_schema wrapper (+48 prod LOC).
 # 3940 -> 4010 (chela#421): ParentDirGuard struct + open/verify methods (+65 prod LOC).
 # 4010 -> 4060 (chela#412 Phase 3): orchestrate_tasks table + untrusted data validation.
-chela-context = 4060
+# 4060 -> 4065 (chela#488): 2 new CONTEXT_OVERFLOW_PHRASES for 413 classification.
+chela-context = 4065
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -341,7 +342,8 @@ max = 34600
 # (symlink at the real name, two collisions), tmp_suffix shape/variance tests.
 # 2320 -> 2322 (chela#423/#424/#431): CostSummary test helper updated.
 # 2322 -> 2368 (chela#412 Phase 2b + #421): runs table tests + ParentDirGuard tests.
-chela-context = 2368
+# 2368 -> 2409 (chela#488): 3 context overflow phrase tests + expanded false-positive coverage.
+chela-context = 2409
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
@@ -403,7 +405,8 @@ chela-store = 414
 # callback tests + done-gate regression test.
 # 6414 -> 6505 (chela#412 P1): done_summary, session_store_degraded, save_current_task_result tests.
 # 6505 -> 6571 (chela#418): discover_with_git never executes agent-planted git config.
-chela-kernel = 6571
+# 6571 -> 6587 (chela#488): runtime_error_413_is_context_overflow test.
+chela-kernel = 6587
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests

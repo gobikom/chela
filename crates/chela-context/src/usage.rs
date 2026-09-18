@@ -202,6 +202,8 @@ pub const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
     "context length exceeded",
     "input exceeds the context window",
     "maximum context length",
+    "failed to buffer the request body",
+    "body: length limit exceeded",
 ];
 
 /// Context window size for a known model, falling back to [`DEFAULT_CONTEXT_WINDOW`].
@@ -415,7 +417,7 @@ impl TokenBudget for UsageTracker {
 mod tests {
     use super::{
         context_window_for_model, format_usd, pricing_for_model, TokenBudget, TokenUsage,
-        UsageTracker, DEFAULT_CONTEXT_WINDOW,
+        UsageTracker, CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW,
     };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
@@ -675,5 +677,49 @@ mod tests {
             cache_read_input_tokens: 0,
         });
         assert!(just_over.should_compact());
+    }
+
+    #[test]
+    fn context_overflow_phrases_match_413_payload_too_large() {
+        let msg = "anthropic api returned 413 Payload Too Large: Failed to buffer the request body: length limit exceeded";
+        let lower = msg.to_lowercase();
+        assert!(
+            CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p)),
+            "413 error message must match CONTEXT_OVERFLOW_PHRASES"
+        );
+    }
+
+    #[test]
+    fn context_overflow_phrases_match_real_provider_errors() {
+        let real_errors = [
+            "error (context_length_exceeded): Your input exceeds the context window of this model.",
+            "This request would exceed the maximum context length of 200000 tokens.",
+            "anthropic api returned 413 Payload Too Large: Failed to buffer the request body: length limit exceeded",
+            "glm returned 400: input exceeds the context window for glm-5.2",
+        ];
+        for msg in &real_errors {
+            let lower = msg.to_lowercase();
+            assert!(
+                CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p)),
+                "real provider error must match: {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_overflow_phrases_no_false_positive_on_unrelated() {
+        let unrelated = [
+            "authentication expired — re-run chela login",
+            "rate limit exceeded, retry after 30s",
+            "header length limit exceeded",
+            "URI length limit exceeded by proxy",
+        ];
+        for msg in &unrelated {
+            let lower = msg.to_lowercase();
+            assert!(
+                !CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p)),
+                "must not false-match: {msg:?}"
+            );
+        }
     }
 }
