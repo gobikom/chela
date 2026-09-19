@@ -1665,23 +1665,19 @@ fn build_policy_context(
     credential_paths: HashSet<std::path::PathBuf>,
     has_credentials: bool,
     budget_max_output_tokens: Option<u64>,
+    secret_dirs: Vec<std::path::PathBuf>,
+    secret_source_paths: Vec<std::path::PathBuf>,
 ) -> PolicyContext {
     PolicyContext {
         has_credentials,
         credential_paths,
         cwd: cwd.to_path_buf(),
-        // chela's own sandbox (crates/chela-tools/src/sandbox.rs) — `SandboxConfig::enabled`
-        // defaults to `None` (off), and main.rs has no flag yet that overrides it per run.
-        // `false` here reports only that *chela's own* confinement is off; it says nothing
-        // about an external wrapper (e.g. an operator-run bwrap), which must not be detected
-        // or inferred — that would be a claim this code cannot back up.
         confinement_active: false,
-        // chela#285: the kernel sets the phase tag per turn from its task
-        // state; the CLI's baseline context carries no phase.
         phase_tag: None,
-        // chela#286: budget cap. Kernel updates budget_spent before each evaluation.
         budget_max_output_tokens,
         budget_spent_output_tokens: 0,
+        secret_dirs,
+        secret_source_paths,
     }
 }
 
@@ -2108,11 +2104,44 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         (None, Vec::new())
     };
 
+    let loaded_secrets = match chela_kernel::secrets::load_secrets(None) {
+        Ok(loaded) => {
+            for warning in &loaded.warnings {
+                eprintln!("[chela] {warning}");
+            }
+            if !loaded.redactor.is_empty() {
+                eprintln!(
+                    "[chela] secret isolation active: {} env var(s) loaded, {} secret dir(s)",
+                    loaded.env_vars.len(),
+                    loaded.secret_dirs.len(),
+                );
+            }
+            Some(loaded)
+        }
+        Err(e) => {
+            eprintln!("[chela] WARNING: secret config load failed: {e}");
+            None
+        }
+    };
+    let secret_redactor = loaded_secrets
+        .as_ref()
+        .map(|s| s.redactor.clone())
+        .unwrap_or_else(|| {
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+        });
     let policy_context = build_policy_context(
         &cwd,
         credential_paths.clone(),
         has_credentials,
         config.budget_max_output_tokens(),
+        loaded_secrets
+            .as_ref()
+            .map(|s| s.secret_dirs.clone())
+            .unwrap_or_default(),
+        loaded_secrets
+            .as_ref()
+            .map(|s| s.source_paths.clone())
+            .unwrap_or_default(),
     );
     if let Some(message) = chela_policy::allow_all_waiver_message(
         policy_choice == PolicyChoice::AllowAll,
@@ -2150,6 +2179,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 .with_allow_private_fetch(config.allow_private_fetch())
                 .with_confinement(confinement.clone())
                 .with_content_store(content_store.clone())
+                .with_redactor(secret_redactor.clone())
                 .with_mcp_registry(registry, handle);
             let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
                 PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
@@ -2187,7 +2217,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
                     .with_confinement(confinement.clone())
-                    .with_content_store(content_store.clone()),
+                    .with_content_store(content_store.clone())
+                    .with_redactor(secret_redactor.clone()),
             )
         }
         Some((registry, rt)) => {
@@ -2200,6 +2231,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                     .with_allow_private_fetch(config.allow_private_fetch())
                     .with_confinement(confinement.clone())
                     .with_content_store(content_store.clone())
+                    .with_redactor(secret_redactor.clone())
                     .with_mcp_registry(registry, handle),
             )
         }
@@ -2209,7 +2241,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
                 .with_confinement(confinement.clone())
-                .with_content_store(content_store.clone()),
+                .with_content_store(content_store.clone())
+                .with_redactor(secret_redactor.clone()),
         ),
     };
     // Capture summaries + file paths before the registry is moved into the executor.
@@ -2286,7 +2319,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 chela_providers::Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url());
+            .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url())
+            .with_redactor(secret_redactor.clone());
             match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
                 client,
                 model,
@@ -2319,7 +2353,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 }
             };
             let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(provider_kind.resolve_base_url());
+                .with_base_url(provider_kind.resolve_base_url())
+                .with_redactor(secret_redactor.clone());
             match chela_tools::OpenAIRuntimeClient::new_from_client(
                 client,
                 model,
@@ -2347,6 +2382,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 allowed.clone(),
             ) {
                 Ok(client) => {
+                    let client = client.with_redactor(secret_redactor.clone());
                     let client = if let Some(bridge) = bridge {
                         client.with_bridge(bridge)
                     } else if extra_tools.is_empty() {
@@ -5269,7 +5305,14 @@ truncated-stream gap"
             resolve_policy_choice(None, has_credentials),
             PolicyChoice::AllowAll
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials, None);
+        let ctx = build_policy_context(
+            std::path::Path::new("/tmp"),
+            paths,
+            has_credentials,
+            None,
+            vec![],
+            vec![],
+        );
         assert!(!ctx.has_credentials, "nothing written yet: {ctx:?}");
 
         // Only the Claude Code fallback gets a credential.
@@ -5282,7 +5325,14 @@ truncated-stream gap"
             PolicyChoice::Headless,
             "trigger must cover the fallback store, not only chela's own"
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials, None);
+        let ctx = build_policy_context(
+            std::path::Path::new("/tmp"),
+            paths,
+            has_credentials,
+            None,
+            vec![],
+            vec![],
+        );
         assert!(
             ctx.has_credentials,
             "the fallback credential must be visible to the policy context: {ctx:?}"
@@ -5322,7 +5372,14 @@ truncated-stream gap"
             resolve_policy_choice(None, has_credentials),
             PolicyChoice::Headless
         );
-        let ctx = build_policy_context(std::path::Path::new("/tmp"), paths, has_credentials, None);
+        let ctx = build_policy_context(
+            std::path::Path::new("/tmp"),
+            paths,
+            has_credentials,
+            None,
+            vec![],
+            vec![],
+        );
         assert!(ctx.has_credentials);
         assert!(ctx
             .credential_paths

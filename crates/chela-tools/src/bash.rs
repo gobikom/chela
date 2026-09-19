@@ -6,11 +6,13 @@
 //! - how the sandbox profile is sourced (see `sandbox_status_for_input`)
 //! - unconditional environment hardening for every child (see `harden_env!`)
 
+use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use chela_context::redactor::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
@@ -153,6 +155,14 @@ pub struct BashCommandInput {
     pub filesystem_mode: Option<FilesystemIsolationMode>,
     #[serde(rename = "allowedMounts")]
     pub allowed_mounts: Option<Vec<String>>,
+    /// Secret env vars injected into the child process only (chela#491).
+    /// Set by the kernel from `LoadedSecrets.env_vars`; never serialised.
+    #[serde(skip)]
+    pub extra_env: Option<HashMap<String, String>>,
+    /// Exact-value redactor applied to stdout/stderr before the output
+    /// reaches the model's context window (chela#491).
+    #[serde(skip)]
+    pub redactor: Option<SecretRedactor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -568,7 +578,12 @@ async fn execute_bash_async(
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
 ) -> io::Result<BashCommandOutput> {
-    let command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
+    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
+    // Inject secret env vars into child AFTER harden_env scrubbed the dangerous ones.
+    // The child sees the vars; harden_env! already ran inside prepare_tokio_command.
+    if let Some(ref extra) = input.extra_env {
+        command.envs(extra);
+    }
     let timeout_ms = effective_timeout_ms(input.timeout);
     let mut run = run_capped(command, timeout_ms).await?;
     // Model-visible, not just harness-visible. `prepare_sandbox_dirs` prints its own
@@ -605,6 +620,9 @@ async fn execute_bash_async(
             stderr.push_str(note);
         }
         let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        // chela#491: redact secret values before they reach the model context.
+        // Timeout = incomplete capture, so use the guard that truncates partial matches.
+        let (stdout, stderr) = redact_output(&input.redactor, stdout, stderr, true);
         return Ok(BashCommandOutput {
             no_output_expected: Some(stdout.trim().is_empty()),
             stdout,
@@ -640,6 +658,9 @@ async fn execute_bash_async(
         }
         stderr.push_str(note);
     }
+    // chela#491: redact secret values before they reach the model context.
+    let is_incomplete = run.incomplete.is_some() || run.reap_failed;
+    let (stdout, stderr) = redact_output(&input.redactor, stdout, stderr, is_incomplete);
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
     let return_code_interpretation =
         interpret_return_code(run.incomplete.as_ref(), run.reap_failed, run.status);
@@ -662,6 +683,22 @@ async fn execute_bash_async(
         sandbox_status: Some(sandbox_status),
         output_truncated: Some(run.incomplete.is_some()),
     })
+}
+
+/// Apply secret redaction to stdout/stderr when a redactor is present.
+fn redact_output(
+    redactor: &Option<SecretRedactor>,
+    stdout: String,
+    stderr: String,
+    is_incomplete: bool,
+) -> (String, String) {
+    match redactor {
+        Some(r) if !r.is_empty() => (
+            r.redact_with_incomplete_guard(&stdout, is_incomplete),
+            r.redact_with_incomplete_guard(&stderr, is_incomplete),
+        ),
+        _ => (stdout, stderr),
+    }
 }
 
 fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> SandboxStatus {
@@ -703,6 +740,8 @@ pub(crate) fn sandbox_status_for_test(
         isolate_network: None,
         filesystem_mode,
         allowed_mounts,
+        extra_env: None,
+        redactor: None,
     };
     sandbox_status_for_input(&input, std::path::Path::new("/workspace"))
 }
@@ -795,6 +834,8 @@ mod tests {
             isolate_network: Some(false),
             filesystem_mode: Some(FilesystemIsolationMode::WorkspaceOnly),
             allowed_mounts: None,
+            extra_env: None,
+            redactor: None,
         }
     }
 
@@ -1029,6 +1070,8 @@ mod tests {
             isolate_network: None,
             filesystem_mode: None,
             allowed_mounts: None,
+            extra_env: None,
+            redactor: None,
         };
 
         let output = execute_bash(request).expect("bash command should execute");

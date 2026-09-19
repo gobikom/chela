@@ -144,7 +144,9 @@ dependencies = [
  "chela-hooks",
  "chela-policy",
  "chela-rpc",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

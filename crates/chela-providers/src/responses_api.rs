@@ -22,6 +22,8 @@ use chela_kernel::{AssistantEvent, TokenUsage};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 
+use chela_context::redactor::SecretRedactor;
+
 use crate::error::ApiError;
 use crate::secret::Credential;
 use crate::types::ToolDefinition;
@@ -37,6 +39,7 @@ pub struct ResponsesApiClient {
     access_token: Credential,
     base_url: String,
     account_id: String,
+    redactor: Option<SecretRedactor>,
 }
 
 /// A fully-built Responses API request body.
@@ -47,6 +50,17 @@ pub struct ResponsesApiRequest {
     pub model: String,
     pub input: Vec<Value>,
     pub tools: Vec<Value>,
+}
+
+impl ResponsesApiRequest {
+    pub fn redact_secrets(&mut self, redactor: &SecretRedactor) {
+        if redactor.is_empty() {
+            return;
+        }
+        for item in &mut self.input {
+            redactor.redact_value(item, &["content", "text", "output"]);
+        }
+    }
 }
 
 impl ResponsesApiClient {
@@ -61,11 +75,18 @@ impl ResponsesApiClient {
             access_token,
             base_url: DEFAULT_BASE_URL.to_string(),
             account_id,
+            redactor: None,
         }
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: SecretRedactor) -> Self {
+        self.redactor = Some(redactor);
         self
     }
 
@@ -111,7 +132,22 @@ impl ResponsesApiClient {
             )));
         }
 
-        let body = serde_json::to_string(&build_body(request)).map_err(ApiError::Json)?;
+        let effective_request;
+        let req_ref = if let Some(ref redactor) = self.redactor {
+            if !redactor.is_empty() {
+                effective_request = {
+                    let mut r = request.clone();
+                    r.redact_secrets(redactor);
+                    r
+                };
+                &effective_request
+            } else {
+                request
+            }
+        } else {
+            request
+        };
+        let body = serde_json::to_string(&build_body(req_ref)).map_err(ApiError::Json)?;
 
         let response = self
             .http

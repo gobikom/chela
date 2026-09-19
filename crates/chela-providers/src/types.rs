@@ -1,3 +1,4 @@
+use chela_context::redactor::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,6 +56,44 @@ impl MessageRequest {
     pub fn with_streaming(mut self) -> Self {
         self.stream = true;
         self
+    }
+
+    pub fn redact_secrets(&mut self, redactor: &SecretRedactor) {
+        if redactor.is_empty() {
+            return;
+        }
+        match &mut self.system {
+            Some(SystemPrompt::Text(text)) => *text = redactor.redact(text),
+            Some(SystemPrompt::Blocks(blocks)) => {
+                for block in blocks {
+                    block.text = redactor.redact(&block.text);
+                }
+            }
+            None => {}
+        }
+        for msg in &mut self.messages {
+            for block in &mut msg.content {
+                match block {
+                    InputContentBlock::Text { text } => *text = redactor.redact(text),
+                    InputContentBlock::ToolResult { content, .. } => {
+                        for result_block in content {
+                            match result_block {
+                                ToolResultContentBlock::Text { text } => {
+                                    *text = redactor.redact(text);
+                                }
+                                ToolResultContentBlock::Json { value } => {
+                                    redactor.redact_value(
+                                        value,
+                                        &["content", "text", "output", "result"],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    InputContentBlock::ToolUse { .. } => {}
+                }
+            }
+        }
     }
 }
 
@@ -272,6 +311,7 @@ pub enum StreamEvent {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::{ContentBlockDelta, OutputContentBlock, StreamEvent, Usage};
 
     /// chela#475 regression, kept here rather than in sse.rs because sse.rs is a
@@ -354,5 +394,116 @@ mod tests {
             output_tokens: 50,
         };
         assert_eq!(usage.total_tokens(), 150);
+    }
+
+    fn test_redactor(pairs: &[(&str, &str)]) -> SecretRedactor {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        SecretRedactor::new(&map)
+    }
+
+    #[test]
+    fn system_prompt_text_scalar_redacted() {
+        let r = test_redactor(&[("TOK", "s3cret_val")]);
+        let mut req = MessageRequest {
+            model: "claude-3".into(),
+            max_tokens: 100,
+            messages: vec![],
+            system: Some(SystemPrompt::Text("has s3cret_val inside".into())),
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        req.redact_secrets(&r);
+        match &req.system {
+            Some(SystemPrompt::Text(t)) => assert!(t.contains("[REDACTED:TOK]"), "{t}"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn system_prompt_blocks_redacted() {
+        let r = test_redactor(&[("KEY", "abc123")]);
+        let mut req = MessageRequest {
+            model: "claude-3".into(),
+            max_tokens: 100,
+            messages: vec![],
+            system: Some(SystemPrompt::Blocks(vec![SystemBlock::text(
+                "token is abc123",
+            )])),
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        req.redact_secrets(&r);
+        match &req.system {
+            Some(SystemPrompt::Blocks(blocks)) => {
+                assert!(
+                    blocks[0].text.contains("[REDACTED:KEY]"),
+                    "{}",
+                    blocks[0].text
+                )
+            }
+            other => panic!("expected Blocks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_result_content_redacted() {
+        let r = test_redactor(&[("PW", "hunter2")]);
+        let mut req = MessageRequest {
+            model: "claude-3".into(),
+            max_tokens: 100,
+            messages: vec![InputMessage {
+                role: "user".into(),
+                content: vec![InputContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: vec![ToolResultContentBlock::Text {
+                        text: "password is hunter2".into(),
+                    }],
+                    is_error: false,
+                }],
+            }],
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        req.redact_secrets(&r);
+        let InputContentBlock::ToolResult { content, .. } = &req.messages[0].content[0] else {
+            panic!("expected ToolResult");
+        };
+        let ToolResultContentBlock::Text { text } = &content[0] else {
+            panic!("expected Text");
+        };
+        assert!(text.contains("[REDACTED:PW]"), "{text}");
+    }
+
+    #[test]
+    fn tool_use_input_not_redacted() {
+        let r = test_redactor(&[("SEC", "secret_value")]);
+        let mut req = MessageRequest {
+            model: "claude-3".into(),
+            max_tokens: 100,
+            messages: vec![InputMessage {
+                role: "assistant".into(),
+                content: vec![InputContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "echo secret_value"}),
+                }],
+            }],
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        req.redact_secrets(&r);
+        let InputContentBlock::ToolUse { input, .. } = &req.messages[0].content[0] else {
+            panic!("expected ToolUse");
+        };
+        assert!(input["command"].as_str().unwrap().contains("secret_value"));
     }
 }

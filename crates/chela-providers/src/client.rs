@@ -375,6 +375,7 @@ pub struct AnthropicClient {
     max_backoff: Duration,
     /// Label used in error messages to identify which provider returned the error (chela#486).
     provider_label: Option<String>,
+    redactor: Option<chela_context::redactor::SecretRedactor>,
 }
 
 impl AnthropicClient {
@@ -388,6 +389,7 @@ impl AnthropicClient {
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
             provider_label: None,
+            redactor: None,
         }
     }
 
@@ -401,7 +403,14 @@ impl AnthropicClient {
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
             provider_label: None,
+            redactor: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: chela_context::redactor::SecretRedactor) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     #[must_use]
@@ -608,12 +617,28 @@ impl AnthropicClient {
             .header("content-type", "application/json");
         let request_builder = self.auth.apply(request_builder)?;
 
+        let maybe_redacted;
+        let effective_request = if let Some(ref redactor) = self.redactor {
+            if !redactor.is_empty() {
+                maybe_redacted = {
+                    let mut r = request.clone();
+                    r.redact_secrets(redactor);
+                    r
+                };
+                &maybe_redacted
+            } else {
+                request
+            }
+        } else {
+            request
+        };
+
         if self.auth.is_subscription_oauth() {
             return Ok(request_builder
                 .header("anthropic-beta", OAUTH_BETA_HEADER)
-                .json(&with_claude_code_identity(request)));
+                .json(&with_claude_code_identity(effective_request)));
         }
-        Ok(request_builder.json(request))
+        Ok(request_builder.json(effective_request))
     }
 
     fn backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {

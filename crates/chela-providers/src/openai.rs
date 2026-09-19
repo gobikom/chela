@@ -11,6 +11,8 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use chela_context::redactor::SecretRedactor;
+
 use crate::error::ApiError;
 use crate::secret::Credential;
 use crate::types::ToolDefinition;
@@ -24,6 +26,7 @@ pub struct OpenAIClient {
     http: reqwest::Client,
     api_key: Credential,
     base_url: String,
+    redactor: Option<SecretRedactor>,
 }
 
 impl OpenAIClient {
@@ -37,11 +40,18 @@ impl OpenAIClient {
             http,
             api_key,
             base_url: DEFAULT_BASE_URL.to_string(),
+            redactor: None,
         }
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: SecretRedactor) -> Self {
+        self.redactor = Some(redactor);
         self
     }
 
@@ -67,7 +77,22 @@ impl OpenAIClient {
         auth_value.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth_value);
 
-        let body = serde_json::to_string(request).map_err(ApiError::Json)?;
+        let effective_request;
+        let req_ref = if let Some(ref redactor) = self.redactor {
+            if !redactor.is_empty() {
+                effective_request = {
+                    let mut r = request.clone();
+                    r.redact_secrets(redactor);
+                    r
+                };
+                &effective_request
+            } else {
+                request
+            }
+        } else {
+            request
+        };
+        let body = serde_json::to_string(req_ref).map_err(ApiError::Json)?;
 
         let response = self
             .http
@@ -125,7 +150,7 @@ impl OpenAIClient {
 
 // ---- Request types ----
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OpenAIChatRequest {
     pub model: String,
     pub messages: Vec<OpenAIMessage>,
@@ -140,7 +165,20 @@ pub struct OpenAIChatRequest {
     pub stream_options: Option<StreamOptions>,
 }
 
-#[derive(Debug, Serialize)]
+impl OpenAIChatRequest {
+    pub fn redact_secrets(&mut self, redactor: &SecretRedactor) {
+        if redactor.is_empty() {
+            return;
+        }
+        for msg in &mut self.messages {
+            if let Some(content) = &mut msg.content {
+                redactor.redact_value(content, &["content", "text", "output"]);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StreamOptions {
     pub include_usage: bool,
 }
@@ -170,14 +208,14 @@ pub struct OpenAIFunctionCall {
     pub arguments: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OpenAITool {
     #[serde(rename = "type")]
     pub tool_type: String,
     pub function: OpenAIFunctionDef,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OpenAIFunctionDef {
     pub name: String,
     pub description: String,

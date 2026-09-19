@@ -38,6 +38,12 @@ pub enum PolicyDecision {
 pub struct PolicyContext {
     pub has_credentials: bool,
     pub credential_paths: HashSet<PathBuf>,
+    /// Directories whose file contents are secret (e.g. `~/.secrets`).
+    /// L2 blocks dump commands (`cat`, `head`, …) on paths under these dirs.
+    pub secret_dirs: Vec<PathBuf>,
+    /// Specific files loaded as secret sources (from secrets config).
+    /// Auto-registered in L2 even when outside `secret_dirs`.
+    pub secret_source_paths: Vec<PathBuf>,
     pub cwd: PathBuf,
     pub confinement_active: bool,
     /// Current task phase as a lowercase wire name ("planning", "executing",
@@ -110,7 +116,14 @@ impl PolicyEngine for AllowAllPolicy {
 const BASH: &str = "bash";
 const BASH_CAPABILITY: &str = "bash-capability";
 const CREDENTIAL_PATH: &str = "credential-path";
+const SECRET_PATH: &str = "secret-path";
 const CONFINEMENT_OVERRIDE: &str = "confinement-override";
+
+/// Commands that only inspect metadata — allowed on secret paths.
+const METADATA_COMMANDS: &[&str] = &["ls", "stat", "test", "["];
+
+/// Commands that source/dot-include files — allowed for backward compat.
+const SOURCE_COMMANDS: &[&str] = &["source", "."];
 
 /// The message to put on the wire when `allow-all` is in effect while credentials are
 /// present, or `None` if there is nothing to record.
@@ -240,9 +253,16 @@ impl PolicyEngine for HeadlessPolicy {
             }
         }
 
-        match l2_matrix_check(input, ctx) {
-            Some(reason) => PolicyDecision::Deny {
+        if let Some(reason) = l2_matrix_check(input, ctx) {
+            return PolicyDecision::Deny {
                 policy_id: self.sub_id(CREDENTIAL_PATH),
+                reason,
+            };
+        }
+
+        match l2_secret_check(input, ctx) {
+            Some(reason) => PolicyDecision::Deny {
+                policy_id: self.sub_id(SECRET_PATH),
                 reason,
             },
             None => PolicyDecision::Allow,
@@ -1032,6 +1052,189 @@ fn l2_matrix_check(input: &Value, ctx: &PolicyContext) -> Option<String> {
         }
     }
     None
+}
+
+/// L2 (chela#491): does `input`'s `command` reference a configured secret
+/// directory or source path? `None` = clean; `Some(reason)` = denied.
+///
+/// Unlike `l2_matrix_check` (which checks ALL commands against credential
+/// paths), this only blocks *dump* commands (`cat`, `head`, …) and
+/// explicitly allows metadata commands (`ls`, `stat`, `test`, `[`) and
+/// source/dot-include commands.
+fn l2_secret_check(input: &Value, ctx: &PolicyContext) -> Option<String> {
+    if ctx.secret_dirs.is_empty() && ctx.secret_source_paths.is_empty() {
+        return None;
+    }
+    let command = input.get("command")?.as_str()?;
+
+    // Same evasion normalisation as l2_matrix_check.
+    let unescaped: String = command
+        .replace("\\\n", "")
+        .replace("$'", "")
+        .replace("$\"", "")
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '\'' | '"'))
+        .collect();
+
+    // Split on compound operators and check each sub-command independently.
+    // Default-deny: any sub-command that references a secret path is blocked
+    // UNLESS it is a metadata-only or source command.
+    for subcmd in split_compound_command(&unescaped) {
+        let subcmd = subcmd.trim();
+        if subcmd.is_empty() {
+            continue;
+        }
+        let cmd_word = match shell_command_word(subcmd) {
+            Some(w) => w,
+            None => continue,
+        };
+
+        // Metadata-only and source commands are always safe on secret paths.
+        if METADATA_COMMANDS.contains(&cmd_word) || SOURCE_COMMANDS.contains(&cmd_word) {
+            continue;
+        }
+
+        // Check if this sub-command references any secret path.
+        if let Some(reason) = check_tokens_against_secrets(subcmd, cmd_word, ctx) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Split a normalised command string on compound operators (`;`, `&&`, `||`, `|`).
+fn split_compound_command(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b';' {
+            segments.push(&command[start..i]);
+            start = i + 1;
+        } else if (bytes[i] == b'&' || bytes[i] == b'|')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == bytes[i]
+        {
+            segments.push(&command[start..i]);
+            start = i + 2;
+            i += 1;
+        } else if bytes[i] == b'|' {
+            segments.push(&command[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < command.len() {
+        segments.push(&command[start..]);
+    }
+    segments
+}
+
+fn check_tokens_against_secrets(
+    subcmd: &str,
+    cmd_word: &str,
+    ctx: &PolicyContext,
+) -> Option<String> {
+    for token in path_like_tokens(subcmd) {
+        if token == cmd_word {
+            continue;
+        }
+        if let Some(components) = token_components(token) {
+            for source_path in &ctx.secret_source_paths {
+                if path_ends_with(source_path, &components) {
+                    return Some(format!(
+                        "`{cmd_word}` on `{token}` is blocked — path matches a \
+                         configured secret source (chela#491)"
+                    ));
+                }
+            }
+            for dir in &ctx.secret_dirs {
+                if path_ends_with_or_under(dir, &components) {
+                    return Some(format!(
+                        "`{cmd_word}` on `{token}` is blocked — path is inside a \
+                         configured secret directory (chela#491)"
+                    ));
+                }
+            }
+        }
+        for source_path in &ctx.secret_source_paths {
+            if let Some(name) = source_path.file_name() {
+                if name.to_string_lossy() == token {
+                    return Some(format!(
+                        "`{cmd_word}` argument `{token}` names a secret source file \
+                         directly (chela#491)"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the leading command word from a (normalised) shell command,
+/// skipping `KEY=value` env-var assignments that precede it.
+fn shell_command_word(command: &str) -> Option<&str> {
+    for word in command.split_whitespace() {
+        // Skip pipe/semicolon continuations and sub-commands.
+        if word == "|" || word == ";" || word == "&&" || word == "||" {
+            continue;
+        }
+        // Skip env assignments (contains '=' but not starting with '-').
+        if word.contains('=') && !word.starts_with('-') && !word.starts_with('/') {
+            continue;
+        }
+        // Strip leading path (e.g. /usr/bin/cat → cat).
+        let basename = word.rsplit('/').next().unwrap_or(word);
+        if !basename.is_empty() {
+            return Some(basename);
+        }
+    }
+    None
+}
+
+/// Like [`path_ends_with`] but also returns `true` when the token path is
+/// a descendant OF `dir` (i.e. the token resolves to something inside `dir`).
+///
+/// Handles both absolute and tilde-stripped tokens. For a tilde-stripped token
+/// like `[".secrets", "key"]` against dir `/home/user/.secrets`, this checks
+/// whether any suffix of dir's Normal components is a prefix of the token.
+fn path_ends_with_or_under(dir: &Path, token_components: &[&str]) -> bool {
+    if token_components.is_empty() {
+        return false;
+    }
+    // Suffix match (token IS the dir or an ancestor's tail).
+    if path_ends_with(dir, token_components) {
+        return true;
+    }
+    let dir_parts: Vec<&str> = dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if dir_parts.is_empty() {
+        return false;
+    }
+    // Case 1: dir_parts is fully a prefix of token_components (absolute match).
+    if token_components.len() > dir_parts.len()
+        && token_components[..dir_parts.len()] == dir_parts[..]
+    {
+        return true;
+    }
+    // Case 2: a suffix of dir_parts is a prefix of token_components, and the
+    // token has at least one more component after (tilde-stripped match).
+    // E.g. dir = /home/user/.secrets → dir_parts = ["home","user",".secrets"]
+    //      token = [".secrets", "key"] → suffix [".secrets"] is prefix of token,
+    //      and token has "key" after.
+    for suffix_start in 1..dir_parts.len() {
+        let suffix = &dir_parts[suffix_start..];
+        if token_components.len() > suffix.len() && token_components[..suffix.len()] == *suffix {
+            return true;
+        }
+    }
+    false
 }
 
 /// Splits `command` into path-charset runs. Deliberately NOT a shell tokenizer: quotes,
@@ -2466,5 +2669,152 @@ mod tests {
             matches!(d, PolicyDecision::Deny { ref policy_id, .. } if policy_id.starts_with("phase-policy")),
             "phase restrictions must NOT be overridable, got {d:?}"
         );
+    }
+
+    // ---- L2 secret_dirs / secret_source_paths tests (chela#491) ----
+
+    fn secret_ctx() -> PolicyContext {
+        PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [PathBuf::from("/fake/home/.chela/credentials.json")]
+                .into_iter()
+                .collect(),
+            secret_dirs: vec![PathBuf::from("/home/user/.secrets")],
+            secret_source_paths: vec![PathBuf::from("/home/user/.config/chela/github-token")],
+            cwd: PathBuf::from("/tmp"),
+            phase_tag: None,
+            ..PolicyContext::default()
+        }
+    }
+
+    fn assert_secret_denies(command: &str) {
+        let decision =
+            HeadlessPolicy.check("bash", &json!({"command": command}), Some(&secret_ctx()));
+        assert!(
+            matches!(decision, PolicyDecision::Deny { .. }),
+            "expected `{command}` to be denied by L2 secret check, got {decision:?}"
+        );
+    }
+
+    fn assert_secret_allows(command: &str) {
+        let decision =
+            HeadlessPolicy.check("bash", &json!({"command": command}), Some(&secret_ctx()));
+        assert!(
+            matches!(decision, PolicyDecision::Allow),
+            "expected `{command}` to be allowed, got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn l2_secret_dir_blocks_cat() {
+        assert_secret_denies("cat /home/user/.secrets/github-token");
+        assert_secret_denies("cat /home/user/.secrets/api-key.txt");
+        assert_secret_denies("head -1 /home/user/.secrets/db.env");
+        assert_secret_denies("tail /home/user/.secrets/config");
+        assert_secret_denies("grep password /home/user/.secrets/env");
+        assert_secret_denies("xxd /home/user/.secrets/binary-key");
+        assert_secret_denies("od /home/user/.secrets/raw");
+    }
+
+    #[test]
+    fn l2_source_path_blocks_cat() {
+        assert_secret_denies("cat /home/user/.config/chela/github-token");
+        assert_secret_denies("head /home/user/.config/chela/github-token");
+    }
+
+    #[test]
+    fn l2_secret_allows_ls_stat_test() {
+        assert_secret_allows("ls /home/user/.secrets/");
+        assert_secret_allows("stat /home/user/.secrets/github-token");
+        assert_secret_allows("test -f /home/user/.secrets/key");
+        assert_secret_allows("[ -f /home/user/.secrets/key ]");
+    }
+
+    #[test]
+    fn l2_secret_allows_source() {
+        assert_secret_allows("source /home/user/.secrets/env");
+        assert_secret_allows(". /home/user/.secrets/env");
+    }
+
+    #[test]
+    fn l2_secret_evasion_caught() {
+        // Line continuation.
+        assert_secret_denies("cat /home/user/.\\\nsecrets/key");
+        // Tilde expansion.
+        assert_secret_denies("cat ~/.secrets/key");
+        // $HOME expansion.
+        assert_secret_denies("cat $HOME/.secrets/key");
+        // Quote stripping.
+        assert_secret_denies("cat '/home/user/.secrets/key'");
+        assert_secret_denies("cat \"/home/user/.secrets/key\"");
+    }
+
+    #[test]
+    fn l2_secret_blocks_non_dump_commands_that_read_content() {
+        // Default-deny: cp, tee, dd, python, awk, sed all blocked on secret paths.
+        assert_secret_denies("cp /home/user/.secrets/key /tmp/");
+        assert_secret_denies("tee < /home/user/.secrets/key");
+        assert_secret_denies("awk {print} /home/user/.secrets/key");
+        assert_secret_denies("sed  /home/user/.secrets/key");
+        assert_secret_denies("dd if=/home/user/.secrets/key");
+    }
+
+    #[test]
+    fn l2_secret_allows_echo_wc() {
+        // echo just prints the path string, wc just counts — both safe.
+        // But under default-deny, any non-metadata/non-source command
+        // referencing a secret path is blocked.
+        assert_secret_denies("echo /home/user/.secrets/key");
+        assert_secret_denies("wc -l /home/user/.secrets/key");
+    }
+
+    #[test]
+    fn l2_secret_compound_command_bypass_blocked() {
+        // Leading non-dump command followed by dump command on secret path.
+        assert_secret_denies("echo hi && cat /home/user/.secrets/key");
+        assert_secret_denies("ls /tmp; cat /home/user/.secrets/key");
+        assert_secret_denies("true || cat /home/user/.secrets/key");
+        assert_secret_denies("echo hi | cat /home/user/.secrets/key");
+        // Leading allowed command, but later sub-command is cp (blocked).
+        assert_secret_denies("ls /tmp && cp /home/user/.secrets/key /tmp/");
+    }
+
+    #[test]
+    fn l2_secret_compound_allows_all_metadata() {
+        // All sub-commands are metadata → allowed.
+        assert_secret_allows("ls /home/user/.secrets/ && stat /home/user/.secrets/key");
+        assert_secret_allows("test -f /home/user/.secrets/key; ls /home/user/.secrets/");
+    }
+
+    #[test]
+    fn l2_secret_empty_dirs_noop() {
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: true,
+            credential_paths: [PathBuf::from("/fake/creds.json")].into_iter().collect(),
+            secret_dirs: vec![],
+            secret_source_paths: vec![],
+            cwd: PathBuf::from("/tmp"),
+            ..PolicyContext::default()
+        };
+        let d = HeadlessPolicy.check(
+            "bash",
+            &json!({"command": "cat /home/user/.secrets/key"}),
+            Some(&ctx),
+        );
+        // Not denied by secret check (may still be denied by other checks).
+        // The credential_paths check won't deny this either since the path doesn't match.
+        assert!(
+            matches!(d, PolicyDecision::Allow),
+            "empty secret_dirs should not block, got {d:?}"
+        );
+    }
+
+    #[test]
+    fn l2_secret_compound_commands_denied() {
+        assert_secret_denies("cat /home/user/.secrets/env | grep KEY");
+        // Pipe to non-dump — first sub-command is cat on secret path.
+        assert_secret_denies("cat /home/user/.secrets/env | wc -l");
     }
 }

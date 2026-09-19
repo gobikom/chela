@@ -28,7 +28,9 @@
 # context window re-derivation at both record() sites (+12). Net +82 before
 # review round; review round moved is_context_overflow to shared constant (-3).
 # 6320 -> 6400 (chela#489): retry loop in run_turn, exhausted_retries, TurnObserver::on_turn_retry.
-chela-kernel = 6400
+# 6400 -> 6780 (chela#491): SecretLoader — config parser for secrets.yaml, reserved key
+# validation, dotenv/raw formats, YAML subset parser with error handling (+380 prod LOC).
+chela-kernel = 6780
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -104,7 +106,10 @@ chela-tools = 6890
 # 6840 -> 6880 (chela#486): provider-aware error messages — provider field on
 # ApiError::Api/RetriesExhausted (+15 error.rs), provider_label on AnthropicClient
 # (+12 client.rs), explicit provider labels in STATUS_CONTEXTS (+6 fallback.rs).
-chela-providers = 6880
+# 6880 -> 7010 (chela#491): secret isolation — with_redactor on AnthropicClient/OpenAIClient/
+# ResponsesApiClient, redact_secrets on MessageRequest/OpenAIChatRequest/ResponsesApiRequest,
+# ToolResultContentBlock::Json redaction (+122 prod LOC).
+chela-providers = 7010
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -130,7 +135,9 @@ chela-providers = 6880
 # 4065 -> 4067 (chela#492/#493): glm-5.3 joins the 5.2/5.1 pricing condition (+1 condition
 # arm, +2 ordering-guard comment lines). Seeded at the 5.2 tier pending official z.ai rates.
 # 4067 -> 4110 (chela#489): auto-retry config, estimate_retry_budget_ok, store helpers.
-chela-context = 4110
+# 4110 -> 4240 (chela#491): SecretRedactor — exact-value matching engine, incomplete guard,
+# structural JSON redaction, PartialEq/Eq impls (+125 prod LOC).
+chela-context = 4240
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -252,7 +259,8 @@ chela-rpc = 1500
 # Approved: นุด 2026-09-09.
 # 4380 -> 4400 (chela#473): --auth subscription is Anthropic-only — helper + notice + help text.
 # 4400 -> 4490 (chela#489): /retry command, --max-retries CLI arg, TurnRetry text renderer.
-chela = 4490
+# 4490 -> 4520 (chela#491): load_secrets() call + secret_redactor threading to all consumers.
+chela = 4520
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -317,8 +325,10 @@ chela = 4490
 # JSONL log, and Phase 3 --orchestrate. Approved: นุด 2026-09-09.
 # 33000 -> 34600 (chela#440): content store — +1,600 ceiling (700 new crate +
 # 450 tools + 200 CLI + 130 orchestrate + 40 kernel + headroom). Approved: นุด 2026-09-09.
+# 34600 -> 35100 (chela#491): secret isolation — +500 across context (+130),
+# kernel (+380), providers (+130), chela binary (+30). Net +670 prod LOC.
 [total]
-max = 34600
+max = 35100
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -353,7 +363,9 @@ max = 34600
 # 2436 -> 2481 (chela#489): retry budget, claim_retry, UPSERT, migration tests.
 # 2481 -> 2509 (chela#505): gpt-6-astra 272k + gpt-5.6-* 1M context-window pin tests
 # (2500 pre-fmt; rustfmt reflowed the new assertions +9).
-chela-context = 2509
+# 2509 -> 2612 (chela#491): SecretRedactor tests — 12 tests for exact-value matching,
+# longest-first, incomplete guard, JSON structure preservation, idempotency.
+chela-context = 2612
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
@@ -418,9 +430,13 @@ chela-store = 414
 # 6505 -> 6571 (chela#418): discover_with_git never executes agent-planted git config.
 # 6571 -> 6587 (chela#488): runtime_error_413_is_context_overflow test.
 # 6587 -> 6687 (chela#489): retry loop tests (exhaust, reclassify, succeed, FlakyClient).
-chela-kernel = 6687
+# 6687 -> 6836 (chela#491): secrets loader tests — 14 tests for reserved keys, config loading,
+# dotenv/raw parsing, YAML parser error handling.
+chela-kernel = 6836
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
-chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
+# 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
+# compound command splitting, metadata/source allows, evasion catching.
+chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -438,7 +454,9 @@ chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # 5669 -> 5737 (chela#475): sse thinking/redacted_thinking frame fixtures (+68).
 # 5755 -> 5872 (chela#486): provider-label Display tests (+3), provider-labeled
 # classify() regression tests (+3), body-text false-positive guard (+1).
-chela-providers = 5872
+# 5872 -> 5979 (chela#491): provider redaction tests — 4 tests for system prompt,
+# blocks, tool result content, tool use preserved.
+chela-providers = 5979
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
@@ -482,7 +500,8 @@ chela-rpc = 614
 # 4997 -> 5238 (chela#475): thinking / unknown content-block drop tests (streaming +
 # non-streaming, thinking-only, thinking+tool_use, unknown block/delta types).
 # 5238 -> 5242 (chela#486): provider:None in test ApiError constructions (+4).
-chela-tools = 5242
+# 5242 -> 5248 (chela#491): bash redactor integration tests (+6 test LOC).
+chela-tools = 5248
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -532,4 +551,5 @@ chela-transport = 1180
 # 1981 -> 2007 (chela#412 Phase 2b/3): profile/mcp/recall/orchestrate fields in test constructors.
 # 2007 -> 2020 (chela#462): reconciled by ci/update-loc-baselines.sh — 13 test lines already on main; the gate had warned "+13 vs baseline" since.
 # 2029 -> 2038 (chela#489): /retry command tests.
-chela = 2038
+# 2038 -> 2059 (chela#491): build_policy_context signature update in tests.
+chela = 2059

@@ -20,6 +20,7 @@ pub mod config;
 pub mod conversation;
 pub mod permissions;
 pub mod prompt;
+pub mod secrets;
 pub mod skill_engine;
 pub mod skills;
 

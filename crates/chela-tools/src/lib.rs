@@ -1269,6 +1269,8 @@ pub struct ChelaToolExecutor {
     agents_dir: Option<std::path::PathBuf>,
     /// chela#440: content store for reference-based IPC.
     content_store: Option<std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>>,
+    /// chela#491: secret redactor for output sanitization.
+    redactor: Option<chela_context::redactor::SecretRedactor>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1369,6 +1371,19 @@ impl ChelaToolExecutor {
         self
     }
 
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: chela_context::redactor::SecretRedactor) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+
+    fn redact_if_needed(&self, text: String) -> String {
+        match &self.redactor {
+            Some(r) if !r.is_empty() => r.redact(&text),
+            _ => text,
+        }
+    }
+
     fn try_content_tool(
         &self,
         name: &str,
@@ -1427,6 +1442,19 @@ impl ChelaToolExecutor {
                     "content_store: path {} is outside workspace and trusted roots",
                     canonical.display()
                 ));
+            }
+        }
+
+        if let Some(ref redactor) = self.redactor {
+            if !redactor.is_empty() {
+                let content = std::fs::read_to_string(path)
+                    .map_err(|e| format!("content_store: cannot read {file}: {e}"))?;
+                if redactor.contains_secret(&content) {
+                    return Err(
+                        "content_store: content contains a configured secret value — write rejected"
+                            .to_string(),
+                    );
+                }
             }
         }
 
@@ -1611,8 +1639,9 @@ impl ChelaToolExecutor {
     /// (review R1: an unbounded skill body could dwarf any tool budget).
     fn execute_skill(&self, input: &str) -> Result<String, ToolError> {
         let prepared = self.prepare_skill(input)?;
+        let content = self.redact_if_needed(prepared.raw_content);
         let max_chars = self.budgets.for_tool("skill");
-        Ok(truncate_output(prepared.raw_content, max_chars).text)
+        Ok(truncate_output(content, max_chars).text)
     }
 }
 
@@ -1674,6 +1703,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 let raw =
                     tokio::task::block_in_place(|| rt.block_on(registry.call(tool_name, input)))
                         .map_err(|e| ToolError::new(e.to_string()))?;
+                let raw = self.redact_if_needed(raw);
                 let max_chars = self.budgets.for_tool(tool_name);
                 let rendered = chela_context::truncate_output(raw, max_chars);
                 return Ok(rendered.text);
@@ -1808,7 +1838,7 @@ impl ToolExecutor for ChelaToolExecutor {
             self.cache.disable_for_run();
         }
 
-        let (rendered, witness) = outcome.map_err(ToolError::new)?;
+        let (rendered, witness) = outcome.map_err(|e| ToolError::new(self.redact_if_needed(e)))?;
 
         // Errors never reach here, so they are never cached: a failure is often
         // transient (a file mid-write, a lock, a race) and "this failed before"
@@ -1828,7 +1858,7 @@ impl ToolExecutor for ChelaToolExecutor {
             self.cache
                 .remember(tool_name, &value, rendered.text.chars().count(), witness);
         }
-        Ok(rendered.text)
+        Ok(self.redact_if_needed(rendered.text))
     }
 
     fn set_context_pct(&mut self, pct: u8) {
@@ -2192,17 +2222,32 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                                 );
                             }
                         }
+                        let output = self.redact_bridge_output(output);
                         chela_kernel::BridgeCallResult::Ok(output)
                     }
-                    Err(e) => chela_kernel::BridgeCallResult::ToolError(e.to_string()),
+                    Err(e) => {
+                        let msg = self.redact_bridge_output(e.to_string());
+                        chela_kernel::BridgeCallResult::ToolError(msg)
+                    }
                 }
             }
             chela_policy::PolicyDecision::Deny { policy_id, reason } => {
+                let reason = self.redact_bridge_output(reason);
                 chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason }
             }
             chela_policy::PolicyDecision::DenyTerminal { policy_id, reason } => {
+                let reason = self.redact_bridge_output(reason);
                 chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, reason }
             }
+        }
+    }
+}
+
+impl PolicyAwareBridge {
+    fn redact_bridge_output(&self, text: String) -> String {
+        match &self.executor.redactor {
+            Some(r) if !r.is_empty() => r.redact(&text),
+            _ => text,
         }
     }
 }
@@ -2294,6 +2339,12 @@ impl AnthropicRuntimeClient {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.client = self.client.with_base_url(base_url);
+        self
+    }
+
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: chela_context::redactor::SecretRedactor) -> Self {
+        self.client = self.client.with_redactor(redactor);
         self
     }
 }
