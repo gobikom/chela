@@ -115,7 +115,7 @@ These are CLAUDE.md prose rules promoted to code. Each one retires a hard rule.
 4. **Memory as a loop phase.** Oracle/Soul auto-connect; recall-before-act is a
    mechanic, not an instruction. Plus hermes-style closed learning loop: auto skill
    creation after complex tasks, skills self-improve, FTS5 search over own sessions.
-5. **Model routing per step.** mechanical steps → cheap model (GLM), reasoning steps →
+5. **Model routing per step.** mechanical steps → cheap model (GLM — glm-5.3 current, glm-5.2 the tier precedent), reasoning steps →
    strong model; kernel decides, subscription-aware.
 
 Plus kernel-level context discipline: tool-output truncation, file-read dedup

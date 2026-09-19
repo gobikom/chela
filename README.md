@@ -45,6 +45,36 @@ python3 bench/run.py --tasks bench/tasks/smoke --max-runs 2 --harness claude-cod
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
 
+## Providers and model selection
+
+chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
+`ProviderKind::detect`); no config file needed:
+
+| Prefix | Provider | API key env | Base URL env (default) |
+|---|---|---|---|
+| `claude-`, (no match) | Anthropic | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` (`https://api.anthropic.com`) |
+| `gpt-`, `o1-`, `o3-`, `o4-` | OpenAI | `OPENAI_API_KEY` | `OPENAI_BASE_URL` (`https://api.openai.com/v1`) |
+| `glm-` | GLM (z.ai, OpenAI-compatible) | `GLM_API_KEY` | `GLM_BASE_URL` (`https://open.bigmodel.cn/api/paas/v4`) |
+| `chatgpt-codex/` | ChatGPT Codex backend | file-based auth store | `CHATGPT_CODEX_BASE_URL` |
+
+```bash
+chela -p "say hello" --model glm-5.3                 # GLM 5.3 — current GLM example
+chela -p "say hello" --model agent/claude-opus-4-6   # Claude subscription
+chela -p "say hello" --model chatgpt-codex/gpt-5.5   # ChatGPT Codex backend
+```
+
+Fallbacks chain on provider/model failure — repeatable, comma-separated:
+
+```bash
+chela -p "task" --model glm-5.3 --fallback claude-sonnet-5
+chela -p "task" --model claude-sonnet-5 --fallback glm-5.3,gpt-5.5
+```
+
+Cost/context accounting per model family lives in
+`crates/chela-context/src/usage.rs` — `glm-5.3` is priced at the 5.x tier
+($1.40/$4.40 per M, cache $1.40/$0.26; seeded at glm-5.2 rates pending official
+z.ai pricing) and all `glm-*` models report the 1M context window.
+
 ## Worker result (`--result`)
 
 When given `--result <path>`, a one-shot run writes a `WorkerResult` JSON file
