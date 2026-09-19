@@ -39,9 +39,10 @@ jobs:
     # test ~2m, all gate self-tests ~5m (gate-dependency self-test alone ~5m after chela#84
     # vendor gates added). Total ~12m as of chela#484 (was ~11m at chela#350). Runner
     # contention (concurrent PR jobs sharing the same self-hosted runner) adds ~3-4m,
-    # pushing past 15m consistently. 20 minutes keeps a ~1.4x margin over the contended
-    # case; next growth should add a cargo cache step rather than bumping again.
-    timeout-minutes: 20
+    # pushing past 15m consistently. 20m proved insufficient after #489 (+570 LOC across
+    # 5 crates): 4 consecutive cancellations on PR #499. 30m keeps a ~1.5x margin;
+    # next growth should add a cargo cache step rather than bumping again.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
