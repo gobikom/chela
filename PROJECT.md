@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.28.0 (2026-09-10): **Content Store (#440, PR #456)** — new `chela-store` crate (597/700 LOC): content-addressable blob store (SHA-256 keyed, SQLite WAL, 2-step GC). 3 agent tools (`content_store`, `content_peek`, `content_load` with offset/max_bytes). `agent_send --ref` for manifest delivery. `chela store` CLI subcommand (put/peek/get/list/gc/delete). Policy: `content_store` forbidden in plan profile. LOC ceiling raised 33000→34600 (นุด approved). Before: v1.27.0 Session Orchestration epic #412 COMPLETE (all 27 ACs, 4 phases). Next: #457 (L1 skill integration), #458 (L2 agent awareness), #460 (Phase 3 WorkerResult refs), #461 (Phase 4 auto-store deferred); Tracks 5-8 (#289 model routing, #291 context intelligence, #292 code intelligence); #348 status line.
+**Status:** active — v1.29.0 (2026-09-19): **Task Auto-Retry (#489, PR #497)** — kernel auto-retry loop with exponential backoff (max_retries=2 default), `/retry` system command for manual task resumption, orchestrate `Decision::Retry` for worker re-spawn, `RuntimeError::exhausted_retries` strips transient flag for proper archival, preserving UPSERT for retry counter, atomic `claim_retry`. Also: 413 Payload Too Large classified as context overflow (#488, PR #490). Before: v1.28.0 Content Store (#440). Next: #506 (CI timeout bump), #457 (L1 skill integration), #458 (L2 agent awareness); Tracks 5-8 (#289 model routing, #291 context intelligence, #292 code intelligence); #348 status line.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
