@@ -61,6 +61,7 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 chela -p "say hello" --model glm-5.3                 # GLM 5.3 — current GLM example
 chela -p "say hello" --model agent/claude-opus-4-6   # Claude subscription
 chela -p "say hello" --model chatgpt-codex/gpt-5.5   # ChatGPT Codex backend
+chela -p "task" --model chatgpt-codex/gpt-6-astra    # GPT-6 Astra (also: gpt-5.6-sol, gpt-5.6-terra)
 ```
 
 Fallbacks chain on provider/model failure — repeatable, comma-separated:

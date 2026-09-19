@@ -241,6 +241,11 @@ pub fn context_window_for_model(model: &str) -> u32 {
         n if n.starts_with("claude-fable-5") => 1_000_000,
         n if n.starts_with("claude-haiku-4") => 200_000,
         n if n.starts_with("gpt-5") => 1_000_000,
+        // chela#505: gpt-6-astra reports context_window 272_000 in the Codex
+        // models cache (max_context_window 872_000 is experimental-gated and
+        // unsupported, so it must NOT be advertised here). Must match BEFORE
+        // any gpt-6 -> gpt-5 family fallback ever appears; kept explicit.
+        n if n.starts_with("gpt-6") => 272_000,
         n if n.starts_with("gpt-4o") => 128_000,
         n if n.starts_with("glm") => 1_000_000,
         _ => DEFAULT_CONTEXT_WINDOW,
@@ -464,6 +469,36 @@ mod tests {
         assert_eq!(
             context_window_for_model("chatgpt-codex/gpt-4o-mini"),
             128_000
+        );
+    }
+
+    #[test]
+    fn gpt6_astra_context_window_is_272k_not_experimental_max() {
+        // chela#505: models cache (client 0.154.0, 2026-09-19) reports
+        // context_window 272_000; max_context_window 872_000 exists but
+        // supports_experimental_context is false — advertising 872k would
+        // delay compaction until the API starts rejecting requests.
+        assert_eq!(context_window_for_model("gpt-6-astra"), 272_000);
+        assert_eq!(
+            context_window_for_model("chatgpt-codex/gpt-6-astra"),
+            272_000
+        );
+    }
+
+    #[test]
+    fn gpt5_6_variants_keep_1m_window() {
+        // gpt-5.6-sol / gpt-5.6-terra start with "gpt-5" — the existing arm
+        // covers them. Pinned so a future gpt-5-specific narrowing cannot
+        // silently strand the 5.6 family on the default.
+        assert_eq!(context_window_for_model("gpt-5.6-sol"), 1_000_000);
+        assert_eq!(context_window_for_model("gpt-5.6-terra"), 1_000_000);
+        assert_eq!(
+            context_window_for_model("chatgpt-codex/gpt-5.6-sol"),
+            1_000_000
+        );
+        assert_eq!(
+            context_window_for_model("chatgpt-codex/gpt-5.6-terra"),
+            1_000_000
         );
     }
 

@@ -351,7 +351,9 @@ max = 34600
 # 2368 -> 2409 (chela#488): 3 context overflow phrase tests + expanded false-positive coverage.
 # 2409 -> 2424 (chela#492/#493): glm_5_3_pricing_not_basketed_with_old_tier pricing test.
 # 2436 -> 2481 (chela#489): retry budget, claim_retry, UPSERT, migration tests.
-chela-context = 2481
+# 2481 -> 2509 (chela#505): gpt-6-astra 272k + gpt-5.6-* 1M context-window pin tests
+# (2500 pre-fmt; rustfmt reflowed the new assertions +9).
+chela-context = 2509
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
