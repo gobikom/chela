@@ -85,7 +85,7 @@ pub struct OAuthConfig {
 }
 
 /// Bounds on the agentic loop and on provider requests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoopConfig {
     /// chela#350: SAFETY BACKSTOP on tool-use round trips in a single turn —
     /// a defense against true infinite loops in buggy providers that never
@@ -96,6 +96,10 @@ pub struct LoopConfig {
     pub max_iterations: usize,
     /// `max_tokens` sent on every provider request.
     pub max_output_tokens: u32,
+    /// chela#489: max kernel-level retries for transient/context-overflow errors.
+    pub max_retries: u32,
+    /// chela#489: base delay for exponential backoff between retries (seconds).
+    pub retry_backoff_base_secs: f64,
 }
 
 impl Default for LoopConfig {
@@ -103,6 +107,8 @@ impl Default for LoopConfig {
         Self {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            max_retries: 2,
+            retry_backoff_base_secs: 2.0,
         }
     }
 }
@@ -129,7 +135,7 @@ impl Default for VerifyConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChelaConfig {
     home: PathBuf,
     model: String,
@@ -284,6 +290,32 @@ impl ChelaConfig {
                 json_u64(max_output_tokens, "max_output_tokens")?,
                 "max_output_tokens",
             )?;
+        }
+        if let Some(max_retries) = object.get("max_retries") {
+            let v = json_u64(max_retries, "max_retries")?;
+            if v > 10 {
+                return Err(ConfigError::Field {
+                    key: "max_retries",
+                    message: format!("{v} exceeds maximum (10)"),
+                });
+            }
+            self.loop_config.max_retries = v as u32;
+        }
+        if let Some(backoff) = object.get("retry_backoff_base_secs") {
+            let v = backoff
+                .as_f64()
+                .or_else(|| backoff.as_u64().map(|v| v as f64))
+                .ok_or_else(|| ConfigError::Field {
+                    key: "retry_backoff_base_secs",
+                    message: "expected a number".to_string(),
+                })?;
+            if v <= 0.0 || !v.is_finite() {
+                return Err(ConfigError::Field {
+                    key: "retry_backoff_base_secs",
+                    message: "must be a positive finite number".to_string(),
+                });
+            }
+            self.loop_config.retry_backoff_base_secs = v;
         }
         if let Some(oauth) = object.get("oauth") {
             self.oauth = Some(parse_oauth(oauth)?);

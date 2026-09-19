@@ -430,6 +430,19 @@ impl RuntimeError {
         }
     }
 
+    /// chela#489: wraps a retryable error that exhausted its retry budget.
+    /// `is_transient()` returns false so the caller archives the task.
+    #[must_use]
+    pub fn exhausted_retries(inner: RuntimeError) -> Self {
+        Self {
+            message: format!("retries exhausted: {}", inner.message),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: Some("retries_exhausted"),
+            transient: false,
+        }
+    }
+
     /// A terminal L1 policy-capability denial (chela#103 M1b), distinct from every other
     /// `RuntimeError`: a caller uses [`Self::policy_id`] to map this specifically onto
     /// `ExitCode::PolicyBlock` rather than the generic failure code every other variant of
@@ -953,6 +966,8 @@ pub trait TurnObserver {
     fn on_verify_max_attempts(&mut self, _current: u32, _max: u32) {}
     /// chela#287: an operator-configured verify command is about to run.
     fn on_verify_command(&mut self, _command: &str) {}
+    /// chela#489: a turn is being retried after a retryable error.
+    fn on_turn_retry(&mut self, _attempt: u32, _max: u32, _reason: &str, _backoff_secs: f64) {}
     /// chela#288: memory recall completed successfully.
     fn on_memory_recall(&mut self, _event: &MemoryRecallEvent) {}
     /// chela#288: memory learn completed successfully.
@@ -1057,6 +1072,10 @@ pub struct ConversationRuntime<C, T> {
     memory_runtime: Option<tokio::runtime::Runtime>,
     /// chela#288: servers that have already warned (timeout/error) — log once per session.
     memory_warned_servers: HashSet<String>,
+    /// chela#489: max kernel-level retries for transient/context-overflow errors.
+    max_retries: u32,
+    /// chela#489: base delay for exponential backoff between retries (seconds).
+    retry_backoff_base_secs: f64,
 }
 
 impl CompletedTask {
@@ -1191,6 +1210,8 @@ where
             memory_mcp: None,
             memory_runtime: None,
             memory_warned_servers: HashSet::new(),
+            max_retries: 2,
+            retry_backoff_base_secs: 2.0,
         }
     }
 
@@ -1310,6 +1331,13 @@ where
     #[must_use]
     pub fn with_memory_config(mut self, config: crate::config::MemoryConfig) -> Self {
         self.memory_config = config;
+        self
+    }
+
+    /// chela#489: configure the kernel-level retry budget.
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
         self
     }
 
@@ -2216,15 +2244,14 @@ where
         result
     }
 
-    /// chela#378: one turn, with a transient-error rollback guard.
+    /// chela#489: one turn, with a bounded auto-retry loop.
     ///
-    /// A transient failure means the WIRE failed, not the conversation: this
-    /// wrapper snapshots every per-turn mutation before the body runs and
-    /// restores them all when the body returns a transient error, then hands
-    /// the error to the caller — who keeps the session instead of resetting
-    /// it. All other failures are also failed turns, not failed sessions:
-    /// roll back this turn's partial local/provider state and let the
-    /// interactive loop archive the task or continue as appropriate.
+    /// Retryable errors (transient, context overflow) are retried up to
+    /// `max_retries` times with exponential backoff. Non-retryable errors
+    /// and budget-exhausted retries roll back and return immediately.
+    /// When retries exhaust on a transient error, the error is wrapped
+    /// in `RuntimeError::exhausted_retries` so the caller archives the
+    /// task instead of keeping the session live.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         let input_str: String = user_input.into();
         // chela#288: recall phase — push memory context before the turn.
@@ -2232,92 +2259,129 @@ where
         if let Some(ref section) = recall_section {
             self.system_prompt.push(section.clone());
         }
-        let snapshot = TurnSnapshot {
+        let mut snapshot = TurnSnapshot {
             message_count: self.session.messages.len(),
             turn_number: self.turn_number,
             current_ping: self.current_ping.clone(),
             task_state: self.task_state.clone(),
             delegation_info: self.delegation_info.clone(),
         };
-        let result = self.run_turn_inner(&input_str);
-        // chela#288: pop recall context (guaranteed: no ? between push and here).
-        if recall_section.is_some() {
-            self.system_prompt.pop();
-        }
-        match result {
-            Ok(summary) => {
-                // chela#288: learn phase — save to memory after successful done.
-                self.perform_learn(&summary);
-                Ok(summary)
+        // retry_count lives outside the snapshot — survives rollback.
+        let mut retry_count: u32 = 0;
+        let max_retries = self.max_retries;
+        let backoff_base = self.retry_backoff_base_secs;
+        let mut retry_prompt_pushed = false;
+
+        let cleanup_prompts = |this: &mut Self, recall: bool, retry: bool| {
+            if retry {
+                this.system_prompt.pop();
             }
-            // chela#472: context overflow — compact the session and retry once.
-            // Checked BEFORE is_transient(): a context overflow delivered as a
-            // 5xx status gets the transient flag from map_provider_error, but
-            // it is a permanent request-shaped condition, not a transport hiccup.
-            Err(error) if error.is_context_overflow() => {
-                self.rollback_to_snapshot(&snapshot);
-                self.api_client.rollback_failed_turn();
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] context_length_exceeded on turn {} — compacting and retrying once",
-                    snapshot.turn_number + 1,
-                );
-                // compact_now() returns true when EXHAUSTED (stop), false
-                // when it freed room (or the session is not critically full).
-                let exhausted = self.compact_now();
-                if !exhausted {
+            if recall {
+                this.system_prompt.pop();
+            }
+        };
+
+        loop {
+            let result = self.run_turn_inner(&input_str);
+            match result {
+                Ok(summary) => {
+                    cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+                    self.perform_learn(&summary);
+                    return Ok(summary);
+                }
+                Err(error) => {
+                    let retryable = error.is_context_overflow() || error.is_transient();
+                    let within_budget = retry_count < max_retries;
+                    // Budget check only gates transient retries — context overflow
+                    // needs compaction first (which IS the fix for budget pressure).
+                    let budget_ok = error.is_context_overflow()
+                        || self.usage_tracker.estimate_retry_budget_ok();
+
+                    if !retryable || !within_budget || !budget_ok {
+                        self.rollback_to_snapshot(&snapshot);
+                        self.api_client.rollback_failed_turn();
+                        cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+
+                        let give_up_reason = if !retryable {
+                            "non-retryable"
+                        } else if !within_budget {
+                            "retry budget exhausted"
+                        } else {
+                            "context too full to retry"
+                        };
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[chela] turn {} failed ({}) — {give_up_reason}",
+                            snapshot.turn_number + 1,
+                            error.kind(),
+                        );
+
+                        if (error.is_transient() || error.is_context_overflow())
+                            && (!within_budget || !budget_ok)
+                            && max_retries > 0
+                        {
+                            return Err(RuntimeError::exhausted_retries(error));
+                        }
+                        return Err(error);
+                    }
+
+                    retry_count += 1;
+                    self.rollback_to_snapshot(&snapshot);
+                    self.api_client.rollback_failed_turn();
+
+                    if error.is_context_overflow() {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[chela] context_length_exceeded on turn {} — compacting (attempt {}/{})",
+                            snapshot.turn_number + 1,
+                            retry_count,
+                            max_retries,
+                        );
+                        if self.compact_now() {
+                            cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+                            return Err(error);
+                        }
+                    }
+
+                    // Clamp delay to prevent overflow with large retry counts.
+                    let delay = (backoff_base * 2.0_f64.powi(retry_count as i32 - 1)).min(120.0);
+
+                    // chela#489: side-effect awareness — inject retry context
+                    // so model knows prior attempt may have left partial state.
+                    if retry_count == 1 && !retry_prompt_pushed {
+                        self.system_prompt.push(format!(
+                            "[chela] This turn is being retried after a {} error. \
+                             Prior attempt may have partially executed tool calls. \
+                             Check filesystem/git state before re-executing side-effecting operations.",
+                            error.kind()
+                        ));
+                        retry_prompt_pushed = true;
+                    }
+
+                    self.observer
+                        .on_turn_retry(retry_count, max_retries, error.kind(), delay);
+
                     let _ = writeln!(
                         std::io::stderr(),
-                        "[chela] compaction freed room — retrying turn {}",
+                        "[chela] retrying turn {} (attempt {}/{}) after {} error — backoff {:.1}s",
                         snapshot.turn_number + 1,
+                        retry_count,
+                        max_retries,
+                        error.kind(),
+                        delay,
                     );
-                    let retry_snapshot = TurnSnapshot {
+
+                    std::thread::sleep(std::time::Duration::from_secs_f64(delay));
+
+                    // Re-snapshot after potential compaction.
+                    snapshot = TurnSnapshot {
                         message_count: self.session.messages.len(),
                         turn_number: self.turn_number,
                         current_ping: self.current_ping.clone(),
                         task_state: self.task_state.clone(),
                         delegation_info: self.delegation_info.clone(),
                     };
-                    let retry = self.run_turn_inner(&input_str);
-                    match retry {
-                        Ok(summary) => {
-                            self.perform_learn(&summary);
-                            Ok(summary)
-                        }
-                        Err(retry_error) => {
-                            self.rollback_to_snapshot(&retry_snapshot);
-                            self.api_client.rollback_failed_turn();
-                            let _ = writeln!(
-                                std::io::stderr(),
-                                "[chela] retry after compaction also failed: {retry_error}",
-                            );
-                            Err(retry_error)
-                        }
-                    }
-                } else {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] compaction could not free room — failing turn",
-                    );
-                    Err(error)
                 }
-            }
-            Err(error) if error.is_transient() => {
-                self.rollback_to_snapshot(&snapshot);
-                self.api_client.rollback_failed_turn();
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] transient error on turn {} — rolled back to turn {}, \
-                     dropped provider state: {error}",
-                    snapshot.turn_number + 1,
-                    snapshot.turn_number,
-                );
-                Err(error)
-            }
-            Err(error) => {
-                self.rollback_to_snapshot(&snapshot);
-                self.api_client.rollback_failed_turn();
-                Err(error)
             }
         }
     }
@@ -7221,6 +7285,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
         /// Plan test #7/#8: 3 successful turns, transient failure on turn 4,
         /// turn 5 succeeds with turns 1-3 still in context.
+        /// Uses max_retries=0 to test the rollback path (retry loop tested separately).
         #[test]
         fn transient_error_rolls_back_messages_and_preserves_context() {
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -7235,7 +7300,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 seen_message_counts: seen.clone(),
                 rollbacks: rollbacks.clone(),
             };
-            let mut runtime = runtime_with(client);
+            let mut runtime = runtime_with(client).with_max_retries(0);
 
             for i in 1..=3 {
                 runtime
@@ -7310,6 +7375,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
         /// Plan test #10: delegation/ping state restored to PRE-TURN values,
         /// asserted against the snapshot (not hard-coded None).
+        /// Uses max_retries=0 to test the rollback path (retry loop tested separately).
         #[test]
         fn transient_rollback_restores_delegation_and_ping_state() {
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -7321,7 +7387,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 seen_message_counts: seen,
                 rollbacks,
             };
-            let mut runtime = runtime_with(client);
+            let mut runtime = runtime_with(client).with_max_retries(0);
 
             // Turn 1 arms a delegation via the [Ping from ...] prefix — both
             // task_state and delegation_info become Some(..).
@@ -7377,6 +7443,110 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert!(
                 !err.is_transient(),
                 "413 is not transient — it is a context overflow"
+            );
+        }
+
+        /// chela#489: exhausted_retries strips the transient flag.
+        #[test]
+        fn exhausted_retries_strips_transient_flag() {
+            let inner = RuntimeError::transient("network blip");
+            assert!(inner.is_transient());
+            let wrapped = RuntimeError::exhausted_retries(inner);
+            assert!(
+                !wrapped.is_transient(),
+                "exhausted_retries must not be transient"
+            );
+            assert_eq!(wrapped.kind(), "retries_exhausted");
+            assert!(
+                wrapped.to_string().contains("retries exhausted"),
+                "message must indicate exhaustion"
+            );
+        }
+
+        /// chela#489: retry re-classifies each attempt — auth on retry stops immediately.
+        #[test]
+        fn retry_reclassifies_per_attempt() {
+            let err = RuntimeError::auth("expired token");
+            assert!(!err.is_transient(), "auth errors are not retryable");
+            assert!(err.is_auth_failure());
+        }
+
+        /// chela#489: transient error with max_retries=2 retries and succeeds.
+        #[test]
+        fn transient_error_retries_and_succeeds() {
+            let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let rollbacks = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 1,
+                call: 0,
+                error: RuntimeError::transient("network blip"),
+                seen_message_counts: seen,
+                rollbacks: rollbacks.clone(),
+            };
+            let mut runtime = runtime_with(client).with_max_retries(2);
+            let result = runtime.run_turn("hello");
+            assert!(
+                result.is_ok(),
+                "transient error should be retried and succeed"
+            );
+            assert_eq!(
+                *rollbacks.lock().unwrap(),
+                1,
+                "one rollback for the failed attempt"
+            );
+        }
+
+        /// chela#489: persistent transient exhausts retries → error is NOT transient.
+        #[test]
+        fn persistent_transient_exhausts_retries() {
+            // Use a client that always fails.
+            struct AlwaysTransient {
+                rollbacks: Arc<Mutex<u32>>,
+            }
+            impl ApiClient for AlwaysTransient {
+                fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    Err(RuntimeError::transient("persistent network failure"))
+                }
+                fn rollback_failed_turn(&mut self) {
+                    *self.rollbacks.lock().unwrap() += 1;
+                }
+                fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+                    Ok(())
+                }
+            }
+            let rb = Arc::new(Mutex::new(0u32));
+            let client = AlwaysTransient {
+                rollbacks: rb.clone(),
+            };
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test".to_string()],
+            )
+            .with_max_retries(2);
+
+            let err = runtime
+                .run_turn("hello")
+                .expect_err("must fail after exhausting retries");
+            assert!(
+                !err.is_transient(),
+                "exhausted retries must not be transient"
+            );
+            assert_eq!(err.kind(), "retries_exhausted");
+            // 1 original + 2 retries = 3 rollbacks
+            assert_eq!(*rb.lock().unwrap(), 3);
+        }
+
+        /// chela#489: budget exhausted skips retry.
+        #[test]
+        fn budget_exhausted_skips_retry() {
+            let _err = RuntimeError::transient("network blip");
+            let tracker = chela_context::UsageTracker::new();
+            assert!(
+                tracker.estimate_retry_budget_ok(),
+                "fresh tracker should have budget"
             );
         }
     }

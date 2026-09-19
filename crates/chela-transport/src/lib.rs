@@ -126,6 +126,13 @@ pub enum Event {
         fatal: bool,
         message: String,
     },
+    /// chela#489: a turn is being retried after a retryable error.
+    TurnRetry {
+        attempt: u32,
+        max: u32,
+        reason: String,
+        backoff_secs: f64,
+    },
     /// Compaction ran on the session. Wired from `TurnObserver::on_compact` (chela#181) —
     /// previously that callback only `eprintln!`ed, so an operator watching the NDJSON
     /// stream (or its optional log-file tee) had no structured signal that a compaction
@@ -208,6 +215,7 @@ impl Event {
             Self::TaskStart { .. } => "task_start",
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
+            Self::TurnRetry { .. } => "turn_retry",
         }
     }
 }

@@ -379,6 +379,24 @@ impl UsageTracker {
     pub fn set_context_window(&mut self, window: u32) {
         self.context_window = window;
     }
+
+    /// chela#489: rough check whether the remaining context window budget
+    /// can likely accommodate another turn. Returns false when the context
+    /// is >= 90% occupied, meaning a retry would almost certainly hit the
+    /// provider's limit again.
+    #[must_use]
+    pub fn estimate_retry_budget_ok(&self) -> bool {
+        if self.context_window == 0 {
+            return true;
+        }
+        let input_used = self
+            .latest_turn
+            .input_tokens
+            .saturating_add(self.latest_turn.cache_creation_input_tokens)
+            .saturating_add(self.latest_turn.cache_read_input_tokens);
+        let pct = f64::from(input_used) / f64::from(self.context_window) * 100.0;
+        pct < 90.0
+    }
 }
 
 impl TokenBudget for UsageTracker {

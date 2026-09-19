@@ -27,7 +27,8 @@
 # compact+retry arm in run_turn (+46), active_model trait+delegation (+12),
 # context window re-derivation at both record() sites (+12). Net +82 before
 # review round; review round moved is_context_overflow to shared constant (-3).
-chela-kernel = 6320
+# 6320 -> 6400 (chela#489): retry loop in run_turn, exhausted_retries, TurnObserver::on_turn_retry.
+chela-kernel = 6400
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -128,7 +129,8 @@ chela-providers = 6880
 # 4060 -> 4065 (chela#488): 2 new CONTEXT_OVERFLOW_PHRASES for 413 classification.
 # 4065 -> 4067 (chela#492/#493): glm-5.3 joins the 5.2/5.1 pricing condition (+1 condition
 # arm, +2 ordering-guard comment lines). Seeded at the 5.2 tier pending official z.ai rates.
-chela-context = 4067
+# 4067 -> 4110 (chela#489): auto-retry config, estimate_retry_budget_ok, store helpers.
+chela-context = 4110
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -144,7 +146,8 @@ chela-hooks = 300
 # 1520 -> 1560 (chela#453 + Phase 4): run_with_timeout, passthrough_without.
 # 1560 -> 1690 (chela#440): content store — orchestrate ref integration (+130).
 # Approved: นุด 2026-09-09.
-chela-orchestrate = 1690
+# 1690 -> 1700 (chela#489): Decision::Retry, claim_retry, ContinueContext.task_state check.
+chela-orchestrate = 1700
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
@@ -248,7 +251,8 @@ chela-rpc = 1500
 # 4360 -> 4380 (chela#440 review fix): run_store() + arg parsing slightly over estimate (+20).
 # Approved: นุด 2026-09-09.
 # 4380 -> 4400 (chela#473): --auth subscription is Anthropic-only — helper + notice + help text.
-chela = 4400
+# 4400 -> 4490 (chela#489): /retry command, --max-retries CLI arg, TurnRetry text renderer.
+chela = 4490
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -346,12 +350,14 @@ max = 34600
 # 2322 -> 2368 (chela#412 Phase 2b + #421): runs table tests + ParentDirGuard tests.
 # 2368 -> 2409 (chela#488): 3 context overflow phrase tests + expanded false-positive coverage.
 # 2409 -> 2424 (chela#492/#493): glm_5_3_pricing_not_basketed_with_old_tier pricing test.
-chela-context = 2436
+# 2436 -> 2481 (chela#489): retry budget, claim_retry, UPSERT, migration tests.
+chela-context = 2481
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
-chela-orchestrate = 280
+# 280 -> 312 (chela#489): Decision::Retry parse + orchestrate retry tests.
+chela-orchestrate = 312
 # NEW (chela#440): content store tests — put/peek/load/gc lifecycle, blob dedup,
 # concurrent writes, degraded mode, ref_id uniqueness, GC 2-step, SHA verify.
 chela-store = 414
@@ -409,7 +415,8 @@ chela-store = 414
 # 6414 -> 6505 (chela#412 P1): done_summary, session_store_degraded, save_current_task_result tests.
 # 6505 -> 6571 (chela#418): discover_with_git never executes agent-planted git config.
 # 6571 -> 6587 (chela#488): runtime_error_413_is_context_overflow test.
-chela-kernel = 6587
+# 6587 -> 6687 (chela#489): retry loop tests (exhaust, reclassify, succeed, FlakyClient).
+chela-kernel = 6687
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 chela-policy = 1187 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
@@ -522,4 +529,5 @@ chela-transport = 1180
 # 1972 -> 1981 (chela#412 Phase 2): +9 continue_session_id: None in test constructors.
 # 1981 -> 2007 (chela#412 Phase 2b/3): profile/mcp/recall/orchestrate fields in test constructors.
 # 2007 -> 2020 (chela#462): reconciled by ci/update-loc-baselines.sh — 13 test lines already on main; the gate had warned "+13 vs baseline" since.
-chela = 2029
+# 2029 -> 2038 (chela#489): /retry command tests.
+chela = 2038

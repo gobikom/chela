@@ -1172,6 +1172,14 @@ impl TurnObserver for StreamObserver {
     fn on_context_usage(&mut self, pct: u8) {
         self.context_gauge.store(pct.max(1), Ordering::Relaxed);
     }
+    fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
+        self.emitter.emit_lossy(&Event::TurnRetry {
+            attempt,
+            max,
+            reason: reason.to_string(),
+            backoff_secs,
+        });
+    }
     fn on_compact(&mut self, before: usize, after: usize) {
         self.emitter.emit_lossy(&Event::Compact {
             before_tokens: before,
@@ -1340,6 +1348,10 @@ impl TurnObserver for CompositeObserver {
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         self.a.on_memory_error(event);
         call_b_safe!(self, on_memory_error, event);
+    }
+    fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
+        self.a.on_turn_retry(attempt, max, reason, backoff_secs);
+        call_b_safe!(self, on_turn_retry, attempt, max, reason, backoff_secs);
     }
 }
 
@@ -1555,6 +1567,13 @@ impl TurnObserver for TextObserver {
     }
     fn on_verify_command(&mut self, command: &str) {
         eprintln!("[verify] running: {command}");
+    }
+    fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
+        lock_renderer(&self.renderer).render_error(
+            "turn_retry",
+            &format!("attempt {attempt}/{max} after {reason} — backoff {backoff_secs:.1}s"),
+            true,
+        );
     }
 }
 
@@ -2440,6 +2459,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     .with_policy_context(policy_context)
     .with_hook_engine(hook_engine)
     .with_max_iterations(config.loop_config().max_iterations)
+    .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone());
 
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
@@ -3318,6 +3338,68 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
+            LineAction::Retry => {
+                // chela#489: /retry — re-inject last failed task.
+                // Clone needed data up front to avoid borrow conflict.
+                let retry_info = runtime
+                    .completed_tasks()
+                    .last()
+                    .map(|task| (task.outcome, task.task_state.clone()));
+                match retry_info {
+                    Some((outcome, Some(ts)))
+                        if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
+                    {
+                        let outcome_str = outcome.as_str();
+                        let pending: Vec<_> = ts
+                            .acceptance_criteria
+                            .iter()
+                            .filter(|ac| ac.status != chela_kernel::AcStatus::Passed)
+                            .map(|ac| format!("  - [{}] {}", ac.id, ac.description))
+                            .collect();
+                        let retry_prompt = format!(
+                            "[RETRY] Resume previous task (failed: {outcome_str}). Goal: {}. \
+                             {} ACs pending:\n{}",
+                            ts.goal,
+                            pending.len(),
+                            pending.join("\n"),
+                        );
+                        runtime.restore_task_state(ts);
+                        retry_prompt
+                    }
+                    Some((outcome, None))
+                        if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
+                    {
+                        if let Some(ref renderer) = text_renderer {
+                            lock_renderer(renderer).render_error(
+                                "retry",
+                                "Last failed task has no saved state to restore.",
+                                true,
+                            );
+                        }
+                        continue;
+                    }
+                    Some(_) => {
+                        if let Some(ref renderer) = text_renderer {
+                            lock_renderer(renderer).render_error(
+                                "retry",
+                                "Last task was not a failure. Nothing to retry.",
+                                true,
+                            );
+                        }
+                        continue;
+                    }
+                    None => {
+                        if let Some(ref renderer) = text_renderer {
+                            lock_renderer(renderer).render_error(
+                                "retry",
+                                "No completed tasks. Nothing to retry.",
+                                true,
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
             LineAction::Send(s) => s,
         };
 
@@ -3745,6 +3827,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
 enum LineAction {
     Skip,
     Quit,
+    Retry,
     Send(String),
 }
 
@@ -3754,6 +3837,8 @@ fn classify_line(raw: &str) -> LineAction {
         LineAction::Skip
     } else if trimmed == "/exit" || trimmed == "/quit" {
         LineAction::Quit
+    } else if trimmed == "/retry" {
+        LineAction::Retry
     } else {
         LineAction::Send(trimmed.to_string())
     }
@@ -5466,6 +5551,16 @@ truncated-stream gap"
         assert_eq!(
             classify_line("/quitting"),
             LineAction::Send("/quitting".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_line_retry() {
+        assert_eq!(classify_line("/retry\n"), LineAction::Retry);
+        assert_eq!(classify_line("  /retry  \n"), LineAction::Retry);
+        assert_eq!(
+            classify_line("/retry now"),
+            LineAction::Send("/retry now".to_string())
         );
     }
 

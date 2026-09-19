@@ -576,11 +576,28 @@ pub fn mark_task_completed(
     exit_code: i32,
     result_path: Option<&str>,
 ) -> Result<()> {
+    // chela#489: ON CONFLICT preserves retries column.
     db.execute(
-        "INSERT OR REPLACE INTO orchestrate_tasks (dedupe_id, worker_task_id, run_id, exit_code, result_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO orchestrate_tasks (dedupe_id, worker_task_id, run_id, exit_code, result_path, retries)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0)
+         ON CONFLICT(dedupe_id) DO UPDATE SET
+           worker_task_id = excluded.worker_task_id,
+           run_id = excluded.run_id,
+           exit_code = excluded.exit_code,
+           result_path = excluded.result_path",
         params![dedupe_id, worker_task_id, run_id, exit_code, result_path],
     )?;
     Ok(())
+}
+
+/// chela#489: atomically claim a retry slot. Returns true if retry is allowed.
+pub fn claim_retry(db: &rusqlite::Connection, dedupe_id: &str, max_retries: u32) -> Result<bool> {
+    let updated = db.execute(
+        "UPDATE orchestrate_tasks SET retries = retries + 1
+         WHERE dedupe_id = ?1 AND retries < ?2",
+        params![dedupe_id, max_retries],
+    )?;
+    Ok(updated > 0)
 }
 
 /// Context loaded from a prior session for `--continue`.
@@ -729,6 +746,8 @@ CREATE TABLE IF NOT EXISTS orchestrate_tasks (
 );
     "#,
     )?;
+    // chela#489: retry tracking for orchestrate tasks.
+    ensure_column(db, "orchestrate_tasks", "retries", "INTEGER DEFAULT 0")?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
@@ -974,5 +993,53 @@ mod tests {
             .unwrap();
         let err = store.save_task_result(1, r#"{}"#);
         assert!(matches!(err, Err(StoreError::OwnershipLost)));
+    }
+
+    #[test]
+    fn claim_retry_atomic_increment() {
+        let path = temp_db("claim-retry");
+        let cwd = "/tmp/chela-store-claim-retry";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        mark_task_completed(&store.db, "abc123", "w1", "r1", 1, None).unwrap();
+        // First claim succeeds (0 < 1).
+        assert!(claim_retry(&store.db, "abc123", 1).unwrap());
+        // Second claim fails (1 < 1 is false).
+        assert!(!claim_retry(&store.db, "abc123", 1).unwrap());
+    }
+
+    #[test]
+    fn mark_task_completed_preserves_retries() {
+        let path = temp_db("upsert-retries");
+        let cwd = "/tmp/chela-store-upsert-retries";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        mark_task_completed(&store.db, "xyz789", "w1", "r1", 1, None).unwrap();
+        // Claim a retry slot.
+        assert!(claim_retry(&store.db, "xyz789", 2).unwrap());
+        // Re-completion via UPSERT must NOT reset retries.
+        mark_task_completed(&store.db, "xyz789", "w2", "r2", 0, None).unwrap();
+        let retries: i64 = store
+            .db
+            .query_row(
+                "SELECT retries FROM orchestrate_tasks WHERE dedupe_id='xyz789'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retries, 1, "UPSERT must preserve retries column");
+    }
+
+    #[test]
+    fn ensure_retries_column_on_existing_db() {
+        let path = temp_db("retries-col");
+        let cwd = "/tmp/chela-store-retries-col";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let has_col: bool = store
+            .db
+            .prepare("PRAGMA table_info(orchestrate_tasks)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.as_deref() == Ok("retries"));
+        assert!(has_col, "retries column must exist after schema init");
     }
 }
