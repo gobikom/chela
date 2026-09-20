@@ -2145,6 +2145,8 @@ where
         self.tool_executor.invalidate_tool_cache();
         // chela#288: clear per-session warn tracking; preserve config + connections.
         self.memory_warned_servers.clear();
+        // chela#504: reset nudge latch so each task in an interactive session gets its own nudge.
+        NUDGE_SENT_THIS_TURN.with(|c| c.set(false));
         Ok(())
     }
 
@@ -2438,7 +2440,6 @@ where
         // chela#347 (AC4): publish the turn counter for the annotation path —
         // the dispatch loop's closure cannot borrow self while mutating it.
         CURRENT_TURN.with(|cell| cell.set(self.turn_number));
-        clear_nudge_latch();
         let user_input = user_input.into();
         // chela#302: ping routing lives for THIS turn only — cleared first so
         // an earlier turn's context can never survive into this one, and set
@@ -3056,9 +3057,9 @@ pub trait BridgeToolHandler {
 }
 
 /// chela#347 Tier 2 (AC4): after this many turns with no task_state, tool
-/// results carry a nudge. Once per turn (see `NUDGE_SENT_THIS_TURN`), not
-/// once per tool call — a batched multi-tool turn would otherwise repeat the
-/// same note in every result (review R1).
+/// results carry a nudge. Once per session (see `NUDGE_SENT_THIS_TURN`,
+/// chela#504), not once per tool call — a batched multi-tool turn would
+/// otherwise repeat the same note in every result (review R1).
 const NUDGE_TURN_THRESHOLD: u32 = 3;
 
 /// chela#347 Tier 2 (AC4/AC5): annotate a tool result when no task state
@@ -3073,8 +3074,8 @@ const NUDGE_TURN_THRESHOLD: u32 = 3;
 fn annotate_unplanned_tool_result(message: &mut ConversationMessage, tool_name: &str) {
     let is_write_tool = matches!(tool_name, "edit_file" | "write_file");
     // AC4: silent for the first NUDGE_TURN_THRESHOLD turns, nudge from the
-    // next one on — and only ONCE per turn. Write tools warn immediately
-    // (AC5) on every call, regardless of turn or latch.
+    // next one on — and only ONCE per task (latch resets in reset()).
+    // Write tools warn immediately (AC5) on every call, regardless of latch.
     let nudge_already_sent = NUDGE_SENT_THIS_TURN.with(|cell| cell.get());
     if !is_write_tool && (turn_number_of(message) <= NUDGE_TURN_THRESHOLD || nudge_already_sent) {
         return;
@@ -3088,7 +3089,7 @@ acceptance criteria before editing files, then task_phase to executing."
 set_task_goal to track it; if it is a simple question, continue and ignore this note."
             .to_string()
     };
-    eprintln!("[chela] {note}");
+    eprintln!("{note}");
     if !is_write_tool {
         NUDGE_SENT_THIS_TURN.with(|cell| cell.set(true));
     }
@@ -3098,17 +3099,11 @@ set_task_goal to track it; if it is a simple question, continue and ignore this 
 }
 
 thread_local! {
-    /// Set once a nudge has been annotated this turn; cleared by the runtime
-    /// at each turn start. The edit-before-plan warning (write tools) is NOT
-    /// gated by this — AC5's contract is every call — only the turn-count
-    /// nudge is once-per-turn.
+    /// Set once a nudge has been annotated this session (chela#504: was
+    /// per-turn; the runtime no longer clears it). The edit-before-plan
+    /// warning (write tools) is NOT gated by this — AC5's contract is every
+    /// call — only the turn-count nudge is once-per-session.
     static NUDGE_SENT_THIS_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Clear the once-per-turn nudge latch. Called by the runtime at the start of
-/// every turn so a new turn can nudge again.
-fn clear_nudge_latch() {
-    NUDGE_SENT_THIS_TURN.with(|cell| cell.set(false));
 }
 
 /// Whether a tool-result message carries an error result.

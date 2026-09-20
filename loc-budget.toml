@@ -163,7 +163,8 @@ chela-store = 700
 # TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
 chela-policy = 2700
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
-chela-transport = 1750
+# 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
+chela-transport = 1850
 chela-rpc = 1500
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
@@ -325,10 +326,11 @@ chela = 4520
 # JSONL log, and Phase 3 --orchestrate. Approved: นุด 2026-09-09.
 # 33000 -> 34600 (chela#440): content store — +1,600 ceiling (700 new crate +
 # 450 tools + 200 CLI + 130 orchestrate + 40 kernel + headroom). Approved: นุด 2026-09-09.
+# 35100 -> 35300 (chela#504): markdown table renderer (transport +161 prod).
 # 34600 -> 35100 (chela#491): secret isolation — +500 across context (+130),
 # kernel (+380), providers (+130), chela binary (+30). Net +670 prod LOC.
 [total]
-max = 35100
+max = 35300
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -515,7 +517,7 @@ chela-tools = 5248
 # (full + minimal optional fields).
 # 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
 # 1179 -> 1180 (chela#412 Phase 2b): ExitCode::Budget test.
-chela-transport = 1180
+chela-transport = 1392
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

@@ -483,7 +483,7 @@ impl SessionStore {
                         }
                         Err(error) => {
                             consecutive_failures += 1;
-                            if !was_failing {
+                            if consecutive_failures == 4 && !was_failing { // chela#504: surface only persistent (4+) failures
                                 let _ = writeln!(stderr(), "[chela] WARNING: session heartbeat failed: {error}");
                                 was_failing = true;
                             }

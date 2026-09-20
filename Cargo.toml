@@ -17,6 +17,9 @@ libc = "0.2"
 # crate to the graph. It buys correct userinfo and IPv6-literal handling for the
 # ANTHROPIC_BASE_URL check (chela#31 item 4) that hand-rolled parsing gets wrong.
 url = "2"
+# chela#504: unicode-aware cell width for the markdown table renderer
+# (chela-transport). New zero-dep MIT/Apache-2.0 crate (not previously in tree).
+unicode-width = "0.2"
 chela-context = { path = "crates/chela-context" }
 chela-hooks = { path = "crates/chela-hooks" }
 chela-kernel = { path = "crates/chela-kernel" }

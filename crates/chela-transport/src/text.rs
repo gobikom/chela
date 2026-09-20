@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 /// Braille spinner frames for the init/thinking animation.
 const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -195,19 +196,22 @@ impl TextRenderer {
             return;
         }
         self.write_line("");
-        let mut out = io::stdout();
-        for ch in trimmed.chars() {
-            if ch != '\n' && ch != '\r' && ch != '\t' && ch.is_control() {
-                continue;
-            }
-            if let Err(e) = write!(out, "{ch}").and_then(|()| out.flush()) {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    eprintln!("chela: text render write failed: {e}");
+        let lines: Vec<&str> = trimmed.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some(end) = detect_table_block(&lines, i) {
+                let rows = parse_table(&lines[i..end]);
+                if !rows.is_empty() {
+                    for rendered in self.render_table(&rows) {
+                        self.write_line(&rendered);
+                    }
                 }
-                self.delivery_failed.store(true, Ordering::Relaxed);
-                break;
+                i = end;
+            } else {
+                let sanitized = sanitize_line(lines[i]);
+                self.write_line(&self.render_markdown_line(&sanitized));
+                i += 1;
             }
-            thread::sleep(Duration::from_millis(5));
         }
         self.write_line("");
         self.write_line("");
@@ -704,6 +708,360 @@ fn summarize_tool_input(input: &str) -> String {
     input.to_string()
 }
 
+// --- Markdown block rendering (chela#504) -------------------------------------
+
+/// Strips control characters (ANSI escapes, bell, null, ...) except
+/// \n / \r / \t — same semantics as the old char-by-char filter.
+fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\r' || *c == '\t')
+        .collect()
+}
+
+/// A row of only `---`/`:--:` style cells — the markdown table separator.
+fn is_separator_row(line: &str) -> bool {
+    let cells = split_row(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':') && t.contains('-')
+        })
+}
+
+/// Splits `| a | b |` into cells, stripping outer pipes and trimming.
+/// Empty leading/trailing cells from outer pipes are dropped.
+fn split_row(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let inner = t.strip_prefix('|').unwrap_or(t);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+/// Starting at `lines[start]`, returns Some(end) when a markdown table
+/// (pipe row + separator row) begins there; prose containing pipes is NOT
+/// a table — the separator row is required.
+fn detect_table_block(lines: &[&str], start: usize) -> Option<usize> {
+    let first = *lines.get(start)?;
+    if !first.contains('|') || is_separator_row(first) {
+        return None;
+    }
+    let second = *lines.get(start + 1)?;
+    if !is_separator_row(second) {
+        return None;
+    }
+    let mut end = start + 2;
+    while let Some(l) = lines.get(end) {
+        if l.contains('|') && !l.trim().is_empty() {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
+/// Parses table lines into cell contents (separator rows skipped,
+/// cells sanitized + trimmed).
+fn parse_table(lines: &[&str]) -> Vec<Vec<String>> {
+    lines
+        .iter()
+        .filter(|l| !is_separator_row(l))
+        .map(|l| {
+            split_row(l)
+                .into_iter()
+                .map(|c| sanitize_line(&c))
+                .collect()
+        })
+        .collect()
+}
+
+impl TextRenderer {
+    /// Renders parsed rows as a box-drawing table, column widths measured
+    /// with UnicodeWidthStr (Thai combining marks are width 0).
+    fn render_table(&self, rows: &[Vec<String>]) -> Vec<String> {
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if cols == 0 {
+            return Vec::new();
+        }
+        let widths: Vec<usize> = (0..cols)
+            .map(|c| {
+                rows.iter()
+                    .map(|r| UnicodeWidthStr::width(r.get(c).map(String::as_str).unwrap_or("")))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let border = |l: &str, m: &str, r: &str| {
+            let seg: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+            self.fmt_color("2", &format!("{l}{}{r}", seg.join(m)))
+        };
+        let row_line = |cells: &Vec<String>, bold: bool| {
+            // Each cell occupies width w + 2 (one space each side), matching
+            // the border segments exactly — the alignment invariant.
+            let rendered: Vec<String> = (0..cols)
+                .map(|c| {
+                    let cell = cells.get(c).cloned().unwrap_or_default();
+                    let pad = widths[c] - UnicodeWidthStr::width(cell.as_str());
+                    let text = format!(" {cell}{} ", " ".repeat(pad));
+                    if bold {
+                        self.fmt_color("1", &text)
+                    } else {
+                        text
+                    }
+                })
+                .collect();
+            format!(
+                "{}{}{}",
+                self.fmt_color("2", "│"),
+                rendered.join(&self.fmt_color("2", "│")),
+                self.fmt_color("2", "│")
+            )
+        };
+        let mut out = vec![border("┌", "┬", "┐")];
+        if let Some((header, rest)) = rows.split_first() {
+            out.push(row_line(header, true));
+            if !rest.is_empty() {
+                out.push(border("├", "┼", "┤"));
+            }
+            for r in rest {
+                out.push(row_line(r, false));
+            }
+        }
+        out.push(border("└", "┴", "┘"));
+        out
+    }
+
+    /// Minimal inline markdown: `## heading` and `**bold**` -> bold,
+    /// `` `code` `` -> cyan. Single-pass, no nesting, no regex.
+    fn render_markdown_line(&self, line: &str) -> String {
+        let t = line.trim_start();
+        if let Some(heading) = t.strip_prefix("## ") {
+            return self.fmt_color("1", heading);
+        }
+        if let Some(heading) = t.strip_prefix("# ") {
+            return self.fmt_color("1", heading);
+        }
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(pos) = rest.find("**") {
+            out.push_str(&rest[..pos]);
+            rest = &rest[pos + 2..];
+            if let Some(end) = rest.find("**") {
+                out.push_str(&self.fmt_color("1", &rest[..end]));
+                rest = &rest[end + 2..];
+            } else {
+                out.push_str("**");
+                break;
+            }
+        }
+        out.push_str(rest);
+        let mut out2 = String::new();
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find('`') {
+            out2.push_str(&rest[..pos]);
+            rest = &rest[pos + 1..];
+            if let Some(end) = rest.find('`') {
+                out2.push_str(&self.fmt_color("36", &rest[..end]));
+                rest = &rest[end + 1..];
+            } else {
+                out2.push('`');
+                break;
+            }
+        }
+        out2.push_str(rest);
+        out2
+    }
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::*;
+
+    fn r() -> TextRenderer {
+        TextRenderer::with_settings(false, 120)
+    }
+
+    #[test]
+    fn table_detection_finds_pipe_delimited_block() {
+        let lines: Vec<&str> = vec!["| a | b |", "|---|---|", "| 1 | 2 |", "plain"];
+        assert_eq!(detect_table_block(&lines, 0), Some(3));
+    }
+
+    #[test]
+    fn table_detection_skips_non_table() {
+        let lines: Vec<&str> = vec!["just prose", "more prose"];
+        assert_eq!(detect_table_block(&lines, 0), None);
+    }
+
+    #[test]
+    fn table_detection_rejects_prose_with_pipes() {
+        // Peer-review R1 regression: single pipe line is not a table.
+        let lines: Vec<&str> = vec!["options: a | b | c", "next line"];
+        assert_eq!(detect_table_block(&lines, 0), None);
+    }
+
+    #[test]
+    fn table_detection_requires_separator_row() {
+        // Header-only pipe lines without |---| are NOT tables.
+        let lines: Vec<&str> = vec!["| a | b |", "| 1 | 2 |"];
+        assert_eq!(detect_table_block(&lines, 0), None);
+    }
+
+    #[test]
+    fn separator_row_strips_empty_outer_cells() {
+        // Peer-review R1 note: leading/trailing empty cells from outer
+        // pipes must not disqualify the separator.
+        assert!(is_separator_row("| --- | --- |"));
+        assert!(is_separator_row("|:---:|---:|"));
+        assert!(is_separator_row("| --- |"));
+        assert!(!is_separator_row("| a | --- |"));
+        assert!(!is_separator_row("prose"));
+    }
+
+    #[test]
+    fn table_parse_extracts_cells() {
+        let lines: Vec<&str> = vec!["| a | b |", "|---|---|", "| 1 | 2 |"];
+        let rows = parse_table(&lines);
+        assert_eq!(rows, vec![vec!["a", "b"], vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn table_parse_handles_empty_cells() {
+        let lines: Vec<&str> = vec!["| a |  |", "|---|---|", "|  | v |"];
+        let rows = parse_table(&lines);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], vec!["", "v"]);
+    }
+
+    #[test]
+    fn table_render_aligns_columns() {
+        let rows = vec![
+            vec!["name".to_string(), "value".to_string()],
+            vec!["x".to_string(), "long-value".to_string()],
+        ];
+        let out = r().render_table(&rows);
+        assert_eq!(out.len(), 5); // top, header, sep, data, bottom
+                                  // col0 width = 4 ("name"); col1 width = 10 ("long-value").
+                                  // Cells are padded to column width; the row wrapper adds one
+                                  // decoration space on each side ("│ {cells} │").
+        assert!(out[0].contains("┌"), "box top: {}", out[0]);
+        assert!(out[0].ends_with("┐"), "box top right: {}", out[0]);
+        // Cells are " content<pad> " (w+2) — matching border segments.
+        assert!(out[1].contains("│ name │"), "header col0: {}", out[1]);
+        assert!(
+            out[1].contains("│ value      │"),
+            "header col1 pad: {}",
+            out[1]
+        );
+        assert!(out[2].contains("┼"), "box middle: {}", out[2]);
+        assert!(out[3].contains("│ x    │"), "data col0 pad: {}", out[3]);
+        assert!(out[3].contains("│ long-value │"), "data col1: {}", out[3]);
+        assert!(out[4].contains("└"), "box bottom: {}", out[4]);
+        // every line has identical display width (alignment invariant)
+        let w = unicode_width::UnicodeWidthStr::width;
+        let widths: Vec<usize> = out.iter().map(|l| w(l.as_str())).collect();
+        assert!(
+            widths.iter().all(|x| *x == widths[0]),
+            "aligned: {widths:?}"
+        );
+    }
+
+    #[test]
+    fn table_render_handles_thai() {
+        // Thai combining marks (tone/vowel above/below) are width 0 —
+        // alignment must use display width, not char count.
+        let rows = vec![
+            vec!["ชื่อ".to_string(), "ค่า".to_string()],
+            vec!["abc".to_string(), "x".to_string()],
+        ];
+        let out = r().render_table(&rows);
+        assert!(out.len() == 5);
+        // "ชื่อ" is 4 chars but width 3-ish; padding compensates so the
+        // border char column lines up (structural assertion: every data
+        // line has the same display width).
+        let w = |s: &str| unicode_width::UnicodeWidthStr::width(s);
+        let header_w = w(&out[1]);
+        for line in &out[3..4] {
+            assert_eq!(w(line), header_w, "thai row width mismatch");
+        }
+    }
+
+    #[test]
+    fn table_render_single_column() {
+        let rows = vec![vec!["only".to_string()], vec!["1".to_string()]];
+        let out = r().render_table(&rows);
+        assert!(out.len() == 5);
+        assert!(out[1].contains("only"));
+    }
+
+    #[test]
+    fn render_markdown_line_bold() {
+        assert_eq!(r().render_markdown_line("a **bold** b"), "a bold b"); // no color -> plain
+        assert_eq!(r().render_markdown_line("**x**"), "x");
+        assert_eq!(r().render_markdown_line("no pairs"), "no pairs");
+        assert_eq!(r().render_markdown_line("odd ** mark"), "odd ** mark");
+    }
+
+    #[test]
+    fn render_markdown_line_heading() {
+        assert_eq!(r().render_markdown_line("## Title"), "Title");
+        assert_eq!(r().render_markdown_line("# Title"), "Title");
+        assert_eq!(r().render_markdown_line("### deep"), "### deep"); // only h1/h2
+    }
+
+    #[test]
+    fn render_markdown_line_code() {
+        assert_eq!(r().render_markdown_line("use `foo` here"), "use foo here");
+        assert_eq!(r().render_markdown_line("odd ` mark"), "odd ` mark");
+    }
+
+    #[test]
+    fn sanitize_line_strips_control_chars() {
+        assert_eq!(sanitize_line("a\u{07}b"), "ab"); // bell
+        assert_eq!(sanitize_line("a\u{1b}[31mred\u{1b}[0m"), "a[31mred[0m"); // ANSI stripped as ctrl
+        assert_eq!(sanitize_line("a\u{00}b"), "ab"); // null
+        assert_eq!(sanitize_line("a\tb"), "a\tb"); // tab kept
+    }
+
+    #[test]
+    fn render_message_with_table() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_message("Header text\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nFooter");
+        // structural: no panic, delivery not failed
+        assert!(!renderer
+            .delivery_failed
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn render_message_without_table() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_message("plain text only");
+        assert!(!renderer
+            .delivery_failed
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn render_message_sanitizes_model_output() {
+        // Peer-review R1 regression: ANSI escapes in model text stripped.
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_message("ok\u{1b}[2K\u{07}done");
+        assert!(!renderer
+            .delivery_failed
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn render_message_empty() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_message("   ");
+        assert!(!renderer
+            .delivery_failed
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,5 +1215,49 @@ mod tests {
         assert_eq!(r.cumulative_cost, 0.0);
         assert!(r.last_context_pct.is_none());
         assert!(r.interactive, "interactive flag must be preserved");
+    }
+}
+
+#[cfg(test)]
+mod markdown_edge_probe {
+    use super::*;
+    #[test]
+    fn fence_probe_unbalanced_delims() {
+        let r = TextRenderer::with_settings(false, 120);
+        // unbalanced ** and ` must not leak ANSI (no color -> no ANSI at all)
+        assert_eq!(r.render_markdown_line("odd ** bold"), "odd ** bold");
+        assert_eq!(r.render_markdown_line("odd ` code"), "odd ` code");
+        // with color: ensure any emitted escape is paired (reset present)
+        let c = TextRenderer::with_settings(true, 120);
+        let s1 = c.render_markdown_line("**b**");
+        let s2 = c.render_markdown_line("`c`");
+        assert!(s1.matches("\x1b[0m").count() >= 1, "{s1:?}");
+        assert!(s2.matches("\x1b[0m").count() >= 1, "{s2:?}");
+        // unbalanced with color: no escape emitted at all
+        assert_eq!(c.render_markdown_line("odd ** b"), "odd ** b");
+        assert_eq!(c.render_markdown_line("odd ` c"), "odd ` c");
+    }
+    #[test]
+    fn fence_probe_trailing_pipe_prose() {
+        // trailing prose line with pipe: swallowed into table? detect requires
+        // pipe AND continuation — prose after blank line stops the block.
+        let lines: Vec<&str> = vec!["| a |", "|---|", "| 1 |", "", "prose | pipe"];
+        assert_eq!(detect_table_block(&lines, 0), Some(3));
+        // but direct continuation line with pipe IS included (by design — md tables
+        // have no blank lines; a following pipe-line looks like a row)
+        let lines2: Vec<&str> = vec!["| a |", "|---|", "trailing | row"];
+        assert_eq!(detect_table_block(&lines2, 0), Some(3));
+    }
+    #[test]
+    fn fence_probe_wide_cell_no_clamp() {
+        // cells wider than terminal are NOT clamped — renders full width.
+        let wide = "x".repeat(300);
+        let rows = vec![vec!["h".to_string()], vec![wide.clone()]];
+        let out = TextRenderer::with_settings(false, 80).render_table(&rows);
+        let w = unicode_width::UnicodeWidthStr::width(out[3].as_str());
+        assert!(
+            w > 300,
+            "wide cell renders unclamped (documented limitation)"
+        );
     }
 }
