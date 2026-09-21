@@ -497,6 +497,28 @@ impl RuntimeError {
         }
     }
 
+    /// chela#512: a context-overflow error survived compaction — the session
+    /// is too large for `compact_now` to bring back under the window, so
+    /// re-sending the same message is guaranteed to hit the same 413. The
+    /// caller must NOT offer "re-send your message" recovery for this error;
+    /// the honest advice is `/clear` or a new session. Distinct from
+    /// `exhausted_retries` (chela#489): that one means the retry BUDGET ran
+    /// out, this one means compaction itself gave up — different remedies.
+    ///
+    /// The overflow phrase is kept inside the message so
+    /// [`Self::is_context_overflow`] still classifies it — fallback chains and
+    /// any future re-classification keep working.
+    #[must_use]
+    pub fn context_exhausted_after_compaction(inner: RuntimeError) -> Self {
+        Self {
+            message: format!("context too large even after compaction: {}", inner.message),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: Some("context_exhausted_after_compaction"),
+            transient: false,
+        }
+    }
+
     /// A terminal L1 policy-capability denial (chela#103 M1b), distinct from every other
     /// `RuntimeError`: a caller uses [`Self::policy_id`] to map this specifically onto
     /// `ExitCode::PolicyBlock` rather than the generic failure code every other variant of
@@ -551,6 +573,14 @@ impl RuntimeError {
     #[must_use]
     pub fn is_all_exhausted(&self) -> bool {
         self.known_kind == Some("all_exhausted")
+    }
+
+    /// chela#512: whether this error is a context overflow that already went
+    /// through compaction and STILL overflows — the dead-loop condition. See
+    /// [`Self::context_exhausted_after_compaction`].
+    #[must_use]
+    pub fn is_context_exhausted_after_compaction(&self) -> bool {
+        self.known_kind == Some("context_exhausted_after_compaction")
     }
 
     /// A short machine-readable classification (chela#347 AC3): used by the
@@ -1399,6 +1429,14 @@ where
 
     /// chela#489: configure the kernel-level retry budget.
     #[must_use]
+    /// chela#512: zero-backoff retries for tests exercising the retry loop —
+    /// the default 2s base would make an overflow-exhaustion test sleep for
+    /// real wall-clock seconds.
+    pub fn with_retry_backoff_base(mut self, base_secs: f64) -> Self {
+        self.retry_backoff_base_secs = base_secs;
+        self
+    }
+
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
         self
@@ -2404,7 +2442,12 @@ where
                         );
                         if self.compact_now() {
                             cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
-                            return Err(error);
+                            // chela#512: compaction gave up while the request
+                            // still overflows — re-sending cannot succeed.
+                            // Return the classified error so callers advise
+                            // `/clear` or a new session instead of a retry
+                            // that is guaranteed to 413 again.
+                            return Err(RuntimeError::context_exhausted_after_compaction(error));
                         }
                     }
 
@@ -2459,6 +2502,12 @@ where
     /// command can switch or extend the fallback chain at runtime.
     pub fn api_client_mut(&mut self) -> &mut C {
         &mut self.api_client
+    }
+
+    /// chela#512: read access for tests asserting on how many conversation
+    /// requests the retry loop actually issued.
+    pub fn api_client_ref(&self) -> &C {
+        &self.api_client
     }
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
@@ -5060,6 +5109,121 @@ mod tests {
             vec!["system".to_string()],
         )
         .with_context_window(1_000)
+    }
+
+    /// chela#512: every conversation request overflows with 413; the
+    /// summarisation sub-request answers normally so compaction RUNS but the
+    /// oversized session stays over target — `compact_now` reports stop and
+    /// the retry loop must return the dead-loop-classified error, not the
+    /// raw overflow (whose "re-send" advice loops forever).
+    struct OverflowingApi {
+        conversation_calls: usize,
+    }
+
+    impl ApiClient for OverflowingApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            if request.messages[0]
+                .plain_text()
+                .starts_with("Summarise this conversation:")
+            {
+                return Ok(finished(vec![
+                    AssistantEvent::TextDelta("they did some work".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 3,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]));
+            }
+            self.conversation_calls += 1;
+            Err(RuntimeError::new(
+                "413 Payload Too Large: context_length_exceeded",
+            ))
+        }
+    }
+
+    fn runtime_overflowing_after_compaction(
+    ) -> ConversationRuntime<OverflowingApi, StaticToolExecutor> {
+        // 20 x ~4000 estimated tokens against a 600-token target (60% of the
+        // 1000-token window) — compaction can summarise but the preserved
+        // window alone keeps the session over target, so `compact_now` stops.
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        ConversationRuntime::new(
+            session,
+            OverflowingApi {
+                conversation_calls: 0,
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000)
+        .with_retry_backoff_base(0.0)
+    }
+
+    #[test]
+    fn overflow_after_exhausted_compaction_is_dead_loop_classified() {
+        let mut runtime = runtime_overflowing_after_compaction();
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("an oversized session that still 413s must fail the turn");
+
+        // The classification the whole fix hangs on.
+        assert!(
+            error.is_context_exhausted_after_compaction(),
+            "expected dead-loop classification, got kind={} message={error}",
+            error.kind()
+        );
+        assert_eq!(error.kind(), "context_exhausted_after_compaction");
+        // Still recognisable as an overflow for fallback re-classification.
+        assert!(error.is_context_overflow());
+        // NOT transient: retrying the identical payload cannot succeed.
+        assert!(!error.is_transient());
+        // The actionable message, verbatim per the issue's AC.
+        assert!(error
+            .to_string()
+            .starts_with("context too large even after compaction:"));
+    }
+
+    #[test]
+    fn overflow_after_exhausted_compaction_fails_fast() {
+        let mut runtime = runtime_overflowing_after_compaction();
+
+        let _ = runtime.run_turn("go");
+
+        // Compaction reporting stop must end the turn on the FIRST overflow —
+        // sleeping through the retry budget would just burn the same 413.
+        assert!(
+            runtime.api_client_ref().conversation_calls <= 2,
+            "retry loop kept re-sending after compaction gave up: {} calls",
+            runtime.api_client_ref().conversation_calls
+        );
+    }
+
+    #[test]
+    fn exhausted_retries_wrapper_does_not_claim_compaction_exhaustion() {
+        // Boundary pin: chela#489's wrapper means "budget ran out", NOT
+        // "compaction gave up" — conflating them would send budget-exhaustion
+        // users to /clear when a plain retry (post-backoff) would work.
+        let inner = RuntimeError::new("413: context_length_exceeded");
+        let wrapped = RuntimeError::exhausted_retries(inner);
+        assert!(!wrapped.is_context_exhausted_after_compaction());
+        assert_eq!(wrapped.kind(), "retries_exhausted");
+    }
+
+    #[test]
+    fn compaction_exhaustion_wrapper_keeps_overflow_phrase() {
+        let inner = RuntimeError::new("413: context_length_exceeded");
+        let wrapped = RuntimeError::context_exhausted_after_compaction(inner);
+        // The message must still match a CONTEXT_OVERFLOW_PHRASES entry so
+        // provider-side fallback classification keeps seeing an overflow.
+        assert!(wrapped.is_context_overflow());
+        assert!(wrapped.to_string().contains("context_length_exceeded"));
     }
 
     #[test]

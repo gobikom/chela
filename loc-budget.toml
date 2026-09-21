@@ -37,7 +37,10 @@
 # 6870 -> 6890 (chela#516): MCP Streamable HTTP transport — McpServerEntry gains
 # url: Option<String>, command becomes Option<String>, parse_mcp_servers validates
 # exactly one of url/command per entry (+20).
-chela-kernel = 6890
+# 6890 -> 6904 (chela#512): context_exhausted_after_compaction constructor + classifier
+# (+36 with docs), retry-arm wrap (+9), with_retry_backoff_base/api_client_ref test
+# affordances (+13). Approval pending นุด — same pattern as the chela#518 bump above.
+chela-kernel = 6904
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -353,8 +356,11 @@ chela = 4850
 # 35930 -> 35940 (chela#516 review): SSE read_sse_response gains a MAX_LINE_BYTES cap on
 # both the raw buffer and the accumulated data field, matching the stdio read loop's
 # existing size guard (+10 prod LOC).
+# 35940 -> 35994 (chela#512): 413 dead-loop fix — kernel +34 (constructor/classifier/
+# retry-arm wrap/test affordances) and chela binary +20 (exit arm, /clear message arm,
+# archival arm) measured post-rebase onto a57a602. Approval pending นุด.
 [total]
-max = 35940
+max = 35994
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -460,7 +466,9 @@ chela-store = 414
 # dotenv/raw parsing, YAML parser error handling.
 # 6836 -> 6909 (chela#516): mcp config url/XOR tests — url-only parse,
 # both-set rejection, neither-set rejection.
-chela-kernel = 6909
+# 6909 -> 7013 (chela#512): dead-loop classification tests — OverflowingApi fixture,
+# classified/fails-fast/exhausted_retries-boundary/overflow-phrase tests (+104).
+chela-kernel = 7013
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -588,4 +596,6 @@ chela-transport = 1408
 # 2038 -> 2059 (chela#491): build_policy_context signature update in tests.
 # 2059 -> 2082 (chela#518): classify_line_model test (/model bare, <name>,
 # --list, multi-space arg, partial non-match).
-chela = 2178
+# 2082 -> 2192 (chela#512): overflow_after_compaction_exits_four test (+14) and
+# expect_line reflow from ci/update-loc-baselines.sh --apply.
+chela = 2192

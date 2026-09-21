@@ -691,7 +691,7 @@ expect_line() {
 }
 expect_line "chela-context = 4239 / 4240 (excluded 2612 test LOC"
 expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
-expect_line "chela-kernel = 6859 / 6890 (excluded 6909 test LOC"
+expect_line "chela-kernel = 6904 / 6904 (excluded 7013 test LOC"
 expect_line "chela-orchestrate = 1696 / 1700 (excluded 312 test LOC"
 expect_line "chela-policy = 1273 / 2700 (excluded 1319 test LOC"
 expect_line "chela-providers = 7093 / 7110 (excluded 6141 test LOC"
@@ -699,8 +699,8 @@ expect_line "chela-rpc = 901 / 1500 (excluded 927 test LOC)"
 expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
 expect_line "chela-tools = 6736 / 6890 (excluded 5248 test LOC"
 expect_line "chela-transport = 1459 / 1850 (excluded 1408 test LOC"
-expect_line "chela = 4819 / 4850 (excluded 2178 test LOC"
-expect_line "total = 35935 / 35940 (excluded 27658 test LOC)"
+expect_line "chela = 4833 / 4850 (excluded 2192 test LOC"
+expect_line "total = 35994 / 35994 (excluded 27776 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

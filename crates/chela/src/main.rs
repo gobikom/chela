@@ -3867,6 +3867,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                          been saved — resume with `chela --resume`."
                             .to_string()
                     }
+                    // chela#512: compaction could not get the session under the
+                    // window — "re-send" advice would dead-loop (same payload,
+                    // same 413). The honest recovery is a fresh context.
+                    ExitCode::ContextExhausted => {
+                        format!("{error} — run `/clear` or start a new session")
+                    }
                     _ => format!(
                         "{error} — your conversation is preserved; re-send your message to retry"
                     ),
@@ -3902,6 +3908,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 let error_outcome = match code {
                     ExitCode::ProviderAuth => TaskOutcome::AuthExpired,
                     ExitCode::PolicyBlock => TaskOutcome::PolicyDenied,
+                    // chela#512: same archival outcome a `TurnEnd::ContextExhausted`
+                    // gets — the context is gone, not the task's logic.
+                    ExitCode::ContextExhausted => TaskOutcome::Exhausted,
                     _ => TaskOutcome::Failed,
                 };
                 tasks_completed += 1;
@@ -4276,6 +4285,11 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
         // can tell "every model failed" from an ordinary turn failure — the
         // interactive REPL offers /model recovery; a driver must re-launch.
         (ExitCode::TaskFailed, "all_models_exhausted")
+    } else if error.is_context_exhausted_after_compaction() {
+        // chela#512: overflow survived compaction — exit 4 (the same code a
+        // `TurnEnd::ContextExhausted` produces) so drivers and the exit hook
+        // read "context gone", not "turn failed". Re-sending cannot succeed.
+        (ExitCode::ContextExhausted, "context_exhausted")
     } else {
         (ExitCode::TaskFailed, "turn_failed")
     }
@@ -5183,6 +5197,21 @@ truncated-stream gap"
             stop_reason_for(&summary(TurnEnd::ContextExhausted, true)),
             "context_exhausted"
         );
+    }
+
+    // chela#512: overflow that survived compaction must reach drivers as
+    // exit 4 + "context_exhausted" — the same shape a TurnEnd::ContextExhausted
+    // produces — so the exit hook reports "context gone" instead of a generic
+    // turn failure whose "re-send" advice dead-loops.
+    #[test]
+    fn overflow_after_compaction_exits_four_as_context_exhausted() {
+        let inner = chela_kernel::RuntimeError::new("413: context_length_exceeded");
+        let error = chela_kernel::RuntimeError::context_exhausted_after_compaction(inner);
+        assert_eq!(
+            exit_outcome_for_turn_error(&error),
+            (ExitCode::ContextExhausted, "context_exhausted")
+        );
+        assert_eq!(ExitCode::ContextExhausted.code(), 4);
     }
 
     #[test]
