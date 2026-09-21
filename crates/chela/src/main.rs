@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use chela_context::{pricing_for_model, SessionStore};
 use chela_hooks::{validate_hooks, HookEngine, HookPolicyEngine, HooksSection};
 use chela_kernel::{
-    load_system_prompt, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError, Session,
-    TaskOutcome, TurnEnd, TurnObserver, TurnSummary,
+    load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
+    Session, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
 };
 use chela_policy::{
     AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
@@ -1317,6 +1317,10 @@ impl TurnObserver for CompositeObserver {
         self.a.on_phase_change(from, to, step, total, label);
         call_b_safe!(self, on_phase_change, from, to, step, total, label);
     }
+    fn on_task_state(&mut self, state: &TaskState) {
+        self.a.on_task_state(state);
+        call_b_safe!(self, on_task_state, state);
+    }
     fn on_verify_started(&mut self, attempt: u32) {
         self.a.on_verify_started(attempt);
         call_b_safe!(self, on_verify_started, attempt);
@@ -1546,6 +1550,26 @@ impl TurnObserver for TextObserver {
     fn on_compact(&mut self, before: usize, after: usize) {
         lock_renderer(&self.renderer).render_compact(before, after);
     }
+    /// chela#348: convert TaskState into the transport crate's renderable
+    /// snapshot and pin it to the bottom of the text output.
+    fn on_task_state(&mut self, state: &TaskState) {
+        use chela_transport::text::{AcMark, TaskStatus};
+        let mark = |s: AcStatus| match s {
+            AcStatus::Pending => AcMark::Pending,
+            AcStatus::Passed => AcMark::Passed,
+            AcStatus::Failed => AcMark::Failed,
+        };
+        let acs = state
+            .acceptance_criteria
+            .iter()
+            .map(|ac| (ac.id.clone(), ac.description.clone(), mark(ac.status)))
+            .collect();
+        lock_renderer(&self.renderer).render_task_status(TaskStatus {
+            label: truncate_chars(&state.goal, 40),
+            phase: state.phase.as_str().to_string(),
+            acs,
+        });
+    }
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
     }
@@ -1574,6 +1598,15 @@ impl TurnObserver for TextObserver {
             &format!("attempt {attempt}/{max} after {reason} — backoff {backoff_secs:.1}s"),
             true,
         );
+    }
+}
+
+/// chela#348: label truncation; strips control chars (review M2).
+fn truncate_chars(s: &str, max: usize) -> String {
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+    match cleaned.chars().count() <= max {
+        true => cleaned,
+        false => format!("{}…", cleaned.chars().take(max - 1).collect::<String>()),
     }
 }
 

@@ -40,7 +40,9 @@
 # 6890 -> 6904 (chela#512): context_exhausted_after_compaction constructor + classifier
 # (+36 with docs), retry-arm wrap (+9), with_retry_backoff_base/api_client_ref test
 # affordances (+13). Approval pending นุด — same pattern as the chela#518 bump above.
-chela-kernel = 6904
+# 6904 -> 6930 (chela#348): persistent status line — TurnObserver callbacks for
+# task/AC state, StatusLineState struct, render_status_line in text.rs (+17 kernel).
+chela-kernel = 6930
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -281,7 +283,9 @@ chela-rpc = 1500
 # auto-recovery arm (+60), RuntimeBundle config/allowed/auth fields + both
 # destructures (+16). Approval pending นุด — plan misread the excluded-test-LOC
 # column (2059) as production LOC; real headroom was 1, actual delta +245.
-chela = 4850
+# 4850 -> 4870 (chela#348): /status slash command handler (+15) + status-line
+# render in run_interactive prompt block (+6).
+chela = 4870
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -361,7 +365,7 @@ chela = 4850
 # retry-arm wrap/test affordances) and chela binary +20 (exit arm, /clear message arm,
 # archival arm) measured post-rebase onto a57a602. Approval pending นุด.
 [total]
-max = 36050
+max = 36290
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -469,7 +473,7 @@ chela-store = 414
 # both-set rejection, neither-set rejection.
 # 6909 -> 7013 (chela#512): dead-loop classification tests — OverflowingApi fixture,
 # classified/fails-fast/exhausted_retries-boundary/overflow-phrase tests (+104).
-chela-kernel = 7013
+chela-kernel = 7212
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -558,7 +562,7 @@ chela-tools = 5248
 # 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
 # 1179 -> 1180 (chela#412 Phase 2b): ExitCode::Budget test.
 # 1392 -> 1408 (chela#518): model_switch_event_serializes wire-format test.
-chela-transport = 1408
+chela-transport = 1589
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

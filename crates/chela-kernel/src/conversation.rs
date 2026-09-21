@@ -1049,6 +1049,10 @@ pub trait TurnObserver {
         _label: Option<&str>,
     ) {
     }
+    /// chela#348: task state mutated (goal set, AC updated, phase moved,
+    /// callback AC passed, or state restored). Observers re-render their
+    /// persistent status surfaces from the full snapshot.
+    fn on_task_state(&mut self, _state: &TaskState) {}
     /// chela#287: verify-before-done gate started a verification pass.
     fn on_verify_started(&mut self, _attempt: u32) {}
     /// chela#287: verify-before-done gate completed.
@@ -1322,6 +1326,7 @@ where
     /// chela#412: restore task state from a prior session.
     pub fn restore_task_state(&mut self, state: TaskState) {
         self.task_state = Some(state);
+        self.notify_task_state();
     }
 
     /// chela#412: access the session store (if any) for continuation/migration queries.
@@ -1579,6 +1584,15 @@ where
         self.session.task_state = self.task_state.clone();
     }
 
+    /// chela#348: push the current task-state snapshot to the observer (the
+    /// text renderer's persistent status block). Fire-and-forget: render
+    /// failures are display-only, never turn failures.
+    fn notify_task_state(&mut self) {
+        if let Some(state) = self.task_state.clone() {
+            self.observer.on_task_state(&state);
+        }
+    }
+
     /// chela#347: the delegation this run was launched by, if any (AC3 —
     /// the binary's exit hook reads this after the turn).
     #[must_use]
@@ -1620,6 +1634,7 @@ where
                 }
             }
             self.sync_task_state_to_session();
+            self.notify_task_state();
         }
     }
 
@@ -1652,6 +1667,7 @@ where
         });
         self.delegation_info = Some(delegation.clone());
         self.sync_task_state_to_session();
+        self.notify_task_state();
     }
 
     fn task_policy_context(&self) -> Option<PolicyContext> {
@@ -1667,6 +1683,7 @@ where
             apply_task_tool_call(&mut self.task_state, tool_name, input);
         if updated {
             self.sync_task_state_to_session();
+            self.notify_task_state();
         }
         (output, is_error)
     }
@@ -2629,6 +2646,7 @@ where
             if let Some(task_state) = self.api_client.take_task_state_update() {
                 self.task_state = Some(task_state);
                 self.sync_task_state_to_session();
+                self.notify_task_state();
             }
 
             let has_subprocess_tools = outcome
@@ -6739,11 +6757,14 @@ mod tests {
         assert!(runtime.session.task_state.is_none());
     }
     mod task_awareness_tests {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         use super::super::{
             apply_task_tool_call, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
             RuntimeError, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolExecutor,
         };
-        use chela_context::{ContentBlock, MessageRole, Session, TaskPhase, TaskState};
+        use chela_context::{AcStatus, ContentBlock, MessageRole, Session, TaskPhase, TaskState};
         use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
 
         fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
@@ -7110,6 +7131,211 @@ INSTRUCTIONS:
                     .any(|ac| ac.id == "callback" && ac.status == chela_context::AcStatus::Passed),
                 "callback AC now passed — second send suppressed"
             );
+        }
+
+        // ---- chela#348: on_task_state observer notification ----
+
+        struct TaskStateLog(Rc<RefCell<Vec<TaskState>>>);
+        impl super::TurnObserver for TaskStateLog {
+            fn on_task_state(&mut self, state: &TaskState) {
+                self.0.borrow_mut().push(state.clone());
+            }
+        }
+
+        fn task_logging_runtime(
+            api: impl ApiClient + 'static,
+        ) -> (
+            ConversationRuntime<impl ApiClient, StaticToolExecutor>,
+            Rc<RefCell<Vec<TaskState>>>,
+        ) {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                api,
+                StaticToolExecutor::new(),
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test prompt".to_string()],
+            );
+            runtime = runtime.with_observer(Box::new(TaskStateLog(log.clone())));
+            (runtime, log)
+        }
+
+        #[test]
+        fn delegation_auto_arm_notifies_observer() {
+            // Review L1: the auto-created TaskState from a delegation prompt
+            // must reach the observer at turn START, so the status block pins
+            // before the first tool call.
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("d".to_string()));
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test prompt".to_string()],
+            );
+            runtime = runtime.with_observer(Box::new(TaskStateLog(log.clone())));
+            runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
+            let log = log.borrow();
+            assert!(!log.is_empty(), "delegation auto-arm must notify: {log:?}");
+            assert_eq!(log[0].phase, TaskPhase::Planning);
+            assert!(
+                log[0]
+                    .acceptance_criteria
+                    .iter()
+                    .any(|ac| ac.id == "callback"),
+                "auto state carries the callback AC"
+            );
+        }
+
+        #[test]
+        fn task_tool_mutations_notify_observer() {
+            // One turn: set_task_goal → update_task_ac → task_phase, then stop.
+            struct GoalThenAcThenPhase {
+                calls: usize,
+            }
+            impl ApiClient for GoalThenAcThenPhase {
+                fn stream(&mut self, _req: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    self.calls += 1;
+                    let event = match self.calls {
+                        1 => AssistantEvent::ToolUse {
+                            id: "t1".into(),
+                            name: "set_task_goal".into(),
+                            input: r#"{"goal":"ship 348","acceptance_criteria":[{"id":"AC1","description":"block renders"}]}"#.into(),
+                        },
+                        2 => AssistantEvent::ToolUse {
+                            id: "t2".into(),
+                            name: "update_task_ac".into(),
+                            input: r#"{"id":"AC1","status":"passed"}"#.into(),
+                        },
+                        3 => AssistantEvent::ToolUse {
+                            id: "t3".into(),
+                            name: "task_phase".into(),
+                            input: r#"{"phase":"executing"}"#.into(),
+                        },
+                        _ => AssistantEvent::MessageStop,
+                    };
+                    if self.calls > 3 {
+                        return Ok(finished(vec![
+                            AssistantEvent::TextDelta("done".to_string()),
+                            AssistantEvent::MessageStop,
+                        ]));
+                    }
+                    Ok(finished(vec![event, AssistantEvent::MessageStop]))
+                }
+            }
+            let (mut runtime, log) = task_logging_runtime(GoalThenAcThenPhase { calls: 0 });
+            runtime.run_turn("do the task").expect("turn ok");
+            let log = log.borrow();
+            assert_eq!(log.len(), 3, "one notification per real mutation: {log:?}");
+            assert_eq!(log[0].goal, "ship 348");
+            assert_eq!(log[0].phase, TaskPhase::Planning);
+            assert!(log[1]
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.id == "AC1" && ac.status == AcStatus::Passed));
+            assert_eq!(log[2].phase, TaskPhase::Executing);
+        }
+
+        #[test]
+        fn rejected_task_tool_call_does_not_notify() {
+            struct BadAcUpdate {
+                calls: usize,
+            }
+            impl ApiClient for BadAcUpdate {
+                fn stream(&mut self, _req: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    self.calls += 1;
+                    if self.calls == 1 {
+                        Ok(finished(vec![
+                            AssistantEvent::ToolUse {
+                                id: "t1".into(),
+                                name: "update_task_ac".into(),
+                                // No task state exists yet → rejected, no notify.
+                                input: r#"{"id":"AC1","status":"passed"}"#.into(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ]))
+                    } else {
+                        Ok(finished(vec![
+                            AssistantEvent::TextDelta("ok".to_string()),
+                            AssistantEvent::MessageStop,
+                        ]))
+                    }
+                }
+            }
+            let (mut runtime, log) = task_logging_runtime(BadAcUpdate { calls: 0 });
+            runtime.run_turn("rejected call").expect("turn ok");
+            assert!(
+                log.borrow().is_empty(),
+                "rejected call must not notify: {:?}",
+                log.borrow()
+            );
+        }
+
+        #[test]
+        fn restore_task_state_notifies() {
+            // A runtime with the logging observer attached: restore_task_state
+            // must push the restored snapshot to the observer (chela#348).
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let state = TaskState {
+                goal: "ship task state".to_string(),
+                plan: vec!["write types".to_string()],
+                acceptance_criteria: vec![],
+                phase: TaskPhase::Executing,
+            };
+            let mut observed = ConversationRuntime::new(
+                Session::new(),
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                StaticToolExecutor::new(),
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test prompt".to_string()],
+            );
+            observed = observed.with_observer(Box::new(TaskStateLog(log.clone())));
+            observed.restore_task_state(state.clone());
+            assert_eq!(log.borrow().len(), 1);
+            assert_eq!(log.borrow()[0], state);
+        }
+
+        #[test]
+        fn mark_callback_ac_passed_notifies() {
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            );
+            runtime
+                .run_turn(DELEGATION_PROMPT)
+                .expect("delegated turn ok");
+            // Swap in the logging observer via a second runtime on the same
+            // completed state is overkill; assert via the callback flip itself
+            // using the shared observer contract: rebuild with observer.
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let mut observed = ConversationRuntime::new(
+                Session::new(),
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string())),
+                crate::permissions::PermissionPolicy::allow_all(),
+                vec!["test prompt".to_string()],
+            );
+            observed = observed.with_observer(Box::new(TaskStateLog(log.clone())));
+            let state = runtime.task_state().expect("state exists").clone();
+            observed.restore_task_state(state);
+            log.borrow_mut().clear();
+            observed.mark_callback_ac_passed();
+            let log = log.borrow();
+            assert_eq!(log.len(), 1, "callback flip notifies: {log:?}");
+            assert!(log[0]
+                .acceptance_criteria
+                .iter()
+                .any(|ac| ac.id == "callback" && ac.status == AcStatus::Passed));
         }
 
         /// Review R3 (High): the model must NOT be able to self-certify the

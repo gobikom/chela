@@ -20,6 +20,37 @@ use unicode_width::UnicodeWidthStr;
 /// Braille spinner frames for the init/thinking animation.
 const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
+/// chela#348: pass state of one acceptance-criterion row in the status block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcMark {
+    Pending,
+    Passed,
+    Failed,
+}
+
+/// chela#348: renderable snapshot of the kernel's `TaskState`. Plain data so
+/// chela-transport needs no chela-context dependency — the binary converts
+/// (`TaskStatus` is built next to the TextObserver wiring in the binary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskStatus {
+    /// Short label for the header, e.g. `#348 status line`.
+    pub label: String,
+    pub phase: String,
+    /// (id, description, mark) per acceptance criterion.
+    pub acs: Vec<(String, String, AcMark)>,
+}
+
+impl TaskStatus {
+    /// Count of passed ACs for the header's `x/y passed` segment.
+    #[must_use]
+    pub fn passed_count(&self) -> usize {
+        self.acs
+            .iter()
+            .filter(|(_, _, mark)| *mark == AcMark::Passed)
+            .count()
+    }
+}
+
 /// Human-readable terminal renderer. Thread-safe via `Arc<Mutex<TextRenderer>>` — the
 /// `TextObserver` (inside `run_turn`) and the run loop (after `run_turn` returns) both
 /// access it, but never concurrently.
@@ -41,6 +72,12 @@ pub struct TextRenderer {
     spinner_stop: Arc<AtomicBool>,
     spinner_handle: Option<JoinHandle<()>>,
     delivery_failed: Arc<AtomicBool>,
+    // chela#348: persistent task status block state.
+    task_status: Option<TaskStatus>,
+    /// Rendered block height (lines), for ANSI in-place clear.
+    status_height: usize,
+    /// Cursor control is TTY-only; piped output prints one block per change.
+    is_tty: bool,
 }
 
 impl TextRenderer {
@@ -49,7 +86,8 @@ impl TextRenderer {
     #[must_use]
     pub fn new() -> Self {
         use std::io::IsTerminal;
-        let use_color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let is_tty = std::io::stdout().is_terminal();
+        let use_color = is_tty && std::env::var_os("NO_COLOR").is_none();
         let max_width = terminal_width().unwrap_or(120);
         Self {
             use_color,
@@ -69,6 +107,9 @@ impl TextRenderer {
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            task_status: None,
+            status_height: 0,
+            is_tty,
         }
     }
 
@@ -93,6 +134,9 @@ impl TextRenderer {
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            task_status: None,
+            status_height: 0,
+            is_tty: false,
         }
     }
 
@@ -390,6 +434,9 @@ impl TextRenderer {
         } else {
             "$0.00".to_string()
         };
+        // chela#348 review M3: the separator IS the interactive task boundary —
+        // drop the completed task's block so it cannot pin into the next task.
+        self.clear_task_status();
         self.write_line(&format!(
             "── Task {task_number} complete ── {turns} turns · {cost} · {outcome} ──"
         ));
@@ -397,6 +444,8 @@ impl TextRenderer {
 
     pub fn reset_session(&mut self) {
         self.stop_spinner();
+        self.clear_status_block();
+        self.task_status = None;
         self.turn = 0;
         self.tool_count = 0;
         self.last_context_pct = None;
@@ -487,13 +536,165 @@ impl TextRenderer {
         self.last_context_pct = Some(pct);
     }
 
+    // --- Task status block (chela#348) ---
+
+    /// Store a task-status snapshot and pin it to the bottom of the output.
+    ///
+    /// On a TTY the block is rewritten in place via ANSI cursor control; when
+    /// piped, it is printed once per CHANGE (dedup by `PartialEq`) so the log
+    /// stays readable. Public: called by the binary's TextObserver.
+    ///
+    /// Stops the spinner first (review H1): the spinner thread writes to
+    /// stdout every 100ms without holding the renderer mutex, so ANSI cursor
+    /// warps must not race it — same stop-before-write discipline as every
+    /// other render method.
+    pub fn render_task_status(&mut self, status: TaskStatus) {
+        if self.task_status.as_ref() == Some(&status) && self.status_height > 0 {
+            return; // unchanged snapshot — nothing to re-render (review M1)
+        }
+        self.stop_spinner();
+        self.task_status = Some(status);
+        self.repin_status_block();
+    }
+
+    /// Clear the block (if shown) and re-render it from the stored snapshot.
+    /// Splits clear+render so `write_line` can reuse the same pair.
+    fn repin_status_block(&mut self) {
+        self.clear_status_block();
+        if let Some(status) = self.task_status.clone() {
+            let lines = self.build_task_status_lines(&status);
+            self.status_height = lines.len();
+            for line in lines {
+                self.write_raw(&line);
+            }
+        }
+    }
+
+    /// chela#348 review M3: task-boundary clear — drop the completed task's
+    /// block so it cannot leak into the next task. Narrower than
+    /// `reset_session` (which also resets session-cumulative counters).
+    /// Called by the binary after each `render_task_separator`.
+    pub fn clear_task_status(&mut self) {
+        self.stop_spinner();
+        self.clear_status_block();
+        self.task_status = None;
+    }
+
+    /// Remove the rendered block from the terminal/screen position. TTY: move
+    /// the cursor to the block's first line and clear to end of screen; the
+    /// caller then re-renders (or not). Non-TTY: nothing to undo — printed
+    /// lines are history.
+    fn clear_status_block(&mut self) {
+        if self.status_height > 0 && self.is_tty {
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b[{}F\x1b[J", self.status_height);
+            let _ = out.flush();
+        }
+        self.status_height = 0;
+    }
+
+    /// Build the block's lines (separator, header, one per AC). Pure — no I/O,
+    /// no state mutation — so tests assert on strings without capturing stdout.
+    fn build_task_status_lines(&self, status: &TaskStatus) -> Vec<String> {
+        let width = self.max_width.min(80);
+        let rule = self.fmt_color("2", &"─".repeat(width));
+        let passed = status.passed_count();
+        let total = status.acs.len();
+        // Review M2: label is model-controlled (goal text) — same single-line,
+        // control-stripped treatment as AC descriptions.
+        let label_sanitized = sanitize_line(&status.label);
+        let label = label_sanitized.lines().next().unwrap_or("");
+        let header = format!(
+            "{} {} {} {}",
+            self.fmt_color("1;36", "📋"),
+            self.fmt_color("1", label),
+            self.fmt_color("36", &format!("⚡ {}", status.phase)),
+            self.fmt_color("2", &format!("│ ACs: {passed}/{total} passed")),
+        );
+        // Review L4: cap rendered rows so the block can never exceed the
+        // terminal's height — [{h}F clamps at the top row and a taller
+        // block would corrupt geometry for the rest of the session.
+        const MAX_AC_ROWS: usize = 15;
+        let hidden = status.acs.len().saturating_sub(MAX_AC_ROWS);
+        let rows: Vec<&(String, String, AcMark)> = status.acs.iter().take(MAX_AC_ROWS).collect();
+        let mut lines = vec![rule, header];
+        for (id, description, mark) in rows {
+            let (icon, color) = match mark {
+                AcMark::Passed => ("✅", "32"),
+                AcMark::Failed => ("❌", "31"),
+                AcMark::Pending => ("⬜", "2"),
+            };
+            // Review M2/L3: model-controlled text (desc AND id — both come
+            // from set_task_goal) must be single-line and control-char-free —
+            // embedded \n breaks the height geometry the lift/re-pin math
+            // depends on; ANSI ESC could rewrite the screen.
+            let id_sanitized = sanitize_line(id);
+            let id = id_sanitized.lines().next().unwrap_or("");
+            let desc_sanitized = sanitize_line(description);
+            let description = desc_sanitized.lines().next().unwrap_or("");
+            let body = format!("{id}: {description}");
+            let prefix = "  ";
+            // Review I1: the icon renders 2 columns wide (emoji) — budget by
+            // display width, not char count, so lines don't wrap on narrow
+            // terminals.
+            let truncated = self.truncate(&body, 2 + display_width(prefix));
+            lines.push(format!(
+                "{prefix}{} {}",
+                self.fmt_color(color, icon),
+                self.fmt_color("2", &truncated),
+            ));
+        }
+        if hidden > 0 {
+            lines.push(self.fmt_color("2", &format!("  … +{hidden} more")));
+        }
+        lines
+    }
+
+    /// Write one already-formatted line + newline, tracking delivery failures
+    /// through the shared `delivery_failed` AtomicBool (review L2 — the block
+    /// writes follow the same contract as `write_line` and the spinner).
+    fn write_raw(&self, line: &str) {
+        let mut out = io::stdout();
+        if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+            self.delivery_failed.store(true, Ordering::Relaxed);
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("chela: text render write failed: {e}");
+            }
+        }
+    }
+
     // --- Private helpers ---
 
-    /// Write a line to stdout, tracking delivery failures.
+    /// Write a line to stdout, tracking delivery failures. chela#348: when a
+    /// task-status block is shown, lift it first and re-pin after, so every
+    /// rendered line lands ABOVE the block and the block stays at the bottom.
+    /// `&self` (unchanged signature) — the block position is carried in
+    /// `status_height`, and the TTY-only clear/repin writes are best-effort.
     fn write_line(&self, line: &str) {
         let mut out = io::stdout();
-        let result = writeln!(out, "{line}").and_then(|()| out.flush());
-        if let Err(e) = result {
+        let lifted = self.status_height > 0 && self.is_tty;
+        let mut failed: Option<io::Error> = None;
+        if lifted {
+            if let Err(e) = write!(out, "\x1b[{}F\x1b[J", self.status_height) {
+                failed = Some(e);
+            }
+        }
+        if failed.is_none() {
+            failed = writeln!(out, "{line}").and_then(|()| out.flush()).err();
+        }
+        if failed.is_none() && lifted {
+            if let Some(status) = &self.task_status {
+                for block_line in self.build_task_status_lines(status) {
+                    // Review L5: re-pin writes count — a run whose last write
+                    // is a re-pin must still record a dead stdout.
+                    if let Err(e) = writeln!(out, "{block_line}").and_then(|()| out.flush()) {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(e) = failed {
             self.delivery_failed.store(true, Ordering::Relaxed);
             if e.kind() != io::ErrorKind::BrokenPipe {
                 eprintln!("chela: text render write failed: {e}");
@@ -1065,6 +1266,198 @@ mod markdown_tests {
         assert!(!renderer
             .delivery_failed
             .load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod status_line_tests {
+    use super::*;
+
+    fn renderer() -> TextRenderer {
+        TextRenderer::with_settings(false, 120)
+    }
+
+    fn sample() -> TaskStatus {
+        TaskStatus {
+            label: "#348 status line".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![
+                (
+                    "AC1".to_string(),
+                    "TaskState struct".to_string(),
+                    AcMark::Passed,
+                ),
+                (
+                    "AC2".to_string(),
+                    "Phase transitions".to_string(),
+                    AcMark::Passed,
+                ),
+                (
+                    "AC3".to_string(),
+                    "Auto-callback".to_string(),
+                    AcMark::Pending,
+                ),
+                (
+                    "AC4".to_string(),
+                    "Turn-based nudge".to_string(),
+                    AcMark::Pending,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn passed_count_counts_only_passed() {
+        assert_eq!(sample().passed_count(), 2);
+    }
+
+    #[test]
+    fn block_lines_shape_rule_header_acs() {
+        let r = renderer();
+        let lines = r.build_task_status_lines(&sample());
+        assert_eq!(lines.len(), 2 + 4, "rule + header + one per AC");
+        assert!(lines[0].contains("─"), "top separator: {}", lines[0]);
+        assert!(lines[1].contains("#348 status line"), "label: {}", lines[1]);
+        assert!(lines[1].contains("⚡ executing"), "phase: {}", lines[1]);
+        assert!(lines[1].contains("ACs: 2/4 passed"), "count: {}", lines[1]);
+        assert!(
+            lines[2].contains("✅ AC1: TaskState struct"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("✅ AC2: Phase transitions"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines[4].contains("⬜ AC3: Auto-callback"), "{}", lines[4]);
+        assert!(
+            lines[5].contains("⬜ AC4: Turn-based nudge"),
+            "{}",
+            lines[5]
+        );
+    }
+
+    #[test]
+    fn failed_ac_gets_cross_icon() {
+        let mut s = sample();
+        s.acs[3].2 = AcMark::Failed;
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert!(lines[5].contains("❌"), "{}", lines[5]);
+    }
+
+    #[test]
+    fn render_task_status_sets_height_and_clears() {
+        let mut r = renderer();
+        assert_eq!(r.status_height, 0);
+        r.render_task_status(sample());
+        assert_eq!(r.status_height, 6, "2 meta + 4 AC lines");
+        r.clear_status_block();
+        assert_eq!(r.status_height, 0);
+    }
+
+    #[test]
+    fn reset_session_drops_block_state() {
+        let mut r = renderer();
+        r.render_task_status(sample());
+        r.reset_session();
+        assert!(r.task_status.is_none(), "next task starts clean");
+        assert_eq!(r.status_height, 0);
+    }
+
+    #[test]
+    fn long_ac_description_truncated() {
+        let s = TaskStatus {
+            label: "L".to_string(),
+            phase: "planning".to_string(),
+            acs: vec![("AC9".to_string(), "x".repeat(300), AcMark::Pending)],
+        };
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert!(
+            lines[2].chars().count() <= 122,
+            "truncated: {}",
+            lines[2].chars().count()
+        );
+        assert!(lines[2].ends_with("..."), "ellipsis: {}", lines[2]);
+    }
+
+    #[test]
+    fn render_task_status_dedups_unchanged_snapshot() {
+        let mut r = renderer();
+        r.render_task_status(sample());
+        let h1 = r.status_height;
+        // Re-render the SAME snapshot: no-op (review M1) — height unchanged,
+        // and the block was not cleared+repinned (no state change).
+        r.render_task_status(sample());
+        assert_eq!(r.status_height, h1);
+        // A CHANGED snapshot re-renders.
+        let mut changed = sample();
+        changed.acs[2].2 = AcMark::Passed;
+        r.render_task_status(changed);
+        assert!(r.status_height > 0);
+    }
+
+    #[test]
+    fn goal_and_ac_text_sanitized_to_single_line() {
+        let s = TaskStatus {
+            label: "line1\nline2\x1b[2Jboom".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![(
+                "AC1".to_string(),
+                "desc\nsecond\x1b[31mred".to_string(),
+                AcMark::Pending,
+            )],
+        };
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert_eq!(lines.len(), 3, "one line per block row — no wrapping");
+        assert!(!lines[1].contains("line2"), "label keeps first line only");
+        assert!(!lines[1].contains("\x1b"), "no raw ESC in label");
+        assert!(!lines[2].contains("second"), "desc keeps first line only");
+        assert!(!lines[2].contains("\x1b"), "no raw ESC in desc");
+    }
+
+    #[test]
+    fn ac_rows_capped_with_more_line() {
+        let acs = (0..20)
+            .map(|i| (format!("AC{i}"), format!("d{i}"), AcMark::Pending))
+            .collect();
+        let s = TaskStatus {
+            label: "big".to_string(),
+            phase: "planning".to_string(),
+            acs,
+        };
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert_eq!(lines.len(), 2 + 15 + 1, "15 rows + … +5 more line");
+        assert!(lines.last().unwrap().contains("+5 more"));
+    }
+
+    #[test]
+    fn task_separator_clears_block_for_next_task() {
+        let mut r = renderer();
+        r.render_task_status(sample());
+        assert!(r.status_height > 0);
+        // The separator is the real interactive task boundary (review M3):
+        // the completed task's checklist must not leak into the next task.
+        r.render_task_separator(1, 3, 0.5, "done");
+        assert!(r.task_status.is_none(), "boundary clears block");
+        assert_eq!(r.status_height, 0);
+    }
+
+    #[test]
+    fn empty_ac_list_still_renders_header() {
+        let s = TaskStatus {
+            label: "goal only".to_string(),
+            phase: "planning".to_string(),
+            acs: vec![],
+        };
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("ACs: 0/0 passed"), "{}", lines[1]);
     }
 }
 
