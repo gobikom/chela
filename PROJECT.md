@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.31.0 (2026-09-21): **Runtime Model Switching (#518, PR #519)** — `/model` slash command for interactive REPL (show/switch/discover models at runtime), auto-recovery when all fallback models exhausted, `Event::ModelSwitch` audit event, `ApiClient` trait methods for runtime model management. LOC budgets bumped: chela 4850, kernel 6870, providers 7110, total 35820. Before: Terminal Output Quality (#504). Next: #511 (StreamEvent error variant), #506 (CI timeout bump), #457 (L1 skill integration), #458 (L2 agent awareness); Tracks 5-8 (#289 model routing, #291 context intelligence, #292 code intelligence); #348 status line.
+**Status:** active — v1.32.0 (2026-09-22): **7-PR sprint** — Runtime /model switching (#518), MCP streamable HTTP transport (#516, ~5GB RAM saved), StreamEvent Error variant + pre-fallback credential refresh (#511), 413 compact dead-loop fix (#512), persistent task status line (#348), version bump 1.32.0. LOC budgets: kernel 6930, providers 7140, chela 4870, total 36290. Before: Terminal Output Quality (#504). Next: #517 (13 kernel+UX improvements), #494 (GLM pricing fix), #506 (CI timeout bump), #457-459 (Content Store L1-3); Tracks 5-8 (#289 model routing, #291 context intelligence, #292 code intelligence).
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
