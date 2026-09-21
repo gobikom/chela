@@ -179,6 +179,72 @@ impl FallbackApiClient {
         self
     }
 
+    // ── chela#518: runtime model switching (`/model`) ──
+
+    /// Locate a switchable candidate by name across all provider groups, as
+    /// `(group_index, model_index)`. Case-insensitive so `/model Sonnet`
+    /// finds the canonical `claude-sonnet-5` entry instead of duplicating it.
+    #[must_use]
+    pub fn find_model(&self, name: &str) -> Option<(usize, usize)> {
+        self.groups.iter().enumerate().find_map(|(gi, group)| {
+            group
+                .models
+                .iter()
+                .position(|entry| entry.model_name.eq_ignore_ascii_case(name))
+                .map(|mi| (gi, mi))
+        })
+    }
+
+    /// Move the sticky position to a known candidate. The position is
+    /// user-chosen, so it persists across turns exactly like a success-side
+    /// fallback move (F5).
+    pub fn set_active(&mut self, group: usize, model: usize) -> Result<(), String> {
+        let count = self.groups.get(group).map_or(0, |g| g.models.len());
+        if count == 0 || model >= count {
+            return Err(format!("no candidate {model} in provider group {group}"));
+        }
+        self.active_group = group;
+        self.active_model = model;
+        Ok(())
+    }
+
+    /// Append a model as a switchable candidate — the `&mut self` twin of
+    /// [`Self::add_model`], which consumes `self` and only runs at startup.
+    /// Routes by provider exactly like startup `plan_provider_groups`: a model
+    /// joins the group of its own provider when one exists (so same-provider
+    /// models keep F2 model-level failover between them), and only a genuinely
+    /// new provider opens a new group.
+    pub fn add_model_runtime(&mut self, client: Box<dyn ApiClient>, model_name: String) {
+        let provider = provider_name_for_model(&model_name);
+        match self
+            .groups
+            .iter_mut()
+            .find(|group| group._provider_name == provider)
+        {
+            Some(group) => group.models.push(ModelEntry { client, model_name }),
+            None => self.groups.push(ProviderGroup {
+                _provider_name: provider.to_string(),
+                models: vec![ModelEntry { client, model_name }],
+            }),
+        }
+    }
+
+    /// Every candidate as `(provider, model, is_active)` for `/model` display.
+    #[must_use]
+    pub fn available_models(&self) -> Vec<(String, String, bool)> {
+        let mut out = Vec::new();
+        for (gi, group) in self.groups.iter().enumerate() {
+            for (mi, entry) in group.models.iter().enumerate() {
+                out.push((
+                    group._provider_name.clone(),
+                    entry.model_name.clone(),
+                    gi == self.active_group && mi == self.active_model,
+                ));
+            }
+        }
+        out
+    }
+
     /// One model: `max_attempts` tries with 200/400 ms backoff. A
     /// provider-level error returns immediately — the remaining attempts on
     /// THIS model cannot help if the endpoint is down, and neither can the
@@ -334,7 +400,16 @@ impl ApiClient for FallbackApiClient {
         }
 
         // 4. Ring exhausted → the last ACTUAL error, never a synthetic one (F6).
-        Err(last_error.expect("step 1 always runs and records an error"))
+        // chela#518 Phase 2: tagged `all_exhausted` so the interactive REPL can
+        // offer `/model` + `/retry` recovery. The message keeps the original
+        // error for display; auth/transient flags are NOT carried over — this
+        // classifies the whole chain, not the last model.
+        Err(RuntimeError::of_known_kind(
+            last_error
+                .expect("step 1 always runs and records an error")
+                .to_string(),
+            "all_exhausted",
+        ))
     }
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
@@ -439,6 +514,31 @@ impl ApiClient for FallbackApiClient {
 
     fn active_model(&self) -> Option<&str> {
         Some(&self.groups[self.active_group].models[self.active_model].model_name)
+    }
+
+    // chela#518: trait-object forwarding — the REPL reaches these through
+    // `Box<dyn ApiClient>`, so the defaults in the kernel trait must be
+    // overridden here.
+    fn find_model(&self, name: &str) -> Option<(usize, usize)> {
+        FallbackApiClient::find_model(self, name)
+    }
+
+    fn switch_model(&mut self, group: usize, model: usize) -> Result<String, String> {
+        FallbackApiClient::set_active(self, group, model)?;
+        Ok(self.active_model_name())
+    }
+
+    fn add_model_runtime(
+        &mut self,
+        client: Box<dyn ApiClient>,
+        model: String,
+    ) -> Result<(), String> {
+        FallbackApiClient::add_model_runtime(self, client, model);
+        Ok(())
+    }
+
+    fn available_models(&self) -> Vec<(String, String, bool)> {
+        FallbackApiClient::available_models(self)
     }
 }
 
@@ -1752,5 +1852,177 @@ mod tests {
             has_status_context(&msg.to_lowercase(), "400"),
             "'zai returned 400' must match STATUS_CONTEXTS"
         );
+    }
+
+    // ── chela#518: runtime model switching (/model) ──
+
+    #[test]
+    fn set_active_moves_sticky_position() {
+        // /model <name> within the chain: the sticky position moves and the
+        // NEXT stream() starts there (same F5 persistence as a fallback move).
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus, glm.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert_eq!(fb.active_model(), Some("opus"));
+        fb.set_active(1, 0).expect("valid indices");
+        assert_eq!(fb.active_model(), Some("glm"));
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            glm.attempts(),
+            1,
+            "next turn must start on the switched model"
+        );
+    }
+
+    #[test]
+    fn set_active_rejects_out_of_range() {
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus],
+            vec![1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert!(fb.set_active(0, 1).is_err());
+        assert!(fb.set_active(5, 0).is_err());
+        assert_eq!(
+            fb.active_model(),
+            Some("opus"),
+            "failed switch keeps sticky"
+        );
+    }
+
+    // chela#518
+    #[test]
+    fn find_model_returns_position() {
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let fb = wrapper(
+            vec![opus, glm],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        assert_eq!(fb.find_model("opus"), Some((0, 0)));
+        assert_eq!(fb.find_model("glm"), Some((1, 0)));
+        assert_eq!(fb.find_model("missing"), None);
+        // Case-insensitive (chela#518 review): a differently-cased spelling
+        // must find the canonical entry, not duplicate it on a later add.
+        assert_eq!(fb.find_model("GLM"), Some((1, 0)));
+    }
+
+    fn fb_with(provider: &str, model: &str) -> FallbackApiClient {
+        FallbackApiClient::new(
+            provider.to_string(),
+            Box::new(ScriptedClient::new(model, vec![Ok(ok_outcome())])),
+            model.to_string(),
+        )
+        .with_sleeper(Box::new(RecordingSleeper::default()))
+    }
+
+    // chela#518 review: runtime adds route by provider, matching startup
+    // plan_provider_groups — same-provider models share a group (F2 failover),
+    // only a new provider opens one.
+    #[test]
+    fn add_model_runtime_routes_to_matching_provider_group() {
+        let mut fb = fb_with("anthropic", "opus");
+        let sonnet = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        fb.add_model_runtime(Box::new(sonnet), "claude-sonnet-5".to_string());
+        assert_eq!(
+            fb.find_model("claude-sonnet-5"),
+            Some((0, 1)),
+            "same-provider model joins the existing group"
+        );
+        let models = fb.available_models();
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(|(p, _, _)| p == "anthropic"));
+    }
+
+    #[test]
+    fn add_model_runtime_creates_group_for_new_provider() {
+        let mut fb = fb_with("anthropic", "opus");
+        let glm = ScriptedClient::new("glm-5.2", vec![Ok(ok_outcome())]);
+        fb.add_model_runtime(Box::new(glm), "glm-5.2".to_string());
+        assert_eq!(
+            fb.find_model("glm-5.2"),
+            Some((1, 0)),
+            "new provider opens a new group"
+        );
+        let models = fb.available_models();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1].0, "zai");
+    }
+
+    // chela#518 review: production reaches the switching surface through
+    // Box<dyn ApiClient> — a missing forwarding arm would silently no-op
+    // through the kernel trait defaults, so pin every method through the box.
+    #[test]
+    fn box_forwards_model_switching() {
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm-5.2", vec![Ok(ok_outcome())]);
+        let fb =
+            FallbackApiClient::new("anthropic".to_string(), Box::new(opus), "opus".to_string())
+                .add_provider("zai".to_string(), Box::new(glm), "glm-5.2".to_string());
+        let mut boxed: Box<dyn ApiClient> = Box::new(fb);
+        assert_eq!(boxed.find_model("glm-5.2"), Some((1, 0)));
+        assert_eq!(boxed.available_models().len(), 2);
+        // Contract: the returned name is the model NOW active after switching.
+        let switched = boxed.switch_model(1, 0).expect("valid indices");
+        assert_eq!(switched, "glm-5.2");
+        assert_eq!(boxed.active_model(), Some("glm-5.2"));
+        let added = boxed.add_model_runtime(
+            Box::new(ScriptedClient::new(
+                "claude-sonnet-5",
+                vec![Ok(ok_outcome())],
+            )),
+            "claude-sonnet-5".to_string(),
+        );
+        assert!(added.is_ok());
+        assert_eq!(
+            boxed.find_model("claude-sonnet-5"),
+            Some((0, 1)),
+            "routed into the anthropic group even though zai is last"
+        );
+    }
+
+    #[test]
+    fn exhausted_returns_all_exhausted_kind() {
+        // Phase 2: ring exhaustion is TAGGED, not just the last raw error —
+        // the interactive REPL keys its /model + /retry recovery on this.
+        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
+        let mut fb = wrapper(
+            vec![opus, glm],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        let error = fb.stream(request()).expect_err("all models 429");
+        assert!(error.is_all_exhausted(), "ring exhaustion is tagged");
+        assert!(
+            error.to_string().contains("429"),
+            "original message preserved for display"
+        );
+    }
+
+    #[test]
+    fn available_models_marks_active() {
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let fb = wrapper(
+            vec![opus, glm],
+            vec![1, 1],
+            RecordingSleeper::default(),
+            Notifications::default(),
+        );
+        let models = fb.available_models();
+        assert_eq!(models.len(), 2);
+        assert!(models[0].2, "primary is active at start");
+        assert!(!models[1].2);
     }
 }

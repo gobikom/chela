@@ -133,6 +133,12 @@ pub enum Event {
         reason: String,
         backoff_secs: f64,
     },
+    /// chela#518: the operator switched the active model at runtime (`/model`).
+    /// Audit trail for cost tracking — `from`/`to` are model names.
+    ModelSwitch {
+        from: String,
+        to: String,
+    },
     /// Compaction ran on the session. Wired from `TurnObserver::on_compact` (chela#181) —
     /// previously that callback only `eprintln!`ed, so an operator watching the NDJSON
     /// stream (or its optional log-file tee) had no structured signal that a compaction
@@ -216,6 +222,7 @@ impl Event {
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::TurnRetry { .. } => "turn_retry",
+            Self::ModelSwitch { .. } => "model_switch",
         }
     }
 }
@@ -745,6 +752,23 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(line)
                 .unwrap_or_else(|error| panic!("line is not valid JSON ({error}): {line}"));
         }
+    }
+
+    #[test]
+    fn model_switch_event_serializes() {
+        // chela#518: the /model audit-trail event must hit the wire with the
+        // snake_case type tag and both endpoints.
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::ModelSwitch {
+                from: "chatgpt-codex/gpt-5.5".to_string(),
+                to: "claude-sonnet-5".to_string(),
+            })
+            .expect("emit");
+        let value: serde_json::Value = serde_json::from_str(&recorder.text()).expect("valid json");
+        assert_eq!(value["type"], "model_switch");
+        assert_eq!(value["from"], "chatgpt-codex/gpt-5.5");
+        assert_eq!(value["to"], "claude-sonnet-5");
     }
 
     #[test]

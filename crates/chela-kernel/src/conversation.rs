@@ -140,6 +140,37 @@ pub trait ApiClient {
     fn active_model(&self) -> Option<&str> {
         None
     }
+
+    /// chela#518: locate a switchable candidate by name, as
+    /// `(provider_group_index, model_index)`. `None` when the client has no
+    /// such model (or does not support switching at all).
+    fn find_model(&self, _name: &str) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// chela#518: move the sticky position to a known candidate; returns the
+    /// model name now active. `Err` when the client cannot switch (a bare,
+    /// unwrapped client) or the indices are out of range.
+    fn switch_model(&mut self, _group: usize, _model: usize) -> Result<String, String> {
+        Err("model switching not supported by this client".to_string())
+    }
+
+    /// chela#518: append a newly built client as a switchable candidate.
+    /// Implementations route by provider — a model joins its own provider's
+    /// group when one exists and only a new provider opens a new group.
+    fn add_model_runtime(
+        &mut self,
+        _client: Box<dyn ApiClient>,
+        _model: String,
+    ) -> Result<(), String> {
+        Err("runtime model addition not supported by this client".to_string())
+    }
+
+    /// chela#518: every switchable candidate as `(provider, model, is_active)`
+    /// for `/model` display — empty for clients without a fallback chain.
+    fn available_models(&self) -> Vec<(String, String, bool)> {
+        Vec::new()
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -185,6 +216,29 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn active_model(&self) -> Option<&str> {
         (**self).active_model()
+    }
+
+    // chela#518: forwarding is mandatory — without these arms a call through
+    // `Box<dyn ApiClient>` would hit the no-op defaults above instead of the
+    // FallbackApiClient implementation.
+    fn find_model(&self, name: &str) -> Option<(usize, usize)> {
+        (**self).find_model(name)
+    }
+
+    fn switch_model(&mut self, group: usize, model: usize) -> Result<String, String> {
+        (**self).switch_model(group, model)
+    }
+
+    fn add_model_runtime(
+        &mut self,
+        client: Box<dyn ApiClient>,
+        model: String,
+    ) -> Result<(), String> {
+        (**self).add_model_runtime(client, model)
+    }
+
+    fn available_models(&self) -> Vec<(String, String, bool)> {
+        (**self).available_models()
     }
 }
 
@@ -488,6 +542,15 @@ impl RuntimeError {
     pub fn is_context_overflow(&self) -> bool {
         let lower = self.message.to_lowercase();
         CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
+    }
+
+    /// chela#518 Phase 2: every fallback candidate failed — set by
+    /// `FallbackApiClient` when its provider ring is exhausted, so the
+    /// interactive REPL can offer `/model` + `/retry` recovery instead of
+    /// failing the session.
+    #[must_use]
+    pub fn is_all_exhausted(&self) -> bool {
+        self.known_kind == Some("all_exhausted")
     }
 
     /// A short machine-readable classification (chela#347 AC3): used by the
@@ -2392,6 +2455,12 @@ where
         self.api_client.reload_credentials()
     }
 
+    /// chela#518: mutable access to the boxed API client so the `/model`
+    /// command can switch or extend the fallback chain at runtime.
+    pub fn api_client_mut(&mut self) -> &mut C {
+        &mut self.api_client
+    }
+
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.session.messages.truncate(snapshot.message_count);
         self.turn_number = snapshot.turn_number;
@@ -3794,6 +3863,22 @@ mod tests {
                 AssistantEvent::MessageStop,
             ]))
         }
+    }
+
+    // chela#518: a client that does not override the switching surface must
+    // degrade to the documented defaults — None/Err/empty — never panic. This
+    // is the bare (no --fallback) session's /model behavior, on the same
+    // Box<dyn ApiClient> path production uses.
+    #[test]
+    fn default_model_switching_surface_degrades_gracefully() {
+        let mut client: Box<dyn ApiClient> = Box::new(SimpleApi);
+        assert_eq!(client.find_model("opus"), None);
+        assert!(client.available_models().is_empty());
+        assert_eq!(client.active_model(), None);
+        assert!(client.switch_model(0, 0).is_err());
+        assert!(client
+            .add_model_runtime(Box::new(SimpleApi), "opus".to_string())
+            .is_err());
     }
 
     #[test]

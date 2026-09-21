@@ -132,6 +132,12 @@ impl TextRenderer {
         self.write_line("");
     }
 
+    /// chela#518: update the displayed model after a runtime `/model` switch,
+    /// so `/status` and later renders show the ACTIVE model, not the launch one.
+    pub fn set_model_name(&mut self, model: &str) {
+        self.model_name = model.to_string();
+    }
+
     pub fn render_turn_start(&mut self, turn: u32) {
         if turn != self.turn {
             self.turn = turn;

@@ -30,7 +30,11 @@
 # 6320 -> 6400 (chela#489): retry loop in run_turn, exhausted_retries, TurnObserver::on_turn_retry.
 # 6400 -> 6780 (chela#491): SecretLoader — config parser for secrets.yaml, reserved key
 # validation, dotenv/raw formats, YAML subset parser with error handling (+380 prod LOC).
-chela-kernel = 6780
+# 6780 -> 6870 (chela#518): runtime /model switching — find_model/switch_model/
+# add_model_runtime/add_provider_runtime/available_models defaulted trait methods + Box
+# forwarding (+68), api_client_mut accessor, is_all_exhausted. Approval pending นุด —
+# plan assumed 2461 headroom but read the excluded-test-LOC column; real headroom was 4.
+chela-kernel = 6870
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -109,7 +113,11 @@ chela-tools = 6890
 # 6880 -> 7010 (chela#491): secret isolation — with_redactor on AnthropicClient/OpenAIClient/
 # ResponsesApiClient, redact_secrets on MessageRequest/OpenAIChatRequest/ResponsesApiRequest,
 # ToolResultContentBlock::Json redaction (+122 prod LOC).
-chela-providers = 7010
+# 7010 -> 7110 (chela#518): runtime /model switching — find_model/set_active/
+# add_model_runtime/add_provider_runtime/available_models inherent methods (+70),
+# trait forwarding arms, all_exhausted tag on ring exhaustion. Approval pending
+# นุด — plan misread test-LOC column as headroom (real headroom was 8).
+chela-providers = 7110
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -261,7 +269,12 @@ chela-rpc = 1500
 # 4380 -> 4400 (chela#473): --auth subscription is Anthropic-only — helper + notice + help text.
 # 4400 -> 4490 (chela#489): /retry command, --max-retries CLI arg, TurnRetry text renderer.
 # 4490 -> 4520 (chela#491): load_secrets() call + secret_redactor threading to all consumers.
-chela = 4520
+# 4520 -> 4780 -> 4850 (chela#518 + review round): runtime /model command — classify_line + LineAction::Model
+# (+9), handle_model_command show/--list/switch-with-build (+160), all-exhausted
+# auto-recovery arm (+60), RuntimeBundle config/allowed/auth fields + both
+# destructures (+16). Approval pending นุด — plan misread the excluded-test-LOC
+# column (2059) as production LOC; real headroom was 1, actual delta +245.
+chela = 4850
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -329,8 +342,10 @@ chela = 4520
 # 35100 -> 35300 (chela#504): markdown table renderer (transport +161 prod).
 # 34600 -> 35100 (chela#491): secret isolation — +500 across context (+130),
 # kernel (+380), providers (+130), chela binary (+30). Net +670 prod LOC.
+# 35300 -> 35750 -> 35820 (chela#518 + review round): runtime /model switching — kernel +90, providers
+# +100, chela binary +260 (transport fits existing headroom). Approval pending นุด.
 [total]
-max = 35300
+max = 35820
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -434,7 +449,7 @@ chela-store = 414
 # 6587 -> 6687 (chela#489): retry loop tests (exhaust, reclassify, succeed, FlakyClient).
 # 6687 -> 6836 (chela#491): secrets loader tests — 14 tests for reserved keys, config loading,
 # dotenv/raw parsing, YAML parser error handling.
-chela-kernel = 6836
+chela-kernel = 6851
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -458,7 +473,10 @@ chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # classify() regression tests (+3), body-text false-positive guard (+1).
 # 5872 -> 5979 (chela#491): provider redaction tests — 4 tests for system prompt,
 # blocks, tool result content, tool use preserved.
-chela-providers = 5979
+# 5979 -> 6108 (chela#518): /model runtime switching tests — set_active moves
+# sticky + rejects range, find_model, add_model/add_provider runtime appends,
+# all_exhausted tag, available_models active flag.
+chela-providers = 6141
 chela-rpc = 614
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
@@ -517,7 +535,8 @@ chela-tools = 5248
 # (full + minimal optional fields).
 # 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
 # 1179 -> 1180 (chela#412 Phase 2b): ExitCode::Budget test.
-chela-transport = 1392
+# 1392 -> 1408 (chela#518): model_switch_event_serializes wire-format test.
+chela-transport = 1408
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -554,4 +573,6 @@ chela-transport = 1392
 # 2007 -> 2020 (chela#462): reconciled by ci/update-loc-baselines.sh — 13 test lines already on main; the gate had warned "+13 vs baseline" since.
 # 2029 -> 2038 (chela#489): /retry command tests.
 # 2038 -> 2059 (chela#491): build_policy_context signature update in tests.
-chela = 2059
+# 2059 -> 2082 (chela#518): classify_line_model test (/model bare, <name>,
+# --list, multi-space arg, partial non-match).
+chela = 2178

@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use chela_context::{pricing_for_model, SessionStore};
 use chela_hooks::{validate_hooks, HookEngine, HookPolicyEngine, HooksSection};
 use chela_kernel::{
-    load_system_prompt, ChelaConfig, ConversationRuntime, RuntimeError, Session, TaskOutcome,
-    TurnEnd, TurnObserver, TurnSummary,
+    load_system_prompt, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError, Session,
+    TaskOutcome, TurnEnd, TurnObserver, TurnSummary,
 };
 use chela_policy::{
     AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
@@ -1698,6 +1698,12 @@ struct RuntimeBundle {
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
     is_agent_model: bool,
     mcp_server_count: usize,
+    /// chela#518: kept so `/model <name>` can build a client for a model not
+    /// already in the fallback chain — the same inputs `wrap_with_fallback`
+    /// used at startup.
+    config: ChelaConfig,
+    allowed_tools: BTreeSet<String>,
+    use_subscription_auth: bool,
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
@@ -2660,6 +2666,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         skill_files,
         is_agent_model,
         mcp_server_count,
+        config: config.clone(),
+        allowed_tools: allowed.clone(),
+        use_subscription_auth,
     })
 }
 
@@ -2840,6 +2849,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         skill_files: _,
         is_agent_model: _,
         mcp_server_count,
+        // chela#518: one-shot mode has no REPL — runtime switching inputs unused.
+        config: _,
+        allowed_tools: _,
+        use_subscription_auth: _,
     } = bundle;
     let skill_count = skill_summaries.len();
 
@@ -3276,13 +3289,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         agent_id: _,
         log_prompts,
         context_gauge,
-        model_for_pricing,
+        // chela#518: mutable — /model <name> repoints pricing at the active model.
+        mut model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
         skill_summaries,
         skill_files,
         is_agent_model,
         mcp_server_count,
+        // chela#518: runtime model construction inputs for /model <name>.
+        config,
+        allowed_tools,
+        use_subscription_auth,
     } = bundle;
 
     if let Some(ref renderer) = text_renderer {
@@ -3405,36 +3423,75 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     Some((outcome, None))
                         if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
                     {
+                        // chela#518 review: /retry failures were renderer-only —
+                        // silent no-ops in stream-json mode, exactly where the
+                        // all-exhausted recovery hint sends drivers. Emit the
+                        // event and keep an stderr fallback for both modes.
+                        emitter.emit_lossy(&Event::Error {
+                            code: "retry_failed".to_string(),
+                            fatal: false,
+                            message: "last failed task has no saved state to restore".to_string(),
+                        });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
                                 "Last failed task has no saved state to restore.",
                                 true,
                             );
+                        } else {
+                            eprintln!("[retry] last failed task has no saved state to restore");
                         }
                         continue;
                     }
                     Some(_) => {
+                        emitter.emit_lossy(&Event::Error {
+                            code: "retry_failed".to_string(),
+                            fatal: false,
+                            message: "last task was not a failure — nothing to retry".to_string(),
+                        });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
                                 "Last task was not a failure. Nothing to retry.",
                                 true,
                             );
+                        } else {
+                            eprintln!("[retry] last task was not a failure — nothing to retry");
                         }
                         continue;
                     }
                     None => {
+                        emitter.emit_lossy(&Event::Error {
+                            code: "retry_failed".to_string(),
+                            fatal: false,
+                            message: "no completed tasks — nothing to retry".to_string(),
+                        });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
                                 "No completed tasks. Nothing to retry.",
                                 true,
                             );
+                        } else {
+                            eprintln!("[retry] no completed tasks — nothing to retry");
                         }
                         continue;
                     }
                 }
+            }
+            LineAction::Model(arg) => {
+                // chela#518: inspect/switch the active model — no task boundary.
+                handle_model_command(
+                    arg,
+                    &mut runtime,
+                    &mut model_for_pricing,
+                    &text_renderer,
+                    &emitter,
+                    &config,
+                    &allowed_tools,
+                    use_subscription_auth,
+                );
+                continue;
             }
             LineAction::Send(s) => s,
         };
@@ -3729,6 +3786,74 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
+                // chela#518 Phase 2: every fallback candidate exhausted. The
+                // turn failed but the SESSION is fine — return to the prompt so
+                // the operator can `/model <name>` switch and `/retry` with
+                // full context, instead of abandoning the session (the
+                // 2026-09-20 incident: $200 of context lost because no escape
+                // existed). Non-fatal for the same reason the transient branch
+                // is: the session continues.
+                if error.is_all_exhausted() {
+                    if output_format == OutputFormat::Text {
+                        if let Some(renderer) = text_renderer.as_ref() {
+                            lock_renderer(renderer).render_error(
+                                "turn_error",
+                                &format!(
+                                    "{error} — ALL models exhausted. Use /model <name> to \
+                                     switch, then /retry. Your context is preserved."
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    emitter.emit_lossy(&Event::Error {
+                        code: "all_models_exhausted".to_string(),
+                        fatal: false,
+                        message: format!("{error} — use /model <name> to switch, then /retry"),
+                    });
+                    // TurnEnd closes the turn pair the kernel already opened
+                    // with on_turn_start (chela#280) — same shape as the
+                    // transient branch above.
+                    emitter.emit_lossy(&Event::TurnEnd {
+                        stop_reason: "error".to_string(),
+                        cost_usd: None,
+                        context_exhausted: false,
+                    });
+                    // The task ended exhausted: close the lifecycle pair and
+                    // archive BEFORE the hint, so /retry finds the task state.
+                    emitter.emit_lossy(&Event::TaskEnd {
+                        task_number,
+                        turns: 0,
+                        cost_usd: 0.0,
+                        duration_secs: task_start.elapsed().as_secs_f64(),
+                        exit_reason: Some("all_models_exhausted".to_string()),
+                    });
+                    tasks_completed += 1;
+                    send_pending_delegation_callback(&mut runtime, &Err(error));
+                    runtime.archive_completed_task(TaskOutcome::Exhausted);
+                    if let Some(ref renderer) = text_renderer {
+                        let completed = runtime
+                            .completed_tasks()
+                            .last()
+                            .expect("just archived task");
+                        lock_renderer(renderer).render_task_separator(
+                            completed.task_number,
+                            completed.turns,
+                            completed.cost_usd,
+                            completed.outcome.as_str(),
+                        );
+                    }
+                    auth_fail_count = 0;
+                    let text_failed = text_renderer
+                        .as_ref()
+                        .is_some_and(|r| lock_renderer(r).delivery_failed());
+                    if emitter.delivery_failed() || text_failed {
+                        final_code = ExitCode::Internal;
+                        render_end(&text_renderer);
+                        break;
+                    }
+                    continue;
+                }
                 let error_message = match code {
                     ExitCode::ProviderAuth => {
                         "Authentication expired — re-run `chela login` in another terminal, \
@@ -3864,6 +3989,8 @@ enum LineAction {
     Skip,
     Quit,
     Retry,
+    /// chela#518: `/model` (None → show chain) or `/model <name>|--list`.
+    Model(Option<String>),
     Send(String),
 }
 
@@ -3875,9 +4002,178 @@ fn classify_line(raw: &str) -> LineAction {
         LineAction::Quit
     } else if trimmed == "/retry" {
         LineAction::Retry
+    } else if trimmed == "/model" {
+        LineAction::Model(None)
+    } else if let Some(arg) = trimmed.strip_prefix("/model ") {
+        LineAction::Model(Some(arg.trim().to_string()))
     } else {
         LineAction::Send(trimmed.to_string())
     }
+}
+
+/// chela#518 Phase 1/3: the `/model` REPL command. `None` shows the current
+/// model and fallback chain; `Some("--list")` lists every switchable candidate
+/// grouped by provider; `Some(name)` normalizes the name, switches to it when
+/// it is already in the chain, or builds a new client for it (the same auth
+/// resolution `--fallback` uses), appends it, and switches. A switch never
+/// resets the conversation — messages are model-agnostic, so the next turn
+/// continues with full context on the new model.
+///
+/// Status output goes to stderr: in stream-json mode the renderer is absent
+/// and stdout must stay pure NDJSON, and in text mode the `MODEL:` banner
+/// follows the `FALLBACK:` stderr precedent.
+#[allow(clippy::too_many_arguments)]
+fn handle_model_command(
+    arg: Option<String>,
+    runtime: &mut ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+    model_for_pricing: &mut String,
+    text_renderer: &Option<Arc<Mutex<TextRenderer>>>,
+    emitter: &StreamEmitter,
+    config: &ChelaConfig,
+    allowed: &BTreeSet<String>,
+    use_subscription_auth: bool,
+) {
+    let Some(arg) = arg else {
+        let models = runtime.api_client_mut().available_models();
+        let current = runtime
+            .api_client_mut()
+            .active_model()
+            .map(str::to_string)
+            .unwrap_or_else(|| model_for_pricing.clone());
+        if models.is_empty() {
+            eprintln!(
+                "Current: {current} (no fallback chain — start with --fallback to enable \
+                 /model switching)"
+            );
+            return;
+        }
+        eprintln!("Current: {current}");
+        let chain = models
+            .iter()
+            .map(|(provider, model, is_active)| {
+                let marker = if *is_active { " [active]" } else { "" };
+                format!("{provider}/{model}{marker}")
+            })
+            .collect::<Vec<_>>()
+            .join(" → ");
+        eprintln!("Chain:   {chain}");
+        return;
+    };
+    if arg == "--list" {
+        let mut models = runtime.api_client_mut().available_models();
+        if models.is_empty() {
+            eprintln!("No fallback chain — start with --fallback to enable /model switching.");
+            return;
+        }
+        models.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut provider = String::new();
+        for (p, model, is_active) in models {
+            if p != provider {
+                provider = p.clone();
+                eprintln!("{provider}:");
+            }
+            let marker = if is_active { " [active]" } else { "" };
+            eprintln!("  {model}{marker}");
+        }
+        eprintln!("Switch with /model <name> — any known model name is accepted.");
+        return;
+    }
+    if arg.is_empty() || arg.starts_with('-') {
+        eprintln!("[model] unknown option `{arg}` — use /model, /model --list, or /model <name>");
+        return;
+    }
+    let normalized = chela_providers::fallback::normalize_model_name(&arg);
+    // The startup parser hard-rejects agent/ models for --fallback (they are
+    // subprocess clients outside this switching surface) — the runtime command
+    // enforces the same guard so both entry points agree.
+    if normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX) {
+        eprintln!(
+            "[model] agent/ models cannot be switched to at runtime — restart with \
+             --model {normalized}"
+        );
+        return;
+    }
+    let from = runtime
+        .api_client_mut()
+        .active_model()
+        .map(str::to_string)
+        .unwrap_or_else(|| model_for_pricing.clone());
+    if from == normalized {
+        eprintln!("[model] {normalized} is already active");
+        return;
+    }
+    let in_chain = runtime.api_client_mut().find_model(&normalized).is_some();
+    let mut build = |model: &str| {
+        chela_tools::fallback_client::build_bare_client(
+            model,
+            config,
+            allowed,
+            use_subscription_auth,
+        )
+    };
+    match apply_model_switch(
+        runtime.api_client_mut().as_mut(),
+        &from,
+        &normalized,
+        &mut build,
+    ) {
+        Ok(to) => {
+            *model_for_pricing = to.clone();
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).set_model_name(&to);
+            }
+            emitter.emit_lossy(&Event::ModelSwitch {
+                from: from.clone(),
+                to: to.clone(),
+            });
+            eprintln!("═══ MODEL: {from} → {to} ═══");
+            if !in_chain {
+                eprintln!(
+                    "[model] {to} was added from its name alone — spelling and auth are \
+                     verified on the first turn, not now"
+                );
+            }
+        }
+        Err(message) => {
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_error("model", &message, true);
+            } else {
+                eprintln!("[model] {message}");
+            }
+        }
+    }
+}
+
+/// chela#518: find-or-build + switch — the outcome-producing core of
+/// `/model <name>`, extracted so its failure contract is testable without a
+/// whole runtime: on `Err` the caller must leave pricing, renderer, and the
+/// event stream untouched, which holds because every side effect lives in the
+/// caller's `Ok` arm. `build` is injected (production wraps
+/// `build_bare_client`; tests inject failure) so this function owns no
+/// config/auth surface. Provider-correct grouping happens inside
+/// `FallbackApiClient::add_model_runtime`, matching startup `--fallback`
+/// semantics.
+type ClientBuilder<'a> =
+    &'a mut dyn FnMut(&str) -> Result<Box<dyn chela_kernel::ApiClient>, String>;
+
+fn apply_model_switch(
+    client: &mut dyn chela_kernel::ApiClient,
+    from: &str,
+    normalized: &str,
+    build: ClientBuilder<'_>,
+) -> Result<String, String> {
+    if let Some((gi, mi)) = client.find_model(normalized) {
+        return client.switch_model(gi, mi);
+    }
+    let new_client = build(normalized).map_err(|message| {
+        format!("cannot build client for {normalized}: {message} — staying on {from}")
+    })?;
+    client
+        .add_model_runtime(new_client, normalized.to_string())
+        .and_then(|()| match client.find_model(normalized) {
+            Some((gi, mi)) => client.switch_model(gi, mi),
+            None => Err(format!("{normalized} not found after adding it")),
+        })
 }
 
 /// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
@@ -3973,6 +4269,11 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
         (ExitCode::PolicyBlock, "policy_capability_denied")
     } else if error.is_auth_failure() {
         (ExitCode::ProviderAuth, "provider_auth")
+    } else if error.is_all_exhausted() {
+        // chela#518: distinct code so one-shot drivers (the delegation pool)
+        // can tell "every model failed" from an ordinary turn failure — the
+        // interactive REPL offers /model recovery; a driver must re-launch.
+        (ExitCode::TaskFailed, "all_models_exhausted")
     } else {
         (ExitCode::TaskFailed, "turn_failed")
     }
@@ -4758,6 +5059,17 @@ truncated-stream gap"
             std::env::set_var(key, value);
             Self { key, previous }
         }
+
+        /// chela#518 (pre-existing fix): clear a var for the test's duration.
+        /// `measure_credentials` also reads ANTHROPIC_API_KEY/ANTHROPIC_AUTH_TOKEN
+        /// straight from the environment, and a dev box that exports them (this
+        /// ops server runs Claude Code) makes the "nothing exists yet"
+        /// precondition false no matter how many HOMEs are redirected.
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
     }
 
     impl Drop for EnvVarGuard {
@@ -5248,6 +5560,10 @@ truncated-stream gap"
         // redirect the codex credential would leak into this test's
         // "nothing exists yet" precondition.
         let _home_env = EnvVarGuard::set("HOME", &claude_home);
+        // chela#518 (pre-existing fix): env-var credentials leak the same way —
+        // cleared, not redirected, because "empty" is the precondition.
+        let _anthropic_key = EnvVarGuard::unset("ANTHROPIC_API_KEY");
+        let _anthropic_token = EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN");
 
         let (_, has_credentials) = measure_credentials();
         assert_eq!(
@@ -5298,6 +5614,9 @@ truncated-stream gap"
         // machine has a real `~/.codex/auth.json` that must not leak into
         // the "neither store has a file yet" precondition.
         let _home_env = EnvVarGuard::set("HOME", &claude_home);
+        // chela#518 (pre-existing fix): env-var credentials leak the same way.
+        let _anthropic_key = EnvVarGuard::unset("ANTHROPIC_API_KEY");
+        let _anthropic_token = EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN");
 
         // Neither store has a file yet.
         let (paths, has_credentials) = measure_credentials();
@@ -5619,6 +5938,116 @@ truncated-stream gap"
             classify_line("/retry now"),
             LineAction::Send("/retry now".to_string())
         );
+    }
+
+    // chela#518
+    #[test]
+    fn classify_line_model() {
+        assert_eq!(classify_line("/model"), LineAction::Model(None));
+        assert_eq!(classify_line("/model\n"), LineAction::Model(None));
+        assert_eq!(
+            classify_line("/model claude-sonnet-5"),
+            LineAction::Model(Some("claude-sonnet-5".to_string()))
+        );
+        assert_eq!(
+            classify_line("/model --list\n"),
+            LineAction::Model(Some("--list".to_string()))
+        );
+        assert_eq!(
+            classify_line("/model  opus "),
+            LineAction::Model(Some("opus".to_string()))
+        );
+        // Partial match → Send (not Model).
+        assert_eq!(
+            classify_line("/modelfoo"),
+            LineAction::Send("/modelfoo".to_string())
+        );
+    }
+
+    // ── chela#518: /model switch failure contract (apply_model_switch) ──
+
+    /// Mock with injectable find/switch/add outcomes: the failure contract is
+    /// that `apply_model_switch` propagates Err and performs NO side effects —
+    /// pricing/renderer/event updates live in the caller's Ok arm only.
+    struct NoSwitchClient {
+        found: bool,
+        switches: usize,
+        adds: usize,
+    }
+
+    impl chela_kernel::ApiClient for NoSwitchClient {
+        fn stream(
+            &mut self,
+            _request: chela_kernel::ApiRequest,
+        ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+            Err(chela_kernel::RuntimeError::new("mock: no stream"))
+        }
+        fn find_model(&self, _name: &str) -> Option<(usize, usize)> {
+            if self.found {
+                Some((7, 7))
+            } else {
+                None
+            }
+        }
+        fn switch_model(&mut self, _group: usize, _model: usize) -> Result<String, String> {
+            self.switches += 1;
+            Err("switch refused".to_string())
+        }
+        fn add_model_runtime(
+            &mut self,
+            _client: Box<dyn chela_kernel::ApiClient>,
+            _model: String,
+        ) -> Result<(), String> {
+            self.adds += 1;
+            Err("add refused".to_string())
+        }
+    }
+
+    impl NoSwitchClient {
+        fn new(found: bool) -> Self {
+            Self {
+                found,
+                switches: 0,
+                adds: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn apply_model_switch_failure_propagates_and_side_effects_stay_in_caller() {
+        // In-chain model, switch refused: Err propagates verbatim, exactly one
+        // switch attempt, no add attempted.
+        let mut client = NoSwitchClient::new(true);
+        let mut build = |model: &str| Err(format!("build must not run: {model}"));
+        let err = super::apply_model_switch(&mut client, "opus", "glm-5.2", &mut build)
+            .expect_err("switch refusal must propagate");
+        assert_eq!(err, "switch refused");
+        assert_eq!(client.switches, 1);
+        assert_eq!(client.adds, 0);
+
+        // Not in chain, build fails: Err names the model AND the model stayed.
+        let mut client = NoSwitchClient::new(false);
+        let mut build = |_model: &str| Err("no credentials".to_string());
+        let err = super::apply_model_switch(&mut client, "opus", "claude-sonnet-5", &mut build)
+            .expect_err("build failure must propagate");
+        assert!(
+            err.contains("cannot build client for claude-sonnet-5"),
+            "{err}"
+        );
+        assert!(err.contains("staying on opus"), "{err}");
+        assert_eq!(client.switches, 0);
+
+        // Not in chain, build succeeds, add refused: Err propagates, the built
+        // client is handed over (and dropped by the mock) without a switch.
+        let mut client = NoSwitchClient::new(false);
+        let mut build = |_model: &str| {
+            Ok(Box::new(NoSwitchClient::new(false)) as Box<dyn chela_kernel::ApiClient>)
+        };
+        let err = super::apply_model_switch(&mut client, "opus", "glm-5.3", &mut build)
+            .expect_err("add refusal must propagate");
+        assert_eq!(err, "add refused");
+        assert_eq!(client.adds, 1);
+        assert_eq!(client.switches, 0);
     }
 
     #[test]
