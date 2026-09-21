@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "chela"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "chela-context"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "libc",
  "rusqlite",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "chela-hooks"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "chela-policy",
  "regex",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "chela-kernel"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "chela-orchestrate"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "chela-context",
  "chela-transport",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "chela-policy"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "libc",
  "serde",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "chela-providers"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "base64",
  "chela-context",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "chela-rpc"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "libc",
  "serde",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "chela-store"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "chela-tools"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "chela-context",
  "chela-kernel",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "chela-transport"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "libc",
  "serde",
@@ -515,9 +515,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.9"
+version = "0.27.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ca68d021ef39cf6463ab54c1d0f5daf03377b70561305bb89a8f83aab66e0f"
+checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
 dependencies = [
  "http",
  "hyper",
