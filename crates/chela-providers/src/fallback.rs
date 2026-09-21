@@ -272,6 +272,21 @@ impl FallbackApiClient {
         self.groups[group_idx].models[model_idx]
             .client
             .set_budget_spent(self.current_budget_spent);
+        // chela#511: proactive credential refresh for non-active candidates.
+        // When the primary is GLM, fallback Anthropic tokens may have expired
+        // since startup. reload_credentials() is a no-op when fresh (~0ms).
+        if group_idx != self.active_group || model_idx != self.active_model {
+            if let Err(error) = self.groups[group_idx].models[model_idx]
+                .client
+                .reload_credentials()
+            {
+                let name = &self.groups[group_idx].models[model_idx].model_name;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: pre-fallback credential refresh failed for {name}: {error}"
+                );
+            }
+        }
         let mut last_error = None;
         for attempt in 0..self.max_attempts {
             let outcome = self.groups[group_idx].models[model_idx]

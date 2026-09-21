@@ -2752,6 +2752,10 @@ pub fn assistant_events_from_stream(
                 saw_stop = true;
                 events.push(AssistantEvent::MessageStop);
             }
+            ApiStreamEvent::Error(_) => {
+                // parse_frame converts Error events to ApiError before they reach here;
+                // this arm exists only for exhaustiveness (chela#511).
+            }
         }
     }
 

@@ -307,6 +307,19 @@ pub enum StreamEvent {
     ContentBlockDelta(ContentBlockDeltaEvent),
     ContentBlockStop(ContentBlockStopEvent),
     MessageStop(MessageStopEvent),
+    Error(StreamErrorEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamErrorEvent {
+    pub error: StreamErrorDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamErrorDetail {
+    #[serde(rename = "type")]
+    pub error_type: String,
+    pub message: String,
 }
 
 #[cfg(test)]
@@ -505,5 +518,33 @@ mod tests {
             panic!("expected ToolUse");
         };
         assert!(input["command"].as_str().unwrap().contains("secret_value"));
+    }
+
+    #[test]
+    fn error_event_deserializes_instead_of_crashing_the_turn() {
+        let event: StreamEvent = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        )
+        .expect("error event parses");
+        assert!(matches!(
+            event,
+            StreamEvent::Error(StreamErrorEvent {
+                error: StreamErrorDetail { ref error_type, ref message }
+            }) if error_type == "overloaded_error" && message == "Overloaded"
+        ));
+    }
+
+    #[test]
+    fn error_event_with_rate_limit() {
+        let event: StreamEvent = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+        )
+        .expect("rate limit error event parses");
+        if let StreamEvent::Error(e) = event {
+            assert_eq!(e.error.error_type, "rate_limit_error");
+            assert_eq!(e.error.message, "Rate limited");
+        } else {
+            panic!("expected Error variant");
+        }
     }
 }

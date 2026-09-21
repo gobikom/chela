@@ -876,6 +876,12 @@ impl MessageStream {
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
         loop {
             if let Some(event) = self.pending.pop_front() {
+                if let StreamEvent::Error(ref err) = event {
+                    return Err(ApiError::StreamError {
+                        error_type: err.error.error_type.clone(),
+                        message: err.error.message.clone(),
+                    });
+                }
                 return Ok(Some(event));
             }
 

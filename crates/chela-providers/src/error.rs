@@ -96,6 +96,10 @@ pub enum ApiError {
         /// Provider label for the retry wrapper message (chela#486).
         provider: Option<String>,
     },
+    StreamError {
+        error_type: String,
+        message: String,
+    },
     InvalidSseFrame(&'static str),
     BackoffOverflow {
         attempt: u32,
@@ -155,7 +159,7 @@ impl ApiError {
             }
             Self::Api { retryable, .. } => *retryable,
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
-            Self::InvalidSseFrame(_) => true,
+            Self::InvalidSseFrame(_) | Self::StreamError { .. } => true,
             Self::MissingApiKey
             | Self::MissingProviderKey { .. }
             | Self::MissingCodexAuth
@@ -231,6 +235,12 @@ impl Display for ApiError {
             } => {
                 let label = provider.as_deref().unwrap_or("api");
                 write!(f, "{label} failed after {attempts} attempts: {last_error}")
+            }
+            Self::StreamError {
+                error_type,
+                message,
+            } => {
+                write!(f, "stream error ({error_type}): {message}")
             }
             Self::InvalidSseFrame(message) => write!(f, "invalid sse frame: {message}"),
             Self::BackoffOverflow {

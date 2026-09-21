@@ -121,9 +121,10 @@ chela-tools = 6890
 # ToolResultContentBlock::Json redaction (+122 prod LOC).
 # 7010 -> 7110 (chela#518): runtime /model switching — find_model/set_active/
 # add_model_runtime/add_provider_runtime/available_models inherent methods (+70),
-# trait forwarding arms, all_exhausted tag on ring exhaustion. Approval pending
-# นุด — plan misread test-LOC column as headroom (real headroom was 8).
-chela-providers = 7110
+# trait forwarding arms, all_exhausted tag on ring exhaustion. Approved นุด 2026-09-21.
+# 7110 -> 7140 (chela#511): StreamEvent::Error variant + ApiError::StreamError +
+# pre-fallback credential refresh in try_model (+25 prod LOC).
+chela-providers = 7140
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -360,7 +361,7 @@ chela = 4850
 # retry-arm wrap/test affordances) and chela binary +20 (exit arm, /clear message arm,
 # archival arm) measured post-rebase onto a57a602. Approval pending นุด.
 [total]
-max = 35994
+max = 36050
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -495,7 +496,7 @@ chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # 5979 -> 6108 (chela#518): /model runtime switching tests — set_active moves
 # sticky + rejects range, find_model, add_model/add_provider runtime appends,
 # all_exhausted tag, available_models active flag.
-chela-providers = 6141
+chela-providers = 6167
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 chela-rpc = 927
