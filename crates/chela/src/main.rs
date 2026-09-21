@@ -2073,6 +2073,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                         name.clone(),
                         chela_rpc::McpServerConfig {
                             command: entry.command.clone(),
+                            url: entry.url.clone(),
                             args: entry.args.clone(),
                             env: entry.env.clone(),
                             cwd: entry.cwd.clone(),
@@ -2571,6 +2572,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                         name.clone(),
                         chela_rpc::McpServerConfig {
                             command: entry.command.clone(),
+                            url: entry.url.clone(),
                             args: entry.args.clone(),
                             env: entry.env.clone(),
                             cwd: entry.cwd.clone(),

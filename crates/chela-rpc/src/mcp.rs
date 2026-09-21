@@ -1,4 +1,4 @@
-//! MCP client — stdio transport for a single MCP server.
+//! MCP client — stdio and Streamable HTTP transports for a single MCP server.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -62,24 +62,48 @@ pub struct McpToolDef {
     pub input_schema: Value,
 }
 
-/// Configuration for spawning an MCP server.
+/// Configuration for connecting to an MCP server.
+///
+/// Exactly one of `command` (stdio transport) or `url` (Streamable HTTP
+/// transport, chela#516) must be set; the kernel config layer enforces the XOR.
 #[derive(Debug, Clone)]
 pub struct McpServerConfig {
-    pub command: String,
+    pub command: Option<String>,
+    pub url: Option<String>,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_secs: Option<u64>,
 }
 
-/// Client for a single stdio MCP server.
-pub struct McpClient {
-    name: String,
+/// Stdio transport state: the spawned child and its piped streams.
+struct StdioIo {
     child: Child,
     stdin: tokio::io::BufWriter<tokio::process::ChildStdin>,
     stdout: BufReader<tokio::process::ChildStdout>,
     #[allow(dead_code)]
     stderr_task: JoinHandle<()>,
+}
+
+/// Streamable HTTP transport state (chela#516).
+struct HttpIo {
+    url: String,
+    client: reqwest::Client,
+    /// Session id from the initialize response, echoed as `Mcp-Session-Id`.
+    session_id: Option<String>,
+}
+
+/// Transport for a single MCP server connection. Boxed: `StdioIo` carries
+/// large piped-stream handles that would inflate every `Http` variant too.
+enum Transport {
+    Stdio(Box<StdioIo>),
+    Http(HttpIo),
+}
+
+/// Client for a single MCP server over either transport.
+pub struct McpClient {
+    name: String,
+    transport: Transport,
     tools: Vec<McpToolDef>,
     request_id: u64,
     timeout: Duration,
@@ -87,9 +111,45 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    /// Spawn an MCP server, run the initialize handshake, and discover tools.
+    /// Connect to an MCP server (spawning stdio or opening Streamable HTTP),
+    /// run the initialize handshake, and discover tools.
     pub async fn connect(name: &str, config: &McpServerConfig) -> Result<Self, McpError> {
-        let mut cmd = Command::new(&config.command);
+        let transport = match (&config.url, &config.command) {
+            (Some(url), None) => Transport::Http(HttpIo::new(url.clone())?),
+            (None, Some(command)) => {
+                Transport::Stdio(Box::new(StdioIo::spawn(name, config, command).await?))
+            }
+            _ => {
+                return Err(McpError::Protocol(
+                    "exactly one of url or command must be set".into(),
+                ));
+            }
+        };
+        let timeout = config
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_TIMEOUT);
+
+        let mut client = Self {
+            name: name.to_string(),
+            transport,
+            tools: Vec::new(),
+            request_id: 0,
+            timeout,
+            broken: false,
+        };
+
+        client.handshake().await?;
+        client.tools = client.discover_tools().await?;
+
+        Ok(client)
+    }
+}
+
+impl StdioIo {
+    /// Spawn the child process and take its piped streams.
+    async fn spawn(name: &str, config: &McpServerConfig, command: &str) -> Result<Self, McpError> {
+        let mut cmd = Command::new(command);
         cmd.args(&config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -108,7 +168,7 @@ impl McpClient {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| McpError::Spawn(format!("failed to start '{}': {e}", config.command)))?;
+            .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))?;
 
         let child_stdin = child
             .stdin
@@ -148,29 +208,16 @@ impl McpClient {
             }
         });
 
-        let timeout = config
-            .timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_TIMEOUT);
-
-        let mut client = Self {
-            name: name.to_string(),
+        Ok(Self {
             child,
             stdin: tokio::io::BufWriter::new(child_stdin),
             stdout: BufReader::new(child_stdout),
             stderr_task,
-            tools: Vec::new(),
-            request_id: 0,
-            timeout,
-            broken: false,
-        };
-
-        client.handshake().await?;
-        client.tools = client.discover_tools().await?;
-
-        Ok(client)
+        })
     }
+}
 
+impl McpClient {
     /// Full MCP initialize handshake.
     async fn handshake(&mut self) -> Result<(), McpError> {
         let init_params = json!({
@@ -320,17 +367,27 @@ impl McpClient {
         let id = self.request_id;
         let req = jsonrpc::Request::new(id, method, params);
 
-        let mut line = serde_json::to_string(&req)
-            .map_err(|e| McpError::Protocol(format!("serialize error: {e}")))?;
-        line.push('\n');
+        let outcome = match &mut self.transport {
+            Transport::Stdio(io) => {
+                let mut line = serde_json::to_string(&req)
+                    .map_err(|e| McpError::Protocol(format!("serialize error: {e}")))?;
+                line.push('\n');
+                let name = self.name.clone();
+                tokio::time::timeout(self.timeout, async move {
+                    io.stdin.write_all(line.as_bytes()).await?;
+                    io.stdin.flush().await?;
+                    read_stdio_response(&name, &mut io.stdout, id).await
+                })
+                .await
+            }
+            Transport::Http(io) => {
+                let name = self.name.clone();
+                let timeout = self.timeout;
+                tokio::time::timeout(timeout, io.send_request(&name, &req)).await
+            }
+        };
 
-        match tokio::time::timeout(self.timeout, async {
-            self.stdin.write_all(line.as_bytes()).await?;
-            self.stdin.flush().await?;
-            self.read_response(id).await
-        })
-        .await
-        {
+        match outcome {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(e)) => {
                 self.broken = true;
@@ -350,17 +407,27 @@ impl McpClient {
         params: Option<Value>,
     ) -> Result<(), McpError> {
         let notif = jsonrpc::Notification::new(method, params);
-        let mut line = serde_json::to_string(&notif)
-            .map_err(|e| McpError::Protocol(format!("serialize error: {e}")))?;
-        line.push('\n');
 
-        match tokio::time::timeout(self.timeout, async {
-            self.stdin.write_all(line.as_bytes()).await?;
-            self.stdin.flush().await?;
-            Ok::<(), McpError>(())
-        })
-        .await
-        {
+        let outcome = match &mut self.transport {
+            Transport::Stdio(io) => {
+                let mut line = serde_json::to_string(&notif)
+                    .map_err(|e| McpError::Protocol(format!("serialize error: {e}")))?;
+                line.push('\n');
+                tokio::time::timeout(self.timeout, async {
+                    io.stdin.write_all(line.as_bytes()).await?;
+                    io.stdin.flush().await?;
+                    Ok::<(), McpError>(())
+                })
+                .await
+            }
+            Transport::Http(io) => {
+                let name = self.name.clone();
+                let timeout = self.timeout;
+                tokio::time::timeout(timeout, io.send_notification(&name, &notif)).await
+            }
+        };
+
+        match outcome {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 self.broken = true;
@@ -373,58 +440,6 @@ impl McpClient {
         }
     }
 
-    /// Read lines from stdout until we find a response matching `expected_id`.
-    /// Server notifications are logged and skipped.
-    ///
-    /// Note: `read_line` allocates fully before the MAX_LINE_BYTES check.
-    /// The outer `tokio::time::timeout` in `send_request` bounds the damage
-    /// window. A truly bounded reader (fill_buf/consume loop) is deferred.
-    async fn read_response(&mut self, expected_id: u64) -> Result<jsonrpc::Response, McpError> {
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf).await?;
-            if n == 0 {
-                return Err(McpError::Protocol(
-                    "server closed stdout before responding".into(),
-                ));
-            }
-            if buf.len() > MAX_LINE_BYTES {
-                return Err(McpError::Protocol(format!(
-                    "server sent line exceeding {} bytes",
-                    MAX_LINE_BYTES
-                )));
-            }
-
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let resp: jsonrpc::Response = match serde_json::from_str(trimmed) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[mcp:{}:parse-error] {e}: {trimmed}", self.name);
-                    continue;
-                }
-            };
-
-            if resp.is_notification() {
-                eprintln!("[mcp:{}:notification] {trimmed}", self.name);
-                continue;
-            }
-
-            if resp.id == Some(expected_id) {
-                return Ok(resp);
-            }
-
-            eprintln!(
-                "[mcp:{}:stale-response] expected id {expected_id}, got {:?}",
-                self.name, resp.id
-            );
-        }
-    }
-
     /// Send shutdown notification. Called before drop.
     pub async fn shutdown(&mut self) {
         if let Err(e) = self.send_notification("shutdown", None).await {
@@ -433,15 +448,263 @@ impl McpClient {
     }
 }
 
+/// Read lines from a stdio server until we find a response matching `expected_id`.
+/// Server notifications are logged and skipped.
+///
+/// Note: `read_line` allocates fully before the MAX_LINE_BYTES check.
+/// The outer `tokio::time::timeout` in `send_request` bounds the damage
+/// window. A truly bounded reader (fill_buf/consume loop) is deferred.
+async fn read_stdio_response(
+    server_name: &str,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    expected_id: u64,
+) -> Result<jsonrpc::Response, McpError> {
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let n = stdout.read_line(&mut buf).await?;
+        if n == 0 {
+            return Err(McpError::Protocol(
+                "server closed stdout before responding".into(),
+            ));
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            return Err(McpError::Protocol(format!(
+                "server sent line exceeding {} bytes",
+                MAX_LINE_BYTES
+            )));
+        }
+
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let resp: jsonrpc::Response = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[mcp:{server_name}:parse-error] {e}: {trimmed}");
+                continue;
+            }
+        };
+
+        if resp.is_notification() {
+            eprintln!("[mcp:{server_name}:notification] {trimmed}");
+            continue;
+        }
+
+        if resp.id == Some(expected_id) {
+            return Ok(resp);
+        }
+
+        eprintln!(
+            "[mcp:{server_name}:stale-response] expected id {expected_id}, got {:?}",
+            resp.id
+        );
+    }
+}
+
+impl HttpIo {
+    fn new(url: String) -> Result<Self, McpError> {
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(|e| McpError::Spawn(format!("failed to build HTTP client: {e}")))?;
+        Ok(Self {
+            url,
+            client,
+            session_id: None,
+        })
+    }
+
+    /// POST a JSON-RPC request; parse a plain JSON body or an SSE stream and
+    /// return the first response whose id matches. The session header is
+    /// captured from the initialize response and echoed thereafter.
+    async fn send_request(
+        &mut self,
+        server_name: &str,
+        req: &jsonrpc::Request,
+    ) -> Result<jsonrpc::Response, McpError> {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .json(req);
+        if let Some(sid) = &self.session_id {
+            request = request.header("Mcp-Session-Id", sid);
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|e| McpError::Protocol(format!("POST {} failed: {e}", self.url)))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(http_status_error(status, &self.url));
+        }
+
+        if req.method == "initialize" {
+            if let Some(sid) = response
+                .headers()
+                .get("Mcp-Session-Id")
+                .and_then(|v| v.to_str().ok())
+            {
+                self.session_id = Some(sid.to_string());
+            }
+        }
+
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.contains("text/event-stream") {
+            read_sse_response(server_name, response, req.id).await
+        } else {
+            let body = response
+                .text()
+                .await
+                .map_err(|e| McpError::Protocol(format!("read body from {}: {e}", self.url)))?;
+            let resp: jsonrpc::Response = serde_json::from_str(body.trim())
+                .map_err(|e| McpError::Protocol(format!("invalid JSON response: {e}")))?;
+            if resp.id == Some(req.id) {
+                Ok(resp)
+            } else {
+                Err(McpError::Protocol(format!(
+                    "response id {:?} does not match request id {}",
+                    resp.id, req.id
+                )))
+            }
+        }
+    }
+
+    /// POST a JSON-RPC notification; the response body (if any) is ignored.
+    async fn send_notification(
+        &mut self,
+        _server_name: &str,
+        notif: &jsonrpc::Notification,
+    ) -> Result<(), McpError> {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .json(notif);
+        if let Some(sid) = &self.session_id {
+            request = request.header("Mcp-Session-Id", sid);
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|e| McpError::Protocol(format!("POST {} failed: {e}", self.url)))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(http_status_error(status, &self.url));
+        }
+        Ok(())
+    }
+}
+
+/// Map a non-2xx status to a readable protocol error. Per the MCP spec, 404 on
+/// POST can mean the session expired — surface that hint, never auto-retry
+/// (matches the no-hidden-retry philosophy from chela#512).
+fn http_status_error(status: reqwest::StatusCode, url: &str) -> McpError {
+    let hint = if status.as_u16() == 404 {
+        " (session may have expired — reconnect by restarting chela)"
+    } else {
+        ""
+    };
+    McpError::Protocol(format!("HTTP {status} from {url}{hint}"))
+}
+
+/// Read an SSE (`text/event-stream`) response body, returning the first
+/// JSON-RPC response whose id matches `expected_id`. Notification frames and
+/// keepalive comments are skipped, mirroring the stdio id-matching loop.
+async fn read_sse_response(
+    server_name: &str,
+    response: reqwest::Response,
+    expected_id: u64,
+) -> Result<jsonrpc::Response, McpError> {
+    use futures_util::StreamExt;
+
+    let mut stream = response.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut data = String::new();
+    loop {
+        let chunk = stream
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| McpError::Protocol(format!("SSE read error: {e}")))?;
+        match chunk {
+            None => {
+                return Err(McpError::Protocol(
+                    "SSE stream ended before a matching response".into(),
+                ));
+            }
+            Some(bytes) => {
+                buf.extend_from_slice(&bytes);
+                if buf.len() > MAX_LINE_BYTES {
+                    return Err(McpError::Protocol(format!(
+                        "SSE frame exceeded {MAX_LINE_BYTES} bytes without a newline"
+                    )));
+                }
+                // Process every complete line in the buffer.
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line);
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if let Some(payload) = line.strip_prefix("data:") {
+                        data.push_str(payload.trim_start());
+                        if data.len() > MAX_LINE_BYTES {
+                            return Err(McpError::Protocol(format!(
+                                "SSE accumulated data exceeded {MAX_LINE_BYTES} bytes"
+                            )));
+                        }
+                    } else if line.is_empty() {
+                        // End of event: try to parse accumulated data.
+                        if !data.is_empty() {
+                            match serde_json::from_str::<jsonrpc::Response>(&data) {
+                                Ok(resp) if resp.id == Some(expected_id) => return Ok(resp),
+                                Ok(resp) if resp.is_notification() => {
+                                    eprintln!("[mcp:{server_name}:notification] {data}");
+                                }
+                                Ok(resp) => {
+                                    eprintln!(
+                                        "[mcp:{server_name}:stale-response] expected id {expected_id}, got {:?}",
+                                        resp.id
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("[mcp:{server_name}:parse-error] {e}: {data}");
+                                }
+                            }
+                            data.clear();
+                        }
+                    }
+                    // Comment lines (`: keepalive`) and other fields are ignored.
+                }
+            }
+        }
+    }
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            if let Some(pid) = self.child.id() {
-                let pid = pid as i32;
-                if pid > 0 {
-                    unsafe {
-                        libc::killpg(pid, libc::SIGTERM);
+            if let Transport::Stdio(io) = &mut self.transport {
+                if let Some(pid) = io.child.id() {
+                    let pid = pid as i32;
+                    if pid > 0 {
+                        unsafe {
+                            libc::killpg(pid, libc::SIGTERM);
+                        }
                     }
                 }
             }
@@ -484,7 +747,8 @@ def respond(obj):
 
     fn mock_config(script_path: &std::path::Path, timeout_secs: Option<u64>) -> McpServerConfig {
         McpServerConfig {
-            command: "python3".to_string(),
+            command: Some("python3".to_string()),
+            url: None,
             args: vec![script_path.to_string_lossy().to_string()],
             env: HashMap::new(),
             cwd: None,
@@ -773,7 +1037,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn spawn_failure_returns_error() {
         let config = McpServerConfig {
-            command: "/nonexistent/binary".to_string(),
+            command: Some("/nonexistent/binary".to_string()),
+            url: None,
             args: vec![],
             env: HashMap::new(),
             cwd: None,
@@ -781,5 +1046,338 @@ for line in sys.stdin:
         };
         let result = McpClient::connect("bad", &config).await;
         assert!(matches!(result, Err(McpError::Spawn(_))));
+    }
+
+    // ---------------------------------------------------------------- chela#516
+    // Streamable HTTP transport tests against an in-test TCP mock server.
+
+    use tokio::io::AsyncReadExt;
+
+    /// What the mock server should reply to the first POST (initialize) and
+    /// every later POST, plus which header checks to assert on the way out.
+    struct HttpMock {
+        /// SSE frames to send for `initialize` (None => plain JSON body).
+        init_sse: bool,
+        /// SSE frames to send for post-initialize requests (None => plain JSON body).
+        later_sse: bool,
+        /// Interleave a notification frame before the matching response.
+        interleave_notification: bool,
+        /// Status line to return for post-initialize requests.
+        later_status: String,
+        /// `Mcp-Session-Id` header value to set on initialize (None => omit).
+        session_id: Option<&'static str>,
+    }
+
+    impl Default for HttpMock {
+        fn default() -> Self {
+            Self {
+                init_sse: true,
+                later_sse: false,
+                interleave_notification: false,
+                later_status: "200 OK".into(),
+                session_id: Some("sess-123"),
+            }
+        }
+    }
+
+    /// Minimal HTTP/1.1 server loop: answers `n_requests` POSTs, then stops.
+    /// Captures request headers into `seen_session_header` when the client
+    /// echoes one.
+    async fn serve_http_mock(
+        listener: tokio::net::TcpListener,
+        mock: HttpMock,
+        seen_session_header: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        n_requests: usize,
+    ) {
+        let mut served = 0;
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            while served < n_requests {
+                let mut buf = vec![0u8; 65536];
+                let mut raw = Vec::new();
+                // Read until end of headers + content-length body.
+                let (headers_end, content_length) = loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                        let cl = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + cl {
+                            break (pos, cl);
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..headers_end]).to_string();
+                let body = String::from_utf8_lossy(
+                    &raw[headers_end + 4..headers_end + 4 + content_length],
+                )
+                .to_string();
+                let session_hdr = head.lines().find_map(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    if lower.starts_with("mcp-session-id:") {
+                        Some(l["Mcp-Session-Id:".len()..].trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                seen_session_header.lock().unwrap().push(session_hdr);
+
+                let body_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let method = body_json["method"].as_str().unwrap_or("").to_string();
+                let rid = body_json["id"].clone();
+
+                let is_init = method == "initialize";
+                let use_sse = if is_init {
+                    mock.init_sse
+                } else {
+                    mock.later_sse
+                };
+                let status = if is_init {
+                    "200 OK".to_string()
+                } else {
+                    mock.later_status.clone()
+                };
+
+                let mut response = format!("HTTP/1.1 {status}\r\n");
+                if is_init {
+                    if let Some(sid) = mock.session_id {
+                        response.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+                    }
+                }
+                if status.starts_with("200") {
+                    if method == "notifications/initialized" || method == "shutdown" {
+                        response.push_str(
+                            "Content-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        served += 1;
+                        continue;
+                    }
+                    let payload = if is_init {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "serverInfo": {"name": "http-mock", "version": "0.1"}
+                            }
+                        })
+                    } else if method == "tools/list" {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"tools": [
+                                {"name": "search", "description": "Search things",
+                                 "inputSchema": {"type": "object"}}
+                            ]}
+                        })
+                    } else if method == "tools/call" {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"content": [{"type": "text", "text": "hello over http"}], "isError": false}
+                        })
+                    } else {
+                        serde_json::json!({"jsonrpc": "2.0", "id": rid, "result": {}})
+                    };
+
+                    if use_sse {
+                        // No Content-Length: the body is delimited by connection
+                        // close, so advertise it and close after the frames.
+                        response.push_str(
+                            "Content-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        if mock.interleave_notification && !is_init {
+                            let notif = serde_json::json!({
+                                "jsonrpc": "2.0", "method": "notifications/message",
+                                "params": {"level": "info"}
+                            });
+                            let frame = format!("event: message\ndata: {notif}\n\n");
+                            socket.write_all(frame.as_bytes()).await.unwrap();
+                        }
+                        let frame = format!("data: {payload}\n\n");
+                        socket.write_all(frame.as_bytes()).await.unwrap();
+                        served += 1;
+                        break;
+                    } else {
+                        let body = payload.to_string();
+                        response.push_str(&format!(
+                            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        ));
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                } else {
+                    response
+                        .push_str("Content-Type: application/json\r\nContent-Length: 0\r\n\r\n");
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+                served += 1;
+            }
+            let _ = socket.shutdown().await;
+            if served >= n_requests {
+                break;
+            }
+        }
+    }
+
+    fn http_config(url: String) -> McpServerConfig {
+        McpServerConfig {
+            command: None,
+            url: Some(url),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+            timeout_secs: Some(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_transport_connect_tools_and_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        // initialize + initialized notification + tools/list + tools/call = 4 requests
+        tokio::spawn(serve_http_mock(
+            listener,
+            HttpMock::default(),
+            seen_clone,
+            4,
+        ));
+
+        let config = http_config(format!("http://{addr}/mcp"));
+        let mut client = McpClient::connect("http-mock", &config)
+            .await
+            .expect("HTTP connect should succeed");
+
+        assert_eq!(client.tools().len(), 1);
+        assert_eq!(client.tools()[0].name, "search");
+
+        let text = client
+            .call_tool("search", "{\"q\": \"x\"}")
+            .await
+            .expect("tools/call should succeed");
+        assert_eq!(text, "hello over http");
+
+        // Session id captured from initialize and echoed on later requests.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "mock should have served 4 requests");
+        assert_eq!(seen[0].as_deref(), None, "initialize carries no session id");
+        assert_eq!(
+            seen[2].as_deref(),
+            Some("sess-123"),
+            "tools/list must echo the captured session id"
+        );
+        assert_eq!(
+            seen[3].as_deref(),
+            Some("sess-123"),
+            "tools/call must echo the captured session id"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_sse_frames_and_interleaved_notification() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        // Everything SSE, with a notification frame interleaved before the response.
+        let mock = HttpMock {
+            init_sse: true,
+            later_sse: true,
+            interleave_notification: true,
+            ..HttpMock::default()
+        };
+        tokio::spawn(serve_http_mock(listener, mock, seen_clone, 4));
+
+        let config = http_config(format!("http://{addr}/mcp"));
+        let mut client = McpClient::connect("http-mock-sse", &config)
+            .await
+            .expect("SSE connect should succeed");
+
+        assert_eq!(client.tools().len(), 1);
+        let text = client
+            .call_tool("search", "{}")
+            .await
+            .expect("tools/call over SSE should succeed, skipping the notification frame");
+        assert_eq!(text, "hello over http");
+    }
+
+    #[tokio::test]
+    async fn http_transport_5xx_is_readable_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        // initialize succeeds; tools/list returns 500.
+        let mock = HttpMock {
+            later_status: "500 Internal Server Error".into(),
+            ..HttpMock::default()
+        };
+        // 2 requests: initialize ok, then tools/list fails -> connect errors.
+        tokio::spawn(serve_http_mock(listener, mock, seen_clone, 2));
+
+        let config = http_config(format!("http://{addr}/mcp"));
+        let err = match McpClient::connect("http-mock-500", &config).await {
+            Err(e) => e,
+            Ok(_) => panic!("500 on tools/list must fail connect"),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 500"), "status in error: {msg}");
+        assert!(
+            msg.contains(&format!("http://{addr}/mcp")),
+            "url in error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_404_mentions_session_expiry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let mock = HttpMock {
+            later_status: "404 Not Found".into(),
+            ..HttpMock::default()
+        };
+        tokio::spawn(serve_http_mock(listener, mock, seen_clone, 2));
+
+        let config = http_config(format!("http://{addr}/mcp"));
+        let err = match McpClient::connect("http-mock-404", &config).await {
+            Err(e) => e,
+            Ok(_) => panic!("404 on tools/list must fail connect"),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 404"), "status in error: {msg}");
+        assert!(
+            msg.contains("expired"),
+            "session-expiry hint in error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_connection_refused_is_error() {
+        // Bind then immediately drop the listener so the port refuses connections.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let config = http_config(format!("http://{addr}/mcp"));
+        let err = match McpClient::connect("http-mock-refused", &config).await {
+            Err(e) => e,
+            Ok(_) => panic!("connection refused must fail connect"),
+        };
+        assert!(!err.to_string().is_empty());
     }
 }

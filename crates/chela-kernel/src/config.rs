@@ -164,7 +164,11 @@ pub struct ChelaConfig {
 /// Lives here (not in chela-rpc) to avoid a kernel→rpc dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerEntry {
-    pub command: String,
+    /// Stdio transport: command to spawn. `None` when `url` is set (chela#516).
+    pub command: Option<String>,
+    /// Streamable HTTP transport: server endpoint URL (chela#516).
+    /// Exactly one of `url` / `command` must be set.
+    pub url: Option<String>,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
@@ -729,11 +733,30 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
         let command = entry_obj
             .get("command")
             .and_then(Value::as_str)
-            .ok_or_else(|| ConfigError::Field {
-                key: "mcp_servers",
-                message: format!("server '{name}' missing 'command' string"),
-            })?
-            .to_string();
+            .map(ToOwned::to_owned);
+        let url = entry_obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        match (&command, &url) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::Field {
+                    key: "mcp_servers",
+                    message: format!(
+                        "server '{name}' sets both 'command' and 'url' — exactly one must be set"
+                    ),
+                });
+            }
+            (None, None) => {
+                return Err(ConfigError::Field {
+                    key: "mcp_servers",
+                    message: format!(
+                        "server '{name}' missing 'command' or 'url' string — exactly one must be set"
+                    ),
+                });
+            }
+            _ => {}
+        }
         let args = entry_obj
             .get("args")
             .and_then(Value::as_array)
@@ -768,6 +791,7 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
             name.clone(),
             McpServerEntry {
                 command,
+                url,
                 args,
                 env,
                 cwd,
@@ -1664,7 +1688,8 @@ mod tests {
         assert_eq!(config.mcp_servers().len(), 2);
 
         let oracle = &config.mcp_servers()["oracle-v3"];
-        assert_eq!(oracle.command, "npx");
+        assert_eq!(oracle.command.as_deref(), Some("npx"));
+        assert!(oracle.url.is_none());
         assert_eq!(
             oracle.args,
             vec!["-y", "mcp-remote", "https://example.test/oracle"]
@@ -1674,7 +1699,8 @@ mod tests {
         assert_eq!(oracle.timeout_secs, Some(60));
 
         let ck = &config.mcp_servers()["ck"];
-        assert_eq!(ck.command, "ck");
+        assert_eq!(ck.command.as_deref(), Some("ck"));
+        assert!(ck.url.is_none());
         assert_eq!(ck.args, vec!["stdio"]);
         assert!(ck.env.is_empty());
         assert!(ck.cwd.is_none());
@@ -1715,6 +1741,65 @@ mod tests {
             )
             .expect_err("missing command must be rejected");
         assert!(error.to_string().contains("command"));
+    }
+
+    #[test]
+    fn mcp_servers_url_only_entry_parses() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "mcp_servers": {
+                        "soul-mcp": {"url": "https://example.test/mcp", "timeout_secs": 15}
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("url-only entry should apply");
+        let soul = &config.mcp_servers()["soul-mcp"];
+        assert_eq!(soul.url.as_deref(), Some("https://example.test/mcp"));
+        assert!(soul.command.is_none());
+        assert!(soul.args.is_empty());
+        assert!(soul.cwd.is_none());
+        assert_eq!(soul.timeout_secs, Some(15));
+    }
+
+    #[test]
+    fn mcp_servers_rejects_both_command_and_url() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({
+                    "mcp_servers": {
+                        "bad": {
+                            "command": "npx",
+                            "url": "https://example.test/mcp"
+                        }
+                    }
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("both command and url must be rejected");
+        let msg = error.to_string();
+        assert!(msg.contains("both"), "message should mention both: {msg}");
+        assert!(msg.contains("command"));
+        assert!(msg.contains("url"));
+    }
+
+    #[test]
+    fn mcp_servers_rejects_neither_command_nor_url() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"mcp_servers": {"bad": {"args": ["x"], "env": {"K": "V"}}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("neither command nor url must be rejected");
+        let msg = error.to_string();
+        assert!(
+            msg.contains("'command' or 'url'"),
+            "message should name both fields: {msg}"
+        );
     }
 
     #[test]

@@ -6,6 +6,11 @@ license.workspace = true
 
 [dependencies]
 libc = { workspace = true }
+# chela#516: MCP Streamable HTTP transport. Same call as `libc` above — both are
+# already in the tree via chela-providers/chela-tools, so the direct edges add no
+# new crates.
+futures-util = "0.3"
+reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

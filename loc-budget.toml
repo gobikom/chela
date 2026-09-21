@@ -34,7 +34,10 @@
 # add_model_runtime/add_provider_runtime/available_models defaulted trait methods + Box
 # forwarding (+68), api_client_mut accessor, is_all_exhausted. Approval pending นุด —
 # plan assumed 2461 headroom but read the excluded-test-LOC column; real headroom was 4.
-chela-kernel = 6870
+# 6870 -> 6890 (chela#516): MCP Streamable HTTP transport — McpServerEntry gains
+# url: Option<String>, command becomes Option<String>, parse_mcp_servers validates
+# exactly one of url/command per entry (+20).
+chela-kernel = 6890
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -344,8 +347,14 @@ chela = 4850
 # kernel (+380), providers (+130), chela binary (+30). Net +670 prod LOC.
 # 35300 -> 35750 -> 35820 (chela#518 + review round): runtime /model switching — kernel +90, providers
 # +100, chela binary +260 (transport fits existing headroom). Approval pending นุด.
+# 35820 -> 35840 (chela#516): MCP Streamable HTTP — kernel +20 (url field + XOR validation).
+# 35840 -> 35930 (chela#516): same feature, rpc +233 (Transport enum + HTTP/SSE client),
+# measured post-fmt (35923 actual; plan estimated +250-350 in chela-rpc).
+# 35930 -> 35940 (chela#516 review): SSE read_sse_response gains a MAX_LINE_BYTES cap on
+# both the raw buffer and the accumulated data field, matching the stdio read loop's
+# existing size guard (+10 prod LOC).
 [total]
-max = 35820
+max = 35940
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -449,7 +458,9 @@ chela-store = 414
 # 6587 -> 6687 (chela#489): retry loop tests (exhaust, reclassify, succeed, FlakyClient).
 # 6687 -> 6836 (chela#491): secrets loader tests — 14 tests for reserved keys, config loading,
 # dotenv/raw parsing, YAML parser error handling.
-chela-kernel = 6851
+# 6836 -> 6909 (chela#516): mcp config url/XOR tests — url-only parse,
+# both-set rejection, neither-set rejection.
+chela-kernel = 6909
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -477,7 +488,9 @@ chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # sticky + rejects range, find_model, add_model/add_provider runtime appends,
 # all_exhausted tag, available_models active flag.
 chela-providers = 6141
-chela-rpc = 614
+# 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
+# SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
+chela-rpc = 927
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
 # tests, http_validate_url suite (scheme, private v4+v6, allow_private,

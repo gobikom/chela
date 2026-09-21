@@ -194,7 +194,8 @@ for line in sys.stdin:
 
     fn mock_config(script_path: &std::path::Path) -> McpServerConfig {
         McpServerConfig {
-            command: "python3".to_string(),
+            command: Some("python3".to_string()),
+            url: None,
             args: vec![script_path.to_string_lossy().to_string()],
             env: HashMap::new(),
             cwd: None,
@@ -305,7 +306,8 @@ for line in sys.stdin:
         servers.insert(
             "bad-srv".to_string(),
             McpServerConfig {
-                command: "/nonexistent/binary".to_string(),
+                command: Some("/nonexistent/binary".to_string()),
+                url: None,
                 args: vec![],
                 env: HashMap::new(),
                 cwd: None,

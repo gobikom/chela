@@ -129,6 +129,29 @@ Tail a log human-readably with `jq`:
 tail -f ~/.chela/logs/events-*.jsonl | jq -r '"\(.type) \(.text // .name // .message // "")"'
 ```
 
+## MCP servers (`~/.chela/config.json`)
+
+MCP servers are configured per name under `mcp_servers`, with a choice of two
+transports — exactly one of `command` (stdio child process) or `url`
+(MCP Streamable HTTP, chela#516) per entry:
+
+```json
+{
+  "mcp_servers": {
+    "oracle-v3": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://example.test/oracle"]
+    },
+    "soul-mcp": { "url": "https://example.test/mcp" }
+  }
+}
+```
+
+Both accept the shared optional fields (`args`, `env`, `cwd`, `timeout_secs`).
+Prefer `url` when the backend already serves MCP over HTTP (e.g. behind
+nginx): it connects natively instead of spawning a stdio bridge child per
+session, which saves hundreds of MB of RAM across concurrent sessions.
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).
