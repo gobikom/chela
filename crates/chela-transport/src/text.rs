@@ -90,7 +90,19 @@ pub struct TextRenderer {
     // cursor positioning; a second render without an intervening turn would
     // corrupt the cursor position.
     prompt_rendered: bool,
+    // chela#533 B13: cat/grep filename for the next render_tool_result.
+    last_bash_filename: Option<String>,
+    // chela#533 B14: same-tool-name run tracking (vs B4's identical-only).
+    batch_run_name: Option<String>,
+    batch_run_count: usize,
+    batch_suppressing: bool,
+    batch_bytes: usize,
+    batch_secs: f64,
+    batch_errors: usize,
 }
+
+/// chela#533 B14: consecutive same-name calls before batching kicks in.
+const BATCH_THRESHOLD: usize = 3;
 
 impl TextRenderer {
     /// Create a new renderer. Detects TTY and `NO_COLOR` for color support,
@@ -125,6 +137,13 @@ impl TextRenderer {
             prev_tool_call: None,
             repeat_tool_count: 0,
             prompt_rendered: false,
+            last_bash_filename: None,
+            batch_run_name: None,
+            batch_run_count: 0,
+            batch_suppressing: false,
+            batch_bytes: 0,
+            batch_secs: 0.0,
+            batch_errors: 0,
         }
     }
 
@@ -155,6 +174,13 @@ impl TextRenderer {
             prev_tool_call: None,
             repeat_tool_count: 0,
             prompt_rendered: false,
+            last_bash_filename: None,
+            batch_run_name: None,
+            batch_run_count: 0,
+            batch_suppressing: false,
+            batch_bytes: 0,
+            batch_secs: 0.0,
+            batch_errors: 0,
         }
     }
 
@@ -234,6 +260,16 @@ impl TextRenderer {
     pub fn render_tool_call(&mut self, name: &str, input: &str) {
         self.stop_spinner();
         self.tool_count += 1;
+        // chela#533 B13: remember the file a cat/grep call touched, for the NEXT result line.
+        self.last_bash_filename = (name == "bash")
+            .then(|| serde_json::from_str::<serde_json::Value>(input).ok())
+            .flatten()
+            .and_then(|v| {
+                v.get("command")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string)
+            })
+            .and_then(|cmd| extract_cat_grep_filename(&cmd));
         // chela#517 B1: for bash calls, a `description` field (when the caller
         // provided one) says WHAT the call is for — far more readable than a
         // truncated command that looks identical to its 15 siblings. Fallback
@@ -245,10 +281,7 @@ impl TextRenderer {
         };
         let prefix = format!("├─ {name}: ");
         let body = self.truncate(&summary, display_width(&prefix)).into_owned();
-        // chela#517 B4: a repeat of the immediately-preceding (name, summary)
-        // is not rendered — it renders once when the run is flushed (see
-        // `flush_repeated_tool`), as `name: summary [×N]`. The count still
-        // ticks (`tool_count`) so turn-end math is unchanged.
+        // chela#517 B4: an identical repeat is counted, not rendered (see flush_repeated_tool).
         if let Some((prev_name, prev_summary)) = &self.prev_tool_call {
             if *prev_name == name && *prev_summary == body {
                 self.repeat_tool_count += 1;
@@ -257,9 +290,50 @@ impl TextRenderer {
             }
             self.flush_repeated_tool();
         }
+        // chela#533 B14: same-name run (differing summaries) batches after BATCH_THRESHOLD.
+        if self.batch_run_name.as_deref() == Some(name) {
+            self.batch_run_count += 1;
+        } else {
+            self.flush_tool_batch();
+            self.batch_run_name = Some(name.to_string());
+            self.batch_run_count = 1;
+        }
+        if self.batch_run_count >= BATCH_THRESHOLD {
+            self.batch_suppressing = true;
+            self.prev_tool_call = None;
+            self.start_spinner("Running tool");
+            return;
+        }
         self.prev_tool_call = Some((name.to_string(), body.clone()));
         self.write_line(&self.fmt_color("2", &format!("{prefix}{body}")));
         self.start_spinner("Running tool");
+    }
+
+    /// chela#533 B14: render (if suppressing) and reset the same-name batch run.
+    fn flush_tool_batch(&mut self) {
+        if let (true, Some(name)) = (self.batch_suppressing, self.batch_run_name.take()) {
+            let kb = self.batch_bytes as f64 / 1024.0;
+            let icon = if self.batch_errors > 0 {
+                self.fmt_color("31", "✗")
+            } else {
+                self.fmt_color("32", "✓")
+            };
+            self.write_line(&self.fmt_color(
+                "2",
+                &format!("├─ {name}: {} calls...", self.batch_run_count),
+            ));
+            self.write_line(&format!(
+                "{} {icon} {}",
+                self.fmt_color("2", "│  └─"),
+                self.fmt_color("2", &format!("({kb:.1}KB total, {:.1}s)", self.batch_secs)),
+            ));
+        }
+        (
+            self.batch_run_name,
+            self.batch_run_count,
+            self.batch_suppressing,
+        ) = (None, 0, false);
+        (self.batch_bytes, self.batch_secs, self.batch_errors) = (0, 0.0, 0);
     }
 
     /// chela#517 B4: render the collapse marker for a run of identical calls
@@ -282,6 +356,16 @@ impl TextRenderer {
 
     pub fn render_tool_result(&mut self, output: &str, is_error: bool, elapsed: Duration) {
         self.stop_spinner();
+        // chela#533 B14: a suppressed call's result accumulates into the batch stats.
+        if self.batch_suppressing {
+            self.batch_bytes += output.chars().count();
+            self.batch_secs += elapsed.as_secs_f64();
+            if is_error {
+                self.batch_errors += 1;
+            }
+            self.start_spinner("Thinking");
+            return;
+        }
         // chela#517 B4: the result of the last call in a repeated run closes
         // that run — flush the collapse marker ABOVE this result line.
         self.flush_repeated_tool();
@@ -308,7 +392,11 @@ impl TextRenderer {
             ));
         } else {
             let len = output.chars().count();
-            let meta = format!("({len} chars) {secs:.1}s");
+            // chela#533 B13: prepend the cat/grep filename, if any.
+            let meta = match self.last_bash_filename.take() {
+                Some(f) => format!("{f} ({len} chars) {secs:.1}s"),
+                None => format!("({len} chars) {secs:.1}s"),
+            };
             self.write_line(&format!(
                 "{} {icon} {}",
                 self.fmt_color("2", "│  └─"),
@@ -324,6 +412,8 @@ impl TextRenderer {
         // run — flush before the text renders.
         self.flush_repeated_tool();
         self.prev_tool_call = None;
+        // chela#533 B14: assistant text also ends any in-progress batch run.
+        self.flush_tool_batch();
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -361,6 +451,8 @@ impl TextRenderer {
         // chela#517 B4: a turn ending closes any unflushed repeat run.
         self.flush_repeated_tool();
         self.prev_tool_call = None;
+        // chela#533 B14: a turn ending also closes any unflushed batch run.
+        self.flush_tool_batch();
         if let Some(c) = cost {
             self.cumulative_cost += c;
         }
@@ -1052,6 +1144,39 @@ fn bash_call_summary(input: &str) -> String {
     summarize_tool_input(input)
 }
 
+/// chela#533 B12: strip a LEADING `cd <path> && `/`cd <path>; ` — noise from
+/// the harness resetting cwd — without touching a non-leading `cd`.
+fn strip_cd_prefix(cmd: &str) -> &str {
+    let trimmed = cmd.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("cd ") {
+        if let Some(idx) = rest.find(" && ") {
+            return rest[idx + 4..].trim_start();
+        }
+        if let Some(idx) = rest.find("; ") {
+            return rest[idx + 2..].trim_start();
+        }
+    }
+    cmd
+}
+
+/// chela#533 B13: basename of a `cat`/`grep` bash command's last argument.
+fn extract_cat_grep_filename(command: &str) -> Option<String> {
+    let cmd = strip_cd_prefix(command).trim();
+    let mut words = cmd.split_whitespace();
+    let first = words.next()?;
+    if first != "cat" && first != "grep" {
+        return None;
+    }
+    let last = words.next_back()?;
+    let last = last.trim_matches(|c| c == '"' || c == '\'');
+    let name = last.rsplit('/').next().unwrap_or(last);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 /// chela#517 B8: compact elapsed for the status header — `45s`, `3m`, `2h 05m`.
 /// Sub-minute precision is noise for a line refreshed on tool activity.
 fn format_status_elapsed(secs: u64) -> String {
@@ -1135,6 +1260,12 @@ fn summarize_tool_input(input: &str) -> String {
                 .map(|(k, v)| {
                     let v_str = match v {
                         serde_json::Value::String(s) => {
+                            // chela#533 B12: strip cd-prefix noise from the command field.
+                            let s: &str = if k == "command" {
+                                strip_cd_prefix(s)
+                            } else {
+                                s
+                            };
                             if s.chars().count() > 40 {
                                 let truncated: String = s.chars().take(37).collect();
                                 format!("\"{truncated}...\"")
@@ -2023,6 +2154,167 @@ second line",
     fn summarize_tool_input_passes_non_json() {
         let input = "not json";
         assert_eq!(summarize_tool_input(input), input);
+    }
+
+    // --- chela#533 B12: strip_cd_prefix -------------------------------
+
+    #[test]
+    fn strip_cd_prefix_strips_and_ampersand() {
+        assert_eq!(
+            strip_cd_prefix("cd /home/goko/repos/chela-wt-517 && rtk read src/main.rs"),
+            "rtk read src/main.rs"
+        );
+    }
+
+    #[test]
+    fn strip_cd_prefix_strips_semicolon() {
+        assert_eq!(strip_cd_prefix("cd /tmp/foo; ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn strip_cd_prefix_leaves_non_cd_commands_untouched() {
+        assert_eq!(
+            strip_cd_prefix("cargo test --workspace"),
+            "cargo test --workspace"
+        );
+    }
+
+    #[test]
+    fn strip_cd_prefix_leaves_non_leading_cd_untouched() {
+        let cmd = "mkdir x && cd x && ls";
+        assert_eq!(strip_cd_prefix(cmd), cmd);
+    }
+
+    #[test]
+    fn summarize_tool_input_strips_cd_prefix_from_command_key() {
+        let input = r#"{"command":"cd /tmp/wt && cargo build"}"#;
+        let result = summarize_tool_input(input);
+        assert!(result.contains("cargo build"), "{result}");
+        assert!(!result.contains("cd /tmp/wt"), "{result}");
+    }
+
+    // --- chela#533 B13: extract_cat_grep_filename ---------------------
+
+    #[test]
+    fn extract_cat_grep_filename_from_cat() {
+        assert_eq!(
+            extract_cat_grep_filename("cat crates/chela-kernel/src/conversation.rs"),
+            Some("conversation.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_cat_grep_filename_from_grep() {
+        assert_eq!(
+            extract_cat_grep_filename(r#"grep -n "fn foo" src/lib.rs"#),
+            Some("lib.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_cat_grep_filename_strips_cd_prefix_first() {
+        assert_eq!(
+            extract_cat_grep_filename("cd /tmp/wt && cat text.rs"),
+            Some("text.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_cat_grep_filename_none_for_other_commands() {
+        assert_eq!(extract_cat_grep_filename("cargo test --workspace"), None);
+    }
+
+    #[test]
+    fn extract_cat_grep_filename_none_for_bare_cat() {
+        assert_eq!(extract_cat_grep_filename("cat"), None);
+    }
+
+    #[test]
+    fn render_tool_result_shows_bash_cat_filename() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        renderer.render_tool_call("bash", r#"{"command":"cat crates/x/src/text.rs"}"#);
+        assert_eq!(
+            renderer.last_bash_filename,
+            Some("text.rs".to_string()),
+            "filename tracked after a cat call"
+        );
+        renderer.render_tool_result("contents", false, Duration::from_secs_f64(0.1));
+        assert!(
+            renderer.last_bash_filename.is_none(),
+            "filename consumed by render_tool_result"
+        );
+    }
+
+    // --- chela#533 B14: batch summary for consecutive same-tool calls -
+
+    #[test]
+    fn batch_mode_engages_after_threshold_same_name_calls() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        for i in 0..5 {
+            renderer.render_tool_call("bash", &format!(r#"{{"command":"cat file{i}.rs"}}"#));
+            renderer.render_tool_result("data", false, Duration::from_millis(100));
+        }
+        assert_eq!(renderer.tool_count, 5, "every call still counted");
+        // First 2 calls render individually; calls 3-5 (3 calls) batch.
+        assert!(
+            renderer.batch_suppressing,
+            "5 consecutive calls reach batch mode"
+        );
+        assert_eq!(renderer.batch_run_count, 5);
+    }
+
+    #[test]
+    fn batch_flushes_on_different_tool_call() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        for i in 0..4 {
+            renderer.render_tool_call("bash", &format!(r#"{{"command":"cat f{i}.rs"}}"#));
+            renderer.render_tool_result("data", false, Duration::from_millis(50));
+        }
+        assert!(
+            renderer.batch_suppressing,
+            "batch active after 4 same-name calls"
+        );
+        renderer.render_tool_call("read_file", r#"{"path":"x"}"#);
+        assert!(
+            !renderer.batch_suppressing,
+            "different tool flushes the batch"
+        );
+        assert_eq!(renderer.batch_bytes, 0);
+    }
+
+    #[test]
+    fn batch_flushes_on_turn_end() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        for i in 0..4 {
+            renderer.render_tool_call("bash", &format!(r#"{{"command":"cat f{i}.rs"}}"#));
+            renderer.render_tool_result("data", false, Duration::from_millis(50));
+        }
+        assert!(renderer.batch_suppressing);
+        renderer.render_turn_end("done", None, false, 4);
+        assert!(!renderer.batch_suppressing, "turn end flushes the batch");
+    }
+
+    #[test]
+    fn identical_repeat_run_does_not_enter_batch_mode() {
+        // chela#517 B4 identical-collapse takes priority — a run of truly
+        // identical calls should keep using repeat_tool_count, not B14.
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        for _ in 0..5 {
+            renderer.render_tool_call("bash", r#"{"command":"poll reply"}"#);
+        }
+        assert_eq!(
+            renderer.repeat_tool_count, 4,
+            "B4 collapses the identical run"
+        );
+        assert!(
+            !renderer.batch_suppressing,
+            "B14 does not engage for identical calls"
+        );
     }
 
     #[test]

@@ -398,7 +398,7 @@ chela = 4900
 # per-crate bumps this same change records above (kernel +200, transport +300, tools
 # +200, policy +80, rpc +40, chela binary +30). Approved: นุด 2026-09-22.
 [total]
-max = 37160
+max = 37250
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -605,7 +605,7 @@ chela-tools = 5317
 # 1392 -> 1408 (chela#518): model_switch_event_serializes wire-format test.
 # 1585 -> 1759 (chela#517): B1 bash-description, B2 error-reason, B4 collapse,
 # B7 prompt guard, B8/B9/B10 header segments, B11 compact AC, B6/B3 smoke.
-chela-transport = 1759
+chela-transport = 1909
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
