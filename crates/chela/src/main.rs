@@ -4120,7 +4120,7 @@ fn handle_model_command(
             );
             return;
         }
-        eprintln!("Current: {current}");
+        println!("Current: {current}");
         let chain = models
             .iter()
             .map(|(provider, model, is_active)| {
@@ -4129,13 +4129,13 @@ fn handle_model_command(
             })
             .collect::<Vec<_>>()
             .join(" → ");
-        eprintln!("Chain:   {chain}");
+        println!("Chain:   {chain}");
         return;
     };
     if arg == "--list" {
         let mut models = runtime.api_client_mut().available_models();
         if models.is_empty() {
-            eprintln!("No fallback chain — start with --fallback to enable /model switching.");
+            println!("No fallback chain — start with --fallback to enable /model switching.");
             return;
         }
         models.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4143,16 +4143,16 @@ fn handle_model_command(
         for (p, model, is_active) in models {
             if p != provider {
                 provider = p.clone();
-                eprintln!("{provider}:");
+                println!("{provider}:");
             }
             let marker = if is_active { " [active]" } else { "" };
-            eprintln!("  {model}{marker}");
+            println!("  {model}{marker}");
         }
-        eprintln!("Switch with /model <name> — any known model name is accepted.");
+        println!("Switch with /model <name> — any known model name is accepted.");
         return;
     }
     if arg.is_empty() || arg.starts_with('-') {
-        eprintln!("[model] unknown option `{arg}` — use /model, /model --list, or /model <name>");
+        println!("[model] unknown option `{arg}` — use /model, /model --list, or /model <name>");
         return;
     }
     let normalized = chela_providers::fallback::normalize_model_name(&arg);
@@ -4160,7 +4160,7 @@ fn handle_model_command(
     // subprocess clients outside this switching surface) — the runtime command
     // enforces the same guard so both entry points agree.
     if normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX) {
-        eprintln!(
+        println!(
             "[model] agent/ models cannot be switched to at runtime — restart with \
              --model {normalized}"
         );
@@ -4172,7 +4172,7 @@ fn handle_model_command(
         .map(str::to_string)
         .unwrap_or_else(|| model_for_pricing.clone());
     if from == normalized {
-        eprintln!("[model] {normalized} is already active");
+        println!("[model] {normalized} is already active");
         return;
     }
     let in_chain = runtime.api_client_mut().find_model(&normalized).is_some();
@@ -4199,9 +4199,9 @@ fn handle_model_command(
                 from: from.clone(),
                 to: to.clone(),
             });
-            eprintln!("═══ MODEL: {from} → {to} ═══");
+            println!("═══ MODEL: {from} → {to} ═══");
             if !in_chain {
-                eprintln!(
+                println!(
                     "[model] {to} was added from its name alone — spelling and auth are \
                      verified on the first turn, not now"
                 );
@@ -4211,7 +4211,7 @@ fn handle_model_command(
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_error("model", &message, true);
             } else {
-                eprintln!("[model] {message}");
+                println!("[model] {message}");
             }
         }
     }
