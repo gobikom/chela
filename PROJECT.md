@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.32.0 (2026-09-22): **7-PR sprint** — Runtime /model switching (#518), MCP streamable HTTP transport (#516, ~5GB RAM saved), StreamEvent Error variant + pre-fallback credential refresh (#511), 413 compact dead-loop fix (#512), persistent task status line (#348), version bump 1.32.0. LOC budgets: kernel 6930, providers 7140, chela 4870, total 36290. Before: Terminal Output Quality (#504). Next: #517 (13 kernel+UX improvements), #494 (GLM pricing fix), #506 (CI timeout bump), #457-459 (Content Store L1-3); Tracks 5-8 (#289 model routing, #291 context intelligence, #292 code intelligence).
+**Status:** active — v1.32.0 (2026-09-22): **11-PR marathon** — Runtime /model switching (#518), MCP HTTP transport + auth_token (#516/#527, ~4GB RAM saved), StreamEvent Error + pre-fallback credential refresh (#511), 413 compact dead-loop (#512), persistent status line + ANSI color UX (#348/#529), 16 kernel+UX improvements (#517: await_reply, input dedup, secret pattern guard, auto-phase, tool display, notification render, repeated-output detection). LOC budgets: kernel 7130, transport 2150, tools 7090, total 37160. Before: Terminal Output Quality (#504). Next: #533 (tool display UX B12-B14), #494 (GLM pricing), #528 (governance), #457-459 (Content Store L1-3); Tracks 5-8.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
