@@ -489,6 +489,10 @@ impl TextRenderer {
         self.write_line("");
     }
 
+    pub fn re_arm_prompt(&mut self) {
+        self.prompt_rendered = false;
+    }
+
     pub fn render_prompt_block(&mut self) {
         // chela#517 B7: the prompt block ends with raw cursor positioning
         // (`❯` then cursor-up/left escapes on a TTY). Rendering it twice
@@ -974,7 +978,7 @@ impl TextRenderer {
     /// rendered line lands ABOVE the block and the block stays at the bottom.
     /// `&self` (unchanged signature) — the block position is carried in
     /// `status_height`, and the TTY-only clear/repin writes are best-effort.
-    fn write_line(&self, line: &str) {
+    pub fn write_line(&self, line: &str) {
         let mut out = io::stdout();
         let lifted = self.status_height > 0 && self.is_tty;
         let mut failed: Option<io::Error> = None;

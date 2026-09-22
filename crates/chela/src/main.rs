@@ -3555,6 +3555,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &allowed_tools,
                     use_subscription_auth,
                 );
+                if let Some(ref renderer) = text_renderer {
+                    let mut r = lock_renderer(renderer);
+                    r.re_arm_prompt();
+                    r.render_prompt_block();
+                }
                 continue;
             }
             LineAction::Send(s) => s,
@@ -3564,12 +3569,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_status();
+                let mut r = lock_renderer(renderer);
+                r.re_arm_prompt();
+                r.render_prompt_block();
             }
             continue;
         }
         if trimmed == "/skills" || trimmed == "/" {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_skill_list(&skill_summaries, None);
+                let mut r = lock_renderer(renderer);
+                r.re_arm_prompt();
+                r.render_prompt_block();
             }
             continue;
         }
@@ -3578,6 +3589,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if !prefix.is_empty() {
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
+                    let mut r = lock_renderer(renderer);
+                    r.re_arm_prompt();
+                    r.render_prompt_block();
                 }
                 continue;
             }
@@ -4106,6 +4120,13 @@ fn handle_model_command(
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
 ) {
+    let out = |msg: &str| {
+        if let Some(ref renderer) = text_renderer {
+            lock_renderer(renderer).write_line(msg);
+        } else {
+            println!("{msg}");
+        }
+    };
     let Some(arg) = arg else {
         let models = runtime.api_client_mut().available_models();
         let current = runtime
@@ -4114,13 +4135,13 @@ fn handle_model_command(
             .map(str::to_string)
             .unwrap_or_else(|| model_for_pricing.clone());
         if models.is_empty() {
-            println!(
+            out(&format!(
                 "Current: {current} (no fallback chain — start with --fallback to enable \
                  /model switching)"
-            );
+            ));
             return;
         }
-        println!("Current: {current}");
+        out(&format!("Current: {current}"));
         let chain = models
             .iter()
             .map(|(provider, model, is_active)| {
@@ -4129,13 +4150,13 @@ fn handle_model_command(
             })
             .collect::<Vec<_>>()
             .join(" → ");
-        println!("Chain:   {chain}");
+        out(&format!("Chain:   {chain}"));
         return;
     };
     if arg == "--list" {
         let mut models = runtime.api_client_mut().available_models();
         if models.is_empty() {
-            println!("No fallback chain — start with --fallback to enable /model switching.");
+            out("No fallback chain — start with --fallback to enable /model switching.");
             return;
         }
         models.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4143,16 +4164,16 @@ fn handle_model_command(
         for (p, model, is_active) in models {
             if p != provider {
                 provider = p.clone();
-                println!("{provider}:");
+                out(&format!("{provider}:"));
             }
             let marker = if is_active { " [active]" } else { "" };
-            println!("  {model}{marker}");
+            out(&format!("  {model}{marker}"));
         }
-        println!("Switch with /model <name> — any known model name is accepted.");
+        out("Switch with /model <name> — any known model name is accepted.");
         return;
     }
     if arg.is_empty() || arg.starts_with('-') {
-        println!("[model] unknown option `{arg}` — use /model, /model --list, or /model <name>");
+        out(&format!("[model] unknown option `{arg}` — use /model, /model --list, or /model <name>"));
         return;
     }
     let normalized = chela_providers::fallback::normalize_model_name(&arg);
@@ -4160,10 +4181,10 @@ fn handle_model_command(
     // subprocess clients outside this switching surface) — the runtime command
     // enforces the same guard so both entry points agree.
     if normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX) {
-        println!(
+        out(&format!(
             "[model] agent/ models cannot be switched to at runtime — restart with \
              --model {normalized}"
-        );
+        ));
         return;
     }
     let from = runtime
@@ -4172,7 +4193,7 @@ fn handle_model_command(
         .map(str::to_string)
         .unwrap_or_else(|| model_for_pricing.clone());
     if from == normalized {
-        println!("[model] {normalized} is already active");
+        out(&format!("[model] {normalized} is already active"));
         return;
     }
     let in_chain = runtime.api_client_mut().find_model(&normalized).is_some();
@@ -4199,19 +4220,19 @@ fn handle_model_command(
                 from: from.clone(),
                 to: to.clone(),
             });
-            println!("═══ MODEL: {from} → {to} ═══");
+            out(&format!("═══ MODEL: {from} → {to} ═══"));
             if !in_chain {
-                println!(
+                out(&format!(
                     "[model] {to} was added from its name alone — spelling and auth are \
                      verified on the first turn, not now"
-                );
+                ));
             }
         }
         Err(message) => {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_error("model", &message, true);
             } else {
-                println!("[model] {message}");
+                out(&format!("[model] {message}"));
             }
         }
     }
