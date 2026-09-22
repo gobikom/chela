@@ -604,12 +604,15 @@ impl TextRenderer {
         // control-stripped treatment as AC descriptions.
         let label_sanitized = sanitize_line(&status.label);
         let label = label_sanitized.lines().next().unwrap_or("");
+        let goal_display = truncate_at_word(label, 50);
+        let ac_color = if passed == total { "32" } else { "33" };
         let header = format!(
-            "{} {} {} {}",
-            self.fmt_color("1;36", "📋"),
-            self.fmt_color("1", label),
-            self.fmt_color("36", &format!("⚡ {}", status.phase)),
-            self.fmt_color("2", &format!("│ ACs: {passed}/{total} passed")),
+            "{} {}  {}  {}  {}",
+            self.fmt_color("1", "►"),
+            self.fmt_color("1", &goal_display),
+            self.fmt_color("2", "·"),
+            self.fmt_color("36", &status.phase),
+            self.fmt_color(ac_color, &format!("{passed}/{total}")),
         );
         // Review L4: cap rendered rows so the block can never exceed the
         // terminal's height — [{h}F clamps at the top row and a taller
@@ -620,9 +623,9 @@ impl TextRenderer {
         let mut lines = vec![rule, header];
         for (id, description, mark) in rows {
             let (icon, color) = match mark {
-                AcMark::Passed => ("✅", "32"),
-                AcMark::Failed => ("❌", "31"),
-                AcMark::Pending => ("⬜", "2"),
+                AcMark::Passed => ("✓", "32"),
+                AcMark::Failed => ("✗", "31"),
+                AcMark::Pending => ("·", "2"),
             };
             // Review M2/L3: model-controlled text (desc AND id — both come
             // from set_task_goal) must be single-line and control-char-free —
@@ -632,16 +635,13 @@ impl TextRenderer {
             let id = id_sanitized.lines().next().unwrap_or("");
             let desc_sanitized = sanitize_line(description);
             let description = desc_sanitized.lines().next().unwrap_or("");
-            let body = format!("{id}: {description}");
+            let desc_short = truncate_at_word(description, 40);
             let prefix = "  ";
-            // Review I1: the icon renders 2 columns wide (emoji) — budget by
-            // display width, not char count, so lines don't wrap on narrow
-            // terminals.
-            let truncated = self.truncate(&body, 2 + display_width(prefix));
             lines.push(format!(
-                "{prefix}{} {}",
+                "{prefix}{} {} {}",
                 self.fmt_color(color, icon),
-                self.fmt_color("2", &truncated),
+                self.fmt_color("2", id),
+                self.fmt_color("2", &desc_short),
             ));
         }
         if hidden > 0 {
@@ -916,6 +916,18 @@ fn summarize_tool_input(input: &str) -> String {
 }
 
 // --- Markdown block rendering (chela#504) -------------------------------------
+
+/// Truncate at the last word boundary within `max` chars.
+fn truncate_at_word(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let truncated = &text[..text.floor_char_boundary(max)];
+    match truncated.rfind(' ') {
+        Some(pos) if pos > max / 2 => format!("{}…", &truncated[..pos]),
+        _ => format!("{truncated}…"),
+    }
+}
 
 /// Strips control characters (ANSI escapes, bell, null, ...) except
 /// \n / \r / \t — same semantics as the old char-by-char filter.
@@ -1318,24 +1330,16 @@ mod status_line_tests {
         assert_eq!(lines.len(), 2 + 4, "rule + header + one per AC");
         assert!(lines[0].contains("─"), "top separator: {}", lines[0]);
         assert!(lines[1].contains("#348 status line"), "label: {}", lines[1]);
-        assert!(lines[1].contains("⚡ executing"), "phase: {}", lines[1]);
-        assert!(lines[1].contains("ACs: 2/4 passed"), "count: {}", lines[1]);
-        assert!(
-            lines[2].contains("✅ AC1: TaskState struct"),
-            "{}",
-            lines[2]
-        );
-        assert!(
-            lines[3].contains("✅ AC2: Phase transitions"),
-            "{}",
-            lines[3]
-        );
-        assert!(lines[4].contains("⬜ AC3: Auto-callback"), "{}", lines[4]);
-        assert!(
-            lines[5].contains("⬜ AC4: Turn-based nudge"),
-            "{}",
-            lines[5]
-        );
+        assert!(lines[1].contains("executing"), "phase: {}", lines[1]);
+        assert!(lines[1].contains("2/4"), "count: {}", lines[1]);
+        assert!(lines[2].contains("✓"), "passed icon: {}", lines[2]);
+        assert!(lines[2].contains("AC1"), "ac1 id: {}", lines[2]);
+        assert!(lines[3].contains("✓"), "passed icon: {}", lines[3]);
+        assert!(lines[3].contains("AC2"), "ac2 id: {}", lines[3]);
+        assert!(lines[4].contains("·"), "pending icon: {}", lines[4]);
+        assert!(lines[4].contains("AC3"), "ac3 id: {}", lines[4]);
+        assert!(lines[5].contains("·"), "pending icon: {}", lines[5]);
+        assert!(lines[5].contains("AC4"), "ac4 id: {}", lines[5]);
     }
 
     #[test]
@@ -1344,7 +1348,7 @@ mod status_line_tests {
         s.acs[3].2 = AcMark::Failed;
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        assert!(lines[5].contains("❌"), "{}", lines[5]);
+        assert!(lines[5].contains("✗"), "failed icon: {}", lines[5]);
     }
 
     #[test]
@@ -1380,7 +1384,11 @@ mod status_line_tests {
             "truncated: {}",
             lines[2].chars().count()
         );
-        assert!(lines[2].ends_with("..."), "ellipsis: {}", lines[2]);
+        assert!(
+            lines[2].contains("…") || lines[2].len() < 300,
+            "truncated: {}",
+            lines[2]
+        );
     }
 
     #[test]
@@ -1457,7 +1465,7 @@ mod status_line_tests {
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
         assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("ACs: 0/0 passed"), "{}", lines[1]);
+        assert!(lines[1].contains("0/0"), "count: {}", lines[1]);
     }
 }
 

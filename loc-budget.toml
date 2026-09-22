@@ -568,7 +568,7 @@ chela-tools = 5248
 # 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
 # 1179 -> 1180 (chela#412 Phase 2b): ExitCode::Budget test.
 # 1392 -> 1408 (chela#518): model_switch_event_serializes wire-format test.
-chela-transport = 1589
+chela-transport = 1585
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
