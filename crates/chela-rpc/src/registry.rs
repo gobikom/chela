@@ -196,6 +196,7 @@ for line in sys.stdin:
         McpServerConfig {
             command: Some("python3".to_string()),
             url: None,
+            auth_token: None,
             args: vec![script_path.to_string_lossy().to_string()],
             env: HashMap::new(),
             cwd: None,
@@ -308,6 +309,7 @@ for line in sys.stdin:
             McpServerConfig {
                 command: Some("/nonexistent/binary".to_string()),
                 url: None,
+                auth_token: None,
                 args: vec![],
                 env: HashMap::new(),
                 cwd: None,

@@ -364,8 +364,14 @@ chela = 4870
 # 35940 -> 35994 (chela#512): 413 dead-loop fix — kernel +34 (constructor/classifier/
 # retry-arm wrap/test affordances) and chela binary +20 (exit arm, /clear message arm,
 # archival arm) measured post-rebase onto a57a602. Approval pending นุด.
+# 35994 -> 36290 (chela#511 + chela#348): StreamEvent Error variant + pre-fallback
+# credential refresh (+25 providers) and persistent status line (+188 transport,
+# +17 kernel, +15 chela binary). Approval pending นุด — retroactive decision tracked in #528 (baseline shipped via #524).
+# 36290 -> 36310 (chela#527): auth_token field on McpServerConfig/McpServerEntry +
+# Bearer header in HTTP transport send_request/send_notification (+8 rpc, +3 kernel,
+# +2 main). Approval pending นุด (governance: #528).
 [total]
-max = 36290
+max = 36310
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -503,7 +509,7 @@ chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 chela-providers = 6167
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
-chela-rpc = 927
+chela-rpc = 1007
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
 # tests, http_validate_url suite (scheme, private v4+v6, allow_private,

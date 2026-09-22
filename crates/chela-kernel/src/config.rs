@@ -169,6 +169,9 @@ pub struct McpServerEntry {
     /// Streamable HTTP transport: server endpoint URL (chela#516).
     /// Exactly one of `url` / `command` must be set.
     pub url: Option<String>,
+    /// Bearer token for HTTP transport authentication. Sent as
+    /// `Authorization: Bearer <token>` on every request.
+    pub auth_token: Option<String>,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
@@ -787,11 +790,16 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
                 message: format!("server '{name}' timeout_secs must be a positive integer"),
             })?),
         };
+        let auth_token = entry_obj
+            .get("auth_token")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         servers.insert(
             name.clone(),
             McpServerEntry {
                 command,
                 url,
+                auth_token,
                 args,
                 env,
                 cwd,

@@ -70,6 +70,7 @@ pub struct McpToolDef {
 pub struct McpServerConfig {
     pub command: Option<String>,
     pub url: Option<String>,
+    pub auth_token: Option<String>,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
@@ -89,6 +90,7 @@ struct StdioIo {
 struct HttpIo {
     url: String,
     client: reqwest::Client,
+    auth_token: Option<String>,
     /// Session id from the initialize response, echoed as `Mcp-Session-Id`.
     session_id: Option<String>,
 }
@@ -115,7 +117,9 @@ impl McpClient {
     /// run the initialize handshake, and discover tools.
     pub async fn connect(name: &str, config: &McpServerConfig) -> Result<Self, McpError> {
         let transport = match (&config.url, &config.command) {
-            (Some(url), None) => Transport::Http(HttpIo::new(url.clone())?),
+            (Some(url), None) => {
+                Transport::Http(HttpIo::new(url.clone(), config.auth_token.clone())?)
+            }
             (None, Some(command)) => {
                 Transport::Stdio(Box::new(StdioIo::spawn(name, config, command).await?))
             }
@@ -505,13 +509,14 @@ async fn read_stdio_response(
 }
 
 impl HttpIo {
-    fn new(url: String) -> Result<Self, McpError> {
+    fn new(url: String, auth_token: Option<String>) -> Result<Self, McpError> {
         let client = reqwest::Client::builder()
             .build()
             .map_err(|e| McpError::Spawn(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             url,
             client,
+            auth_token,
             session_id: None,
         })
     }
@@ -530,6 +535,9 @@ impl HttpIo {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .json(req);
+        if let Some(token) = &self.auth_token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
         if let Some(sid) = &self.session_id {
             request = request.header("Mcp-Session-Id", sid);
         }
@@ -593,6 +601,9 @@ impl HttpIo {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .json(notif);
+        if let Some(token) = &self.auth_token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
         if let Some(sid) = &self.session_id {
             request = request.header("Mcp-Session-Id", sid);
         }
@@ -749,6 +760,7 @@ def respond(obj):
         McpServerConfig {
             command: Some("python3".to_string()),
             url: None,
+            auth_token: None,
             args: vec![script_path.to_string_lossy().to_string()],
             env: HashMap::new(),
             cwd: None,
@@ -1039,6 +1051,7 @@ for line in sys.stdin:
         let config = McpServerConfig {
             command: Some("/nonexistent/binary".to_string()),
             url: None,
+            auth_token: None,
             args: vec![],
             env: HashMap::new(),
             cwd: None,
@@ -1087,6 +1100,7 @@ for line in sys.stdin:
         listener: tokio::net::TcpListener,
         mock: HttpMock,
         seen_session_header: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        seen_auth_header: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
         n_requests: usize,
     ) {
         let mut served = 0;
@@ -1131,6 +1145,15 @@ for line in sys.stdin:
                     }
                 });
                 seen_session_header.lock().unwrap().push(session_hdr);
+                let auth_hdr = head.lines().find_map(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    if lower.starts_with("authorization:") {
+                        Some(l["Authorization:".len()..].trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                seen_auth_header.lock().unwrap().push(auth_hdr);
 
                 let body_json: serde_json::Value = serde_json::from_str(&body).unwrap();
                 let method = body_json["method"].as_str().unwrap_or("").to_string();
@@ -1235,6 +1258,7 @@ for line in sys.stdin:
         McpServerConfig {
             command: None,
             url: Some(url),
+            auth_token: None,
             args: vec![],
             env: HashMap::new(),
             cwd: None,
@@ -1248,11 +1272,13 @@ for line in sys.stdin:
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_clone = seen.clone();
+        let auth_ignored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         // initialize + initialized notification + tools/list + tools/call = 4 requests
         tokio::spawn(serve_http_mock(
             listener,
             HttpMock::default(),
             seen_clone,
+            auth_ignored,
             4,
         ));
 
@@ -1299,7 +1325,8 @@ for line in sys.stdin:
             interleave_notification: true,
             ..HttpMock::default()
         };
-        tokio::spawn(serve_http_mock(listener, mock, seen_clone, 4));
+        let auth_ignored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(serve_http_mock(listener, mock, seen_clone, auth_ignored, 4));
 
         let config = http_config(format!("http://{addr}/mcp"));
         let mut client = McpClient::connect("http-mock-sse", &config)
@@ -1326,7 +1353,8 @@ for line in sys.stdin:
             ..HttpMock::default()
         };
         // 2 requests: initialize ok, then tools/list fails -> connect errors.
-        tokio::spawn(serve_http_mock(listener, mock, seen_clone, 2));
+        let auth_ignored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(serve_http_mock(listener, mock, seen_clone, auth_ignored, 2));
 
         let config = http_config(format!("http://{addr}/mcp"));
         let err = match McpClient::connect("http-mock-500", &config).await {
@@ -1351,7 +1379,8 @@ for line in sys.stdin:
             later_status: "404 Not Found".into(),
             ..HttpMock::default()
         };
-        tokio::spawn(serve_http_mock(listener, mock, seen_clone, 2));
+        let auth_ignored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(serve_http_mock(listener, mock, seen_clone, auth_ignored, 2));
 
         let config = http_config(format!("http://{addr}/mcp"));
         let err = match McpClient::connect("http-mock-404", &config).await {
@@ -1379,5 +1408,71 @@ for line in sys.stdin:
             Ok(_) => panic!("connection refused must fail connect"),
         };
         assert!(!err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_transport_sends_bearer_when_auth_token_set() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_session = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_auth_clone = seen_auth.clone();
+        let seen_session_clone = seen_session.clone();
+        tokio::spawn(serve_http_mock(
+            listener,
+            HttpMock::default(),
+            seen_session_clone,
+            seen_auth_clone,
+            4,
+        ));
+
+        let mut config = http_config(format!("http://{addr}/mcp"));
+        config.auth_token = Some("test-secret-42".to_string());
+        let _client = McpClient::connect("auth-mock", &config)
+            .await
+            .expect("HTTP connect with auth should succeed");
+
+        let auth_values = seen_auth.lock().unwrap();
+        assert!(
+            auth_values.len() >= 2,
+            "at least initialize + tools/list should have auth"
+        );
+        for (i, val) in auth_values.iter().enumerate() {
+            assert_eq!(
+                val.as_deref(),
+                Some("Bearer test-secret-42"),
+                "request {i} must carry Bearer token"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_transport_omits_auth_when_no_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_session = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_auth_clone = seen_auth.clone();
+        let seen_session_clone = seen_session.clone();
+        tokio::spawn(serve_http_mock(
+            listener,
+            HttpMock::default(),
+            seen_session_clone,
+            seen_auth_clone,
+            4,
+        ));
+
+        let config = http_config(format!("http://{addr}/mcp"));
+        let _client = McpClient::connect("no-auth-mock", &config)
+            .await
+            .expect("HTTP connect without auth should succeed");
+
+        let auth_values = seen_auth.lock().unwrap();
+        for (i, val) in auth_values.iter().enumerate() {
+            assert!(
+                val.is_none(),
+                "request {i} must NOT carry Authorization header when no token"
+            );
+        }
     }
 }
