@@ -309,7 +309,9 @@ chela-rpc = 1540
 # render in run_interactive prompt block (+6).
 # 4870 -> 4900 (chela#517): 17 kernel+UX improvements — B5 verbose flag threaded to both
 # McpServerConfig construction sites (+30). Approved: นุด 2026-09-22.
-chela = 4900
+# 4900 -> 4930 (chela#549): pre-existing overage from #517 marathon (+21 at main
+# be1dcc48, gate was red) + #549 rustfmt fix (+2). Approved: นุด 2026-09-22.
+chela = 4930
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -397,8 +399,10 @@ chela = 4900
 # 36310 -> 37160 (chela#517): 17 kernel+UX improvements — aggregate of the six
 # per-crate bumps this same change records above (kernel +200, transport +300, tools
 # +200, policy +80, rpc +40, chela binary +30). Approved: นุด 2026-09-22.
+# 37250 -> 37280 (chela#549): pre-existing overage (+4 at main be1dcc48) + #549
+# transport fix (+15) + rustfmt (+2). Approved: นุด 2026-09-22.
 [total]
-max = 37250
+max = 37280
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -605,7 +609,9 @@ chela-tools = 5317
 # 1392 -> 1408 (chela#518): model_switch_event_serializes wire-format test.
 # 1585 -> 1759 (chela#517): B1 bash-description, B2 error-reason, B4 collapse,
 # B7 prompt guard, B8/B9/B10 header segments, B11 compact AC, B6/B3 smoke.
-chela-transport = 1909
+# 1909 -> 1973 (chela#549): prompt_block_clears_status tests — all-passed, phase-done,
+# in-progress retained, no-status no-panic (+64 test LOC).
+chela-transport = 1973
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

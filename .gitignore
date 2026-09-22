@@ -2,6 +2,11 @@ target/
 __pycache__/
 *.pyc
 
+# Sandbox build artifacts (chela confinement testing) — local cache only.
+.sandbox-home/
+.sandbox-root/
+.sandbox-tmp/
+
 # PRP review scratch, regenerated per run and per round.
 #
 # `.reviewed-head` is an internal marker whose content is stale the moment the

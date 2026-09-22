@@ -512,6 +512,20 @@ impl TextRenderer {
             return;
         }
         self.prompt_rendered = true;
+        // chela#549: clear a stale status block before the prompt. When the
+        // model completes a task logically (all ACs passed or phase="done")
+        // but ends the turn with AssistantStopped instead of calling `done`,
+        // the block never gets cleared by render_task_separator. Leaving it
+        // pinned causes write_line's lift/repin to sandwich the block between
+        // the separator and the ❯ prompt, desyncing cursor position and
+        // hiding user-typed text.
+        if let Some(status) = &self.task_status {
+            let all_passed =
+                !status.acs.is_empty() && status.acs.iter().all(|(_, _, m)| *m == AcMark::Passed);
+            if all_passed || status.phase == "done" {
+                self.clear_task_status();
+            }
+        }
         let rule: String = "─".repeat(self.max_width.min(80));
         self.write_line(&self.fmt_color("2", &rule));
         self.write_line("");
@@ -1932,6 +1946,75 @@ mod status_line_tests {
         // chela#551: no separator; header only.
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("0/0"), "count: {}", lines[0]);
+    }
+
+    // chela#549: prompt_block clears stale status when task logically done.
+
+    #[test]
+    fn prompt_block_clears_status_when_all_acs_passed() {
+        let mut r = renderer();
+        r.render_task_status(TaskStatus {
+            label: "task".to_string(),
+            phase: "verifying".to_string(),
+            acs: vec![
+                ("ac1".into(), "first".into(), AcMark::Passed),
+                ("ac2".into(), "second".into(), AcMark::Passed),
+            ],
+        });
+        assert!(r.task_status.is_some());
+        assert!(r.status_height > 0);
+        r.render_prompt_block();
+        assert!(
+            r.task_status.is_none(),
+            "status must be cleared when all ACs passed"
+        );
+        assert_eq!(r.status_height, 0);
+    }
+
+    #[test]
+    fn prompt_block_clears_status_when_phase_is_done() {
+        let mut r = renderer();
+        r.render_task_status(TaskStatus {
+            label: "task".to_string(),
+            phase: "done".to_string(),
+            acs: vec![
+                ("ac1".into(), "first".into(), AcMark::Passed),
+                ("ac2".into(), "second".into(), AcMark::Pending),
+            ],
+        });
+        assert!(r.task_status.is_some());
+        r.render_prompt_block();
+        assert!(
+            r.task_status.is_none(),
+            "status must be cleared when phase is done"
+        );
+    }
+
+    #[test]
+    fn prompt_block_keeps_status_when_task_in_progress() {
+        let mut r = renderer();
+        r.render_task_status(TaskStatus {
+            label: "task".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![
+                ("ac1".into(), "first".into(), AcMark::Passed),
+                ("ac2".into(), "second".into(), AcMark::Pending),
+            ],
+        });
+        assert!(r.task_status.is_some());
+        r.render_prompt_block();
+        assert!(
+            r.task_status.is_some(),
+            "status must persist when task still in progress"
+        );
+    }
+
+    #[test]
+    fn prompt_block_no_panic_without_status() {
+        let mut r = renderer();
+        assert!(r.task_status.is_none());
+        r.render_prompt_block();
+        assert!(r.task_status.is_none());
     }
 }
 
