@@ -291,18 +291,26 @@ impl TextRenderer {
             self.flush_repeated_tool();
         }
         // chela#533 B14: same-name run (differing summaries) batches after BATCH_THRESHOLD.
-        if self.batch_run_name.as_deref() == Some(name) {
-            self.batch_run_count += 1;
+        // chela#551: task-state tools are exempt — each call is a distinct state
+        // transition that updates the pinned status block; batching hides the
+        // incremental AC progress the user expects to see.
+        let batch_exempt = matches!(name, "set_task_goal" | "update_task_ac" | "task_phase");
+        if !batch_exempt {
+            if self.batch_run_name.as_deref() == Some(name) {
+                self.batch_run_count += 1;
+            } else {
+                self.flush_tool_batch();
+                self.batch_run_name = Some(name.to_string());
+                self.batch_run_count = 1;
+            }
+            if self.batch_run_count >= BATCH_THRESHOLD {
+                self.batch_suppressing = true;
+                self.prev_tool_call = None;
+                self.start_spinner("Running tool");
+                return;
+            }
         } else {
             self.flush_tool_batch();
-            self.batch_run_name = Some(name.to_string());
-            self.batch_run_count = 1;
-        }
-        if self.batch_run_count >= BATCH_THRESHOLD {
-            self.batch_suppressing = true;
-            self.prev_tool_call = None;
-            self.start_spinner("Running tool");
-            return;
         }
         self.prev_tool_call = Some((name.to_string(), body.clone()));
         self.write_line(&self.fmt_color("2", &format!("{prefix}{body}")));
@@ -808,11 +816,14 @@ impl TextRenderer {
         self.status_height = 0;
     }
 
-    /// Build the block's lines (separator, header, one per AC). Pure — no I/O,
+    /// Build the block's lines (header, one per AC). Pure — no I/O,
     /// no state mutation — so tests assert on strings without capturing stdout.
+    ///
+    /// chela#551: the top-of-block separator (`────`) was removed — it leaked
+    /// into the scrollback buffer whenever the terminal scrolled, because
+    /// cursor-up escapes cannot reach lines already in the scrollback. The
+    /// `►` header is visually distinctive enough to mark the block boundary.
     fn build_task_status_lines(&self, status: &TaskStatus) -> Vec<String> {
-        let width = self.max_width.min(80);
-        let rule = self.fmt_color("2", &"─".repeat(width));
         let passed = status.passed_count();
         let total = status.acs.len();
         // Review M2: label is model-controlled (goal text) — same single-line,
@@ -863,7 +874,7 @@ impl TextRenderer {
         // Geometry is unaffected: compact mode is 1 content line vs N.
         if status.acs.len() > 3 {
             let compact = self.build_compact_ac_line(status);
-            return vec![rule, header, compact];
+            return vec![header, compact];
         }
         // Review L4: cap rendered rows so the block can never exceed the
         // terminal's height — [{h}F clamps at the top row and a taller
@@ -871,7 +882,7 @@ impl TextRenderer {
         const MAX_AC_ROWS: usize = 15;
         let hidden = status.acs.len().saturating_sub(MAX_AC_ROWS);
         let rows: Vec<&(String, String, AcMark)> = status.acs.iter().take(MAX_AC_ROWS).collect();
-        let mut lines = vec![rule, header];
+        let mut lines = vec![header];
         for (id, description, mark) in rows {
             let (icon, color) = match mark {
                 AcMark::Passed => ("✓", "32"),
@@ -901,22 +912,21 @@ impl TextRenderer {
         lines
     }
 
-    /// chela#517 B11: the one-line AC summary for tasks with more than 3
-    /// criteria — ids grouped by mark, truncated to the block width with
-    /// `+N more` when even the ids do not fit.
+    /// chela#517 B11 + chela#551: one-line AC summary with per-group mark
+    /// icons (✓/·/✗) so the reader can tell passed from pending at a glance.
+    /// The leading `passed/total` was removed — already in the header.
+    ///
+    /// Width budget is tracked in raw display chars (`display_used`), not in
+    /// the ANSI-colored `line` string — `fmt_color` wraps add ~8-10 invisible
+    /// bytes per call that must not consume the 76-col budget.
     fn build_compact_ac_line(&self, status: &TaskStatus) -> String {
-        let passed = status.passed_count();
-        let total = status.acs.len();
-        let icon = if passed == total {
-            self.fmt_color("32", "✓")
-        } else {
-            self.fmt_color("33", "·")
-        };
-        let mut line = format!("  {icon} {passed}/{total}");
-        for (mark, label) in [
-            (AcMark::Passed, "done"),
-            (AcMark::Pending, "pending"),
-            (AcMark::Failed, "failed"),
+        let mut line = String::from(" ");
+        let mut display_used: usize = 1;
+        let mut groups_shown: u32 = 0;
+        for (mark, icon, color) in [
+            (AcMark::Passed, "✓", "32"),
+            (AcMark::Pending, "·", "2"),
+            (AcMark::Failed, "✗", "31"),
         ] {
             let ids: Vec<String> = status
                 .acs
@@ -930,30 +940,40 @@ impl TextRenderer {
             if ids.is_empty() {
                 continue;
             }
-            // Width-fit: the budget is what remains of an 80-col line after
-            // the header segment; drop overflow ids and say how many.
+            // prefix overhead: " icon " for first group, "  ·  icon " for subsequent
+            let prefix_width = if groups_shown == 0 { 3 } else { 7 };
             let mut shown: Vec<String> = Vec::new();
-            let mut used = line.chars().count();
-            let sep = 1; // space between ids
+            let mut budget = display_used + prefix_width;
             for id in &ids {
-                let w = id.chars().count();
-                if used + sep + w > 76 {
+                let w = id.chars().count() + 1;
+                if budget + w > 76 {
                     break;
                 }
                 shown.push(id.clone());
-                used += sep + w;
+                budget += w;
             }
             let hidden = ids.len() - shown.len();
-            let mut seg = shown.join(" ");
-            if hidden > 0 {
-                seg.push_str(&format!(" +{hidden} more"));
+            let seg = if shown.is_empty() {
+                format!("+{hidden} more")
+            } else {
+                let mut s = shown.join(" ");
+                if hidden > 0 {
+                    s.push_str(&format!(" +{hidden} more"));
+                }
+                s
+            };
+            display_used = budget;
+            if groups_shown > 0 {
+                line.push_str(&format!("  {}  ", self.fmt_color("2", "·")));
+            } else {
+                line.push(' ');
             }
             line.push_str(&format!(
-                "  {} {}",
-                self.fmt_color("2", "·"),
+                "{} {}",
+                self.fmt_color(color, icon),
                 self.fmt_color("2", &seg)
             ));
-            let _ = label; // mark grouping is visual (order); label unused
+            groups_shown += 1;
         }
         line
     }
@@ -1011,9 +1031,11 @@ impl TextRenderer {
     }
 
     /// Start a background spinner thread with cyan gradient wave animation.
-    /// chela#517 B6: carries a cost/context snapshot — cost only changes at
-    /// turn end (when the spinner is stopped), so the value captured here is
-    /// exact for the life of this spinner run. No atomics needed.
+    /// chela#517 B6: carries a context snapshot — context % is shown here
+    /// because it does not appear in the status block header.
+    ///
+    /// chela#551: cost removed from spinner — it is already shown in the
+    /// pinned status block header which refreshes on every write_line.
     fn start_spinner(&mut self, label: &str) {
         self.stop_spinner();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1022,7 +1044,6 @@ impl TextRenderer {
         let use_color = self.use_color;
         let delivery_failed = self.delivery_failed.clone();
         let started = Instant::now();
-        let cost_snapshot = self.cumulative_cost;
         let ctx_snapshot = self.last_context_pct;
         self.spinner_handle = Some(thread::spawn(move || {
             let mut tick: u32 = 0;
@@ -1038,12 +1059,7 @@ impl TextRenderer {
                     "Still working"
                 };
                 let time_str = format_elapsed(started.elapsed());
-                // chela#517 B6: append `~$X.XX` and `N% ctx` when known —
-                // cost visibility during a long turn instead of only at end.
                 let mut text = format!("{phrase}... ({time_str})");
-                if cost_snapshot > 0.01 {
-                    text.push_str(&format!(" · ~${cost_snapshot:.2}"));
-                }
                 if let Some(pct) = ctx_snapshot {
                     text.push_str(&format!(" · {pct}% ctx"));
                 }
@@ -1710,18 +1726,17 @@ mod status_line_tests {
     }
 
     #[test]
-    fn block_lines_shape_rule_header_acs() {
+    fn block_lines_shape_header_acs() {
         let r = renderer();
         let lines = r.build_task_status_lines(&sample());
-        // chela#517 B11: 4 ACs > 3 → compact one-line form.
-        assert_eq!(lines.len(), 3, "rule + header + compact AC line");
-        assert!(lines[0].contains("─"), "top separator: {}", lines[0]);
-        assert!(lines[1].contains("#348 status line"), "label: {}", lines[1]);
-        assert!(lines[1].contains("executing"), "phase: {}", lines[1]);
-        assert!(lines[1].contains("2/4"), "count: {}", lines[1]);
-        // Compact line: all four ids grouped after the count.
-        assert!(lines[2].contains("AC1"), "ac1 id: {}", lines[2]);
-        assert!(lines[2].contains("AC3"), "ac3 id: {}", lines[2]);
+        // chela#551: separator removed; chela#517 B11: compact one-line form.
+        assert_eq!(lines.len(), 2, "header + compact AC line");
+        assert!(lines[0].contains("#348 status line"), "label: {}", lines[0]);
+        assert!(lines[0].contains("executing"), "phase: {}", lines[0]);
+        assert!(lines[0].contains("2/4"), "count: {}", lines[0]);
+        // Compact line: ids grouped by mark with mark icons.
+        assert!(lines[1].contains("AC1"), "ac1 id: {}", lines[1]);
+        assert!(lines[1].contains("AC3"), "ac3 id: {}", lines[1]);
     }
 
     #[test]
@@ -1730,10 +1745,9 @@ mod status_line_tests {
         s.acs[3].2 = AcMark::Failed;
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        // chela#517 B11: compact — AC4 still appears (in the failed group);
-        // the count still reads 2 passed / 4 total.
-        assert!(lines[2].contains("AC4"), "failed id: {}", lines[2]);
-        assert!(lines[1].contains("2/4"), "count: {}", lines[1]);
+        // chela#551: no separator; header at [0], compact at [1].
+        assert!(lines[1].contains("AC4"), "failed id: {}", lines[1]);
+        assert!(lines[0].contains("2/4"), "count: {}", lines[0]);
     }
 
     #[test]
@@ -1742,8 +1756,8 @@ mod status_line_tests {
         assert_eq!(r.status_height, 0);
         r.render_task_status(sample());
         assert_eq!(
-            r.status_height, 3,
-            "rule + header + compact AC line (chela#517 B11)"
+            r.status_height, 2,
+            "header + compact AC line (chela#551: no separator)"
         );
         r.clear_status_block();
         assert_eq!(r.status_height, 0);
@@ -1767,15 +1781,16 @@ mod status_line_tests {
         };
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
+        // chela#551: no separator; header at [0], AC at [1].
         assert!(
-            lines[2].chars().count() <= 122,
+            lines[1].chars().count() <= 122,
             "truncated: {}",
-            lines[2].chars().count()
+            lines[1].chars().count()
         );
         assert!(
-            lines[2].contains("…") || lines[2].len() < 300,
+            lines[1].contains("…") || lines[1].len() < 300,
             "truncated: {}",
-            lines[2]
+            lines[1]
         );
     }
 
@@ -1808,11 +1823,12 @@ mod status_line_tests {
         };
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        assert_eq!(lines.len(), 3, "one line per block row — no wrapping");
-        assert!(!lines[1].contains("line2"), "label keeps first line only");
-        assert!(!lines[1].contains("\x1b"), "no raw ESC in label");
-        assert!(!lines[2].contains("second"), "desc keeps first line only");
-        assert!(!lines[2].contains("\x1b"), "no raw ESC in desc");
+        // chela#551: no separator; header at [0], AC at [1].
+        assert_eq!(lines.len(), 2, "one line per block row — no wrapping");
+        assert!(!lines[0].contains("line2"), "label keeps first line only");
+        assert!(!lines[0].contains("\x1b"), "no raw ESC in label");
+        assert!(!lines[1].contains("second"), "desc keeps first line only");
+        assert!(!lines[1].contains("\x1b"), "no raw ESC in desc");
     }
 
     #[test]
@@ -1827,11 +1843,69 @@ mod status_line_tests {
         };
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        // chela#517 B11: compact — 3 lines total; ids width-fit with +N more
-        // (the 15-row cap is superseded by the 1-line form).
-        assert_eq!(lines.len(), 3, "compact form: {lines:?}");
-        assert!(lines[2].contains("0/20"), "counts: {}", lines[2]);
-        assert!(lines[2].contains("+"), "overflow marker: {}", lines[2]);
+        // chela#551: no separator; chela#517 B11: compact — 2 lines total.
+        assert_eq!(lines.len(), 2, "compact form: {lines:?}");
+        assert!(lines[0].contains("0/20"), "counts in header: {}", lines[0]);
+        assert!(lines[1].contains("+"), "overflow marker: {}", lines[1]);
+    }
+
+    #[test]
+    fn compact_ac_width_budget_ignores_ansi_escapes() {
+        // chela#551: width budget must count display chars, not ANSI bytes.
+        // With color on, fmt_color wraps add ~8-10 invisible bytes per call.
+        // Verify that a Failed group (processed last) still shows its ids
+        // when prior groups consumed color overhead.
+        let r = TextRenderer::with_settings(true, 120);
+        let status = TaskStatus {
+            label: "g".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![
+                ("passed1".into(), "d".into(), AcMark::Passed),
+                ("passed2".into(), "d".into(), AcMark::Passed),
+                ("pending1".into(), "d".into(), AcMark::Pending),
+                ("pending2".into(), "d".into(), AcMark::Pending),
+                ("FAILED1".into(), "d".into(), AcMark::Failed),
+            ],
+        };
+        let lines = r.build_task_status_lines(&status);
+        let compact = &lines[1];
+        // Strip ANSI escapes for display-width assertion.
+        let plain: String = compact
+            .replace("\x1b[32m", "")
+            .replace("\x1b[2m", "")
+            .replace("\x1b[31m", "")
+            .replace("\x1b[0m", "");
+        assert!(
+            plain.contains("FAILED1"),
+            "Failed group must be visible even with color on: raw={compact}"
+        );
+    }
+
+    #[test]
+    fn compact_ac_all_overflow_no_double_space() {
+        // chela#551: when all ids overflow, seg = "+N more" (no leading space).
+        let r = TextRenderer::with_settings(false, 120);
+        let long_id = "x".repeat(80);
+        let status = TaskStatus {
+            label: "g".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![
+                (long_id.clone(), "d".into(), AcMark::Pending),
+                ("short".into(), "d".into(), AcMark::Pending),
+                ("another".into(), "d".into(), AcMark::Pending),
+                ("fourth".into(), "d".into(), AcMark::Pending),
+            ],
+        };
+        let lines = r.build_task_status_lines(&status);
+        let compact = &lines[1];
+        assert!(
+            compact.contains("+4 more"),
+            "all-overflow shows +N more: {compact}"
+        );
+        assert!(
+            !compact.contains("  +"),
+            "no double-space before +N more: {compact}"
+        );
     }
 
     #[test]
@@ -1855,8 +1929,9 @@ mod status_line_tests {
         };
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("0/0"), "count: {}", lines[1]);
+        // chela#551: no separator; header only.
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("0/0"), "count: {}", lines[0]);
     }
 }
 
@@ -1997,10 +2072,9 @@ second line",
             ],
         };
         let lines = renderer.build_task_status_lines(&status);
-        // rule + header + 1 compact line = 3 lines (not 7).
-        assert_eq!(lines.len(), 3, "compact: {lines:?}");
-        let compact = &lines[2];
-        assert!(compact.contains("2/5"), "passed count: {compact}");
+        // chela#551: no separator; header + 1 compact line = 2 lines.
+        assert_eq!(lines.len(), 2, "compact: {lines:?}");
+        let compact = &lines[1];
         assert!(compact.contains("ac1"), "passed id: {compact}");
         assert!(compact.contains("ac3"), "pending id: {compact}");
 
@@ -2014,11 +2088,12 @@ second line",
             ],
         };
         let lines = renderer.build_task_status_lines(&small);
-        assert_eq!(lines.len(), 2 + 2, "multi-line stays: {lines:?}");
+        // chela#551: no separator; header + 2 AC rows = 3 lines.
+        assert_eq!(lines.len(), 1 + 2, "multi-line stays: {lines:?}");
     }
 
     #[test]
-    fn spinner_cost_snapshot_b6_and_notification_b3() {
+    fn spinner_context_snapshot_and_notification_b3() {
         let mut renderer = TextRenderer::with_settings(false, 120);
         renderer.render_turn_start(1);
         renderer.render_context_usage(12);
@@ -2318,6 +2393,24 @@ second line",
         assert!(
             !renderer.batch_suppressing,
             "B14 does not engage for identical calls"
+        );
+    }
+
+    #[test]
+    fn task_state_tools_exempt_from_batching() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        for i in 0..8 {
+            renderer.render_tool_call(
+                "update_task_ac",
+                &format!(r#"{{"id":"ac{i}","status":"passed"}}"#),
+            );
+            renderer.render_tool_result("ok", false, Duration::from_millis(10));
+        }
+        assert_eq!(renderer.tool_count, 8, "every call counted");
+        assert!(
+            !renderer.batch_suppressing,
+            "task-state tools never enter batch mode"
         );
     }
 

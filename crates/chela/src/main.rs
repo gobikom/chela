@@ -4173,7 +4173,9 @@ fn handle_model_command(
         return;
     }
     if arg.is_empty() || arg.starts_with('-') {
-        out(&format!("[model] unknown option `{arg}` — use /model, /model --list, or /model <name>"));
+        out(&format!(
+            "[model] unknown option `{arg}` — use /model, /model --list, or /model <name>"
+        ));
         return;
     }
     let normalized = chela_providers::fallback::normalize_model_name(&arg);
