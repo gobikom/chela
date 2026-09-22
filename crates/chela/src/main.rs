@@ -4114,7 +4114,7 @@ fn handle_model_command(
             .map(str::to_string)
             .unwrap_or_else(|| model_for_pricing.clone());
         if models.is_empty() {
-            eprintln!(
+            println!(
                 "Current: {current} (no fallback chain — start with --fallback to enable \
                  /model switching)"
             );
