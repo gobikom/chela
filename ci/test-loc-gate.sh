@@ -689,18 +689,18 @@ expect_line() {
     exit 1
   fi
 }
-expect_line "chela-context = 4239 / 4240 (excluded 2612 test LOC"
+expect_line "chela-context = 4241 / 4250 (excluded 2612 test LOC"
 expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
-expect_line "chela-kernel = 6929 / 7130 (excluded 7212 test LOC"
+expect_line "chela-kernel = 7127 / 7130 (excluded 7432 test LOC"
 expect_line "chela-orchestrate = 1696 / 1700 (excluded 312 test LOC"
-expect_line "chela-policy = 1273 / 2780 (excluded 1319 test LOC"
+expect_line "chela-policy = 1382 / 2780 (excluded 1384 test LOC"
 expect_line "chela-providers = 7135 / 7140 (excluded 6167 test LOC"
-expect_line "chela-rpc = 912 / 1540 (excluded 1007 test LOC)"
+expect_line "chela-rpc = 984 / 1540 (excluded 1012 test LOC)"
 expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
-expect_line "chela-tools = 6740 / 7090 (excluded 5248 test LOC"
-expect_line "chela-transport = 1658 / 2150 (excluded 1585 test LOC"
-expect_line "chela = 4867 / 4900 (excluded 2192 test LOC"
-expect_line "total = 36309 / 37160 (excluded 28258 test LOC)"
+expect_line "chela-tools = 6884 / 7090 (excluded 5317 test LOC"
+expect_line "chela-transport = 1901 / 2150 (excluded 1759 test LOC"
+expect_line "chela = 4900 / 4900 (excluded 2203 test LOC"
+expect_line "total = 37110 / 37160 (excluded 28802 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

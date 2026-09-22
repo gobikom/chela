@@ -1573,6 +1573,24 @@ impl TurnObserver for TextObserver {
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
     }
+    /// chela#517 B3: phase changes render as in-process ⟳ notifications —
+    /// main-thread only, same discipline as render_policy_block above.
+    fn on_phase_change(
+        &mut self,
+        _from: Option<&str>,
+        to: &str,
+        step: Option<u32>,
+        total: Option<u32>,
+        label: Option<&str>,
+    ) {
+        let detail = match (step, total, label) {
+            (Some(s), Some(t), Some(l)) => format!("phase: {to} (step {s}/{t}: {l})"),
+            (Some(s), Some(t), None) => format!("phase: {to} (step {s}/{t})"),
+            (_, _, Some(l)) => format!("phase: {to} ({l})"),
+            _ => format!("phase: {to}"),
+        };
+        lock_renderer(&self.renderer).render_notification("phase", &detail);
+    }
     fn on_verify_started(&mut self, attempt: u32) {
         eprintln!("[verify] starting verification (attempt {attempt})");
     }
@@ -2112,6 +2130,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                             env: entry.env.clone(),
                             cwd: entry.cwd.clone(),
                             timeout_secs: entry.timeout_secs,
+                            // chela#517 B5: --verbose streams MCP stderr live;
+                            // default holds a bounded tail for failure dumps.
+                            verbose: options.verbose,
                         },
                     )
                 })
@@ -2612,6 +2633,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                             env: entry.env.clone(),
                             cwd: entry.cwd.clone(),
                             timeout_secs: entry.timeout_secs,
+                            // chela#517 B5: --verbose streams MCP stderr live;
+                            // default holds a bounded tail for failure dumps.
+                            verbose: options.verbose,
                         },
                     )
                 })
@@ -2787,6 +2811,9 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
         chela_kernel::TurnEnd::AssistantStopped => chela_context::WorkerStatus::Stopped,
         chela_kernel::TurnEnd::DoneFailed => chela_context::WorkerStatus::Failed,
         chela_kernel::TurnEnd::ContextExhausted => chela_context::WorkerStatus::ContextExhausted,
+        // chela#517 A3: no work happened — the input was a duplicate skip. Not
+        // a failure of the worker; closest honest status is Stopped.
+        chela_kernel::TurnEnd::DuplicateSkipped => chela_context::WorkerStatus::Stopped,
     }
 }
 
@@ -4348,6 +4375,9 @@ fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
         TurnEnd::Done | TurnEnd::AssistantStopped => ExitCode::Clean,
         TurnEnd::ContextExhausted => ExitCode::ContextExhausted,
         TurnEnd::DoneFailed => ExitCode::TaskFailed,
+        // chela#517 A3: a skipped duplicate did no work and reported no
+        // failure — the run is clean; the skip is operator-visible on stderr.
+        TurnEnd::DuplicateSkipped => ExitCode::Clean,
     }
 }
 
@@ -4357,6 +4387,8 @@ fn task_outcome_for(ended: TurnEnd) -> TaskOutcome {
         TurnEnd::DoneFailed => TaskOutcome::Failed,
         TurnEnd::AssistantStopped => TaskOutcome::Done,
         TurnEnd::ContextExhausted => TaskOutcome::Exhausted,
+        // chela#517 A3: skipped duplicate — nothing was done, nothing failed.
+        TurnEnd::DuplicateSkipped => TaskOutcome::Done,
     }
 }
 
@@ -4375,6 +4407,7 @@ fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
         TurnEnd::DoneFailed => "done_failure",
         TurnEnd::AssistantStopped => "assistant_stopped",
         TurnEnd::ContextExhausted => "context_exhausted",
+        TurnEnd::DuplicateSkipped => "duplicate_skipped",
     }
 }
 
@@ -5144,13 +5177,15 @@ truncated-stream gap"
             TurnEnd::DoneFailed,
             TurnEnd::AssistantStopped,
             TurnEnd::ContextExhausted,
+            TurnEnd::DuplicateSkipped,
         ];
         for ended in &all {
             match ended {
                 TurnEnd::Done
                 | TurnEnd::DoneFailed
                 | TurnEnd::AssistantStopped
-                | TurnEnd::ContextExhausted => {}
+                | TurnEnd::ContextExhausted
+                | TurnEnd::DuplicateSkipped => {}
             }
         }
         all
@@ -5286,7 +5321,8 @@ truncated-stream gap"
         for ended in all_endings() {
             let clean_label = matches!(
                 stop_reason_for(&summary(ended, false)),
-                "done" | "assistant_stopped"
+                // chela#517 A3: a skipped duplicate is clean — no work, no failure.
+                "done" | "assistant_stopped" | "duplicate_skipped"
             );
             let clean_exit = exit_code_for_completed_turn(ended) == ExitCode::Clean;
             assert_eq!(
@@ -6588,6 +6624,14 @@ truncated-stream gap"
                 WorkerStatus::ContextExhausted,
                 4,
                 "context_exhausted",
+            ),
+            // chela#517 A3: skipped duplicate — stopped status, clean exit,
+            // own wire label.
+            (
+                TurnEnd::DuplicateSkipped,
+                WorkerStatus::Stopped,
+                0,
+                "duplicate_skipped",
             ),
         ];
         for ended in all_endings() {

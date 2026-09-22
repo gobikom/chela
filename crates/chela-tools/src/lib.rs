@@ -59,6 +59,8 @@ pub mod file_ops;
 pub mod http;
 pub mod sandbox;
 
+mod await_reply;
+
 /// Name of the tool the model calls to end the turn.
 ///
 /// Re-exported from the kernel rather than declared twice: the kernel is what acts on this
@@ -296,6 +298,40 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::WorkspaceWrite,
+        },
+        // chela#517 A1: written fresh — no upstream equivalent. The await
+        // half of the ping protocol: one call replaces the sleep+cat polling
+        // loop the kernel observed burning ~15K tokens. Read-only over the
+        // sender's own reply dir (created by agent_send).
+        ToolSpec {
+            name: "await_reply".to_string(),
+            description: "Wait for a reply to an agent_send delegation. Polls \\
+                          {reply_dir}/reply.md at 5s intervals up to timeout_secs \\
+                          (default 300), then returns the reply content. A \\
+                          .consumed marker makes re-calls idempotent. Call \\
+                          agent_send FIRST and use its reply_dir here. NOTE: this \\
+                          call BLOCKS until the reply or timeout — while you have \\
+                          other work, keep timeout_secs modest (e.g. 60) and \\
+                          continue other tasks; only use long waits when there is \\
+                          nothing else to do.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "reply_dir": {
+                        "type": "string",
+                        "description": "Reply directory from agent_send's reply_dir field"
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 600,
+                        "description": "Max seconds to wait (default 300)"
+                    }
+                },
+                "required": ["reply_dir"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
             name: "report_phase".to_string(),
@@ -1756,6 +1792,18 @@ impl ToolExecutor for ChelaToolExecutor {
                 "{tool_name} reached the executor unhandled — task-state tools must be \
                  intercepted by the runtime or bridge"
             )));
+        }
+
+        // chela#517 A1: await_reply is never cacheable — it sleeps for up to
+        // minutes and mutates (.consumed marker). Intercepted before the
+        // cache like ping_reply/agent_send.
+        if tool_name == "await_reply" {
+            let input_value: Value = serde_json::from_str(input)
+                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let max_chars = self.budgets.for_tool(tool_name);
+            return await_reply::run_await_reply(&input_value, max_chars)
+                .map(|rendered| rendered.text)
+                .map_err(ToolError::new);
         }
 
         if tool_name == "agent_send" || tool_name == "agent_list" || tool_name == "agent_status" {
@@ -3456,7 +3504,8 @@ mod tests {
         // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11);
         // chela#311/#312 add report_phase + agent_status (11 -> 13);
         // chela#285 adds task state tools (13 -> 16);
-        // chela#440 adds content_store/peek/load (16 -> 19).
+        // chela#440 adds content_store/peek/load (16 -> 19);
+        // chela#517 A1 adds await_reply (19 -> 20).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -3475,6 +3524,7 @@ mod tests {
                 "ping_reply",
                 "agent_list",
                 "agent_send",
+                "await_reply",
                 "report_phase",
                 "set_task_goal",
                 "update_task_ac",
@@ -3710,7 +3760,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 19);
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 20); // chela#517 A1: +await_reply
     }
 
     struct RestoreBaseUrl(Option<String>);

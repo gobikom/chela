@@ -78,6 +78,18 @@ pub struct TextRenderer {
     status_height: usize,
     /// Cursor control is TTY-only; piped output prints one block per change.
     is_tty: bool,
+    // chela#517 B4: collapse state for consecutive identical tool calls.
+    /// The last rendered (name, summary) pair — set on the FIRST call of a run,
+    /// compared on every later one.
+    prev_tool_call: Option<(String, String)>,
+    /// How many CONSECUTIVE calls matched `prev_tool_call` without being
+    /// rendered (reset when the run is flushed by a different call, a result,
+    /// a turn end, or assistant text).
+    repeat_tool_count: usize,
+    // chela#517 B7: double-prompt guard. `render_prompt_block` does raw
+    // cursor positioning; a second render without an intervening turn would
+    // corrupt the cursor position.
+    prompt_rendered: bool,
 }
 
 impl TextRenderer {
@@ -110,6 +122,9 @@ impl TextRenderer {
             task_status: None,
             status_height: 0,
             is_tty,
+            prev_tool_call: None,
+            repeat_tool_count: 0,
+            prompt_rendered: false,
         }
     }
 
@@ -137,6 +152,9 @@ impl TextRenderer {
             task_status: None,
             status_height: 0,
             is_tty: false,
+            prev_tool_call: None,
+            repeat_tool_count: 0,
+            prompt_rendered: false,
         }
     }
 
@@ -187,6 +205,8 @@ impl TextRenderer {
             self.turn = turn;
             self.tool_count = 0;
             self.turn_start = Some(Instant::now());
+            // chela#517 B7: a new turn makes the next prompt a fresh render.
+            self.prompt_rendered = false;
             if self.interactive && self.use_color && turn > 1 {
                 self.write_line("");
                 let prefix = "── ";
@@ -214,33 +234,96 @@ impl TextRenderer {
     pub fn render_tool_call(&mut self, name: &str, input: &str) {
         self.stop_spinner();
         self.tool_count += 1;
-        let summary = summarize_tool_input(input);
+        // chela#517 B1: for bash calls, a `description` field (when the caller
+        // provided one) says WHAT the call is for — far more readable than a
+        // truncated command that looks identical to its 15 siblings. Fallback
+        // to the summarized input when absent (older agents, other harnesses).
+        let summary = if name == "bash" {
+            bash_call_summary(input)
+        } else {
+            summarize_tool_input(input)
+        };
         let prefix = format!("├─ {name}: ");
-        let body = self.truncate(&summary, display_width(&prefix));
+        let body = self.truncate(&summary, display_width(&prefix)).into_owned();
+        // chela#517 B4: a repeat of the immediately-preceding (name, summary)
+        // is not rendered — it renders once when the run is flushed (see
+        // `flush_repeated_tool`), as `name: summary [×N]`. The count still
+        // ticks (`tool_count`) so turn-end math is unchanged.
+        if let Some((prev_name, prev_summary)) = &self.prev_tool_call {
+            if *prev_name == name && *prev_summary == body {
+                self.repeat_tool_count += 1;
+                self.start_spinner("Running tool");
+                return;
+            }
+            self.flush_repeated_tool();
+        }
+        self.prev_tool_call = Some((name.to_string(), body.clone()));
         self.write_line(&self.fmt_color("2", &format!("{prefix}{body}")));
         self.start_spinner("Running tool");
     }
 
+    /// chela#517 B4: render the collapse marker for a run of identical calls
+    /// just ended, e.g. `├─ bash: "poll reply" [×14, no change]`. No-op when
+    /// the run had no suppressed repeats. Called by a DIFFERENT tool call, by
+    /// `render_tool_result` (result of the LAST of the run), turn end, and
+    /// assistant text — every boundary where the visual run breaks.
+    fn flush_repeated_tool(&mut self) {
+        if self.repeat_tool_count == 0 {
+            return;
+        }
+        if let Some((name, summary)) = self.prev_tool_call.take() {
+            let n = self.repeat_tool_count + 1;
+            self.write_line(
+                &self.fmt_color("2", &format!("├─ {name}: {summary} [×{n}, no change]")),
+            );
+        }
+        self.repeat_tool_count = 0;
+    }
+
     pub fn render_tool_result(&mut self, output: &str, is_error: bool, elapsed: Duration) {
         self.stop_spinner();
+        // chela#517 B4: the result of the last call in a repeated run closes
+        // that run — flush the collapse marker ABOVE this result line.
+        self.flush_repeated_tool();
+        self.prev_tool_call = None;
         let icon = if is_error {
             self.fmt_color("31", "✗")
         } else {
             self.fmt_color("32", "✓")
         };
-        let len = output.chars().count();
         let secs = elapsed.as_secs_f64();
-        let meta = format!("({len} chars) {secs:.1}s");
-        self.write_line(&format!(
-            "{} {icon} {}",
-            self.fmt_color("2", "│  └─"),
-            self.fmt_color("2", &meta),
-        ));
+        // chela#517 B2: an error result shows WHY it failed — the first line
+        // of the error output (up to 60 chars, char-boundary safe) instead of
+        // a bare char count. `(N chars)` stays for success results, where the
+        // full output is already visible above.
+        if is_error {
+            let first_line = output.lines().next().unwrap_or("");
+            let reason: String = first_line.chars().take(60).collect();
+            let meta = format!("{secs:.1}s");
+            self.write_line(&format!(
+                "{} {icon} {} {}",
+                self.fmt_color("2", "│  └─"),
+                self.fmt_color("31", &format!("\"{reason}\"")),
+                self.fmt_color("2", &meta),
+            ));
+        } else {
+            let len = output.chars().count();
+            let meta = format!("({len} chars) {secs:.1}s");
+            self.write_line(&format!(
+                "{} {icon} {}",
+                self.fmt_color("2", "│  └─"),
+                self.fmt_color("2", &meta),
+            ));
+        }
         self.start_spinner("Thinking");
     }
 
     pub fn render_message(&mut self, text: &str) {
         self.stop_spinner();
+        // chela#517 B4: assistant text between tool calls breaks the visual
+        // run — flush before the text renders.
+        self.flush_repeated_tool();
+        self.prev_tool_call = None;
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -275,6 +358,9 @@ impl TextRenderer {
         iterations: usize,
     ) {
         self.stop_spinner();
+        // chela#517 B4: a turn ending closes any unflushed repeat run.
+        self.flush_repeated_tool();
+        self.prev_tool_call = None;
         if let Some(c) = cost {
             self.cumulative_cost += c;
         }
@@ -312,6 +398,16 @@ impl TextRenderer {
     }
 
     pub fn render_prompt_block(&mut self) {
+        // chela#517 B7: the prompt block ends with raw cursor positioning
+        // (`❯` then cursor-up/left escapes on a TTY). Rendering it twice
+        // without an intervening turn replays that dance on the wrong line
+        // and corrupts the cursor. The observed double prompt was two empty
+        // inputs in a row — identical blocks, nothing between. Skip the
+        // second and later renders until `render_turn_start` re-arms.
+        if self.prompt_rendered {
+            return;
+        }
+        self.prompt_rendered = true;
         let rule: String = "─".repeat(self.max_width.min(80));
         self.write_line(&self.fmt_color("2", &rule));
         self.write_line("");
@@ -478,6 +574,29 @@ impl TextRenderer {
         self.start_spinner("Thinking");
     }
 
+    /// chela#517 B3: render an in-process event as a visually distinct
+    /// notification line DURING what would otherwise be spinner-only output.
+    ///
+    /// Mirrors [`Self::render_policy_block`] exactly: stop the spinner, write
+    /// one line, restart the spinner. Main-thread only — callers are
+    /// `TurnObserver` callbacks (`on_policy_block`, `on_phase_change`,
+    /// delegation state changes), which the kernel invokes on the thread
+    /// running the turn. No shared queue, no spinner-thread drain; a
+    /// stdin-based ping notification would need a reader thread and is
+    /// deliberately out of scope (deferred to its own design issue).
+    pub fn render_notification(&mut self, kind: &str, msg: &str) {
+        self.stop_spinner();
+        let icon = match kind {
+            "delegation" => "📨",
+            "warning" => "⚠",
+            "phase" => "⟳",
+            _ => "ℹ",
+        };
+        let line = format!("┃ {icon} {msg}");
+        self.write_line(&self.fmt_color("36", &line));
+        self.start_spinner("Thinking");
+    }
+
     /// Render the /skills listing, optionally filtered by prefix.
     pub fn render_skill_list(&mut self, skills: &[(String, String)], filter: Option<&str>) {
         let filtered: Vec<&(String, String)> = if let Some(prefix) = filter {
@@ -606,14 +725,50 @@ impl TextRenderer {
         let label = label_sanitized.lines().next().unwrap_or("");
         let goal_display = truncate_at_word(label, 50);
         let ac_color = if passed == total { "32" } else { "33" };
-        let header = format!(
-            "{} {}  {}  {}  {}",
+        // chela#517 B8/B9/B10: extra header segments — elapsed (B8), model
+        // name (B9), cumulative cost (B10) — appended between phase and AC
+        // count. Each is omitted when unknown, so the header never carries a
+        // stale placeholder. The block re-pins on every write_line, so the
+        // snapshot refreshes on tool call/result/turn events — not a live
+        // dashboard, by design.
+        let elapsed_secs = self
+            .turn_start
+            .unwrap_or(self.session_start)
+            .elapsed()
+            .as_secs();
+        let mut segments = vec![format_status_elapsed(elapsed_secs)];
+        if !self.model_name.is_empty() {
+            segments.push(self.model_name.clone());
+        }
+        if self.cumulative_cost > 0.01 {
+            segments.push(format!("${:.2}", self.cumulative_cost));
+        }
+        let mut header = format!(
+            "{} {}  {}  {}",
             self.fmt_color("1", "►"),
             self.fmt_color("1", &goal_display),
             self.fmt_color("2", "·"),
             self.fmt_color("36", &status.phase),
-            self.fmt_color(ac_color, &format!("{passed}/{total}")),
         );
+        for seg in &segments {
+            header.push_str(&format!(
+                "  {}  {}",
+                self.fmt_color("2", "·"),
+                self.fmt_color("2", seg)
+            ));
+        }
+        header.push_str(&format!(
+            "  {}",
+            self.fmt_color(ac_color, &format!("{passed}/{total}")),
+        ));
+        // chela#517 B11: >3 ACs collapse to ONE id-only line grouped by mark
+        // (`✓ 2/5 · ac1 ac2 · ac3 ac4 ac5`). The multi-line format stays for
+        // ≤3, where each row's description still fits and is worth the room.
+        // Geometry is unaffected: compact mode is 1 content line vs N.
+        if status.acs.len() > 3 {
+            let compact = self.build_compact_ac_line(status);
+            return vec![rule, header, compact];
+        }
         // Review L4: cap rendered rows so the block can never exceed the
         // terminal's height — [{h}F clamps at the top row and a taller
         // block would corrupt geometry for the rest of the session.
@@ -648,6 +803,63 @@ impl TextRenderer {
             lines.push(self.fmt_color("2", &format!("  … +{hidden} more")));
         }
         lines
+    }
+
+    /// chela#517 B11: the one-line AC summary for tasks with more than 3
+    /// criteria — ids grouped by mark, truncated to the block width with
+    /// `+N more` when even the ids do not fit.
+    fn build_compact_ac_line(&self, status: &TaskStatus) -> String {
+        let passed = status.passed_count();
+        let total = status.acs.len();
+        let icon = if passed == total {
+            self.fmt_color("32", "✓")
+        } else {
+            self.fmt_color("33", "·")
+        };
+        let mut line = format!("  {icon} {passed}/{total}");
+        for (mark, label) in [
+            (AcMark::Passed, "done"),
+            (AcMark::Pending, "pending"),
+            (AcMark::Failed, "failed"),
+        ] {
+            let ids: Vec<String> = status
+                .acs
+                .iter()
+                .filter(|(_, _, m)| *m == mark)
+                .map(|(id, _, _)| {
+                    let sanitized = sanitize_line(id);
+                    sanitized.lines().next().unwrap_or("").to_string()
+                })
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            // Width-fit: the budget is what remains of an 80-col line after
+            // the header segment; drop overflow ids and say how many.
+            let mut shown: Vec<String> = Vec::new();
+            let mut used = line.chars().count();
+            let sep = 1; // space between ids
+            for id in &ids {
+                let w = id.chars().count();
+                if used + sep + w > 76 {
+                    break;
+                }
+                shown.push(id.clone());
+                used += sep + w;
+            }
+            let hidden = ids.len() - shown.len();
+            let mut seg = shown.join(" ");
+            if hidden > 0 {
+                seg.push_str(&format!(" +{hidden} more"));
+            }
+            line.push_str(&format!(
+                "  {} {}",
+                self.fmt_color("2", "·"),
+                self.fmt_color("2", &seg)
+            ));
+            let _ = label; // mark grouping is visual (order); label unused
+        }
+        line
     }
 
     /// Write one already-formatted line + newline, tracking delivery failures
@@ -703,6 +915,9 @@ impl TextRenderer {
     }
 
     /// Start a background spinner thread with cyan gradient wave animation.
+    /// chela#517 B6: carries a cost/context snapshot — cost only changes at
+    /// turn end (when the spinner is stopped), so the value captured here is
+    /// exact for the life of this spinner run. No atomics needed.
     fn start_spinner(&mut self, label: &str) {
         self.stop_spinner();
         let stop = Arc::new(AtomicBool::new(false));
@@ -711,6 +926,8 @@ impl TextRenderer {
         let use_color = self.use_color;
         let delivery_failed = self.delivery_failed.clone();
         let started = Instant::now();
+        let cost_snapshot = self.cumulative_cost;
+        let ctx_snapshot = self.last_context_pct;
         self.spinner_handle = Some(thread::spawn(move || {
             let mut tick: u32 = 0;
             let mut out = io::stdout();
@@ -725,7 +942,15 @@ impl TextRenderer {
                     "Still working"
                 };
                 let time_str = format_elapsed(started.elapsed());
-                let text = format!("{phrase}... ({time_str})");
+                // chela#517 B6: append `~$X.XX` and `N% ctx` when known —
+                // cost visibility during a long turn instead of only at end.
+                let mut text = format!("{phrase}... ({time_str})");
+                if cost_snapshot > 0.01 {
+                    text.push_str(&format!(" · ~${cost_snapshot:.2}"));
+                }
+                if let Some(pct) = ctx_snapshot {
+                    text.push_str(&format!(" · {pct}% ctx"));
+                }
 
                 let rendered = if use_color {
                     let spinner_color = match (tick / 3) % 4 {
@@ -810,6 +1035,32 @@ impl TextRenderer {
         } else {
             Cow::Owned(first_line.chars().take(budget).collect())
         }
+    }
+}
+
+/// chela#517 B1: summary for a bash tool call — the `description` field when
+/// the caller provided one (quoted, so it reads as intent), else the generic
+/// key=value summary. Char-boundary-safe truncation happens in the caller.
+fn bash_call_summary(input: &str) -> String {
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(input) {
+        if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
+            if !desc.trim().is_empty() {
+                return format!("\"{}\"", desc.trim());
+            }
+        }
+    }
+    summarize_tool_input(input)
+}
+
+/// chela#517 B8: compact elapsed for the status header — `45s`, `3m`, `2h 05m`.
+/// Sub-minute precision is noise for a line refreshed on tool activity.
+fn format_status_elapsed(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -1327,19 +1578,15 @@ mod status_line_tests {
     fn block_lines_shape_rule_header_acs() {
         let r = renderer();
         let lines = r.build_task_status_lines(&sample());
-        assert_eq!(lines.len(), 2 + 4, "rule + header + one per AC");
+        // chela#517 B11: 4 ACs > 3 → compact one-line form.
+        assert_eq!(lines.len(), 3, "rule + header + compact AC line");
         assert!(lines[0].contains("─"), "top separator: {}", lines[0]);
         assert!(lines[1].contains("#348 status line"), "label: {}", lines[1]);
         assert!(lines[1].contains("executing"), "phase: {}", lines[1]);
         assert!(lines[1].contains("2/4"), "count: {}", lines[1]);
-        assert!(lines[2].contains("✓"), "passed icon: {}", lines[2]);
+        // Compact line: all four ids grouped after the count.
         assert!(lines[2].contains("AC1"), "ac1 id: {}", lines[2]);
-        assert!(lines[3].contains("✓"), "passed icon: {}", lines[3]);
-        assert!(lines[3].contains("AC2"), "ac2 id: {}", lines[3]);
-        assert!(lines[4].contains("·"), "pending icon: {}", lines[4]);
-        assert!(lines[4].contains("AC3"), "ac3 id: {}", lines[4]);
-        assert!(lines[5].contains("·"), "pending icon: {}", lines[5]);
-        assert!(lines[5].contains("AC4"), "ac4 id: {}", lines[5]);
+        assert!(lines[2].contains("AC3"), "ac3 id: {}", lines[2]);
     }
 
     #[test]
@@ -1348,7 +1595,10 @@ mod status_line_tests {
         s.acs[3].2 = AcMark::Failed;
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        assert!(lines[5].contains("✗"), "failed icon: {}", lines[5]);
+        // chela#517 B11: compact — AC4 still appears (in the failed group);
+        // the count still reads 2 passed / 4 total.
+        assert!(lines[2].contains("AC4"), "failed id: {}", lines[2]);
+        assert!(lines[1].contains("2/4"), "count: {}", lines[1]);
     }
 
     #[test]
@@ -1356,7 +1606,10 @@ mod status_line_tests {
         let mut r = renderer();
         assert_eq!(r.status_height, 0);
         r.render_task_status(sample());
-        assert_eq!(r.status_height, 6, "2 meta + 4 AC lines");
+        assert_eq!(
+            r.status_height, 3,
+            "rule + header + compact AC line (chela#517 B11)"
+        );
         r.clear_status_block();
         assert_eq!(r.status_height, 0);
     }
@@ -1439,8 +1692,11 @@ mod status_line_tests {
         };
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        assert_eq!(lines.len(), 2 + 15 + 1, "15 rows + … +5 more line");
-        assert!(lines.last().unwrap().contains("+5 more"));
+        // chela#517 B11: compact — 3 lines total; ids width-fit with +N more
+        // (the 15-row cap is superseded by the 1-line form).
+        assert_eq!(lines.len(), 3, "compact form: {lines:?}");
+        assert!(lines[2].contains("0/20"), "counts: {}", lines[2]);
+        assert!(lines[2].contains("+"), "overflow marker: {}", lines[2]);
     }
 
     #[test]
@@ -1472,6 +1728,183 @@ mod status_line_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- chela#517 tests ----
+
+    #[test]
+    fn bash_description_preferred_over_command_b1() {
+        let r = bash_call_summary(
+            r#"{"command":"sleep 75; cat /x","description":"Check reply status"}"#,
+        );
+        assert_eq!(r, "\"Check reply status\"");
+        // No description → falls back to the generic summary.
+        let r = bash_call_summary(r#"{"command":"ls -la"}"#);
+        assert!(r.contains("command"));
+        // Malformed JSON → fallback, no panic.
+        let r = bash_call_summary("not json");
+        assert!(!r.is_empty());
+        // Empty description → fallback (not quoted empty string).
+        let r = bash_call_summary(r#"{"command":"ls","description":"  "}"#);
+        assert!(r.contains("command"));
+    }
+
+    #[test]
+    fn error_reason_extracted_first_line_b2() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        // Must not panic on multi-line / empty / long errors; visual check is
+        // via no-panic + state (stdout not captured here).
+        renderer.render_tool_call("bash", r#"{"command":"x"}"#);
+        renderer.render_tool_result(
+            "unknown param: ref
+second line",
+            true,
+            Duration::from_secs_f64(0.1),
+        );
+        renderer.render_tool_call("bash", r#"{"command":"y"}"#);
+        renderer.render_tool_result("", true, Duration::from_secs_f64(0.0));
+        let long: String = "e".repeat(200);
+        renderer.render_tool_call("bash", r#"{"command":"z"}"#);
+        renderer.render_tool_result(&long, true, Duration::from_secs_f64(0.0));
+    }
+
+    #[test]
+    fn consecutive_identical_calls_collapse_b4() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        let input = r#"{"command":"sleep 75; cat /reply","description":"poll"}"#;
+        renderer.render_tool_call("bash", input);
+        for _ in 0..14 {
+            renderer.render_tool_call("bash", input);
+        }
+        // 1 rendered + 14 suppressed.
+        assert_eq!(renderer.repeat_tool_count, 14);
+        // A different call flushes the run and starts a new one.
+        renderer.render_tool_call("bash", r#"{"command":"echo other"}"#);
+        assert_eq!(renderer.repeat_tool_count, 0);
+        assert!(renderer.prev_tool_call.is_some());
+        // Result flushes again.
+        renderer.render_tool_result("ok", false, Duration::from_secs_f64(1.0));
+        assert_eq!(renderer.repeat_tool_count, 0);
+        assert!(renderer.prev_tool_call.is_none());
+        // Turn end with an open run flushes too.
+        renderer.render_tool_call("bash", input);
+        renderer.render_tool_call("bash", input);
+        renderer.render_turn_end("done", Some(0.01), false, 2);
+        assert_eq!(renderer.repeat_tool_count, 0);
+        assert!(renderer.prev_tool_call.is_none());
+    }
+
+    #[test]
+    fn double_prompt_guard_b7() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+        // Second render is skipped (no panic, flag still set).
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+        // New turn re-arms.
+        renderer.render_turn_start(2);
+        assert!(!renderer.prompt_rendered);
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+    }
+
+    #[test]
+    fn status_header_has_elapsed_model_cost_segments_b8_b9_b10() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.set_model_name("glm-5.3");
+        renderer.render_turn_start(1);
+        renderer.render_context_usage(12);
+        renderer.render_turn_end("done", Some(1.42), false, 1);
+        let status = TaskStatus {
+            label: "goal".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![("ac1".into(), "one".into(), AcMark::Passed)],
+        };
+        let lines = renderer.build_task_status_lines(&status);
+        let header = lines.iter().find(|l| l.contains("goal")).expect("header");
+        assert!(header.contains("glm-5.3"), "model in header: {header}");
+        assert!(header.contains("$1.42"), "cost in header: {header}");
+        assert!(header.contains("1/1"), "ac count: {header}");
+        // Elapsed segment present (Ns form — session just started).
+        assert!(header.contains("s"), "elapsed in header: {header}");
+    }
+
+    #[test]
+    fn status_header_omits_unknown_segments_b9_b10() {
+        let renderer = TextRenderer::with_settings(false, 120);
+        let status = TaskStatus {
+            label: "goal".to_string(),
+            phase: "planning".to_string(),
+            acs: vec![("ac1".into(), "one".into(), AcMark::Pending)],
+        };
+        let lines = renderer.build_task_status_lines(&status);
+        let header = lines.iter().find(|l| l.contains("goal")).expect("header");
+        assert!(!header.contains("$"), "no cost placeholder: {header}");
+        // model_name empty — no dangling separator; only one `·`-joined pair set.
+        assert!(!header.ends_with("·"), "no trailing separator: {header}");
+    }
+
+    #[test]
+    fn ac_list_compacts_when_more_than_three_b11() {
+        let renderer = TextRenderer::with_settings(false, 120);
+        let status = TaskStatus {
+            label: "goal".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![
+                ("ac1".into(), "first".into(), AcMark::Passed),
+                ("ac2".into(), "second".into(), AcMark::Passed),
+                ("ac3".into(), "third".into(), AcMark::Pending),
+                ("ac4".into(), "fourth".into(), AcMark::Pending),
+                ("ac5".into(), "fifth".into(), AcMark::Pending),
+            ],
+        };
+        let lines = renderer.build_task_status_lines(&status);
+        // rule + header + 1 compact line = 3 lines (not 7).
+        assert_eq!(lines.len(), 3, "compact: {lines:?}");
+        let compact = &lines[2];
+        assert!(compact.contains("2/5"), "passed count: {compact}");
+        assert!(compact.contains("ac1"), "passed id: {compact}");
+        assert!(compact.contains("ac3"), "pending id: {compact}");
+
+        // ≤3 keeps multi-line format.
+        let small = TaskStatus {
+            label: "goal".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![
+                ("ac1".into(), "first".into(), AcMark::Passed),
+                ("ac2".into(), "second".into(), AcMark::Pending),
+            ],
+        };
+        let lines = renderer.build_task_status_lines(&small);
+        assert_eq!(lines.len(), 2 + 2, "multi-line stays: {lines:?}");
+    }
+
+    #[test]
+    fn spinner_cost_snapshot_b6_and_notification_b3() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        renderer.render_context_usage(12);
+        // B3: render_notification mirrors policy block — must not panic and
+        // leaves the spinner running again.
+        renderer.render_notification("delegation", "Ping from chela-dev");
+        renderer.render_notification("phase", "executing");
+        renderer.render_notification("unknown-kind", "still renders");
+        // B6: snapshot fields exist and render via turn flow without panic.
+        renderer.render_turn_end("done", Some(16.4), false, 3);
+    }
+
+    #[test]
+    fn format_status_elapsed_units() {
+        assert_eq!(format_status_elapsed(45), "45s");
+        assert_eq!(format_status_elapsed(59), "59s");
+        assert_eq!(format_status_elapsed(60), "1m");
+        assert_eq!(format_status_elapsed(195), "3m");
+        assert_eq!(format_status_elapsed(3600), "1h 00m");
+        assert_eq!(format_status_elapsed(7500), "2h 05m");
+    }
 
     #[test]
     fn render_tool_call_formats_correctly() {

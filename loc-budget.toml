@@ -161,7 +161,12 @@ chela-providers = 7140
 # 4067 -> 4110 (chela#489): auto-retry config, estimate_retry_budget_ok, store helpers.
 # 4110 -> 4240 (chela#491): SecretRedactor — exact-value matching engine, incomplete guard,
 # structural JSON redaction, PartialEq/Eq impls (+125 prod LOC).
-chela-context = 4240
+# 4240 -> 4250 (chela#517): await_reply output-budget table entry (+1 entry, +1 comment) —
+# the every_tool_has_its_own_budget guard requires an explicit row per tool; the unknown-tool
+# fallback would silently cap it. Plan's Phase 0 bump missed this crate (only the 6 changed
+# crates were listed); +10 covers the entry with headroom for the feature's context-side
+# needs. Disclosed in the PR for นุด's review. Approved: นุด 2026-09-22 (chela#517 delegation).
+chela-context = 4250
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -501,11 +506,16 @@ chela-store = 414
 # both-set rejection, neither-set rejection.
 # 6909 -> 7013 (chela#512): dead-loop classification tests — OverflowingApi fixture,
 # classified/fails-fast/exhausted_retries-boundary/overflow-phrase tests (+104).
-chela-kernel = 7212
+# 7212 -> 7432 (chela#517): A3 dedup tests (paste-twice skip, no-orphan-push,
+# window expiry, retry-not-dedup), A6 hint tests (incl. review S1 deny-path
+# shape test), A2 repeat-detection tests.
+chela-kernel = 7432
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
-chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
+# 1319 -> 1384 (chela#517): A5 secret-pattern suite — od/.env falsification,
+# marker paths, compound subcommands, metadata allows, benign allows.
+chela-policy = 1384 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -531,7 +541,8 @@ chela-policy = 1319 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 chela-providers = 6167
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
-chela-rpc = 1007
+# 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
+chela-rpc = 1012
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
 # tests, http_validate_url suite (scheme, private v4+v6, allow_private,
@@ -575,7 +586,9 @@ chela-rpc = 1007
 # non-streaming, thinking-only, thinking+tool_use, unknown block/delta types).
 # 5238 -> 5242 (chela#486): provider:None in test ApiError constructions (+4).
 # 5242 -> 5248 (chela#491): bash redactor integration tests (+6 test LOC).
-chela-tools = 5248
+# 5248 -> 5317 (chela#517): await_reply module tests — found+consumed marker,
+# consumed short-circuit, missing dir, timeout, empty dir; spec list +20th tool.
+chela-tools = 5317
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -590,7 +603,9 @@ chela-tools = 5248
 # 1176 -> 1179 (chela#412 Phase 2): ExitCode test updated for Migrated/Blocked.
 # 1179 -> 1180 (chela#412 Phase 2b): ExitCode::Budget test.
 # 1392 -> 1408 (chela#518): model_switch_event_serializes wire-format test.
-chela-transport = 1585
+# 1585 -> 1759 (chela#517): B1 bash-description, B2 error-reason, B4 collapse,
+# B7 prompt guard, B8/B9/B10 header segments, B11 compact AC, B6/B3 smoke.
+chela-transport = 1759
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -631,4 +646,6 @@ chela-transport = 1585
 # --list, multi-space arg, partial non-match).
 # 2082 -> 2192 (chela#512): overflow_after_compaction_exits_four test (+14) and
 # expect_line reflow from ci/update-loc-baselines.sh --apply.
-chela = 2192
+# 2192 -> 2203 (chela#517): DuplicateSkipped rows in the exit/status/wire-label
+# contract tables.
+chela = 2203

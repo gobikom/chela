@@ -1054,7 +1054,7 @@ fn the_kernels_reading_of_success_and_the_tools_echo_of_it_cannot_disagree() {
         let ended_says_success = match ended {
             TurnEnd::Done => true,
             TurnEnd::DoneFailed => false,
-            TurnEnd::AssistantStopped | TurnEnd::ContextExhausted => {
+            TurnEnd::AssistantStopped | TurnEnd::ContextExhausted | TurnEnd::DuplicateSkipped => {
                 panic!("a done call must end the turn via done, got {ended:?}")
             }
         };

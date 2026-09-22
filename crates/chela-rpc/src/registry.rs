@@ -201,6 +201,7 @@ for line in sys.stdin:
             env: HashMap::new(),
             cwd: None,
             timeout_secs: None,
+            verbose: false,
         }
     }
 
@@ -314,6 +315,7 @@ for line in sys.stdin:
                 env: HashMap::new(),
                 cwd: None,
                 timeout_secs: None,
+                verbose: false,
             },
         );
 

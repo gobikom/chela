@@ -118,6 +118,8 @@ const BASH_CAPABILITY: &str = "bash-capability";
 const CREDENTIAL_PATH: &str = "credential-path";
 const SECRET_PATH: &str = "secret-path";
 const CONFINEMENT_OVERRIDE: &str = "confinement-override";
+/// chela#517 A5: secret-LIKE paths caught by name pattern, not configuration.
+const SECRET_PATTERN: &str = "secret-pattern";
 
 /// Commands that only inspect metadata — allowed on secret paths.
 const METADATA_COMMANDS: &[&str] = &["ls", "stat", "test", "["];
@@ -265,7 +267,18 @@ impl PolicyEngine for HeadlessPolicy {
                 policy_id: self.sub_id(SECRET_PATH),
                 reason,
             },
-            None => PolicyDecision::Allow,
+            None => match l2_secret_pattern_check(input) {
+                // chela#517 A5: config-independent pattern guard. l2_secret_check
+                // only knows CONFIGURED paths — the observed leak (od -c on an
+                // unconfigured merger-bot.env) sailed past it. This check matches
+                // secret-like PATH NAMES for content-reading commands regardless
+                // of what the operator configured.
+                Some(reason) => PolicyDecision::Deny {
+                    policy_id: self.sub_id(SECRET_PATTERN),
+                    reason,
+                },
+                None => PolicyDecision::Allow,
+            },
         }
     }
 
@@ -1097,6 +1110,108 @@ fn l2_secret_check(input: &Value, ctx: &PolicyContext) -> Option<String> {
         // Check if this sub-command references any secret path.
         if let Some(reason) = check_tokens_against_secrets(subcmd, cmd_word, ctx) {
             return Some(reason);
+        }
+    }
+    None
+}
+
+/// chela#517 A5: content-reading commands whose argument path LOOKS like a
+/// secret by NAME, regardless of what the operator configured. The observed
+/// leak (`od -c /path/to/merger-bot.env`) sailed past `l2_secret_check` because
+/// that check only knows CONFIGURED `secret_dirs`/`secret_source_paths` — the
+/// path was never configured, so default-deny-on-configured-paths had nothing
+/// to deny on. This check is name-pattern-based instead: a path whose basename
+/// or any component matches `secret`, `token`, `credential`, `password`, or a
+/// `.env` extension, referenced by a content-DUMP command, is denied.
+///
+/// Different mechanism from `l2_secret_check`, and both run: that one is
+/// default-deny on configured paths; this one catches the unconfigured
+/// secret-shaped path. Only the CONTENT-READING commands are gated (see
+/// [`CONTENT_READING_COMMANDS`]); everything else — including the metadata
+/// commands (`ls`, `stat`, `test`, `[`, `wc`, `file`) the issue names as safe
+/// alternatives — passes untouched. `wc -c` and `file` answer structure
+/// questions without revealing content.
+///
+/// Still a text scan, same accepted-risk class as the rest of L2: variable
+/// indirection defeats it, and known bypass classes stay tracked in
+/// gobikom/chela#112. It closes the named-path class the issue observed.
+fn l2_secret_pattern_check(input: &Value) -> Option<String> {
+    let command = input.get("command")?.as_str()?;
+
+    // Same evasion normalisation as l2_secret_check / l2_matrix_check.
+    let unescaped: String = command
+        .replace("\\n", "")
+        .replace("$'", "")
+        .replace("$\"", "")
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '\'' | '"'))
+        .collect();
+
+    for subcmd in split_compound_command(&unescaped) {
+        let subcmd = subcmd.trim();
+        if subcmd.is_empty() {
+            continue;
+        }
+        let cmd_word = match shell_command_word(subcmd) {
+            Some(w) => w,
+            None => continue,
+        };
+        // Only CONTENT-READING commands are gated: cat, od, hexdump, xxd,
+        // strings, head, tail. A `grep secret notes.md` or `ls secrets/` is
+        // not the leak class this closes. Metadata commands are safe by
+        // construction (no content leaves the file).
+        if !CONTENT_READING_COMMANDS.contains(&cmd_word) {
+            continue;
+        }
+        if let Some(reason) = check_tokens_against_secret_patterns(subcmd, cmd_word) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// chela#517 A5: commands whose OUTPUT is (part of) the file's content.
+const CONTENT_READING_COMMANDS: &[&str] =
+    &["cat", "od", "hexdump", "xxd", "strings", "head", "tail"];
+
+/// Substrings that make a path component look like a secret by NAME. Matched
+/// case-insensitively against each component.
+const SECRET_NAME_MARKERS: &[&str] = &["secret", "token", "credential", "password"];
+
+/// Does any path-like token in `subcmd` look like a secret by name?
+fn check_tokens_against_secret_patterns(subcmd: &str, cmd_word: &str) -> Option<String> {
+    for token in path_like_tokens(subcmd) {
+        if token == cmd_word {
+            continue;
+        }
+        // Options are not paths (`head -c 20 x.env` — the `-c` is a flag).
+        if token.starts_with('-') {
+            continue;
+        }
+        // Bare single-component tokens (`merger-bot.env`, `token.txt`) are the
+        // EXACT observed leak shape — token_components deliberately returns
+        // None for them (l2_matrix_check's basename check covers that case
+        // there), so here the token itself is checked as its own component.
+        let components: Vec<&str> = token_components(token).unwrap_or_else(|| vec![token]);
+        for component in &components {
+            let lower = component.to_ascii_lowercase();
+            if SECRET_NAME_MARKERS.iter().any(|m| lower.contains(m)) {
+                return Some(format!(
+                    "`{cmd_word}` on `{token}` is blocked — the path name looks like a \
+                     secret (matches secret/token/credential/password) but is not in the \
+                     configured secret set (chela#517). Use `wc -c` or `file` for \
+                     structure, or re-read via the file-reading tool if you truly need \
+                     the contents."
+                ));
+            }
+            if lower.ends_with(".env") {
+                return Some(format!(
+                    "`{cmd_word}` on `{token}` is blocked — .env files typically hold \
+                     secrets and this one is not in the configured secret set (chela#517). \
+                     Use `wc -c` or `file` for structure, or re-read via the \
+                     file-reading tool if you truly need the contents."
+                ));
+            }
         }
     }
     None
@@ -1952,7 +2067,7 @@ mod tests {
         };
         let decision = HeadlessPolicy.check(
             "bash",
-            &serde_json::json!({"command": "cat ~/.chela/credentials.json"}),
+            &serde_json::json!({"command": "cat ~/.chela/config.toml"}),
             Some(&ctx),
         );
         assert_eq!(decision, PolicyDecision::Allow);
@@ -2706,6 +2821,75 @@ mod tests {
         );
     }
 
+    // ---- L2 secret-pattern tests (chela#517 A5) ----
+
+    fn assert_pattern_denies(command: &str) {
+        let decision = HeadlessPolicy.check("bash", &json!({"command": command}), Some(&ctx()));
+        assert!(
+            matches!(decision, PolicyDecision::Deny { .. }),
+            "expected `{command}` to be denied by the secret-pattern check, got {decision:?}"
+        );
+    }
+
+    fn assert_pattern_allows(command: &str) {
+        let decision = HeadlessPolicy.check("bash", &json!({"command": command}), Some(&ctx()));
+        assert!(
+            matches!(decision, PolicyDecision::Allow),
+            "expected `{command}` to be allowed, got {decision:?}"
+        );
+    }
+
+    /// FALSIFICATION for the observed leak: `od -c` on an UNCONFIGURED
+    /// .env path must be denied. On main (pre-#517) this exact command is
+    /// allowed — the path was never in secrets.yaml, so l2_secret_check had
+    /// nothing to match. Red on main, green after.
+    #[test]
+    fn l2_pattern_blocks_od_on_unconfigured_env_file() {
+        assert_pattern_denies("od -c /home/goko/ops/secrets/merger-bot.env");
+        assert_pattern_denies("od -c merger-bot.env");
+    }
+
+    #[test]
+    fn l2_pattern_blocks_content_readers_on_secret_named_paths() {
+        assert_pattern_denies("cat /etc/myapp/token.txt");
+        assert_pattern_denies("cat /etc/myapp/api-token");
+        assert_pattern_denies("xxd /srv/credentials.bin");
+        assert_pattern_denies("hexdump -C /srv/credential-store.dat");
+        assert_pattern_denies("strings /var/lib/password.db");
+        assert_pattern_denies("head -5 deploy.env");
+        assert_pattern_denies("tail /home/u/.config/secret.yaml");
+        // Marker in a NON-final component counts too — the whole path is secret-shaped.
+        assert_pattern_denies("cat /srv/secrets/api-key.pub");
+        // Case-insensitive match.
+        assert_pattern_denies("cat /srv/API-TOKEN.txt");
+    }
+
+    #[test]
+    fn l2_pattern_blocks_compound_subcommands() {
+        assert_pattern_denies("echo start && od -c merger-bot.env && echo done");
+        assert_pattern_denies("true; cat token.txt; false");
+    }
+
+    #[test]
+    fn l2_pattern_allows_metadata_commands() {
+        // The issue's named safe alternatives: structure without content.
+        assert_pattern_allows("wc -c merger-bot.env");
+        assert_pattern_allows("file merger-bot.env");
+        assert_pattern_allows("stat merger-bot.env");
+        assert_pattern_allows("ls /srv/secrets/");
+    }
+
+    #[test]
+    fn l2_pattern_allows_content_readers_on_benign_paths() {
+        // No secret marker in any component, no .env suffix.
+        assert_pattern_allows("cat /etc/hostname");
+        assert_pattern_allows("head README.md");
+        assert_pattern_allows("od -c /bin/true");
+        // `secrets` in the ARGUMENT TEXT but not in a path token of a
+        // content-reading command (grep is not in CONTENT_READING_COMMANDS).
+        assert_pattern_allows("grep -r secret src/");
+    }
+
     #[test]
     fn l2_secret_dir_blocks_cat() {
         assert_secret_denies("cat /home/user/.secrets/github-token");
@@ -2800,11 +2984,15 @@ mod tests {
         };
         let d = HeadlessPolicy.check(
             "bash",
-            &json!({"command": "cat /home/user/.secrets/key"}),
+            &json!({"command": "cat /home/user/notes/key-layout.txt"}),
             Some(&ctx),
         );
         // Not denied by secret check (may still be denied by other checks).
         // The credential_paths check won't deny this either since the path doesn't match.
+        // chela#517 A5: `/home/user/.secrets/key` is now denied by the
+        // secret-PATTERN check regardless of configuration — the intent of
+        // this test (empty configured dirs don't over-block) is preserved on
+        // a path with no secret-shaped name.
         assert!(
             matches!(d, PolicyDecision::Allow),
             "empty secret_dirs should not block, got {d:?}"

@@ -16,6 +16,45 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// chela#517 B5: per-server held stderr tail for the quiet path.
+const STDERR_HELD_LINES: usize = 20;
+/// chela#517 B5: how many servers' tails are kept for failure dumps.
+const STDERR_TAIL_SERVERS: usize = 8;
+/// chela#517 B5: last-known stderr tails, consulted when an MCP call fails
+/// so the failure path can show what the server said before dying. A Mutex
+/// over a small deque; contended only at connect/shutdown.
+static STDERR_TAILS: std::sync::Mutex<
+    std::collections::VecDeque<(String, std::collections::VecDeque<String>)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// chela#517 B5: on failure, surface the held stderr tail (quiet mode) as
+/// part of the error — the diagnostics the gate kept back.
+fn annotate_with_stderr_tail(server: &str, e: McpError) -> McpError {
+    let tail = take_stderr_tail(server);
+    if tail.is_empty() {
+        return e;
+    }
+    let joined = tail.into_iter().take(5).collect::<Vec<_>>().join(" | ");
+    McpError::Protocol(format!("[{e}] recent stderr: {joined}"))
+}
+
+/// chela#517 B5: drain the held stderr tail for `server` (quiet mode). Empty
+/// when the server was verbose (lines were already streamed) or said nothing.
+#[must_use]
+pub fn take_stderr_tail(server: &str) -> Vec<String> {
+    STDERR_TAILS
+        .lock()
+        .map(|mut tails| {
+            if let Some(pos) = tails.iter().position(|(name, _)| name == server) {
+                let (_, held) = tails.remove(pos).unwrap_or_default();
+                held.into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Debug)]
 pub enum McpError {
     Spawn(String),
@@ -75,6 +114,11 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// chela#517 B5: stream the server's stderr lines live. When false (the
+    /// default), lines are held in a bounded buffer and dumped only when the
+    /// connection breaks — noise-free in the common case, diagnostics kept
+    /// for the failure case.
+    pub verbose: bool,
 }
 
 /// Stdio transport state: the spawned child and its piped streams.
@@ -188,26 +232,55 @@ impl StdioIo {
             .ok_or_else(|| McpError::Spawn("stderr not captured".into()))?;
 
         let server_name = name.to_string();
+        // chela#517 B5: verbose streams live; quiet holds a bounded tail for
+        // the failure path.
+        let verbose = config.verbose;
         let stderr_task = tokio::spawn(async move {
             let reader = BufReader::new(child_stderr);
             let mut lines = reader.lines();
+            let mut held: std::collections::VecDeque<String> =
+                std::collections::VecDeque::with_capacity(STDERR_HELD_LINES);
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
                         if line.len() > MAX_LINE_BYTES {
-                            eprintln!(
-                                "[mcp:{server_name}:stderr] line too long ({} bytes), truncated",
-                                line.len()
-                            );
+                            let note = format!("line too long ({} bytes), truncated", line.len());
+                            if verbose {
+                                eprintln!("[mcp:{server_name}:stderr] {note}");
+                            } else {
+                                held.push_back(note);
+                                if held.len() > STDERR_HELD_LINES {
+                                    held.pop_front();
+                                }
+                            }
                             continue;
                         }
-                        eprintln!("[mcp:{server_name}:stderr] {line}");
+                        if verbose {
+                            eprintln!("[mcp:{server_name}:stderr] {line}");
+                        } else {
+                            held.push_back(line);
+                            if held.len() > STDERR_HELD_LINES {
+                                held.pop_front();
+                            }
+                        }
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        eprintln!("[mcp:{server_name}:stderr] read error: {e}");
+                        held.push_back(format!("read error: {e}"));
                         break;
                     }
+                }
+            }
+            // chela#517 B5: stream EOF alone is a NORMAL shutdown — dumping
+            // the held tail on every clean exit would be exactly the noise
+            // this change removes. The dump happens on the FAILURE path only,
+            // via `take_stderr_tail` when a call errors.
+            if !verbose && !held.is_empty() {
+                if let Ok(mut tails) = STDERR_TAILS.lock() {
+                    if tails.len() >= STDERR_TAIL_SERVERS {
+                        tails.pop_front();
+                    }
+                    tails.push_back((server_name.clone(), held));
                 }
             }
         });
@@ -395,7 +468,9 @@ impl McpClient {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(e)) => {
                 self.broken = true;
-                Err(e)
+                // chela#517 B5: failure path — surface whatever the server
+                // said on stderr before failing (quiet mode held it back).
+                Err(annotate_with_stderr_tail(&self.name, e))
             }
             Err(_) => {
                 self.broken = true;
@@ -765,6 +840,7 @@ def respond(obj):
             env: HashMap::new(),
             cwd: None,
             timeout_secs,
+            verbose: false,
         }
     }
 
@@ -1056,6 +1132,7 @@ for line in sys.stdin:
             env: HashMap::new(),
             cwd: None,
             timeout_secs: None,
+            verbose: false,
         };
         let result = McpClient::connect("bad", &config).await;
         assert!(matches!(result, Err(McpError::Spawn(_))));
@@ -1263,6 +1340,7 @@ for line in sys.stdin:
             env: HashMap::new(),
             cwd: None,
             timeout_secs: Some(5),
+            verbose: false,
         }
     }
 

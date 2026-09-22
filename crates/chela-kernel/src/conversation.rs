@@ -359,6 +359,46 @@ pub fn parse_ping_prefix(text: &str) -> Option<PingContext> {
     })
 }
 
+/// chela#517 A3: how long a seen input hash stays dedup-eligible.
+const INPUT_DEDUP_WINDOW_SECS: u64 = 300;
+/// chela#517 A3: bound on the seen-set — a ring, so long sessions cannot
+/// grow it unboundedly.
+const INPUT_DEDUP_MAX_ENTRIES: usize = 100;
+/// chela#517 A2: how many recent assistant text prefixes are compared.
+const REPEAT_OUTPUT_HISTORY: usize = 4;
+/// chela#517 A2: consecutive-similarity threshold that escalates the warning.
+const REPEAT_OUTPUT_ESCALATE_AT: usize = 3;
+
+/// chela#517 A3: content hash of a user input for dedup. Strips a leading
+/// `[Ping from ...]` / `[Reply from ...]` prefix FIRST — the same body
+/// delivered under two different routing prefixes is still the same body —
+/// then hashes the first 200 chars with FNV-1a (no external crate).
+fn hash_input_body(input: &str) -> u64 {
+    let body = strip_routing_prefix(input);
+    let head: String = body.chars().take(200).collect();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in head.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// chela#517 A3: remove a leading `[Ping from ...]` or `[Reply from ...]`
+/// prefix (bracket-delimited) from an input line, if present. The routing
+/// metadata is delivery framing, not content — dedup compares content.
+fn strip_routing_prefix(input: &str) -> &str {
+    let trimmed = input.trim_start();
+    for marker in ["[Ping from ", "[Reply from "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            if let Some(end) = rest.find(']') {
+                return rest[end + 1..].trim_start();
+            }
+        }
+    }
+    input
+}
+
 /// chela#303: the result of a runtime-driven skill run — the accumulated
 /// (truncation-capped) body plus whether the run stopped on a failure or a
 /// policy denial, so the tool_result carries honest error semantics instead
@@ -839,6 +879,13 @@ pub enum TurnEnd {
     /// every `match` stops compiling until it accounts for the case, where a flag
     /// would let an unconsidered reader fall into the success arm.
     ContextExhausted,
+    /// chela#517 A3: the turn's input was a content duplicate of a recent one
+    /// (same body hash within the dedup window) and was SKIPPED — no provider
+    /// call, no session push. A harness property, like
+    /// [`Self::ContextExhausted`]: it reports what the kernel did, not what
+    /// the model said. A variant (not a flag on another ending) so every
+    /// exhaustive match has to decide how a skipped turn is accounted.
+    DuplicateSkipped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1173,6 +1220,12 @@ pub struct ConversationRuntime<C, T> {
     max_retries: u32,
     /// chela#489: base delay for exponential backoff between retries (seconds).
     retry_backoff_base_secs: f64,
+    /// chela#517 A3: time-windowed seen-set for user-input content hashes.
+    /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
+    seen_user_inputs: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// chela#517 A2: first-100-char prefixes of the last few assistant text
+    /// outputs, for repeated-output detection. Reset on user input.
+    recent_assistant_prefixes: std::collections::VecDeque<String>,
 }
 
 impl CompletedTask {
@@ -1309,6 +1362,8 @@ where
             memory_warned_servers: HashSet::new(),
             max_retries: 2,
             retry_backoff_base_secs: 2.0,
+            seen_user_inputs: std::collections::VecDeque::new(),
+            recent_assistant_prefixes: std::collections::VecDeque::new(),
         }
     }
 
@@ -2374,6 +2429,41 @@ where
     /// task instead of keeping the session live.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         let input_str: String = user_input.into();
+        // chela#517 A3: user-input dedup — content-hash + time-window, ONCE
+        // per logical input (here, not in run_turn_inner, so the transient
+        // retry loop below never mistakes a retry for a duplicate). The
+        // observed failure: stale queue replays delivered the SAME reply
+        // body 7 times, each processed as a fresh instruction. A duplicate
+        // is skipped ENTIRELY — no recall, no session push (an orphan user
+        // role with no assistant reply is a provider 400), no provider call.
+        let input_hash = hash_input_body(&input_str);
+        let now = std::time::Instant::now();
+        while let Some((_, at)) = self.seen_user_inputs.front() {
+            if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
+                self.seen_user_inputs.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] duplicate message skipped (content match within {}m)",
+                INPUT_DEDUP_WINDOW_SECS / 60
+            );
+            return Ok(TurnSummary {
+                assistant_messages: vec![],
+                tool_results: vec![],
+                iterations: 0,
+                usage: chela_context::TokenUsage::default(),
+                context_exhausted: false,
+                ended: TurnEnd::DuplicateSkipped,
+            });
+        }
+        self.seen_user_inputs.push_back((input_hash, now));
+        if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
+            self.seen_user_inputs.pop_front();
+        }
         // chela#288: recall phase — push memory context before the turn.
         let recall_section = self.perform_recall(&input_str);
         if let Some(ref section) = recall_section {
@@ -2421,6 +2511,10 @@ where
                         self.rollback_to_snapshot(&snapshot);
                         self.api_client.rollback_failed_turn();
                         cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+                        // chela#517 A3 review M1: evict this input's hash —
+                        // a FAILED turn never delivered the input's effect, so
+                        // a re-send must process, not DuplicateSkipped.
+                        self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
 
                         let give_up_reason = if !retryable {
                             "non-retryable"
@@ -2550,6 +2644,57 @@ where
             .set_delegation_context(self.delegation_info.clone());
     }
 
+    /// chela#517 A3 test hook: backdate every seen-input timestamp so the
+    /// window-expiry path is testable without real sleeps.
+    #[cfg(test)]
+    fn age_input_dedup_for_test(&mut self, target: std::time::Instant) {
+        for (_, at) in self.seen_user_inputs.iter_mut() {
+            *at = target;
+        }
+    }
+
+    /// chela#517 A2: detect near-identical consecutive assistant text across
+    /// turns. The observed anti-pattern: the model asked the same question 4
+    /// turns running with no new user input, then auto-proceeded. Prefix
+    /// match on the first 100 chars (the model may rephrase the tail); a run
+    /// of `REPEAT_OUTPUT_ESCALATE_AT`+ similar outputs escalates the warning
+    /// to tell the model to change approach or proceed.
+    ///
+    /// Advisory — a stderr line for the operator, never a block. The history
+    /// lives on the runtime and is reset by new user input (see
+    /// `run_turn_inner`).
+    fn check_repeated_output(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let prefix: String = trimmed.chars().take(100).collect();
+        let similar = self
+            .recent_assistant_prefixes
+            .iter()
+            .filter(|p| **p == prefix)
+            .count();
+        self.recent_assistant_prefixes.push_back(prefix);
+        if self.recent_assistant_prefixes.len() > REPEAT_OUTPUT_HISTORY {
+            self.recent_assistant_prefixes.pop_front();
+        }
+        // `similar` counts PRIOR entries with the same prefix; a run of N
+        // identical outputs means N-1 prior matches after the first.
+        let run = similar + 1;
+        if run >= REPEAT_OUTPUT_ESCALATE_AT {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] Warning: your last {run} responses are very similar. \
+                 Consider a different approach or proceed with the best current one."
+            );
+        } else if run >= 2 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] Note: repeated output detected (×{run})."
+            );
+        }
+    }
+
     fn run_turn_inner(
         &mut self,
         user_input: impl Into<String>,
@@ -2602,6 +2747,14 @@ where
                     .set_delegation_context(self.delegation_info.clone());
             }
         }
+        // chela#517 A3: the dedup CHECK+RECORD lives in `run_turn`, OUTSIDE
+        // the retry loop — a retried transient must not be mistaken for a
+        // duplicate of itself. `run_turn_inner` may run many times for one
+        // logical input; the seen-set tracks logical inputs.
+        //
+        // chela#517 A2: fresh user input resets repeated-output tracking.
+        self.recent_assistant_prefixes.clear();
+
         self.session
             .push(ConversationMessage::user_text(user_input));
 
@@ -2671,6 +2824,8 @@ where
                         AssistantEvent::SubprocessToolCall { name, input } => {
                             if !text_buf.is_empty() {
                                 self.observer.on_assistant_text(&text_buf);
+                                // chela#517 A2: mid-stream flush — count it.
+                                self.check_repeated_output(&text_buf);
                                 text_buf.clear();
                             }
                             self.observer.on_tool_call("subprocess", name, input);
@@ -2698,6 +2853,9 @@ where
                 }
                 if !text_buf.is_empty() {
                     self.observer.on_assistant_text(&text_buf);
+                    // chela#517 A2: bridge path — same detection on the
+                    // accumulated text.
+                    self.check_repeated_output(&text_buf);
                 }
 
                 if let Some(usage) = usage {
@@ -2767,7 +2925,12 @@ where
 
             for block in &assistant_message.blocks {
                 match block {
-                    ContentBlock::Text { text } => self.observer.on_assistant_text(text),
+                    ContentBlock::Text { text } => {
+                        self.observer.on_assistant_text(text);
+                        // chela#517 A2: repeated-output detection on the
+                        // direct path.
+                        self.check_repeated_output(text);
+                    }
                     ContentBlock::ToolUse { id, name, input } => {
                         self.observer.on_tool_call(id, name, input);
                     }
@@ -2905,7 +3068,24 @@ where
                                     // A failing tool is data for the model, not a
                                     // crash: it comes back as an error result and
                                     // the loop continues (AC5).
-                                    Err(error) => (error.to_string(), true),
+                                    // chela#517 A6: append an investigation hint —
+                                    // the observed anti-pattern was a silent retry
+                                    // with dropped parameters (no root-cause look).
+                                    // POLICY denials do NOT take the hint: they
+                                    // arrive through the `Deny` arm below with a
+                                    // descriptive reason of their own, and
+                                    // "investigate the error" would misdirect.
+                                    Err(error) => {
+                                        let mut text = error.to_string();
+                                        // Review S2: one chela hint per result.
+                                        if !text.contains("[chela]") {
+                                            text.push_str(
+                                                "\n[chela] Tool failed — investigate the error \
+                                                 above before retrying with different parameters.",
+                                            );
+                                        }
+                                        (text, true)
+                                    }
                                 },
                             };
                             ConversationMessage::tool_result(
@@ -2944,6 +3124,36 @@ where
                     && self.ping_matches_delegation()
                 {
                     self.mark_callback_ac_passed();
+                }
+                // chela#517 A1+A3: a successful await_reply returns the reply
+                // body — the SAME body the ping-reply skill also pastes into
+                // this pane as the next user turn. Seed the dedup seen-set
+                // with its hash so that replay is skipped instead of
+                // processed as a second instruction. Hash the CONTENT field
+                // (the tool envelope wraps it in JSON): the pasted turn is
+                // the bare prefixed body, and hash_input_body strips the
+                // `[Reply from ...]` prefix on both sides, so the two hashes
+                // meet at the body.
+                if tool_name_for_annotation == "await_reply" && !result_is_error(&result_message) {
+                    if let Some(ContentBlock::ToolResult { output, .. }) =
+                        result_message.blocks.first()
+                    {
+                        let body = serde_json::from_str::<serde_json::Value>(output)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("content")
+                                    .and_then(|c| c.as_str())
+                                    .map(str::to_string)
+                            });
+                        if let Some(body) = body {
+                            let seed = hash_input_body(&body);
+                            let now = std::time::Instant::now();
+                            self.seen_user_inputs.push_back((seed, now));
+                            if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
+                                self.seen_user_inputs.pop_front();
+                            }
+                        }
+                    }
                 }
                 // chela#347 Tier 2 (AC4/AC5): annotate the tool result so the
                 // MODEL sees the nudge/warning, not just the operator's stderr.
@@ -3932,6 +4142,37 @@ mod tests {
         }
     }
 
+    /// chela#517 A6 test client: first stream emits a tool call, second
+    /// emits final text — the standard two-iteration tool loop.
+    struct FailOnceThenText {
+        call_count: usize,
+    }
+    impl FailOnceThenText {
+        fn new() -> Self {
+            Self { call_count: 0 }
+        }
+    }
+    impl ApiClient for FailOnceThenText {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.call_count += 1;
+            if self.call_count == 1 {
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "t1".to_string(),
+                        name: "boom".to_string(),
+                        input: r#"{"x":1}"#.to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            } else {
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("gave up".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+    }
+
     // chela#518: a client that does not override the switching surface must
     // degrade to the documented defaults — None/Err/empty — never panic. This
     // is the bare (no --fallback) session's /model behavior, on the same
@@ -3999,6 +4240,200 @@ mod tests {
         ));
     }
 
+    // ---- chela#517 A3: user-input dedup ----
+
+    #[test]
+    fn reply_pasted_twice_within_window_second_skipped() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let body = "[Reply from chela-dev | re: me] PR created: #42";
+        let first = runtime.run_turn(body).expect("first turn runs");
+        assert_ne!(first.ended, TurnEnd::DuplicateSkipped);
+        let second = runtime.run_turn(body).expect("skip is Ok, not Err");
+        assert_eq!(second.ended, TurnEnd::DuplicateSkipped);
+        assert!(second.assistant_messages.is_empty());
+        // Different prefix, same body → still a duplicate (prefix stripped).
+        let third = runtime
+            .run_turn("[Reply from other-agent | re: x] PR created: #42")
+            .expect("turn ok");
+        assert_eq!(third.ended, TurnEnd::DuplicateSkipped);
+        // A DIFFERENT body processes normally.
+        let fourth = runtime.run_turn("new instruction").expect("turn ok");
+        assert_ne!(fourth.ended, TurnEnd::DuplicateSkipped);
+    }
+
+    #[test]
+    fn duplicate_skipped_turn_pushes_no_user_message() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.run_turn("hello").expect("first");
+        let before = runtime.session().messages.len();
+        runtime.run_turn("hello").expect("dup skip");
+        // No user message, no assistant reply — session unchanged by the skip.
+        assert_eq!(runtime.session().messages.len(), before);
+    }
+
+    #[test]
+    fn same_body_after_window_expires_processed() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.run_turn("hello").expect("first");
+        // Age every entry past the window (300s).
+        let target = std::time::Instant::now() - std::time::Duration::from_secs(301);
+        runtime.age_input_dedup_for_test(target);
+        let second = runtime.run_turn("hello").expect("processed");
+        assert_ne!(second.ended, TurnEnd::DuplicateSkipped);
+    }
+
+    // ---- chela#517 A6: error investigation hint ----
+
+    #[test]
+    fn tool_error_result_carries_investigation_hint() {
+        let api_client = FailOnceThenText::new();
+        let tool_executor = StaticToolExecutor::new()
+            .register("boom", |_input| Err(ToolError::new("unknown param: ref")));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            api_client,
+            tool_executor,
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let summary = runtime.run_turn("go").expect("turn completes");
+        let tool_result_text = summary
+            .tool_results
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("tool result present");
+        assert!(tool_result_text.contains("unknown param: ref"));
+        assert!(tool_result_text.contains("investigate the error"));
+    }
+
+    #[test]
+    fn policy_denial_does_not_get_investigation_hint() {
+        // A denial arrives through the Deny arm with its own reason text and
+        // never passes through the executor-error arm that appends the A6
+        // hint — the tool_result output must be EXACTLY the reason.
+        // Uses the module's existing DenyAllPolicy + ToolThenText fixtures
+        // (defined below with a_denied_tool_becomes_an_is_error_tool_result).
+        struct DenyThenText {
+            calls: usize,
+        }
+        impl ApiClient for DenyThenText {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-deny".to_string(),
+                            name: "bash".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("recovered".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DenyThenText { calls: 0 },
+            StaticToolExecutor::new(),
+            Box::new(DenyAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        let summary = runtime.run_turn("go").expect("turn completes");
+        let output = summary
+            .tool_results
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("denied tool result present");
+        assert_eq!(output, "policy denies bash");
+        assert!(
+            !output.contains("investigate the error"),
+            "denials must not carry the executor-error hint"
+        );
+    }
+
+    // ---- chela#517 A2: repeated output detection ----
+
+    #[test]
+    fn repeated_output_detection_counts_similar_prefixes() {
+        // Unit-level check of the helper through a real runtime.
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.check_repeated_output("จะ delegate เลยไหม? ครับ");
+        runtime.check_repeated_output("จะ delegate เลยไหม? ครับ");
+        let similar = runtime
+            .recent_assistant_prefixes
+            .iter()
+            .filter(|p| p.as_str() == "จะ delegate เลยไหม? ครับ")
+            .count();
+        assert_eq!(similar, 2, "run of 2 similar outputs tracked");
+        // Different text resets nothing but adds a distinct prefix.
+        runtime.check_repeated_output("completely different approach");
+        let still = runtime
+            .recent_assistant_prefixes
+            .iter()
+            .filter(|p| p.as_str() == "จะ delegate เลยไหม? ครับ")
+            .count();
+        assert_eq!(still, 2);
+    }
+
+    #[test]
+    fn user_input_resets_repeat_history() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.check_repeated_output("same text");
+        assert_eq!(runtime.recent_assistant_prefixes.len(), 1);
+        runtime.run_turn("new user input").expect("turn");
+        // History was cleared at input; this turn's own output ("done") is
+        // the only entry — the stale "same text" prefix is gone.
+        assert!(
+            !runtime
+                .recent_assistant_prefixes
+                .iter()
+                .any(|p| p == "same text"),
+            "user input clears repeat history"
+        );
+    }
+
     #[test]
     fn every_message_gets_a_stable_id_through_the_loop() {
         let mut runtime = ConversationRuntime::new(
@@ -4063,7 +4498,7 @@ mod tests {
         assert_eq!(summary.iterations, 2);
         assert!(matches!(
             &summary.tool_results[0].blocks[0],
-            ContentBlock::ToolResult { is_error: true, output, .. } if output == "no such file"
+            ContentBlock::ToolResult { is_error: true, output, .. } if output.starts_with("no such file")  // chela#517 A6 appends the investigate hint
         ));
     }
 
