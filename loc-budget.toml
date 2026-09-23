@@ -311,7 +311,24 @@ chela-rpc = 1540
 # McpServerConfig construction sites (+30). Approved: นุด 2026-09-22.
 # 4900 -> 4930 (chela#549): pre-existing overage from #517 marathon (+21 at main
 # be1dcc48, gate was red) + #549 rustfmt fix (+2). Approved: นุด 2026-09-22.
-chela = 4930
+# 4930 -> 5060 (chela#542+#538+#547+#543 batch): version-mismatch probe at
+# startup — version_mismatch_warning + warn_on_binary_version_mismatch (+42);
+# /model polish — model_auth_status local credential check, render_info_block
+# adoption in no-arg/--list, colored chain/list/banner via renderer helpers,
+# --list header (+78); removal of 4 manual re_arm_prompt sites (-8). Real
+# feature code per the issues' ACs; measured 5051/5060. Approval pending นุด —
+# same retroactive pattern as #518/#527 (governance #528).
+# 5060 -> 5110 (round-1 review fixes): version probe gained a 2s deadline +
+# bounded read (review I-1, +28), zai auth arm narrowed to key presence
+# (I-2/Q3, -4), --list loop single hoisted guard (S4, +2), banner deadlock
+# fix (C1, +2), /status color spans restored (S1, +8). Measured 5093/5110.
+# Approval pending นุด — continues the same pending row (governance #528).
+# 5110 -> 5160 (round-2 review fixes): lock_renderer re-entrancy tripwire
+# (RendererGuard wrapper + thread-local depth, review C2 — kills the
+# held-across-relock deadlock class permanently, +44), explicit drop(guard)
+# before info() re-lock (+4), S2 quiet-loader swap actually applied (+2).
+# Measured 5150/5160. Same pending approval (governance #528).
+chela = 5160
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -401,8 +418,17 @@ chela = 4930
 # +200, policy +80, rpc +40, chela binary +30). Approved: นุด 2026-09-22.
 # 37250 -> 37280 (chela#549): pre-existing overage (+4 at main be1dcc48) + #549
 # transport fix (+15) + rustfmt (+2). Approved: นุด 2026-09-22.
+# 37280 -> 37460 (chela UX batch #543+#547+#538+#542): chela binary +128
+# (see the per-crate row), transport +35 (render_info_block + fmt helpers),
+# plus the +6 pre-existing total overage at main 5957cc0fc the gate was
+# already red on. Approval pending นุด — retroactive, governance #528.
+# 37460 -> 37520 (round-1 review fixes): chela +44 (see per-crate row),
+# transport +16 (/status color spans). Measured 37500/37520. Same pending
+# approval.
+# 37520 -> 37570 (round-2): chela +40 (tripwire + C2/S2 fixes). Measured
+# 37557/37570. Same pending approval.
 [total]
-max = 37280
+max = 37570
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -611,7 +637,9 @@ chela-tools = 5317
 # B7 prompt guard, B8/B9/B10 header segments, B11 compact AC, B6/B3 smoke.
 # 1909 -> 1973 (chela#549): prompt_block_clears_status tests — all-passed, phase-done,
 # in-progress retained, no-status no-panic (+64 test LOC).
-chela-transport = 1973
+# 1973 -> 2145 (chela UX batch #543+#547+#538+#542): render_info_block tests,
+# fmt-helper color/plain tests, chain/list/banner tests, info-block re-arm test.
+chela-transport = 2145
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -654,4 +682,7 @@ chela-transport = 1973
 # expect_line reflow from ci/update-loc-baselines.sh --apply.
 # 2192 -> 2203 (chela#517): DuplicateSkipped rows in the exit/status/wire-label
 # contract tables.
-chela = 2203
+# 2203 -> 2242 (chela UX batch): version-mismatch + auth-status tests.
+# 2242 -> 2275 (round-1): nested-lock scan test; 2275 -> 2262 (round-2):
+# scan test replaced by the behavioral tripwire test (smaller).
+chela = 2262

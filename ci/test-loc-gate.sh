@@ -698,9 +698,12 @@ expect_line "chela-providers = 7135 / 7140 (excluded 6167 test LOC"
 expect_line "chela-rpc = 984 / 1540 (excluded 1012 test LOC)"
 expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
 expect_line "chela-tools = 6884 / 7090 (excluded 5317 test LOC"
-expect_line "chela-transport = 2038 / 2150 (excluded 1973 test LOC"
-expect_line "chela = 4923 / 4930 (excluded 2203 test LOC"
-expect_line "total = 37270 / 37280 (excluded 29016 test LOC)"
+# UX batch #543+#547+#538+#542: transport prod 2038 -> 2089 (+51: render_info_block,
+# fmt helpers, /skills + /status routing), tests 1973 -> 2145; chela 4923 -> 5049
+# (+126: version probe, model polish, adoption), tests 2203 -> 2242; total likewise.
+expect_line "chela-transport = 2098 / 2150 (excluded 2145 test LOC"
+expect_line "chela = 5155 / 5160 (excluded 2262 test LOC"
+expect_line "total = 37562 / 37570 (excluded 29247 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

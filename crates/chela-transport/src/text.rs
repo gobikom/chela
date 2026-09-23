@@ -511,7 +511,6 @@ impl TextRenderer {
         if self.prompt_rendered {
             return;
         }
-        self.prompt_rendered = true;
         // chela#549: clear a stale status block before the prompt. When the
         // model completes a task logically (all ACs passed or phase="done")
         // but ends the turn with AssistantStopped instead of calling `done`,
@@ -548,63 +547,109 @@ impl TextRenderer {
             self.delivery_failed.store(true, Ordering::Relaxed);
         }
         let _ = out.flush();
+        // chela#543: mark rendered only AFTER the writes — write_line now
+        // re-arms the flag on every output, and this method's own write_line
+        // calls (rule + blank) must not leave the guard disarmed for the
+        // second-empty-input case it exists for.
+        self.prompt_rendered = true;
     }
 
-    pub fn render_status(&self) {
+    /// chela#547: unified output block for non-task commands (/model,
+    /// /status, /skills). Title bold, each line dim, colors gated on
+    /// `use_color`, and the prompt auto re-arms (chela#543's write_line
+    /// handles it) — a new non-task command needs only this one call.
+    pub fn render_info_block(&mut self, title: &str, lines: &[&str]) {
+        self.write_line("");
+        self.write_line(&self.fmt_color("1", title));
+        for line in lines {
+            self.write_line(&self.fmt_color("2", line));
+        }
+        self.write_line("");
+    }
+
+    /// chela#538: one `/model` chain entry, #530 status-bar color style:
+    /// model name bold white, `[active]` green, `→` separators dim. In
+    /// no-color mode the output is byte-identical to the plain text.
+    pub fn fmt_model_chain_entry(&self, model: &str, is_active: bool) -> String {
+        let name = self.fmt_color("1", model);
+        if is_active {
+            format!("{name}{}", self.fmt_color("32", " [active]"))
+        } else {
+            name
+        }
+    }
+
+    /// chela#538: dim ` → ` separator for the compact chain.
+    pub fn fmt_chain_separator(&self) -> String {
+        self.fmt_color("2", " → ")
+    }
+
+    /// chela#538: dim provider-group header for `--list`.
+    pub fn fmt_provider_header(&self, provider: &str) -> String {
+        self.fmt_color("2", &format!("{provider}:"))
+    }
+
+    /// chela#538: one `--list` model line — bold white name, green
+    /// `[active]`, green/red auth tag.
+    pub fn fmt_model_list_line(
+        &self,
+        model: &str,
+        is_active: bool,
+        auth_ok: Option<bool>,
+    ) -> String {
+        let mut line = format!("  {}", self.fmt_color("1", model));
+        if is_active {
+            line.push_str(&self.fmt_color("32", " [active]"));
+        }
+        match auth_ok {
+            Some(true) => line.push_str(&self.fmt_color("32", " [ok]")),
+            Some(false) => line.push_str(&self.fmt_color("31", " [expired]")),
+            None => {}
+        }
+        line
+    }
+
+    /// chela#538: cyan MODEL switch banner (matches the ═══ style).
+    pub fn fmt_model_banner(&self, from: &str, to: &str) -> String {
+        self.fmt_color("1;36", &format!("═══ MODEL: {from} → {to} ═══"))
+    }
+
+    /// `&mut self` since chela#543: `write_line` re-arms the prompt flag.
+    /// chela#547: routed through [`Self::render_info_block`] — same fields,
+    /// unified title/line styling and prompt re-arm as /model and /skills.
+    pub fn render_status(&mut self) {
         let elapsed = format_elapsed(self.session_start.elapsed());
         let cost_str = if self.cumulative_cost > 0.0 {
             format!("${:.2}", self.cumulative_cost)
         } else {
             "n/a".to_string()
         };
+        // Review S1 (round 1): the ctx threshold color (red ≥80 / yellow
+        // ≥50) and the Model/Cost cyan were deliberate #517 B8-B10
+        // features — restore them as inner spans; render_info_block's dim
+        // wrapper sits outside them, matching the old label-dim/value-cyan
+        // look.
         let (ctx_label, ctx_color) = match self.last_context_pct {
             Some(pct) => (format!("{pct}%"), ctx_threshold_color(pct)),
             None => ("?".to_string(), "2"),
         };
-        self.write_line("");
-        self.write_line(&format!(
-            "{}{}",
-            self.fmt_color("2", "  Model      "),
-            self.fmt_color("36", &self.model_name),
-        ));
-        self.write_line(&format!(
-            "{}{}",
-            self.fmt_color("2", "  Auth       "),
-            self.auth_type,
-        ));
-        self.write_line(&format!(
-            "{}{}",
-            self.fmt_color("2", "  Policy     "),
-            self.policy_name,
-        ));
-        self.write_line(&format!(
-            "{}{} turns · {elapsed}",
-            self.fmt_color("2", "  Session    "),
-            self.turn,
-        ));
-        self.write_line(&format!(
-            "{}{}",
-            self.fmt_color("2", "  Cost       "),
-            self.fmt_color("36", &cost_str),
-        ));
-        self.write_line(&format!(
-            "{}{}{}",
-            self.fmt_color("2", "  Context    "),
-            self.fmt_color(ctx_color, &ctx_label),
-            self.fmt_color("2", " used"),
-        ));
-        self.write_line(&format!(
-            "{}{} discovered",
-            self.fmt_color("2", "  Skills     "),
-            self.skill_count,
-        ));
-        self.write_line(&format!(
-            "{}{} servers {}",
-            self.fmt_color("2", "  MCP        "),
-            self.mcp_server_count,
-            self.fmt_color("32", "✓"),
-        ));
-        self.write_line("");
+        self.render_info_block(
+            "Status",
+            &[
+                &format!("  Model      {}", self.fmt_color("36", &self.model_name)),
+                &format!("  Auth       {}", self.auth_type),
+                &format!("  Policy     {}", self.policy_name),
+                &format!("  Session    {} turns · {elapsed}", self.turn),
+                &format!("  Cost       {}", self.fmt_color("36", &cost_str)),
+                &format!(
+                    "  Context    {}{}",
+                    self.fmt_color(ctx_color, &ctx_label),
+                    self.fmt_color("2", " used")
+                ),
+                &format!("  Skills     {} discovered", self.skill_count),
+                &format!("  MCP        {} servers ✓", self.mcp_server_count),
+            ],
+        );
     }
 
     pub fn render_session_end(&mut self) {
@@ -716,6 +761,10 @@ impl TextRenderer {
     }
 
     /// Render the /skills listing, optionally filtered by prefix.
+    /// chela#547: routed through [`Self::render_info_block`] — unified title
+    /// and line styling, prompt auto re-arm. The trailing fake `❯` line the
+    /// pre-#543 version drew is gone: the REPL renders the real prompt block
+    /// right after, and write_line's auto re-arm guarantees it lands.
     pub fn render_skill_list(&mut self, skills: &[(String, String)], filter: Option<&str>) {
         let filtered: Vec<&(String, String)> = if let Some(prefix) = filter {
             skills.iter().filter(|(n, _)| n.contains(prefix)).collect()
@@ -724,34 +773,32 @@ impl TextRenderer {
         };
 
         if filtered.is_empty() {
-            if let Some(prefix) = filter {
-                self.write_line(&format!("No skills matching \"{prefix}\"."));
+            let msg = if let Some(prefix) = filter {
+                format!("No skills matching \"{prefix}\".")
             } else {
-                self.write_line("No skills discovered.");
-            }
-            self.write_line(&self.fmt_color("2", "❯"));
+                "No skills discovered.".to_string()
+            };
+            self.render_info_block("Skills", &[&msg]);
             return;
         }
 
-        self.write_line("");
-        let header = if let Some(prefix) = filter {
-            format!("Skills matching \"{}\" ({}):", prefix, filtered.len())
+        let title = if let Some(prefix) = filter {
+            format!("Skills matching \"{prefix}\" ({}):", filtered.len())
         } else {
             format!("Available skills ({}):", filtered.len())
         };
-        self.write_line(&self.fmt_color("1", &header));
-        self.write_line("");
 
+        let mut lines: Vec<String> = Vec::new();
         let mut current_ns = String::new();
         for (name, desc) in &filtered {
             let ns = name.split(':').next().unwrap_or("core");
             let ns = if name.contains(':') { ns } else { "core" };
             if ns != current_ns {
                 if !current_ns.is_empty() {
-                    self.write_line("");
+                    lines.push(String::new());
                 }
                 current_ns = ns.to_string();
-                self.write_line(&self.fmt_color("1", &format!("  [{ns}]")));
+                lines.push(format!("  [{ns}]"));
             }
             let desc_truncated = if desc.chars().count() > 60 {
                 let s: String = desc.chars().take(57).collect();
@@ -759,13 +806,11 @@ impl TextRenderer {
             } else {
                 desc.clone()
             };
-            let line = format!("    /{name}");
-            let padded = format!("{line:<40} {}", self.fmt_color("2", &desc_truncated));
-            self.write_line(&padded);
+            lines.push(format!("    /{name:<40} {desc_truncated}"));
         }
-        self.write_line("");
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.render_info_block(&title, &refs);
         self.write_line(&self.fmt_color("2", "Type /skills <prefix> to filter."));
-        self.write_line(&self.fmt_color("2", "❯"));
     }
 
     /// Update last known context usage percentage. The spinner shows it if running.
@@ -1010,9 +1055,14 @@ impl TextRenderer {
     /// Write a line to stdout, tracking delivery failures. chela#348: when a
     /// task-status block is shown, lift it first and re-pin after, so every
     /// rendered line lands ABOVE the block and the block stays at the bottom.
-    /// `&self` (unchanged signature) — the block position is carried in
-    /// `status_height`, and the TTY-only clear/repin writes are best-effort.
-    pub fn write_line(&self, line: &str) {
+    /// chela#543: any successful output invalidates the visible prompt — the
+    /// line scrolled it away — so re-arm `prompt_rendered` here and callers
+    /// no longer need a manual `re_arm_prompt()` before the next
+    /// `render_prompt_block`. `&mut self` for this store (the signature
+    /// change was picked over `Cell<bool>`: every in-crate caller already
+    /// holds `&mut`, only `render_status` was `&self`).
+    pub fn write_line(&mut self, line: &str) {
+        self.prompt_rendered = false;
         let mut out = io::stdout();
         let lifted = self.status_height > 0 && self.is_tty;
         let mut failed: Option<io::Error> = None;
@@ -2086,6 +2136,113 @@ second line",
         renderer.render_turn_end("done", Some(0.01), false, 2);
         assert_eq!(renderer.repeat_tool_count, 0);
         assert!(renderer.prev_tool_call.is_none());
+    }
+
+    // chela#547: render_info_block — structure, color gating, re-arm.
+    #[test]
+    fn info_block_structure_color_and_rearm() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        renderer.render_prompt_block();
+        renderer.render_info_block("Model", &["Current: glm-5.3", "Chain:   a → b"]);
+        // chela#543: output invalidated the prompt — next render runs.
+        assert!(!renderer.prompt_rendered);
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+    }
+
+    // chela#538: /model color tokens — #530 status bar style, gated on
+    // use_color, byte-identical plain text when off.
+    #[test]
+    fn model_chain_entry_colors_and_plain_forms() {
+        let color = TextRenderer::with_settings(true, 120);
+        let active = color.fmt_model_chain_entry("glm-5.3", true);
+        assert!(
+            active.contains("\x1b[1mglm-5.3"),
+            "bold white name: {active:?}"
+        );
+        assert!(
+            active.contains("\x1b[32m [active]"),
+            "green marker: {active:?}"
+        );
+        let idle = color.fmt_model_chain_entry("gpt-5.5", false);
+        assert!(!idle.contains("[active]"));
+
+        let plain = TextRenderer::with_settings(false, 120);
+        assert_eq!(
+            plain.fmt_model_chain_entry("glm-5.3", true),
+            "glm-5.3 [active]"
+        );
+        assert_eq!(plain.fmt_model_chain_entry("gpt-5.5", false), "gpt-5.5");
+        assert_eq!(plain.fmt_chain_separator(), " → ");
+    }
+
+    #[test]
+    fn model_list_entry_auth_tags() {
+        let plain = TextRenderer::with_settings(false, 120);
+        assert_eq!(plain.fmt_provider_header("zai"), "zai:");
+        assert_eq!(
+            plain.fmt_model_list_line("glm-5.3", true, Some(true)),
+            "  glm-5.3 [active] [ok]"
+        );
+        assert_eq!(
+            plain.fmt_model_list_line("gpt-5.5", false, Some(false)),
+            "  gpt-5.5 [expired]"
+        );
+        assert_eq!(plain.fmt_model_list_line("m", false, None), "  m");
+
+        let color = TextRenderer::with_settings(true, 120);
+        let line = color.fmt_model_list_line("glm-5.3", true, Some(true));
+        assert!(line.contains("\x1b[1mglm-5.3"));
+        assert!(line.contains("\x1b[32m [active]"));
+        assert!(line.contains("\x1b[32m [ok]"));
+    }
+
+    // chela#538: the assembled compact chain — provider/ prefix stripped
+    // (that lives in --list), active marker kept, → separators, <80 cols.
+    #[test]
+    fn model_chain_compact_format_assembled() {
+        let renderer = TextRenderer::with_settings(false, 80);
+        let chain = [
+            renderer.fmt_model_chain_entry("glm-5.3", true),
+            renderer.fmt_model_chain_entry("gpt-5.5", false),
+            renderer.fmt_model_chain_entry("claude-sonnet-5", false),
+        ]
+        .join(&renderer.fmt_chain_separator());
+        assert_eq!(chain, "glm-5.3 [active] → gpt-5.5 → claude-sonnet-5");
+        assert!(chain.chars().count() < 80, "must not wrap on 80 cols");
+    }
+
+    #[test]
+    fn model_banner_cyan_when_colored_plain_when_not() {
+        let color = TextRenderer::with_settings(true, 120);
+        let banner = color.fmt_model_banner("glm-5.3", "gpt-5.5");
+        assert!(
+            banner.starts_with("\x1b[1;36m═══ MODEL:"),
+            "cyan bold banner: {banner:?}"
+        );
+        assert!(banner.ends_with("\x1b[0m"));
+
+        let plain = TextRenderer::with_settings(false, 120);
+        assert_eq!(
+            plain.fmt_model_banner("glm-5.3", "gpt-5.5"),
+            "═══ MODEL: glm-5.3 → gpt-5.5 ═══"
+        );
+    }
+
+    // chela#543: write_line auto re-arms the prompt flag.
+    #[test]
+    fn write_line_re_arms_prompt_for_next_render() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+        // A non-task command's output scrolled the prompt away — the flag
+        // must drop so the next render_prompt_block actually renders.
+        renderer.write_line("Current: glm-5.3");
+        assert!(!renderer.prompt_rendered);
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
     }
 
     #[test]

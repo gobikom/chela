@@ -1504,8 +1504,32 @@ impl TurnObserver for VerboseObserver {
 /// Lock the text renderer, recovering from a poisoned mutex with a one-time
 /// diagnostic. Centralizes the `PoisonError::into_inner` pattern so every
 /// call site gets the same recovery + logging behaviour (chela#276 review R2).
-fn lock_renderer(mutex: &Mutex<TextRenderer>) -> std::sync::MutexGuard<'_, TextRenderer> {
-    mutex.lock().unwrap_or_else(|e| {
+fn lock_renderer(mutex: &Mutex<TextRenderer>) -> RendererGuard<'_> {
+    // Review C1/C2 tripwire (round 2): acquiring the renderer mutex while a
+    // guard is already held on this thread deadlocks the non-reentrant Mutex
+    // forever — twice in this PR (nested call in one statement; named guard
+    // outliving its last use across a re-lock). std::sync does not detect
+    // re-entrant acquisition, so a thread-local depth counter does: the
+    // SECOND acquire on a thread panics here instead of hanging production.
+    // Panic-while-held also poisons the mutex, which the recovery path below
+    // handles for OTHER threads — the offending thread dies loudly, the
+    // session does not freeze silently.
+    let already_held = renderer_lock_depth(|d| {
+        let held = d.get() > 0;
+        d.set(d.get() + 1);
+        held
+    });
+    if already_held {
+        // Roll back this attempt's +1 before panicking: a catcher that
+        // swallows the tripwire (call_b_safe on observer paths) must find
+        // the depth balanced, or every later legitimate lock on the thread
+        // would trip spuriously (review round-2 suggestion).
+        renderer_lock_depth(|d| d.set(d.get().saturating_sub(1)));
+        panic!(
+            "lock_renderer re-entered on the same thread — renderer mutex already held (deadlock)"
+        );
+    }
+    let inner = mutex.lock().unwrap_or_else(|e| {
         use std::sync::atomic::{AtomicBool, Ordering};
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
@@ -1514,7 +1538,42 @@ fn lock_renderer(mutex: &Mutex<TextRenderer>) -> std::sync::MutexGuard<'_, TextR
             );
         }
         e.into_inner()
-    })
+    });
+    RendererGuard { inner: Some(inner) }
+}
+
+fn renderer_lock_depth<R>(f: impl FnOnce(&std::cell::Cell<u32>) -> R) -> R {
+    thread_local! {
+        static RENDERER_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    RENDERER_LOCK_DEPTH.with(f)
+}
+
+/// Guard wrapper that decrements the re-entrancy depth on drop. Deref/DerefMut
+/// forward to the underlying MutexGuard so existing call sites are unchanged.
+struct RendererGuard<'a> {
+    inner: Option<std::sync::MutexGuard<'a, TextRenderer>>,
+}
+
+impl std::ops::Deref for RendererGuard<'_> {
+    type Target = TextRenderer;
+    fn deref(&self) -> &TextRenderer {
+        self.inner.as_ref().expect("guard inner present")
+    }
+}
+
+impl std::ops::DerefMut for RendererGuard<'_> {
+    fn deref_mut(&mut self) -> &mut TextRenderer {
+        self.inner.as_mut().expect("guard inner present")
+    }
+}
+
+impl Drop for RendererGuard<'_> {
+    fn drop(&mut self) {
+        // Drop the inner guard FIRST (releases the mutex), then decrement.
+        self.inner.take();
+        renderer_lock_depth(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 /// Maps kernel turn callbacks onto text renderer calls, providing human-readable
@@ -3340,7 +3399,83 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     }
 }
 
+/// chela#542: classify running vs on-disk version strings. `None` when
+/// they match or either is empty/unparseable — the caller stays silent.
+fn version_mismatch_warning(running: &str, on_disk: &str, exe_path: &str) -> Option<String> {
+    let running = running.trim();
+    let on_disk = on_disk.trim();
+    // `chela --version` prints `chela <semver>` — take the last token.
+    let disk_v = on_disk.split_whitespace().last()?.trim();
+    if disk_v.is_empty() || running.is_empty() || running == disk_v {
+        return None;
+    }
+    Some(format!(
+        "[chela] WARNING: running v{running} but {exe_path} is v{disk_v} — restart to pick up new features"
+    ))
+}
+
+/// chela#542: best-effort, non-fatal, NON-HANGING probe — spawn
+/// `<current_exe> --version`, poll with a hard 2s deadline (review I-1: an
+/// ops wrapper shim or half-deployed binary that never exits must not block
+/// the REPL forever), compare with the compiled-in version, warn on stderr
+/// before the loop. Any failure — missing exe, spawn error, deadline
+/// expiry, non-zero exit, non-UTF8 — silently skips the check.
+fn warn_on_binary_version_mismatch() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(mut child) = std::process::Command::new(&exe)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+    if !status.is_some_and(|s| s.success()) {
+        return;
+    }
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+    // Bounded read: a version banner is a few dozen bytes; anything larger
+    // than 256 is not a version string we want to parse anyway.
+    use std::io::Read;
+    let mut raw = vec![0_u8; 256];
+    let Ok(n) = stdout.read(&mut raw) else {
+        return;
+    };
+    let Ok(disk_version) = String::from_utf8(raw[..n].to_vec()) else {
+        return;
+    };
+    if let Some(warning) = version_mismatch_warning(
+        env!("CARGO_PKG_VERSION"),
+        &disk_version,
+        &exe.display().to_string(),
+    ) {
+        eprintln!("{warning}");
+    }
+}
+
 fn run_interactive(options: CommonOptions) -> ExitCode {
+    // chela#542: cheap one-shot subprocess probe before the REPL — a stale
+    // in-memory binary after a deploy is the #542 confusion source.
+    warn_on_binary_version_mismatch();
     let output_format = options.output_format;
     let bundle = match build_runtime(options) {
         Ok(b) => b,
@@ -3555,10 +3690,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &allowed_tools,
                     use_subscription_auth,
                 );
+                // chela#543: write_line re-arms the prompt flag — no manual
+                // re_arm_prompt() needed after non-task commands.
                 if let Some(ref renderer) = text_renderer {
-                    let mut r = lock_renderer(renderer);
-                    r.re_arm_prompt();
-                    r.render_prompt_block();
+                    lock_renderer(renderer).render_prompt_block();
                 }
                 continue;
             }
@@ -3569,18 +3704,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_status();
-                let mut r = lock_renderer(renderer);
-                r.re_arm_prompt();
-                r.render_prompt_block();
+                lock_renderer(renderer).render_prompt_block();
             }
             continue;
         }
         if trimmed == "/skills" || trimmed == "/" {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_skill_list(&skill_summaries, None);
-                let mut r = lock_renderer(renderer);
-                r.re_arm_prompt();
-                r.render_prompt_block();
+                lock_renderer(renderer).render_prompt_block();
             }
             continue;
         }
@@ -3589,9 +3720,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if !prefix.is_empty() {
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
-                    let mut r = lock_renderer(renderer);
-                    r.re_arm_prompt();
-                    r.render_prompt_block();
+                    lock_renderer(renderer).render_prompt_block();
                 }
                 continue;
             }
@@ -4098,6 +4227,39 @@ fn classify_line(raw: &str) -> LineAction {
     }
 }
 
+/// chela#538: best-effort local auth health for one (provider, model),
+/// from on-disk credential stores only — NEVER a network call. `None` when
+/// the provider's credential shape cannot be judged locally (degrade to
+/// omitting the tag rather than guessing).
+fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
+    if provider.eq_ignore_ascii_case("codex") {
+        let auth = chela_providers::codex_auth_store::load_for_profile("default").ok()??;
+        return Some(!auth.is_expired(30));
+    }
+    if provider.eq_ignore_ascii_case("anthropic") {
+        // Review S2: the plain loader eprintln!s a store notice (oauth.rs
+        // #38 fallback reporting) — wrong noise for a display path. The
+        // _with_source variant is the quiet reader.
+        let (set, _source) =
+            chela_providers::oauth::load_oauth_credentials_with_source().ok()??;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return Some(set.expires_at.is_none_or(|at| at > now));
+    }
+    if provider.eq_ignore_ascii_case("zai") {
+        // Review I-2/Q3 (round 1): presence of the KEY is the only honest
+        // local signal — GLM_BASE_URL is routing, not a credential, and
+        // resolve_startup_auth() resolving to AuthSource::None still counted
+        // as ok through .is_ok(). Key-present-but-invalid still reports [ok]
+        // (accepted S1: validity is unknowable without a network call, and
+        // this arm never claims [expired] wrongly).
+        return std::env::var("GLM_API_KEY").is_ok().then_some(true);
+    }
+    None
+}
+
 /// chela#518 Phase 1/3: the `/model` REPL command. `None` shows the current
 /// model and fallback chain; `Some("--list")` lists every switchable candidate
 /// grouped by provider; `Some(name)` normalizes the name, switches to it when
@@ -4127,6 +4289,20 @@ fn handle_model_command(
             println!("{msg}");
         }
     };
+    // chela#547: non-task /model output goes through render_info_block —
+    // unified title/line styling and the chela#543 prompt auto re-arm.
+    // (In stream-json mode the renderer is absent: plain println fallback.)
+    let info = |title: &str, lines: &[&str]| {
+        if let Some(ref renderer) = text_renderer {
+            lock_renderer(renderer).render_info_block(title, lines);
+        } else {
+            println!("{title}");
+            for line in lines {
+                println!("{line}");
+            }
+        }
+    };
+
     let Some(arg) = arg else {
         let models = runtime.api_client_mut().available_models();
         let current = runtime
@@ -4135,41 +4311,95 @@ fn handle_model_command(
             .map(str::to_string)
             .unwrap_or_else(|| model_for_pricing.clone());
         if models.is_empty() {
-            out(&format!(
-                "Current: {current} (no fallback chain — start with --fallback to enable \
-                 /model switching)"
-            ));
+            info(
+                "Model",
+                &[&format!(
+                    "Current: {current} (no fallback chain — start with --fallback to enable \
+                     /model switching)"
+                )],
+            );
             return;
         }
-        out(&format!("Current: {current}"));
-        let chain = models
-            .iter()
-            .map(|(provider, model, is_active)| {
-                let marker = if *is_active { " [active]" } else { "" };
-                format!("{provider}/{model}{marker}")
-            })
-            .collect::<Vec<_>>()
-            .join(" → ");
-        out(&format!("Chain:   {chain}"));
+        // chela#538: compact chain — strip the redundant provider/ prefix
+        // (the group is visible in --list); keep [active] on the current one.
+        // Colors via the renderer when present; plain text otherwise.
+        let chain = if let Some(ref renderer) = text_renderer {
+            let r = lock_renderer(renderer);
+            models
+                .iter()
+                .map(|(_provider, model, is_active)| r.fmt_model_chain_entry(model, *is_active))
+                .collect::<Vec<_>>()
+                .join(&r.fmt_chain_separator())
+        } else {
+            models
+                .iter()
+                .map(|(_provider, model, is_active)| {
+                    let marker = if *is_active { " [active]" } else { "" };
+                    format!("{model}{marker}")
+                })
+                .collect::<Vec<_>>()
+                .join(" → ")
+        };
+        info(
+            "Model",
+            &[&format!("Current: {current}"), &format!("Chain:   {chain}")],
+        );
         return;
     };
     if arg == "--list" {
         let mut models = runtime.api_client_mut().available_models();
         if models.is_empty() {
-            out("No fallback chain — start with --fallback to enable /model switching.");
+            info(
+                "Model",
+                &["No fallback chain — start with --fallback to enable /model switching."],
+            );
             return;
         }
         models.sort_by(|a, b| a.0.cmp(&b.0));
+        // chela#538: auth status per model, from the on-disk credential
+        // stores only — no network call. Providers whose tokens live in
+        // env vars (zai GLM: plain API key) report [ok]; codex profiles
+        // check expires_at; anthropic OAuth checks the saved token set.
+        // Entries are colorized via the renderer when present (#530 style);
+        // the plain-text fallback keeps stream-json mode unchanged.
+        let mut lines: Vec<String> =
+            vec!["Models (grouped by provider, [active] = current):".to_string()];
+        // Review S4 (round 1): one guard for the whole loop — per-row
+        // lock/unlock was style noise (no deadlock, but the file's pattern
+        // is one guard per scope).
+        let mut guard = text_renderer.as_ref().map(|r| lock_renderer(r));
         let mut provider = String::new();
-        for (p, model, is_active) in models {
-            if p != provider {
+        for (p, model, is_active) in &models {
+            let auth = model_auth_status(p, model);
+            if *p != provider {
                 provider = p.clone();
-                out(&format!("{provider}:"));
+                let header = match &mut guard {
+                    Some(r) => r.fmt_provider_header(p),
+                    None => format!("{provider}:"),
+                };
+                lines.push(header);
             }
-            let marker = if is_active { " [active]" } else { "" };
-            out(&format!("  {model}{marker}"));
+            let entry = match &mut guard {
+                Some(r) => r.fmt_model_list_line(model, *is_active, auth),
+                None => {
+                    let marker = if *is_active { " [active]" } else { "" };
+                    let auth_tag = match auth {
+                        Some(true) => " [ok]",
+                        Some(false) => " [expired]",
+                        None => "",
+                    };
+                    format!("  {model}{marker}{auth_tag}")
+                }
+            };
+            lines.push(entry);
         }
-        out("Switch with /model <name> — any known model name is accepted.");
+        lines.push("Switch with /model <name> — any known model name is accepted.".to_string());
+        // Review C2 (round 2): `guard` is a named MutexGuard (Drop at end of
+        // block, NLL does not apply) — it MUST be released before info()
+        // re-locks the same non-reentrant Mutex.
+        drop(guard);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        info("Model", &refs);
         return;
     }
     if arg.is_empty() || arg.starts_with('-') {
@@ -4222,7 +4452,18 @@ fn handle_model_command(
                 from: from.clone(),
                 to: to.clone(),
             });
-            out(&format!("═══ MODEL: {from} → {to} ═══"));
+            // chela#538: cyan banner via the renderer when present; plain
+            // text keeps stream-json / no-color modes unchanged.
+            // Review C1 (round 1): ONE guard — nesting lock_renderer() twice
+            // in one statement deadlocks the non-reentrant Mutex 100% of the
+            // time on this path.
+            if let Some(ref renderer) = text_renderer {
+                let mut r = lock_renderer(renderer);
+                let banner = r.fmt_model_banner(&from, &to);
+                r.write_line(&banner);
+            } else {
+                out(&format!("═══ MODEL: {from} → {to} ═══"));
+            }
             if !in_chain {
                 out(&format!(
                     "[model] {to} was added from its name alone — spelling and auth are \
@@ -6013,6 +6254,68 @@ truncated-stream gap"
                 recall_server: None,
             })
         );
+    }
+
+    // Round-1 C1 + round-2 C2: the renderer mutex was re-acquired while
+    // held twice (nested call in one statement; named guard across a
+    // re-lock) — both hang forever in production. lock_renderer now carries
+    // a re-entrancy tripwire; this test PROVES it fires instead of hanging.
+    #[test]
+    fn renderer_lock_tripwire_panics_on_reentry() {
+        use std::sync::{Arc, Mutex};
+        let renderer = Arc::new(Mutex::new(chela_transport::text::TextRenderer::new()));
+        let first = super::lock_renderer(&renderer);
+        // Same-thread re-acquire while `first` is held: the tripwire must
+        // panic, not block.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = super::lock_renderer(&renderer);
+        }));
+        drop(first);
+        assert!(
+            result.is_err(),
+            "re-entrant lock_renderer must panic (tripwire), not hang"
+        );
+    }
+
+    // chela#542: warning only on a real mismatch.
+    #[test]
+    fn version_mismatch_warning_cases() {
+        use super::version_mismatch_warning;
+        // Match — silent.
+        assert_eq!(
+            version_mismatch_warning("1.33.1", "chela 1.33.1", "/bin/chela"),
+            None
+        );
+        // Mismatch — actionable message names both versions + path.
+        let w = version_mismatch_warning("1.32.0", "chela 1.33.0", "/home/u/ops/bin/chela")
+            .expect("mismatch must warn");
+        assert!(w.contains("running v1.32.0"), "{w}");
+        assert!(w.contains("v1.33.0"), "{w}");
+        assert!(w.contains("/home/u/ops/bin/chela"), "{w}");
+        assert!(w.contains("restart"), "{w}");
+        // Unparseable/empty disk output — silent, never crash.
+        assert_eq!(version_mismatch_warning("1.33.1", "", "/bin/chela"), None);
+        assert_eq!(
+            version_mismatch_warning(
+                "1.33.1",
+                "
+",
+                "/bin/chela"
+            ),
+            None
+        );
+        // Bare semver (no `chela` prefix) still parsed.
+        assert_eq!(
+            version_mismatch_warning("1.33.1", "1.33.1", "/bin/chela"),
+            None
+        );
+    }
+
+    // chela#538: auth status is local-only; unknown providers degrade to
+    // None (no tag) rather than guessing.
+    #[test]
+    fn model_auth_status_unknown_provider_is_none() {
+        assert_eq!(super::model_auth_status("not-a-provider", "m"), None);
     }
 
     #[test]
