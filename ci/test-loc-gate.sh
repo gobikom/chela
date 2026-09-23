@@ -702,8 +702,10 @@ expect_line "chela-tools = 6884 / 7090 (excluded 5317 test LOC"
 # fmt helpers, /skills + /status routing), tests 1973 -> 2145; chela 4923 -> 5049
 # (+126: version probe, model polish, adoption), tests 2203 -> 2242; total likewise.
 expect_line "chela-transport = 2098 / 2150 (excluded 2145 test LOC"
-expect_line "chela = 5155 / 5160 (excluded 2262 test LOC"
-expect_line "total = 37562 / 37570 (excluded 29247 test LOC)"
+# chela#555 rebased onto #553: binary 5155 -> 5171 (select_retry_task),
+# tests 2262 -> 2345; total 37562 -> 37578 (budget 37580).
+expect_line "chela = 5179 / 5180 (excluded 2342 test LOC"
+expect_line "total = 37586 / 37590 (excluded 29327 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

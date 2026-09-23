@@ -3593,11 +3593,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             LineAction::Retry => {
                 // chela#489: /retry — re-inject last failed task.
+                // chela#555: scan BACKWARDS past the 0-turn exhausted husks
+                // that pile up when all models 429 before responding — those
+                // archive with task_state None (set_task_goal never ran) and
+                // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                let retry_info = runtime
-                    .completed_tasks()
-                    .last()
-                    .map(|task| (task.outcome, task.task_state.clone()));
+                let retry_info = select_retry_task(runtime.completed_tasks());
                 match retry_info {
                     Some((outcome, Some(ts)))
                         if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
@@ -3619,6 +3620,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         runtime.restore_task_state(ts);
                         retry_prompt
                     }
+                    // Unreachable while select_retry_task filters on
+                    // task_state.is_some() — kept as the contract guard so a
+                    // helper regression still lands on the right error, not
+                    // the "not a failure" arm (review round). The Some(_)
+                    // arm below is unreachable by the same invariant
+                    // (helper only yields Failed|Exhausted) — both kept
+                    // defensively (dev-glm S1 review round).
                     Some((outcome, None))
                         if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
                     {
@@ -3629,16 +3637,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         emitter.emit_lossy(&Event::Error {
                             code: "retry_failed".to_string(),
                             fatal: false,
-                            message: "last failed task has no saved state to restore".to_string(),
+                            message: "no failed task with saved state to restore".to_string(),
                         });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                "Last failed task has no saved state to restore.",
+                                "No failed task with saved state to restore.",
                                 true,
                             );
                         } else {
-                            eprintln!("[retry] last failed task has no saved state to restore");
+                            eprintln!("[retry] no failed task with saved state to restore");
                         }
                         continue;
                     }
@@ -3663,16 +3671,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         emitter.emit_lossy(&Event::Error {
                             code: "retry_failed".to_string(),
                             fatal: false,
-                            message: "no completed tasks — nothing to retry".to_string(),
+                            message: "no retryable failed task found — nothing to retry"
+                                .to_string(),
                         });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                "No completed tasks. Nothing to retry.",
+                                "No retryable failed task found. Nothing to retry.",
                                 true,
                             );
                         } else {
-                            eprintln!("[retry] no completed tasks — nothing to retry");
+                            eprintln!("[retry] no retryable failed task found — nothing to retry");
                         }
                         continue;
                     }
@@ -4208,6 +4217,22 @@ enum LineAction {
     /// chela#518: `/model` (None → show chain) or `/model <name>|--list`.
     Model(Option<String>),
     Send(String),
+}
+
+/// chela#555: pick the completed task `/retry` should resume. The LAST
+/// `Failed|Exhausted` task WITH saved state, scanning backwards — 0-turn
+/// exhaustion husks (state `None` because `set_task_goal` never ran before
+/// every model 429'd) and later non-failures alike are skipped, so the
+/// recovery flow documented in the all-exhausted hint actually works.
+fn select_retry_task(
+    completed: &[chela_kernel::conversation::CompletedTask],
+) -> Option<(TaskOutcome, Option<TaskState>)> {
+    completed
+        .iter()
+        .rev()
+        .filter(|t| matches!(t.outcome, TaskOutcome::Failed | TaskOutcome::Exhausted))
+        .find(|t| t.task_state.is_some())
+        .map(|t| (t.outcome, t.task_state.clone()))
 }
 
 fn classify_line(raw: &str) -> LineAction {
@@ -4915,6 +4940,7 @@ mod tests {
     }
 
     use super::delegation_callback_outcome;
+    use super::select_retry_task;
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
         exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
@@ -4922,7 +4948,7 @@ mod tests {
         stop_reason_for, today, truncate_prompt, validate_result_path, Cli, CommonOptions,
         LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
-    use chela_kernel::{RuntimeError, TokenUsage, TurnSummary};
+    use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -6316,6 +6342,94 @@ truncated-stream gap"
     #[test]
     fn model_auth_status_unknown_provider_is_none() {
         assert_eq!(super::model_auth_status("not-a-provider", "m"), None);
+    }
+
+    // ---- chela#555: /retry backwards selection ----
+
+    fn husk(n: u32) -> chela_kernel::conversation::CompletedTask {
+        // A 0-turn exhaustion husk: no state (set_task_goal never ran).
+        chela_kernel::conversation::CompletedTask {
+            task_number: n,
+            started_at: std::time::SystemTime::UNIX_EPOCH,
+            ended_at: std::time::SystemTime::UNIX_EPOCH,
+            start_turn: 0,
+            end_turn: 0,
+            turns: 0,
+            cost_usd: 0.0,
+            outcome: TaskOutcome::Exhausted,
+            task_state: None,
+            delegation_info: None,
+        }
+    }
+
+    fn saved_state(id: &str) -> TaskState {
+        TaskState {
+            goal: format!("goal-{id}"),
+            plan: vec![],
+            acceptance_criteria: vec![],
+            phase: chela_kernel::TaskPhase::Executing,
+        }
+    }
+
+    #[test]
+    fn retry_finds_state_from_earlier_task_past_husks() {
+        let mut real = husk(1);
+        real.task_state = Some(saved_state("one"));
+        let done = chela_kernel::conversation::CompletedTask {
+            outcome: TaskOutcome::Done,
+            ..husk(2)
+        };
+        let tasks = vec![real, done, husk(3), husk(4), husk(5)];
+        let (outcome, state) = select_retry_task(&tasks).expect("must find the real task");
+        assert_eq!(outcome, TaskOutcome::Exhausted);
+        assert_eq!(state.expect("state").goal, "goal-one");
+    }
+
+    #[test]
+    fn retry_finds_latest_failed_with_state_before_earlier_exhausted() {
+        // Backwards scan picks the MOST RECENT task with state, not the first.
+        let mut early = husk(1);
+        early.task_state = Some(saved_state("early"));
+        let mut late = husk(2);
+        late.outcome = TaskOutcome::Failed;
+        late.task_state = Some(saved_state("late"));
+        let tasks = vec![early, husk(3), late];
+        let (_, state) = select_retry_task(&tasks).expect("must find late");
+        assert_eq!(state.expect("state").goal, "goal-late");
+    }
+
+    #[test]
+    fn retry_all_husks_no_state_is_none() {
+        let tasks = vec![husk(1), husk(2), husk(3)];
+        assert!(select_retry_task(&tasks).is_none());
+    }
+
+    #[test]
+    fn retry_empty_list_is_none() {
+        assert!(select_retry_task(&[]).is_none());
+    }
+
+    #[test]
+    fn retry_done_tasks_are_skipped() {
+        let mut done_only = husk(1);
+        done_only.outcome = TaskOutcome::Done;
+        done_only.task_state = Some(saved_state("done"));
+        let tasks = vec![done_only];
+        assert!(select_retry_task(&tasks).is_none(), "Done is not retryable");
+    }
+
+    #[test]
+    fn retry_0_turn_husks_do_not_block_recovery() {
+        // The exact #555 shape: real failed task, then N 0-turn husks.
+        let mut real = husk(1);
+        real.outcome = TaskOutcome::Failed;
+        real.task_state = Some(saved_state("real"));
+        let tasks: Vec<_> =
+            std::iter::successors(Some(real), |prev| Some(husk(prev.task_number + 1)))
+                .take(9)
+                .collect();
+        let (_, state) = select_retry_task(&tasks).expect("husks must not block");
+        assert_eq!(state.expect("state").goal, "goal-real");
     }
 
     #[test]

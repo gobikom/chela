@@ -328,7 +328,9 @@ chela-rpc = 1540
 # held-across-relock deadlock class permanently, +44), explicit drop(guard)
 # before info() re-lock (+4), S2 quiet-loader swap actually applied (+2).
 # Measured 5150/5160. Same pending approval (governance #528).
-chela = 5160
+# 5160 -> 5180 (chela#555 rebased): select_retry_task backwards-scan helper
+# (+16 measured on the rebased tree). Approval pending นุด (#528).
+chela = 5180
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -427,8 +429,11 @@ chela = 5160
 # approval.
 # 37520 -> 37570 (round-2): chela +40 (tripwire + C2/S2 fixes). Measured
 # 37557/37570. Same pending approval.
+# 37570 -> 37580 (chela#555 rebased): chela binary +8 net (retry helper).
+# Approval pending นุด (governance #528).
+# Review round: +4 wording/guard-comment. Measured 37582.
 [total]
-max = 37570
+max = 37590
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -685,4 +690,7 @@ chela-transport = 2145
 # 2203 -> 2242 (chela UX batch): version-mismatch + auth-status tests.
 # 2242 -> 2275 (round-1): nested-lock scan test; 2275 -> 2262 (round-2):
 # scan test replaced by the behavioral tripwire test (smaller).
-chela = 2262
+# 2262 -> 2345 (chela#555): select_retry_task tests (husk scan, latest-wins,
+# all-husks, empty, done-skipped, 0-turn compounding).
+# 2345 -> 2342 (review round): successors simplification (dev-glm S3).
+chela = 2342
