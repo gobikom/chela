@@ -1230,6 +1230,14 @@ pub struct ConversationRuntime<C, T> {
     /// step-advance auto-infer that keeps the AC counter moving when the
     /// model reports phases but never calls update_task_ac.
     last_report_step: Option<(String, u32)>,
+    /// chela#560 (AC2): where the turn-start recall section sits in
+    /// `system_prompt`, so a phase-transition recall can replace it in place
+    /// instead of stacking sections. `None` until the first recall fires.
+    recall_section_index: Option<usize>,
+    /// chela#560 (AC2): `system_prompt` length at the start of the current
+    /// turn — turn cleanup truncates back to this, removing recall/retry/
+    /// phase sections pushed during the turn regardless of push order.
+    turn_base_len: usize,
 }
 
 impl CompletedTask {
@@ -1255,6 +1263,20 @@ fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// chela#560 (AC2): the query used when a `task_phase` transition triggers a
+/// mid-turn memory recall. Pure fn (not on the runtime) so the query shape —
+/// goal + new phase + AC ids — is unit-testable without MCP stubs.
+fn phase_recall_query(goal: &str, phase: &str, ac_ids: &[&str]) -> String {
+    let mut query = format!("task phase transition to {phase} — goal: {goal}");
+    if !ac_ids.is_empty() {
+        query.push_str(" acceptance criteria: ");
+        query.push_str(&ac_ids.join(", "));
+    }
+    // Review round 1 (security): the goal is model-set — cap the whole query
+    // at the same 200-char budget build_recall_query applies to user input.
+    query.chars().take(200).collect()
 }
 
 fn task_state_json(state: &TaskState) -> String {
@@ -1338,6 +1360,7 @@ where
         // chela#285 AC5: restored sessions carry task state; the runtime must
         // initialise from it rather than starting fresh.
         let task_state = session.task_state.clone();
+        let turn_base_len = system_prompt.len();
         Self {
             session,
             api_client,
@@ -1369,6 +1392,8 @@ where
             seen_user_inputs: std::collections::VecDeque::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
             last_report_step: None,
+            recall_section_index: None,
+            turn_base_len,
         }
     }
 
@@ -1798,6 +1823,9 @@ where
     }
 
     fn handle_task_tool(&mut self, tool_name: &str, input: &str) -> (String, bool) {
+        // chela#560 (AC2): snapshot the phase before dispatch — a transition
+        // below re-queries memory with phase-aware context.
+        let prev_phase = self.task_state.as_ref().map(|s| s.phase);
         let (output, is_error, updated) =
             apply_task_tool_call(&mut self.task_state, tool_name, input);
         if updated {
@@ -1809,6 +1837,45 @@ where
             }
             self.sync_task_state_to_session();
             self.notify_task_state();
+        }
+        let new_phase = self.task_state.as_ref().map(|s| s.phase);
+        // Review round 1 (code-reviewer M1): a terminal (Done) transition's
+        // recall is truncated away before the next provider request — a
+        // wasted blocking roundtrip on every completed task. None means the
+        // state was cleared — nothing meaningful to query about.
+        let actionable_phase = matches!(new_phase, Some(phase) if phase != TaskPhase::Done);
+        if prev_phase != new_phase && actionable_phase && self.memory_config.recall_enabled {
+            // build_recall_query returns the goal VERBATIM when set — useless
+            // at a transition, where the interesting context IS the new
+            // phase. perform_recall_with_query skips it (v8 CX-F1).
+            let query = phase_recall_query(
+                self.task_state
+                    .as_ref()
+                    .map(|s| s.goal.as_str())
+                    .unwrap_or(""),
+                new_phase.map(|p| p.as_str()).unwrap_or(""),
+                &self
+                    .task_state
+                    .as_ref()
+                    .map(|s| {
+                        s.acceptance_criteria
+                            .iter()
+                            .map(|ac| ac.id.as_str())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            );
+            if let Some(section) = self.perform_recall_with_query(query) {
+                if let Some(idx) = self.recall_section_index {
+                    // Replace in place — no stale sections stack up across
+                    // multiple transitions in one turn.
+                    self.system_prompt[idx] = section;
+                } else {
+                    let insert_at = self.turn_base_len.min(self.system_prompt.len());
+                    self.system_prompt.insert(insert_at, section);
+                    self.recall_section_index = Some(insert_at);
+                }
+            }
         }
         (output, is_error)
     }
@@ -2021,6 +2088,19 @@ where
     }
 
     fn perform_recall(&mut self, user_input: &str) -> Option<String> {
+        let query = self.build_recall_query(user_input)?;
+        self.perform_recall_inner(&query)
+    }
+
+    /// chela#560 (AC2): recall with a pre-built query, bypassing
+    /// `build_recall_query` — that returns the task goal verbatim when one
+    /// is set, so a phase-specific query passed as `user_input` would be
+    /// silently replaced with the bare goal (plan v8 CX-F1).
+    fn perform_recall_with_query(&mut self, query: String) -> Option<String> {
+        self.perform_recall_inner(&query)
+    }
+
+    fn perform_recall_inner(&mut self, query: &str) -> Option<String> {
         if !self.memory_config.recall_enabled || self.memory_config.servers.is_empty() {
             return None;
         }
@@ -2033,6 +2113,15 @@ where
                     std::io::stderr(),
                     "[memory] recall skipped — memory runtime not connected",
                 );
+                // Review round 1 (silent-failure-hunter H2): mirror the
+                // __no_registry arm below — this skip is an error worth an
+                // event, not just a one-time stderr line.
+                self.observer.on_memory_error(&MemoryErrorEvent {
+                    server: "(all)".to_string(),
+                    tool: String::new(),
+                    kind: MemoryErrorKind::NotConnected,
+                    message: "memory runtime not connected".to_string(),
+                });
             }
             return None;
         }
@@ -2054,13 +2143,12 @@ where
             }
             return None;
         }
-        let query = self.build_recall_query(user_input)?;
         let timeout = Duration::from_secs(self.memory_config.recall_timeout_secs);
         let servers = self.memory_config.servers.clone();
         let mut sections = Vec::new();
 
         for server_config in &servers {
-            let arguments = Self::build_recall_arguments(server_config, &query);
+            let arguments = Self::build_recall_arguments(server_config, query);
             let start = std::time::Instant::now();
             let rt = self.memory_runtime.as_ref().unwrap();
             let registry = self.memory_mcp.as_mut().unwrap();
@@ -2083,10 +2171,17 @@ where
                     if !text.trim().is_empty() {
                         sections.push(format!("[{}] {}", server_config.server, text));
                     }
+                    // Review round 1 (silent-failure-hunter M4): re-arm the
+                    // warn-once keys so a server that recovers logs its NEXT
+                    // failure — without this, a mid-session death looks like
+                    // a one-off forever.
+                    self.memory_warned_servers.remove(&server_config.server);
+                    self.memory_warned_servers
+                        .remove(format!("{}:timeout", server_config.server).as_str());
                     self.observer.on_memory_recall(&MemoryRecallEvent {
                         server: server_config.server.clone(),
                         tool: server_config.recall_tool.clone(),
-                        query: query.clone(),
+                        query: query.to_string(),
                         result_len: text.len(),
                         duration_ms,
                     });
@@ -2166,7 +2261,10 @@ where
         if !self.memory_config.learn_enabled || self.memory_config.servers.is_empty() {
             return;
         }
-        if turn_summary.ended != TurnEnd::Done {
+        // chela#560 (AC2): failed turns are the most instructive — learn
+        // from them too, with a [FAILED] prefix so the lesson is searchable.
+        let failed = turn_summary.ended == TurnEnd::DoneFailed;
+        if turn_summary.ended != TurnEnd::Done && !failed {
             return;
         }
         if self.memory_runtime.is_none() || self.memory_mcp.is_none() {
@@ -2188,9 +2286,24 @@ where
             return;
         }
 
+        let prefix = if failed { "[FAILED] " } else { "" };
         let done_summary = turn_summary
             .done_summary()
+            .or_else(|| {
+                // Review round 1 (silent-failure-hunter M3): a failed turn
+                // without a done summary is exactly the instructive kind —
+                // fall back to the last assistant text instead of persisting
+                // a contentless "(no summary)" lesson.
+                if failed {
+                    turn_summary.last_assistant_text(200)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| "(no summary)".to_string());
+        // The prefixed payload keeps goal/tool context intact in the
+        // `[chela-learn]` line below.
+        let payload = format!("{prefix}{done_summary}");
 
         // Collect deduplicated tool names.
         let tool_names: Vec<String> = turn_summary
@@ -2217,7 +2330,7 @@ where
             .unwrap_or_default();
 
         let content = format!(
-            "[chela-learn]{goal_section} summary={done_summary}. Tools used: {}",
+            "[chela-learn]{goal_section} summary={payload}. Tools used: {}",
             tool_names.join(", "),
         );
 
@@ -2245,6 +2358,12 @@ where
             let duration_ms = start.elapsed().as_millis() as u64;
             match result {
                 Ok(Ok(_)) => {
+                    // Review round 1 (silent-failure-hunter M4): re-arm the
+                    // warn-once keys on learn success, same as recall.
+                    self.memory_warned_servers
+                        .remove(format!("{}:learn", server_config.server).as_str());
+                    self.memory_warned_servers
+                        .remove(format!("{}:learn:timeout", server_config.server).as_str());
                     self.observer.on_memory_learn(&MemoryLearnEvent {
                         server: server_config.server.clone(),
                         tool: server_config.learn_tool.clone(),
@@ -2543,10 +2662,18 @@ where
         if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
             self.seen_user_inputs.pop_front();
         }
+        // chela#560 (AC2): everything pushed from here on — turn-start
+        // recall, retry hints, phase-transition recall — is turn-scoped.
+        // Truncating back to this length at cleanup removes ALL of them
+        // regardless of push order (replaces the pop()-based cleanup whose
+        // correctness depended on that order).
+        let turn_base_len = self.system_prompt.len();
+        self.turn_base_len = turn_base_len;
         // chela#288: recall phase — push memory context before the turn.
         let recall_section = self.perform_recall(&input_str);
         if let Some(ref section) = recall_section {
             self.system_prompt.push(section.clone());
+            self.recall_section_index = Some(self.system_prompt.len() - 1);
         }
         let mut snapshot = TurnSnapshot {
             message_count: self.session.messages.len(),
@@ -2561,20 +2688,24 @@ where
         let backoff_base = self.retry_backoff_base_secs;
         let mut retry_prompt_pushed = false;
 
-        let cleanup_prompts = |this: &mut Self, recall: bool, retry: bool| {
-            if retry {
-                this.system_prompt.pop();
-            }
-            if recall {
-                this.system_prompt.pop();
-            }
+        let cleanup_prompts = |this: &mut Self, base_len: usize| {
+            // Review round 1 (silent-failure-hunter L): the hook inserts at
+            // this.turn_base_len while cleanup truncates to the local — a
+            // future mid-turn write to the field would silently desync the
+            // two. Assert they agree so the desync is loud in debug builds.
+            debug_assert_eq!(
+                base_len, this.turn_base_len,
+                "cleanup base must match the field the phase hook inserts at"
+            );
+            this.system_prompt.truncate(base_len);
+            this.recall_section_index = None;
         };
 
         loop {
             let result = self.run_turn_inner(&input_str);
             match result {
                 Ok(summary) => {
-                    cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+                    cleanup_prompts(self, turn_base_len);
                     self.perform_learn(&summary);
                     return Ok(summary);
                 }
@@ -2589,7 +2720,7 @@ where
                     if !retryable || !within_budget || !budget_ok {
                         self.rollback_to_snapshot(&snapshot);
                         self.api_client.rollback_failed_turn();
-                        cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+                        cleanup_prompts(self, turn_base_len);
                         // chela#517 A3 review M1: evict this input's hash —
                         // a FAILED turn never delivered the input's effect, so
                         // a re-send must process, not DuplicateSkipped.
@@ -2631,7 +2762,7 @@ where
                             max_retries,
                         );
                         if self.compact_now() {
-                            cleanup_prompts(self, recall_section.is_some(), retry_prompt_pushed);
+                            cleanup_prompts(self, turn_base_len);
                             // chela#512: compaction gave up while the request
                             // still overflows — re-sending cannot succeed.
                             // Return the classified error so callers advise
@@ -4145,9 +4276,10 @@ impl SkillPreparer for StaticToolExecutor {
 #[cfg(test)]
 mod tests {
     use super::{
-        done_reported_success, reported_success_field, ApiClient, ApiRequest, AssistantEvent,
-        ConversationRuntime, RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor,
-        StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
+        done_reported_success, phase_recall_query, reported_success_field, ApiClient, ApiRequest,
+        AssistantEvent, ConversationRuntime, RuntimeError, SkillExecution, SkillPreparer,
+        StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver,
+        TurnSummary, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -6303,6 +6435,470 @@ mod tests {
             .task_state()
             .and_then(|s| s.acceptance_criteria.iter().find(|ac| ac.id == id))
             .map(|ac| ac.status)
+    }
+
+    // ---- chela#560: phase-transition recall + turn cleanup ----
+
+    #[test]
+    fn phase_recall_query_includes_goal_and_acs() {
+        // Review round 1: exact equality — contains() alone could pass with
+        // a mangled separator or missing AC join.
+        assert_eq!(
+            phase_recall_query("add auth", "executing", &["unit-tests", "e2e"]),
+            "task phase transition to executing — goal: add auth acceptance criteria: unit-tests, e2e"
+        );
+        // Empty-ACs branch: no dangling separator.
+        assert_eq!(
+            phase_recall_query("g", "verifying", &[]),
+            "task phase transition to verifying — goal: g"
+        );
+    }
+
+    #[test]
+    fn truncate_turn_base_len_cleans_all_sections() {
+        // The cleanup invariant chela#560 relies on: truncation to the
+        // turn-start length removes every turn-scoped section no matter
+        // the order recall/retry/phase-recall were pushed in.
+        let mut prompt: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
+        let base = prompt.len();
+        prompt.push("recall".into());
+        prompt.push("retry".into());
+        prompt.truncate(base);
+        assert_eq!(prompt.len(), 3);
+    }
+
+    /// A python3 MCP server that records every `tools/call` query argument
+    /// to a log file and returns a canned recall section.
+    fn mem_stub_script(log_path: &str) -> String {
+        format!(
+            r#"
+import sys, json
+def respond(obj):
+    print(json.dumps(obj), flush=True)
+for line in sys.stdin:
+    req = json.loads(line.strip())
+    method = req.get('method', '')
+    rid = req.get('id')
+    if method == 'initialize':
+        respond({{'jsonrpc': '2.0', 'id': rid, 'result': {{
+            'protocolVersion': '2025-03-26', 'capabilities': {{}},
+            'serverInfo': {{'name': 'mem-stub', 'version': '0.1'}}}}}})
+    elif method == 'notifications/initialized':
+        pass
+    elif method == 'tools/list':
+        respond({{'jsonrpc': '2.0', 'id': rid, 'result': {{'tools': [
+            {{'name': 'search', 'description': 'search',
+              'inputSchema': {{'type': 'object', 'properties': {{'query': {{'type': 'string'}}}}}}}}]}}}})
+    elif method == 'tools/call':
+        params = req.get('params', {{}})
+        with open('{log_path}', 'a') as f:
+            f.write(json.dumps(params.get('arguments', {{}})) + '\n')
+        respond({{'jsonrpc': '2.0', 'id': rid, 'result': {{
+            'content': [{{'type': 'text', 'text': 'stubbed recall body'}}]}}}})
+    elif method == 'shutdown':
+        sys.exit(0)
+    else:
+        respond({{'jsonrpc': '2.0', 'id': rid, 'error': {{
+            'code': -32601, 'message': 'not found'}}}})
+"#
+        )
+    }
+
+    /// Scripts the direct-API tool loop: set_task_goal → task_phase(executing)
+    /// → final text. The phase transition mid-turn is what fires the
+    /// phase-recall hook.
+    struct TaskToolPhaseClient {
+        call_count: usize,
+    }
+    impl TaskToolPhaseClient {
+        fn new() -> Self {
+            Self { call_count: 0 }
+        }
+    }
+    impl ApiClient for TaskToolPhaseClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.call_count += 1;
+            match self.call_count {
+                1 => Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "t1".to_string(),
+                        name: "set_task_goal".to_string(),
+                        input: r#"{"goal":"deploy the service","acceptance_criteria":[{"id":"ac1","description":"one"},{"id":"ac2","description":"two"}]}"#.to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])),
+                2 => Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "t2".to_string(),
+                        name: "task_phase".to_string(),
+                        input: r#"{"phase":"executing"}"#.to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])),
+                3 => Ok(finished(vec![
+                    AssistantEvent::TextDelta("working".to_string()),
+                    AssistantEvent::MessageStop,
+                ])),
+                _ => Err(RuntimeError::new("unexpected extra API call")),
+            }
+        }
+    }
+
+    #[test]
+    fn phase_transition_recall_requeries_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("chela-560-recall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mem_stub.py");
+        std::fs::write(
+            &script,
+            mem_stub_script(dir.join("queries.log").to_str().unwrap()),
+        )
+        .unwrap();
+        let log_path = dir.join("queries.log");
+        std::fs::write(&log_path, "").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server_config = chela_rpc::mcp::McpServerConfig {
+            command: Some("python3".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec![script.to_string_lossy().to_string()],
+            env: std::collections::HashMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            verbose: false,
+        };
+        let client = rt
+            .block_on(async {
+                chela_rpc::mcp::McpClient::connect("mem-stub", &server_config).await
+            })
+            .expect("stub server should connect");
+        let registry = chela_rpc::McpRegistry::from_clients(vec![client]).unwrap();
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TaskToolPhaseClient::new(),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys-a".to_string(), "sys-b".to_string()],
+        )
+        .with_memory_mcp(registry)
+        .with_memory_runtime(rt)
+        .with_memory_config(crate::config::MemoryConfig {
+            servers: vec![crate::config::MemoryServerConfig {
+                server: "mem-stub".to_string(),
+                recall_tool: "search".to_string(),
+                recall_args: serde_json::json!({}),
+                learn_tool: "save".to_string(),
+                learn_args: serde_json::json!({}),
+            }],
+            ..crate::config::MemoryConfig::default()
+        });
+        let base_len = runtime.system_prompt.len();
+        // Review round 1: the input is deliberately DIFFERENT from the goal so
+        // the turn-start assertion below can actually discriminate the two
+        // recall paths (the old fixture reused one string for both).
+        let summary = runtime.run_turn("please deploy").expect("turn should run");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+
+        // CX2-F2: the recorded query from the stub proves
+        // perform_recall_with_query ran with the PHASE-SPECIFIC query —
+        // perform_recall alone would have sent the bare goal.
+        let queries = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = queries.lines().collect();
+        // Turn-start recall must have queried with the USER INPUT, exactly —
+        // this is the regression guard for the perform_recall split.
+        assert_eq!(
+            lines.first(),
+            Some(&r#"{"query": "please deploy"}"#),
+            "turn-start recall must query with the user input — got: {queries}"
+        );
+        assert!(
+            queries.contains("task phase transition to executing"),
+            "phase-specific query missing — got: {queries}"
+        );
+        assert!(
+            queries.contains("ac1") && queries.contains("ac2"),
+            "AC ids missing from phase query — got: {queries}"
+        );
+
+        // Cleanup: turn-scoped sections (turn-start recall + phase recall)
+        // must ALL be gone after the turn.
+        assert_eq!(
+            runtime.system_prompt.len(),
+            base_len,
+            "cleanup must truncate back to turn_base_len"
+        );
+        assert!(
+            !runtime
+                .system_prompt
+                .iter()
+                .any(|s| s.contains("# Memory recall")),
+            "no recall section may survive the turn"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// chela#560 review round 1: direct-call harness — a memory-stubbed
+    /// runtime wired with the given client, plus the stub's query log path.
+    /// Callers that never run a turn (direct handle_task_tool tests) use it
+    /// to exercise the hook WITHOUT a turn-start recall firing first.
+    fn mem_stub_runtime<C: ApiClient>(
+        tag: &str,
+        client: C,
+    ) -> (
+        ConversationRuntime<C, StaticToolExecutor>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("chela-560-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mem_stub.py");
+        std::fs::write(
+            &script,
+            mem_stub_script(dir.join("queries.log").to_str().unwrap()),
+        )
+        .unwrap();
+        let log_path = dir.join("queries.log");
+        std::fs::write(&log_path, "").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server_config = chela_rpc::mcp::McpServerConfig {
+            command: Some("python3".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec![script.to_string_lossy().to_string()],
+            env: std::collections::HashMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            verbose: false,
+        };
+        let mcp_client = rt
+            .block_on(async {
+                chela_rpc::mcp::McpClient::connect("mem-stub", &server_config).await
+            })
+            .expect("stub server should connect");
+        let registry = chela_rpc::McpRegistry::from_clients(vec![mcp_client]).unwrap();
+        let runtime = ConversationRuntime::new(
+            Session::new(),
+            client,
+            StaticToolExecutor::new().register(DONE_TOOL, |_input| Ok("finished".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["sys-a".to_string(), "sys-b".to_string()],
+        )
+        .with_memory_mcp(registry)
+        .with_memory_runtime(rt)
+        .with_memory_config(crate::config::MemoryConfig {
+            servers: vec![crate::config::MemoryServerConfig {
+                server: "mem-stub".to_string(),
+                recall_tool: "search".to_string(),
+                recall_args: serde_json::json!({}),
+                learn_tool: "save".to_string(),
+                learn_args: serde_json::json!({}),
+            }],
+            ..crate::config::MemoryConfig::default()
+        });
+        (runtime, log_path)
+    }
+
+    #[test]
+    fn phase_transition_recall_replaces_in_place_no_stacking() {
+        // chela#560 review round 1 (Important + Medium): the core token-
+        // efficiency invariant — transitions REPLACE the section in place,
+        // never stack. Direct calls, no run_turn, so the FIRST transition
+        // exercises the insert-at-turn_base_len else-branch (turn-start
+        // recall never fired → recall_section_index is None).
+        let (mut runtime, log_path) = mem_stub_runtime("stacked", SimpleApi);
+        let base_len = runtime.system_prompt.len();
+
+        let (out, err) = runtime.handle_task_tool(
+            "set_task_goal",
+            r#"{"goal":"ship auth","acceptance_criteria":[{"id":"ac1","description":"one"}]}"#,
+        );
+        assert!(!err, "seed failed: {out}");
+        assert_eq!(
+            runtime.system_prompt.len(),
+            base_len + 1,
+            "transition 1 must insert exactly one section"
+        );
+        assert_eq!(
+            runtime
+                .system_prompt
+                .iter()
+                .filter(|s| s.contains("# Memory recall"))
+                .count(),
+            1
+        );
+        let idx = runtime
+            .recall_section_index
+            .expect("index recorded after insert");
+        assert_eq!(idx, base_len, "insert position must be turn_base_len");
+
+        let (out, err) = runtime.handle_task_tool("task_phase", r#"{"phase":"executing"}"#);
+        assert!(!err, "{out}");
+        assert_eq!(
+            runtime.system_prompt.len(),
+            base_len + 1,
+            "transition 2 must REPLACE in place, not stack"
+        );
+        assert_eq!(
+            runtime.recall_section_index,
+            Some(idx),
+            "replace keeps the same index"
+        );
+        assert_eq!(
+            runtime
+                .system_prompt
+                .iter()
+                .filter(|s| s.contains("# Memory recall"))
+                .count(),
+            1
+        );
+
+        // Terminal transition (→ Done): the hook must NOT query — the section
+        // is truncated away at turn end anyway (review M1). Valid phase order
+        // is executing → verifying → done, so step through verifying first
+        // (each intermediate transition replaces in place — len stays put).
+        let (out, err) = runtime.handle_task_tool("task_phase", r#"{"phase":"verifying"}"#);
+        assert!(!err, "{out}");
+        assert_eq!(
+            runtime.system_prompt.len(),
+            base_len + 1,
+            "verifying transition must REPLACE in place, not stack"
+        );
+        let (out, err) =
+            runtime.handle_task_tool("update_task_ac", r#"{"id":"ac1","status":"passed"}"#);
+        assert!(!err, "{out}");
+        let before = std::fs::read_to_string(&log_path).unwrap();
+        let count_before = before.lines().count();
+        let (out, err) = runtime.handle_task_tool("task_phase", r#"{"phase":"done"}"#);
+        assert!(!err, "{out}");
+        let after = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            after.lines().count(),
+            count_before,
+            "terminal Done transition must not query memory — got: {after}"
+        );
+    }
+
+    /// chela#560 review round 1: a single successful `done` — the learn
+    /// payload must NOT carry the [FAILED] prefix (the mirror of
+    /// perform_learn_on_done_failed for the lines this PR modified).
+    struct DoneSuccessClient;
+    impl ApiClient for DoneSuccessClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Ok(finished(vec![
+                AssistantEvent::ToolUse {
+                    id: "d1".to_string(),
+                    name: DONE_TOOL.to_string(),
+                    input: r#"{"summary":"shipped it","success":true}"#.to_string(),
+                },
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    #[test]
+    fn perform_learn_on_done_success_has_no_failed_prefix() {
+        let (mut runtime, log_path) = mem_stub_runtime("learnok", DoneSuccessClient);
+        runtime.memory_config.learn_enabled = true;
+        let summary = runtime.run_turn("do the thing").expect("turn should run");
+        assert_eq!(summary.ended, TurnEnd::Done);
+
+        let queries = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            queries.contains("shipped it"),
+            "learn payload must carry the done summary — got: {queries}"
+        );
+        assert!(
+            !queries.contains("[FAILED]"),
+            "success path must not carry the [FAILED] prefix — got: {queries}"
+        );
+    }
+
+    /// Scripts a single `done` tool call reporting success=false — the
+    /// TurnEnd::DoneFailed path chela#560 now learns from.
+    struct DoneFailedClient;
+    impl ApiClient for DoneFailedClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Ok(finished(vec![
+                AssistantEvent::ToolUse {
+                    id: "d1".to_string(),
+                    name: DONE_TOOL.to_string(),
+                    input: r#"{"summary":"gave up mid-way","success":false}"#.to_string(),
+                },
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    #[test]
+    fn perform_learn_on_done_failed() {
+        let dir = std::env::temp_dir().join(format!("chela-560-learn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mem_stub.py");
+        std::fs::write(
+            &script,
+            mem_stub_script(dir.join("queries.log").to_str().unwrap()),
+        )
+        .unwrap();
+        let log_path = dir.join("queries.log");
+        std::fs::write(&log_path, "").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server_config = chela_rpc::mcp::McpServerConfig {
+            command: Some("python3".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec![script.to_string_lossy().to_string()],
+            env: std::collections::HashMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            verbose: false,
+        };
+        let client = rt
+            .block_on(async {
+                chela_rpc::mcp::McpClient::connect("mem-stub", &server_config).await
+            })
+            .expect("stub server should connect");
+        let registry = chela_rpc::McpRegistry::from_clients(vec![client]).unwrap();
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DoneFailedClient,
+            StaticToolExecutor::new().register(DONE_TOOL, |_input| Ok("finished".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["sys-a".to_string()],
+        )
+        .with_memory_mcp(registry)
+        .with_memory_runtime(rt)
+        .with_memory_config(crate::config::MemoryConfig {
+            servers: vec![crate::config::MemoryServerConfig {
+                server: "mem-stub".to_string(),
+                recall_tool: "search".to_string(),
+                recall_args: serde_json::json!({}),
+                learn_tool: "save".to_string(),
+                learn_args: serde_json::json!({}),
+            }],
+            learn_enabled: true,
+            ..crate::config::MemoryConfig::default()
+        });
+        let summary = runtime.run_turn("do the thing").expect("turn should run");
+        assert_eq!(summary.ended, TurnEnd::DoneFailed);
+
+        // The stub's log must contain the learn call carrying the [FAILED]
+        // prefix — before chela#560, a DoneFailed turn learned NOTHING.
+        let queries = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            queries.contains("[FAILED]"),
+            "learn payload must carry the [FAILED] prefix — got: {queries}"
+        );
+        assert!(
+            queries.contains("gave up mid-way"),
+            "learn payload must carry the done summary — got: {queries}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

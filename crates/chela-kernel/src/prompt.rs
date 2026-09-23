@@ -37,6 +37,17 @@ pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDA
 const MAX_INSTRUCTION_FILE_CHARS: usize = 4_000;
 const MAX_TOTAL_INSTRUCTION_CHARS: usize = 12_000;
 
+/// chela#560 (C2): strip the internal boundary marker before sending to
+/// the model. The marker is a build-time signal for cache breakpoints, not
+/// model content — every wire-side join site must run sections through this.
+pub fn strip_boundary_marker(sections: &[String]) -> Vec<String> {
+    sections
+        .iter()
+        .filter(|s| *s != SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+        .cloned()
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextFile {
     pub path: PathBuf,
@@ -107,7 +118,25 @@ Before implementing any multi-step task:
 5. Call task_phase(\"done\") — blocked unless all ACs passed
 6. Then call done with summary
 
-For delegated tasks: TaskState is pre-created. Follow the ACs shown above.";
+For delegated tasks: TaskState is pre-created. Follow the ACs shown above.
+
+# Efficient Execution
+
+CRITICAL: Batch independent tool calls in a SINGLE response.
+Reading 3 files = ONE response with 3 read_file calls, not 3 responses.
+Editing 2 files = ONE response with 2 edit_file calls.
+
+Before implementing multi-file changes:
+1. Read ALL relevant files FIRST (batch reads in one response)
+2. Form a complete edit plan mentally
+3. Apply all edits in one response, then compile/test ONCE
+4. Fix failures from error output — don't re-read files you already read
+
+Rules:
+- NEVER use bash with sed/awk/python for file edits — use edit_file
+- NEVER read a file you already read this turn unless it was modified since
+- Compile/test after EVERY logical change group, not after every single edit
+- If a test fails, read the ERROR OUTPUT and fix the cause — don't retry the same approach";
 
 impl SystemPromptBuilder {
     #[must_use]
@@ -559,10 +588,25 @@ mod tests {
 
     use super::{
         collapse_blank_lines, display_context_path, normalize_instruction_content,
-        render_instruction_content, render_instruction_files, truncate_instruction_content,
-        ContextFile, ProjectContext, SystemPromptBuilder, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+        render_instruction_content, render_instruction_files, strip_boundary_marker,
+        truncate_instruction_content, ContextFile, ProjectContext, SystemPromptBuilder,
+        SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     };
     use std::fs;
+
+    #[test]
+    fn strip_boundary_marker_removes_sentinel() {
+        // chela#560 (C2): the marker must never reach the model — it is a
+        // build-time signal consumed at wire-side join sites.
+        let sections = vec![
+            "intro".to_string(),
+            SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            "env".to_string(),
+        ];
+        let stripped = strip_boundary_marker(&sections);
+        assert_eq!(stripped.len(), 2);
+        assert!(!stripped.iter().any(|s| s.contains("__SYSTEM_PROMPT")));
+    }
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 

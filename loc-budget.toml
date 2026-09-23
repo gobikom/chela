@@ -53,7 +53,18 @@
 # retroactive pattern as #518/#527 (governance #528).
 # Review round: reset() + delegation auto-arm also clear step tracking
 # (dev-glm I1) and Map-construction cleanup; kernel 7198 -> 7210.
-chela-kernel = 7220
+# 7220 -> 7270 (chela#560): token efficiency — config auto-default learn_enabled (+10),
+# phase-transition recall with turn_base_len (+25), failed-learn (+5),
+# strip_boundary_marker helper (+10). Approved: นุด 2026-09-23.
+# 7270 -> 7330 (chela#560 review round): plan v8 estimated +50, measured +110 —
+# the gate counts multi-line string interiors, so the PLANNING_GUIDANCE text
+# itself costs ~27 lines, plus hook wiring. Approved: นุด 2026-09-23.
+# Measured 7324.
+# 7330 -> 7390 (chela#560 review round 1 fixes): observer event on
+# __no_runtime (+7), phase-query 200-char cap (+2), DoneFailed summary
+# fallback (+7), dedup re-arm on success (+7), Done/None transition guard
+# (+5), cleanup debug_assert (+4). Approved: นุด 2026-09-23.
+chela-kernel = 7390
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -106,7 +117,10 @@ chela-kernel = 7220
 # 6890 -> 7090 (chela#517): 17 kernel+UX improvements — A1 await_reply tool: new
 # crates/chela-tools/src/await_reply.rs module (spec, typed input, poll loop, .consumed
 # marker, ~120) + lib.rs dispatch wiring (~30). Approved: นุด 2026-09-22.
-chela-tools = 7090
+# 7090 -> 7130 (chela#560): token efficiency — build_cached_system_prompt helper (+15),
+# apply_message_cache_breakpoint helper (+12), strip boundary at 4 join sites (+8).
+# Approved: นุด 2026-09-23.
+chela-tools = 7130
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -140,7 +154,10 @@ chela-tools = 7090
 # trait forwarding arms, all_exhausted tag on ring exhaustion. Approved นุด 2026-09-21.
 # 7110 -> 7140 (chela#511): StreamEvent::Error variant + ApiError::StreamError +
 # pre-fallback credential refresh in try_model (+25 prod LOC).
-chela-providers = 7140
+# 7140 -> 7170 (chela#560): token efficiency — CacheControl struct (+8),
+# SystemBlock cache_control field + text_cached (+5), InputContentBlock
+# cache_control on Text + ToolResult variants (+10). Approved: นุด 2026-09-23.
+chela-providers = 7170
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -337,7 +354,9 @@ chela-rpc = 1540
 # Measured 5150/5160. Same pending approval (governance #528).
 # 5160 -> 5180 (chela#555 rebased): select_retry_task backwards-scan helper
 # (+16 measured on the rebased tree). Approval pending นุด (#528).
-chela = 5180
+# 5180 -> 5200 (chela#560): token efficiency — cache hit rate log in main.rs (+10).
+# Approved: นุด 2026-09-23.
+chela = 5200
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -443,8 +462,14 @@ chela = 5180
 # visual-rows), tools +4. Measured 37651 post-rebase. Approval pending นุด
 # (governance #528) — rebase shifted baseline from 37562 to 37586 (+24 from
 # #555's select_retry_task); #554's own delta unchanged at +65.
+# 37660 -> 37800 (chela#560): token efficiency — kernel +50, providers +30,
+# tools +40, chela +20. Approved: นุด 2026-09-23.
+# 37800 -> 37860 (chela#560 review round): kernel overage +60.
+# Approved: นุด 2026-09-23.
+# 37860 -> 37920 (chela#560 review round 1 fixes): kernel fix-round +60.
+# Approved: นุด 2026-09-23.
 [total]
-max = 37660
+max = 37920
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -560,7 +585,11 @@ chela-store = 414
 # 7615 -> 7655 (review round): +8 fmt drift the round-1 pins missed (warden C1)
 # + archive-reset test, failed-flip test tightening, spec-note alignment.
 # 7655 -> 7692: reset+delegation re-arm regression test (dev-glm I1).
-chela-kernel = 7692
+# 7692 -> 8202 (chela#560): token efficiency tests — memory learn auto-enable (+3),
+# env override (+3), phase-recall query (+3), turn_base_len truncation (+3),
+# perform_learn DoneFailed (+3), planning_guidance update (+2), boundary strip (+2),
+# perform_recall_with_query integration via MCP stub (~490 total incl fixtures).
+chela-kernel = 8202
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.

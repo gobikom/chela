@@ -1209,6 +1209,25 @@ impl TurnObserver for StreamObserver {
         };
         eprintln!("{banner}");
     }
+    fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
+        // chela#560 review round 1 (Important): memory failures were
+        // structurally invisible — every concrete observer inherited the
+        // no-op default, so a hung memory server taxed each phase
+        // transition with nothing but one deduped stderr line per session.
+        let kind = match event.kind {
+            chela_kernel::conversation::MemoryErrorKind::Timeout => "timeout",
+            chela_kernel::conversation::MemoryErrorKind::CallFailed => "call_failed",
+            chela_kernel::conversation::MemoryErrorKind::NotConnected => "not_connected",
+        };
+        self.emitter.emit_lossy(&Event::Error {
+            code: format!("memory_{kind}"),
+            fatal: false,
+            message: format!(
+                "memory server '{}': {} (tool: '{}')",
+                event.server, event.message, event.tool
+            ),
+        });
+    }
 }
 
 /// Wraps two observers so both fire on every callback. A panic in `b`

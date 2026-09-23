@@ -391,6 +391,11 @@ impl ChelaConfig {
             self.memory.servers = parse_memory_servers(mem)?;
             if !self.memory.servers.is_empty() {
                 self.memory.recall_enabled = true;
+                // chela#560 (AC1): configuring servers implies the full memory
+                // loop — learn too. An explicit `memory_learn` key below still
+                // wins (parsed after this block), as does CHELA_MEMORY_LEARN
+                // in apply_env, which runs after apply_file.
+                self.memory.learn_enabled = true;
             }
         }
         if let Some(recall) = object.get("memory_recall") {
@@ -2279,6 +2284,66 @@ mod tests {
             )
             .expect("should parse");
         assert!(config.memory().learn_enabled);
+    }
+
+    #[test]
+    fn memory_learn_auto_enabled_when_servers_configured() {
+        // chela#560 (AC1): servers imply the full memory loop — learn defaults on.
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "memory_servers": {"oracle": {
+                        "recall_tool": "search", "learn_tool": "save",
+                        "recall_args": {}, "learn_args": {}
+                    }}
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("should parse");
+        assert!(config.memory().learn_enabled);
+    }
+
+    #[test]
+    fn memory_learn_explicit_false_overrides_auto() {
+        // chela#560 (AC1): an explicit `memory_learn: false` still wins over
+        // the servers-imply-learn default.
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({
+                    "memory_servers": {"oracle": {
+                        "recall_tool": "search", "learn_tool": "save",
+                        "recall_args": {}, "learn_args": {}
+                    }},
+                    "memory_learn": false
+                }),
+                &PathBuf::from("config.json"),
+            )
+            .expect("should parse");
+        assert!(!config.memory().learn_enabled);
+    }
+
+    #[test]
+    fn memory_learn_env_false_overrides_auto() {
+        // chela#560 (AC1 + C3): apply_env runs after apply_file, so
+        // CHELA_MEMORY_LEARN=false beats the servers-imply-learn default.
+        with_env(&[(MEMORY_LEARN_ENV, Some("0"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(
+                    &json!({
+                        "memory_servers": {"oracle": {
+                            "recall_tool": "search", "learn_tool": "save",
+                            "recall_args": {}, "learn_args": {}
+                        }}
+                    }),
+                    &PathBuf::from("config.json"),
+                )
+                .expect("should parse");
+            config.apply_env().expect("env should apply");
+            assert!(!config.memory().learn_enabled);
+        });
     }
 
     #[test]
