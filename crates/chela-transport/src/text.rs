@@ -845,7 +845,15 @@ impl TextRenderer {
         self.clear_status_block();
         if let Some(status) = self.task_status.clone() {
             let lines = self.build_task_status_lines(&status);
-            self.status_height = lines.len();
+            // chela#554 Item 4 / AC7: the cursor-up escape (`\x1b[NF`) moves
+            // by VISUAL rows. A header wider than the terminal wraps and
+            // occupies more rows than `lines.len()` — count wrapped rows or
+            // the clear leaves the first wrapped row pinned forever (the
+            // repeated-status-bar bug on <=86-col panes).
+            self.status_height = lines
+                .iter()
+                .map(|line| visual_rows(strip_ansi_display_width(line), self.max_width))
+                .sum();
             for line in lines {
                 self.write_raw(&line);
             }
@@ -927,14 +935,11 @@ impl TextRenderer {
             "  {}",
             self.fmt_color(ac_color, &format!("{passed}/{total}")),
         ));
-        // chela#517 B11: >3 ACs collapse to ONE id-only line grouped by mark
-        // (`✓ 2/5 · ac1 ac2 · ac3 ac4 ac5`). The multi-line format stays for
-        // ≤3, where each row's description still fits and is worth the room.
-        // Geometry is unaffected: compact mode is 1 content line vs N.
-        if status.acs.len() > 3 {
-            let compact = self.build_compact_ac_line(status);
-            return vec![header, compact];
-        }
+        // chela#554: the >3 compact branch (chela#517 B11) is removed — it
+        // hid AC descriptions for the common delegation shape (4+ ACs incl.
+        // the system-managed callback), making the bar unreadable. All ACs
+        // now use the multi-line format; MAX_AC_ROWS below still bounds the
+        // block for the lift/re-pin geometry.
         // Review L4: cap rendered rows so the block can never exceed the
         // terminal's height — [{h}F clamps at the top row and a taller
         // block would corrupt geometry for the rest of the session.
@@ -969,72 +974,6 @@ impl TextRenderer {
             lines.push(self.fmt_color("2", &format!("  … +{hidden} more")));
         }
         lines
-    }
-
-    /// chela#517 B11 + chela#551: one-line AC summary with per-group mark
-    /// icons (✓/·/✗) so the reader can tell passed from pending at a glance.
-    /// The leading `passed/total` was removed — already in the header.
-    ///
-    /// Width budget is tracked in raw display chars (`display_used`), not in
-    /// the ANSI-colored `line` string — `fmt_color` wraps add ~8-10 invisible
-    /// bytes per call that must not consume the 76-col budget.
-    fn build_compact_ac_line(&self, status: &TaskStatus) -> String {
-        let mut line = String::from(" ");
-        let mut display_used: usize = 1;
-        let mut groups_shown: u32 = 0;
-        for (mark, icon, color) in [
-            (AcMark::Passed, "✓", "32"),
-            (AcMark::Pending, "·", "2"),
-            (AcMark::Failed, "✗", "31"),
-        ] {
-            let ids: Vec<String> = status
-                .acs
-                .iter()
-                .filter(|(_, _, m)| *m == mark)
-                .map(|(id, _, _)| {
-                    let sanitized = sanitize_line(id);
-                    sanitized.lines().next().unwrap_or("").to_string()
-                })
-                .collect();
-            if ids.is_empty() {
-                continue;
-            }
-            // prefix overhead: " icon " for first group, "  ·  icon " for subsequent
-            let prefix_width = if groups_shown == 0 { 3 } else { 7 };
-            let mut shown: Vec<String> = Vec::new();
-            let mut budget = display_used + prefix_width;
-            for id in &ids {
-                let w = id.chars().count() + 1;
-                if budget + w > 76 {
-                    break;
-                }
-                shown.push(id.clone());
-                budget += w;
-            }
-            let hidden = ids.len() - shown.len();
-            let seg = if shown.is_empty() {
-                format!("+{hidden} more")
-            } else {
-                let mut s = shown.join(" ");
-                if hidden > 0 {
-                    s.push_str(&format!(" +{hidden} more"));
-                }
-                s
-            };
-            display_used = budget;
-            if groups_shown > 0 {
-                line.push_str(&format!("  {}  ", self.fmt_color("2", "·")));
-            } else {
-                line.push(' ');
-            }
-            line.push_str(&format!(
-                "{} {}",
-                self.fmt_color(color, icon),
-                self.fmt_color("2", &seg)
-            ));
-            groups_shown += 1;
-        }
-        line
     }
 
     /// Write one already-formatted line + newline, tracking delivery failures
@@ -1270,6 +1209,42 @@ fn format_status_elapsed(secs: u64) -> String {
         format!("{}m", secs / 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+/// chela#554 Item 4 / AC7: display-column width of a rendered line — ANSI
+/// escape sequences (color codes) are invisible bytes that consume no
+/// columns, so strip them before measuring. Only SGR-style `ESC[...m`
+/// sequences are stripped; that is all `fmt_color` emits.
+fn strip_ansi_display_width(s: &str) -> usize {
+    let mut width = 0_usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip ESC [ ... letter — the CSI sequence terminators the
+            // renderer emits end at 'm' (SGR) or 'J'/'F'/'K' (edits).
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        width += 1;
+    }
+    width
+}
+
+/// Visual rows a line of `display_width` columns occupies on a terminal
+/// `terminal_width` columns wide (1 when it fits, ceil-div otherwise).
+fn visual_rows(display_width: usize, terminal_width: usize) -> usize {
+    if display_width <= terminal_width {
+        1
+    } else {
+        display_width.div_ceil(terminal_width)
     }
 }
 
@@ -1793,14 +1768,15 @@ mod status_line_tests {
     fn block_lines_shape_header_acs() {
         let r = renderer();
         let lines = r.build_task_status_lines(&sample());
-        // chela#551: separator removed; chela#517 B11: compact one-line form.
-        assert_eq!(lines.len(), 2, "header + compact AC line");
+        // chela#554: compact branch removed — header + one row per AC.
+        assert_eq!(lines.len(), 1 + 4, "header + 4 AC rows");
         assert!(lines[0].contains("#348 status line"), "label: {}", lines[0]);
         assert!(lines[0].contains("executing"), "phase: {}", lines[0]);
         assert!(lines[0].contains("2/4"), "count: {}", lines[0]);
-        // Compact line: ids grouped by mark with mark icons.
-        assert!(lines[1].contains("AC1"), "ac1 id: {}", lines[1]);
-        assert!(lines[1].contains("AC3"), "ac3 id: {}", lines[1]);
+        // Multi-line: each AC id and description on its own row.
+        assert!(lines[1].contains("AC1"), "ac1 row: {}", lines[1]);
+        assert!(lines[3].contains("AC3"), "ac3 row: {}", lines[3]);
+        assert!(lines[1].contains("TaskState struct"), "desc: {}", lines[1]);
     }
 
     #[test]
@@ -1809,8 +1785,9 @@ mod status_line_tests {
         s.acs[3].2 = AcMark::Failed;
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        // chela#551: no separator; header at [0], compact at [1].
-        assert!(lines[1].contains("AC4"), "failed id: {}", lines[1]);
+        // chela#554: multi-line — failed AC is its own row with ✗.
+        assert!(lines[4].contains("AC4"), "failed row: {}", lines[4]);
+        assert!(lines[4].contains("✗"), "cross icon: {}", lines[4]);
         assert!(lines[0].contains("2/4"), "count: {}", lines[0]);
     }
 
@@ -1820,8 +1797,8 @@ mod status_line_tests {
         assert_eq!(r.status_height, 0);
         r.render_task_status(sample());
         assert_eq!(
-            r.status_height, 2,
-            "header + compact AC line (chela#551: no separator)"
+            r.status_height, 5,
+            "chela#554: header + 4 AC rows (no compact branch)"
         );
         r.clear_status_block();
         assert_eq!(r.status_height, 0);
@@ -1907,69 +1884,10 @@ mod status_line_tests {
         };
         let r = renderer();
         let lines = r.build_task_status_lines(&s);
-        // chela#551: no separator; chela#517 B11: compact — 2 lines total.
-        assert_eq!(lines.len(), 2, "compact form: {lines:?}");
+        // chela#554: multi-line with MAX_AC_ROWS=15 cap — header + 15 + more.
+        assert_eq!(lines.len(), 1 + 15 + 1, "capped: {lines:?}");
         assert!(lines[0].contains("0/20"), "counts in header: {}", lines[0]);
-        assert!(lines[1].contains("+"), "overflow marker: {}", lines[1]);
-    }
-
-    #[test]
-    fn compact_ac_width_budget_ignores_ansi_escapes() {
-        // chela#551: width budget must count display chars, not ANSI bytes.
-        // With color on, fmt_color wraps add ~8-10 invisible bytes per call.
-        // Verify that a Failed group (processed last) still shows its ids
-        // when prior groups consumed color overhead.
-        let r = TextRenderer::with_settings(true, 120);
-        let status = TaskStatus {
-            label: "g".to_string(),
-            phase: "executing".to_string(),
-            acs: vec![
-                ("passed1".into(), "d".into(), AcMark::Passed),
-                ("passed2".into(), "d".into(), AcMark::Passed),
-                ("pending1".into(), "d".into(), AcMark::Pending),
-                ("pending2".into(), "d".into(), AcMark::Pending),
-                ("FAILED1".into(), "d".into(), AcMark::Failed),
-            ],
-        };
-        let lines = r.build_task_status_lines(&status);
-        let compact = &lines[1];
-        // Strip ANSI escapes for display-width assertion.
-        let plain: String = compact
-            .replace("\x1b[32m", "")
-            .replace("\x1b[2m", "")
-            .replace("\x1b[31m", "")
-            .replace("\x1b[0m", "");
-        assert!(
-            plain.contains("FAILED1"),
-            "Failed group must be visible even with color on: raw={compact}"
-        );
-    }
-
-    #[test]
-    fn compact_ac_all_overflow_no_double_space() {
-        // chela#551: when all ids overflow, seg = "+N more" (no leading space).
-        let r = TextRenderer::with_settings(false, 120);
-        let long_id = "x".repeat(80);
-        let status = TaskStatus {
-            label: "g".to_string(),
-            phase: "executing".to_string(),
-            acs: vec![
-                (long_id.clone(), "d".into(), AcMark::Pending),
-                ("short".into(), "d".into(), AcMark::Pending),
-                ("another".into(), "d".into(), AcMark::Pending),
-                ("fourth".into(), "d".into(), AcMark::Pending),
-            ],
-        };
-        let lines = r.build_task_status_lines(&status);
-        let compact = &lines[1];
-        assert!(
-            compact.contains("+4 more"),
-            "all-overflow shows +N more: {compact}"
-        );
-        assert!(
-            !compact.contains("  +"),
-            "no double-space before +N more: {compact}"
-        );
+        assert!(lines.last().unwrap().contains("+5 more"), "overflow marker");
     }
 
     #[test]
@@ -2297,8 +2215,10 @@ second line",
         assert!(!header.ends_with("·"), "no trailing separator: {header}");
     }
 
+    // chela#554: the B11 compact branch is gone — every AC count renders
+    // multi-line with descriptions. This replaces the B11 compact test.
     #[test]
-    fn ac_list_compacts_when_more_than_three_b11() {
+    fn five_acs_show_descriptions_554() {
         let renderer = TextRenderer::with_settings(false, 120);
         let status = TaskStatus {
             label: "goal".to_string(),
@@ -2312,13 +2232,19 @@ second line",
             ],
         };
         let lines = renderer.build_task_status_lines(&status);
-        // chela#551: no separator; header + 1 compact line = 2 lines.
-        assert_eq!(lines.len(), 2, "compact: {lines:?}");
-        let compact = &lines[1];
-        assert!(compact.contains("ac1"), "passed id: {compact}");
-        assert!(compact.contains("ac3"), "pending id: {compact}");
+        // header + 5 AC rows, no compact line.
+        assert_eq!(lines.len(), 1 + 5, "multi-line for 5 ACs: {lines:?}");
+        for (expected, line) in ["ac1", "ac2", "ac3", "ac4", "ac5"]
+            .iter()
+            .zip(lines.iter().skip(1))
+        {
+            assert!(line.contains(expected), "id {expected}: {line}");
+        }
+        // Descriptions visible — the whole point of #554.
+        assert!(lines[1].contains("first"), "desc: {}", lines[1]);
+        assert!(lines[3].contains("third"), "desc: {}", lines[3]);
 
-        // ≤3 keeps multi-line format.
+        // ≤3 unchanged multi-line format.
         let small = TaskStatus {
             label: "goal".to_string(),
             phase: "executing".to_string(),
@@ -2328,8 +2254,78 @@ second line",
             ],
         };
         let lines = renderer.build_task_status_lines(&small);
-        // chela#551: no separator; header + 2 AC rows = 3 lines.
         assert_eq!(lines.len(), 1 + 2, "multi-line stays: {lines:?}");
+    }
+
+    // ---- chela#554 Item 4 / AC7: visual-row status height ----
+
+    #[test]
+    fn strip_ansi_width_counts_display_columns_only() {
+        assert_eq!(strip_ansi_display_width("plain"), 5);
+        // Color wraps add zero columns.
+        assert_eq!(strip_ansi_display_width("\u{1b}[32mok\u{1b}[0m"), 2);
+        // Mixed content and multi-digit codes.
+        assert_eq!(strip_ansi_display_width("\u{1b}[1;36m❯\u{1b}[0m rest"), 6); // ❯ + space + rest
+                                                                                // Bare ESC without CSI is skipped as one char (defensive).
+        assert_eq!(strip_ansi_display_width("a\u{1b}b"), 2);
+    }
+
+    #[test]
+    fn visual_rows_fits_or_wraps() {
+        assert_eq!(visual_rows(10, 80), 1);
+        assert_eq!(visual_rows(80, 80), 1);
+        assert_eq!(visual_rows(81, 80), 2);
+        assert_eq!(visual_rows(93, 86), 2); // the exact #554 header shape
+        assert_eq!(visual_rows(160, 80), 2);
+        assert_eq!(visual_rows(161, 80), 3);
+        assert_eq!(visual_rows(0, 80), 1); // empty line still occupies a row
+    }
+
+    #[test]
+    fn status_height_counts_wrapped_header_rows_554() {
+        // The exact #554 field evidence: 86-col pane, header assembled from
+        // goal(50) + phase + elapsed + model + cost + AC count ≈ 93 cols.
+        // The height must count the wrapped row or the clear leaves the
+        // first row pinned (the repeated-status-bar bug).
+        let mut r = TextRenderer::with_settings(false, 86);
+        r.set_model_name("glm-5.3");
+        r.cumulative_cost = 11.83;
+        let status = TaskStatus {
+            label: "Implement chela#554 status bar AC counter fix now".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![("ac1".into(), "one".into(), AcMark::Pending)],
+        };
+        r.render_task_status(status);
+        // Header wraps to 2 rows on 86 cols + 1 AC row = 3 visual rows.
+        assert_eq!(r.status_height, 3, "wrapped header counted");
+        // Same block on a wide terminal: header fits, 2 logical = 2 visual.
+        let mut wide = TextRenderer::with_settings(false, 200);
+        wide.set_model_name("glm-5.3");
+        wide.cumulative_cost = 11.83;
+        wide.render_task_status(TaskStatus {
+            label: "Implement chela#554 status bar AC counter fix now".to_string(),
+            phase: "executing".to_string(),
+            acs: vec![("ac1".into(), "one".into(), AcMark::Pending)],
+        });
+        assert_eq!(wide.status_height, 2, "unwrapped stays logical count");
+    }
+
+    #[test]
+    fn max_ac_rows_cap_still_applies_554() {
+        let renderer = TextRenderer::with_settings(false, 120);
+        let acs: Vec<(String, String, AcMark)> = (1..=20)
+            .map(|n| (format!("ac{n}"), format!("desc {n}"), AcMark::Pending))
+            .collect();
+        let status = TaskStatus {
+            label: "goal".to_string(),
+            phase: "executing".to_string(),
+            acs,
+        };
+        let lines = renderer.build_task_status_lines(&status);
+        // header + 15 rows + 1 "… +5 more" = 17
+        assert_eq!(lines.len(), 1 + 15 + 1, "cap: {lines:?}");
+        assert!(lines.last().unwrap().contains("+5 more"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("ac16")), "16th hidden");
     }
 
     #[test]

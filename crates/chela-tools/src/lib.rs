@@ -359,6 +359,10 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     "label": {
                         "type": "string",
                         "description": "Short label for the current step (e.g. file name)"
+                    },
+                    "mark_ac": {
+                        "type": "string",
+                        "description": "AC id to mark as passed (e.g. \"ac1\"). Shorthand for a separate update_task_ac call. When absent, a step advance within the same phase auto-marks ac{previous_step} if still pending — skipped steps are NOT inferred, so use mark_ac for those."
                     }
                 },
                 "required": ["phase"],

@@ -46,7 +46,14 @@
 # ring buffer + skip logic, ~60), A6 investigate-hint on tool errors (~12), A2 repeated
 # output detection (ring buffer + warning, ~40), await_reply kernel-side dedup seeding
 # (~15). Approved: นุด 2026-09-22.
-chela-kernel = 7130
+# 7130 -> 7200 (chela#554): report_phase mark_ac param — explicit AC marking via
+# apply_update_task_ac + step-advance auto-infer (last_report_step field, same-phase
+# step>old heuristic, ac{N} lookup) + set_task_goal prompt reinforcement and
+# step-tracking reset on new goal (+63 measured). Approval pending นุด — same
+# retroactive pattern as #518/#527 (governance #528).
+# Review round: reset() + delegation auto-arm also clear step tracking
+# (dev-glm I1) and Map-construction cleanup; kernel 7198 -> 7210.
+chela-kernel = 7220
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -429,11 +436,15 @@ chela = 5180
 # approval.
 # 37520 -> 37570 (round-2): chela +40 (tripwire + C2/S2 fixes). Measured
 # 37557/37570. Same pending approval.
-# 37570 -> 37580 (chela#555 rebased): chela binary +8 net (retry helper).
-# Approval pending นุด (governance #528).
-# Review round: +4 wording/guard-comment. Measured 37582.
+# 37570 -> 37590 (chela#555 merged): chela binary +8 net (retry helper).
+# Approved: นุด 2026-09-23 (governance #528).
+# 37590 -> 37660 (chela#554 rebased onto #555): kernel mark_ac+auto-infer+
+# bridge-reset (+21), transport visual-rows (-26 net: compact removed, +42
+# visual-rows), tools +4. Measured 37651 post-rebase. Approval pending นุด
+# (governance #528) — rebase shifted baseline from 37562 to 37586 (+24 from
+# #555's select_retry_task); #554's own delta unchanged at +65.
 [total]
-max = 37590
+max = 37660
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -544,7 +555,12 @@ chela-store = 414
 # 7212 -> 7432 (chela#517): A3 dedup tests (paste-twice skip, no-orphan-push,
 # window expiry, retry-not-dedup), A6 hint tests (incl. review S1 deny-path
 # shape test), A2 repeat-detection tests.
-chela-kernel = 7432
+# 7432 -> 7615 (chela#554): mark_ac + auto-infer tests (explicit, callback reject,
+# failed-preserve, step-advance, phase-change, missing ids, goal-reset, prompt note).
+# 7615 -> 7655 (review round): +8 fmt drift the round-1 pins missed (warden C1)
+# + archive-reset test, failed-flip test tightening, spec-note alignment.
+# 7655 -> 7692: reset+delegation re-arm regression test (dev-glm I1).
+chela-kernel = 7692
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -644,7 +660,13 @@ chela-tools = 5317
 # in-progress retained, no-status no-panic (+64 test LOC).
 # 1973 -> 2145 (chela UX batch #543+#547+#538+#542): render_info_block tests,
 # fmt-helper color/plain tests, chain/list/banner tests, info-block re-arm test.
-chela-transport = 2145
+# 2145 -> 2114 (chela#554): always-multi-line renderer tests (5-AC descriptions,
+# MAX_AC_ROWS cap) added; #553's compact/width-budget tests deleted with the
+# compact branch — net -31 vs the UX batch.
+# 2114 -> 2163 (chela#554 Item 4): visual-rows height tests (wrapped-header
+# reproduction, strip_ansi/visual_rows units). The Item-4 commit bumped the
+# gate pin but missed this baseline (CI gate-deps caught it — psak verify).
+chela-transport = 2163
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

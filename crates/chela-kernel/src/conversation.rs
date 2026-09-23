@@ -963,7 +963,7 @@ impl TurnSummary {
 
 /// Known fields for report_phase input validation. Fields outside this
 /// set are rejected to match the tool schema's `additionalProperties: false`.
-const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label"];
+const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label", "mark_ac"];
 
 /// Strip an MCP bridge prefix (`mcp__<server>__`) to get the bare tool name.
 /// In bridge mode, subprocess tools arrive as e.g. `mcp__chela__report_phase`;
@@ -1226,6 +1226,10 @@ pub struct ConversationRuntime<C, T> {
     /// chela#517 A2: first-100-char prefixes of the last few assistant text
     /// outputs, for repeated-output detection. Reset on user input.
     recent_assistant_prefixes: std::collections::VecDeque<String>,
+    /// chela#554: (phase, step) from the last report_phase call, for the
+    /// step-advance auto-infer that keeps the AC counter moving when the
+    /// model reports phases but never calls update_task_ac.
+    last_report_step: Option<(String, u32)>,
 }
 
 impl CompletedTask {
@@ -1364,6 +1368,7 @@ where
             retry_backoff_base_secs: 2.0,
             seen_user_inputs: std::collections::VecDeque::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
+            last_report_step: None,
         }
     }
 
@@ -1626,13 +1631,68 @@ where
             .and_then(|v| v.as_u64())
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
         let label = obj.get("label").and_then(|v| v.as_str());
+        let mark_ac = obj.get("mark_ac").and_then(|v| v.as_str());
         self.observer
             .on_phase_change(None, phase, step, total, label);
+        // chela#554: keep the AC counter moving from phase reports alone.
+        // Explicit mark_ac wins; otherwise a step advance within the same
+        // phase infers ac{old_step} (the step just completed) as passed.
+        let mut note = String::new();
+        let mut mutated = false;
+        if let Some(id) = mark_ac {
+            // dev-glm S1 (review): direct Map construction — the json! +
+            // as_object + unreachable! dance was one allocation to say this.
+            let mut map = serde_json::Map::new();
+            map.insert("id".to_string(), serde_json::Value::String(id.to_string()));
+            map.insert(
+                "status".to_string(),
+                serde_json::Value::String("passed".to_string()),
+            );
+            let (output, is_error, updated) = apply_update_task_ac(&mut self.task_state, &map);
+            if updated {
+                mutated = true;
+                note = format!(" Marked {id} passed.");
+            } else if is_error {
+                // Never fail the phase report on a bad AC id — surface it.
+                note = format!(" mark_ac not applied: {output}");
+            }
+        } else if let Some(new_step) = step {
+            let infer_from = self
+                .last_report_step
+                .as_ref()
+                .filter(|(last_phase, _)| last_phase == phase);
+            if let Some((_, old_step)) = infer_from {
+                if new_step > *old_step {
+                    let inferred_id = format!("ac{old_step}");
+                    if let Some(state) = self.task_state.as_mut() {
+                        let candidate = state
+                            .acceptance_criteria
+                            .iter_mut()
+                            .find(|ac| ac.id == inferred_id && ac.status == AcStatus::Pending);
+                        if let Some(ac) = candidate {
+                            ac.status = AcStatus::Passed;
+                            mutated = true;
+                            eprintln!(
+                                "[chela] auto-marked {inferred_id} passed (step {old_step}→{new_step})"
+                            );
+                            note = format!(" Auto-marked {inferred_id} passed.");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(s) = step {
+            self.last_report_step = Some((phase.to_string(), s));
+        }
+        if mutated {
+            self.sync_task_state_to_session();
+            self.notify_task_state();
+        }
         let msg = match (step, total) {
             (Some(s), Some(t)) => format!("Phase: {phase} ({s}/{t})"),
             _ => format!("Phase: {phase}"),
         };
-        (msg, false)
+        (format!("{msg}{note}"), false)
     }
 
     fn sync_task_state_to_session(&mut self) {
@@ -1721,6 +1781,10 @@ where
             phase: TaskPhase::Planning,
         });
         self.delegation_info = Some(delegation.clone());
+        // chela#554 review I1 (dev-glm): the delegation-armed task is a NEW
+        // task (this path never runs set_task_goal's reset) — a same-phase
+        // step increase from the previous task must not infer its ACs.
+        self.last_report_step = None;
         self.sync_task_state_to_session();
         self.notify_task_state();
     }
@@ -1737,6 +1801,12 @@ where
         let (output, is_error, updated) =
             apply_task_tool_call(&mut self.task_state, tool_name, input);
         if updated {
+            // chela#554: a fresh set_task_goal replaces the task — stale
+            // step tracking from the previous task must not leak auto-infer
+            // marks into the new one.
+            if tool_name == SET_TASK_GOAL_TOOL {
+                self.last_report_step = None;
+            }
             self.sync_task_state_to_session();
             self.notify_task_state();
         }
@@ -2266,6 +2336,11 @@ where
         };
         self.completed_tasks.push(completed.clone());
 
+        // chela#554 review I1: the archived task's step tracking must not
+        // survive into the NEXT task — a delegation-born or restored task
+        // never passes through set_task_goal's reset, and a same-phase step
+        // increase would auto-mark an AC the new task never claimed.
+        self.last_report_step = None;
         self.sync_task_state_to_session();
         self.api_client.set_delegation_context(None);
         self.api_client.set_task_state_context(None);
@@ -2303,6 +2378,10 @@ where
         self.session = Session::new();
         self.turn_number = 0;
         self.task_state = None;
+        // chela#554 review I1 (dev-glm): step tracking is task-scoped — a
+        // reset between tasks must not leave the previous task's phase/step
+        // armed to auto-infer into whatever task the next input creates.
+        self.last_report_step = None;
         // Review R2: the delegation obligation ends with the task it armed.
         // Leaving it set let a LATER, non-delegated task in the same
         // interactive session (whose set_task_goal state has no "callback"
@@ -2797,6 +2876,10 @@ where
                 .set_task_state_context(self.task_state.clone());
             let outcome = self.api_client.stream(request)?;
             if let Some(task_state) = self.api_client.take_task_state_update() {
+                // chela#554: bridge-mode task replacement — reset the
+                // step-advance tracker so the old task's phase/step
+                // cannot auto-infer ACs into the replacement task.
+                self.last_report_step = None;
                 self.task_state = Some(task_state);
                 self.sync_task_state_to_session();
                 self.notify_task_state();
@@ -3755,7 +3838,11 @@ fn apply_set_task_goal(
     }
     *task_state = Some(state);
     (
-        "Task goal set. Phase: planning. Acceptance criteria start pending.".to_string(),
+        "Task goal set. Phase: planning. Acceptance criteria start pending. \
+After completing work for each acceptance criterion, call \
+update_task_ac(id=\"<ac_id>\", status=\"passed\") to update the status bar — \
+or include mark_ac=\"<ac_id>\" in your report_phase call."
+            .to_string(),
         false,
         true,
     )
@@ -6192,6 +6279,281 @@ mod tests {
                 name: "skill".to_string(),
             },]
         );
+    }
+
+    // ---- chela#554: report_phase mark_ac + step-advance auto-infer ----
+
+    /// Seed a task state via the REAL set_task_goal path so tests exercise
+    /// the same rules production uses.
+    fn seed_task_state_with_acs(
+        runtime: &mut ConversationRuntime<SubprocessClient, StaticToolExecutor>,
+    ) {
+        let (output, is_error) = runtime.handle_task_tool(
+            "set_task_goal",
+            r#"{"goal":"g","acceptance_criteria":[{"id":"ac1","description":"one"},{"id":"ac2","description":"two"},{"id":"ac3","description":"three"}]}"#,
+        );
+        assert!(!is_error, "seed failed: {output}");
+    }
+
+    fn ac_status_of(
+        runtime: &ConversationRuntime<SubprocessClient, StaticToolExecutor>,
+        id: &str,
+    ) -> Option<AcStatus> {
+        runtime
+            .task_state()
+            .and_then(|s| s.acceptance_criteria.iter().find(|ac| ac.id == id))
+            .map(|ac| ac.status)
+    }
+
+    #[test]
+    fn report_phase_mark_ac_marks_pending_ac() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let (output, is_error) = runtime
+            .handle_report_phase(r#"{"phase":"implementing","step":1,"total":3,"mark_ac":"ac1"}"#);
+        assert!(!is_error, "{output}");
+        assert!(output.contains("Marked ac1 passed"), "{output}");
+        assert_eq!(ac_status_of(&runtime, "ac1"), Some(AcStatus::Passed));
+    }
+
+    #[test]
+    fn report_phase_mark_ac_rejects_callback() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        // system-managed callback AC — simulated by direct state surgery,
+        // matching how the delegation path injects it.
+        if let Some(state) = runtime.task_state.as_mut() {
+            state.acceptance_criteria.push(AcceptanceCriterion {
+                id: "callback".to_string(),
+                description: "delegation callback".to_string(),
+                status: AcStatus::Pending,
+            });
+        }
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","mark_ac":"callback"}"#);
+        // Phase report itself must NOT fail — the mark is reported as not applied.
+        assert!(!is_error, "{output}");
+        assert!(output.contains("not applied"), "{output}");
+        assert_eq!(ac_status_of(&runtime, "callback"), Some(AcStatus::Pending));
+    }
+
+    // Vera S-2 (review): mark_ac rides apply_update_task_ac, which has no
+    // failed→passed guard — an explicit mark_ac therefore flips a Failed AC,
+    // exactly as a direct update_task_ac(id, "passed") would. Same
+    // authority, no privilege change. The test pins that observed contract
+    // (the round-1 version hedged with an OR-assert that could never fail).
+    #[test]
+    fn report_phase_mark_ac_flips_failed_ac_via_update_rules() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_task_tool("update_task_ac", r#"{"id":"ac1","status":"failed"}"#);
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","mark_ac":"ac1"}"#);
+        assert!(!is_error, "{output}");
+        assert!(output.contains("Marked ac1 passed"), "{output}");
+        assert_eq!(ac_status_of(&runtime, "ac1"), Some(AcStatus::Passed));
+    }
+
+    #[test]
+    fn report_phase_auto_infer_on_step_advance() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":3}"#);
+        assert_eq!(ac_status_of(&runtime, "ac1"), Some(AcStatus::Pending));
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","step":2,"total":3}"#);
+        assert!(!is_error, "{output}");
+        assert_eq!(
+            ac_status_of(&runtime, "ac1"),
+            Some(AcStatus::Passed),
+            "auto-infer ac1"
+        );
+        assert_eq!(
+            ac_status_of(&runtime, "ac2"),
+            Some(AcStatus::Pending),
+            "ac2 untouched"
+        );
+    }
+
+    #[test]
+    fn report_phase_auto_infer_skips_callback() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        // callback occupies the step-1 slot's id shape? No — auto-infer only
+        // targets ac{N}; callback never matches. Advance steps and confirm
+        // callback stays pending even when it sits at index 0.
+        if let Some(state) = runtime.task_state.as_mut() {
+            state.acceptance_criteria.insert(
+                0,
+                AcceptanceCriterion {
+                    id: "callback".to_string(),
+                    description: "delegation callback".to_string(),
+                    status: AcStatus::Pending,
+                },
+            );
+        }
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":2}"#);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":2,"total":2}"#);
+        assert_eq!(ac_status_of(&runtime, "callback"), Some(AcStatus::Pending));
+        assert_eq!(ac_status_of(&runtime, "ac1"), Some(AcStatus::Passed));
+    }
+
+    #[test]
+    fn report_phase_auto_infer_skips_missing_ac() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        // No task state at all — auto-infer must be a silent no-op.
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":9}"#);
+        assert!(!is_error, "{output}");
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","step":2,"total":9}"#);
+        assert!(!is_error, "{output}");
+        assert!(runtime.task_state().is_none());
+        // Also: ac ids that don't follow ac{N} never match.
+        seed_task_state_with_acs(&mut runtime);
+        // rename ac1 so ac1 no longer exists
+        if let Some(state) = runtime.task_state.as_mut() {
+            state.acceptance_criteria[0].id = "custom-id".to_string();
+            runtime.last_report_step = None;
+        }
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":3}"#);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":2,"total":3}"#);
+        assert_eq!(
+            ac_status_of(&runtime, "custom-id"),
+            Some(AcStatus::Pending),
+            "non-ac{{N}} id untouched"
+        );
+    }
+
+    #[test]
+    fn report_phase_auto_infer_skips_failed_ac() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_task_tool("update_task_ac", r#"{"id":"ac1","status":"failed"}"#);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":3}"#);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":2,"total":3}"#);
+        assert_eq!(
+            ac_status_of(&runtime, "ac1"),
+            Some(AcStatus::Failed),
+            "never override Failed"
+        );
+    }
+
+    #[test]
+    fn report_phase_no_infer_on_phase_change() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_report_phase(r#"{"phase":"planning","step":1,"total":2}"#);
+        // Different phase, same/lower step — no inference.
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":3}"#);
+        assert!(!is_error, "{output}");
+        assert_eq!(ac_status_of(&runtime, "ac1"), Some(AcStatus::Pending));
+        // Same step in the same phase — no inference either.
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":3}"#);
+        assert_eq!(ac_status_of(&runtime, "ac1"), Some(AcStatus::Pending));
+    }
+
+    #[test]
+    fn report_phase_set_task_goal_resets_step_tracking() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":1,"total":3}"#);
+        // New goal replaces the task — old step tracking must not infer.
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":2,"total":3}"#);
+        assert_eq!(
+            ac_status_of(&runtime, "ac1"),
+            Some(AcStatus::Pending),
+            "fresh task: no stale inference"
+        );
+    }
+
+    // Warden I1 (review): archiving a task must reset step tracking — a
+    // delegation-born follow-up task never runs set_task_goal.
+    #[test]
+    fn archive_completed_task_resets_step_tracking() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":3,"total":3}"#);
+        assert!(runtime.last_report_step.is_some());
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        assert!(
+            runtime.last_report_step.is_none(),
+            "archive resets tracking"
+        );
+        // A delegation-style follow-up task with NO set_task_goal — born
+        // via the delegation auto-arm path, like the warden hunt described.
+        runtime.task_state = Some(TaskState {
+            goal: "task B (delegation)".to_string(),
+            plan: vec![],
+            acceptance_criteria: vec![AcceptanceCriterion {
+                id: "ac3".to_string(),
+                description: "next task's own ac3".to_string(),
+                status: AcStatus::Pending,
+            }],
+            phase: crate::TaskPhase::Executing,
+        });
+        // Same phase, step increased past task A's last step: nothing must be
+        // inferred — ac3 here belongs to task B and no step of B completed.
+        let (output, is_error) =
+            runtime.handle_report_phase(r#"{"phase":"implementing","step":4,"total":9}"#);
+        assert!(!is_error, "{output}");
+        assert_eq!(
+            ac_status_of(&runtime, "ac3"),
+            Some(AcStatus::Pending),
+            "no stale inference into the next task"
+        );
+    }
+
+    // dev-glm I1 (review): reset() and delegation auto-arm are the other
+    // two task-replacement paths — both must clear step tracking.
+    #[test]
+    fn reset_and_delegation_rearm_clear_step_tracking() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        seed_task_state_with_acs(&mut runtime);
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":3,"total":3}"#);
+        assert!(runtime.last_report_step.is_some());
+        runtime.reset().expect("reset");
+        assert!(runtime.last_report_step.is_none(), "reset clears tracking");
+        // Re-arm exactly like the delegation path does...
+        let delegation = chela_context::DelegationInfo {
+            caller: "psak".to_string(),
+            caller_tmux: None,
+            reply_path: None,
+            task_id: Some("t-1".to_string()),
+            issue: None,
+            repo: None,
+            ping_form: false,
+        };
+        runtime.auto_task_state_from_delegation(
+            &delegation,
+            "Goal: g.\n1. Verify the first fresh AC\n2. Verify the second fresh AC\n3. Verify ac3 of THIS task stays pending",
+        );
+        assert!(
+            runtime.last_report_step.is_none(),
+            "delegation arm keeps it clear"
+        );
+        // ...and a same-phase step increase past the OLD task's last step
+        // must not infer the new task's ac3.
+        let _ = runtime.handle_report_phase(r#"{"phase":"implementing","step":4,"total":9}"#);
+        assert_eq!(
+            ac_status_of(&runtime, "ac3"),
+            Some(AcStatus::Pending),
+            "no stale inference after reset+delegation re-arm"
+        );
+    }
+
+    #[test]
+    fn set_task_goal_response_mentions_update_task_ac() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        let (output, is_error) = runtime.handle_task_tool(
+            "set_task_goal",
+            r#"{"goal":"g","acceptance_criteria":[{"id":"ac1","description":"one"}]}"#,
+        );
+        assert!(!is_error, "{output}");
+        assert!(output.contains("update_task_ac"), "{output}");
+        assert!(output.contains("mark_ac"), "{output}");
     }
 
     #[test]

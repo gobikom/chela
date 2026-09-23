@@ -691,21 +691,28 @@ expect_line() {
 }
 expect_line "chela-context = 4241 / 4250 (excluded 2612 test LOC"
 expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
-expect_line "chela-kernel = 7127 / 7130 (excluded 7432 test LOC"
+# chela#554: kernel prod 7127 -> 7193 (mark_ac + auto-infer + prompt note),
+# tests 7432 -> 7615; transport tests 1973 -> 2013, prod 2038 -> 1986 (compact
+# branch removed); tools 6884 -> 6888; total 37280 -> 37290 (measured 37288).
+# Review round: kernel prod 7193 -> 7198 (archive step-reset), tests
+# 7615 -> 7655 (C1 fmt drift + new tests); transport tests 2013 -> 2016 (C1);
+# total 37288 -> 37293 (budget 37300).
+# Final: kernel 7198 -> 7210 (I1 all-path step-reset + S1 Map cleanup),
+# tests 7655 -> 7692; total 37293 -> 37305 (budget 37310).
+# R2: kernel 7210 -> 7214 (bridge-mode step-reset, chela#554 review R2).
+expect_line "chela-kernel = 7214 / 7220 (excluded 7692 test LOC"
 expect_line "chela-orchestrate = 1696 / 1700 (excluded 312 test LOC"
 expect_line "chela-policy = 1382 / 2780 (excluded 1384 test LOC"
 expect_line "chela-providers = 7135 / 7140 (excluded 6167 test LOC"
 expect_line "chela-rpc = 984 / 1540 (excluded 1012 test LOC)"
 expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
-expect_line "chela-tools = 6884 / 7090 (excluded 5317 test LOC"
-# UX batch #543+#547+#538+#542: transport prod 2038 -> 2089 (+51: render_info_block,
-# fmt helpers, /skills + /status routing), tests 1973 -> 2145; chela 4923 -> 5049
-# (+126: version probe, model polish, adoption), tests 2203 -> 2242; total likewise.
-expect_line "chela-transport = 2098 / 2150 (excluded 2145 test LOC"
-# chela#555 rebased onto #553: binary 5155 -> 5171 (select_retry_task),
-# tests 2262 -> 2345; total 37562 -> 37578 (budget 37580).
+expect_line "chela-tools = 6888 / 7090 (excluded 5317 test LOC"
+# chela#554 rebased onto #553+#555: transport visual-rows (-26 net prod,
+# compact removed), kernel mark_ac+auto-infer+bridge-reset, tools +4.
+# Measured 37651/37660 post-rebase. chela binary unchanged (5179 from #555).
+expect_line "chela-transport = 2072 / 2150 (excluded 2163 test LOC"
 expect_line "chela = 5179 / 5180 (excluded 2342 test LOC"
-expect_line "total = 37586 / 37590 (excluded 29327 test LOC)"
+expect_line "total = 37651 / 37660 (excluded 29605 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and
