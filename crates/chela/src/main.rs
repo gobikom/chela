@@ -3160,6 +3160,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     .total_cost_usd()
             });
             let stop_reason = stop_reason_for(&summary);
+            log_cache_hit_rate(&summary.usage, &model_for_pricing);
 
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_turn_end(
@@ -3886,6 +3887,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         .total_cost_usd()
                 });
                 let stop_reason = stop_reason_for(&summary);
+                log_cache_hit_rate(&summary.usage, &model_for_pricing);
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_turn_end(
                         stop_reason,
@@ -4709,6 +4711,47 @@ fn task_outcome_for(ended: TurnEnd) -> TaskOutcome {
 /// chela#35. That removed it because it OVERRODE `done` / `assistant_stopped` and destroyed
 /// the ending. Here it IS the ending — the loop genuinely stopped for this reason — and it
 /// overrides nothing.
+/// chela#560 (AC4): AC7's measurement instrument — cache hit rate as a
+/// pure function so the math is testable. Denominator is uncached +
+/// cache-creation + cache-read: Anthropic's `input_tokens` is the UNCACHED
+/// portion only; the three fields partition all billed input (CX2-F3).
+#[must_use]
+fn cache_hit_pct(usage: &chela_context::TokenUsage) -> u32 {
+    let total_input =
+        usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
+    if total_input == 0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        (f64::from(usage.cache_read_input_tokens) / f64::from(total_input) * 100.0) as u32
+    }
+}
+
+/// chela#560 (AC4): task-cumulative cache telemetry, one stderr line per
+/// completed turn, separate from the WorkerResult JSON (machine-facing).
+/// Fires whenever the turn billed ANY input, so silence always means "no
+/// turn ran", never "stats unknown" — a broken cache deploy shows
+/// hit_rate=0%, and providers that never populate the cache fields are
+/// identifiable by the model name in the line (review round 1: the old
+/// nonzero-cache gate was silent exactly when caching failed to engage).
+/// Figures are TASK-CUMULATIVE (the usage tracker folds turns and
+/// compaction side-calls), not per-turn deltas.
+fn log_cache_hit_rate(usage: &chela_context::TokenUsage, model: &str) {
+    let total_input =
+        usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
+    if total_input == 0 {
+        return;
+    }
+    let uncached = usage.input_tokens;
+    let creation = usage.cache_creation_input_tokens;
+    let read = usage.cache_read_input_tokens;
+    eprintln!(
+        "[cache] model={model} task-cumulative uncached={uncached} creation={creation} read={read} total={total_input} hit_rate={}%",
+        cache_hit_pct(usage),
+    );
+}
+
 fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
     match summary.ended {
         TurnEnd::Done => "done",
@@ -4956,6 +4999,42 @@ mod tests {
         assert!(!super::subscription_auth_applies("glm-5.2"));
         assert!(!super::subscription_auth_applies("gpt-5.5"));
         assert!(!super::subscription_auth_applies("chatgpt-codex/gpt-5.5"));
+    }
+
+    // ---- chela#560 (AC4): the AC7 measurement instrument ----
+
+    #[test]
+    fn cache_hit_pct_math() {
+        use super::cache_hit_pct;
+        use chela_context::TokenUsage;
+        // 800 read / (0 + 200 + 800) = 80%.
+        let u = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_input_tokens: 200,
+            cache_read_input_tokens: 800,
+        };
+        assert_eq!(cache_hit_pct(&u), 80);
+        // All read = 100%.
+        let u = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 500,
+        };
+        assert_eq!(cache_hit_pct(&u), 100);
+        // All uncached (broken cache deploy) = 0% — the case the round-1
+        // review said must be VISIBLE, not silent.
+        let u = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        };
+        assert_eq!(cache_hit_pct(&u), 0);
+        // Nothing at all = 0, no divide-by-zero.
+        let u = TokenUsage::default();
+        assert_eq!(cache_hit_pct(&u), 0);
     }
 
     use super::delegation_callback_outcome;

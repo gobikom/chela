@@ -703,16 +703,16 @@ expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
 expect_line "chela-kernel = 7372 / 7390 (excluded 8202 test LOC"
 expect_line "chela-orchestrate = 1696 / 1700 (excluded 312 test LOC"
 expect_line "chela-policy = 1382 / 2780 (excluded 1384 test LOC"
-expect_line "chela-providers = 7135 / 7170 (excluded 6167 test LOC"
+expect_line "chela-providers = 7173 / 7190 (excluded 6209 test LOC"
 expect_line "chela-rpc = 984 / 1540 (excluded 1012 test LOC)"
 expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
-expect_line "chela-tools = 6888 / 7130 (excluded 5317 test LOC"
+expect_line "chela-tools = 6961 / 7130 (excluded 5579 test LOC"
 # chela#554 rebased onto #553+#555: transport visual-rows (-26 net prod,
 # compact removed), kernel mark_ac+auto-infer+bridge-reset, tools +4.
 # Measured 37651/37660 post-rebase. chela binary unchanged (5179 from #555).
 expect_line "chela-transport = 2072 / 2150 (excluded 2163 test LOC"
-expect_line "chela = 5198 / 5200 (excluded 2342 test LOC"
-expect_line "total = 37828 / 37920 (excluded 30115 test LOC)"
+expect_line "chela = 5239 / 5240 (excluded 2376 test LOC"
+expect_line "total = 37980 / 37980 (excluded 30453 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

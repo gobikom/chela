@@ -13,11 +13,32 @@ pub enum SystemPrompt {
     Blocks(Vec<SystemBlock>),
 }
 
+/// chela#560 (AC3): Anthropic prompt-cache breakpoint marker. Placed on the
+/// last stable system block and the last message content block so the API
+/// caches the prefix instead of re-billing it every iteration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheControl {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+impl CacheControl {
+    /// The only TTL Anthropic offers today.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        Self {
+            kind: "ephemeral".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemBlock {
     #[serde(rename = "type")]
     pub kind: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
 }
 
 impl SystemBlock {
@@ -26,6 +47,17 @@ impl SystemBlock {
         Self {
             kind: "text".to_string(),
             text: text.into(),
+            cache_control: None,
+        }
+    }
+
+    /// chela#560 (AC3): a text block carrying the cache breakpoint — the
+    /// wire-side system prompt is one cached block.
+    #[must_use]
+    pub fn text_cached(text: impl Into<String>) -> Self {
+        Self {
+            cache_control: Some(CacheControl::ephemeral()),
+            ..Self::text(text)
         }
     }
 }
@@ -74,7 +106,7 @@ impl MessageRequest {
         for msg in &mut self.messages {
             for block in &mut msg.content {
                 match block {
-                    InputContentBlock::Text { text } => *text = redactor.redact(text),
+                    InputContentBlock::Text { text, .. } => *text = redactor.redact(text),
                     InputContentBlock::ToolResult { content, .. } => {
                         for result_block in content {
                             match result_block {
@@ -108,7 +140,10 @@ impl InputMessage {
     pub fn user_text(text: impl Into<String>) -> Self {
         Self {
             role: "user".to_string(),
-            content: vec![InputContentBlock::Text { text: text.into() }],
+            content: vec![InputContentBlock::Text {
+                text: text.into(),
+                cache_control: None,
+            }],
         }
     }
 
@@ -126,6 +161,7 @@ impl InputMessage {
                     text: content.into(),
                 }],
                 is_error,
+                cache_control: None,
             }],
         }
     }
@@ -136,6 +172,8 @@ impl InputMessage {
 pub enum InputContentBlock {
     Text {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
     ToolUse {
         id: String,
@@ -147,6 +185,8 @@ pub enum InputContentBlock {
         content: Vec<ToolResultContentBlock>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
 }
 
@@ -477,6 +517,7 @@ mod tests {
                         text: "password is hunter2".into(),
                     }],
                     is_error: false,
+                    cache_control: None,
                 }],
             }],
             system: None,
@@ -546,5 +587,51 @@ mod tests {
         } else {
             panic!("expected Error variant");
         }
+    }
+    // ---- chela#560 (AC3): cache_control serialization ----
+
+    #[test]
+    fn system_block_cache_control_serializes() {
+        let block = SystemBlock::text_cached("stable");
+        let json = serde_json::to_value(&block).unwrap();
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn system_block_no_cache_control_omits_field() {
+        let block = SystemBlock::text("dynamic");
+        let json = serde_json::to_value(&block).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("cache_control"));
+    }
+
+    #[test]
+    fn input_content_block_cache_control_serializes() {
+        let block = InputContentBlock::Text {
+            text: "user msg".to_string(),
+            cache_control: Some(CacheControl::ephemeral()),
+        };
+        let json = serde_json::to_value(&block).unwrap();
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn tool_result_cache_control_serializes() {
+        let block = InputContentBlock::ToolResult {
+            tool_use_id: "t1".to_string(),
+            content: vec![ToolResultContentBlock::Text {
+                text: "ok".to_string(),
+            }],
+            is_error: false,
+            cache_control: Some(CacheControl::ephemeral()),
+        };
+        let json = serde_json::to_value(&block).unwrap();
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn text_block_without_cache_control_omits_field() {
+        let msg = InputMessage::user_text("plain");
+        let json = serde_json::to_value(&msg.content[0]).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("cache_control"));
     }
 }

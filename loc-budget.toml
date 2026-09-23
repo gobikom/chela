@@ -157,7 +157,10 @@ chela-tools = 7130
 # 7140 -> 7170 (chela#560): token efficiency — CacheControl struct (+8),
 # SystemBlock cache_control field + text_cached (+5), InputContentBlock
 # cache_control on Text + ToolResult variants (+10). Approved: นุด 2026-09-23.
-chela-providers = 7170
+# 7170 -> 7190 (chela#560 PR-B): CacheControl struct + text_cached measured +38
+# vs +30 planned (re-export + construction-site None initializers).
+# Approved: นุด 2026-09-23.
+chela-providers = 7190
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -356,7 +359,10 @@ chela-rpc = 1540
 # (+16 measured on the rebased tree). Approval pending นุด (#528).
 # 5180 -> 5200 (chela#560): token efficiency — cache hit rate log in main.rs (+10).
 # Approved: นุด 2026-09-23.
-chela = 5200
+# 5200 -> 5240 (chela#560 PR-B): log_cache_hit_rate helper (+26) — the
+# stderr line lives in main.rs as planned; +20 estimate was short.
+# Approved: นุด 2026-09-23.
+chela = 5240
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -468,8 +474,10 @@ chela = 5200
 # Approved: นุด 2026-09-23.
 # 37860 -> 37920 (chela#560 review round 1 fixes): kernel fix-round +60.
 # Approved: นุด 2026-09-23.
+# 37920 -> 37980 (chela#560 PR-B): providers +20, chela +40.
+# Approved: นุด 2026-09-23.
 [total]
-max = 37920
+max = 37980
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -585,10 +593,9 @@ chela-store = 414
 # 7615 -> 7655 (review round): +8 fmt drift the round-1 pins missed (warden C1)
 # + archive-reset test, failed-flip test tightening, spec-note alignment.
 # 7655 -> 7692: reset+delegation re-arm regression test (dev-glm I1).
-# 7692 -> 8202 (chela#560): token efficiency tests — memory learn auto-enable (+3),
-# env override (+3), phase-recall query (+3), turn_base_len truncation (+3),
-# perform_learn DoneFailed (+3), planning_guidance update (+2), boundary strip (+2),
-# perform_recall_with_query integration via MCP stub (~490 total incl fixtures).
+# 7692 -> 8202 (chela#560): token efficiency tests — memory learn auto-enable,
+# env override, phase-recall query, truncation, DoneFailed learn, boundary strip,
+# perform_recall_with_query integration.
 chela-kernel = 8202
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
@@ -618,7 +625,9 @@ chela-policy = 1384 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # 5979 -> 6108 (chela#518): /model runtime switching tests — set_active moves
 # sticky + rejects range, find_model, add_model/add_provider runtime appends,
 # all_exhausted tag, available_models active flag.
-chela-providers = 6167
+# 6167 -> 6209 (chela#560 PR-B): CacheControl serialization tests,
+# InputContentBlock cache_control tests.
+chela-providers = 6209
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -668,7 +677,10 @@ chela-rpc = 1012
 # 5242 -> 5248 (chela#491): bash redactor integration tests (+6 test LOC).
 # 5248 -> 5317 (chela#517): await_reply module tests — found+consumed marker,
 # consumed short-circuit, missing dir, timeout, empty dir; spec list +20th tool.
-chela-tools = 5317
+# 5317 -> 5579 (chela#560 PR-B): build_cached_system_prompt tests,
+# apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
+# cache_control_survives_serialization integration test.
+chela-tools = 5579
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -744,4 +756,5 @@ chela-transport = 2163
 # 2262 -> 2345 (chela#555): select_retry_task tests (husk scan, latest-wins,
 # all-husks, empty, done-skipped, 0-turn compounding).
 # 2345 -> 2342 (review round): successors simplification (dev-glm S3).
-chela = 2342
+# 2342 -> 2376 (chela#560 PR-B): cache hit rate log tests.
+chela = 2376

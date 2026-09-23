@@ -38,9 +38,9 @@ use chela_kernel::{
 };
 use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
 use chela_providers::{
-    read_base_url, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock, InputMessage,
-    MessageRequest, MessageResponse, OutputContentBlock, StreamEvent as ApiStreamEvent, ToolChoice,
-    ToolDefinition, Usage,
+    read_base_url, AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock,
+    InputMessage, MessageRequest, MessageResponse, OutputContentBlock,
+    StreamEvent as ApiStreamEvent, SystemBlock, SystemPrompt, ToolChoice, ToolDefinition, Usage,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -2474,8 +2474,9 @@ impl ApiClient for AnthropicRuntimeClient {
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
-            let system =
-                (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+            // chela#560 (C2): strip the internal boundary marker — it is a
+            // cache-split signal, not model content.
+            let system = join_system_sections(&request.system_prompt);
 
             let mut bridge = match self.bridge.take() {
                 Some(b) => b,
@@ -2555,16 +2556,13 @@ impl ApiClient for AnthropicRuntimeClient {
             .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
             .unwrap_or(&self.model)
             .to_string();
-        let message_request = MessageRequest {
-            model: api_model,
-            max_tokens: self.loop_config.max_output_tokens,
-            messages: convert_messages(&request.messages),
-            system: (!request.system_prompt.is_empty())
-                .then(|| request.system_prompt.join("\n\n").into()),
-            tools: (!tools.is_empty()).then_some(tools),
-            tool_choice: (!self.allowed_tools.is_empty()).then_some(ToolChoice::Auto),
-            stream: true,
-        };
+        let message_request = build_anthropic_request(
+            &request,
+            &api_model,
+            self.loop_config.max_output_tokens,
+            tools,
+            &self.allowed_tools,
+        );
 
         self.runtime.block_on(async {
             let to_runtime_error = map_provider_error;
@@ -2887,7 +2885,10 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
                 .blocks
                 .iter()
                 .map(|block| match block {
-                    ContentBlock::Text { text } => InputContentBlock::Text { text: text.clone() },
+                    ContentBlock::Text { text } => InputContentBlock::Text {
+                        text: text.clone(),
+                        cache_control: None,
+                    },
                     ContentBlock::ToolUse { id, name, input } => InputContentBlock::ToolUse {
                         id: id.clone(),
                         name: name.clone(),
@@ -2905,6 +2906,7 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
                             text: output.clone(),
                         }],
                         is_error: *is_error,
+                        cache_control: None,
                     },
                 })
                 .collect::<Vec<_>>();
@@ -2914,6 +2916,81 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
             })
         })
         .collect()
+}
+
+/// chela#560 (C2): strip the boundary marker, join, and collapse to `None`
+/// when empty — the shared wire-side join for every non-Anthropic path.
+/// One helper (not per-site discipline) so the strip is structural and
+/// directly testable (review round 1: the 3 inline call sites had zero
+/// coverage — a removed strip call now breaks `join_system_sections_strips`
+/// through every site that uses the helper).
+fn join_system_sections(sections: &[String]) -> Option<String> {
+    let stripped = chela_kernel::strip_boundary_marker(sections);
+    (!stripped.is_empty()).then(|| stripped.join("\n\n"))
+}
+
+/// chela#560 (AC3): build the wire system prompt as ONE cached block, with
+/// the internal boundary marker stripped — it is a build-time signal, not
+/// model content. `None` when the prompt is empty (unchanged wire shape).
+fn build_cached_system_prompt(sections: &[String]) -> Option<SystemPrompt> {
+    // Review round 1: delegate the strip to the kernel helper so the marker
+    // semantics live in exactly one place (the inline filter was a drift
+    // hazard on the one wire site where a leak matters most).
+    let filtered = chela_kernel::strip_boundary_marker(sections);
+    if filtered.is_empty() {
+        return None;
+    }
+    // Cache breakpoint on the LAST system block — the entire system prompt is
+    // constant across iterations within a turn (recall/retry pushed before the
+    // loop starts). One block with cache_control maximizes the hit rate.
+    let joined = filtered.join("\n\n");
+    Some(SystemPrompt::Blocks(vec![SystemBlock::text_cached(joined)]))
+}
+
+/// chela#560 (AC3): mark the last content block of the last message with
+/// cache_control (breakpoint #2) — Anthropic's cache covers system→messages
+/// in order, so this caches the conversation history too. Anthropic accepts
+/// cache_control on `text` and `tool_result` blocks; after iteration 1 the
+/// last message is always a user message of ToolResult blocks.
+fn apply_message_cache_breakpoint(request: &mut MessageRequest) {
+    if let Some(last_msg) = request.messages.last_mut() {
+        if let Some(last_block) = last_msg.content.last_mut() {
+            match last_block {
+                InputContentBlock::Text { cache_control, .. } => {
+                    *cache_control = Some(CacheControl::ephemeral());
+                }
+                InputContentBlock::ToolResult { cache_control, .. } => {
+                    *cache_control = Some(CacheControl::ephemeral());
+                }
+                InputContentBlock::ToolUse { .. } => {}
+            }
+        }
+    }
+}
+
+/// chela#560 (AC3): build a MessageRequest with BOTH Anthropic cache
+/// breakpoints applied. This is the function `stream()` delegates to, and
+/// `cache_control_survives_serialization` tests it directly — any removal of
+/// a breakpoint breaks that test.
+fn build_anthropic_request(
+    request: &ApiRequest,
+    model: &str,
+    max_output_tokens: u32,
+    tools: Vec<ToolDefinition>,
+    allowed_tools: &BTreeSet<String>,
+) -> MessageRequest {
+    let system = build_cached_system_prompt(&request.system_prompt);
+    let mut msg_request = MessageRequest {
+        model: model.to_string(),
+        max_tokens: max_output_tokens,
+        messages: convert_messages(&request.messages),
+        system,
+        tools: (!tools.is_empty()).then_some(tools),
+        tool_choice: (!allowed_tools.is_empty()).then_some(ToolChoice::Auto),
+        stream: true,
+    };
+    apply_message_cache_breakpoint(&mut msg_request);
+    msg_request
 }
 
 /// Emit a text block, or hand back a tool block for the caller to file under its index.
@@ -3052,8 +3129,8 @@ impl ApiClient for OpenAIRuntimeClient {
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-        let system =
-            (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+        // chela#560 (C2): strip the internal boundary marker before joining.
+        let system = join_system_sections(&request.system_prompt);
 
         let mut tools: Vec<ToolDefinition> =
             tool_specs_for_allowed_tools(Some(&self.allowed_tools))
@@ -3178,8 +3255,8 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-        let system =
-            (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n"));
+        // chela#560 (C2): strip the internal boundary marker before joining.
+        let system = join_system_sections(&request.system_prompt);
 
         let mut tools: Vec<ToolDefinition> =
             tool_specs_for_allowed_tools(Some(&self.allowed_tools))
@@ -3243,15 +3320,293 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
+        apply_message_cache_breakpoint, build_anthropic_request, build_cached_system_prompt,
         chela_tool_specs, classify_subprocess_error, convert_messages, execute_tool,
-        skill_tool_spec, tool_specs_for_allowed_tools, AnthropicRuntimeClient, ChelaToolExecutor,
-        SkillPreparer, DONE_TOOL,
+        join_system_sections, skill_tool_spec, tool_specs_for_allowed_tools,
+        AnthropicRuntimeClient, ChelaToolExecutor, SkillPreparer, DONE_TOOL,
     };
     use chela_context::{ContentBlock, ConversationMessage, ToolOutputBudgets, NO_TRUNCATION};
     use chela_kernel::{LoopConfig, ToolExecutor};
     use chela_providers::AuthSource;
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    // ---- chela#560 (AC3/C2): cache breakpoints + boundary strip on the wire ----
+
+    #[test]
+    fn cached_system_prompt_has_cache_control() {
+        let result = build_cached_system_prompt(&[
+            "intro".to_string(),
+            chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            "env".to_string(),
+        ])
+        .expect("non-empty sections must yield a prompt");
+        let chela_providers::SystemPrompt::Blocks(blocks) = result else {
+            panic!("expected Blocks variant");
+        };
+        assert_eq!(blocks.len(), 1, "one joined block maximizes hit rate");
+        assert!(blocks[0].text.contains("intro"));
+        assert!(blocks[0].text.contains("env"));
+        assert_eq!(
+            blocks[0].cache_control.as_ref().map(|c| c.kind.as_str()),
+            Some("ephemeral")
+        );
+    }
+
+    #[test]
+    fn cached_system_prompt_none_when_empty() {
+        assert!(build_cached_system_prompt(&[]).is_none());
+        // Only the boundary marker → still empty after the strip.
+        assert!(build_cached_system_prompt(&[
+            chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string()
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn boundary_marker_never_sent_to_model() {
+        let sections = vec![
+            "intro".to_string(),
+            chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            "env".to_string(),
+        ];
+        let result = build_cached_system_prompt(&sections);
+        match result {
+            Some(chela_providers::SystemPrompt::Blocks(blocks)) => {
+                for block in &blocks {
+                    assert!(!block.text.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"));
+                }
+            }
+            Some(chela_providers::SystemPrompt::Text(text)) => {
+                assert!(!text.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"));
+            }
+            None => panic!("non-empty sections must yield a prompt"),
+        }
+    }
+
+    #[test]
+    fn message_cache_breakpoint_on_tool_result() {
+        let mut request = chela_providers::MessageRequest {
+            model: "test".to_string(),
+            max_tokens: 1024,
+            messages: vec![chela_providers::InputMessage {
+                role: "user".to_string(),
+                content: vec![chela_providers::InputContentBlock::ToolResult {
+                    tool_use_id: "t1".to_string(),
+                    content: vec![chela_providers::ToolResultContentBlock::Text {
+                        text: "ok".to_string(),
+                    }],
+                    is_error: false,
+                    cache_control: None,
+                }],
+            }],
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        apply_message_cache_breakpoint(&mut request);
+        let last = request.messages[0].content.last().unwrap();
+        let json = serde_json::to_value(last).unwrap();
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn message_cache_breakpoint_on_text() {
+        let mut request = chela_providers::MessageRequest {
+            model: "test".to_string(),
+            max_tokens: 1024,
+            messages: vec![chela_providers::InputMessage {
+                role: "user".to_string(),
+                content: vec![chela_providers::InputContentBlock::Text {
+                    text: "hello".to_string(),
+                    cache_control: None,
+                }],
+            }],
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        apply_message_cache_breakpoint(&mut request);
+        let last = request.messages[0].content.last().unwrap();
+        let json = serde_json::to_value(last).unwrap();
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn join_system_sections_strips_and_joins() {
+        // Review round 1 (Important): the C2 guarantee for the non-Anthropic
+        // join sites is structural through this helper — stripping is tested
+        // HERE, and every site uses the helper.
+        let sections = vec![
+            "intro".to_string(),
+            chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            "env".to_string(),
+        ];
+        let joined = join_system_sections(&sections).expect("non-empty");
+        assert!(joined.contains("intro"));
+        assert!(joined.contains("env"));
+        assert!(!joined.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"));
+        // Empty and marker-only both collapse to None.
+        assert!(join_system_sections(&[]).is_none());
+        assert!(
+            join_system_sections(&[chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string()])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn message_breakpoint_marks_exactly_one_block_in_multiblock_messages() {
+        // Review round 1 (Medium): a regression marking ALL blocks exceeds
+        // Anthropic's 4-breakpoint cap and 400s every long turn — pin the
+        // ONLY-LAST invariant through serialization.
+        let api_request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["sys".to_string()],
+            messages: vec![
+                ConversationMessage::user_text("first"),
+                ConversationMessage::user_text("second"),
+                ConversationMessage::user_text("third"),
+            ],
+        };
+        let request = build_anthropic_request(
+            &api_request,
+            "claude-sonnet-5",
+            1024,
+            vec![],
+            &BTreeSet::new(),
+        );
+        let json = serde_json::to_value(&request).unwrap();
+        let mut cache_marks = 0;
+        for msg in json["messages"].as_array().unwrap() {
+            for block in msg["content"].as_array().unwrap() {
+                if block.get("cache_control").is_some() {
+                    cache_marks += 1;
+                }
+            }
+        }
+        assert_eq!(
+            cache_marks, 1,
+            "exactly ONE message breakpoint — last content block of the LAST message only"
+        );
+    }
+
+    #[test]
+    fn message_breakpoint_skips_trailing_tool_use() {
+        // Review round 1 (Low): pin the intentional no-op arm — an assistant
+        // ToolUse block last gets NO cache_control.
+        let mut request = chela_providers::MessageRequest {
+            model: "test".to_string(),
+            max_tokens: 64,
+            messages: vec![chela_providers::InputMessage {
+                role: "assistant".to_string(),
+                content: vec![chela_providers::InputContentBlock::ToolUse {
+                    id: "u1".to_string(),
+                    name: "bash".to_string(),
+                    input: serde_json::json!({"command": "ls"}),
+                }],
+            }],
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        apply_message_cache_breakpoint(&mut request);
+        let json = serde_json::to_value(&request).unwrap();
+        assert!(
+            !json["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.get("cache_control").is_some())),
+            "ToolUse last block must stay unmarked"
+        );
+    }
+
+    #[test]
+    fn build_anthropic_request_passes_tools_and_choice_through() {
+        // Review round 1 (Medium): the delegation's non-empty tools /
+        // allowed_tools arms — dropping tool passthrough breaks every
+        // tool-using turn.
+        let api_request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["sys".to_string()],
+            messages: vec![ConversationMessage::user_text("hi")],
+        };
+        let tools = vec![chela_providers::ToolDefinition {
+            name: "bash".to_string(),
+            description: Some("run".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let mut allowed = BTreeSet::new();
+        allowed.insert("bash".to_string());
+        let request = build_anthropic_request(&api_request, "m", 64, tools, &allowed);
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["tools"][0]["name"], "bash");
+        assert_eq!(json["tool_choice"]["type"], "auto");
+    }
+
+    /// CX5: calls `build_anthropic_request` — the SAME production function
+    /// `stream()` delegates to. Removing a breakpoint from it breaks this
+    /// test; deleting the extraction and inlining the construction would too.
+    #[test]
+    fn cache_control_survives_serialization() {
+        let api_request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec![
+                "intro".to_string(),
+                chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+                "env".to_string(),
+            ],
+            messages: vec![
+                ConversationMessage::user_text("hello"),
+                ConversationMessage::assistant(vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                }]),
+                ConversationMessage::tool_result("t1", "bash", "ok", false),
+            ],
+        };
+
+        let request = build_anthropic_request(
+            &api_request,
+            "claude-sonnet-5",
+            1024,
+            vec![],
+            &BTreeSet::new(),
+        );
+
+        let json = serde_json::to_value(&request).unwrap();
+
+        // System breakpoint: cache_control on the (single) system block.
+        let sys_blocks = json["system"].as_array().unwrap();
+        assert_eq!(
+            sys_blocks.last().unwrap()["cache_control"]["type"],
+            "ephemeral",
+            "system block must carry cache_control on the wire"
+        );
+
+        // Message breakpoint: cache_control on the last content block of the
+        // last message (a ToolResult — the common shape after iteration 1).
+        let last_msg = json["messages"].as_array().unwrap().last().unwrap();
+        let last_block = last_msg["content"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last_block["cache_control"]["type"], "ephemeral",
+            "last message content block must carry cache_control on the wire"
+        );
+
+        // Boundary marker must NOT appear in serialized system content.
+        let sys_text = sys_blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            !sys_text.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"),
+            "boundary marker must not leak to the wire"
+        );
+    }
 
     /// chela#475: thinking blocks are parsed and DROPPED — the surrounding text and tool
     /// blocks survive on both the streaming and the non-streaming path, and the turn no

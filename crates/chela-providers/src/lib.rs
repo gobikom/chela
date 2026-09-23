@@ -61,10 +61,11 @@ pub use provider::{
 pub use secret::Credential;
 pub use sse::{parse_frame, SseParser};
 pub use types::{
-    ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
-    InputContentBlock, InputMessage, MessageDelta, MessageDeltaEvent, MessageRequest,
-    MessageResponse, MessageStartEvent, MessageStopEvent, OutputContentBlock, StreamEvent,
-    SystemBlock, SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock, Usage,
+    CacheControl, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+    ContentBlockStopEvent, InputContentBlock, InputMessage, MessageDelta, MessageDeltaEvent,
+    MessageRequest, MessageResponse, MessageStartEvent, MessageStopEvent, OutputContentBlock,
+    StreamEvent, SystemBlock, SystemPrompt, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    Usage,
 };
 
 /// Runs `body`, which MUST panic, and returns the panic message.
