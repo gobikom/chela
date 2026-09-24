@@ -712,8 +712,11 @@ expect_line "chela-tools = 6968 / 7130 (excluded 5579 test LOC"
 # compact removed), kernel mark_ac+auto-infer+bridge-reset, tools +4.
 # Measured 37651/37660 post-rebase. chela binary unchanged (5179 from #555).
 expect_line "chela-transport = 2072 / 2150 (excluded 2163 test LOC"
-expect_line "chela = 5239 / 5240 (excluded 2376 test LOC"
-expect_line "total = 38002 / 38020 (excluded 30453 test LOC)"
+# chela#525: /clear advice extraction — prod unchanged (compact layout),
+# in-src test LOC 2376 -> 2396 (+20: pinning test + import).
+# chela#570 merged first: totals moved to 38002/38020; #525 adds only excluded test LOC.
+expect_line "chela = 5239 / 5240 (excluded 2396 test LOC"
+expect_line "total = 38002 / 38020 (excluded 30473 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

@@ -762,4 +762,5 @@ chela-transport = 2163
 # all-husks, empty, done-skipped, 0-turn compounding).
 # 2345 -> 2342 (review round): successors simplification (dev-glm S3).
 # 2342 -> 2376 (chela#560 PR-B): cache hit rate log tests.
-chela = 2376
+# 2376 -> 2396 (chela#525): /clear advice pinning test + import.
+chela = 2396

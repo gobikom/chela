@@ -4091,27 +4091,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
-                let error_message = match code {
-                    ExitCode::ProviderAuth => {
-                        "Authentication expired — re-run `chela login` in another terminal, \
-                         then re-send your message. Your conversation is preserved."
-                            .to_string()
-                    }
-                    ExitCode::PolicyBlock => {
-                        "This action is denied by policy (terminal). Your conversation has \
-                         been saved — resume with `chela --resume`."
-                            .to_string()
-                    }
-                    // chela#512: compaction could not get the session under the
-                    // window — "re-send" advice would dead-loop (same payload,
-                    // same 413). The honest recovery is a fresh context.
-                    ExitCode::ContextExhausted => {
-                        format!("{error} — run `/clear` or start a new session")
-                    }
-                    _ => format!(
-                        "{error} — your conversation is preserved; re-send your message to retry"
-                    ),
-                };
+                let error_message = interactive_error_advice(code, &error);
                 let outcome = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
@@ -4667,6 +4647,27 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     }
 }
 
+/// The recovery advice for a failed turn, keyed on the exit code the REPL
+/// will use (chela#525). Extracted so the /clear arm is pinnable by test —
+/// deleting it would fall through to the "re-send" catch-all chela#512 closed.
+fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) -> String {
+    match code {
+        ExitCode::ProviderAuth => {
+            "Authentication expired — re-run `chela login` in another terminal, \
+            then re-send your message. Your conversation is preserved."
+                .to_string()
+        }
+        ExitCode::PolicyBlock => "This action is denied by policy (terminal). Your conversation \
+            has been saved — resume with `chela --resume`."
+            .to_string(),
+        // chela#512: compaction could not get the session under the window —
+        // "re-send" advice would dead-loop (same payload, same 413). The
+        // honest recovery is a fresh context.
+        ExitCode::ContextExhausted => format!("{error} — run `/clear` or start a new session"),
+        _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
+    }
+}
+
 /// The exit code for a turn that completed, read from the agent's own account of how it ended.
 ///
 /// Exit 1 means the agent REPORTED failure through `done`'s `success` field. Nothing checks
@@ -5038,6 +5039,7 @@ mod tests {
     }
 
     use super::delegation_callback_outcome;
+    use super::interactive_error_advice;
     use super::select_retry_task;
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
@@ -5670,6 +5672,26 @@ truncated-stream gap"
             (ExitCode::ContextExhausted, "context_exhausted")
         );
         assert_eq!(ExitCode::ContextExhausted.code(), 4);
+    }
+
+    // chela#525: pin the /clear advice itself. The exit-code mapping above
+    // says nothing about the sentence the user sees — deleting the
+    // ContextExhausted arm of `interactive_error_advice` would fall through
+    // to the "re-send" catch-all (the dead loop chela#512 closed) and every
+    // other test would stay green.
+    #[test]
+    fn context_exhausted_advice_names_clear_not_resend() {
+        let inner = chela_kernel::RuntimeError::new("413: context_length_exceeded");
+        let error = chela_kernel::RuntimeError::context_exhausted_after_compaction(inner);
+        let advice = interactive_error_advice(ExitCode::ContextExhausted, &error);
+        assert!(
+            advice.contains("/clear"),
+            "must advise /clear, got: {advice}"
+        );
+        assert!(
+            !advice.contains("re-send"),
+            "must not advise re-send, got: {advice}"
+        );
     }
 
     #[test]
