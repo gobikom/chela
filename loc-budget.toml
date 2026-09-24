@@ -476,8 +476,11 @@ chela = 5240
 # Approved: นุด 2026-09-23.
 # 37920 -> 37980 (chela#560 PR-B): providers +20, chela +40.
 # Approved: นุด 2026-09-23.
+# chela#566 (+7 prod LOC, chela-tools 6961->6968): GH_CONFIG_DIR passthrough.
+# Bump 37980->38000 (rounded-tens convention; actual need +7). pending นุด approval
+# per chela#528 — do not stamp Approved until นุด decides.
 [total]
-max = 37980
+max = 38000
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

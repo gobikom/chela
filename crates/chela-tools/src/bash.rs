@@ -116,12 +116,19 @@ fn env_keys_to_scrub() -> Vec<std::ffi::OsString> {
 /// `sh -lc` needs them. A full allowlist belongs with the v1 policy engine.
 macro_rules! harden_env {
     ($command:expr, $cwd:expr) => {{
+        let real_home = std::env::var("HOME").unwrap_or_default();
         for key in env_keys_to_scrub() {
             $command.env_remove(key);
         }
         prepare_sandbox_dirs($cwd);
         $command.env("HOME", $cwd.join(".sandbox-home"));
         $command.env("TMPDIR", $cwd.join(".sandbox-tmp"));
+        // chela#564: gh CLI needs its config dir for auth after HOME redirect.
+        // GH_CONFIG_DIR is not in env_keys_to_scrub (it's a path, not a credential).
+        let gh_config = std::path::PathBuf::from(&real_home).join(".config/gh");
+        if gh_config.is_dir() {
+            $command.env("GH_CONFIG_DIR", &gh_config);
+        }
     }};
 }
 
