@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.34.0 (2026-09-23): #554 report_phase mark_ac + auto-infer AC descriptions + visual-rows + bridge-mode step-reset; #555 select_retry_task backwards scan for Failed/Exhausted state; #553 UX batch (write_line re-arm, render_info_block, /model polish, version alert). LOC budgets: kernel 7220, transport 2150, tools 7090, chela 5180, total 37660. Next: #494 (GLM pricing), #528 (governance), #457-459 (Content Store L1-3); Tracks 5-8.
+**Status:** active — v1.34.0 (2026-09-24): #560 token efficiency — memory loop gaps (auto-enable learn, phase-transition recall, DoneFailed learn) + Anthropic prompt-cache (cache_control on system + message blocks via build_anthropic_request) + iteration discipline (PLANNING_GUIDANCE batch-call/read-first guidance) + boundary marker strip at all 4 join sites. LOC budgets: kernel 7390, providers 7190, tools 7130, chela 5240, total 37980. Next: #560 AC7 benchmark (post-deploy cost measurement), #494 (GLM pricing), #528 (governance), #457-459 (Content Store L1-3); Tracks 5-8.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
