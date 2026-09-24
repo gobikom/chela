@@ -11,6 +11,7 @@
 
 use chela_context::{ContentWitness, FileFingerprint};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -734,6 +735,7 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
 fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(File, PathBuf)> {
     let checked = normalize_path(path, ctx)?;
     refuse_git_internals(&checked)?;
+    refuse_vendored_copy(&checked)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -791,6 +793,7 @@ fn create_file_confined_with_ctx(
     // chela#418: refuse git internals on the path AS SPELLED before any directory is created
     // for it (else `other/.gitattributes` leaves an empty `other/`); resolved again below.
     refuse_git_internals(&candidate)?;
+    refuse_vendored_copy(&candidate)?;
     // Cycle 2: component-wise confined creation — `create_dir_all` on the raw
     // path could walk `..` segments outside the root (see create_dirs_confined).
     create_dirs_confined(parent, ctx)?;
@@ -814,6 +817,7 @@ fn create_file_confined_with_ctx(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))?;
     let target = parent_canonical.join(leaf);
     refuse_git_internals(&target)?; // canonical parent: a symlink into `.git/` is caught here
+    refuse_vendored_copy(&target)?;
 
     // SAFETY: `openat(2)` with O_CREAT|O_EXCL|O_NOFOLLOW relative to the
     // verified parent FD. O_NOFOLLOW refuses a leaf that is a symlink, closing
@@ -883,6 +887,7 @@ fn create_file_confined_with_ctx(
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     refuse_git_internals(&candidate)?; // chela#418, as the unix arm
+    refuse_vendored_copy(&candidate)?;
 
     create_dirs_confined(parent, ctx)?;
     let parent_canonical = parent.canonicalize().map_err(|error| {
@@ -896,6 +901,7 @@ fn create_file_confined_with_ctx(
     verify_handle_matches_path(&parent_dir, &parent_canonical, ctx)?;
     let target = parent_canonical.join(leaf);
     refuse_git_internals(&target)?;
+    refuse_vendored_copy(&target)?;
     match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1122,6 +1128,33 @@ fn refuse_git_internals(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn parse_manifest_copy_paths(manifest: &str) -> HashSet<PathBuf> {
+    fn copy_row(l: &str) -> Option<PathBuf> {
+        let c: Vec<&str> = l.split('|').collect();
+        (c.len() >= 6 && c[4].trim() == "COPY").then(|| PathBuf::from(c[3].trim()))
+    }
+    manifest.lines().filter_map(copy_row).collect()
+}
+
+fn vendored_copy_refusal(path: &Path, copies: &HashSet<PathBuf>) -> io::Result<()> {
+    if !copies.contains(path.strip_prefix(workspace_root()?).unwrap_or(path)) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("cannot edit {:?}: vendored COPY file (vendor/MANIFEST.md); edit the source in vendor/, not the copy (chela#546)", path),
+    ))
+}
+
+fn refuse_vendored_copy(path: &Path) -> io::Result<()> {
+    static C: std::sync::OnceLock<HashSet<PathBuf>> = std::sync::OnceLock::new();
+    let read = || {
+        let s = fs::read_to_string("vendor/MANIFEST.md").unwrap_or_default();
+        parse_manifest_copy_paths(&s)
+    };
+    vendored_copy_refusal(path, C.get_or_init(read))
+}
+
 /// Reject an already-canonicalized path outside the workspace root AND every
 /// trusted root (chela#301).
 fn confine(canonical: &Path, ctx: &ConfinementContext) -> io::Result<PathBuf> {
@@ -1145,11 +1178,13 @@ fn confine(canonical: &Path, ctx: &ConfinementContext) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        confine, edit_file, glob_search, grep_search, read_file, write_file, write_file_with_ctx,
+        confine, edit_file, glob_search, grep_search, parse_manifest_copy_paths, read_file,
+        refuse_vendored_copy, vendored_copy_refusal, write_file, write_file_with_ctx,
         ConfinementContext, GrepSearchInput,
     };
 
@@ -1180,6 +1215,14 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
         }
         outcome
+    }
+
+    /// chela#546: COPY destinations from an explicit manifest path, for tests that
+    /// must not (or cannot) go through the process-wide OnceLock.
+    fn vendored_copy_paths_from(manifest: PathBuf) -> HashSet<PathBuf> {
+        std::fs::read_to_string(&manifest)
+            .map(|s| parse_manifest_copy_paths(&s))
+            .unwrap_or_default()
     }
 
     fn seed(root: &Path, name: &str, contents: &str) -> PathBuf {
@@ -1251,6 +1294,69 @@ mod tests {
             let error =
                 write_file("../../etc/passwd", "no").expect_err("a `../` escape must be refused");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    /// chela#546: AC1+AC2 — a COPY-listed destination is refused with
+    /// PermissionDenied and a pointer at the manifest; non-COPY paths pass.
+    /// Drives `vendored_copy_refusal` directly with a fixture COPY set (the
+    /// OnceLock in the guard is process-wide and init-cwd-dependent).
+    #[test]
+    fn refuse_vendored_copy_blocks_copy_listed_file() {
+        in_workspace("vendored-copy", |root| {
+            let copies = HashSet::from([
+                PathBuf::from("crates/chela-context/src/json.rs"),
+                PathBuf::from("crates/chela-providers/src/sse.rs"),
+            ]);
+            for rel in [
+                "crates/chela-context/src/json.rs",
+                "crates/chela-providers/src/sse.rs",
+            ] {
+                let error = vendored_copy_refusal(&root.join(rel), &copies)
+                    .expect_err("COPY destination must be refused");
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                assert!(error.to_string().contains("vendored COPY file"), "{error}");
+            }
+            vendored_copy_refusal(&root.join("crates/chela-tools/src/lib.rs"), &copies)
+                .expect("non-COPY path must pass");
+            vendored_copy_refusal(&root.join("src/main.rs"), &copies)
+                .expect("ordinary path must pass");
+            // AC3's degradation: an absent manifest (None) allows everything.
+            vendored_copy_refusal(
+                &root.join("crates/chela-context/src/json.rs"),
+                &HashSet::new(),
+            )
+            .expect("empty copies = allow");
+        });
+    }
+
+    /// chela#546: missing manifest degrades to empty (guard allows all).
+    #[test]
+    fn refuse_vendored_copy_handles_missing_manifest() {
+        in_workspace("vendored-missing", |root| {
+            let paths = vendored_copy_paths_from(root.join("vendor/MANIFEST.md"));
+            assert!(paths.is_empty(), "missing manifest must degrade to empty");
+            let scratch = root.join("crates/chela-context/src/json.rs");
+            std::env::set_current_dir(root).expect("cwd");
+            refuse_vendored_copy(&scratch).expect("empty set allows everything");
+        });
+    }
+
+    /// chela#546: OnceLock-blind parser cases — MODIFIED/header rows yield nothing.
+    #[test]
+    fn vendored_copy_paths_parser_treatments() {
+        in_workspace("vendored-parser", |root| {
+            std::fs::create_dir_all(root.join("vendor")).expect("vendor dir");
+            std::fs::write(
+                root.join("vendor/MANIFEST.md"),
+                "| Source | sha | Destination | Treatment | Notes |\n                 |---|---|---|---|---|\n                 | a/src/x.rs | `abc` | crates/one/src/x.rs | COPY | byte-identical |\n                 | a/src/y.rs | `def` | crates/one/src/y.rs | MODIFIED | adapted |\n                 | a/src/z.rs | `ghi` | crates/one/src/z.rs | COPY | byte-identical |\n",
+            )
+            .expect("manifest fixture");
+            let paths = vendored_copy_paths_from(root.join("vendor/MANIFEST.md"));
+            assert_eq!(paths.len(), 2, "{paths:?}");
+            assert!(paths.contains(&PathBuf::from("crates/one/src/x.rs")));
+            assert!(paths.contains(&PathBuf::from("crates/one/src/z.rs")));
+            assert!(!paths.contains(&PathBuf::from("crates/one/src/y.rs")));
         });
     }
 

@@ -481,8 +481,11 @@ chela = 5240
 # per chela#528 — do not stamp Approved until นุด decides.
 # 38000 -> 38020 (chela#570): compact death loop escape hatch (+15 kernel prod LOC).
 # Approved: นุด 2026-09-24.
+# 38020 -> 38050 (chela#546 rebased on #566+#570): vendored COPY write guard (+30 prod
+# LOC, chela-tools 6968->6998; measured total 38032). pending นุด approval per chela#528 —
+# no Approved stamp until นุด decides.
 [total]
-max = 38020
+max = 38050
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -685,7 +688,8 @@ chela-rpc = 1012
 # 5317 -> 5579 (chela#560 PR-B): build_cached_system_prompt tests,
 # apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
 # cache_control_survives_serialization integration test.
-chela-tools = 5579
+# 5579 -> 5648 (chela#546): vendored COPY guard tests (+69).
+chela-tools = 5648
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
