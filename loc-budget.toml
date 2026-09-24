@@ -479,8 +479,10 @@ chela = 5240
 # chela#566 (+7 prod LOC, chela-tools 6961->6968): GH_CONFIG_DIR passthrough.
 # Bump 37980->38000 (rounded-tens convention; actual need +7). pending นุด approval
 # per chela#528 — do not stamp Approved until นุด decides.
+# 38000 -> 38020 (chela#570): compact death loop escape hatch (+15 kernel prod LOC).
+# Approved: นุด 2026-09-24.
 [total]
-max = 38000
+max = 38020
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

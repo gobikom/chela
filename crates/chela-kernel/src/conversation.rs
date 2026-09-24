@@ -2687,6 +2687,7 @@ where
         let max_retries = self.max_retries;
         let backoff_base = self.retry_backoff_base_secs;
         let mut retry_prompt_pushed = false;
+        let mut compact_decline_streak: u32 = 0;
 
         let cleanup_prompts = |this: &mut Self, base_len: usize| {
             // Review round 1 (silent-failure-hunter L): the hook inserts at
@@ -2754,20 +2755,34 @@ where
                     self.api_client.rollback_failed_turn();
 
                     if error.is_context_overflow() {
+                        compact_decline_streak += 1;
                         let _ = writeln!(
                             std::io::stderr(),
-                            "[chela] context_length_exceeded on turn {} — compacting (attempt {}/{})",
+                            "[chela] context_length_exceeded on turn {} — compacting (attempt {}/{}, decline_streak={})",
                             snapshot.turn_number + 1,
                             retry_count,
                             max_retries,
+                            compact_decline_streak,
                         );
                         if self.compact_now() {
                             cleanup_prompts(self, turn_base_len);
-                            // chela#512: compaction gave up while the request
-                            // still overflows — re-sending cannot succeed.
-                            // Return the classified error so callers advise
-                            // `/clear` or a new session instead of a retry
-                            // that is guaranteed to 413 again.
+                            return Err(RuntimeError::context_exhausted_after_compaction(error));
+                        }
+                        // chela#570: compact declined (local estimate under
+                        // target) but the provider still rejects. After 2
+                        // consecutive declines the mismatch is structural
+                        // (wrong context window, proxy limit, upstream cap)
+                        // — retrying cannot help.
+                        if compact_decline_streak >= 2 {
+                            cleanup_prompts(self, turn_base_len);
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[chela] compact declined {} times but provider still rejects — \
+                                 context window mismatch (local estimate {} vs provider limit). \
+                                 Ending turn.",
+                                compact_decline_streak,
+                                self.usage_tracker.input_tokens_used(),
+                            );
                             return Err(RuntimeError::context_exhausted_after_compaction(error));
                         }
                     }
