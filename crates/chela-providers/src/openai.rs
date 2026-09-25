@@ -268,7 +268,17 @@ pub struct OpenAIUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     #[allow(dead_code)]
+    #[serde(default)]
     pub total_tokens: u32,
+    /// chela#576: implicit-cache hits (`prompt_tokens_details.cached_tokens`).
+    #[serde(default)]
+    pub prompt_tokens_details: Option<OpenAIPromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAIPromptTokensDetails {
+    #[serde(default)]
+    pub cached_tokens: Option<u32>,
 }
 
 // ---- Conversion helpers ----
@@ -394,11 +404,22 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
 
     for chunk in chunks {
         if let Some(u) = chunk.usage {
+            let raw = u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens);
+            let cached = raw.unwrap_or(0).min(u.prompt_tokens);
+            if raw.is_some_and(|r| r > u.prompt_tokens) {
+                eprintln!(
+                    "[chela] WARNING: provider cached_tokens {raw:?} > prompt_tokens {}; clamped",
+                    u.prompt_tokens
+                );
+            }
             usage = Some(TokenUsage {
-                input_tokens: u.prompt_tokens,
+                input_tokens: u.prompt_tokens - cached,
                 output_tokens: u.completion_tokens,
                 cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
+                cache_read_input_tokens: cached,
             });
         }
 
@@ -445,4 +466,49 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
     events.push(AssistantEvent::MessageStop);
 
     (events, saw_stop)
+}
+
+#[cfg(test)]
+mod cached_tokens_tests {
+    use super::*;
+
+    fn usage_of(json: &str) -> TokenUsage {
+        let chunk: OpenAIStreamChunk = serde_json::from_str(json).unwrap();
+        let (events, _) = openai_chunks_to_events(vec![chunk]);
+        events
+            .into_iter()
+            .find_map(|e| match e {
+                AssistantEvent::Usage(u) => Some(u),
+                _ => None,
+            })
+            .expect("usage event")
+    }
+
+    #[test]
+    fn cached_tokens_split_from_prompt_tokens() {
+        let u = usage_of(
+            r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":5,"total_tokens":1239,"prompt_tokens_details":{"cached_tokens":1000}}}"#,
+        );
+        assert_eq!((u.input_tokens, u.cache_read_input_tokens), (234, 1000));
+    }
+
+    #[test]
+    fn absent_or_null_cached_tokens_keeps_full_input() {
+        for j in [
+            r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":5}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":5,"prompt_tokens_details":null}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":null}}}"#,
+        ] {
+            let u = usage_of(j);
+            assert_eq!((u.input_tokens, u.cache_read_input_tokens), (1234, 0));
+        }
+    }
+
+    #[test]
+    fn cached_tokens_above_prompt_is_clamped() {
+        let u = usage_of(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":500}}}"#,
+        );
+        assert_eq!((u.input_tokens, u.cache_read_input_tokens), (0, 100));
+    }
 }

@@ -160,7 +160,8 @@ chela-tools = 7130
 # 7170 -> 7190 (chela#560 PR-B): CacheControl struct + text_cached measured +38
 # vs +30 planned (re-export + construction-site None initializers).
 # Approved: นุด 2026-09-23.
-chela-providers = 7190
+# 7190 -> 7200 (chela#576): cached_tokens parse + clamp warning.
+chela-providers = 7200
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -485,7 +486,8 @@ chela = 5240
 # LOC, chela-tools 6968->6998; measured total 38032). pending นุด approval per chela#528 —
 # no Approved stamp until นุด decides.
 [total]
-max = 38050
+# 38050 -> 38060 (chela#576): cached_tokens parse + clamp warning.
+max = 38060
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -522,7 +524,8 @@ max = 38050
 # (2500 pre-fmt; rustfmt reflowed the new assertions +9).
 # 2509 -> 2612 (chela#491): SecretRedactor tests — 12 tests for exact-value matching,
 # longest-first, incomplete guard, JSON structure preservation, idempotency.
-chela-context = 2612
+# 2612 -> 2619 (chela#575, #576): GLM context window test.
+chela-context = 2619
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
@@ -635,7 +638,8 @@ chela-policy = 1384 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # all_exhausted tag, available_models active flag.
 # 6167 -> 6209 (chela#560 PR-B): CacheControl serialization tests,
 # InputContentBlock cache_control tests.
-chela-providers = 6209
+# 6209 -> 6249 (chela#576): cached_tokens parsing tests.
+chela-providers = 6249
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.

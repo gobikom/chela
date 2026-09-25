@@ -232,7 +232,7 @@ pub fn context_window_for_model(model: &str) -> u32 {
         .or_else(|| model.strip_prefix("chela/"))
         .or_else(|| model.strip_prefix("chatgpt-codex/"))
         .unwrap_or(model);
-    if name.contains("[1m]") {
+    if name.contains("[1m]") && !name.starts_with("glm") {
         return 1_000_000;
     }
     match name {
@@ -247,7 +247,10 @@ pub fn context_window_for_model(model: &str) -> u32 {
         // any gpt-6 -> gpt-5 family fallback ever appears; kept explicit.
         n if n.starts_with("gpt-6") => 272_000,
         n if n.starts_with("gpt-4o") => 128_000,
-        n if n.starts_with("glm") => 1_000_000,
+        // chela#575: Zhipu rejects at ~274K even with [1m]; stay below that
+        // wall so should_compact() fires before the provider does.
+        n if n.starts_with("glm") && n.contains("[1m]") => 256_000,
+        n if n.starts_with("glm") => 128_000,
         _ => DEFAULT_CONTEXT_WINDOW,
     }
 }
@@ -559,6 +562,14 @@ mod tests {
         let opus_cost = usage.estimate_cost_usd_with_pricing(opus);
         assert_eq!(format_usd(haiku_cost.total_cost_usd()), "$3.50");
         assert_eq!(format_usd(opus_cost.total_cost_usd()), "$52.50");
+    }
+
+    #[test]
+    fn glm_context_window_stays_below_provider_wall() {
+        assert_eq!(context_window_for_model("glm-5.3[1m]"), 256_000);
+        assert_eq!(context_window_for_model("glm-5.3"), 128_000);
+        assert_eq!(context_window_for_model("agent/glm-5.3[1m]"), 256_000);
+        assert_eq!(context_window_for_model("claude-opus-5[1m]"), 1_000_000);
     }
 
     #[test]
