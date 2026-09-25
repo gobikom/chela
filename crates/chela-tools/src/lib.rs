@@ -3153,8 +3153,10 @@ impl ApiClient for OpenAIRuntimeClient {
         let openai_messages =
             chela_providers::openai::messages_to_openai(system.as_deref(), &request.messages);
 
+        // chela#571: [1m] suffix is not valid on Zhipu API — strip before sending.
+        let wire_model = self.model.replace("[1m]", "");
         let chat_request = chela_providers::openai::OpenAIChatRequest {
-            model: self.model.clone(),
+            model: wire_model,
             messages: openai_messages,
             tools: if openai_tools.is_empty() {
                 None

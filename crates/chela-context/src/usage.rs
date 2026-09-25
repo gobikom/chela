@@ -247,10 +247,9 @@ pub fn context_window_for_model(model: &str) -> u32 {
         // any gpt-6 -> gpt-5 family fallback ever appears; kept explicit.
         n if n.starts_with("gpt-6") => 272_000,
         n if n.starts_with("gpt-4o") => 128_000,
-        // chela#575: Zhipu rejects at ~274K even with [1m]; stay below that
-        // wall so should_compact() fires before the provider does.
-        n if n.starts_with("glm") && n.contains("[1m]") => 256_000,
-        n if n.starts_with("glm") => 128_000,
+        // chela#571: bare glm-5.3 tested to 419K tokens (2026-09-25).
+        // [1m] suffix is NOT valid on Zhipu API — stripped before sending.
+        n if n.starts_with("glm") => 420_000,
         _ => DEFAULT_CONTEXT_WINDOW,
     }
 }
@@ -566,9 +565,9 @@ mod tests {
 
     #[test]
     fn glm_context_window_stays_below_provider_wall() {
-        assert_eq!(context_window_for_model("glm-5.3[1m]"), 256_000);
-        assert_eq!(context_window_for_model("glm-5.3"), 128_000);
-        assert_eq!(context_window_for_model("agent/glm-5.3[1m]"), 256_000);
+        assert_eq!(context_window_for_model("glm-5.3[1m]"), 420_000);
+        assert_eq!(context_window_for_model("glm-5.3"), 420_000);
+        assert_eq!(context_window_for_model("agent/glm-5.3[1m]"), 420_000);
         assert_eq!(context_window_for_model("claude-opus-5[1m]"), 1_000_000);
     }
 
