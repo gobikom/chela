@@ -1645,6 +1645,8 @@ impl TurnObserver for TextObserver {
         lock_renderer(&self.renderer).render_task_status(TaskStatus {
             label: truncate_chars(&state.goal, 40),
             phase: state.phase.as_str().to_string(),
+            phase_step: state.phase_step,
+            phase_total: state.phase_total,
             acs,
         });
     }
@@ -6488,6 +6490,8 @@ truncated-stream gap"
             plan: vec![],
             acceptance_criteria: vec![],
             phase: chela_kernel::TaskPhase::Executing,
+            phase_step: None,
+            phase_total: None,
         }
     }
 

@@ -689,7 +689,7 @@ expect_line() {
     exit 1
   fi
 }
-expect_line "chela-context = 4244 / 4250 (excluded 2619 test LOC"
+expect_line "chela-context = 4266 / 4280 (excluded 2648 test LOC"
 expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
 # chela#554: kernel prod 7127 -> 7193 (mark_ac + auto-infer + prompt note),
 # tests 7432 -> 7615; transport tests 1973 -> 2013, prod 2038 -> 1986 (compact
@@ -700,7 +700,7 @@ expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
 # Final: kernel 7198 -> 7210 (I1 all-path step-reset + S1 Map cleanup),
 # tests 7655 -> 7692; total 37293 -> 37305 (budget 37310).
 # R2: kernel 7210 -> 7214 (bridge-mode step-reset, chela#554 review R2).
-expect_line "chela-kernel = 7387 / 7390 (excluded 8202 test LOC"
+expect_line "chela-kernel = 7396 / 7400 (excluded 8210 test LOC"
 expect_line "chela-orchestrate = 1696 / 1700 (excluded 312 test LOC"
 expect_line "chela-policy = 1382 / 2780 (excluded 1384 test LOC"
 expect_line "chela-providers = 7193 / 7200 (excluded 6249 test LOC"
@@ -708,15 +708,15 @@ expect_line "chela-rpc = 984 / 1540 (excluded 1012 test LOC)"
 expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
 # chela#566: bash.rs GH_CONFIG_DIR passthrough +7 prod LOC (merger-verified).
 # chela#546 (rebased on #566): vendored COPY guard +30 -> 6998, tests 5579 -> 5648.
-expect_line "chela-tools = 6998 / 7130 (excluded 5648 test LOC"
+expect_line "chela-tools = 7000 / 7130 (excluded 5648 test LOC"
 # chela#554 rebased onto #553+#555: transport visual-rows (-26 net prod,
 # compact removed), kernel mark_ac+auto-infer+bridge-reset, tools +4.
 # Measured 37651/37660 post-rebase. chela binary unchanged (5179 from #555).
-expect_line "chela-transport = 2072 / 2150 (excluded 2163 test LOC"
+expect_line "chela-transport = 2080 / 2150 (excluded 2229 test LOC"
 # chela#525 merged via #565: test LOC 2376 -> 2396.
 # chela#570-era totals + #546's +30 = 38032 measured.
-expect_line "chela = 5239 / 5240 (excluded 2396 test LOC"
-expect_line "total = 38055 / 38060 (excluded 30589 test LOC)"
+expect_line "chela = 5241 / 5250 (excluded 2398 test LOC"
+expect_line "total = 38098 / 38110 (excluded 30694 test LOC)"
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

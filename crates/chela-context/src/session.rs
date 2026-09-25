@@ -127,6 +127,8 @@ pub struct TaskState {
     pub plan: Vec<String>,
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
     pub phase: TaskPhase,
+    pub phase_step: Option<u32>,
+    pub phase_total: Option<u32>,
 }
 
 impl TaskState {
@@ -139,6 +141,8 @@ impl TaskState {
             plan: Vec::new(),
             acceptance_criteria: Vec::new(),
             phase: TaskPhase::Planning,
+            phase_step: None,
+            phase_total: None,
         }
     }
 }
@@ -647,6 +651,15 @@ fn task_state_to_json(state: &TaskState) -> JsonValue {
         "phase".to_string(),
         JsonValue::String(state.phase.as_str().to_string()),
     );
+    if let Some(step) = state.phase_step {
+        object.insert("phase_step".to_string(), JsonValue::Number(i64::from(step)));
+    }
+    if let Some(total) = state.phase_total {
+        object.insert(
+            "phase_total".to_string(),
+            JsonValue::Number(i64::from(total)),
+        );
+    }
     JsonValue::Object(object)
 }
 
@@ -717,11 +730,21 @@ pub fn task_state_from_json(value: &JsonValue) -> Result<TaskState, SessionError
                 "task_state phase must be idle/planning/executing/verifying/done".to_string(),
             )
         })?;
+    let phase_step = object
+        .get("phase_step")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok());
+    let phase_total = object
+        .get("phase_total")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok());
     Ok(TaskState {
         goal,
         plan,
         acceptance_criteria,
         phase,
+        phase_step,
+        phase_total,
     })
 }
 
@@ -850,6 +873,8 @@ mod tests {
                 },
             ],
             phase: super::TaskPhase::Verifying,
+            phase_step: None,
+            phase_total: None,
         });
 
         let nanos = SystemTime::now()
@@ -862,6 +887,34 @@ mod tests {
         fs::remove_file(&path).expect("temp file should be removable");
 
         assert_eq!(restored.task_state, session.task_state);
+    }
+
+    #[test]
+    fn task_state_step_total_round_trips_through_json() {
+        let mut session = sample_session();
+        session.task_state = Some(super::TaskState {
+            goal: "step test".to_string(),
+            plan: vec![],
+            acceptance_criteria: vec![],
+            phase: super::TaskPhase::Executing,
+            phase_step: Some(3),
+            phase_total: Some(8),
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("step-total-session-{nanos}.json"));
+        session.save_to_path(&path).expect("session should save");
+        let restored = Session::load_from_path(&path).expect("session should load");
+        fs::remove_file(&path).expect("temp file should be removable");
+
+        let state = restored
+            .task_state
+            .expect("task_state should survive round-trip");
+        assert_eq!(state.phase_step, Some(3));
+        assert_eq!(state.phase_total, Some(8));
     }
 
     #[test]

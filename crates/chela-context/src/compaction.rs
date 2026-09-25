@@ -785,6 +785,8 @@ mod tests {
                 status: crate::session::AcStatus::Pending,
             }],
             phase: crate::session::TaskPhase::Executing,
+            phase_step: None,
+            phase_total: None,
         });
 
         let rebuilt = rebuild_session(&previous, vec![user("summary")]);

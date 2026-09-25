@@ -64,7 +64,9 @@
 # __no_runtime (+7), phase-query 200-char cap (+2), DoneFailed summary
 # fallback (+7), dedup re-arm on success (+7), Done/None transition guard
 # (+5), cleanup debug_assert (+4). Approved: นุด 2026-09-23.
-chela-kernel = 7390
+# 7390 -> 7400 (chela#568): store phase step/total in TaskState (+5),
+# always sync+notify on report_phase (+2). Measured 7393.
+chela-kernel = 7400
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -194,7 +196,9 @@ chela-providers = 7200
 # fallback would silently cap it. Plan's Phase 0 bump missed this crate (only the 6 changed
 # crates were listed); +10 covers the entry with headroom for the feature's context-side
 # needs. Disclosed in the PR for นุด's review. Approved: นุด 2026-09-22 (chela#517 delegation).
-chela-context = 4250
+# 4250 -> 4280 (chela#568): phase_step/phase_total fields in TaskState +
+# JSON serialization. Measured 4269.
+chela-context = 4280
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -363,7 +367,9 @@ chela-rpc = 1540
 # 5200 -> 5240 (chela#560 PR-B): log_cache_hit_rate helper (+26) — the
 # stderr line lives in main.rs as planned; +20 estimate was short.
 # Approved: นุด 2026-09-23.
-chela = 5240
+# 5240 -> 5250 (chela#568): pass phase_step/phase_total through
+# on_task_state to TaskStatus (+2). Measured 5241.
+chela = 5250
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -485,9 +491,11 @@ chela = 5240
 # 38020 -> 38050 (chela#546 rebased on #566+#570): vendored COPY write guard (+30 prod
 # LOC, chela-tools 6968->6998; measured total 38032). pending นุด approval per chela#528 —
 # no Approved stamp until นุด decides.
-[total]
 # 38050 -> 38060 (chela#576): cached_tokens parse + clamp warning.
-max = 38060
+# 38060 -> 38100 -> 38110 (chela#568): phase step in status bar (+7 kernel,
+# +1 binary, +1 review-round key-presence guard).
+[total]
+max = 38110
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -525,7 +533,9 @@ max = 38060
 # 2509 -> 2612 (chela#491): SecretRedactor tests — 12 tests for exact-value matching,
 # longest-first, incomplete guard, JSON structure preservation, idempotency.
 # 2612 -> 2619 (chela#575, #576): GLM context window test.
-chela-context = 2619
+# 2619 -> 2623 -> 2648 (chela#568): phase_step/phase_total round-trip +
+# compaction test constructors + Some-values round-trip test (review round 1).
+chela-context = 2648
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
@@ -607,7 +617,8 @@ chela-store = 414
 # 7692 -> 8202 (chela#560): token efficiency tests — memory learn auto-enable,
 # env override, phase-recall query, truncation, DoneFailed learn, boundary strip,
 # perform_recall_with_query integration.
-chela-kernel = 8202
+# 8202 -> 8210 (chela#568): TaskState constructors in report_phase tests.
+chela-kernel = 8210
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -720,7 +731,8 @@ chela-tools = 5648
 # 2114 -> 2163 (chela#554 Item 4): visual-rows height tests (wrapped-header
 # reproduction, strip_ansi/visual_rows units). The Item-4 commit bumped the
 # gate pin but missed this baseline (CI gate-deps caught it — psak verify).
-chela-transport = 2163
+# 2163 -> 2229 (chela#568): step_progress_shown/omitted tests + TaskStatus constructors.
+chela-transport = 2229
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -771,4 +783,5 @@ chela-transport = 2163
 # 2345 -> 2342 (review round): successors simplification (dev-glm S3).
 # 2342 -> 2376 (chela#560 PR-B): cache hit rate log tests.
 # 2376 -> 2396 (chela#525): /clear advice pinning test + import.
-chela = 2396
+# 2396 -> 2398 (chela#568): TaskStatus constructor in on_task_state test.
+chela = 2398

@@ -1659,11 +1659,21 @@ where
         let mark_ac = obj.get("mark_ac").and_then(|v| v.as_str());
         self.observer
             .on_phase_change(None, phase, step, total, label);
+        // chela#568: store step/total in TaskState so the status bar can render them.
+        // Only overwrite when the JSON key is present — a report_phase call without
+        // step/total must not clear previously-set progress (review round 1, #568).
+        if let Some(state) = self.task_state.as_mut() {
+            if obj.contains_key("step") {
+                state.phase_step = step;
+            }
+            if obj.contains_key("total") {
+                state.phase_total = total;
+            }
+        }
         // chela#554: keep the AC counter moving from phase reports alone.
         // Explicit mark_ac wins; otherwise a step advance within the same
         // phase infers ac{old_step} (the step just completed) as passed.
         let mut note = String::new();
-        let mut mutated = false;
         if let Some(id) = mark_ac {
             // dev-glm S1 (review): direct Map construction — the json! +
             // as_object + unreachable! dance was one allocation to say this.
@@ -1675,7 +1685,6 @@ where
             );
             let (output, is_error, updated) = apply_update_task_ac(&mut self.task_state, &map);
             if updated {
-                mutated = true;
                 note = format!(" Marked {id} passed.");
             } else if is_error {
                 // Never fail the phase report on a bad AC id — surface it.
@@ -1696,7 +1705,6 @@ where
                             .find(|ac| ac.id == inferred_id && ac.status == AcStatus::Pending);
                         if let Some(ac) = candidate {
                             ac.status = AcStatus::Passed;
-                            mutated = true;
                             eprintln!(
                                 "[chela] auto-marked {inferred_id} passed (step {old_step}→{new_step})"
                             );
@@ -1709,10 +1717,9 @@ where
         if let Some(s) = step {
             self.last_report_step = Some((phase.to_string(), s));
         }
-        if mutated {
-            self.sync_task_state_to_session();
-            self.notify_task_state();
-        }
+        // chela#568: always refresh — step/total may have changed without AC mutation.
+        self.sync_task_state_to_session();
+        self.notify_task_state();
         let msg = match (step, total) {
             (Some(s), Some(t)) => format!("Phase: {phase} ({s}/{t})"),
             _ => format!("Phase: {phase}"),
@@ -1804,6 +1811,8 @@ where
             plan: Vec::new(),
             acceptance_criteria: acs,
             phase: TaskPhase::Planning,
+            phase_step: None,
+            phase_total: None,
         });
         self.delegation_info = Some(delegation.clone());
         // chela#554 review I1 (dev-glm): the delegation-armed task is a NEW
@@ -7104,6 +7113,8 @@ for line in sys.stdin:
                 status: AcStatus::Pending,
             }],
             phase: crate::TaskPhase::Executing,
+            phase_step: None,
+            phase_total: None,
         });
         // Same phase, step increased past task A's last step: nothing must be
         // inferred — ac3 here belongs to task B and no step of B completed.
@@ -7886,6 +7897,8 @@ for line in sys.stdin:
                 status: AcStatus::Pending,
             }],
             phase,
+            phase_step: None,
+            phase_total: None,
         }
     }
 
@@ -8692,6 +8705,8 @@ INSTRUCTIONS:
                 plan: vec!["write types".to_string()],
                 acceptance_criteria: vec![],
                 phase: TaskPhase::Executing,
+                phase_step: None,
+                phase_total: None,
             };
             let mut observed = ConversationRuntime::new(
                 Session::new(),
@@ -9713,6 +9728,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     status: AcStatus::Pending,
                 }],
                 phase: TaskPhase::Done,
+                phase_step: None,
+                phase_total: None,
             };
             session.task_state = Some(state.clone());
 

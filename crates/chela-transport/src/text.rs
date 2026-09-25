@@ -36,6 +36,8 @@ pub struct TaskStatus {
     /// Short label for the header, e.g. `#348 status line`.
     pub label: String,
     pub phase: String,
+    pub phase_step: Option<u32>,
+    pub phase_total: Option<u32>,
     /// (id, description, mark) per acceptance criterion.
     pub acs: Vec<(String, String, AcMark)>,
 }
@@ -922,7 +924,13 @@ impl TextRenderer {
             self.fmt_color("1", "►"),
             self.fmt_color("1", &goal_display),
             self.fmt_color("2", "·"),
-            self.fmt_color("36", &status.phase),
+            self.fmt_color(
+                "36",
+                &match (status.phase_step, status.phase_total) {
+                    (Some(s), Some(t)) => format!("{} {s}/{t}", status.phase),
+                    _ => status.phase.clone(),
+                }
+            ),
         );
         for seg in &segments {
             header.push_str(&format!(
@@ -1734,6 +1742,8 @@ mod status_line_tests {
         TaskStatus {
             label: "#348 status line".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![
                 (
                     "AC1".to_string(),
@@ -1818,6 +1828,8 @@ mod status_line_tests {
         let s = TaskStatus {
             label: "L".to_string(),
             phase: "planning".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![("AC9".to_string(), "x".repeat(300), AcMark::Pending)],
         };
         let r = renderer();
@@ -1856,6 +1868,8 @@ mod status_line_tests {
         let s = TaskStatus {
             label: "line1\nline2\x1b[2Jboom".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![(
                 "AC1".to_string(),
                 "desc\nsecond\x1b[31mred".to_string(),
@@ -1880,6 +1894,8 @@ mod status_line_tests {
         let s = TaskStatus {
             label: "big".to_string(),
             phase: "planning".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs,
         };
         let r = renderer();
@@ -1907,6 +1923,8 @@ mod status_line_tests {
         let s = TaskStatus {
             label: "goal only".to_string(),
             phase: "planning".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![],
         };
         let r = renderer();
@@ -1924,6 +1942,8 @@ mod status_line_tests {
         r.render_task_status(TaskStatus {
             label: "task".to_string(),
             phase: "verifying".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![
                 ("ac1".into(), "first".into(), AcMark::Passed),
                 ("ac2".into(), "second".into(), AcMark::Passed),
@@ -1945,6 +1965,8 @@ mod status_line_tests {
         r.render_task_status(TaskStatus {
             label: "task".to_string(),
             phase: "done".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![
                 ("ac1".into(), "first".into(), AcMark::Passed),
                 ("ac2".into(), "second".into(), AcMark::Pending),
@@ -1964,6 +1986,8 @@ mod status_line_tests {
         r.render_task_status(TaskStatus {
             label: "task".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![
                 ("ac1".into(), "first".into(), AcMark::Passed),
                 ("ac2".into(), "second".into(), AcMark::Pending),
@@ -1983,6 +2007,44 @@ mod status_line_tests {
         assert!(r.task_status.is_none());
         r.render_prompt_block();
         assert!(r.task_status.is_none());
+    }
+
+    #[test]
+    fn step_progress_shown_in_header() {
+        let s = TaskStatus {
+            label: "task".to_string(),
+            phase: "executing".to_string(),
+            phase_step: Some(3),
+            phase_total: Some(8),
+            acs: vec![("AC1".to_string(), "first".to_string(), AcMark::Pending)],
+        };
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert!(
+            lines[0].contains("executing 3/8"),
+            "step in header: {}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn step_progress_omitted_when_absent() {
+        let s = TaskStatus {
+            label: "task".to_string(),
+            phase: "planning".to_string(),
+            phase_step: None,
+            phase_total: None,
+            acs: vec![],
+        };
+        let r = renderer();
+        let lines = r.build_task_status_lines(&s);
+        assert!(lines[0].contains("planning"), "phase shown: {}", lines[0]);
+        // No step/total digits after the phase name.
+        assert!(
+            !lines[0].contains("planning 0/"),
+            "no step digits: {}",
+            lines[0]
+        );
     }
 }
 
@@ -2189,6 +2251,8 @@ second line",
         let status = TaskStatus {
             label: "goal".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![("ac1".into(), "one".into(), AcMark::Passed)],
         };
         let lines = renderer.build_task_status_lines(&status);
@@ -2206,6 +2270,8 @@ second line",
         let status = TaskStatus {
             label: "goal".to_string(),
             phase: "planning".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![("ac1".into(), "one".into(), AcMark::Pending)],
         };
         let lines = renderer.build_task_status_lines(&status);
@@ -2223,6 +2289,8 @@ second line",
         let status = TaskStatus {
             label: "goal".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![
                 ("ac1".into(), "first".into(), AcMark::Passed),
                 ("ac2".into(), "second".into(), AcMark::Passed),
@@ -2248,6 +2316,8 @@ second line",
         let small = TaskStatus {
             label: "goal".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![
                 ("ac1".into(), "first".into(), AcMark::Passed),
                 ("ac2".into(), "second".into(), AcMark::Pending),
@@ -2293,6 +2363,8 @@ second line",
         let status = TaskStatus {
             label: "Implement chela#554 status bar AC counter fix now".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![("ac1".into(), "one".into(), AcMark::Pending)],
         };
         r.render_task_status(status);
@@ -2305,6 +2377,8 @@ second line",
         wide.render_task_status(TaskStatus {
             label: "Implement chela#554 status bar AC counter fix now".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs: vec![("ac1".into(), "one".into(), AcMark::Pending)],
         });
         assert_eq!(wide.status_height, 2, "unwrapped stays logical count");
@@ -2319,6 +2393,8 @@ second line",
         let status = TaskStatus {
             label: "goal".to_string(),
             phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
             acs,
         };
         let lines = renderer.build_task_status_lines(&status);
