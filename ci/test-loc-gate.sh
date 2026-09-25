@@ -671,52 +671,91 @@ rm -rf "$DELTA_TREE"
 #     was broken — but any change in counting moves the whole-tree total, and that is one number
 #     nobody can write a fixture around.
 #
-#     It also removes the re-baselining hole. `[test_loc_baseline]` could be edited to match a
-#     buggy counter's output for a byte-for-byte clean run; the excluded figures are pinned here
-#     as well, so laundering now requires editing two files in one commit — visible in the diff,
-#     which is the protection.
+#     Dynamic whole-tree verification (chela#574): verify the gate produces a valid
+#     LOC-GATE ok line for every crate in [budgets] + [total], with prod ≤ budget.
+#     Replaces pinned expect_line assertions that conflicted on every LOC-changing
+#     merge — see chela#574 for the 3-conflicts-per-day evidence.
 #
-#     WHEN THIS FAILS AFTER A LEGITIMATE CHANGE: update these numbers in the same commit as the
-#     code, and say in the message which lines moved and why. That is the intended workflow, not
-#     an obstacle to it.
+#     The fixture-based violation tests (cases 1-35 above) catch gate bugs with
+#     controlled inputs. This check catches whole-tree regressions (a crate going
+#     missing from the output, a format change, or a budget violation that slipped
+#     past the gate itself).
 tree_output=$(scripts/loc-gate.sh 2>&1 || true)
-expect_line() {
-  if ! grep -qF "$1" <<<"$tree_output"; then
-    echo "SELF-TEST FAIL: whole-tree invariant broken — expected a line containing:"
-    echo "  $1"
-    echo "got:"; printf '%s\n' "$tree_output"
-    echo "If this change was deliberate, update BOTH this assertion and [test_loc_baseline]."
-    exit 1
-  fi
-}
-expect_line "chela-context = 4266 / 4280 (excluded 2648 test LOC"
-expect_line "chela-hooks = 263 / 300 (excluded 190 test LOC)"
-# chela#554: kernel prod 7127 -> 7193 (mark_ac + auto-infer + prompt note),
-# tests 7432 -> 7615; transport tests 1973 -> 2013, prod 2038 -> 1986 (compact
-# branch removed); tools 6884 -> 6888; total 37280 -> 37290 (measured 37288).
-# Review round: kernel prod 7193 -> 7198 (archive step-reset), tests
-# 7615 -> 7655 (C1 fmt drift + new tests); transport tests 2013 -> 2016 (C1);
-# total 37288 -> 37293 (budget 37300).
-# Final: kernel 7198 -> 7210 (I1 all-path step-reset + S1 Map cleanup),
-# tests 7655 -> 7692; total 37293 -> 37305 (budget 37310).
-# R2: kernel 7210 -> 7214 (bridge-mode step-reset, chela#554 review R2).
-expect_line "chela-kernel = 7396 / 7400 (excluded 8210 test LOC"
-expect_line "chela-orchestrate = 1696 / 1700 (excluded 312 test LOC"
-expect_line "chela-policy = 1382 / 2780 (excluded 1384 test LOC"
-expect_line "chela-providers = 7193 / 7200 (excluded 6249 test LOC"
-expect_line "chela-rpc = 984 / 1540 (excluded 1012 test LOC)"
-expect_line "chela-store = 597 / 700 (excluded 414 test LOC"
-# chela#566: bash.rs GH_CONFIG_DIR passthrough +7 prod LOC (merger-verified).
-# chela#546 (rebased on #566): vendored COPY guard +30 -> 6998, tests 5579 -> 5648.
-expect_line "chela-tools = 7000 / 7130 (excluded 5648 test LOC"
-# chela#554 rebased onto #553+#555: transport visual-rows (-26 net prod,
-# compact removed), kernel mark_ac+auto-infer+bridge-reset, tools +4.
-# Measured 37651/37660 post-rebase. chela binary unchanged (5179 from #555).
-expect_line "chela-transport = 2080 / 2150 (excluded 2229 test LOC"
-# chela#525 merged via #565: test LOC 2376 -> 2396.
-# chela#570-era totals + #546's +30 = 38032 measured.
-expect_line "chela = 5241 / 5250 (excluded 2398 test LOC"
-expect_line "total = 38098 / 38110 (excluded 30694 test LOC)"
+if ! command -v python3 > /dev/null; then
+  echo "SELF-TEST FAIL: python3 not found — dynamic whole-tree check cannot run"; exit 1
+fi
+tree_output_file=$(new_scratch)/gate-output.txt
+printf '%s\n' "$tree_output" > "$tree_output_file"
+python3 - "$tree_output_file" loc-budget.toml <<'DYNAMIC_CHECK'
+import re, sys
+
+gate_path = sys.argv[1]
+budget_path = sys.argv[2]
+
+with open(gate_path) as f:
+    output = f.read()
+
+section = None
+expected = set()
+with open(budget_path) as f:
+    for line in f:
+        s = re.match(r"^\[([^\]]+)\]", line)
+        if s:
+            section = s.group(1)
+        elif section == "budgets":
+            m = re.match(r"^([a-z][a-z0-9-]*)\s*=\s*(\d+)", line)
+            if m:
+                expected.add(m.group(1))
+        elif section == "total":
+            if re.match(r"^max\s*=\s*\d+", line):
+                expected.add("total")
+
+if not expected:
+    print(
+        "SELF-TEST FAIL: no crates parsed from [budgets]/[total] in loc-budget.toml "
+        "— dynamic check cannot run (malformed or missing sections?)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+GATE_RE = re.compile(
+    r"^LOC-GATE ok:\s+([a-z][a-z0-9-]*) = (\d+) / (\d+) \(excluded (\d+) test LOC"
+)
+found = {}
+for line in output.split("\n"):
+    m = GATE_RE.match(line)
+    if m:
+        crate, prod, budget = m.group(1), int(m.group(2)), int(m.group(3))
+        found[crate] = (prod, budget)
+        if prod > budget:
+            print(
+                f"SELF-TEST FAIL: {crate} over budget: {prod} > {budget}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+missing = expected - set(found)
+if missing:
+    print(
+        f"SELF-TEST FAIL: no LOC-GATE ok line for: {', '.join(sorted(missing))}",
+        file=sys.stderr,
+    )
+    print("Full gate output:", file=sys.stderr)
+    print(output, file=sys.stderr)
+    sys.exit(1)
+
+# WARN only: the gate itself already hard-fails on unlisted crates (loc-gate.sh:191),
+# so an extra here means the gate output has a line the config reader doesn't know —
+# worth investigating but not blocking.
+extra = set(found) - expected
+if extra:
+    print(
+        f"SELF-TEST WARN: gate reported crates not in [budgets]: {', '.join(sorted(extra))}",
+        file=sys.stderr,
+    )
+
+print(f"Whole-tree verification: {len(found)} crates, all within budget")
+DYNAMIC_CHECK
 
 
 # 31. MULTI-LINE delimiter fixtures. Every earlier fixture for this trap was single-line, and

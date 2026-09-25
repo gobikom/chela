@@ -506,9 +506,10 @@ max = 38110
 # new figures here, and the run is byte-for-byte clean with no delta on any line. Re-baselining
 # from the buggy gate launders the bug, and the instruction to do it was written down.
 #
-# These numbers are pinned a SECOND time, as exact assertions in ci/test-loc-gate.sh. Changing
-# them means changing both files in one commit, which is visible in the diff and reviewable —
-# that visibility is the protection, not the numbers themselves.
+# These baselines are advisory — ci/test-loc-gate.sh uses dynamic verification against
+# [budgets] (chela#574), not pinned counts from this section. Update them with
+# `ci/update-loc-baselines.sh --apply` when convenient; stale values only affect the
+# informational delta the gate prints, not CI pass/fail.
 [test_loc_baseline]
 # 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
 # 1453 -> 1457 (chela#290): glob_search/http_fetch budget-table test lines.
