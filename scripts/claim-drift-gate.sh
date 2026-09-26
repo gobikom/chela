@@ -71,8 +71,9 @@ SEARCH_PATHS=(
 #                 output, which may quote anything at all.
 #   tools         bench-analysis utilities (report generators); format captured
 #                 benchmark data rather than assert properties about the codebase.
-#   .agents .claude .claude-plugin .codex .gemini .opencode .serena .prp .thclaws
+#   .agents .claude .claude-plugin .codex .gemini .opencode .prp .thclaws
 #                 agent-harness configuration, not claims about this code.
+#   .sandbox-*    transient test sandbox directories created by integration tests.
 #   .githooks     local git hooks (pre-commit, LOC updater); dev tooling.
 #   AGENTS.md     PRP-framework generic adapter symlink (install.sh); not editable here.
 #   target Cargo.lock
@@ -90,7 +91,9 @@ NOT_SCANNED=(
   .opencode
   .prp
   .prp-output
-  .serena
+  .sandbox-home
+  .sandbox-root
+  .sandbox-tmp
   .thclaws
   AGENTS.md
   bench

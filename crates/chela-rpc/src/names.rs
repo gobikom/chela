@@ -103,7 +103,7 @@ mod tests {
                 "oracle-v3".to_string(),
                 vec![tool("arra_search"), tool("arra_learn")],
             ),
-            ("serena".to_string(), vec![tool("find_symbol")]),
+            ("ck".to_string(), vec![tool("ck_query")]),
         ];
         let map = ToolNameMap::build(&servers).unwrap();
 
@@ -111,9 +111,9 @@ mod tests {
         assert_eq!(server, "oracle-v3");
         assert_eq!(orig, "arra_search");
 
-        let (server, orig) = map.resolve("mcp__serena__find_symbol").unwrap();
-        assert_eq!(server, "serena");
-        assert_eq!(orig, "find_symbol");
+        let (server, orig) = map.resolve("mcp__ck__ck_query").unwrap();
+        assert_eq!(server, "ck");
+        assert_eq!(orig, "ck_query");
 
         assert!(map.resolve("mcp__nonexistent__foo").is_none());
     }

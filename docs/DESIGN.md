@@ -85,7 +85,7 @@ crate = a PR that must amend the allowlist, which is itself a review gate):
 | **binary total** | **≤ 25K LOC** (budgets sum 23.5K → 1.5K headroom) |
 
 **MCP-only list (MUST NOT be in-binary, ever):** memory (Oracle/Soul), code
-intelligence (ck/serena/LSP), channels (Telegram/LINE/Discord), web search/fetch beyond
+intelligence (ck/LSP), channels (Telegram/LINE/Discord), web search/fetch beyond
 a minimal HTTP GET tool, media generation, browser automation, SSO/multi-tenant,
 dashboards. If a PR adds any of these in-binary it is rejected regardless of LOC.
 
@@ -96,7 +96,7 @@ dashboards. If a PR adds any of these in-binary it is rejected regardless of LOC
 | Kernel | Rust (cargo workspace, small crates) | reuse claw-code + thclaws Rust directly; static binary; low footprint for many agents on one VPS |
 | State/session | SQLite (embedded) | session, task state, cost per agent in one file; no DB server |
 | Transport | stream-json over stdio | same contract as `claude -p --output-format stream-json` — multi-agents engine already parses it |
-| Extensions | MCP (stdio/HTTP) | Oracle, Soul, ck, serena connect as clients; features stay out of the binary |
+| Extensions | MCP (stdio/HTTP) | Oracle, Soul, ck connect as clients; features stay out of the binary |
 | Script-RPC | Python user scripts ↔ Rust RPC server | collapse multi-step pipelines into one turn (hermes pattern) |
 | Skills | Markdown + frontmatter, agentskills.io standard | 33 PRP skills + soul-skills port without a new format |
 
@@ -352,7 +352,7 @@ tool for WHY thclaws stalls (replay + transcript capture).
 |---|---|---|
 | **v0 — prove the loop** | headless binary, 1 provider (claude sub), 5 tools (read/edit/bash/grep/done), stream-json out | ≥60% run-pass rate over 45 runs (protocol §8.1) |
 | **v1 — smarter core** | task state machine, policy engine, compaction, persistent REPL (CLI tier 2), script-RPC | pass rate ≥ thclaws baseline; 0 unrecovered stalls across 45 runs; p95 task time ≤ 1.5× claude-code baseline |
-| **v2 — ecosystem** | MCP client (Oracle/Soul/ck/serena), hooks (SessionStart/Stop/PreToolUse parity), sub-agent spawn, skills loader (agentskills.io) | PRP skills run; hook parity checklist green |
+| **v2 — ecosystem** | MCP client (Oracle/Soul/ck), hooks (SessionStart/Stop/PreToolUse parity), sub-agent spawn, skills loader (agentskills.io) | PRP skills run; hook parity checklist green |
 | **v3 — fleet** | multi-provider routing (codex sub, GLM), Agent Runtime Interface in pool, migrate dev agents (strangler: dev → vera → devlead → orchestrator) | ≥1 dev agent on chela in production for 2 weeks, success rate ≥ claude-code baseline |
 | **v4 — human surface** | Rich TUI client (CLI tier 3) over stream-json | นุด daily-drives one interactive session |
 
