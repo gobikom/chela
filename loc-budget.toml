@@ -132,7 +132,10 @@ chela-kernel = 7580
 # 7130 -> 7280 (chela#594): read_files batch tool — read_files.rs module (+97),
 # lib.rs registration + execute_tool arm + executor interceptor with cache (+50).
 # Measured 7134 before cache fix, 7160 after. Approved: นุด 2026-09-26.
-chela-tools = 7280
+# 7280 -> 7350 (chela#578 PR-B): schema_project.rs module (+49 prod LOC),
+# assemble_tool_definitions projection + log delta. Measured 7329.
+# Approved: นุด 2026-09-26.
+chela-tools = 7350
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -511,8 +514,12 @@ chela = 5275
 # 38500 -> 38520 (chela#578 PR-A): MCP autoload + assembly dedup (net −19
 # from dedup, +14 from review-round memory-autoload filter + error handling).
 # Measured 38514. Approved: นุด 2026-09-26.
+# 38520 -> 38680 (chela#578 PR-B): schema_project.rs (+49 tools),
+# assemble_tool_definitions projection + log delta (+12 tools),
+# review-round: kill-switch warning, error-logged raw measurement, signed delta (+5).
+# Measured 38665. Approved: นุด 2026-09-26.
 [total]
-max = 38520
+max = 38680
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -725,7 +732,7 @@ chela-rpc = 1012
 # apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
 # cache_control_survives_serialization integration test.
 # 5579 -> 5648 (chela#546): vendored COPY guard tests (+69).
-chela-tools = 5650
+chela-tools = 5900
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

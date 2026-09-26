@@ -61,6 +61,7 @@ pub mod sandbox;
 
 mod await_reply;
 mod read_files;
+mod schema_project;
 
 /// Name of the tool the model calls to end the turn.
 ///
@@ -2363,10 +2364,25 @@ impl PolicyAwareBridge {
 }
 
 /// chela#578: shared tool assembly — one definition, two call sites (Anthropic + OpenAI).
+/// Returns `(tools, builtin_count, unprojected_bytes)`. The third element is
+/// `Some(N)` when schema projection is active (for the `[tools]` log delta),
+/// `None` when disabled via `CHELA_SCHEMA_PROJECT=0`.
 fn assemble_tool_definitions(
     allowed_tools: &BTreeSet<String>,
     extra_tools: &[chela_rpc::McpToolDef],
-) -> (Vec<ToolDefinition>, usize) {
+) -> (Vec<ToolDefinition>, usize, Option<usize>) {
+    let project = match std::env::var("CHELA_SCHEMA_PROJECT") {
+        Ok(ref v) if v == "0" => false,
+        Ok(ref v) if v.is_empty() => true,
+        Ok(v) => {
+            eprintln!(
+                "[tools] CHELA_SCHEMA_PROJECT={v:?} not recognized as disable value \"0\"; \
+                 projection remains ON"
+            );
+            true
+        }
+        Err(_) => true,
+    };
     let mut tools: Vec<ToolDefinition> = tool_specs_for_allowed_tools(Some(allowed_tools))
         .into_iter()
         .map(|spec| ToolDefinition {
@@ -2384,13 +2400,32 @@ fn assemble_tool_definitions(
         });
     }
     tools[builtin_count..].sort_by(|a, b| a.name.cmp(&b.name));
-    (tools, builtin_count)
+    let unprojected_bytes = if project {
+        let raw = match serde_json::to_string(&tools) {
+            Ok(s) => Some(s.len()),
+            Err(e) => {
+                eprintln!(
+                    "[tools] failed to measure unprojected size for {} tools: {e}",
+                    tools.len()
+                );
+                None
+            }
+        };
+        for tool in &mut tools {
+            tool.input_schema = schema_project::project_schema(&tool.input_schema);
+        }
+        raw
+    } else {
+        None
+    };
+    (tools, builtin_count, unprojected_bytes)
 }
 
 fn log_tool_array_once(
     flag: &std::sync::atomic::AtomicBool,
     tools: &[ToolDefinition],
     builtin_count: usize,
+    unprojected_bytes: Option<usize>,
 ) {
     use std::sync::atomic::Ordering;
     if !flag.swap(true, Ordering::Relaxed) {
@@ -2412,14 +2447,21 @@ fn log_tool_array_once(
             tools_json.hash(&mut h);
             h.finish()
         };
+        let projection_info = match unprojected_bytes {
+            Some(raw) => {
+                let delta = raw as i64 - bytes as i64;
+                format!(", projected {raw} → {bytes} bytes ({delta:+})")
+            }
+            None => String::new(),
+        };
         eprintln!(
-            "[tools] {} total ({} builtin + {} mcp), {} bytes (~{} tokens), hash={:016x}",
+            "[tools] {} total ({} builtin + {} mcp), {} bytes, hash={:016x}{}",
             tools.len(),
             builtin_count,
             mcp_count,
             bytes,
-            bytes / 4,
             hash,
+            projection_info,
         );
     }
 }
@@ -2655,12 +2697,12 @@ impl ApiClient for AnthropicRuntimeClient {
             return result.map_err(classify_subprocess_error);
         }
 
-        let (tools, builtin_count) =
+        let (tools, builtin_count, unprojected_bytes) =
             assemble_tool_definitions(&self.allowed_tools, &self.extra_tools);
         {
             use std::sync::atomic::AtomicBool;
             static LOGGED_ANTHROPIC: AtomicBool = AtomicBool::new(false);
-            log_tool_array_once(&LOGGED_ANTHROPIC, &tools, builtin_count);
+            log_tool_array_once(&LOGGED_ANTHROPIC, &tools, builtin_count, unprojected_bytes);
         }
         let api_model = self
             .model
@@ -3243,12 +3285,12 @@ impl ApiClient for OpenAIRuntimeClient {
         // chela#560 (C2): strip the internal boundary marker before joining.
         let system = join_system_sections(&request.system_prompt);
 
-        let (tools, builtin_count) =
+        let (tools, builtin_count, unprojected_bytes) =
             assemble_tool_definitions(&self.allowed_tools, &self.extra_tools);
         {
             use std::sync::atomic::AtomicBool;
             static LOGGED_OPENAI: AtomicBool = AtomicBool::new(false);
-            log_tool_array_once(&LOGGED_OPENAI, &tools, builtin_count);
+            log_tool_array_once(&LOGGED_OPENAI, &tools, builtin_count, unprojected_bytes);
         }
 
         let openai_tools = chela_providers::openai::tools_to_openai(&tools);
