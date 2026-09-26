@@ -548,7 +548,7 @@ max = 38500
 # 2612 -> 2619 (chela#575, #576): GLM context window test.
 # 2619 -> 2623 -> 2648 (chela#568): phase_step/phase_total round-trip +
 # compaction test constructors + Some-values round-trip test (review round 1).
-chela-context = 2649
+chela-context = 2642
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
