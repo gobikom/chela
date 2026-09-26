@@ -107,6 +107,41 @@ fn agents_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{home}/repos/agents/soul-orchestra/agents"))
 }
 
+/// chela#578: select which MCP servers to connect based on `--mcp` flag or
+/// `autoload` config. `--mcp` flag wins over autoload; disabled = not connected.
+fn select_mcp_servers(
+    all: &std::collections::HashMap<String, chela_kernel::config::McpServerEntry>,
+    allowlist: Option<&[String]>,
+) -> std::collections::HashMap<String, chela_kernel::config::McpServerEntry> {
+    if let Some(list) = allowlist {
+        for name in list {
+            if !all.contains_key(name) {
+                eprintln!(
+                    "[chela] WARNING: --mcp names '{name}' but no server with that name is configured"
+                );
+            }
+        }
+        all.iter()
+            .filter(|(name, _)| list.iter().any(|a| a == name.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    } else {
+        let mut skipped: Vec<&str> = all
+            .iter()
+            .filter(|(_, entry)| !entry.autoload)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        skipped.sort_unstable();
+        if !skipped.is_empty() {
+            eprintln!("[mcp] skipped (autoload=false): {}", skipped.join(", "));
+        }
+        all.iter()
+            .filter(|(_, entry)| entry.autoload)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
 fn main() -> ProcessExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -2176,23 +2211,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
 
     // MCP server startup
     let all_mcp_servers = config.mcp_servers();
-    let mcp_servers = if let Some(ref allowlist) = options.mcp_allowlist {
-        let filtered: std::collections::HashMap<_, _> = all_mcp_servers
-            .iter()
-            .filter(|(name, _)| allowlist.iter().any(|a| a == name.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for name in allowlist {
-            if !all_mcp_servers.contains_key(name) {
-                eprintln!(
-                    "[chela] WARNING: --mcp names '{name}' but no server with that name is configured"
-                );
-            }
-        }
-        filtered
-    } else {
-        all_mcp_servers.clone()
-    };
+    let mcp_servers = select_mcp_servers(all_mcp_servers, options.mcp_allowlist.as_deref());
     let mcp_servers = &mcp_servers;
     let mut mcp_server_count: usize = 0;
     let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
@@ -2678,8 +2697,23 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 }
                 memory_server_names.intersection(&set).copied().collect()
             } else {
-                memory_server_names.clone()
+                memory_server_names
+                    .iter()
+                    .copied()
+                    .filter(|name| all_mcp_servers.get(*name).is_some_and(|e| e.autoload))
+                    .collect()
             };
+        let skipped_memory: Vec<&str> = memory_server_names
+            .iter()
+            .filter(|name| !admitted_names.contains(*name))
+            .copied()
+            .collect();
+        if !skipped_memory.is_empty() {
+            eprintln!(
+                "[memory] skipped (autoload=false): {}",
+                skipped_memory.join(", ")
+            );
+        }
         if admitted_names.is_empty() {
             if options.recall_server.is_some() {
                 eprintln!("[chela] recall=skipped: no mcp_servers configured");
@@ -7448,5 +7482,65 @@ truncated-stream gap"
             assert!(!saved, "no store → Ok(false)");
             assert!(runtime.session_store_id().is_none());
         }
+    }
+
+    // ---- chela#578: select_mcp_servers ----
+
+    fn test_mcp_entry(autoload: bool) -> chela_kernel::config::McpServerEntry {
+        chela_kernel::config::McpServerEntry {
+            command: Some("test".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            autoload,
+        }
+    }
+
+    #[test]
+    fn select_mcp_all_default() {
+        let mut all = std::collections::HashMap::new();
+        all.insert("a".to_string(), test_mcp_entry(true));
+        all.insert("b".to_string(), test_mcp_entry(true));
+        let selected = super::select_mcp_servers(&all, None);
+        assert_eq!(selected.len(), 2);
+    }
+
+    #[test]
+    fn select_mcp_by_allowlist() {
+        let mut all = std::collections::HashMap::new();
+        all.insert("a".to_string(), test_mcp_entry(false));
+        all.insert("b".to_string(), test_mcp_entry(true));
+        let list = vec!["a".to_string()];
+        let selected = super::select_mcp_servers(&all, Some(&list));
+        assert_eq!(selected.len(), 1);
+        assert!(
+            selected.contains_key("a"),
+            "--mcp flag overrides autoload=false"
+        );
+    }
+
+    #[test]
+    fn select_mcp_by_autoload_false() {
+        let mut all = std::collections::HashMap::new();
+        all.insert("a".to_string(), test_mcp_entry(true));
+        all.insert("b".to_string(), test_mcp_entry(false));
+        let selected = super::select_mcp_servers(&all, None);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains_key("a"));
+        assert!(!selected.contains_key("b"), "autoload=false excluded");
+    }
+
+    #[test]
+    fn select_mcp_unknown_name_excluded() {
+        let mut all = std::collections::HashMap::new();
+        all.insert("real".to_string(), test_mcp_entry(true));
+        let list = vec!["real".to_string(), "bogus".to_string()];
+        let selected = super::select_mcp_servers(&all, Some(&list));
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains_key("real"));
+        assert!(!selected.contains_key("bogus"));
     }
 }

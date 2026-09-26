@@ -28,7 +28,7 @@ crates/chela-{kernel,tools,providers,context,policy,transport,rpc} + chela bin.
 bench/ = benchmark harness (not LOC-counted). vendor/MANIFEST.md + PATCHES.md =
 vendored-code governance (read before touching any vendored file).
 
-<!-- PRP-FRAMEWORK:BEGIN v2.13.0 (managed by prp-framework — do not edit manually) -->
+<!-- PRP-FRAMEWORK:BEGIN v2.13.1 (managed by prp-framework — do not edit manually) -->
 ## PRP Workflow
 
 | Action | Command | Description |

@@ -179,6 +179,8 @@ pub struct McpServerEntry {
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// chela#578: when false AND not in `--mcp` list, server is not connected.
+    pub autoload: bool,
 }
 
 /// chela#288: per-server memory configuration — tool names and argument templates.
@@ -802,6 +804,16 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
             .get("auth_token")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let autoload = match entry_obj.get("autoload") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(ConfigError::Field {
+                    key: "mcp_servers",
+                    message: format!("server '{name}' autoload must be a boolean"),
+                })
+            }
+        };
         servers.insert(
             name.clone(),
             McpServerEntry {
@@ -812,6 +824,7 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
                 env,
                 cwd,
                 timeout_secs,
+                autoload,
             },
         );
     }
@@ -1713,6 +1726,7 @@ mod tests {
         assert_eq!(oracle.env.get("API_KEY").unwrap(), "test123");
         assert_eq!(oracle.cwd.as_deref(), Some("/tmp/oracle"));
         assert_eq!(oracle.timeout_secs, Some(60));
+        assert!(oracle.autoload);
 
         let ck = &config.mcp_servers()["ck"];
         assert_eq!(ck.command.as_deref(), Some("ck"));
@@ -1840,6 +1854,68 @@ mod tests {
             )
             .expect_err("string timeout_secs must be rejected");
         assert!(error.to_string().contains("timeout_secs"));
+    }
+
+    // ---------------------------------------------------------- autoload (#578)
+
+    #[test]
+    fn mcp_servers_autoload_defaults_to_true() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"mcp_servers": {"srv": {"command": "test"}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("config should apply");
+        assert!(config.mcp_servers()["srv"].autoload);
+    }
+
+    #[test]
+    fn mcp_servers_autoload_null_defaults_to_true() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"mcp_servers": {"srv": {"command": "test", "autoload": null}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("config should apply");
+        assert!(config.mcp_servers()["srv"].autoload);
+    }
+
+    #[test]
+    fn mcp_servers_autoload_true() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"mcp_servers": {"srv": {"command": "test", "autoload": true}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("config should apply");
+        assert!(config.mcp_servers()["srv"].autoload);
+    }
+
+    #[test]
+    fn mcp_servers_autoload_false() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"mcp_servers": {"srv": {"command": "test", "autoload": false}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect("config should apply");
+        assert!(!config.mcp_servers()["srv"].autoload);
+    }
+
+    #[test]
+    fn mcp_servers_rejects_non_bool_autoload() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let error = config
+            .apply_file(
+                &json!({"mcp_servers": {"srv": {"command": "test", "autoload": "yes"}}}),
+                &PathBuf::from("config.json"),
+            )
+            .expect_err("string autoload must be rejected");
+        assert!(error.to_string().contains("autoload"));
     }
 
     // ---------------------------------------------------------- verify config (#287)

@@ -147,7 +147,9 @@ transports — exactly one of `command` (stdio child process) or `url`
 }
 ```
 
-Both accept the shared optional fields (`args`, `env`, `cwd`, `timeout_secs`).
+Both accept the shared optional fields (`args`, `env`, `cwd`, `timeout_secs`,
+`autoload`). Set `autoload: false` to prevent a server from connecting unless
+explicitly named via `--mcp`; defaults to `true` (backward compatible).
 Prefer `url` when the backend already serves MCP over HTTP (e.g. behind
 nginx): it connects natively instead of spawning a stdio bridge child per
 session, which saves hundreds of MB of RAM across concurrent sessions.

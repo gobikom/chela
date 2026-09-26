@@ -2362,6 +2362,68 @@ impl PolicyAwareBridge {
     }
 }
 
+/// chela#578: shared tool assembly — one definition, two call sites (Anthropic + OpenAI).
+fn assemble_tool_definitions(
+    allowed_tools: &BTreeSet<String>,
+    extra_tools: &[chela_rpc::McpToolDef],
+) -> (Vec<ToolDefinition>, usize) {
+    let mut tools: Vec<ToolDefinition> = tool_specs_for_allowed_tools(Some(allowed_tools))
+        .into_iter()
+        .map(|spec| ToolDefinition {
+            name: spec.name.to_string(),
+            description: Some(spec.description.to_string()),
+            input_schema: spec.input_schema,
+        })
+        .collect();
+    let builtin_count = tools.len();
+    for mcp_def in extra_tools {
+        tools.push(ToolDefinition {
+            name: mcp_def.name.clone(),
+            description: Some(mcp_def.description.clone()),
+            input_schema: mcp_def.input_schema.clone(),
+        });
+    }
+    tools[builtin_count..].sort_by(|a, b| a.name.cmp(&b.name));
+    (tools, builtin_count)
+}
+
+fn log_tool_array_once(
+    flag: &std::sync::atomic::AtomicBool,
+    tools: &[ToolDefinition],
+    builtin_count: usize,
+) {
+    use std::sync::atomic::Ordering;
+    if !flag.swap(true, Ordering::Relaxed) {
+        let tools_json = match serde_json::to_string(tools) {
+            Ok(json) => json,
+            Err(e) => {
+                eprintln!(
+                    "[tools] failed to serialize {} tools for logging: {e}",
+                    tools.len()
+                );
+                return;
+            }
+        };
+        let mcp_count = tools.len() - builtin_count;
+        let bytes = tools_json.len();
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            tools_json.hash(&mut h);
+            h.finish()
+        };
+        eprintln!(
+            "[tools] {} total ({} builtin + {} mcp), {} bytes (~{} tokens), hash={:016x}",
+            tools.len(),
+            builtin_count,
+            mcp_count,
+            bytes,
+            bytes / 4,
+            hash,
+        );
+    }
+}
+
 /// Bridges chela-providers' Anthropic client to the kernel's [`ApiClient`] trait.
 ///
 /// Derived from claw-code's `AnthropicRuntimeClient` (its sub-agent driver), the
@@ -2593,48 +2655,12 @@ impl ApiClient for AnthropicRuntimeClient {
             return result.map_err(classify_subprocess_error);
         }
 
-        let mut tools: Vec<ToolDefinition> =
-            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
-                .into_iter()
-                .map(|spec| ToolDefinition {
-                    name: spec.name.to_string(),
-                    description: Some(spec.description.to_string()),
-                    input_schema: spec.input_schema,
-                })
-                .collect();
-        let builtin_count = tools.len();
-        for mcp_def in &self.extra_tools {
-            tools.push(ToolDefinition {
-                name: mcp_def.name.clone(),
-                description: Some(mcp_def.description.clone()),
-                input_schema: mcp_def.input_schema.clone(),
-            });
-        }
-        // chela#578: deterministic MCP tool order for stable cache prefix.
-        tools[builtin_count..].sort_by(|a, b| a.name.cmp(&b.name));
+        let (tools, builtin_count) =
+            assemble_tool_definitions(&self.allowed_tools, &self.extra_tools);
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                let tools_json = serde_json::to_string(&tools).unwrap_or_default();
-                let mcp_count = tools.len() - builtin_count;
-                let bytes = tools_json.len();
-                let hash = {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    tools_json.hash(&mut h);
-                    h.finish()
-                };
-                eprintln!(
-                    "[tools] {} total ({} builtin + {} mcp), {} bytes (~{} tokens), hash={:016x}",
-                    tools.len(),
-                    builtin_count,
-                    mcp_count,
-                    bytes,
-                    bytes / 4,
-                    hash,
-                );
-            }
+            use std::sync::atomic::AtomicBool;
+            static LOGGED_ANTHROPIC: AtomicBool = AtomicBool::new(false);
+            log_tool_array_once(&LOGGED_ANTHROPIC, &tools, builtin_count);
         }
         let api_model = self
             .model
@@ -3217,48 +3243,12 @@ impl ApiClient for OpenAIRuntimeClient {
         // chela#560 (C2): strip the internal boundary marker before joining.
         let system = join_system_sections(&request.system_prompt);
 
-        let mut tools: Vec<ToolDefinition> =
-            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
-                .into_iter()
-                .map(|spec| ToolDefinition {
-                    name: spec.name.to_string(),
-                    description: Some(spec.description.to_string()),
-                    input_schema: spec.input_schema,
-                })
-                .collect();
-        let builtin_count = tools.len();
-        for mcp_def in &self.extra_tools {
-            tools.push(ToolDefinition {
-                name: mcp_def.name.clone(),
-                description: Some(mcp_def.description.clone()),
-                input_schema: mcp_def.input_schema.clone(),
-            });
-        }
-        // chela#578: deterministic MCP tool order + measurement (OpenAI/GLM path).
-        tools[builtin_count..].sort_by(|a, b| a.name.cmp(&b.name));
+        let (tools, builtin_count) =
+            assemble_tool_definitions(&self.allowed_tools, &self.extra_tools);
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::atomic::AtomicBool;
             static LOGGED_OPENAI: AtomicBool = AtomicBool::new(false);
-            if !LOGGED_OPENAI.swap(true, Ordering::Relaxed) {
-                let tools_json = serde_json::to_string(&tools).unwrap_or_default();
-                let mcp_count = tools.len() - builtin_count;
-                let bytes = tools_json.len();
-                let hash = {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    tools_json.hash(&mut h);
-                    h.finish()
-                };
-                eprintln!(
-                    "[tools] {} total ({} builtin + {} mcp), {} bytes (~{} tokens), hash={:016x}",
-                    tools.len(),
-                    builtin_count,
-                    mcp_count,
-                    bytes,
-                    bytes / 4,
-                    hash,
-                );
-            }
+            log_tool_array_once(&LOGGED_OPENAI, &tools, builtin_count);
         }
 
         let openai_tools = chela_providers::openai::tools_to_openai(&tools);

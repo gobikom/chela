@@ -72,7 +72,8 @@
 # 7500 -> 7560 (chela#592): per-iteration JSONL timing instrumentation — timing_log
 # setup, model/tool timing, JSONL write, stderr summary. Measured 7548.
 # Approved: นุด 2026-09-26.
-chela-kernel = 7570
+# 7570 -> 7580 (chela#578 PR-A): autoload field parse in McpServerEntry. Measured 7577.
+chela-kernel = 7580
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -378,7 +379,8 @@ chela-rpc = 1540
 # Approved: นุด 2026-09-23.
 # 5240 -> 5250 (chela#568): pass phase_step/phase_total through
 # on_task_state to TaskStatus (+2). Measured 5241.
-chela = 5250
+# 5250 -> 5275 (chela#578 PR-A): select_mcp_servers fn + autoload filter. Measured 5259.
+chela = 5275
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -506,8 +508,11 @@ chela = 5250
 # 38110 -> 38200 (chela#577): system-prompt-slim (+80 kernel). Approved: นุด 2026-09-26.
 # 38200 -> 38500 (chela#592+#594): timing instrumentation (+60 kernel),
 # read_files batch tool (+150 tools). Approved: นุด 2026-09-26.
+# 38500 -> 38520 (chela#578 PR-A): MCP autoload + assembly dedup (net −19
+# from dedup, +14 from review-round memory-autoload filter + error handling).
+# Measured 38514. Approved: นุด 2026-09-26.
 [total]
-max = 38500
+max = 38520
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -633,7 +638,8 @@ chela-store = 414
 # 8202 -> 8210 (chela#568): TaskState constructors in report_phase tests.
 # 8210 -> 8332 (chela#577): 7 new tests (override cascade, template, git compact,
 # builder render, oversize threshold) + suppress_chela_home in existing tests.
-chela-kernel = 8332
+# 8332 -> 8389 (chela#578 PR-A): 5 autoload parse tests.
+chela-kernel = 8389
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -799,4 +805,5 @@ chela-transport = 2229
 # 2342 -> 2376 (chela#560 PR-B): cache hit rate log tests.
 # 2376 -> 2396 (chela#525): /clear advice pinning test + import.
 # 2396 -> 2398 (chela#568): TaskStatus constructor in on_task_state test.
-chela = 2398
+# 2398 -> 2442 (chela#578 PR-A): 3 select_mcp_servers tests + test_mcp_entry helper.
+chela = 2452
