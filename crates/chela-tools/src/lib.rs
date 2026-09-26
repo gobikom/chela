@@ -3226,12 +3226,39 @@ impl ApiClient for OpenAIRuntimeClient {
                     input_schema: spec.input_schema,
                 })
                 .collect();
+        let builtin_count = tools.len();
         for mcp_def in &self.extra_tools {
             tools.push(ToolDefinition {
                 name: mcp_def.name.clone(),
                 description: Some(mcp_def.description.clone()),
                 input_schema: mcp_def.input_schema.clone(),
             });
+        }
+        // chela#578: deterministic MCP tool order + measurement (OpenAI/GLM path).
+        tools[builtin_count..].sort_by(|a, b| a.name.cmp(&b.name));
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED_OPENAI: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_OPENAI.swap(true, Ordering::Relaxed) {
+                let tools_json = serde_json::to_string(&tools).unwrap_or_default();
+                let mcp_count = tools.len() - builtin_count;
+                let bytes = tools_json.len();
+                let hash = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    tools_json.hash(&mut h);
+                    h.finish()
+                };
+                eprintln!(
+                    "[tools] {} total ({} builtin + {} mcp), {} bytes (~{} tokens), hash={:016x}",
+                    tools.len(),
+                    builtin_count,
+                    mcp_count,
+                    bytes,
+                    bytes / 4,
+                    hash,
+                );
+            }
         }
 
         let openai_tools = chela_providers::openai::tools_to_openai(&tools);
