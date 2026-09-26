@@ -66,7 +66,10 @@
 # (+5), cleanup debug_assert (+4). Approved: นุด 2026-09-23.
 # 7390 -> 7400 (chela#568): store phase step/total in TaskState (+5),
 # always sync+notify on report_phase (+2). Measured 7393.
-chela-kernel = 7400
+# 7400 -> 7500 (chela#577): system-prompt-slim — load_prompt override cascade,
+# try_read_override, is_oversized_instruction, render_template, section_with_vars,
+# size logging. Measured 7480. Approved: นุด 2026-09-26.
+chela-kernel = 7500
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -494,8 +497,9 @@ chela = 5250
 # 38050 -> 38060 (chela#576): cached_tokens parse + clamp warning.
 # 38060 -> 38100 -> 38110 (chela#568): phase step in status bar (+7 kernel,
 # +1 binary, +1 review-round key-presence guard).
+# 38110 -> 38200 (chela#577): system-prompt-slim (+80 kernel). Approved: นุด 2026-09-26.
 [total]
-max = 38110
+max = 38200
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -619,7 +623,9 @@ chela-store = 414
 # env override, phase-recall query, truncation, DoneFailed learn, boundary strip,
 # perform_recall_with_query integration.
 # 8202 -> 8210 (chela#568): TaskState constructors in report_phase tests.
-chela-kernel = 8210
+# 8210 -> 8332 (chela#577): 7 new tests (override cascade, template, git compact,
+# builder render, oversize threshold) + suppress_chela_home in existing tests.
+chela-kernel = 8332
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
