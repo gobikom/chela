@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.35.3 (2026-09-26): #577 system-prompt-slim — ported 6 thclaws prompt architecture patterns (include_str! markdown defaults, .chela/prompt/ configurable overrides, slim git context saving ~1-5K tokens/turn on GLM, oversize warning, CHELA_PROMPT_DEBUG size logging, {model} template substitution). LOC budgets: kernel 7500, context 4280, chela 5250, total 38200. Next: #560 AC7 benchmark, #567 auto-progress milestones, #494 (GLM pricing), #528 (governance), #457-459 (Content Store L1-3); Tracks 5-8.
+**Status:** active — v1.35.4 (2026-09-26): #595 speed batch — L0 per-iteration timing (CHELA_ITER_TIMING=1), read_files batch tool (10 files/call, 24K cap, cache-integrated), L3' tool batching guidance. Also #577 system-prompt-slim (6 thclaws patterns). LOC budgets: kernel 7570, tools 7280, context 4280, chela 5250, total 38500. Next: re-benchmark with L0 data → decide L1/L2/L4, #560 AC7, #567 auto-progress, #494 (GLM pricing); Tracks 5-8.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
