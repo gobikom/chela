@@ -213,3 +213,4 @@ traceability.
   (COPY / REWRITE / STUB / DELETE) recorded in PATCHES.md before the PR merges — no
   silent additions.
 - Monthly upstream-diff review, logged in PATCHES.md even when nothing is cherry-picked.
+| crates/chela-tools/src/read_files.rs | Batch file read tool (chela#594) — reads up to 10 files in 1 tool call, per-path confinement, 24K output cap, partial failure. Written fresh. No claw-code counterpart |

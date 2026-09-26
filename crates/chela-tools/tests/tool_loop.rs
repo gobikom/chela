@@ -2122,7 +2122,9 @@ fn m6_every_tool_in_the_surface_has_an_explicit_cache_policy() {
     for spec in chela_tool_specs() {
         let policy = cache_policy_for(&spec.name);
         let expected = match spec.name.as_str() {
-            "read_file" | "grep_search" | "glob_search" | "http_fetch" => CachePolicy::Cacheable,
+            "read_file" | "read_files" | "grep_search" | "glob_search" | "http_fetch" => {
+                CachePolicy::Cacheable
+            }
             "edit_file" | "bash" | "write_file" => CachePolicy::Mutates,
             _ => CachePolicy::Inert,
         };

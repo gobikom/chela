@@ -29,3 +29,13 @@ Rules:
 - NEVER read a file you already read this turn unless it was modified since
 - Compile/test after EVERY logical change group, not after every single edit
 - If a test fails, read the ERROR OUTPUT and fix the cause — don't retry the same approach
+
+## Tool Batching
+
+When you need multiple file contents, use read_files with all paths in one call:
+  read_files({ files: [{ path: "src/a.rs" }, { path: "src/b.rs" }, { path: "src/c.rs" }] })
+This returns all 3 files in one round trip instead of 3 separate read_file calls.
+
+For other independent operations, emit them all in one response:
+  [read_file({path: "a.rs"}), read_file({path: "b.rs"})]
+Multiple tool calls in one response execute without extra model round trips.

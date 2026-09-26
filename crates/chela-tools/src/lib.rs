@@ -60,6 +60,7 @@ pub mod http;
 pub mod sandbox;
 
 mod await_reply;
+mod read_files;
 
 /// Name of the tool the model calls to end the turn.
 ///
@@ -124,6 +125,35 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     "limit": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["path"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "read_files".to_string(),
+            description: "Read multiple text files from the workspace in a single call. \
+                          Use this instead of multiple read_file calls when you need to \
+                          read several files. Reduces round trips.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "offset": { "type": "integer", "minimum": 0 },
+                                "limit": { "type": "integer", "minimum": 1 }
+                            },
+                            "required": ["path"],
+                            "additionalProperties": false
+                        },
+                        "maxItems": 10,
+                        "minItems": 1
+                    }
+                },
+                "required": ["files"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -568,6 +598,14 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_bash(i, max_chars))
             .map(not_file_scoped),
         "read_file" => from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars)),
+        "read_files" => from_value::<read_files::ReadFilesInput>(input)
+            .and_then(read_files::run_read_files)
+            .map(|text| {
+                (
+                    truncate_output(text, max_chars),
+                    ContentWitness::NotFileScoped,
+                )
+            }),
         "edit_file" => from_value::<EditFileInput>(input)
             .and_then(|i| run_edit_file(i, max_chars))
             .map(not_file_scoped),
@@ -1824,6 +1862,26 @@ impl ToolExecutor for ChelaToolExecutor {
             return outcome
                 .map(|rendered| rendered.text)
                 .map_err(ToolError::new);
+        }
+
+        if tool_name == "read_files" {
+            let input_value: Value = serde_json::from_str(input)
+                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            // #594 review C2: route through read-dedup cache (NotFileScoped —
+            // batch invalidates on any epoch bump, same as grep_search).
+            let witness = ContentWitness::NotFileScoped;
+            if let Some(stub) = self.cache.lookup(tool_name, &input_value, witness) {
+                return Ok(stub);
+            }
+            let parsed: read_files::ReadFilesInput = serde_json::from_value(input_value.clone())
+                .map_err(|error| ToolError::new(error.to_string()))?;
+            let result = read_files::run_read_files(parsed).map_err(ToolError::new)?;
+            let result = self.redact_if_needed(result);
+            let max_chars = self.budgets.for_tool(tool_name);
+            let rendered = truncate_output(result, max_chars);
+            self.cache
+                .remember(tool_name, &input_value, rendered.text.len(), witness);
+            return Ok(rendered.text);
         }
 
         let value: Value = serde_json::from_str(input)
@@ -3866,7 +3924,8 @@ mod tests {
         // chela#311/#312 add report_phase + agent_status (11 -> 13);
         // chela#285 adds task state tools (13 -> 16);
         // chela#440 adds content_store/peek/load (16 -> 19);
-        // chela#517 A1 adds await_reply (19 -> 20).
+        // chela#517 A1 adds await_reply (19 -> 20);
+        // chela#594 adds read_files (20 -> 21).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -3877,6 +3936,7 @@ mod tests {
             vec![
                 "bash",
                 "read_file",
+                "read_files",
                 "edit_file",
                 "grep_search",
                 "write_file",
@@ -4121,7 +4181,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 20); // chela#517 A1: +await_reply
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 21); // chela#594: +read_files
     }
 
     struct RestoreBaseUrl(Option<String>);

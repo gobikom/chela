@@ -31,6 +31,9 @@ const BUDGET_MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_BUDGET_MAX_OUTPUT_TOKENS";
 const MEMORY_RECALL_ENV: &str = "CHELA_MEMORY_RECALL";
 const MEMORY_LEARN_ENV: &str = "CHELA_MEMORY_LEARN";
 const RECALL_MAX_CHARS_ENV: &str = "CHELA_RECALL_MAX_CHARS";
+/// #592: per-iteration timing instrumentation. When "1", writes JSONL to
+/// `~/.chela/logs/iter-timing-<session>.jsonl`.
+pub const ITER_TIMING_ENV: &str = "CHELA_ITER_TIMING";
 
 const DEFAULT_MODEL: &str = "gpt-5.5";
 /// chela#350: SAFETY BACKSTOP against a provider that never stops emitting tool

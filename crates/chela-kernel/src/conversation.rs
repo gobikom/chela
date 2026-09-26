@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 use std::io::Write;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::{
     context_window_for_model, AcStatus, AcceptanceCriterion, ArchivedTaskRecord, ContentBlock,
@@ -2989,6 +2989,35 @@ where
         // chela#517 A2: fresh user input resets repeated-output tracking.
         self.recent_assistant_prefixes.clear();
 
+        // #592: per-iteration timing — open log file once per turn when enabled.
+        let mut timing_log: Option<std::fs::File> =
+            if std::env::var(crate::config::ITER_TIMING_ENV).as_deref() == Ok("1") {
+                let session_id = self
+                    .session_store_id()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("pid{}", std::process::id()));
+                if let Ok(home) = crate::config::default_home() {
+                    let log_dir = home.join("logs");
+                    let _ = std::fs::create_dir_all(&log_dir);
+                    let path = log_dir.join(format!("iter-timing-{session_id}.jsonl"));
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            eprintln!("[timing] failed to open {}: {e}", path.display());
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         self.session
             .push(ConversationMessage::user_text(user_input));
 
@@ -3029,7 +3058,9 @@ where
             };
             self.api_client
                 .set_task_state_context(self.task_state.clone());
+            let iter_model_t0 = Instant::now();
             let outcome = self.api_client.stream(request)?;
+            let iter_model_ms = iter_model_t0.elapsed().as_millis();
             if let Some(task_state) = self.api_client.take_task_state_update() {
                 // chela#554: bridge-mode task replacement — reset the
                 // step-advance tracker so the old task's phase/step
@@ -3048,6 +3079,8 @@ where
             if has_subprocess_tools {
                 // Agent SDK path: emit observer calls in event order,
                 // build text-only session message, skip executor loop.
+                // #592 I3: timing is excluded here — bridge-mode tool dispatch
+                // happens inside the subprocess, not in this loop.
                 let mut text_buf = String::new();
                 let mut full_text = String::new();
                 let mut usage = None;
@@ -3180,6 +3213,25 @@ where
             assistant_messages.push(assistant_message);
 
             if pending_tool_uses.is_empty() {
+                // #592: emit timing for text-only iterations (no tool calls).
+                if let Some(ref mut log) = timing_log {
+                    let (it, ot, ct) = usage.map_or((0, 0, 0), |u| {
+                        (u.input_tokens, u.output_tokens, u.cache_read_input_tokens)
+                    });
+                    if let Err(e) = writeln!(
+                        log,
+                        "{{\"turn\":{},\"iter\":{},\"n_tools\":0,\"model_ms\":{},\
+                         \"tool_execute_ms\":0,\"input_tokens\":{},\"output_tokens\":{},\
+                         \"cached_tokens\":{}}}",
+                        self.turn_number, iterations, iter_model_ms, it, ot, ct,
+                    ) {
+                        eprintln!("[timing] write failed: {e}");
+                    }
+                    eprintln!(
+                        "[timing] turn={} iter={} model={}ms tools=0ms n_tools=0",
+                        self.turn_number, iterations, iter_model_ms,
+                    );
+                }
                 break;
             }
 
@@ -3205,6 +3257,8 @@ where
             // fires in agent/subprocess mode too.
             self.api_client.set_budget_spent(budget_spent);
 
+            let iter_n_tools = pending_tool_uses.len();
+            let iter_tool_start = Instant::now();
             for (tool_use_id, tool_name, input) in pending_tool_uses {
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);
@@ -3530,6 +3584,35 @@ where
 
                 self.session.push(result_message.clone());
                 tool_results.push(result_message);
+            }
+            let iter_tool_ms = iter_tool_start.elapsed().as_millis();
+
+            // #592: write timing record for this iteration.
+            if let Some(ref mut log) = timing_log {
+                let (it, ot, ct) = usage.map_or((0, 0, 0), |u| {
+                    (u.input_tokens, u.output_tokens, u.cache_read_input_tokens)
+                });
+                if let Err(e) = writeln!(
+                    log,
+                    "{{\"turn\":{},\"iter\":{},\"n_tools\":{},\"model_ms\":{},\
+                     \"tool_execute_ms\":{},\"input_tokens\":{},\"output_tokens\":{},\
+                     \"cached_tokens\":{}}}",
+                    self.turn_number,
+                    iterations,
+                    iter_n_tools,
+                    iter_model_ms,
+                    iter_tool_ms,
+                    it,
+                    ot,
+                    ct,
+                ) {
+                    eprintln!("[timing] write failed, disabling: {e}");
+                    timing_log = None;
+                }
+                eprintln!(
+                    "[timing] turn={} iter={} model={}ms tools={}ms n_tools={}",
+                    self.turn_number, iterations, iter_model_ms, iter_tool_ms, iter_n_tools,
+                );
             }
 
             // Terminal `done`, checked after the whole batch so every tool the assistant

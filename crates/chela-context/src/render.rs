@@ -285,6 +285,9 @@ impl Default for ToolOutputBudgets {
             per_tool: [
                 ("bash", 50_000),
                 ("read_file", 100_000),
+                // chela#594: batch reader — up to 10 files, 32K char content cap
+                // enforced in the tool; budget matches the tool's own ceiling.
+                ("read_files", 50_000),
                 ("grep_search", 20_000),
                 ("edit_file", DEFAULT_MAX_OUTPUT_CHARS),
                 // chela#290: write_file echoes the content it wrote, so it takes

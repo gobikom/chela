@@ -69,7 +69,10 @@
 # 7400 -> 7500 (chela#577): system-prompt-slim — load_prompt override cascade,
 # try_read_override, is_oversized_instruction, render_template, section_with_vars,
 # size logging. Measured 7480. Approved: นุด 2026-09-26.
-chela-kernel = 7500
+# 7500 -> 7560 (chela#592): per-iteration JSONL timing instrumentation — timing_log
+# setup, model/tool timing, JSONL write, stderr summary. Measured 7548.
+# Approved: นุด 2026-09-26.
+chela-kernel = 7570
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -125,7 +128,10 @@ chela-kernel = 7500
 # 7090 -> 7130 (chela#560): token efficiency — build_cached_system_prompt helper (+15),
 # apply_message_cache_breakpoint helper (+12), strip boundary at 4 join sites (+8).
 # Approved: นุด 2026-09-23.
-chela-tools = 7130
+# 7130 -> 7280 (chela#594): read_files batch tool — read_files.rs module (+97),
+# lib.rs registration + execute_tool arm + executor interceptor with cache (+50).
+# Measured 7134 before cache fix, 7160 after. Approved: นุด 2026-09-26.
+chela-tools = 7280
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -498,8 +504,10 @@ chela = 5250
 # 38060 -> 38100 -> 38110 (chela#568): phase step in status bar (+7 kernel,
 # +1 binary, +1 review-round key-presence guard).
 # 38110 -> 38200 (chela#577): system-prompt-slim (+80 kernel). Approved: นุด 2026-09-26.
+# 38200 -> 38500 (chela#592+#594): timing instrumentation (+60 kernel),
+# read_files batch tool (+150 tools). Approved: นุด 2026-09-26.
 [total]
-max = 38200
+max = 38500
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -540,7 +548,7 @@ max = 38200
 # 2612 -> 2619 (chela#575, #576): GLM context window test.
 # 2619 -> 2623 -> 2648 (chela#568): phase_step/phase_total round-trip +
 # compaction test constructors + Some-values round-trip test (review round 1).
-chela-context = 2648
+chela-context = 2649
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
@@ -711,7 +719,7 @@ chela-rpc = 1012
 # apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
 # cache_control_survives_serialization integration test.
 # 5579 -> 5648 (chela#546): vendored COPY guard tests (+69).
-chela-tools = 5648
+chela-tools = 5650
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
