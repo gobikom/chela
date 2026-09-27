@@ -693,7 +693,7 @@ chela-policy = 1385 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+2
 # 6167 -> 6209 (chela#560 PR-B): CacheControl serialization tests,
 # InputContentBlock cache_control tests.
 # 6209 -> 6249 (chela#576): cached_tokens parsing tests.
-chela-providers = 6249
+chela-providers = 6250
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
