@@ -1803,6 +1803,10 @@ where
     /// TaskState so the verify-before-done gate applies from the first tool
     /// call — the model cannot forget its obligations into a gate-free run.
     /// The callback AC is appended LAST and always present.
+    ///
+    /// chela#606: delegated tasks start in Executing — the delegator already
+    /// created the plan, so the planning-phase tool gate is pure friction
+    /// (GLM-5.3 wastes ~$1 per task failing to self-transition).
     fn auto_task_state_from_delegation(&mut self, delegation: &DelegationInfo, instruction: &str) {
         let mut acs = extract_acs_from_instruction(instruction);
         acs.push(callback_acceptance_criterion(delegation));
@@ -1810,7 +1814,7 @@ where
             goal: extract_goal_from_instruction(instruction, delegation),
             plan: Vec::new(),
             acceptance_criteria: acs,
-            phase: TaskPhase::Planning,
+            phase: TaskPhase::Executing,
             phase_step: None,
             phase_total: None,
         });
@@ -7249,6 +7253,44 @@ for line in sys.stdin:
         );
     }
 
+    /// chela#606: delegated tasks skip planning — the delegator already has
+    /// the plan, so tools must be available from the first turn.
+    #[test]
+    fn delegation_starts_in_executing_phase() {
+        let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
+        let delegation = chela_context::DelegationInfo {
+            caller: "psak".to_string(),
+            caller_tmux: None,
+            reply_path: Some("/tmp/reply".to_string()),
+            task_id: Some("t-606".to_string()),
+            issue: None,
+            repo: None,
+            ping_form: false,
+        };
+        runtime.auto_task_state_from_delegation(
+            &delegation,
+            "Goal: fix the bug.\n1. Read the file\n2. Apply the fix",
+        );
+        let state = runtime.task_state.as_ref().expect("task state armed");
+        assert_eq!(
+            state.phase,
+            TaskPhase::Executing,
+            "delegated tasks must skip planning"
+        );
+        // End-to-end: verify the wire name passes PhasePolicyLayer without
+        // triggering the planning-phase tool gate.
+        let policy = chela_policy::PhasePolicyLayer::new(Box::new(chela_policy::AllowAllPolicy));
+        let ctx = chela_policy::PolicyContext {
+            phase_tag: Some(state.phase.as_str().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.check("bash", &serde_json::json!({}), Some(&ctx)),
+            chela_policy::PolicyDecision::Allow,
+            "bash must be allowed in delegation's executing phase"
+        );
+    }
+
     #[test]
     fn set_task_goal_response_mentions_update_task_ac() {
         let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
@@ -8350,7 +8392,8 @@ INSTRUCTIONS:
             );
             runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
             let state = runtime.task_state().expect("task state auto-created");
-            assert_eq!(state.phase, TaskPhase::Planning);
+            // chela#606: delegated tasks skip planning — start executing.
+            assert_eq!(state.phase, TaskPhase::Executing);
             // AC2: callback AC is present and LAST.
             let last = state.acceptance_criteria.last().expect("has ACs");
             assert_eq!(last.id, "callback");
@@ -8684,7 +8727,8 @@ INSTRUCTIONS:
             runtime.run_turn(DELEGATION_PROMPT).expect("turn ok");
             let log = log.borrow();
             assert!(!log.is_empty(), "delegation auto-arm must notify: {log:?}");
-            assert_eq!(log[0].phase, TaskPhase::Planning);
+            // chela#606: delegated tasks skip planning.
+            assert_eq!(log[0].phase, TaskPhase::Executing);
             assert!(
                 log[0]
                     .acceptance_criteria
