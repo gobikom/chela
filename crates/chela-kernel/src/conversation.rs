@@ -4387,10 +4387,10 @@ impl SkillPreparer for StaticToolExecutor {
 #[cfg(test)]
 mod tests {
     use super::{
-        done_reported_success, phase_recall_query, reported_success_field, ApiClient, ApiRequest,
-        AssistantEvent, ConversationRuntime, RuntimeError, SkillExecution, SkillPreparer,
-        StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver,
-        TurnSummary, DONE_TOOL,
+        apply_task_tool_call, done_reported_success, phase_recall_query, reported_success_field,
+        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, SkillExecution,
+        SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd,
+        TurnObserver, TurnSummary, DONE_TOOL,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -8244,6 +8244,36 @@ for line in sys.stdin:
         runtime.run_turn("done").expect("turn succeeds");
         assert_eq!(runtime.task_state.as_ref().unwrap().phase, TaskPhase::Done);
         assert_eq!(runtime.session.task_state, runtime.task_state);
+    }
+
+    /// chela#608: Executing → Planning is an invalid backwards transition.
+    #[test]
+    fn task_phase_executing_to_planning_rejected() {
+        let mut state = Some(sample_task_state(TaskPhase::Executing));
+        let (output, is_error, mutated) =
+            apply_task_tool_call(&mut state, "task_phase", r#"{"phase":"planning"}"#);
+        assert!(is_error, "backwards transition must be rejected: {output}");
+        assert!(!mutated);
+        assert_eq!(state.as_ref().unwrap().phase, TaskPhase::Executing);
+    }
+
+    /// chela#608: Planning → Done skipping Executing+Verifying is invalid.
+    /// ACs are marked passed so the AC-gate doesn't reject first — this tests
+    /// the transition-table check specifically.
+    #[test]
+    fn task_phase_planning_to_done_rejected() {
+        let mut ts = sample_task_state(TaskPhase::Planning);
+        ts.acceptance_criteria[0].status = AcStatus::Passed;
+        let mut state = Some(ts);
+        let (output, is_error, mutated) =
+            apply_task_tool_call(&mut state, "task_phase", r#"{"phase":"done"}"#);
+        assert!(is_error, "skip to done must be rejected: {output}");
+        assert!(
+            output.contains("Invalid task phase transition"),
+            "must be rejected by transition table, not AC gate: {output}"
+        );
+        assert!(!mutated);
+        assert_eq!(state.as_ref().unwrap().phase, TaskPhase::Planning);
     }
 
     /// chela#352 Finding 1: regression test for the R7 done-gate. A direct
