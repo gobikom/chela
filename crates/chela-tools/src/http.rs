@@ -235,6 +235,28 @@ fn resolve_location(base_str: &str, location: &str) -> io::Result<url::Url> {
         .map_err(|error| io::Error::other(format!("bad redirect location: {error}")))
 }
 
+/// Streaming response reader with byte cap. Stops reading at `max_bytes`.
+/// Deliberately over-reports: a body exactly `max_bytes` with nothing after it
+/// reads as truncated (fail-safe direction).
+pub(crate) async fn read_capped(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), io::Error> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(max_bytes.min(65_536));
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| io::Error::other(error.to_string()))?;
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        bytes.extend_from_slice(&chunk[..take]);
+    }
+    let truncated = bytes.len() >= max_bytes;
+    Ok((bytes, truncated))
+}
+
 async fn fetch_async(
     url_str: &str,
     max_bytes: usize,
@@ -316,28 +338,12 @@ async fn fetch_async(
         .unwrap_or("unknown")
         .to_string();
 
-    // Streaming read with the byte cap applied as bytes arrive — the full body
-    // is never resident in memory before truncation.
-    let mut bytes: Vec<u8> = Vec::with_capacity(max_bytes.min(65_536));
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| io::Error::other(error.to_string()))?;
-        let remaining = max_bytes.saturating_sub(bytes.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        bytes.extend_from_slice(&chunk[..take]);
-    }
+    let (bytes, truncated) = read_capped(response, max_bytes).await?;
 
-    // Deliberately over-reports: a body exactly `max_bytes` with nothing after
-    // it still reads as truncated because the loop stops AT the cap without
-    // reading ahead. Fail-safe direction — do not "fix" into fail-unsafe.
     // Cycle 2: signal lossy decoding rather than handing back U+FFFD soup
     // as if it were the page's text.
     let had_invalid_utf8 = core::str::from_utf8(&bytes).is_err();
     let raw = String::from_utf8_lossy(&bytes).into_owned();
-    let truncated = bytes.len() >= max_bytes;
     let content = if content_type.contains("html") {
         strip_html_tags(&raw)
     } else {

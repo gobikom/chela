@@ -215,3 +215,4 @@ traceability.
 - Monthly upstream-diff review, logged in PATCHES.md even when nothing is cherry-picked.
 | crates/chela-tools/src/read_files.rs | Batch file read tool (chela#594) — reads up to 10 files in 1 tool call, per-path confinement, 24K output cap, partial failure. Written fresh. No claw-code counterpart |
 | crates/chela-tools/src/schema_project.rs | Schema annotation projection (chela#578) — strips title from MCP tool schemas to reduce token overhead. Written fresh. No claw-code counterpart |
+| crates/chela-tools/src/web_search.rs | Multi-backend web search (chela#587) — Tavily/Brave/DDG fallback chain with 256KB cap, attribute-aware DDG parser. Written fresh. No claw-code counterpart |

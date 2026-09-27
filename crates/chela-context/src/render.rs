@@ -296,6 +296,7 @@ impl Default for ToolOutputBudgets {
                 ("write_file", DEFAULT_MAX_OUTPUT_CHARS),
                 ("glob_search", 20_000),
                 ("http_fetch", 50_000),
+                ("web_search", 50_000),
                 // chela#302: ping_reply returns a tiny status envelope (path +
                 // tmux outcome), not an echoed payload.
                 ("ping_reply", 20_000),

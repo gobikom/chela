@@ -62,6 +62,7 @@ pub mod sandbox;
 mod await_reply;
 mod read_files;
 mod schema_project;
+pub mod web_search;
 
 /// Name of the tool the model calls to end the turn.
 ///
@@ -253,6 +254,36 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1000000 }
                 },
                 "required": ["url"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        // chela#587: written fresh — multi-backend web search (Tavily → Brave → DDG).
+        ToolSpec {
+            name: "web_search".to_string(),
+            description: "Search the web using multiple backends (Tavily, Brave, DuckDuckGo) \
+                          with automatic fallback. Returns titles, URLs, and snippets. \
+                          num_results is clamped to 1-20 (default 5). Requires TAVILY_API_KEY \
+                          or BRAVE_SEARCH_API_KEY for reliable results; falls back to \
+                          DuckDuckGo (best-effort, may be rate-limited) without keys."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 400,
+                        "description": "Search query (max 400 chars, 75 words)"
+                    },
+                    "num_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Number of results to return (default 5, clamped to 1-20)"
+                    }
+                },
+                "required": ["query"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -622,6 +653,12 @@ pub(crate) fn execute_tool(
         "http_fetch" => from_value::<HttpFetchInput>(input)
             .and_then(|i| run_http_fetch(i, max_chars, allow_private_fetch))
             .map(not_file_scoped),
+        "web_search" => web_search::search(input).map(|text| {
+            (
+                truncate_output(text, max_chars),
+                ContentWitness::NotFileScoped,
+            )
+        }),
         DONE_TOOL => from_value::<DoneInput>(input)
             .and_then(|i| run_done(i, max_chars))
             .map(not_file_scoped),
@@ -4028,6 +4065,7 @@ mod tests {
                 "write_file",
                 "glob_search",
                 "http_fetch",
+                "web_search",
                 "ping_reply",
                 "agent_list",
                 "agent_send",
@@ -4267,7 +4305,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 21); // chela#594: +read_files
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 22); // chela#587: +web_search
     }
 
     struct RestoreBaseUrl(Option<String>);

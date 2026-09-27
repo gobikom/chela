@@ -579,6 +579,7 @@ mod tests {
         assert_eq!(cache_policy_for("bash"), CachePolicy::Mutates);
         assert_eq!(cache_policy_for("write_file"), CachePolicy::Mutates);
         assert_eq!(cache_policy_for("done"), CachePolicy::Inert);
+        assert_eq!(cache_policy_for("web_search"), CachePolicy::Inert);
     }
 
     #[test]

@@ -135,7 +135,10 @@ chela-kernel = 7580
 # 7280 -> 7350 (chela#578 PR-B): schema_project.rs module (+49 prod LOC),
 # assemble_tool_definitions projection + log delta. Measured 7329.
 # Approved: นุด 2026-09-26.
-chela-tools = 7350
+# 7350 -> 8100 (chela#587): web_search.rs module (+722 measured prod LOC),
+# multi-backend search with DDG parser, fallback chain, API key scrubbing.
+# Measured 8071. Approved: นุด 2026-09-27.
+chela-tools = 8100
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -518,8 +521,11 @@ chela = 5275
 # assemble_tool_definitions projection + log delta (+12 tools),
 # review-round: kill-switch warning, error-logged raw measurement, signed delta (+5).
 # Measured 38665. Approved: นุด 2026-09-26.
+# 38680 -> 39420 (chela#587): web_search.rs (+722 measured prod LOC),
+# multi-backend search with DDG parser, fallback, key scrubbing.
+# Measured 39390. Approved: นุด 2026-09-27.
 [total]
-max = 38680
+max = 39420
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -560,7 +566,7 @@ max = 38680
 # 2612 -> 2619 (chela#575, #576): GLM context window test.
 # 2619 -> 2623 -> 2648 (chela#568): phase_step/phase_total round-trip +
 # compaction test constructors + Some-values round-trip test (review round 1).
-chela-context = 2642
+chela-context = 2643
 chela-hooks = 190
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
@@ -652,7 +658,7 @@ chela-kernel = 8389
 # compound command splitting, metadata/source allows, evasion catching.
 # 1319 -> 1384 (chela#517): A5 secret-pattern suite — od/.env falsification,
 # marker paths, compound subcommands, metadata allows, benign allows.
-chela-policy = 1384 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
+chela-policy = 1385 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -732,7 +738,7 @@ chela-rpc = 1012
 # apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
 # cache_control_survives_serialization integration test.
 # 5579 -> 5648 (chela#546): vendored COPY guard tests (+69).
-chela-tools = 5900
+chela-tools = 6366
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
