@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.36.0 (2026-09-27): #587 web_search tool shipped (PR #601, 3-backend Tavily/Brave/DDG fallback, dual peer-reviewed plan). #578 tool-array trim complete (6 PRs, -16.2% net). LOC budgets: kernel 7570, tools 8100, context 4280, chela 5250, total 39420. Next: #588 benchmark v2, #560 AC7, #567 auto-progress; WebFetch HAL + Monitor deferred.
+**Status:** active — v1.36.1 (2026-09-27): #606 delegated tasks skip planning phase (PR #607, GLM wastes ~$1/task stuck in planning gate — now starts Executing). LOC budgets: kernel 7585, tools 8100, context 4280, chela 5275, total 39420. Next: #588 benchmark v2, #560 AC7, #567 auto-progress; WebFetch HAL + Monitor deferred.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
