@@ -94,6 +94,7 @@ NOT_SCANNED=(
   .sandbox-home
   .sandbox-root
   .sandbox-tmp
+  .serena
   .thclaws
   AGENTS.md
   bench
