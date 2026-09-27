@@ -244,14 +244,22 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         // / CHELA_ALLOW_PRIVATE_FETCH=1), never a model-visible knob.
         ToolSpec {
             name: "http_fetch".to_string(),
-            description: "Perform an HTTP GET on a URL and return the response body as text. \
-                          HTML responses are stripped to readable text. Non-http(s) schemes and \
-                          private/loopback addresses are blocked by policy.".to_string(),
+            description: "Fetch a URL and return text. When HAL_API_KEY is set, runs both \
+                          a HAL headless-browser scrape and a plain HTTP GET in parallel, \
+                          returning a combined response with labeled sections. HAL gives \
+                          clean Markdown from JS-rendered content; plain GET gives the raw \
+                          response body. Set prefer_raw: true to skip HAL (faster, half \
+                          the tokens). Without HAL_API_KEY, this is just a plain HTTP GET. \
+                          HAL path may take up to 90 seconds; use prefer_raw for fast \
+                          fetches. Non-http(s) schemes and private/loopback addresses are \
+                          blocked by policy."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "format": "uri" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+                    "prefer_raw": { "type": "boolean" }
                 },
                 "required": ["url"],
                 "additionalProperties": false

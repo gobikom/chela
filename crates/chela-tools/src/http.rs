@@ -37,6 +37,8 @@ pub struct HttpFetchInput {
     pub url: String,
     /// Optional per-call byte ceiling, clamped to [`HARD_MAX_BYTES`].
     pub max_bytes: Option<usize>,
+    /// chela#609: skip HAL headless scrape, plain HTTP GET only.
+    pub prefer_raw: Option<bool>,
     // NOTE (chela#290 R3): `allow_private` is intentionally NOT a field. It is
     // operator-controlled via ChelaConfig.allow_private_fetch /
     // CHELA_ALLOW_PRIVATE_FETCH=1 and threaded in by the executor; a model-side
@@ -53,6 +55,8 @@ pub struct HttpFetchOutput {
     /// Cycle 2: the body was not valid UTF-8 and was lossily decoded — the
     /// content contains U+FFFD replacements and is not the literal bytes.
     pub had_invalid_utf8: bool,
+    /// chela#609: "get" | "hal+get" | "hal" — which path produced this result.
+    pub source: String,
 }
 
 /// chela#290 R2/R3: the SSRF/egress policy gate.
@@ -212,18 +216,51 @@ pub fn http_fetch(input: HttpFetchInput, allow_private: bool) -> io::Result<Http
     // so reqwest never re-resolves at connect time (DNS rebinding, cycle 2).
     let pin = validate_url_and_pin(&input.url, allow_private)?;
 
-    // Clamp, not min-then-max: the schema says minimum 1 but schemas are
-    // advisory (nothing validates them server-side), and a 0 would return
-    // empty content with truncated:true.
     let max_bytes = input
         .max_bytes
         .unwrap_or(DEFAULT_MAX_BYTES)
         .clamp(1, HARD_MAX_BYTES);
+
+    let prefer_raw = input.prefer_raw.unwrap_or(false);
+    let key_present = hal_available();
+    let hal_guard_ok = if key_present && !prefer_raw {
+        validate_url_and_pin(&input.url, false).is_ok()
+    } else {
+        false
+    };
+    let userinfo = if key_present && !prefer_raw {
+        has_userinfo(&input.url)
+    } else {
+        false
+    };
+    let path = decide_path(prefer_raw, key_present, hal_guard_ok, userinfo);
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| io::Error::other(error.to_string()))?;
-    runtime.block_on(fetch_async(&input.url, max_bytes, allow_private, pin))
+
+    match path {
+        FetchPath::GetOnly => {
+            runtime.block_on(fetch_async(&input.url, max_bytes, allow_private, pin))
+        }
+        FetchPath::GetOnlyWithNote(note) => {
+            let mut result =
+                runtime.block_on(fetch_async(&input.url, max_bytes, allow_private, pin))?;
+            result.content.push_str(&format!("\n\n[note: {note}]"));
+            Ok(result)
+        }
+        FetchPath::DualPath => {
+            let hal_bytes = max_bytes.min(HAL_MAX_BYTES);
+            runtime.block_on(async {
+                let (hal, plain) = tokio::join!(
+                    scrape_via_hal(HAL_ENDPOINT, &input.url, hal_bytes),
+                    fetch_async(&input.url, max_bytes, allow_private, pin),
+                );
+                combine_results(hal, plain, None)
+            })
+        }
+    }
 }
 
 /// Resolve a redirect `Location` (absolute or relative) against the URL that
@@ -233,6 +270,172 @@ fn resolve_location(base_str: &str, location: &str) -> io::Result<url::Url> {
         .map_err(|error| io::Error::other(format!("bad redirect base: {error}")))?;
     base.join(location)
         .map_err(|error| io::Error::other(format!("bad redirect location: {error}")))
+}
+
+// ---------- chela#609: HAL headless scrape dual-path ----------
+
+const HAL_ENDPOINT: &str = "https://hal.thaigpt.com/api/scrape/v1/url";
+const HAL_TIMEOUT: Duration = Duration::from_secs(90);
+const HAL_MAX_BYTES: usize = 256 * 1024;
+const HAL_ENVELOPE_MAX: usize = 512 * 1024;
+
+#[derive(Debug)]
+struct HalContent {
+    title: Option<String>,
+    content: String,
+    truncated: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum FetchPath {
+    GetOnly,
+    DualPath,
+    GetOnlyWithNote(String),
+}
+
+fn decide_path(
+    prefer_raw: bool,
+    key_present: bool,
+    hal_guard_ok: bool,
+    has_userinfo: bool,
+) -> FetchPath {
+    if prefer_raw || !key_present {
+        return FetchPath::GetOnly;
+    }
+    if has_userinfo {
+        return FetchPath::GetOnlyWithNote("HAL skipped — URL contains credentials".into());
+    }
+    if !hal_guard_ok {
+        return FetchPath::GetOnlyWithNote("HAL skipped — destination not public".into());
+    }
+    FetchPath::DualPath
+}
+
+fn hal_available() -> bool {
+    std::env::var("HAL_API_KEY")
+        .ok()
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn has_userinfo(url_str: &str) -> bool {
+    url::Url::parse(url_str)
+        .map(|u| !u.username().is_empty() || u.password().is_some())
+        .unwrap_or(false)
+}
+
+async fn scrape_via_hal(endpoint: &str, url: &str, max_bytes: usize) -> Result<HalContent, String> {
+    let api_key = std::env::var("HAL_API_KEY").map_err(|_| "HAL_API_KEY not set".to_string())?;
+    let capped_bytes = max_bytes.min(HAL_MAX_BYTES);
+    let client = reqwest::Client::builder()
+        .timeout(HAL_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("HAL client build failed: {e}"))?;
+    let resp = client
+        .post(endpoint)
+        .header("X-API-Key", api_key.trim())
+        .json(&serde_json::json!({ "url": url }))
+        .send()
+        .await
+        .map_err(|e| format!("HAL request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = match read_capped(resp, HAL_ENVELOPE_MAX).await {
+            Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => format!("(could not read error body: {e})"),
+        };
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(String::from))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(format!("HAL error: {detail}"));
+    }
+    let (bytes, envelope_truncated) = read_capped(resp, HAL_ENVELOPE_MAX)
+        .await
+        .map_err(|e| e.to_string())?;
+    if envelope_truncated {
+        return Err("HAL response exceeds 512KB envelope limit".to_string());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("HAL response not valid JSON: {e}"))?;
+    let title = parsed
+        .get("title")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(String::from);
+    let raw_content = match parsed.get("content") {
+        Some(c) => c
+            .as_str()
+            .ok_or_else(|| "HAL 'content' field is not a string".to_string())?,
+        None => return Err("HAL response missing 'content' field".into()),
+    };
+    let content_cap = capped_bytes;
+    let (content, truncated) = if raw_content.len() > content_cap {
+        let safe_end = raw_content.floor_char_boundary(content_cap);
+        (raw_content[..safe_end].to_string(), true)
+    } else {
+        (raw_content.to_string(), false)
+    };
+    Ok(HalContent {
+        title,
+        content,
+        truncated,
+    })
+}
+
+fn combine_results(
+    hal: Result<HalContent, String>,
+    plain: Result<HttpFetchOutput, io::Error>,
+    note: Option<String>,
+) -> Result<HttpFetchOutput, io::Error> {
+    match (hal, plain) {
+        (Ok(hal_content), Ok(mut get_output)) => {
+            let hal_text = match &hal_content.title {
+                Some(t) => format!("# {t}\n\n{}", hal_content.content),
+                None => hal_content.content,
+            };
+            let mut combined = format!(
+                "## HAL Headless Scrape\n\n{hal_text}\n\n## Plain GET\n\n{}",
+                get_output.content
+            );
+            if let Some(n) = note {
+                combined.push_str(&format!("\n\n[note: {n}]"));
+            }
+            get_output.content = combined;
+            get_output.source = "hal+get".into();
+            get_output.truncated = get_output.truncated || hal_content.truncated;
+            Ok(get_output)
+        }
+        (Ok(hal_content), Err(get_err)) => {
+            let hal_text = match &hal_content.title {
+                Some(t) => format!("# {t}\n\n{}", hal_content.content),
+                None => hal_content.content,
+            };
+            Ok(HttpFetchOutput {
+                status: 0,
+                content: format!(
+                    "## HAL Headless Scrape\n\n{hal_text}\n\n[note: plain GET failed: {get_err}]"
+                ),
+                content_type: "text/markdown".into(),
+                truncated: hal_content.truncated,
+                bytes_read: 0,
+                had_invalid_utf8: false,
+                source: "hal".into(),
+            })
+        }
+        (Err(hal_err), Ok(mut get_output)) => {
+            get_output
+                .content
+                .push_str(&format!("\n\n[note: HAL failed: {hal_err}]"));
+            get_output.source = "get".into();
+            Ok(get_output)
+        }
+        (Err(hal_err), Err(get_err)) => Err(io::Error::other(format!(
+            "both paths failed — HAL: {hal_err}; GET: {get_err}"
+        ))),
+    }
 }
 
 /// Streaming response reader with byte cap. Stops reading at `max_bytes`.
@@ -357,6 +560,7 @@ async fn fetch_async(
         truncated,
         bytes_read: bytes.len(),
         had_invalid_utf8,
+        source: "get".into(),
     })
 }
 
@@ -378,6 +582,8 @@ fn strip_html_tags(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
         http_fetch, strip_html_tags, validate_url, HttpFetchInput, DEFAULT_MAX_BYTES,
         HARD_MAX_BYTES,
@@ -516,6 +722,11 @@ mod tests {
             serde_json::from_str(r#"{"url": "https://example.com"}"#).expect("valid input");
         assert_eq!(ok.url, "https://example.com");
         assert_eq!(ok.max_bytes, None);
+        assert_eq!(ok.prefer_raw, None);
+        let with_raw: HttpFetchInput =
+            serde_json::from_str(r#"{"url": "https://example.com", "prefer_raw": true}"#)
+                .expect("prefer_raw is a valid field");
+        assert_eq!(with_raw.prefer_raw, Some(true));
     }
 
     /// Cycle 2: redirect Location resolution — absolute, path-relative, and
@@ -549,6 +760,7 @@ mod tests {
             HttpFetchInput {
                 url: "http://127.0.0.1:1/".to_string(),
                 max_bytes: None,
+                prefer_raw: None,
             },
             false,
         )
@@ -569,5 +781,364 @@ mod tests {
     fn byte_defaults_are_the_documented_ones() {
         assert_eq!(DEFAULT_MAX_BYTES, 100_000);
         assert_eq!(HARD_MAX_BYTES, 1_000_000);
+    }
+
+    // ---------- chela#609: HAL dual-path tests ----------
+
+    use super::{
+        combine_results, decide_path, hal_available, has_userinfo, FetchPath, HalContent,
+        HttpFetchOutput, HAL_MAX_BYTES,
+    };
+
+    #[test]
+    fn decide_path_no_key_is_get_only() {
+        assert_eq!(decide_path(false, false, false, false), FetchPath::GetOnly);
+    }
+
+    #[test]
+    fn decide_path_prefer_raw_is_get_only() {
+        assert_eq!(decide_path(true, true, true, false), FetchPath::GetOnly);
+    }
+
+    #[test]
+    fn decide_path_private_url_is_get_with_note() {
+        let path = decide_path(false, true, false, false);
+        assert!(matches!(path, FetchPath::GetOnlyWithNote(ref n) if n.contains("not public")));
+    }
+
+    #[test]
+    fn decide_path_userinfo_is_get_with_note() {
+        let path = decide_path(false, true, true, true);
+        assert!(matches!(path, FetchPath::GetOnlyWithNote(ref n) if n.contains("credentials")));
+    }
+
+    #[test]
+    fn decide_path_all_clear_is_dual() {
+        assert_eq!(decide_path(false, true, true, false), FetchPath::DualPath);
+    }
+
+    #[test]
+    fn has_userinfo_detects_credentials() {
+        assert!(has_userinfo("https://user:pass@example.com/"));
+        assert!(has_userinfo("https://user@example.com/"));
+        assert!(!has_userinfo("https://example.com/"));
+        assert!(!has_userinfo("not-a-url"));
+    }
+
+    #[test]
+    fn hal_available_respects_env() {
+        let _guard = crate::test_env_lock();
+        let saved = std::env::var("HAL_API_KEY").ok();
+        std::env::set_var("HAL_API_KEY", "test-key");
+        assert!(hal_available());
+        std::env::set_var("HAL_API_KEY", "");
+        assert!(!hal_available());
+        std::env::set_var("HAL_API_KEY", "   ");
+        assert!(!hal_available());
+        std::env::remove_var("HAL_API_KEY");
+        assert!(!hal_available());
+        match saved {
+            Some(v) => std::env::set_var("HAL_API_KEY", v),
+            None => std::env::remove_var("HAL_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn validate_private_url_rejected_for_hal() {
+        assert!(super::validate_url_and_pin("http://127.0.0.1/", false).is_err());
+    }
+
+    fn make_get_output(content: &str) -> HttpFetchOutput {
+        HttpFetchOutput {
+            status: 200,
+            content: content.to_string(),
+            content_type: "text/html".into(),
+            truncated: false,
+            bytes_read: content.len(),
+            had_invalid_utf8: false,
+            source: "get".into(),
+        }
+    }
+
+    #[test]
+    fn combine_both_ok_produces_hal_get() {
+        let hal = Ok(HalContent {
+            title: Some("Page".into()),
+            content: "markdown body".into(),
+            truncated: false,
+        });
+        let get = Ok(make_get_output("plain text"));
+        let result = combine_results(hal, get, None).expect("should succeed");
+        assert_eq!(result.source, "hal+get");
+        assert!(result.content.contains("## HAL Headless Scrape"));
+        assert!(result.content.contains("# Page"));
+        assert!(result.content.contains("## Plain GET"));
+        assert!(result.content.contains("plain text"));
+    }
+
+    #[test]
+    fn combine_hal_fail_get_ok() {
+        let hal: Result<HalContent, String> = Err("timeout".into());
+        let get = Ok(make_get_output("fallback content"));
+        let result = combine_results(hal, get, None).expect("should succeed");
+        assert_eq!(result.source, "get");
+        assert!(result.content.contains("fallback content"));
+        assert!(result.content.contains("[note: HAL failed: timeout]"));
+    }
+
+    #[test]
+    fn combine_get_fail_hal_ok() {
+        let hal = Ok(HalContent {
+            title: None,
+            content: "hal content".into(),
+            truncated: false,
+        });
+        let get: Result<HttpFetchOutput, std::io::Error> =
+            Err(std::io::Error::other("connection refused"));
+        let result = combine_results(hal, get, None).expect("should succeed");
+        assert_eq!(result.source, "hal");
+        assert!(result.content.contains("hal content"));
+        assert!(result.content.contains("[note: plain GET failed:"));
+    }
+
+    #[test]
+    fn combine_both_fail_is_error() {
+        let hal: Result<HalContent, String> = Err("hal err".into());
+        let get: Result<HttpFetchOutput, std::io::Error> = Err(std::io::Error::other("get err"));
+        let err = combine_results(hal, get, None).expect_err("both fail = error");
+        let text = err.to_string();
+        assert!(text.contains("hal err"));
+        assert!(text.contains("get err"));
+    }
+
+    #[test]
+    fn combine_title_prepended() {
+        let hal = Ok(HalContent {
+            title: Some("My Title".into()),
+            content: "body".into(),
+            truncated: false,
+        });
+        let get = Ok(make_get_output("raw"));
+        let result = combine_results(hal, get, None).unwrap();
+        assert!(result.content.contains("# My Title\n\nbody"));
+    }
+
+    #[test]
+    fn hal_constants_match_plan() {
+        assert_eq!(HAL_MAX_BYTES, 256 * 1024);
+        assert_eq!(super::HAL_ENVELOPE_MAX, 512 * 1024);
+        assert_eq!(super::HAL_TIMEOUT, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn mock_hal_scrape_sends_correct_request() {
+        let _guard = crate::test_env_lock();
+        let saved_key = std::env::var("HAL_API_KEY").ok();
+        std::env::set_var("HAL_API_KEY", "test-key-123");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+
+            let body = "{\"title\":\"Test Page\",\"content\":\"# Hello\\n\\nWorld\"}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+            request
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(super::scrape_via_hal(
+            &endpoint,
+            "https://example.com/page",
+            HAL_MAX_BYTES,
+        ));
+
+        let request = handle.join().unwrap();
+        let request_lower = request.to_lowercase();
+        assert!(
+            request_lower.contains("x-api-key: test-key-123"),
+            "missing X-API-Key header in: {request}"
+        );
+        assert!(request.contains("example.com/page"));
+
+        // AC8: HAL request must not carry credentials from the GET path
+        assert!(
+            !request_lower.contains("cookie:"),
+            "HAL request must not contain cookies"
+        );
+        assert!(
+            !request_lower.contains("authorization:"),
+            "HAL request must not contain authorization header"
+        );
+
+        let content = result.expect("mock HAL should succeed");
+        assert_eq!(content.title.as_deref(), Some("Test Page"));
+        assert!(content.content.contains("Hello"));
+        assert!(!content.truncated);
+
+        match saved_key {
+            Some(v) => std::env::set_var("HAL_API_KEY", v),
+            None => std::env::remove_var("HAL_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn mock_hal_oversized_content_truncated() {
+        let _guard = crate::test_env_lock();
+        let saved_key = std::env::var("HAL_API_KEY").ok();
+        std::env::set_var("HAL_API_KEY", "test-key");
+
+        let large_content = "x".repeat(300 * 1024);
+        let response_body = serde_json::json!({
+            "title": "Big Page",
+            "content": large_content,
+        })
+        .to_string();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(super::scrape_via_hal(
+            &endpoint,
+            "https://example.com/",
+            HAL_MAX_BYTES,
+        ));
+        handle.join().unwrap();
+
+        let hal = result.expect("should succeed with truncation");
+        assert!(hal.truncated, "content >256KB must be truncated");
+        assert!(
+            hal.content.len() <= HAL_MAX_BYTES,
+            "content must be capped at 256KB, got {}",
+            hal.content.len()
+        );
+
+        match saved_key {
+            Some(v) => std::env::set_var("HAL_API_KEY", v),
+            None => std::env::remove_var("HAL_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn mock_hal_oversized_envelope_rejected() {
+        let _guard = crate::test_env_lock();
+        let saved_key = std::env::var("HAL_API_KEY").ok();
+        std::env::set_var("HAL_API_KEY", "test-key");
+
+        let huge_content = "y".repeat(600 * 1024);
+        let response_body = format!(r#"{{"title":"Huge","content":"{huge_content}"}}"#);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(super::scrape_via_hal(
+            &endpoint,
+            "https://example.com/",
+            HAL_MAX_BYTES,
+        ));
+        handle.join().unwrap();
+
+        let err = result.expect_err("should reject oversized envelope");
+        assert!(
+            err.contains("512KB") || err.contains("envelope"),
+            "error should mention envelope limit: {err}"
+        );
+
+        match saved_key {
+            Some(v) => std::env::set_var("HAL_API_KEY", v),
+            None => std::env::remove_var("HAL_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn mock_hal_error_surfaces_detail() {
+        let _guard = crate::test_env_lock();
+        let saved_key = std::env::var("HAL_API_KEY").ok();
+        std::env::set_var("HAL_API_KEY", "bad-key");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf).unwrap();
+            let body = r#"{"detail":"invalid API key"}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(super::scrape_via_hal(
+            &endpoint,
+            "https://example.com/",
+            HAL_MAX_BYTES,
+        ));
+
+        handle.join().unwrap();
+        let err = result.expect_err("401 should error");
+        assert!(err.contains("invalid API key"), "got: {err}");
+
+        match saved_key {
+            Some(v) => std::env::set_var("HAL_API_KEY", v),
+            None => std::env::remove_var("HAL_API_KEY"),
+        }
     }
 }

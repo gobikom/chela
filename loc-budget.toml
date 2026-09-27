@@ -139,7 +139,11 @@ chela-kernel = 7585
 # 7350 -> 8100 (chela#587): web_search.rs module (+722 measured prod LOC),
 # multi-backend search with DDG parser, fallback chain, API key scrubbing.
 # Measured 8071. Approved: นุด 2026-09-27.
-chela-tools = 8100
+# 8100 -> 8300 (chela#609): WebFetch HAL dual-path scrape (+196 measured prod LOC):
+# FetchPath enum, decide_path, scrape_via_hal, combine_results, hal_available,
+# has_userinfo, HttpFetchOutput.source field, HAL constants. Measured 8281.
+# Approval pending นุด.
+chela-tools = 8300
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -525,8 +529,10 @@ chela = 5275
 # 38680 -> 39420 (chela#587): web_search.rs (+722 measured prod LOC),
 # multi-backend search with DDG parser, fallback, key scrubbing.
 # Measured 39390. Approved: นุด 2026-09-27.
+# 39420 -> 39630 (chela#609): WebFetch HAL dual-path scrape (+196 tools).
+# Measured 39604. Approval pending นุด.
 [total]
-max = 39420
+max = 39630
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -740,7 +746,7 @@ chela-rpc = 1012
 # apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
 # cache_control_survives_serialization integration test.
 # 5579 -> 5648 (chela#546): vendored COPY guard tests (+69).
-chela-tools = 6366
+chela-tools = 6689
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
