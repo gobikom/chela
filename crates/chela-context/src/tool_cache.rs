@@ -78,7 +78,9 @@ pub fn cache_policy_for(tool: &str) -> CachePolicy {
         "read_file" | "read_files" | "grep_search" | "glob_search" | "http_fetch" => {
             CachePolicy::Cacheable
         }
-        "edit_file" | "bash" | "write_file" => CachePolicy::Mutates,
+        "edit_file" | "bash" | "write_file" | "monitor_start" | "monitor_stop" => {
+            CachePolicy::Mutates
+        }
         _ => CachePolicy::Inert,
     }
 }
@@ -556,6 +558,29 @@ fn describe_params(input: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    // chela#610: monitor cache policies + render budgets.
+    #[test]
+    fn ac13_monitor_cache_policies() {
+        use super::cache_policy_for;
+        assert_eq!(
+            cache_policy_for("monitor_start"),
+            super::CachePolicy::Mutates
+        );
+        assert_eq!(
+            cache_policy_for("monitor_stop"),
+            super::CachePolicy::Mutates
+        );
+        assert_eq!(cache_policy_for("monitor_check"), super::CachePolicy::Inert);
+    }
+
+    #[test]
+    fn ac25_monitor_render_budgets() {
+        let b = crate::render::ToolOutputBudgets::default();
+        assert_eq!(b.configured_budget("monitor_check"), Some(40_000));
+        assert_eq!(b.configured_budget("monitor_start"), Some(20_000));
+        assert_eq!(b.configured_budget("monitor_stop"), Some(20_000));
+    }
+
     use super::{cache_policy_for, CachePolicy, ContentWitness, FileFingerprint, ToolResultCache};
 
     /// A stable stat-guard witness for the tests that are not about the guard

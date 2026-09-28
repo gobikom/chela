@@ -2,7 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+use chela_policy::{is_command_tool, PolicyContext, PolicyDecision, PolicyEngine};
 use serde_json::Value;
 use wait_timeout::ChildExt;
 
@@ -142,7 +142,14 @@ pub fn validate_hooks(hooks: &[HookConfig]) -> Result<(), String> {
 }
 
 fn matches_tool(hook: &HookConfig, tool_name: &str, input: &str) -> bool {
-    if hook.tool != "*" && hook.tool != tool_name {
+    // chela#610 (AC20): a hook configured for `bash` also fires for `monitor_start`
+    // — both run an arbitrary shell command, and an operator's hook guards the
+    // command text, not the tool name. `monitor_check`/`monitor_stop` take a
+    // monitor_id (no command), so they are unaffected.
+    if hook.tool != "*"
+        && hook.tool != tool_name
+        && !(hook.tool == "bash" && is_command_tool(tool_name))
+    {
         return false;
     }
     if let Some(pattern) = &hook.match_pattern {
@@ -299,6 +306,32 @@ mod tests {
             timeout_secs: 5,
             fail_mode: None,
         }
+    }
+
+    // chela#610 (AC20): a bash-configured hook with a command pattern fires for
+    // monitor_start carrying the same command text.
+    #[test]
+    fn ac20_bash_hook_fires_for_monitor_start() {
+        let h = HookConfig {
+            tool: "bash".to_string(),
+            match_pattern: Some("git@push".replace('@', " ")),
+            command: vec!["/bin/false".to_string()],
+            timeout_secs: 5,
+            fail_mode: None,
+        };
+        assert!(matches_tool(
+            &h,
+            "bash",
+            "git@push origin main".replace('@', " ").as_str()
+        ));
+        assert!(matches_tool(
+            &h,
+            "monitor_start",
+            r#"{"command": "git push origin main", "description": "x"}"#
+        ));
+        assert!(!matches_tool(&h, "monitor_check", r#"{"monitor_id": "x"}"#));
+        assert!(!matches_tool(&h, "monitor_stop", r#"{"monitor_id": "x"}"#));
+        assert!(!matches_tool(&h, "read_file", r#"{"path": "/x"}"#));
     }
 
     #[test]

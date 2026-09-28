@@ -3687,3 +3687,11 @@ issue sweep. Two changes make it MODIFIED:
 | 2026-08-14 | crates/chela-tools/src/http.rs | NEW module (fresh, no upstream counterpart in-tree): `http_fetch` — SSRF-gated minimal HTTP GET. `validate_url()` rejects non-http(s) schemes and private/loopback/link-local v4+v6 via `Url::host()` (NOT `host_str()` — bracketed IPv6 literals defeat `IpAddr::parse`), custom reqwest redirect policy re-validates every hop, streaming read with byte cap, `allow_private` operator-only via `ChelaConfig.allow_private_fetch` / `CHELA_ALLOW_PRIVATE_FETCH` | DESIGN.md "minimal HTTP GET tool" carve-out. The model must not be able to vote itself past egress policy, so the carve-out flag is absent from the tool schema and `deny_unknown_fields` makes smuggling it an error |
 | 2026-08-14 | crates/chela-providers/src/responses_api.rs | `.or_else(\|\| …)` → `.or(…)` | Pre-existing clippy 1.97 `unnecessary_lazy_evaluations` on origin/main (from #296) that blocks CI's `-D warnings` on any branch cut after it landed; semantics identical |
 | 2026-08-14 | crates/chela/src/main.rs | `&args[1]` → `args[1]` in the login-target error | Pre-existing clippy 1.97 `useless_borrows_in_formatting` on origin/main (from #222); CI-blocks the same way |
+
+## chela#610 — monitor tools: bash.rs shared-path changes (2026-09-28)
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-09-28 | crates/chela-tools/src/bash.rs | `prepare_command` made `pub(crate)` (was `#[allow(dead_code)]` private) | chela#610: `monitor_start` reuses the identical sandbox-construction + env-hardening + `sh -lc` spawn path as `bash` — no second implementation of the security-relevant path (plan C3) |
+| 2026-09-28 | crates/chela-tools/src/bash.rs | New `pub(crate) fn default_sandbox_status(cwd)` | chela#610: monitor takes no per-request sandbox overrides; resolves the same `SandboxConfig::default()` profile `bash` uses with no overrides applied |
+| 2026-09-28 | crates/chela-tools/src/bash.rs | `run_in_background` rejection message now points at `monitor_start` (was "not supported in v0") | chela#610/#97: the supported replacement now exists; the message names it so the model can route correctly |

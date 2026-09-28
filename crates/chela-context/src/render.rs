@@ -317,6 +317,12 @@ impl Default for ToolOutputBudgets {
                 ("update_task_ac", 20_000),
                 ("task_phase", 20_000),
                 ("agent_status", 20_000),
+                // chela#610: monitor_check pages are pre-budgeted at 32K in the
+                // tool; the render ceiling covers the envelope + metadata lines.
+                ("monitor_check", 40_000),
+                // start/stop return an id line / a final page + status envelope.
+                ("monitor_start", 20_000),
+                ("monitor_stop", 20_000),
                 // chela#440: content store tools — peek/store return small
                 // manifests; load returns full content (hard-capped in the tool).
                 ("content_store", 2_000),

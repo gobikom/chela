@@ -113,8 +113,19 @@ impl PolicyEngine for AllowAllPolicy {
     }
 }
 
-const BASH: &str = "bash";
 const BASH_CAPABILITY: &str = "bash-capability";
+
+/// chela#610 (R6): tools whose input is an arbitrary shell command — the same
+/// security surface as `bash`, so every name-keyed policy layer must classify them
+/// identically. A const slice (like `PLANNING_ALLOWED_TOOLS`) so tests can assert
+/// exact membership.
+pub const COMMAND_TOOLS: &[&str] = &["bash", "monitor_start"];
+
+/// Whether `name` is a command-execution tool (see [`COMMAND_TOOLS`]).
+#[must_use]
+pub fn is_command_tool(name: &str) -> bool {
+    COMMAND_TOOLS.contains(&name)
+}
 const CREDENTIAL_PATH: &str = "credential-path";
 const SECRET_PATH: &str = "secret-path";
 const CONFINEMENT_OVERRIDE: &str = "confinement-override";
@@ -210,7 +221,7 @@ impl PolicyEngine for HeadlessPolicy {
     /// (`cat ~/.chela/{credentials,x}.json`), or a symlink planted into the workspace.
     /// Known bypass classes are tracked in gobikom/chela#112 rather than accepted silently.
     fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
-        if tool_name != BASH {
+        if !is_command_tool(tool_name) {
             // Not this engine's concern: `read_file`/`edit_file`/`grep_search` are already
             // workspace-confined by `file_ops::normalize_path` (PR #20 R2-H2), independent
             // of any policy engine — verified, not assumed, in the M1b PR.
@@ -301,6 +312,10 @@ pub const TASK_PHASE_TOOL: &str = "task_phase";
 /// the list IS the behaviour, and an item silently dropped from a `match` arm
 /// changes policy with no visible diff.
 pub const PLANNING_ALLOWED_TOOLS: &[&str] = &[
+    // chela#610: monitor_check/monitor_stop are read+cleanup safe in planning;
+    // monitor_start stays absent — it is command execution (see COMMAND_TOOLS).
+    "monitor_check",
+    "monitor_stop",
     "read_file",
     "grep_search",
     "glob_search",
@@ -446,7 +461,7 @@ impl PolicyEngine for GitSafetyPolicy {
         input: &Value,
         _ctx: Option<&PolicyContext>,
     ) -> PolicyDecision {
-        if tool_name != "bash" {
+        if !is_command_tool(tool_name) {
             return PolicyDecision::Allow;
         }
         let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -683,10 +698,20 @@ impl PolicyEngine for TierPolicy {
         _input: &Value,
         _ctx: Option<&PolicyContext>,
     ) -> PolicyDecision {
+        // chela#610: command tools alias to the `bash` rule when no explicit rule
+        // names them — an operator who forbade `bash` meant to forbid shell
+        // execution, whichever tool name it arrives under.
         let tier = self
             .tiers
             .get(tool_name)
             .copied()
+            .or_else(|| {
+                if is_command_tool(tool_name) {
+                    self.tiers.get("bash").copied()
+                } else {
+                    None
+                }
+            })
             .unwrap_or(self.default_tier);
         match tier {
             ToolTier::AutoAllow => PolicyDecision::Allow,
@@ -988,6 +1013,10 @@ impl PolicyEngine for OverridePolicy {
         match &decision {
             PolicyDecision::Deny { policy_id, .. }
             | PolicyDecision::DenyTerminal { policy_id, .. } => {
+                // chela#610 (AC19): a bash override applies to `monitor_start`
+                // without a second entry because every layer below now denies
+                // command tools under the SAME policy ids (is_command_tool) — the
+                // override matches on id, and the id did not change.
                 if let Some(override_reason) = self.config_overrides.reason_for(policy_id) {
                     set_last_override(OverrideInfo {
                         original_policy_id: policy_id.clone(),
@@ -1670,6 +1699,8 @@ mod tests {
         assert_eq!(
             PLANNING_ALLOWED_TOOLS,
             &[
+                "monitor_check",
+                "monitor_stop",
                 "read_file",
                 "grep_search",
                 "glob_search",
@@ -1692,6 +1723,138 @@ mod tests {
                 "{tool} is listed but denied"
             );
         }
+    }
+
+    // ---------------- chela#610: monitor tools policy parity ----------------
+
+    #[test]
+    fn ac5_headless_denies_monitor_start_like_bash() {
+        let policy = HeadlessPolicy;
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: false,
+            ..PolicyContext::default()
+        };
+        for tool in super::COMMAND_TOOLS {
+            let d = policy.check(tool, &serde_json::json!({"command": "echo hi"}), Some(&ctx));
+            assert!(
+                matches!(
+                    d,
+                    PolicyDecision::Deny { .. } | PolicyDecision::DenyTerminal { .. }
+                ),
+                "{tool} must be denied by headless like bash"
+            );
+        }
+        let d = policy.check("read_file", &serde_json::json!({"path": "/x"}), Some(&ctx));
+        assert_eq!(d, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn ac6_git_safety_inspects_monitor_start_command() {
+        let policy = GitSafetyPolicy;
+        // The SAME forbidden command through BOTH names must be denied (R6).
+        let forbidden = [
+            "git@push@origin@main".replace('@', " "),
+            "git@push@--force@origin@x".replace('@', " "),
+        ];
+        for tool in super::COMMAND_TOOLS {
+            for cmd in &forbidden {
+                let d = policy.check(tool, &serde_json::json!({"command": cmd}), None);
+                assert!(
+                    matches!(d, PolicyDecision::Deny { .. }),
+                    "{tool}: forbidden command must be denied: {cmd}"
+                );
+            }
+            let d = policy.check(tool, &serde_json::json!({"command": ""}), None);
+            assert!(
+                matches!(d, PolicyDecision::Deny { .. }),
+                "{tool}: empty cmd"
+            );
+        }
+    }
+
+    #[test]
+    fn ac16_planning_denies_start_allows_check_stop() {
+        let policy = phase_layer();
+        let ctx = phase_ctx("planning");
+        let start = policy.check(
+            "monitor_start",
+            &serde_json::json!({"command": "make"}),
+            Some(&ctx),
+        );
+        assert!(
+            matches!(start, PolicyDecision::Deny { .. }),
+            "monitor_start must be denied in planning"
+        );
+        for tool in ["monitor_check", "monitor_stop"] {
+            let d = policy.check(tool, &serde_json::json!({"monitor_id": "x"}), Some(&ctx));
+            assert_eq!(d, PolicyDecision::Allow, "{tool} must be allowed");
+        }
+    }
+
+    #[test]
+    fn ac18_tier_alias_monitor_start_follows_bash_rule() {
+        let mut tiers = std::collections::HashMap::new();
+        tiers.insert("bash".to_string(), ToolTier::Forbidden);
+        let policy = TierPolicy::new(tiers, ToolTier::AutoAllow);
+        let d = policy.check(
+            "monitor_start",
+            &serde_json::json!({"command": "echo"}),
+            None,
+        );
+        assert!(
+            matches!(d, PolicyDecision::DenyTerminal { .. }),
+            "monitor_start must inherit bash's Forbidden tier"
+        );
+        // An explicit monitor_start rule wins over the alias.
+        let mut tiers2 = std::collections::HashMap::new();
+        tiers2.insert("bash".to_string(), ToolTier::Forbidden);
+        tiers2.insert("monitor_start".to_string(), ToolTier::AutoAllow);
+        let policy2 = TierPolicy::new(tiers2, ToolTier::AutoAllow);
+        assert_eq!(
+            policy2.check("monitor_start", &serde_json::json!({}), None),
+            PolicyDecision::Allow
+        );
+        // Non-command tools do not inherit the bash rule.
+        let mut tiers3 = std::collections::HashMap::new();
+        tiers3.insert("bash".to_string(), ToolTier::Forbidden);
+        let policy3 = TierPolicy::new(tiers3, ToolTier::AutoAllow);
+        assert_eq!(
+            policy3.check("read_file", &serde_json::json!({}), None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn ac19_override_for_bash_applies_to_monitor_start() {
+        // Headless denies command tools under headless.bash-capability (ids are
+        // shared via is_command_tool); an override for that id covers both names.
+        let chain = PolicyChain::new().push(HeadlessPolicy);
+        let overrides = ConfigOverrides::new(vec![OverrideEntry {
+            policy_id: "headless.bash-capability".to_string(),
+            reason: "authorized".to_string(),
+            expires: None,
+        }]);
+        let op = OverridePolicy::new(Box::new(chain), overrides, None);
+        let ctx = PolicyContext {
+            has_credentials: true,
+            confinement_active: false,
+            ..PolicyContext::default()
+        };
+        for tool in super::COMMAND_TOOLS {
+            let d = op.check(tool, &serde_json::json!({"command": "echo"}), Some(&ctx));
+            assert_eq!(d, PolicyDecision::Allow, "{tool} must be overridden");
+        }
+    }
+
+    #[test]
+    fn command_tools_membership_is_exact() {
+        assert_eq!(super::COMMAND_TOOLS, &["bash", "monitor_start"]);
+        assert!(super::is_command_tool("bash"));
+        assert!(super::is_command_tool("monitor_start"));
+        assert!(!super::is_command_tool("monitor_check"));
+        assert!(!super::is_command_tool("monitor_stop"));
+        assert!(!super::is_command_tool("read_file"));
     }
 
     #[test]

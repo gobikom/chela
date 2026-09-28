@@ -57,6 +57,7 @@ pub mod bash;
 pub mod fallback_client;
 pub mod file_ops;
 pub mod http;
+pub mod monitor;
 pub mod sandbox;
 
 mod await_reply;
@@ -115,6 +116,58 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::DangerFullAccess,
+        },
+        ToolSpec {
+            name: "monitor_start".to_string(),
+            // chela#610: description advertises TTL and bounded stop so the model
+            // cannot be surprised by either (same policy as bash's timeout note).
+            description: "Start a background process and return a monitor id. \
+                          Output is polled via monitor_check (32 KiB pages). The \
+                          process group is killed after timeoutSecs (default 600, \
+                          max 3600; NOT extended by polling). monitor_stop may take \
+                          up to ~8s (SIGTERM + 5s grace + SIGKILL + reader drain)."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run in the background" },
+                    "description": { "type": "string", "description": "What this monitor is for" },
+                    "timeoutSecs": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                },
+                "required": ["command", "description"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::DangerFullAccess,
+        },
+        ToolSpec {
+            name: "monitor_check".to_string(),
+            description: "Poll a monitor started by monitor_start. Returns one \
+                          redacted output page (stderr first), pending_bytes, \
+                          has_more, dropped_bytes, remaining_secs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "monitor_id": { "type": "string" }
+                },
+                "required": ["monitor_id"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "monitor_stop".to_string(),
+            description: "Stop a monitor: SIGTERM the process group, up to 5s \
+                          grace, then SIGKILL. Returns the final output page and \
+                          exit status.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "monitor_id": { "type": "string" }
+                },
+                "required": ["monitor_id"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
             name: "read_file".to_string(),
@@ -1395,6 +1448,11 @@ pub struct ChelaToolExecutor {
     content_store: Option<std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>>,
     /// chela#491: secret redactor for output sanitization.
     redactor: Option<chela_context::redactor::SecretRedactor>,
+    /// chela#610: session-owned monitor supervisor (plain field — no
+    /// Arc<Mutex<Supervisor>>; the executor IS the single owner both call paths
+    /// share). Derives Default so test/exec constructions keep compiling; the
+    /// supervisor spawns its reaper thread eagerly on construction.
+    monitor_supervisor: monitor::MonitorSupervisor,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1774,6 +1832,15 @@ impl ChelaToolExecutor {
 /// Read from the parsed input rather than the typed `BashCommandInput`, because
 /// the decision is made before dispatch — and because the field name is the
 /// contract either way (`bash`'s spec declares `run_in_background`).
+/// chela#610: the TTL actually applied to a monitor_start (clamped identically to
+/// `monitor.rs`, so the rendered text cannot disagree with the supervisor).
+fn effective_ttl(input: &monitor::MonitorStartInput) -> u64 {
+    input
+        .timeout_secs
+        .unwrap_or(monitor::DEFAULT_TIMEOUT_SECS)
+        .clamp(1, monitor::MAX_TIMEOUT_SECS)
+}
+
 fn is_backgrounded_bash(tool_name: &str, input: &Value) -> bool {
     tool_name == "bash"
         && input
@@ -1815,6 +1882,60 @@ impl ToolExecutor for ChelaToolExecutor {
             if !allowed.contains(tool_name) {
                 return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
             }
+        }
+        // chela#610: monitor_* tools are session-owned (supervisor state lives on
+        // this executor) and never cacheable — routed here, BEFORE the cache lookup
+        // and before the `execute_tool` free function, which stays untouched.
+        if tool_name == "monitor_start" {
+            // Cache disable BEFORE spawn (plan D5): a running monitor can mutate
+            // files after this call returns, so the cache must stop answering for
+            // the rest of the run — keyed on the NAME (bash precedent) even if the
+            // spawn below then fails.
+            self.cache.disable_for_run();
+            self.cache.note_shell_ran();
+            let value: Value = serde_json::from_str(input)
+                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let parsed: monitor::MonitorStartInput =
+                serde_json::from_value(value).map_err(|error| ToolError::new(error.to_string()))?;
+            let redactor = self.redactor.clone();
+            let id = self
+                .monitor_supervisor
+                .start(&parsed, redactor)
+                .map_err(ToolError::new)?;
+            let max_chars = self.budgets.for_tool(tool_name);
+            let rendered = truncate_output(
+                monitor::render_start(&id, effective_ttl(&parsed)),
+                max_chars,
+            );
+            return Ok(rendered.text);
+        }
+        if tool_name == "monitor_check" || tool_name == "monitor_stop" {
+            let value: Value = serde_json::from_str(input)
+                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let max_chars = self.budgets.for_tool(tool_name);
+            if tool_name == "monitor_check" {
+                let parsed: monitor::MonitorCheckInput = serde_json::from_value(value)
+                    .map_err(|error| ToolError::new(error.to_string()))?;
+                let result = self
+                    .monitor_supervisor
+                    .check(&parsed.monitor_id)
+                    .map_err(ToolError::new)?;
+                let rendered = truncate_output(monitor::render_check(&result), max_chars);
+                return Ok(rendered.text);
+            }
+            let parsed: monitor::MonitorStopInput =
+                serde_json::from_value(value).map_err(|error| ToolError::new(error.to_string()))?;
+            let outcome = self
+                .monitor_supervisor
+                .stop(&parsed.monitor_id)
+                .map_err(ToolError::new);
+            return match outcome {
+                Ok(finished) => {
+                    let rendered = truncate_output(monitor::render_finished(&finished), max_chars);
+                    Ok(rendered.text)
+                }
+                Err(e) => Err(e),
+            };
         }
         if tool_name.starts_with("mcp__") {
             if let (Some(registry), Some(rt)) = (&mut self.mcp_registry, self.runtime.as_ref()) {
@@ -4049,14 +4170,15 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exactly_the_thirteen_v0_tools() {
+    fn exposes_exactly_the_v0_tool_surface() {
         // chela#290 took the surface 5 -> 8; chela#302 added ping_reply
         // (8 -> 9); chela#309/#310 add agent_send + agent_list (9 -> 11);
         // chela#311/#312 add report_phase + agent_status (11 -> 13);
         // chela#285 adds task state tools (13 -> 16);
         // chela#440 adds content_store/peek/load (16 -> 19);
         // chela#517 A1 adds await_reply (19 -> 20);
-        // chela#594 adds read_files (20 -> 21).
+        // chela#594 adds read_files (20 -> 21);
+        // chela#610 adds monitor_start/check/stop (21 -> 24).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -4066,6 +4188,9 @@ mod tests {
             names,
             vec![
                 "bash",
+                "monitor_start",
+                "monitor_check",
+                "monitor_stop",
                 "read_file",
                 "read_files",
                 "edit_file",
@@ -4120,6 +4245,130 @@ mod tests {
                 "{} schema must be an object",
                 spec.name
             );
+        }
+    }
+
+    // ---------------- chela#610: monitor_* executor wiring ----------------
+
+    /// AC28: native executor — allowed start spawns, check returns output, stop
+    /// returns the finished envelope. A denied-by-operator tool is covered by AC31.
+    #[test]
+    fn ac28_native_executor_routes_monitor_start() {
+        let mut executor = ChelaToolExecutor::new();
+        let out = executor
+            .execute(
+                "monitor_start",
+                &json!({"command": "echo executor-wiring; sleep 30", "description": "t"})
+                    .to_string(),
+            )
+            .expect("monitor_start should run");
+        assert!(out.contains("Started monitor"), "{out}");
+        // "Started monitor <id> (TTL ...)" — the id is the third token.
+        let id = out
+            .split_whitespace()
+            .find(|t| t.chars().all(|c| c.is_ascii_hexdigit()) && t.len() == 8)
+            .expect("id token")
+            .to_string();
+        let mut checked = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !checked.contains("executor-wiring") && std::time::Instant::now() < deadline {
+            let c = executor
+                .execute("monitor_check", &json!({"monitor_id": &id}).to_string())
+                .expect("check");
+            checked.push_str(&c);
+        }
+        assert!(checked.contains("executor-wiring"), "{checked}");
+        let stop = executor
+            .execute("monitor_stop", &json!({"monitor_id": &id}).to_string())
+            .expect("stop");
+        assert!(stop.contains("finished"), "{stop}");
+    }
+
+    /// AC31: operator disables monitor_start via allowed_tools → not in specs,
+    /// start errors.
+    #[test]
+    fn ac31_forbidden_tool_not_in_specs_and_errors() {
+        let allowed: BTreeSet<String> = ["bash", "read_file"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let specs = tool_specs_for_allowed_tools(Some(&allowed));
+        assert!(specs.iter().all(|s| s.name != "monitor_start"));
+        let mut executor = ChelaToolExecutor::new().with_allowed_tools(allowed);
+        let err = executor
+            .execute(
+                "monitor_start",
+                &json!({"command": "echo x", "description": "t"}).to_string(),
+            )
+            .expect_err("disabled tool must error");
+        assert!(err.to_string().contains("not enabled"), "{err}");
+    }
+
+    /// AC17: cache disabled for the run after the FIRST monitor_start — before the
+    /// spawn, so nothing can serve from cache afterwards.
+    #[test]
+    fn ac17_cache_disabled_for_run_after_first_start() {
+        use chela_context::{cache_policy_for, CachePolicy};
+        assert_eq!(cache_policy_for("monitor_start"), CachePolicy::Mutates);
+        let mut executor = ChelaToolExecutor::new();
+        // Prime the cache with a read, then start a monitor, then re-read: the
+        // second read must NOT be served from cache.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ac17_cache_probe.tmp");
+        std::fs::write(&path, "v1").unwrap();
+        let input = json!({"path": path.to_string_lossy()}).to_string();
+        let _ = executor.execute("read_file", &input).expect("read 1");
+        let _ = executor
+            .execute(
+                "monitor_start",
+                &json!({"command": "sleep 30", "description": "t"}).to_string(),
+            )
+            .expect("start");
+        std::fs::write(&path, "v2").unwrap();
+        // (monitor runs to its 30s TTL inside a dropping executor at test end —
+        // supervisor Drop SIGKILLs it.)
+        let second = executor.execute("read_file", &input).expect("read 2");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            second.contains("v2"),
+            "stale cache served after monitor_start: {second}"
+        );
+    }
+
+    /// AC29: bridge path — PolicyAwareBridge::call_tool routes monitor_start the
+    /// same as the native path, and a denied tool never reaches the executor.
+    #[test]
+    fn ac29_bridge_routes_monitor_tools() {
+        use crate::PolicyAwareBridge;
+        use chela_kernel::BridgeToolHandler;
+        use chela_policy::AllowAllPolicy;
+        let executor = ChelaToolExecutor::new();
+        let mut bridge = PolicyAwareBridge::new(executor, Box::new(AllowAllPolicy), None);
+        let out = bridge.call_tool(
+            "monitor_start",
+            &json!({"command": "echo bridge-wiring; sleep 30", "description": "t"}).to_string(),
+        );
+        let text = match out {
+            chela_kernel::BridgeCallResult::Ok(t) => t,
+            other => panic!("monitor_start through bridge failed: {other:?}"),
+        };
+        assert!(text.contains("Started monitor"), "{text}");
+        let id = text
+            .split_whitespace()
+            .find(|t| t.len() == 8 && t.chars().all(|c| c.is_ascii_hexdigit()))
+            .expect("id")
+            .to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut checked = String::new();
+        while !checked.contains("bridge-wiring") && std::time::Instant::now() < deadline {
+            match bridge.call_tool("monitor_check", &json!({"monitor_id": &id}).to_string()) {
+                chela_kernel::BridgeCallResult::Ok(t) => checked.push_str(&t),
+                other => panic!("check failed: {other:?}"),
+            }
+        }
+        assert!(checked.contains("bridge-wiring"), "{checked}");
+        match bridge.call_tool("monitor_stop", &json!({"monitor_id": &id}).to_string()) {
+            chela_kernel::BridgeCallResult::Ok(t) => assert!(t.contains("finished"), "{t}"),
+            other => panic!("stop failed: {other:?}"),
         }
     }
 
@@ -4313,7 +4562,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 22); // chela#587: +web_search
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 25); // chela#610: +monitor_start/check/stop
     }
 
     struct RestoreBaseUrl(Option<String>);

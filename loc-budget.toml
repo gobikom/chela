@@ -139,11 +139,20 @@ chela-kernel = 7585
 # 7350 -> 8100 (chela#587): web_search.rs module (+722 measured prod LOC),
 # multi-backend search with DDG parser, fallback chain, API key scrubbing.
 # Measured 8071. Approved: นุด 2026-09-27.
+# 8300 -> 9750 (chela#610): monitor tools — monitor.rs (BoundedBuffer + readers +
+# two-stage redaction pipeline + supervisor + reaper + teardown) + executor routing.
+# Plan D7 estimated +450; measured +1315 — the plan's estimate priced code only, not
+# the module-doc/repo-comment conventions every sibling module carries. Approval
+# pending นุด per plan D7; honest figure reported rather than doc-stripping to fit.
 # 8100 -> 8300 (chela#609): WebFetch HAL dual-path scrape (+196 measured prod LOC):
 # FetchPath enum, decide_path, scrape_via_hal, combine_results, hal_available,
 # has_userinfo, HttpFetchOutput.source field, HAL constants. Measured 8281.
 # Approval pending นุด.
-chela-tools = 8300
+# 9750 -> 9800 (chela#610 review r4): correctness fix for silent pipe-byte loss —
+# reader final drain after stop (drain_after_stop) + worker-owned pipeline freeze
+# closing the tombstone-window duplication race (+35 measured prod LOC).
+# Approval pending นุด (same review stream as the 9750 bump above).
+chela-tools = 9800
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -217,9 +226,10 @@ chela-providers = 7200
 # fallback would silently cap it. Plan's Phase 0 bump missed this crate (only the 6 changed
 # crates were listed); +10 covers the entry with headroom for the feature's context-side
 # needs. Disclosed in the PR for นุด's review. Approved: นุด 2026-09-22 (chela#517 delegation).
+# 4280 -> 4300 (chela#610): monitor_* render budget rows in ToolOutputBudgets.
 # 4250 -> 4280 (chela#568): phase_step/phase_total fields in TaskState +
 # JSON serialization. Measured 4269.
-chela-context = 4280
+chela-context = 4300
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -529,10 +539,11 @@ chela = 5275
 # 38680 -> 39420 (chela#587): web_search.rs (+722 measured prod LOC),
 # multi-backend search with DDG parser, fallback, key scrubbing.
 # Measured 39390. Approved: นุด 2026-09-27.
+# 39630 -> 41200 (chela#610): monitor tools (+1366 tools measured, +21 context).
 # 39420 -> 39630 (chela#609): WebFetch HAL dual-path scrape (+196 tools).
 # Measured 39604. Approval pending นุด.
 [total]
-max = 39630
+max = 41200
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -573,8 +584,8 @@ max = 39630
 # 2612 -> 2619 (chela#575, #576): GLM context window test.
 # 2619 -> 2623 -> 2648 (chela#568): phase_step/phase_total round-trip +
 # compaction test constructors + Some-values round-trip test (review round 1).
-chela-context = 2643
-chela-hooks = 190
+chela-context = 2664
+chela-hooks = 215
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
@@ -661,13 +672,13 @@ chela-store = 414
 # 8332 -> 8389 (chela#578 PR-A): 5 autoload parse tests.
 # 8389 -> 8426 (chela#606): delegation_starts_in_executing_phase + policy gate assertion.
 # 8428 -> 8456 (chela#608): 2 rejection tests for invalid task_phase transitions.
-chela-kernel = 8456
+chela-kernel = 8509
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
 # 1319 -> 1384 (chela#517): A5 secret-pattern suite — od/.env falsification,
 # marker paths, compound subcommands, metadata allows, benign allows.
-chela-policy = 1385 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
+chela-policy = 1512 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -747,7 +758,10 @@ chela-rpc = 1012
 # apply_message_cache_breakpoint tests (Text + ToolResult), boundary strip,
 # cache_control_survives_serialization integration test.
 # 5579 -> 5648 (chela#546): vendored COPY guard tests (+69).
-chela-tools = 6689
+# 7481 -> 7553 (chela#610 review r4): reader-drain + worker-owned-pipeline
+# regression tests, deterministic ac24 rewrite, cumulative ac23 accounting.
+# regression tests, deterministic ac24 rewrite, cumulative ac23 accounting.
+chela-tools = 7553
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

@@ -224,9 +224,9 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     if input.run_in_background.unwrap_or(false) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "run_in_background is not supported in v0 — background children are \
-             spawned tracked-nowhere with no timeout, no output cap, and no reap \
-             (chela#97). Removed until the policy engine (v1) can govern it.",
+            "run_in_background is not supported for bash — use monitor_start, \
+             which spawns a tracked background process with a TTL, bounded output \
+             buffers, and a supervisor reap (chela#97, chela#610).",
         ));
     }
 
@@ -737,6 +737,15 @@ fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> 
     resolve_sandbox_status_for_request(&request, cwd)
 }
 
+/// chela#610: the default sandbox status for tools that take no per-request sandbox
+/// overrides (`monitor_start`). Same `SandboxConfig::default()` resolution as `bash`
+/// with no overrides applied.
+pub(crate) fn default_sandbox_status(cwd: &std::path::Path) -> SandboxStatus {
+    let config = SandboxConfig::default();
+    let request = config.resolve_request(None, None, None, None, None);
+    resolve_sandbox_status_for_request(&request, cwd)
+}
+
 /// Resolve a sandbox status straight from tool-input overrides, for the sandbox tests.
 #[cfg(test)]
 pub(crate) fn sandbox_status_for_test(
@@ -759,8 +768,9 @@ pub(crate) fn sandbox_status_for_test(
     sandbox_status_for_input(&input, std::path::Path::new("/workspace"))
 }
 
-#[allow(dead_code)]
-fn prepare_command(
+/// chela#610: shared with `monitor_start` — same sandbox construction, cwd, env
+/// hardening, and `sh -lc` fallback as `bash`.
+pub(crate) fn prepare_command(
     command: &str,
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,

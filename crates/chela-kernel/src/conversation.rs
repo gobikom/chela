@@ -5154,6 +5154,64 @@ mod tests {
         assert_eq!(RuntimeError::new("boom").policy_id(), None);
     }
 
+    /// chela#610 AC32: a terminal `bash`-capability denial blocks `monitor_start`
+    /// in the same run — the is_command_tool classification means the same denial
+    /// path fires for both tool names.
+    struct DenyTerminalForCommandTools;
+    impl PolicyEngine for DenyTerminalForCommandTools {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if chela_policy::is_command_tool(tool_name) {
+                PolicyDecision::DenyTerminal {
+                    policy_id: "headless.bash-capability".to_string(),
+                    reason: "command tools denied".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "deny-terminal-command-tools-test"
+        }
+    }
+
+    #[test]
+    fn ac32_terminal_bash_denial_blocks_monitor_start() {
+        struct MonitorOnce;
+        impl ApiClient for MonitorOnce {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "m1".to_string(),
+                        name: "monitor_start".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            MonitorOnce,
+            StaticToolExecutor::new().register("monitor_start", |_input| {
+                panic!("monitor_start must never execute — denied before dispatch")
+            }),
+            Box::new(DenyTerminalForCommandTools) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("terminal denial must abort the turn");
+        assert_eq!(error.policy_id(), Some("headless.bash-capability"));
+    }
+
     /// Allows every tool except `danger`, which it denies terminally — for proving the
     /// per-position behaviour of a terminal denial arriving alongside an already-allowed
     /// call in the same batch, not just as the sole or first call.
