@@ -142,8 +142,8 @@ chela-kernel = 7585
 # 8300 -> 9750 (chela#610): monitor tools — monitor.rs (BoundedBuffer + readers +
 # two-stage redaction pipeline + supervisor + reaper + teardown) + executor routing.
 # Plan D7 estimated +450; measured +1315 — the plan's estimate priced code only, not
-# the module-doc/repo-comment conventions every sibling module carries. Approval
-# pending นุด per plan D7; honest figure reported rather than doc-stripping to fit.
+# the module-doc/repo-comment conventions every sibling module carries.
+# Approved: นุด 2026-09-28, PR #618 comment 5875745363, covers 8300→9750→9800 + 4280→4300.
 # 8100 -> 8300 (chela#609): WebFetch HAL dual-path scrape (+196 measured prod LOC):
 # FetchPath enum, decide_path, scrape_via_hal, combine_results, hal_available,
 # has_userinfo, HttpFetchOutput.source field, HAL constants. Measured 8281.
@@ -151,7 +151,7 @@ chela-kernel = 7585
 # 9750 -> 9800 (chela#610 review r4): correctness fix for silent pipe-byte loss —
 # reader final drain after stop (drain_after_stop) + worker-owned pipeline freeze
 # closing the tombstone-window duplication race (+35 measured prod LOC).
-# Approval pending นุด (same review stream as the 9750 bump above).
+# Approved: นุด 2026-09-28 (same approval as 8300→9750 above).
 chela-tools = 9800
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
@@ -227,6 +227,7 @@ chela-providers = 7200
 # crates were listed); +10 covers the entry with headroom for the feature's context-side
 # needs. Disclosed in the PR for นุด's review. Approved: นุด 2026-09-22 (chela#517 delegation).
 # 4280 -> 4300 (chela#610): monitor_* render budget rows in ToolOutputBudgets.
+# Approved: นุด 2026-09-28 (same approval as chela-tools 8300→9800).
 # 4250 -> 4280 (chela#568): phase_step/phase_total fields in TaskState +
 # JSON serialization. Measured 4269.
 chela-context = 4300

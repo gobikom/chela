@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.36.2 (2026-09-28): #609 WebFetch HAL headless scrape (PR #612, dual-path parallel GET+HAL, public-only security guard). Also #606 planning-phase skip, #587 web_search, #578 tool-array trim. LOC budgets: kernel 7585, tools 8300, context 4280, chela 5275, total 39630. Next: #610 Monitor tool, #567 auto-progress.
+**Status:** active — v1.37.0 (2026-09-29): #610 Monitor tool (PR #618, monitor_start/check/stop — session-owned supervisor, autonomous reaper, two-stage redaction pipeline, 6-layer policy parity, process-group kill). Also #609 WebFetch HAL, #606 planning-phase skip, #587 web_search, #578 tool-array trim. LOC budgets: kernel 7585, tools 9800, context 4300, chela 5275, total 41200. Next: #567 auto-progress.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
