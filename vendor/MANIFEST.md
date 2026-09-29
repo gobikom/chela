@@ -162,6 +162,7 @@ traceability.
 | crates/chela-rpc/src/lib.rs | v1 script-RPC — placeholder |
 | crates/chela/src/main.rs | CLI arg parsing — M2 |
 | crates/chela/src/logs.rs | `chela logs` CLI subcommand — JSONL session query, agent filter, summary stats (#280). No claw-code counterpart |
+| crates/chela/src/self_test.rs | `chela --self-test` post-deploy smoke checks — /model, /status, echo task, 25 s timeout, hermetic scratch dir (#545). No claw-code counterpart |
 | crates/chela-providers/src/secret.rs | `Credential` — the redacted newtype every API key and bearer token is carried in, with `expose_secret` as the one audited exit point (chela#42). No claw-code counterpart: upstream carries credentials as bare `String`, which is the defect this replaces |
 | crates/chela-context/src/tool_cache.rs | per-run tool-result cache — epoch-invalidated, in-memory, returns a short stub for a repeat call rather than replaying content (M6, #103). No claw-code counterpart: upstream re-executes every tool call and has no notion of standing in for an earlier result |
 | crates/chela-context/src/redactor.rs | SecretRedactor — exact-value secret matching engine with longest-first replacement, incomplete-guard for partial captures, structural JSON redaction (chela#491). No claw-code counterpart |

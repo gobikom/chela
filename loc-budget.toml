@@ -402,7 +402,13 @@ chela-rpc = 1540
 # 5240 -> 5250 (chela#568): pass phase_step/phase_total through
 # on_task_state to TaskStatus (+2). Measured 5241.
 # 5250 -> 5275 (chela#578 PR-A): select_mcp_servers fn + autoload filter. Measured 5259.
-chela = 5275
+# 5275 -> 5510 (chela#545 PR #622): --self-test — self_test.rs (+207) + REPL
+# /model and /status helper extraction in main.rs (+26), +232 measured (5507);
+# the +235 budget is the measure rounded up to tens.
+# Approved: นุด 2026-09-29 — PR #622 comment
+# https://github.com/gobikom/chela/pull/622#issuecomment-5888867443, decided in
+# Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
+chela = 5510
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -543,8 +549,12 @@ chela = 5275
 # 39630 -> 41200 (chela#610): monitor tools (+1366 tools measured, +21 context).
 # 39420 -> 39630 (chela#609): WebFetch HAL dual-path scrape (+196 tools).
 # Measured 39604. Approval pending นุด.
+# 41200 -> 41400 (chela#545 PR #622): --self-test (+232 chela, +15 transport on
+# a 41150 base, 41397 at first measure). Measured 41398; the +200 budget is rounded to tens. Approved: นุด 2026-09-29 — PR #622 comment
+# https://github.com/gobikom/chela/pull/622#issuecomment-5888867443, decided in
+# Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
 [total]
-max = 41200
+max = 41400
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -843,4 +853,6 @@ chela-transport = 2229
 # 2376 -> 2396 (chela#525): /clear advice pinning test + import.
 # 2396 -> 2398 (chela#568): TaskStatus constructor in on_task_state test.
 # 2398 -> 2442 (chela#578 PR-A): 3 select_mcp_servers tests + test_mcp_entry helper.
-chela = 2452
+# 2452 -> 2639 (chela#545 PR #622): self_test.rs #[cfg(test)] module (183 non-blank)
+# + REPL helper tests in main.rs.
+chela = 2715

@@ -35,6 +35,7 @@ use chela_transport::text::TextRenderer;
 use chela_transport::{Event, ExitCode, StreamEmitter};
 
 mod logs;
+mod self_test;
 
 /// `--auth subscription` is an Anthropic OAuth credential (chela#103 M4). Before chela#473 it
 /// replaced the startup credential for EVERY provider, so a GLM primary died with "GLM provider
@@ -52,6 +53,7 @@ USAGE:
     chela --interactive [--model <model>] [--cwd <dir>]
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
+    chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela --help | --version
 
 OPTIONS:
@@ -162,6 +164,7 @@ fn main() -> ProcessExitCode {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
+        Ok(Cli::SelfTest) => ProcessExitCode::from(self_test::run()),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
@@ -281,6 +284,9 @@ struct CommonOptions {
     mcp_allowlist: Option<Vec<String>>,
     /// chela#412 Phase 4: memory recall server override for --continue sessions.
     recall_server: Option<String>,
+    /// chela#545: `--self-test` scratch dir. `Some` moves the default trusted root inside it
+    /// instead of `~/.task-state`.
+    hermetic: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -327,6 +333,8 @@ enum Cli {
     Version,
     Login,
     LoginCodex,
+    /// chela#545: post-deploy smoke test.
+    SelfTest,
     Logs(logs::LogsOptions),
     Store(StoreSubcommand),
     OneShot(OneShotOptions),
@@ -402,6 +410,13 @@ impl Cli {
                 ));
             }
             return Ok(Self::Login);
+        }
+        if args.iter().any(|a| a == "--self-test") {
+            return if args.len() == 1 {
+                Ok(Self::SelfTest)
+            } else {
+                Err("--self-test takes no other arguments".to_string())
+            };
         }
         if args[0] == "logs" {
             let options = logs::LogsOptions::parse(&args[1..])?;
@@ -832,6 +847,7 @@ impl Cli {
                 profile: profile.clone(),
                 mcp_allowlist: mcp_allowlist.clone(),
                 recall_server: recall_server.clone(),
+                hermetic: None,
             }));
         }
 
@@ -2115,6 +2131,10 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
                 .unwrap_or_else(|| std::path::PathBuf::from("/"))
         })
         .join(".task-state");
+    let task_state_root = options
+        .hermetic
+        .as_ref()
+        .map_or(task_state_root, |scratch| scratch.join("task-state"));
     if let Err(error) = std::fs::create_dir_all(&task_state_root) {
         return Err(fail(
             &emitter,
@@ -2988,6 +3008,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         profile: options.profile,
         mcp_allowlist: options.mcp_allowlist,
         recall_server: options.recall_server,
+        hermetic: None,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -4322,6 +4343,42 @@ fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
     None
 }
 
+/// chela#545: the `/model` (no-arg) body — `Current:` plus the fallback chain — shared by
+/// the REPL command and `--self-test`. `renderer` colors the chain; `None` is plain text.
+fn model_summary_lines(
+    client: &dyn ApiClient,
+    fallback_model: &str,
+    renderer: Option<&TextRenderer>,
+) -> Vec<String> {
+    let models = client.available_models();
+    let current = client.active_model().unwrap_or(fallback_model);
+    if models.is_empty() {
+        return vec![format!(
+            "Current: {current} (no fallback chain — start with --fallback to enable \
+             /model switching)"
+        )];
+    }
+    // chela#538: compact chain — strip the redundant provider/ prefix (the group is
+    // visible in --list); keep [active] on the current one.
+    let chain = if let Some(r) = renderer {
+        models
+            .iter()
+            .map(|(_provider, model, is_active)| r.fmt_model_chain_entry(model, *is_active))
+            .collect::<Vec<_>>()
+            .join(&r.fmt_chain_separator())
+    } else {
+        models
+            .iter()
+            .map(|(_provider, model, is_active)| {
+                let marker = if *is_active { " [active]" } else { "" };
+                format!("{model}{marker}")
+            })
+            .collect::<Vec<_>>()
+            .join(" → ")
+    };
+    vec![format!("Current: {current}"), format!("Chain:   {chain}")]
+}
+
 /// chela#518 Phase 1/3: the `/model` REPL command. `None` shows the current
 /// model and fallback chain; `Some("--list")` lists every switchable candidate
 /// grouped by provider; `Some(name)` normalizes the name, switches to it when
@@ -4366,46 +4423,16 @@ fn handle_model_command(
     };
 
     let Some(arg) = arg else {
-        let models = runtime.api_client_mut().available_models();
-        let current = runtime
-            .api_client_mut()
-            .active_model()
-            .map(str::to_string)
-            .unwrap_or_else(|| model_for_pricing.clone());
-        if models.is_empty() {
-            info(
-                "Model",
-                &[&format!(
-                    "Current: {current} (no fallback chain — start with --fallback to enable \
-                     /model switching)"
-                )],
-            );
-            return;
-        }
-        // chela#538: compact chain — strip the redundant provider/ prefix
-        // (the group is visible in --list); keep [active] on the current one.
-        // Colors via the renderer when present; plain text otherwise.
-        let chain = if let Some(ref renderer) = text_renderer {
-            let r = lock_renderer(renderer);
-            models
-                .iter()
-                .map(|(_provider, model, is_active)| r.fmt_model_chain_entry(model, *is_active))
-                .collect::<Vec<_>>()
-                .join(&r.fmt_chain_separator())
-        } else {
-            models
-                .iter()
-                .map(|(_provider, model, is_active)| {
-                    let marker = if *is_active { " [active]" } else { "" };
-                    format!("{model}{marker}")
-                })
-                .collect::<Vec<_>>()
-                .join(" → ")
-        };
-        info(
-            "Model",
-            &[&format!("Current: {current}"), &format!("Chain:   {chain}")],
+        let guard = text_renderer.as_ref().map(|r| lock_renderer(r));
+        let lines = model_summary_lines(
+            &*runtime.api_client_mut(),
+            model_for_pricing,
+            guard.as_deref(),
         );
+        // `guard` is a named MutexGuard — release before info() re-locks the renderer.
+        drop(guard);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        info("Model", &refs);
         return;
     };
     if arg == "--list" {
@@ -6371,6 +6398,7 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                hermetic: None,
             })
         );
     }
@@ -6396,6 +6424,7 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                hermetic: None,
             })
         );
     }
@@ -6434,6 +6463,7 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                hermetic: None,
             })
         );
     }
@@ -6941,6 +6971,7 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                hermetic: None,
             })
         );
     }

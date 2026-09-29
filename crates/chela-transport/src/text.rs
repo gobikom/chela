@@ -205,11 +205,7 @@ impl TextRenderer {
         skill_count: usize,
         mcp_server_count: usize,
     ) {
-        self.model_name = model.to_string();
-        self.auth_type = auth_type.to_string();
-        self.policy_name = policy.to_string();
-        self.skill_count = skill_count;
-        self.mcp_server_count = mcp_server_count;
+        self.set_session_info(model, auth_type, policy, skill_count, mcp_server_count);
         self.write_line("");
         self.write_line(&format!(
             "{}{}  {}{}",
@@ -220,6 +216,22 @@ impl TextRenderer {
         ));
         self.write_line(&self.fmt_color("2", "/skills  /status  /exit"));
         self.write_line("");
+    }
+
+    /// chela#545: the state `/status` reports, settable without printing the banner.
+    pub fn set_session_info(
+        &mut self,
+        model: &str,
+        auth_type: &str,
+        policy: &str,
+        skill_count: usize,
+        mcp_server_count: usize,
+    ) {
+        self.model_name = model.to_string();
+        self.auth_type = auth_type.to_string();
+        self.policy_name = policy.to_string();
+        self.skill_count = skill_count;
+        self.mcp_server_count = mcp_server_count;
     }
 
     /// chela#518: update the displayed model after a runtime `/model` switch,
@@ -620,6 +632,14 @@ impl TextRenderer {
     /// chela#547: routed through [`Self::render_info_block`] — same fields,
     /// unified title/line styling and prompt re-arm as /model and /skills.
     pub fn render_status(&mut self) {
+        let lines = self.status_lines();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.render_info_block("Status", &refs);
+    }
+
+    /// chela#545: the `/status` body, shared by [`Self::render_status`] and `--self-test`.
+    #[must_use]
+    pub fn status_lines(&self) -> Vec<String> {
         let elapsed = format_elapsed(self.session_start.elapsed());
         let cost_str = if self.cumulative_cost > 0.0 {
             format!("${:.2}", self.cumulative_cost)
@@ -635,23 +655,20 @@ impl TextRenderer {
             Some(pct) => (format!("{pct}%"), ctx_threshold_color(pct)),
             None => ("?".to_string(), "2"),
         };
-        self.render_info_block(
-            "Status",
-            &[
-                &format!("  Model      {}", self.fmt_color("36", &self.model_name)),
-                &format!("  Auth       {}", self.auth_type),
-                &format!("  Policy     {}", self.policy_name),
-                &format!("  Session    {} turns · {elapsed}", self.turn),
-                &format!("  Cost       {}", self.fmt_color("36", &cost_str)),
-                &format!(
-                    "  Context    {}{}",
-                    self.fmt_color(ctx_color, &ctx_label),
-                    self.fmt_color("2", " used")
-                ),
-                &format!("  Skills     {} discovered", self.skill_count),
-                &format!("  MCP        {} servers ✓", self.mcp_server_count),
-            ],
-        );
+        vec![
+            format!("  Model      {}", self.fmt_color("36", &self.model_name)),
+            format!("  Auth       {}", self.auth_type),
+            format!("  Policy     {}", self.policy_name),
+            format!("  Session    {} turns · {elapsed}", self.turn),
+            format!("  Cost       {}", self.fmt_color("36", &cost_str)),
+            format!(
+                "  Context    {}{}",
+                self.fmt_color(ctx_color, &ctx_label),
+                self.fmt_color("2", " used")
+            ),
+            format!("  Skills     {} discovered", self.skill_count),
+            format!("  MCP        {} servers ✓", self.mcp_server_count),
+        ]
     }
 
     pub fn render_session_end(&mut self) {

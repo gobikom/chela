@@ -1,0 +1,515 @@
+//! chela#545: `chela --self-test` — post-deploy smoke test.
+//!
+//! Three checks against a freshly started runtime, then exit 0 (all pass) or 1 (any fail,
+//! per-check detail on stderr): `/model` output has `Current:`, `/status` has the `MCP` line,
+//! and an "echo test" task yields a tool call plus its result. The whole run is bounded by
+//! [`TIMEOUT`] and is hermetic — every startup write lands in a scratch dir removed on exit,
+//! no session is persisted, and no MCP server is connected.
+
+use std::io::Write;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use chela_context::ContentBlock;
+use chela_kernel::{ApiClient, ConversationRuntime, SkillPreparer, ToolExecutor};
+
+use super::{build_runtime, lock_renderer, model_summary_lines, CommonOptions, OutputFormat};
+
+/// Hard ceiling for the whole run; the acceptance criterion is < 30 s.
+const TIMEOUT: Duration = Duration::from_secs(25);
+const ECHO_PROMPT: &str =
+    "Self-test: run the shell command `echo test` with the bash tool, then reply with its output.";
+
+type Check = (&'static str, Result<(), String>);
+
+fn has_line(lines: &[String], needle: &str, what: &str) -> Result<(), String> {
+    if lines.iter().any(|l| l.contains(needle)) {
+        Ok(())
+    } else {
+        Err(format!("no `{needle}` line in {what} output: {lines:?}"))
+    }
+}
+
+fn check_echo<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    runtime: &mut ConversationRuntime<C, T>,
+) -> Result<(), String> {
+    let s = runtime
+        .run_turn(ECHO_PROMPT)
+        .map_err(|e| format!("echo task failed: {e}"))?;
+    let blocks = |m: &[chela_context::ConversationMessage]| -> Vec<ContentBlock> {
+        m.iter().flat_map(|m| m.blocks.clone()).collect()
+    };
+    if !blocks(&s.assistant_messages)
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name == "bash"))
+    {
+        return Err("model answered without making a `bash` tool call".to_string());
+    }
+    let clip = |o: &str| o.chars().take(200).collect::<String>();
+    let (mut echoed, mut first_err) = (false, None);
+    for b in blocks(&s.tool_results) {
+        if let ContentBlock::ToolResult {
+            output, is_error, ..
+        } = b
+        {
+            if is_error {
+                first_err
+                    .get_or_insert_with(|| format!("tool result was an error: {}", clip(&output)));
+                continue;
+            }
+            // bash returns JSON: judge its `stdout`, as a whole line (the cwd contains "test").
+            let stdout = serde_json::from_str::<serde_json::Value>(&output)
+                .ok()
+                .and_then(|v| v["stdout"].as_str().map(str::to_owned))
+                .unwrap_or(output);
+            echoed |= stdout.lines().any(|l| l.trim() == "test");
+        }
+    }
+    echoed.then_some(()).ok_or_else(|| {
+        first_err.unwrap_or_else(|| "no tool result with an echoed `test` line".to_string())
+    })
+}
+
+/// Run the three checks. `model`/`status` are the lines the REPL commands would show.
+fn run_checks<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    model: &[String],
+    status: &[String],
+    runtime: &mut ConversationRuntime<C, T>,
+) -> Vec<Check> {
+    vec![
+        ("/model", has_line(model, "Current:", "/model")),
+        ("/status", has_line(status, "MCP", "/status")),
+        ("echo task", check_echo(runtime)),
+    ]
+}
+
+/// Run `work` on a worker thread, giving up after `timeout` (the thread dies with the process).
+fn run_with_timeout<F>(timeout: Duration, work: F) -> Vec<Check>
+where
+    F: FnOnce() -> Vec<Check> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    let failed = |why: String| vec![("self-test", Err(why))];
+    rx.recv_timeout(timeout).unwrap_or_else(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => {
+            failed(format!("timed out after {}s", timeout.as_secs()))
+        }
+        mpsc::RecvTimeoutError::Disconnected => failed("worker panicked (see stderr)".to_string()),
+    })
+}
+
+/// Print one `PASS`/`FAIL` line per check to `out`; the exit code is 1 if any failed.
+fn report(checks: &[Check], out: &mut impl Write) -> u8 {
+    let mut code = u8::from(checks.is_empty());
+    for (name, result) in checks {
+        match result {
+            Ok(()) => {
+                let _ = writeln!(out, "self-test: PASS {name}");
+            }
+            Err(detail) => {
+                code = 1;
+                let _ = writeln!(out, "self-test: FAIL {name}: {detail}");
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "self-test: {}",
+        if code == 0 { "OK" } else { "FAILED" }
+    );
+    code
+}
+
+/// Scratch dir for the run's startup writes; removed on drop. Created fresh under the OS
+/// temp dir with a unique name, so the recursive delete can only ever touch what we made.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path =
+            std::env::temp_dir().join(format!("chela-self-test-{}-{nanos}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Startup + checks against the real provider, all inside `scratch`.
+fn real_checks(scratch: std::path::PathBuf) -> Vec<Check> {
+    // An opt-in event log, and the content store (CHELA_STORE_DIR wins over CHELA_HOME),
+    // would otherwise write outside the scratch dir.
+    std::env::remove_var("CHELA_EVENT_LOG");
+    std::env::set_var("CHELA_STORE_DIR", scratch.join("store"));
+    // Name a missing credential up front: build_runtime's errors go to a log-only emitter.
+    let startup = |reason: String| vec![("startup", Err(reason))];
+    let config = match chela_kernel::ChelaConfig::load() {
+        Ok(c) => c,
+        Err(e) => return startup(format!("config: {e}")),
+    };
+    if let Err(e) = chela_providers::resolve_startup_auth(config.model()) {
+        let (code, msg) = chela_providers::classify_auth_failure(&e);
+        return startup(format!("provider unavailable ({code}): {msg}"));
+    }
+    let bundle = match build_runtime(CommonOptions {
+        model: None,
+        cwd: Some(scratch.to_string_lossy().into_owned()),
+        policy: Some(super::PolicyChoice::AllowAll),
+        auth: None,
+        output_format: OutputFormat::Text,
+        verbose: false,
+        trusted_paths: Vec::new(),
+        fallback_models: Vec::new(),
+        resume: false,
+        continue_session: false,
+        sessions: false,
+        persist: false,
+        profile: None,
+        mcp_allowlist: Some(Vec::new()),
+        recall_server: None,
+        hermetic: Some(scratch),
+    }) {
+        Ok(b) => b,
+        Err(code) => {
+            return startup(format!(
+                "runtime init failed (exit code {}; the cause is only in the event log)",
+                code.code()
+            ))
+        }
+    };
+    let mut runtime = bundle.runtime;
+    let model = model_summary_lines(&*runtime.api_client_mut(), &bundle.model_for_pricing, None);
+    let status = bundle.text_renderer.map_or_else(Vec::new, |renderer| {
+        let mut r = lock_renderer(&renderer);
+        let auth = if bundle.is_agent_model {
+            "subscription"
+        } else {
+            "API"
+        };
+        r.set_session_info(
+            &bundle.model_for_pricing,
+            auth,
+            "allow-all",
+            bundle.skill_summaries.len(),
+            bundle.mcp_server_count,
+        );
+        r.status_lines()
+    });
+    run_checks(&model, &status, &mut runtime)
+}
+
+/// Entry point for `chela --self-test`; returns the process exit code.
+pub fn run() -> u8 {
+    let scratch = match Scratch::new() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("self-test: FAIL startup: cannot create scratch dir: {e}");
+            return 1;
+        }
+    };
+    let dir = scratch.0.clone();
+    let checks = run_with_timeout(TIMEOUT, move || real_checks(dir));
+    report(&checks, &mut std::io::stderr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chela_context::Session;
+    use chela_kernel::{
+        ApiRequest, AssistantEvent, PermissionPolicy, RuntimeError, StaticToolExecutor,
+        StreamOutcome, ToolError,
+    };
+
+    /// Fake provider: replays `script` one response per `stream` call, then errors.
+    struct Fake {
+        script: Vec<Result<Vec<AssistantEvent>, String>>,
+    }
+
+    impl ApiClient for Fake {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            if self.script.is_empty() {
+                return Err(RuntimeError::new("script exhausted"));
+            }
+            self.script
+                .remove(0)
+                .map(|events| StreamOutcome {
+                    events,
+                    provider_finished: true,
+                })
+                .map_err(RuntimeError::new)
+        }
+    }
+
+    fn echo() -> StaticToolExecutor {
+        StaticToolExecutor::new().register("bash", |_| Ok("test\n".to_string()))
+    }
+
+    fn failing() -> StaticToolExecutor {
+        StaticToolExecutor::new().register("bash", |_| Err(ToolError::new("bash exploded")))
+    }
+
+    fn runtime<T: ToolExecutor + SkillPreparer>(
+        script: Vec<Result<Vec<AssistantEvent>, String>>,
+        tools: T,
+    ) -> ConversationRuntime<Fake, T> {
+        ConversationRuntime::new(
+            Session::new(),
+            Fake { script },
+            tools,
+            PermissionPolicy::allow_all(),
+            vec!["test".to_string()],
+        )
+    }
+
+    fn tool_call() -> Result<Vec<AssistantEvent>, String> {
+        Ok(vec![
+            AssistantEvent::ToolUse {
+                id: "t1".into(),
+                name: "bash".into(),
+                input: r#"{"command":"echo test"}"#.into(),
+            },
+            AssistantEvent::MessageStop,
+        ])
+    }
+
+    fn reply(text: &str) -> Result<Vec<AssistantEvent>, String> {
+        Ok(vec![
+            AssistantEvent::TextDelta(text.into()),
+            AssistantEvent::MessageStop,
+        ])
+    }
+
+    fn check_model(l: &[String]) -> Result<(), String> {
+        has_line(l, "Current:", "/model")
+    }
+
+    fn check_status(l: &[String]) -> Result<(), String> {
+        has_line(l, "MCP", "/status")
+    }
+
+    fn lines(s: &[&str]) -> Vec<String> {
+        s.iter().map(|l| (*l).to_string()).collect()
+    }
+
+    // AC1: /model output contains "Current:".
+    #[test]
+    fn model_check_requires_current_line() {
+        assert!(check_model(&lines(&["Current: claude-x"])).is_ok());
+        assert!(check_model(&lines(&["Chain: a → b"]))
+            .unwrap_err()
+            .contains("Current:"));
+    }
+
+    // AC1: the shared helper is what feeds the check — its no-chain shape passes.
+    #[test]
+    fn model_check_accepts_the_repl_helper_output() {
+        let plain = model_summary_lines(&Fake { script: vec![] }, "claude-x", None);
+        assert!(check_model(&plain).is_ok(), "{plain:?}");
+    }
+
+    // AC1: /status shows the MCP line — checked against the real renderer's output.
+    #[test]
+    fn status_check_requires_mcp_line() {
+        let mut r = chela_transport::text::TextRenderer::new();
+        r.set_session_info("m", "API", "allow-all", 0, 0);
+        assert!(check_status(&r.status_lines()).is_ok());
+        assert!(check_status(&lines(&["  Model   m"]))
+            .unwrap_err()
+            .contains("MCP"));
+    }
+
+    // AC1: the echo task passes only with a tool call AND a good result.
+    #[test]
+    fn echo_passes_with_tool_call_and_result() {
+        let mut rt = runtime(vec![tool_call(), reply("test")], echo());
+        assert_eq!(check_echo(&mut rt), Ok(()));
+    }
+
+    #[test]
+    fn echo_fails_without_tool_call() {
+        let mut rt = runtime(vec![reply("I refuse")], echo());
+        assert!(check_echo(&mut rt)
+            .unwrap_err()
+            .contains("without making a `bash` tool call"));
+    }
+
+    #[test]
+    fn echo_fails_on_tool_error() {
+        let mut rt = runtime(vec![tool_call(), reply("oops")], failing());
+        let err = check_echo(&mut rt).unwrap_err();
+        assert!(
+            err.contains("tool result was an error") && err.contains("bash exploded"),
+            "{err}"
+        );
+    }
+
+    // A result that merely mentions `test` (a path, a message) is not an echo.
+    #[test]
+    fn echo_fails_when_result_lacks_a_test_line() {
+        let noisy = StaticToolExecutor::new()
+            .register("bash", |_| Ok("/tmp/chela-self-test-1-2\n".to_string()));
+        let mut rt = runtime(vec![tool_call(), reply("done")], noisy);
+        let err = check_echo(&mut rt).unwrap_err();
+        assert!(err.contains("echoed `test` line"), "{err}");
+    }
+
+    // The tool call must be `bash`, not just any tool.
+    #[test]
+    fn echo_fails_when_the_tool_is_not_bash() {
+        let other = Ok(vec![
+            AssistantEvent::ToolUse {
+                id: "t1".into(),
+                name: "read_file".into(),
+                input: "{}".into(),
+            },
+            AssistantEvent::MessageStop,
+        ]);
+        let tools = StaticToolExecutor::new().register("read_file", |_| Ok("test\n".to_string()));
+        let mut rt = runtime(vec![other, reply("done")], tools);
+        assert!(check_echo(&mut rt)
+            .unwrap_err()
+            .contains("`bash` tool call"));
+    }
+
+    #[test]
+    fn echo_clips_model_controlled_output_in_failure_detail() {
+        let big =
+            StaticToolExecutor::new().register("bash", |_| Err(ToolError::new("x".repeat(5000))));
+        let mut rt = runtime(vec![tool_call(), reply("oops")], big);
+        assert!(check_echo(&mut rt).unwrap_err().len() < 300);
+    }
+
+    // A failed first call followed by a good retry still passes.
+    #[test]
+    fn echo_passes_when_a_retry_succeeds_after_an_error() {
+        let flaky = std::sync::atomic::AtomicBool::new(false);
+        let tools = StaticToolExecutor::new().register("bash", move |_| {
+            if flaky.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Ok("test\n".to_string())
+            } else {
+                Err(ToolError::new("first call fails"))
+            }
+        });
+        let mut rt = runtime(vec![tool_call(), tool_call(), reply("ok")], tools);
+        assert_eq!(check_echo(&mut rt), Ok(()));
+    }
+
+    // No checks at all is a broken run, not a pass.
+    #[test]
+    fn empty_report_is_a_failure() {
+        let mut out = Vec::new();
+        assert_eq!(report(&[], &mut out), 1);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("self-test: FAILED"));
+    }
+
+    // A worker panic is reported as such, not as a timeout.
+    #[test]
+    fn worker_panic_is_not_reported_as_a_timeout() {
+        let checks = run_with_timeout(Duration::from_secs(5), || panic!("boom"));
+        let err = checks[0].1.as_ref().unwrap_err();
+        assert!(
+            err.contains("panicked") && !err.contains("timed out"),
+            "{err}"
+        );
+    }
+
+    // Design note: an unavailable provider is a clear failure, not a hang.
+    #[test]
+    fn echo_fails_clearly_when_provider_errors() {
+        let mut rt = runtime(vec![Err("provider unavailable: 503".into())], echo());
+        let err = check_echo(&mut rt).unwrap_err();
+        assert!(
+            err.contains("echo task failed") && err.contains("503"),
+            "{err}"
+        );
+    }
+
+    // AC2: exit 0 = all pass; exit 1 = any failure, per-check detail on the writer.
+    #[test]
+    fn report_exit_codes_and_details() {
+        let mut out = Vec::new();
+        let ok: Vec<Check> = vec![("a", Ok(())), ("b", Ok(()))];
+        assert_eq!(report(&ok, &mut out), 0);
+        assert!(String::from_utf8(out).unwrap().contains("self-test: OK"));
+
+        let mut out = Vec::new();
+        let bad: Vec<Check> = vec![("a", Ok(())), ("b", Err("boom".into()))];
+        assert_eq!(report(&bad, &mut out), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("PASS a") && text.contains("FAIL b: boom"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn full_run_with_fake_provider_exits_zero() {
+        let mut rt = runtime(vec![tool_call(), reply("test")], echo());
+        let checks = run_checks(
+            &lines(&["Current: m"]),
+            &lines(&["  MCP  0 servers"]),
+            &mut rt,
+        );
+        assert_eq!(report(&checks, &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn full_run_with_broken_provider_exits_one() {
+        let mut rt = runtime(vec![Err("down".into())], echo());
+        let checks = run_checks(
+            &lines(&["Current: m"]),
+            &lines(&["  MCP  0 servers"]),
+            &mut rt,
+        );
+        assert_eq!(report(&checks, &mut Vec::new()), 1);
+    }
+
+    // AC3: a hung check is cut off at the timeout and reported as a failure.
+    #[test]
+    fn hung_check_times_out_as_failure() {
+        let start = std::time::Instant::now();
+        let checks = run_with_timeout(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(30));
+            Vec::new()
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(report(&checks, &mut Vec::new()), 1);
+        assert!(checks[0].1.as_ref().unwrap_err().contains("timed out"));
+    }
+
+    #[test]
+    fn fast_check_returns_its_results() {
+        let checks = run_with_timeout(Duration::from_secs(5), || vec![("x", Ok(()))]);
+        assert_eq!(report(&checks, &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn timeout_is_under_the_thirty_second_budget() {
+        assert!(TIMEOUT < Duration::from_secs(30));
+    }
+
+    // AC4: the scratch dir is gone after the run.
+    #[test]
+    fn scratch_dir_is_removed_on_drop() {
+        let scratch = Scratch::new().unwrap();
+        let path = scratch.0.clone();
+        std::fs::write(path.join("f"), "x").unwrap();
+        assert!(path.exists());
+        drop(scratch);
+        assert!(!path.exists());
+    }
+}
