@@ -762,7 +762,7 @@ chela-rpc = 1012
 # 7481 -> 7553 (chela#610 review r4): reader-drain + worker-owned-pipeline
 # regression tests, deterministic ac24 rewrite, cumulative ac23 accounting.
 # regression tests, deterministic ac24 rewrite, cumulative ac23 accounting.
-chela-tools = 7553
+chela-tools = 7555
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
