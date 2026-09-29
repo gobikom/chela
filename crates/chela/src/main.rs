@@ -27,7 +27,7 @@ use chela_kernel::{
 };
 use chela_policy::{
     AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
-    PolicyContext, PolicyEngine,
+    PolicyContext, PolicyEngine, SelfTestPolicy,
 };
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
@@ -1968,7 +1968,16 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         } else {
             Box::new(chain)
         };
-    let policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(with_overrides));
+    let mut policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(with_overrides));
+    // chela#625: --self-test (hermetic) allows only its `echo test` probe. The gate sits
+    // outside the override layer, so no policy override can lift its denial.
+    if options.hermetic.is_some() {
+        policy_engine = Box::new(
+            PolicyChain::new()
+                .push(SelfTestPolicy)
+                .push_boxed(policy_engine),
+        );
+    }
 
     let hooks_section: HooksSection = if config.hooks().is_null() {
         HooksSection::default()
@@ -2181,7 +2190,8 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     // with an empty filesystem registry — built-in plan/implement/review are
     // the fallback tier. agent/ models still route skills through the
     // Claude Code subprocess, unchanged.
-    let skill_spec = if is_agent_model {
+    // chela#625: --self-test (hermetic) offers the probe tool only — no skill tool.
+    let skill_spec = if is_agent_model || options.hermetic.is_some() {
         None
     } else {
         chela_tools::skill_tool_spec(
@@ -2218,6 +2228,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         .collect();
     if skill_spec.is_some() {
         allowed.insert("skill".to_string());
+    }
+    if options.hermetic.is_some() {
+        allowed.retain(|name| name == "bash"); // chela#625: offer the probe tool only
     }
 
     for tool_name in config.tool_tiers().keys() {
@@ -2325,7 +2338,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             .unwrap_or_default(),
     );
     if let Some(message) = chela_policy::allow_all_waiver_message(
-        policy_choice == PolicyChoice::AllowAll,
+        policy_choice == PolicyChoice::AllowAll && options.hermetic.is_none(),
         policy_was_explicit,
         &policy_context,
     ) {

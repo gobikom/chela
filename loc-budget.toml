@@ -408,7 +408,14 @@ chela-rpc = 1540
 # Approved: นุด 2026-09-29 — PR #622 comment
 # https://github.com/gobikom/chela/pull/622#issuecomment-5888867443, decided in
 # Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
-chela = 5510
+# 5510 -> 5550 (chela#625 + chela#626 OPEN-4, PR #628): --self-test wraps the policy
+# engine in an outermost SelfTestPolicy gate (outside overrides), offers only bash (no
+# skill tool), skips the allow-all waiver (+13 main.rs); refuses agent/ models, caps
+# iterations, names refused calls, streams checks so a timeout keeps earlier results
+# (+28 self_test.rs). Measured 5550. Approved: นุด 2026-09-29 — PR #628 comment
+# https://github.com/gobikom/chela/pull/628#issuecomment-5893094491, confirmed in
+# Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
+chela = 5550
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -553,8 +560,12 @@ chela = 5510
 # a 41150 base, 41397 at first measure). Measured 41398; the +200 budget is rounded to tens. Approved: นุด 2026-09-29 — PR #622 comment
 # https://github.com/gobikom/chela/pull/622#issuecomment-5888867443, decided in
 # Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
+# 41400 -> 41480 (chela#625 + chela#626 OPEN-4, PR #628): chela +41, chela-policy +32
+# (SelfTestPolicy). Measured 41473. Approved: นุด 2026-09-29 — PR #628 comment
+# https://github.com/gobikom/chela/pull/628#issuecomment-5893094491, confirmed in
+# Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
 [total]
-max = 41400
+max = 41480
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -689,7 +700,9 @@ chela-kernel = 8509
 # compound command splitting, metadata/source allows, evasion catching.
 # 1319 -> 1384 (chela#517): A5 secret-pattern suite — od/.env falsification,
 # marker paths, compound subcommands, metadata allows, benign allows.
-chela-policy = 1512 # chela#286 Steps 5+6: TierPolicy + OverridePolicy tests (+228)
+# 1384 -> 1512 (chela#286 Steps 5+6): TierPolicy + OverridePolicy tests.
+# 1512 -> 1585 (chela#625): SelfTestPolicy allow/deny matrix + escaping/clipping tests.
+chela-policy = 1585
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -855,4 +868,6 @@ chela-transport = 2229
 # 2398 -> 2442 (chela#578 PR-A): 3 select_mcp_servers tests + test_mcp_entry helper.
 # 2452 -> 2639 (chela#545 PR #622): self_test.rs #[cfg(test)] module (183 non-blank)
 # + REPL helper tests in main.rs.
-chela = 2715
+# 2715 -> 2775 (chela#625 + chela#626): timeout/panic/empty-run streaming tests,
+# refused-call naming test, full_run helper.
+chela = 2775

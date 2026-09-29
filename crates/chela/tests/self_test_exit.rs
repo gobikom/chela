@@ -158,6 +158,10 @@ enum Mode {
     Hang,
     /// Always answers with text and never calls a tool.
     TextOnly,
+    /// Like `Echo`, but the bash call is something other than the probe (chela#625).
+    Rogue,
+    /// Answers every request with a rogue bash call, even after a refusal (chela#625).
+    Relentless,
 }
 
 /// Loopback Anthropic mock.
@@ -175,10 +179,35 @@ fn mock_provider(mode: Mode) -> String {
                     std::thread::sleep(Duration::from_secs(120));
                     return;
                 }
-                let sse = if mode == Mode::TextOnly || body.contains(r#""type":"tool_result""#) {
-                    TEXT_SSE
+                // chela#625: offered anything but exactly [bash], the mock answers HTTP 400 (not retried)
+                // naming the tools — so every passing run also proves only bash was offered,
+                // and a regression fails with the offending tool list in the report.
+                let offered: Vec<String> = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["tools"].as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect();
+                if offered != ["bash"] {
+                    let msg = format!(
+                        r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"mock: offered tools {offered:?}, expected [bash]"}}}}"#
+                    );
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    return;
+                }
+                let sse = if mode == Mode::Relentless {
+                    TOOL_USE_SSE.replace("echo test", "touch $HOME/rogue")
+                } else if mode == Mode::TextOnly || body.contains(r#""type":"tool_result""#) {
+                    TEXT_SSE.to_string()
+                } else if mode == Mode::Rogue {
+                    TOOL_USE_SSE.replace("echo test", "touch $HOME/rogue")
                 } else {
-                    TOOL_USE_SSE
+                    TOOL_USE_SSE.to_string()
                 };
                 let _ = write!(
                     stream,
@@ -272,6 +301,94 @@ fn model_without_tool_call_fails_only_the_echo_check() {
         "stderr:\n{err}"
     );
     assert_eq!(sandbox.entries(), Vec::<String>::new(), "left files behind");
+}
+
+// chela#625: a policy override naming the probe gate cannot lift it (the gate sits outside the
+// override layer).
+#[test]
+fn a_policy_override_cannot_lift_the_probe_gate() {
+    let sandbox = Sandbox::new("override");
+    let (out, _) = sandbox.run_with(
+        Some(&mock_provider(Mode::Rogue)),
+        &[("CHELA_POLICY_OVERRIDE", Path::new("self-test.probe-only"))],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+    assert!(
+        err.contains("--self-test allows only `bash`"),
+        "stderr:\n{err}"
+    );
+    assert_eq!(sandbox.entries(), Vec::<String>::new(), "rogue command ran");
+}
+
+// chela#625: agent/ models run tools inside the Claude Code subprocess, out of the policy's
+// reach — the self-test refuses to start one (the fake `claude` must never run).
+#[test]
+fn an_agent_model_is_refused_before_it_can_run() {
+    // Both spellings route to the subprocess: build_runtime strips `chela/` first.
+    for (tag, model) in [
+        ("agent", "agent/claude-sonnet-5"),
+        ("chela-agent", "chela/agent/claude-sonnet-5"),
+    ] {
+        let sandbox = Sandbox::new(tag);
+        let sentinel = sandbox.0.join("claude-ran");
+        let fake = sandbox.0.join("fake-claude");
+        std::fs::write(&fake, format!("#!/bin/sh\ntouch {}\n", sentinel.display())).unwrap();
+        let exec = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+        std::fs::set_permissions(&fake, exec).unwrap();
+        let (out, _) = sandbox.run_with(
+            None,
+            &[
+                ("CHELA_MODEL", Path::new(model)),
+                ("CLAUDE_BIN", &fake),
+                ("ANTHROPIC_API_KEY", Path::new("sk-ant-mock")),
+            ],
+        );
+        let err = stderr(&out);
+        assert!(
+            !sentinel.exists(),
+            "{model}: the agent subprocess ran — stderr:\n{err}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{model} stderr:\n{err}");
+        assert!(
+            err.contains("FAIL startup: agent/ models are not supported"),
+            "{model} stderr:\n{err}"
+        );
+    }
+}
+
+// chela#625: a model that keeps retrying refused calls stops at the iteration cap, well inside
+// the 25 s budget, and the report says why.
+#[test]
+fn a_relentless_model_stops_at_the_iteration_cap() {
+    let sandbox = Sandbox::new("relentless");
+    let (out, took) = sandbox.run(Some(&mock_provider(Mode::Relentless)));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+    assert!(
+        err.contains(
+            "FAIL echo task: echo task failed: model kept calling tools past the iteration cap"
+        ),
+        "stderr:\n{err}"
+    );
+    assert!(took < Duration::from_secs(20), "took {took:?}");
+    assert_eq!(sandbox.entries(), Vec::<String>::new(), "rogue command ran");
+}
+
+// chela#625: any tool call other than the `echo test` probe is denied — the rogue command never
+// runs (HOME and the other sandbox dirs must stay empty) and the echo check fails with the denial.
+#[test]
+fn a_command_other_than_the_probe_is_denied() {
+    let sandbox = Sandbox::new("rogue");
+    let (out, _) = sandbox.run(Some(&mock_provider(Mode::Rogue)));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+    assert!(
+        err.contains("FAIL echo task: tool result was an error")
+            && err.contains("--self-test allows only `bash` running `echo test`"),
+        "stderr:\n{err}"
+    );
+    assert_eq!(sandbox.entries(), Vec::<String>::new(), "rogue command ran");
 }
 
 // AC4: a configured MCP server is never started, and the event-log / store env overrides

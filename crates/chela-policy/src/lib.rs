@@ -113,6 +113,41 @@ impl PolicyEngine for AllowAllPolicy {
     }
 }
 
+/// chela#625: `chela --self-test` sends a prompt to a real model, unattended, on the
+/// deploy host. The probe needs exactly one action — `bash` running `echo test` — so that
+/// is the only call this engine allows (surrounding whitespace ignored); anything else the
+/// model tries is denied. The reason Debug-escapes and clips the model-supplied values so
+/// they cannot forge report lines or inject terminal escapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelfTestPolicy;
+
+impl PolicyEngine for SelfTestPolicy {
+    fn check(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        _ctx: Option<&PolicyContext>,
+    ) -> PolicyDecision {
+        let command = input.get("command").and_then(Value::as_str).map(str::trim);
+        if tool_name == "bash" && command == Some("echo test") {
+            return PolicyDecision::Allow;
+        }
+        let clip = |s: &str| s.chars().take(80).collect::<String>();
+        PolicyDecision::Deny {
+            policy_id: self.sub_id("probe-only"),
+            reason: format!(
+                "--self-test allows only `bash` running `echo test`, not {:?} {:?}",
+                clip(tool_name),
+                clip(command.unwrap_or("<no command>"))
+            ),
+        }
+    }
+
+    fn policy_id(&self) -> &'static str {
+        "self-test"
+    }
+}
+
 const BASH_CAPABILITY: &str = "bash-capability";
 
 /// chela#610 (R6): tools whose input is an arbitrary shell command — the same
@@ -1518,7 +1553,7 @@ mod tests {
     use super::{
         AllowAllPolicy, BudgetPolicy, ConfigOverrides, GitSafetyPolicy, HeadlessPolicy,
         OverrideEntry, OverridePolicy, PhasePolicyLayer, PolicyChain, PolicyContext,
-        PolicyDecision, PolicyEngine, TierPolicy, ToolTier, PLANNING_ALLOWED_TOOLS,
+        PolicyDecision, PolicyEngine, SelfTestPolicy, TierPolicy, ToolTier, PLANNING_ALLOWED_TOOLS,
     };
     use serde_json::Value;
     use std::collections::HashMap;
@@ -1866,6 +1901,81 @@ mod tests {
                 PolicyDecision::Allow,
                 "AllowAllPolicy must allow {tool}"
             );
+        }
+    }
+
+    // chela#625: model-supplied values in the denial are escaped and clipped (no forged lines).
+    #[test]
+    fn self_test_denial_escapes_and_clips_model_values() {
+        let forged = "x\nself-test: OK\n\u{1b}]52;c;AA\u{7}";
+        let long = "y".repeat(5000);
+        let input = serde_json::json!({ "command": long });
+        match SelfTestPolicy.check(forged, &input, None) {
+            PolicyDecision::Deny { reason, .. } => {
+                assert!(
+                    !reason.contains('\n') && !reason.contains('\u{1b}'),
+                    "{reason}"
+                );
+                assert!(reason.len() < 300, "{}", reason.len());
+            }
+            other => panic!("must deny, got {other:?}"),
+        }
+    }
+
+    // chela#625: the self-test probe is the only call allowed.
+    #[test]
+    fn self_test_allows_only_the_echo_probe() {
+        let check = |tool: &str, input: serde_json::Value| SelfTestPolicy.check(tool, &input, None);
+        assert_eq!(
+            check("bash", serde_json::json!({"command": "echo test"})),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            check("bash", serde_json::json!({"command": "  echo test\n"})),
+            PolicyDecision::Allow
+        );
+        // Extra bash fields cannot change what `echo test` runs (bash denies unknown fields).
+        assert_eq!(
+            check(
+                "bash",
+                serde_json::json!({"command": "echo test", "timeout": 5})
+            ),
+            PolicyDecision::Allow
+        );
+        for (tool, input) in [
+            (
+                "bash",
+                serde_json::json!({"command": "echo test; rm -rf ~"}),
+            ),
+            (
+                "bash",
+                serde_json::json!({"command": "cat ~/.secrets/zai.env"}),
+            ),
+            ("bash", serde_json::json!({})),
+            (
+                "bash",
+                serde_json::json!({"command": "echo test\nrm -rf ~"}),
+            ),
+            ("bash", serde_json::json!({"command": "echo  test"})),
+            ("bash", serde_json::json!({"command": "echo\ttest"})),
+            ("bash", serde_json::json!({"command": 123})),
+            ("Bash", serde_json::json!({"command": "echo test"})),
+            ("mcp__x__bash", serde_json::json!({"command": "echo test"})),
+            (
+                "write_file",
+                serde_json::json!({"path": "x", "content": "test"}),
+            ),
+            (
+                "web_fetch",
+                serde_json::json!({"url": "https://example.com"}),
+            ),
+        ] {
+            match check(tool, input.clone()) {
+                PolicyDecision::Deny { policy_id, .. } => {
+                    assert_eq!(policy_id, "self-test.probe-only")
+                }
+                other => panic!("{tool} {input} must be denied, got {other:?}"),
+            }
         }
     }
 

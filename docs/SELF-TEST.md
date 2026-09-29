@@ -30,7 +30,13 @@ environment (`CHELA_MODEL`, `ANTHROPIC_API_KEY`, …).
 ## Time limit
 
 The whole run is cut off after 25 s (`TIMEOUT` in `crates/chela/src/self_test.rs`) and reported
-as `FAIL self-test: timed out after 25s`.
+as `FAIL self-test: timed out after 25s`. Results are collected as each check finishes, so
+the report still lists every check that completed before the limit (chela#626). Nothing is
+printed until the run ends or times out. The model gets at most 4 loop iterations, so a
+model that keeps retrying refused calls ends the echo check instead of the whole budget.
+
+Observation, not a contract: on the ops host (glm-5.3 through the headroom proxy,
+2026-09-29) six runs took 4.4–13.5 s. A deploy gate should still retry once on failure.
 
 ## Side effects
 
@@ -48,10 +54,19 @@ No session, MCP or content-store state outlives the process, with the exceptions
 
 Exceptions and limits:
 
-- The echo task runs the **real `bash` tool under an allow-all policy**. The prompt is fixed, but
-  bash is not sandboxed: a misbehaving model could run any command with your privileges. The
-  scratch directory is only its working directory. Tool output quoted in failure details is
-  clipped to 200 characters.
+- The echo task runs the **real `bash` tool**, but only for the probe (chela#625):
+  - the model is offered `bash` and nothing else (no skill tool, no MCP tools);
+  - `SelfTestPolicy` denies every call except `bash` running `echo test` (surrounding
+    whitespace ignored). It is the outermost policy layer, so no policy override
+    (`CHELA_POLICY_OVERRIDE`, signed config overrides) can lift its denial;
+  - a refused call fails the echo check, and the failure names the refusal;
+  - `agent/` models (also written `chela/agent/…`) are refused at startup
+    (`FAIL startup: agent/ models are not supported`): they run tools inside the Claude Code
+    subprocess, where the policy cannot gate them;
+  - operator PreToolUse/PostToolUse hooks from user-scope config stay active around the
+    allowed `echo test` call (the model cannot choose what they run).
+  Model-supplied text in failure details is clipped (200 characters; 80 in a denial reason,
+  which is also escaped so it cannot forge report lines).
 - Startup can still refresh an OAuth/Codex token under `CHELA_HOME`, and user-scope hooks and
   config run.
 - If the run times out, the abandoned worker (and any `bash` child) is not killed before the

@@ -33,18 +33,18 @@ fn has_line(lines: &[String], needle: &str, what: &str) -> Result<(), String> {
 fn check_echo<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     runtime: &mut ConversationRuntime<C, T>,
 ) -> Result<(), String> {
-    let s = runtime
-        .run_turn(ECHO_PROMPT)
-        .map_err(|e| format!("echo task failed: {e}"))?;
+    let s = runtime.run_turn(ECHO_PROMPT).map_err(|e| match e.kind() {
+        "max-iterations" => "echo task failed: model kept calling tools past the iteration cap \
+                             (refused or repeated calls?)"
+            .to_string(),
+        _ => format!("echo task failed: {e}"),
+    })?;
     let blocks = |m: &[chela_context::ConversationMessage]| -> Vec<ContentBlock> {
         m.iter().flat_map(|m| m.blocks.clone()).collect()
     };
-    if !blocks(&s.assistant_messages)
+    let called_bash = blocks(&s.assistant_messages)
         .iter()
-        .any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name == "bash"))
-    {
-        return Err("model answered without making a `bash` tool call".to_string());
-    }
+        .any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name == "bash"));
     let clip = |o: &str| o.chars().take(200).collect::<String>();
     let (mut echoed, mut first_err) = (false, None);
     for b in blocks(&s.tool_results) {
@@ -65,40 +65,61 @@ fn check_echo<C: ApiClient, T: ToolExecutor + SkillPreparer>(
             echoed |= stdout.lines().any(|l| l.trim() == "test");
         }
     }
-    echoed.then_some(()).ok_or_else(|| {
-        first_err.unwrap_or_else(|| "no tool result with an echoed `test` line".to_string())
+    // A refused call (e.g. a non-bash tool) is named even when no bash call was made.
+    (echoed && called_bash).then_some(()).ok_or_else(|| {
+        first_err.unwrap_or_else(|| match called_bash {
+            true => "no tool result with an echoed `test` line".to_string(),
+            false => "model answered without making a `bash` tool call".to_string(),
+        })
     })
 }
 
-/// Run the three checks. `model`/`status` are the lines the REPL commands would show.
+/// Run the three checks, handing each result to `emit` as soon as it is known.
+/// `model`/`status` are the lines the REPL commands would show.
 fn run_checks<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     model: &[String],
     status: &[String],
     runtime: &mut ConversationRuntime<C, T>,
-) -> Vec<Check> {
-    vec![
-        ("/model", has_line(model, "Current:", "/model")),
-        ("/status", has_line(status, "MCP", "/status")),
-        ("echo task", check_echo(runtime)),
-    ]
+    emit: &mut dyn FnMut(Check),
+) {
+    emit(("/model", has_line(model, "Current:", "/model")));
+    emit(("/status", has_line(status, "MCP", "/status")));
+    emit(("echo task", check_echo(runtime)));
 }
 
 /// Run `work` on a worker thread, giving up after `timeout` (the thread dies with the process).
+/// Checks arrive one at a time, so a timeout keeps every result that finished before it
+/// (chela#626). `None` marks a normal finish; a closed channel without it is a panic.
 fn run_with_timeout<F>(timeout: Duration, work: F) -> Vec<Check>
 where
-    F: FnOnce() -> Vec<Check> + Send + 'static,
+    F: FnOnce(&mut dyn FnMut(Check)) + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(work());
+        work(&mut |check| {
+            let _ = tx.send(Some(check));
+        });
+        let _ = tx.send(None);
     });
-    let failed = |why: String| vec![("self-test", Err(why))];
-    rx.recv_timeout(timeout).unwrap_or_else(|e| match e {
-        mpsc::RecvTimeoutError::Timeout => {
-            failed(format!("timed out after {}s", timeout.as_secs()))
-        }
-        mpsc::RecvTimeoutError::Disconnected => failed("worker panicked (see stderr)".to_string()),
-    })
+    let deadline = std::time::Instant::now() + timeout;
+    let mut checks = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let why = match rx.recv_timeout(left) {
+            Ok(Some(check)) => {
+                checks.push(check);
+                continue;
+            }
+            Ok(None) if checks.is_empty() => "worker finished without running a check".to_string(),
+            Ok(None) => return checks,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                format!("timed out after {}s", timeout.as_secs())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => "worker panicked (see stderr)".to_string(),
+        };
+        checks.push(("self-test", Err(why)));
+        return checks;
+    }
 }
 
 /// Print one `PASS`/`FAIL` line per check to `out`; the exit code is 1 if any failed.
@@ -147,13 +168,15 @@ impl Drop for Scratch {
 }
 
 /// Startup + checks against the real provider, all inside `scratch`.
-fn real_checks(scratch: std::path::PathBuf) -> Vec<Check> {
+fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
     // An opt-in event log, and the content store (CHELA_STORE_DIR wins over CHELA_HOME),
     // would otherwise write outside the scratch dir.
     std::env::remove_var("CHELA_EVENT_LOG");
     std::env::set_var("CHELA_STORE_DIR", scratch.join("store"));
+    // A model that keeps retrying refused calls ends the turn, not the 25 s budget.
+    std::env::set_var("CHELA_MAX_ITERATIONS", "4");
     // Name a missing credential up front: build_runtime's errors go to a log-only emitter.
-    let startup = |reason: String| vec![("startup", Err(reason))];
+    let mut startup = |reason: String| emit(("startup", Err(reason)));
     let config = match chela_kernel::ChelaConfig::load() {
         Ok(c) => c,
         Err(e) => return startup(format!("config: {e}")),
@@ -165,7 +188,7 @@ fn real_checks(scratch: std::path::PathBuf) -> Vec<Check> {
     let bundle = match build_runtime(CommonOptions {
         model: None,
         cwd: Some(scratch.to_string_lossy().into_owned()),
-        policy: Some(super::PolicyChoice::AllowAll),
+        policy: Some(super::PolicyChoice::AllowAll), // inner engine; SelfTestPolicy gates outside it
         auth: None,
         output_format: OutputFormat::Text,
         verbose: false,
@@ -188,6 +211,11 @@ fn real_checks(scratch: std::path::PathBuf) -> Vec<Check> {
             ))
         }
     };
+    // chela#625: agent/ models (also chela/agent/…) run tools in the Claude Code subprocess,
+    // out of SelfTestPolicy's reach. Decided on resolved routing, before any turn starts it.
+    if bundle.is_agent_model {
+        return startup("agent/ models are not supported — set CHELA_MODEL to an API model".into());
+    }
     let mut runtime = bundle.runtime;
     let model = model_summary_lines(&*runtime.api_client_mut(), &bundle.model_for_pricing, None);
     let status = bundle.text_renderer.map_or_else(Vec::new, |renderer| {
@@ -200,13 +228,13 @@ fn real_checks(scratch: std::path::PathBuf) -> Vec<Check> {
         r.set_session_info(
             &bundle.model_for_pricing,
             auth,
-            "allow-all",
+            "self-test",
             bundle.skill_summaries.len(),
             bundle.mcp_server_count,
         );
         r.status_lines()
     });
-    run_checks(&model, &status, &mut runtime)
+    run_checks(&model, &status, &mut runtime, emit);
 }
 
 /// Entry point for `chela --self-test`; returns the process exit code.
@@ -219,7 +247,7 @@ pub fn run() -> u8 {
         }
     };
     let dir = scratch.0.clone();
-    let checks = run_with_timeout(TIMEOUT, move || real_checks(dir));
+    let checks = run_with_timeout(TIMEOUT, move |emit| real_checks(dir, emit));
     report(&checks, &mut std::io::stderr())
 }
 
@@ -323,7 +351,7 @@ mod tests {
     #[test]
     fn status_check_requires_mcp_line() {
         let mut r = chela_transport::text::TextRenderer::new();
-        r.set_session_info("m", "API", "allow-all", 0, 0);
+        r.set_session_info("m", "API", "self-test", 0, 0);
         assert!(check_status(&r.status_lines()).is_ok());
         assert!(check_status(&lines(&["  Model   m"]))
             .unwrap_err()
@@ -419,7 +447,7 @@ mod tests {
     // A worker panic is reported as such, not as a timeout.
     #[test]
     fn worker_panic_is_not_reported_as_a_timeout() {
-        let checks = run_with_timeout(Duration::from_secs(5), || panic!("boom"));
+        let checks = run_with_timeout(Duration::from_secs(5), |_| panic!("boom"));
         let err = checks[0].1.as_ref().unwrap_err();
         assert!(
             err.contains("panicked") && !err.contains("timed out"),
@@ -456,44 +484,109 @@ mod tests {
         );
     }
 
+    fn full_run(rt: &mut ConversationRuntime<Fake, StaticToolExecutor>) -> Vec<Check> {
+        let mut checks = Vec::new();
+        let (model, status) = (lines(&["Current: m"]), lines(&["  MCP  0 servers"]));
+        run_checks(&model, &status, rt, &mut |c| checks.push(c));
+        checks
+    }
+
     #[test]
     fn full_run_with_fake_provider_exits_zero() {
         let mut rt = runtime(vec![tool_call(), reply("test")], echo());
-        let checks = run_checks(
-            &lines(&["Current: m"]),
-            &lines(&["  MCP  0 servers"]),
-            &mut rt,
-        );
-        assert_eq!(report(&checks, &mut Vec::new()), 0);
+        assert_eq!(report(&full_run(&mut rt), &mut Vec::new()), 0);
     }
 
     #[test]
     fn full_run_with_broken_provider_exits_one() {
         let mut rt = runtime(vec![Err("down".into())], echo());
-        let checks = run_checks(
-            &lines(&["Current: m"]),
-            &lines(&["  MCP  0 servers"]),
-            &mut rt,
-        );
-        assert_eq!(report(&checks, &mut Vec::new()), 1);
+        assert_eq!(report(&full_run(&mut rt), &mut Vec::new()), 1);
     }
 
     // AC3: a hung check is cut off at the timeout and reported as a failure.
     #[test]
     fn hung_check_times_out_as_failure() {
         let start = std::time::Instant::now();
-        let checks = run_with_timeout(Duration::from_millis(100), || {
+        let checks = run_with_timeout(Duration::from_millis(100), |_| {
             std::thread::sleep(Duration::from_secs(30));
-            Vec::new()
         });
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(report(&checks, &mut Vec::new()), 1);
         assert!(checks[0].1.as_ref().unwrap_err().contains("timed out"));
     }
 
+    // chela#626: a panic after some checks keeps them, then says it panicked.
+    #[test]
+    fn panic_after_checks_keeps_them() {
+        let checks = run_with_timeout(Duration::from_secs(5), |emit| {
+            emit(("/model", Ok(())));
+            emit(("/status", Ok(())));
+            panic!("boom");
+        });
+        assert_eq!(checks.len(), 3, "{checks:?}");
+        assert!(checks[0].1.is_ok() && checks[1].1.is_ok());
+        assert!(checks[2].1.as_ref().unwrap_err().contains("panicked"));
+    }
+
+    // A worker that finishes without running any check is a named failure, not a bare FAILED.
+    #[test]
+    fn a_run_with_no_checks_names_the_cause() {
+        let checks = run_with_timeout(Duration::from_secs(5), |_| {});
+        let mut out = Vec::new();
+        assert_eq!(report(&checks, &mut out), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("FAIL self-test: worker finished without running a check"),
+            "{text}"
+        );
+    }
+
+    // chela#625: a refused non-bash call is named, not reported as "no bash call".
+    #[test]
+    fn a_refused_call_is_named_in_the_echo_failure() {
+        let other = Ok(vec![
+            AssistantEvent::ToolUse {
+                id: "t1".into(),
+                name: "write_file".into(),
+                input: "{}".into(),
+            },
+            AssistantEvent::MessageStop,
+        ]);
+        let tools = StaticToolExecutor::new().register("write_file", |_| {
+            Err(ToolError::new("--self-test allows only"))
+        });
+        let mut rt = runtime(vec![other, reply("done")], tools);
+        let err = check_echo(&mut rt).unwrap_err();
+        assert!(
+            err.contains("tool result was an error") && err.contains("--self-test allows only"),
+            "{err}"
+        );
+    }
+
+    // chela#626: a timeout keeps the results that finished before it.
+    #[test]
+    fn timeout_keeps_earlier_results() {
+        let (release, parked) = mpsc::channel::<()>();
+        let checks = run_with_timeout(Duration::from_secs(1), move |emit| {
+            emit(("/model", Ok(())));
+            emit(("/status", Err("no MCP line".into())));
+            let _ = parked.recv(); // parked until the test drops `release`
+        });
+        drop(release);
+        let mut out = Vec::new();
+        assert_eq!(report(&checks, &mut out), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("PASS /model")
+                && text.contains("FAIL /status: no MCP line")
+                && text.contains("FAIL self-test: timed out"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn fast_check_returns_its_results() {
-        let checks = run_with_timeout(Duration::from_secs(5), || vec![("x", Ok(()))]);
+        let checks = run_with_timeout(Duration::from_secs(5), |emit| emit(("x", Ok(()))));
         assert_eq!(report(&checks, &mut Vec::new()), 0);
     }
 
