@@ -67,6 +67,11 @@ Exceptions and limits:
     allowed `echo test` call (the model cannot choose what they run).
   Model-supplied text in failure details is clipped (200 characters; 80 in a denial reason,
   which is also escaped so it cannot forge report lines).
+- Instruction files are still discovered from **every parent directory** of the scratch
+  directory (`CLAUDE.md`, `AGENTS.md`, …; tracked in chela#629). With the default `TMPDIR=/tmp`,
+  anyone who can write `/tmp` can add text to the self-test's system prompt. The model still
+  cannot run anything but `echo test`, but such text can skew the result. Run it with `TMPDIR`
+  set to a private directory (the ops deploy script does).
 - Startup can still refresh an OAuth/Codex token under `CHELA_HOME`, and user-scope hooks and
   config run.
 - If the run times out, the abandoned worker (and any `bash` child) is not killed before the
@@ -75,7 +80,24 @@ Exceptions and limits:
 - A startup failure that is not a config/credential problem is reported as
   `FAIL startup: runtime init failed (exit code N; …)` without the underlying cause.
 
-## Not covered here
+## Deploy gate (ops host)
 
-Part 2 of #545 — wiring this into safe-merge and the `~/ops/bin` rollback — lives on the ops
-host, not in this repository.
+Part 2 of #545 lives in gobikom/ops, not in this repository: `bin/chela-deploy`, started by
+`safe-merge` after every merged gobikom/chela PR (gobikom/ops#112). In short:
+
+1. fetch `main` into its own cache repo, check that it contains the merged commit, and
+   `cargo build --release --locked` it in a clean worktree;
+2. run `--self-test` against the agent fleet's provider wiring (glm-5.3 through the headroom
+   proxy), retrying once;
+3. on PASS: back up the current `~/ops/bin/chela`, swap the new one in atomically, check its
+   `--version`, and roll back if it is broken. On FAIL the running binary is left untouched.
+
+Every outcome is logged (`~/ops/logs/chela-deploy.log`, syslog tag `chela-deploy`), recorded in
+`~/ops/state/chela-deploy.status`, and failures are sent to Telegram. Agents already running
+keep the old binary until they respawn.
+
+A provider outage fails the self-test the same way a broken binary does. On 2026-09-29 the
+first live run refused to install because the GLM 5-hour quota was exhausted (HTTP 429, code
+1308). That was the correct outcome, but the alert does not yet say the cause was the provider.
+To deploy while the fleet's provider is down, run the same steps by hand with another model:
+`CHELA_MODEL=… chela --self-test` on the built binary, then install it with a backup.
