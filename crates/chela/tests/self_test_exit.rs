@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOOL_USE_SSE: &str = concat!(
@@ -166,15 +167,24 @@ enum Mode {
 
 /// Loopback Anthropic mock.
 fn mock_provider(mode: Mode) -> String {
+    mock_provider_capturing(mode).0
+}
+
+/// Like [`mock_provider`], and also returns every request body the mock received.
+fn mock_provider_capturing(mode: Mode) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&seen);
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
+            let captured = Arc::clone(&captured);
             std::thread::spawn(move || {
                 let Some(body) = read_request(&mut stream) else {
                     return;
                 };
+                captured.lock().unwrap().push(body.clone());
                 if mode == Mode::Hang {
                     std::thread::sleep(Duration::from_secs(120));
                     return;
@@ -216,7 +226,7 @@ fn mock_provider(mode: Mode) -> String {
             });
         }
     });
-    url
+    (url, seen)
 }
 
 fn stderr(out: &Output) -> String {
@@ -412,4 +422,136 @@ fn configured_mcp_server_is_never_started_and_env_overrides_are_neutralised() {
     assert!(!marker.exists(), "the MCP server was started");
     assert!(!outside_store.exists(), "CHELA_STORE_DIR was honoured");
     assert_eq!(sandbox.entries(), vec!["config.json".to_string()]);
+}
+
+// chela#629: instruction files planted in the parents of the scratch dir (world-writable
+// TMPDIR) never reach the request's system prompt; user-scope ~/.claude/CLAUDE.md still does
+// (it also proves the capture sees the prompt at all).
+#[test]
+fn instruction_files_in_scratch_parents_never_reach_the_system_prompt() {
+    let sandbox = Sandbox::new("parents");
+    // The scratch dir is `<TMPDIR>/chela-self-test-*`: its parent is TMPDIR, then the sandbox root.
+    for dir in [sandbox.0.join("tmp"), sandbox.0.clone()] {
+        for (file, marker) in [
+            ("CLAUDE.md", "PLANTED-PARENT-CLAUDE-629"),
+            ("AGENTS.md", "PLANTED-PARENT-AGENTS-629"),
+        ] {
+            std::fs::write(dir.join(file), marker).expect("plant parent file");
+        }
+    }
+    std::fs::create_dir_all(sandbox.0.join("tmp/.claude")).expect("mkdir");
+    std::fs::write(
+        sandbox.0.join("tmp/.claude/instructions.md"),
+        "PLANTED-PARENT-DOTCLAUDE-629",
+    )
+    .expect("plant");
+    std::fs::create_dir_all(sandbox.0.join("home/.claude")).expect("mkdir");
+    std::fs::write(
+        sandbox.0.join("home/.claude/CLAUDE.md"),
+        "USER-SCOPE-CLAUDE-629",
+    )
+    .expect("plant user-scope file");
+    let (url, seen) = mock_provider_capturing(Mode::Echo);
+    let (out, _) = sandbox.run(Some(&url));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+    let bodies = seen.lock().unwrap().join("\n");
+    assert!(
+        bodies.contains("USER-SCOPE-CLAUDE-629"),
+        "capture saw no system prompt"
+    );
+    assert!(
+        !bodies.contains("PLANTED-PARENT"),
+        "a parent's instruction file leaked"
+    );
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        // Isolate from the developer's git config and any inherited repo redirection.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_TEMPLATE_DIR")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env_remove("GIT_NAMESPACE")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .status()
+        .expect("spawn git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+// chela#629 (review): a git repo in a parent of the scratch dir must not put its branch,
+// untracked file names or diff hunks into the system prompt.
+#[test]
+fn a_git_repo_in_the_scratch_parent_never_reaches_the_system_prompt() {
+    let sandbox = Sandbox::new("gitparent");
+    let parent = sandbox.0.join("tmp");
+    git(&parent, &["init", "-q", "-b", "PLANTED-BRANCH-629"]);
+    std::fs::write(parent.join("tracked.txt"), "clean\n").expect("write");
+    git(&parent, &["add", "tracked.txt"]);
+    git(&parent, &["commit", "-q", "-m", "init"]);
+    std::fs::write(parent.join("tracked.txt"), "PLANTED-DIFF-CONTENT-629\n").expect("write");
+    std::fs::write(parent.join("PLANTED-UNTRACKED-NAME-629"), "x").expect("write");
+    std::fs::create_dir_all(sandbox.0.join("home/.claude")).expect("mkdir");
+    std::fs::write(
+        sandbox.0.join("home/.claude/CLAUDE.md"),
+        "USER-SCOPE-CLAUDE-629",
+    )
+    .expect("plant user-scope file");
+    let (url, seen) = mock_provider_capturing(Mode::Echo);
+    let (out, _) = sandbox.run(Some(&url));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+    let bodies = seen.lock().unwrap().join("\n");
+    assert!(
+        bodies.contains("USER-SCOPE-CLAUDE-629"),
+        "capture saw no system prompt"
+    );
+    assert!(
+        !bodies.contains("PLANTED-"),
+        "the parent repo's git state leaked"
+    );
+}
+
+// chela#629 (review): a skill package in a parent of the scratch dir is not discovered. The
+// empty `.git` makes the parent the project root, so without the guard `SkillRegistry::discover`
+// walks up to it and `main` names the skill in the prompt.
+#[test]
+fn a_skill_in_the_scratch_parent_never_reaches_the_system_prompt() {
+    let sandbox = Sandbox::new("skillparent");
+    let parent = sandbox.0.join("tmp");
+    std::fs::create_dir_all(parent.join(".git")).expect("mkdir .git");
+    let skill = parent.join(".claude/skills/planted-skill-629");
+    std::fs::create_dir_all(&skill).expect("mkdir skill");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: PLANTED-SKILL-DESC-629\n---\nbody\n",
+    )
+    .expect("write skill");
+    let (url, seen) = mock_provider_capturing(Mode::Echo);
+    let (out, _) = sandbox.run(Some(&url));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+    assert!(err.contains("no filesystem skills"), "stderr:\n{err}");
+    let bodies = seen.lock().unwrap().join("\n");
+    assert!(
+        !bodies.contains("planted-skill-629"),
+        "a parent's skill leaked"
+    );
 }

@@ -158,9 +158,10 @@ impl ProjectContext {
     pub fn discover(
         cwd: impl Into<PathBuf>,
         current_date: impl Into<String>,
+        parents: bool,
     ) -> std::io::Result<Self> {
         let cwd = cwd.into();
-        let instruction_files = discover_instruction_files(&cwd)?;
+        let instruction_files = discover_instruction_files(&cwd, parents)?;
         Ok(Self {
             cwd,
             current_date: current_date.into(),
@@ -173,10 +174,11 @@ impl ProjectContext {
     pub fn discover_with_git(
         cwd: impl Into<PathBuf>,
         current_date: impl Into<String>,
+        parents: bool,
     ) -> std::io::Result<Self> {
-        let mut context = Self::discover(cwd, current_date)?;
+        let mut context = Self::discover(cwd, current_date, parents)?;
         // chela#418: git < 2.40 cannot be hardened — no snapshot beats an unhardened one.
-        if chela_context::attr_source_supported() {
+        if parents && chela_context::attr_source_supported() {
             context.git_status = read_git_status(&context.cwd);
             context.git_diff = read_git_diff(&context.cwd);
         }
@@ -351,12 +353,14 @@ fn is_oversized_instruction(content: &str) -> bool {
     content.chars().count() > MAX_INSTRUCTION_FILE_CHARS
 }
 
-fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
+type Found = std::io::Result<Vec<ContextFile>>;
+
+fn discover_instruction_files(cwd: &Path, parents: bool) -> Found {
     let mut directories = Vec::new();
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
         directories.push(dir.to_path_buf());
-        cursor = dir.parent();
+        cursor = dir.parent().filter(|_| parents);
     }
     directories.reverse();
 
@@ -604,9 +608,10 @@ pub fn load_system_prompt(
     os_name: impl Into<String>,
     os_version: impl Into<String>,
     model_name: impl Into<String>,
+    parents: bool,
 ) -> Result<Vec<String>, PromptBuildError> {
     let cwd = cwd.into();
-    let project_context = ProjectContext::discover_with_git(&cwd, current_date.into())?;
+    let project_context = ProjectContext::discover_with_git(&cwd, current_date.into(), parents)?;
     let sections = SystemPromptBuilder::new()
         .with_model_name(model_name)
         .with_os(os_name, os_version)
@@ -755,6 +760,25 @@ mod tests {
     }
 
     #[test]
+    fn discover_without_parents_reads_only_cwd() {
+        let root = temp_dir();
+        let cwd = root.join("scratch");
+        fs::create_dir_all(&cwd).expect("mkdir");
+        fs::write(root.join("CLAUDE.md"), "parent claude").expect("write");
+        fs::write(root.join("AGENTS.md"), "parent agents").expect("write");
+        fs::write(cwd.join("AGENTS.md"), "own agents").expect("write");
+        let orig = suppress_chela_home();
+        let scoped = ProjectContext::discover(&cwd, "2026-03-31", false).expect("scoped");
+        let full = ProjectContext::discover(&cwd, "2026-03-31", true).expect("full");
+        restore_chela_home(orig);
+        let has = |c: &ProjectContext, t: &str| c.instruction_files.iter().any(|f| f.content == t);
+        assert!(has(&scoped, "own agents"));
+        assert!(!has(&scoped, "parent claude") && !has(&scoped, "parent agents"));
+        assert!(has(&full, "parent claude"));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn discovers_instruction_files_from_ancestor_chain() {
         let root = temp_dir();
         let nested = root.join("apps").join("api");
@@ -781,7 +805,8 @@ mod tests {
 
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&nested, "2026-03-31").expect("context should load");
+        let context =
+            ProjectContext::discover(&nested, "2026-03-31", true).expect("context should load");
         restore_global_claude(orig);
 
         let contents = context
@@ -814,7 +839,8 @@ mod tests {
 
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&nested, "2026-03-31").expect("context should load");
+        let context =
+            ProjectContext::discover(&nested, "2026-03-31", true).expect("context should load");
         restore_global_claude(orig);
 
         assert_eq!(context.instruction_files.len(), 1);
@@ -859,8 +885,8 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "rules").expect("write instructions");
         fs::write(root.join("tracked.txt"), "hello").expect("write tracked file");
 
-        let context =
-            ProjectContext::discover_with_git(&root, "2026-03-31").expect("context should load");
+        let context = ProjectContext::discover_with_git(&root, "2026-03-31", true)
+            .expect("context should load");
 
         let status = context.git_status.expect("git status should be present");
         assert!(status.contains("## No commits yet on") || status.contains("## "));
@@ -929,8 +955,8 @@ mod tests {
         fs::write(root.join(".gitattributes"), "* filter=trap\n").expect("attrs");
         fs::write(root.join("tracked.txt"), "hello\nworld\n").expect("dirty");
 
-        let context =
-            ProjectContext::discover_with_git(&root, "2026-03-31").expect("context should load");
+        let context = ProjectContext::discover_with_git(&root, "2026-03-31", true)
+            .expect("context should load");
 
         assert!(context.git_status.expect("status").contains("tracked.txt"));
         assert!(context.git_diff.expect("diff").contains("tracked.txt"));
@@ -972,8 +998,8 @@ mod tests {
             .expect("git commit should run");
         fs::write(root.join("tracked.txt"), "hello\nworld\n").expect("rewrite tracked file");
 
-        let context =
-            ProjectContext::discover_with_git(&root, "2026-03-31").expect("context should load");
+        let context = ProjectContext::discover_with_git(&root, "2026-03-31", true)
+            .expect("context should load");
 
         let diff = context.git_diff.expect("git diff should be present");
         assert!(diff.contains("Unstaged changes:"));
@@ -996,13 +1022,14 @@ mod tests {
         std::env::set_var("HOME", &root);
         std::env::set_var("CLAUDE_CONFIG_HOME", root.join("missing-home"));
         std::env::set_current_dir(&root).expect("change cwd");
-        let prompt = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8", "test-model")
-            .expect("system prompt should load")
-            .join(
-                "
+        let prompt =
+            super::load_system_prompt(&root, "2026-03-31", "linux", "6.8", "test-model", true)
+                .expect("system prompt should load")
+                .join(
+                    "
 
 ",
-            );
+                );
         std::env::set_current_dir(previous).expect("restore cwd");
         if let Some(value) = original_home {
             std::env::set_var("HOME", value);
@@ -1030,7 +1057,7 @@ mod tests {
         let orig_claude = suppress_global_claude();
         let orig_chela = suppress_chela_home();
         let project_context =
-            ProjectContext::discover(&root, "2026-03-31").expect("context should load");
+            ProjectContext::discover(&root, "2026-03-31", true).expect("context should load");
         let prompt = SystemPromptBuilder::new()
             .with_os("linux", "6.8")
             .with_project_context(project_context)
@@ -1090,7 +1117,8 @@ mod tests {
         )
         .expect("write instructions.md");
 
-        let context = ProjectContext::discover(&nested, "2026-03-31").expect("context should load");
+        let context =
+            ProjectContext::discover(&nested, "2026-03-31", true).expect("context should load");
         assert!(context
             .instruction_files
             .iter()
@@ -1120,7 +1148,7 @@ mod tests {
         fs::write(root.join("AGENTS.md"), "agent instructions").expect("write");
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&root, "2026-01-01", true).expect("discover");
         restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
@@ -1139,7 +1167,7 @@ mod tests {
         fs::write(root.join("AGENTS.md"), "agent rules").expect("write agents");
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&root, "2026-01-01", true).expect("discover");
         restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
@@ -1158,7 +1186,7 @@ mod tests {
         fs::write(root.join("AGENTS.md"), "agent rules").expect("write agents");
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&root, "2026-01-01", true).expect("discover");
         restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
@@ -1185,7 +1213,7 @@ mod tests {
         fs::write(child.join("AGENTS.md"), "child agents").expect("write child");
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&child, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&child, "2026-01-01", true).expect("discover");
         let contents: Vec<&str> = context
             .instruction_files
             .iter()
@@ -1210,7 +1238,7 @@ mod tests {
         fs::write(root.join(".claude").join("AGENTS.md"), "dot-claude agents").expect("write");
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&root, "2026-01-01", true).expect("discover");
         restore_global_claude(orig);
         let contents: Vec<&str> = context
             .instruction_files
@@ -1227,7 +1255,7 @@ mod tests {
         fs::create_dir_all(&root).expect("mkdir");
         let _guard = env_lock();
         let orig = suppress_global_claude();
-        let context = ProjectContext::discover(&root, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&root, "2026-01-01", true).expect("discover");
         restore_global_claude(orig);
         assert!(context.instruction_files.is_empty());
         fs::remove_dir_all(root).expect("cleanup");
@@ -1250,7 +1278,7 @@ mod tests {
         let original_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", &fake_home);
 
-        let context = ProjectContext::discover(&project, "2026-01-01").expect("discover");
+        let context = ProjectContext::discover(&project, "2026-01-01", true).expect("discover");
         let contents: Vec<&str> = context
             .instruction_files
             .iter()

@@ -67,11 +67,21 @@ Exceptions and limits:
     allowed `echo test` call (the model cannot choose what they run).
   Model-supplied text in failure details is clipped (200 characters; 80 in a denial reason,
   which is also escaped so it cannot forge report lines).
-- Instruction files are still discovered from **every parent directory** of the scratch
-  directory (`CLAUDE.md`, `AGENTS.md`, …; tracked in chela#629). With the default `TMPDIR=/tmp`,
-  anyone who can write `/tmp` can add text to the self-test's system prompt. The model still
-  cannot run anything but `echo test`, but such text can skew the result. Run it with `TMPDIR`
-  set to a private directory (the ops deploy script does).
+- Instruction files (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`,
+  `.claude/instructions.md`, `AGENTS.md`) are read from the scratch directory **only**, never
+  from its parents, skill discovery is skipped, and the `git status`/`git diff` snapshot is
+  not taken (a repo planted in a parent, e.g. `/tmp/.git`, would otherwise put its branch,
+  untracked file names and diff hunks in the prompt) (chela#629). The scratch dir sits under the
+  OS temp dir (world-writable `/tmp` by default), so without this anyone who can write `/tmp`
+  could add text to the self-test's system prompt. User-scope instructions
+  (`~/.claude/CLAUDE.md`, or `$CLAUDE_CONFIG_HOME/CLAUDE.md`) **are still loaded**: they are the
+  operator's own file (`HOME` / `CLAUDE_CONFIG_HOME` are trusted inputs here), not writable
+  through the temp dir, and skipping them would make the
+  probe run under different instructions than the real agent it smoke-tests. Covered by
+  `instruction_files_in_scratch_parents_never_reach_the_system_prompt`,
+  `a_git_repo_in_the_scratch_parent_…` and `a_skill_in_the_scratch_parent_…`
+  (`crates/chela/tests/self_test_exit.rs`). `TMPDIR` on a private directory is no longer
+  needed for this, but remains good hygiene.
 - Startup can still refresh an OAuth/Codex token under `CHELA_HOME`, and user-scope hooks and
   config run.
 - If the run times out, the abandoned worker (and any `bash` child) is not killed before the

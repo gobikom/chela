@@ -29,7 +29,7 @@ pub struct SkillDef {
 }
 
 /// Registry of discovered skills, keyed by name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SkillRegistry {
     skills: HashMap<String, SkillDef>,
 }

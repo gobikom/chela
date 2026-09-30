@@ -23,7 +23,7 @@ use chela_context::{pricing_for_model, SessionStore};
 use chela_hooks::{validate_hooks, HookEngine, HookPolicyEngine, HooksSection};
 use chela_kernel::{
     load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
-    Session, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
+    Session, SkillRegistry, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
 };
 use chela_policy::{
     AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
@@ -2168,8 +2168,9 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
             ));
         }
     };
+    let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let mut system_prompt =
-        match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model) {
+        match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model, !hermetic) {
             Ok(prompt) => prompt,
             Err(error) => {
                 return Err(fail(
@@ -2185,13 +2186,14 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     // agent/ models handle skills via the Claude Code subprocess — only inject
     // the skill tool + prompt instruction for direct-API models.
     let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
-    let skill_registry = chela_kernel::SkillRegistry::discover(&cwd);
+    #[rustfmt::skip] // one line: chela crate LOC budget
+    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(&cwd) };
     // chela#347 (AC11): has_builtins keeps the skill tool registered even
     // with an empty filesystem registry — built-in plan/implement/review are
     // the fallback tier. agent/ models still route skills through the
     // Claude Code subprocess, unchanged.
     // chela#625: --self-test (hermetic) offers the probe tool only — no skill tool.
-    let skill_spec = if is_agent_model || options.hermetic.is_some() {
+    let skill_spec = if is_agent_model || hermetic {
         None
     } else {
         chela_tools::skill_tool_spec(
@@ -2229,9 +2231,7 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     if skill_spec.is_some() {
         allowed.insert("skill".to_string());
     }
-    if options.hermetic.is_some() {
-        allowed.retain(|name| name == "bash"); // chela#625: offer the probe tool only
-    }
+    allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
         if !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) {

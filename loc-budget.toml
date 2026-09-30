@@ -694,7 +694,8 @@ chela-store = 414
 # 8332 -> 8389 (chela#578 PR-A): 5 autoload parse tests.
 # 8389 -> 8426 (chela#606): delegation_starts_in_executing_phase + policy gate assertion.
 # 8428 -> 8456 (chela#608): 2 rejection tests for invalid task_phase transitions.
-chela-kernel = 8509
+# 8509 -> 8531 (chela#629): hermetic self-test kernel unit test (discover_without_parents_reads_only_cwd) + updated call sites.
+chela-kernel = 8531
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
