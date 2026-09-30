@@ -44,7 +44,7 @@ expect_rc() {
 # Mirror everything the gate declares it reads. Kept in step with SEARCH_PATHS by the gate
 # itself: a path declared there and missing here makes the baseline below exit 2.
 mkdir -p "$SCRATCH"
-cp -r scripts ci crates .github docs "$SCRATCH/"
+cp -r scripts ci crates .github docs tools "$SCRATCH/"
 cp CLAUDE.md Cargo.toml NOTICE PROJECT.md README.md loc-budget.toml "$SCRATCH/"
 mkdir -p "$SCRATCH/vendor"
 cp vendor/MANIFEST.md "$SCRATCH/vendor/"
@@ -141,6 +141,12 @@ printf '\nThe question was closed out-of-band.\n' >> "$SCRATCH/PROJECT.md"
 expect_rc 1 "gate did not scan PROJECT.md"
 cp "$REPO/PROJECT.md" "$SCRATCH/"
 
+# 10a. tools/ — scanned since chela#631: tools/local-gates.sh states the invariants an
+#      executor reports against, so its header is a claim surface like any gate's.
+printf '\n# This binding defeats BLOBS.sha laundering.\n' >> "$SCRATCH/tools/local-gates.sh"
+expect_rc 1 "gate did not scan tools/"
+cp "$REPO/tools/local-gates.sh" "$SCRATCH/tools/"
+
 # 10b. A banned phrase behind a SYMLINKED DIRECTORY inside a declared path. `grep -r` does
 #      not descend a symlinked directory; `grep -R` does. The target is placed under bench/,
 #      which is classified as NOT_SCANNED — so the phrase is unreachable by any path the gate
@@ -190,4 +196,4 @@ if ! scripts/claim-drift-gate.sh > /dev/null 2>&1; then
   echo "SELF-TEST FAIL: the real tree must pass, PATCHES.md quotations included"; exit 1
 fi
 
-echo "SELF-TEST ok: claim-drift gate catches a reappearing false claim (shell, Rust, workflow step names, README, docs/, CLAUDE.md, PROJECT.md), catches it under a case-only edit, catches a deleted correction (Rust and workflow), refuses a declared-but-absent path, an unclassified top-level entry and a stale exemption, and tolerates PATCHES.md history"
+echo "SELF-TEST ok: claim-drift gate catches a reappearing false claim (shell, Rust, workflow step names, README, docs/, CLAUDE.md, PROJECT.md, tools/), catches it under a case-only edit, catches a deleted correction (Rust and workflow), refuses a declared-but-absent path, an unclassified top-level entry and a stale exemption, and tolerates PATCHES.md history"

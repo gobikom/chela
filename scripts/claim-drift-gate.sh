@@ -47,6 +47,7 @@ SEARCH_PATHS=(
   crates
   docs
   scripts
+  tools
   CLAUDE.md
   Cargo.toml
   NOTICE
@@ -69,8 +70,6 @@ SEARCH_PATHS=(
 #                 planted there could not be maintained by the party this gate governs; and
 #                 bench/fixtures + bench/results hold an external corpus and captured model
 #                 output, which may quote anything at all.
-#   tools         bench-analysis utilities (report generators); format captured
-#                 benchmark data rather than assert properties about the codebase.
 #   .agents .claude .claude-plugin .codex .gemini .opencode .prp .thclaws
 #                 agent-harness configuration, not claims about this code.
 #   .sandbox-*    transient test sandbox directories created by integration tests.
@@ -98,7 +97,6 @@ NOT_SCANNED=(
   .thclaws
   AGENTS.md
   bench
-  tools
   target
   Cargo.lock
   LICENSE-APACHE

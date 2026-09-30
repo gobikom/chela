@@ -227,6 +227,11 @@ jobs:
         run: ci/test-policy-headless-enforcement.sh
       - name: orchestrate black-box test (chela#412 Phase 3)
         run: ci/test-orchestrate.sh
+      # tools/local-gates.sh reads THIS job to run the gates locally before a PR is opened
+      # (chela#631). Its self-test pins that its step list is exactly this job's, and that a
+      # failing, skipped or unresolvable step is never reported as verified.
+      - name: local-gates self-test (chela#631)
+        run: ci/test-local-gates.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.

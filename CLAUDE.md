@@ -22,6 +22,49 @@ A session opened in this repo is the **chela-dev executor** (L1):
   inside `bench/fixtures/` cost 33 real files in the working tree. Copy what the
   probe needs into scratch and run it there.
 
+## Remote/cloud executor checklist
+
+For any session that implements here without the goko runner (a Claude Code cloud
+session, another machine). Each item is a gate that was first caught by CI, a reviewer
+or the merger instead of by the executor, during chela#545 and after it:
+- Merge or rebase onto current `origin/main`, then run `tools/local-gates.sh` before
+  opening the PR. It runs every `run:` step of CI's `check` job, in order, read from
+  `.github/workflows/ci.yml` (`--list` shows them). Off the goko runner the workflow's
+  PATH does not exist, so add `--caller-path`; the result is then at most PARTIAL.
+  Commit first: a dirty tree, or a HEAD behind `origin/main`, is at most PARTIAL. Paste
+  the whole `LOCAL-GATES summary` block into the PR: HEAD SHA, tree state, every `note:`
+  line and every step not PASS.
+  - Exit 0 is the only pass. Exit 3 (PARTIAL) names what was not verified. Off goko it
+    is expected, and only these reasons are acceptable: `--caller-path`, and the
+    `vars` handling below. Fix any other reason and re-run: commit (dirty tree),
+    rebase (behind main), `git fetch origin main` or, in a shallow clone,
+    `git fetch --unshallow origin main` (distance to main unknown).
+  - Exit 2 is a refusal (nothing ran) or an internal error (no verdict). Without `gh`
+    auth, `${{ vars.EXPECTED_BLOBS_SHA256 }}` cannot be resolved: export the value
+    yourself (named in a `note:`; PARTIAL), or `--skip` both steps that read it — the
+    `vendor verify …` and `vendor audit self-test` steps, names exactly as `--list`
+    prints them — and report them unverified.
+  - It covers the `check` job only. `bench-separation` runs on the PR in CI.
+  - It runs the branch's code with your privileges; it is not a sandbox.
+- A step that fails only on your host is **unverified on the runner**, not
+  "pre-existing". Say so and leave it to the orchestrator to run it on goko.
+- Never edit `[budgets]` or `[total]` in `loc-budget.toml`. If the LOC gate blocks you,
+  report the per-crate numbers from `scripts/loc-gate.sh` in the PR; a budget change is
+  นุด's decision. `[test_loc_baseline]` changes only through `ci/update-loc-baselines.sh
+  --apply`, with the `# old -> new (chela#N): why` comment it asks for, and flagged in
+  the PR for review.
+- Every new `*.rs` under `crates/*/src` needs a row in `vendor/MANIFEST.md` — for new
+  code, `| crates/<crate>/src/<file>.rs | <purpose, no pipe characters> |` under
+  "Written fresh" (`scripts/vendor-audit.sh` fails without it).
+- Reference issues as `Refs #N` (`Refs owner/repo#N` for another repo) only. Never put
+  fix/fixes/fixed, close/closes/closed or resolve/resolves/resolved — with or without a
+  colon — before an issue reference in a commit or PR text: GitHub closes that issue on
+  merge, even across repos (chela#629 was closed that way).
+- The review artifact `.prp-output/reviews/pr-<N>-agents-review*.md` must carry the
+  headings `### Critical Issues (N found)` and `### Important Issues (N found)`, N the
+  real count; `safe-merge` refuses the merge without a number there.
+- State what you could not verify. An unrun gate reported as green costs a review round.
+
 ## Layout
 
 crates/chela-{kernel,tools,providers,context,policy,transport,rpc} + chela bin.
