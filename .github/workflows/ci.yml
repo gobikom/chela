@@ -111,11 +111,14 @@ jobs:
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
         run: ci/test-loc-gate.sh
+      # Advisory: drift (exit 3) never fails the job, but it is NAMED as drift in a notice
+      # annotation, which tools/local-gates.sh also lists in its summary (chela#635). Any
+      # other non-zero exit is a real failure of the step.
       - name: LOC baselines drift check (advisory, chela#574)
         run: |
           rc=0; ci/update-loc-baselines.sh --check || rc=$?
           if [ "$rc" -eq 3 ]; then
-            echo "::notice::LOC test baselines drifted — run: ci/update-loc-baselines.sh --apply"
+            echo "::notice::DRIFT (advisory): LOC test baselines drifted — run: bash ci/update-loc-baselines.sh --apply"
           elif [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi

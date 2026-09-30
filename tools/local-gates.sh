@@ -14,7 +14,12 @@
 # ## What a result means
 #
 #   I1  PASS for a step means it ran, and exited 0, with the workflow's command and shell and
-#       an environment composed the way the runner composes it (below).
+#       an environment composed the way the runner composes it (below). A step that did
+#       all that but also printed workflow-command annotations (`::notice::…`,
+#       `::warning::…`, `::error::…`) reads ADVISORY instead, with each annotation listed
+#       under it — the runner shows them on the run, and an advisory step's finding (e.g.
+#       test-LOC baseline drift, chela#635) must not hide behind a bare PASS. ADVISORY is
+#       PASS for every verdict below.
 #   I2  Exit 0 means every run step of the job has I1, and the result is bound to the commit
 #       CI would test: HEAD known and unmoved, `git status --porcelain --untracked-files=all`
 #       empty at start and at the end (ignored files such as target/ are not seen), HEAD not
@@ -164,6 +169,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 try:
@@ -193,9 +199,22 @@ CHECKOUT = re.compile(r"^actions/checkout@")
 PASSTHROUGH = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "PATH",
                "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME"}
 
+# A workflow command the runner turns into an annotation on the run (`::notice::text`,
+# `::warning file=x::text`). A step that exits 0 but annotates is ADVISORY in the summary, with
+# the text listed under it: an advisory step that drifted must not read as a bare PASS
+# (chela#635 — test-LOC baseline drift was reported as PASS here and surfaced only as a
+# confusing failure elsewhere).
+# Properties may themselves hold `:` (`title=Step: foo`, `file=C:\x`), so they are matched
+# non-greedily up to the first `::`.
+ANNOTATION = re.compile(r"^::(notice|warning|error)(?: .*?)?::(.*)$")
+
 # Signals set a flag and kill the running step's group; nothing is raised, so a signal cannot
 # land in cleanup code and turn into a traceback, and a second signal is harmless.
-STATE = {"signal": None, "pgid": None, "procs": []}
+STATE = {"signal": None, "pgid": None, "procs": [],
+         # Steps whose output could not be copied to our stdout (relay_lost), whose relay
+         # failed reading it (relay_broken), or whose relay was still open when this script
+         # moved on (relay_open). Each is at most PARTIAL.
+         "relay_lost": [], "relay_broken": [], "relay_open": []}
 
 
 def on_signal(signum, _frame):
@@ -524,23 +543,80 @@ def wait_unreaped(pid, deadline):
         time.sleep(0.05)
 
 
-def run_step(step, env, index, total, deadline):
-    """Returns (status, seconds)."""
+def relay(pipe, annotations, name):
+    """Copy a step's output to ours line by line, as it comes, keeping its annotations. The
+    step writes to a pipe, as it does on the runner, whose log is not a terminal either.
+
+    If our stdout fails (a reader that went away, a closed terminal, a non-blocking stdout
+    that is full), the pipe is still drained to EOF and annotations still collected: a relay
+    that stopped reading would leave the step blocked on a full pipe until the job deadline,
+    and the annotations after the failure would vanish without a word. The loss is recorded
+    for the summary instead."""
+    # Straight to the descriptor: a BufferedWriter over a non-blocking stdout can drop bytes
+    # on EAGAIN without raising, which would hide exactly the failure recorded below. Every
+    # print() of the main thread flushes, so nothing of ours is buffered ahead of this.
+    out = sys.stdout.fileno()
+    relaying = True
+    try:
+        for raw in iter(pipe.readline, b""):
+            if relaying:
+                try:
+                    view = memoryview(raw)
+                    while view:
+                        view = view[os.write(out, view):]
+                except OSError:
+                    relaying = False
+                    STATE["relay_lost"].append(name)
+            match = ANNOTATION.match(raw.decode("utf-8", "replace").rstrip("\r\n"))
+            if match:
+                annotations.append(f"{match.group(1)}: {match.group(2)}")
+    except BaseException as error:
+        # Anything else — reading the pipe failed, a MemoryError on a huge line — would end
+        # the thread silently: a step already done writing then reads as a bare PASS with
+        # its later annotations gone. Record it, and drain what is left so a step still
+        # writing does not block (or die of SIGPIPE) on a pipe nobody reads.
+        STATE["relay_broken"].append(f"{name!r} ({type(error).__name__})")
+        try:
+            while pipe.read1(65536):
+                pass
+        except BaseException:
+            pass
+    finally:
+        pipe.close()
+
+
+def run_step(step, env, index, total, deadline, annotations):
+    """Returns (status, seconds). Workflow-command annotations the step printed are appended
+    to `annotations`."""
     if STATE["signal"]:  # arrived after the loop's check: this step must not start
         return "INTERRUPTED", 0.0
     cwd = os.path.join(os.getcwd(), step.get("working-directory") or ".")
     print(f"\n==> [{index}/{total}] {label(step)}", flush=True)
     started = time.monotonic()
     script = None
+    reader = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False,
                                          encoding="utf-8") as handle:
             script = handle.name
             handle.write(step["run"])
         proc = subprocess.Popen(SHELLS[step.get("shell")] + [script], cwd=cwd, env=env,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
         STATE["pgid"] = proc.pid
         STATE["procs"].append(proc)
+        # Daemon: a background process the step left behind may hold the pipe open past the
+        # step's end; it is killed after the last step, and must not hold up the exit.
+        thread = threading.Thread(target=relay, args=(proc.stdout, annotations, label(step)),
+                                  daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            # Not started (e.g. RuntimeError "can't start new thread"): nothing drains the
+            # pipe, and the error ends the run before the end-of-run kill. Kill it here.
+            kill_pgid(proc.pid)
+            raise
+        reader = thread
         if STATE["signal"]:  # arrived between Popen and the line above
             kill_pgid(proc.pid)
         code = wait_unreaped(proc.pid, deadline)
@@ -552,6 +628,13 @@ def run_step(step, env, index, total, deadline):
         return "ERROR(start)", time.monotonic() - started
     finally:
         STATE["pgid"] = None
+        if reader is not None:
+            # The output the step itself wrote is in the pipe once it exits; a straggler that
+            # keeps the pipe open is not waited for beyond this — but then what it (or the step)
+            # printed later may carry annotations this run never sees, so it is recorded.
+            reader.join(timeout=5)
+            if reader.is_alive():
+                STATE["relay_open"].append(label(step))
         if script:
             try:
                 os.unlink(script)
@@ -616,6 +699,7 @@ def main():
     deadline = time.monotonic() + minutes * 60 if minutes is not None else None
 
     results, failed, timed_out = [], False, False
+    annotations = {}
     for index, (step, env) in enumerate(zip(run_steps, envs), 1):
         name = label(step)
         if name in skipped:
@@ -623,7 +707,9 @@ def main():
         elif STATE["signal"] or timed_out or (failed and not opts["keep_going"]):
             results.append(("NOT RUN", None, name))
         else:
-            status, seconds = run_step(step, env, index, len(run_steps), deadline)
+            annotations[name] = []
+            status, seconds = run_step(step, env, index, len(run_steps), deadline,
+                                       annotations[name])
             results.append((status, seconds, name))
             failed = failed or status != "PASS"
             if status == "TIMEOUT":
@@ -662,6 +748,24 @@ def main():
         unverified.append("the workflow sets no PATH, so steps used the caller's")
     if "caller-var" in flags:
         unverified.append("a `vars` value came from the caller, not the repository variable")
+    if STATE["relay_lost"]:
+        notes.add("step output could not be copied to this script's stdout for: "
+                  + ", ".join(repr(n) for n in STATE["relay_lost"])
+                  + "; the pipe was still drained and annotations still collected, but the"
+                  " log above is incomplete")
+        unverified.append(f"output of {len(STATE['relay_lost'])} step(s) could not be relayed")
+    if STATE["relay_broken"]:
+        notes.add("the output relay failed for: " + ", ".join(STATE["relay_broken"])
+                  + "; the rest of that output was drained unread, and annotations after"
+                  " the failure are missing")
+        unverified.append(f"the output relay of {len(STATE['relay_broken'])} step(s) failed;"
+                          " annotations may be missing")
+    if STATE["relay_open"]:
+        notes.add("output relay still open 5s after the step ended (a process it left holds"
+                  " the pipe) for: " + ", ".join(repr(n) for n in STATE["relay_open"])
+                  + "; later output and its annotations were not seen")
+        unverified.append(f"output of {len(STATE['relay_open'])} step(s) was not read to the end;"
+                          " annotations may be missing")
     skipped_steps = [r for r in results if r[0] == "SKIPPED"]
     if skipped_steps:
         unverified.append(f"{len(skipped_steps)} step(s) skipped by request")
@@ -680,9 +784,19 @@ def main():
             print(f"  not run: uses {step.get('uses')} (the working tree is used as-is)")
     for note in sorted(notes):
         print(f"  note: {note}")
+    advisory = 0
     for status, seconds, name in results:
         took = f"{seconds:6.0f}s" if seconds is not None else " " * 7
-        print(f"  {status:<13} {took}  {name}")
+        notes_here = annotations.get(name) or []
+        # ADVISORY is a display of PASS, never a separate verdict: the step exited 0.
+        shown = "ADVISORY" if status == "PASS" and notes_here else status
+        advisory += shown == "ADVISORY"
+        print(f"  {shown:<13} {took}  {name}")
+        for text in notes_here:
+            print(f"      {text}")
+    if advisory:
+        print(f"  {advisory} step(s) ADVISORY: exited 0 but annotated the run; the"
+              " annotations above say what to act on. They do not change the verdict.")
 
     failures = [r for r in results if r[0] not in ("PASS", "SKIPPED", "NOT RUN", "INTERRUPTED")]
     not_run = sum(1 for r in results if r[0] in ("NOT RUN", "INTERRUPTED"))

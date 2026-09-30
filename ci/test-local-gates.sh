@@ -685,6 +685,256 @@ if run_tool "straggler" 0 --workflow "$SCRATCH/straggler.yml"; then
   else pass "straggler: background processes a step leaves are killed at the end of the run"; fi
 fi
 
+# --- I1/I2: the output relay (chela#635 review) -------------------------------------------
+# Step output reaches this script's stdout through a relay thread. If that stdout fails, the
+# relay must keep draining the step's pipe: a relay that stops reading leaves the step blocked
+# on a full pipe until the job deadline (review round 1: `local-gates.sh | head -3` hung to
+# timeout-minutes). 300 KB is several pipe buffers.
+wf relaybig <<'YML'
+jobs:
+  check:
+    timeout-minutes: 0.25
+    steps:
+      - name: prints a lot
+        run: |
+          i=0; while [ $i -lt 3000 ]; do
+            echo "line $i ................................................................................"
+            i=$((i + 1))
+          done
+          echo "::notice::after the loss"
+          sleep 1
+          touch "@SCRATCH@/m-big-finished"
+YML
+# Relay target closed: the reader takes three lines and goes away, as `| head -3` does.
+reset_markers
+CASES=$((CASES + 1))
+verdict=$(PATH="$STUBS:$PATH" python3 - "$TOOL" "$SCRATCH" <<'PY'
+import os, subprocess, sys, time
+tool, scratch = sys.argv[1:]
+started = time.monotonic()
+proc = subprocess.Popen([tool, "--workflow", f"{scratch}/relaybig.yml"],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+for _ in range(3):
+    proc.stdout.readline()
+proc.stdout.close()
+try:
+    proc.wait(timeout=40)
+except subprocess.TimeoutExpired:
+    proc.kill(); proc.wait()
+took = time.monotonic() - started
+problems = []
+if not os.path.exists(f"{scratch}/m-big-finished"):
+    problems.append("the step never finished (blocked on its pipe, then killed)")
+if took >= 10:
+    problems.append(f"the run took {took:.0f}s, the step itself about 1s (deadline 15s)")
+print("; ".join(problems) or "ok")
+PY
+)
+if [ "$verdict" = ok ]; then pass "relay-closed: a step's output is drained after our stdout closes; the step finishes at its own pace"
+else fail "relay-closed: $verdict"; fi
+
+# Relay target failing but recovering: a non-blocking stdout nobody reads for a while. The
+# relay's writes fail (EAGAIN) once the pipe is full; the summary, printed after the reader
+# catches up (the step sleeps after its marker), must say the log is incomplete, and still
+# list the annotation printed after the failure.
+wf relaylost <<'YML'
+jobs:
+  check:
+    timeout-minutes: 0.25
+    steps:
+      - name: prints a lot
+        run: |
+          i=0; while [ $i -lt 3000 ]; do
+            echo "line $i ................................................................................"
+            i=$((i + 1))
+          done
+          echo "::notice::after the loss"
+          touch "@SCRATCH@/m-big-finished"
+          sleep 2
+YML
+reset_markers
+CASES=$((CASES + 1))
+verdict=$(PATH="$STUBS:$PATH" python3 - "$TOOL" "$SCRATCH" <<'PY'
+import fcntl, os, subprocess, sys, time
+tool, scratch = sys.argv[1:]
+rfd, wfd = os.pipe()
+fcntl.fcntl(wfd, fcntl.F_SETFL, fcntl.fcntl(wfd, fcntl.F_GETFL) | os.O_NONBLOCK)
+proc = subprocess.Popen([tool, "--workflow", f"{scratch}/relaylost.yml"],
+                        stdout=wfd, stderr=subprocess.DEVNULL)
+os.close(wfd)
+deadline = time.monotonic() + 30
+while not os.path.exists(f"{scratch}/m-big-finished") and time.monotonic() < deadline:
+    time.sleep(0.05)  # not reading: the pipe fills and the relay's writes fail
+chunks = []
+while True:
+    data = os.read(rfd, 65536)
+    if not data:
+        break
+    chunks.append(data)
+proc.wait(timeout=30)
+out = b"".join(chunks).decode("utf-8", "replace")
+summary = out[out.find("LOCAL-GATES summary"):] if "LOCAL-GATES summary" in out else ""
+problems = []
+if not os.path.exists(f"{scratch}/m-big-finished"):
+    problems.append("the step never finished")
+if proc.returncode != 3:
+    problems.append(f"exit {proc.returncode}, expected 3 (PARTIAL)")
+if "could not be copied to this script's stdout for: 'prints a lot'" not in summary:
+    problems.append("no note naming the step whose output was lost")
+if "PARTIAL" not in summary or "could not be relayed" not in summary:
+    problems.append("the verdict does not name the lost output")
+if "notice: after the loss" not in summary:
+    problems.append("the annotation printed after the loss is missing")
+print("; ".join(problems) or "ok")
+PY
+)
+if [ "$verdict" = ok ]; then pass "relay-lost: a failing stdout makes the run PARTIAL, named; later annotations still listed"
+else fail "relay-lost: $verdict"; fi
+
+# A process the step leaves behind that keeps the pipe open: the relay is abandoned after 5s,
+# so later output (and any annotation in it) is not seen — PARTIAL, named, never exit 0.
+wf relayheld <<'YML'
+jobs:
+  check:
+    steps:
+      - name: leaves the pipe open
+        run: |
+          (sleep 8; echo "::notice::too late") &
+YML
+if run_tool "relay-held" 3 --workflow "$SCRATCH/relayheld.yml"; then
+  if ! has "output relay still open 5s after the step ended .* for: 'leaves the pipe open'"; then
+    fail "relay-held: the open relay is not named in a note"
+  elif ! has 'PARTIAL.*was not read to the end; annotations may be missing'; then
+    fail "relay-held: the verdict does not name the unread output"
+  else pass "relay-held: a pipe still held open after the step makes the run PARTIAL, named"; fi
+fi
+
+# Annotation properties may contain `:` (a title, a Windows path).
+wf annotitle <<'YML'
+jobs:
+  check:
+    steps:
+      - name: annotates with a title
+        run: |
+          echo "::warning title=Step: foo,file=C:\x::message with a title"
+          echo "::error::plain error"
+YML
+if run_tool "annotation-title" 0 --workflow "$SCRATCH/annotitle.yml"; then
+  if ! has '^  ADVISORY .* annotates with a title$'; then fail "annotation-title: the step reads as a bare PASS"
+  elif ! has '^      warning: message with a title$'; then fail "annotation-title: the titled warning is not listed"
+  elif ! has '^      error: plain error$'; then fail "annotation-title: the plain error is not listed"
+  else pass "annotation-title: annotations with ':' in their properties are listed"; fi
+fi
+
+# The relay thread cannot start (RuntimeError "can't start new thread", simulated through a
+# sitecustomize on the caller's PYTHONPATH, which is outside the repository): the step's
+# process group is killed before the error ends the run, not left running undrained.
+# The simulated start waits until the step has provably begun (m-started) before raising:
+# raised at once, the tool unlinks the step's script before bash opens it, the step never
+# runs a line, and "nothing survived" would hold with or without the kill (review round 2).
+mkdir -p "$SCRATCH/nothread"
+cat > "$SCRATCH/nothread/sitecustomize.py" <<PYC
+import os, threading, time
+def _refuse(self):
+    deadline = time.monotonic() + 5
+    while not os.path.exists("$SCRATCH/m-started") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    raise RuntimeError("can't start new thread (simulated)")
+threading.Thread.start = _refuse
+PYC
+wf nothread <<'YML'
+jobs:
+  check:
+    steps:
+      - name: outlives a crash
+        run: |
+          touch "@SCRATCH@/m-started"
+          sleep 3
+          touch "@SCRATCH@/m-survived"
+YML
+reset_markers
+RUN_ENV=(PYTHONPATH="$SCRATCH/nothread")
+if run_tool "relay-no-thread" 2 --workflow "$SCRATCH/nothread.yml"; then
+  sleep 4
+  if ! marker started; then fail "relay-no-thread: the step never started, so its survival proves nothing"
+  elif marker survived; then fail "relay-no-thread: the step kept running after the run ended"
+  elif ! has "internal error \(RuntimeError: can't start new thread"; then fail "relay-no-thread: not reported as an internal error"
+  else pass "relay-no-thread: a relay that cannot start kills the running step before the error ends the run"; fi
+fi
+
+# The relay itself fails with something other than an OSError on our stdout — here a
+# MemoryError from reading the step's pipe, injected by wrapping the step's stdout (the only
+# Popen with stderr=STDOUT) through a sitecustomize outside the repository. The thread must
+# not end silently: the step finishes, and the run is PARTIAL with the failure named, never
+# a bare ok with the step's annotation lost.
+mkdir -p "$SCRATCH/badread"
+cat > "$SCRATCH/badread/sitecustomize.py" <<'PYC'
+import os, subprocess, time
+class _BadReadline:
+    def __init__(self, raw):
+        self._raw = raw
+    def readline(self, *args):
+        # BADREAD_AFTER names a marker the step writes once it is done writing: failing only
+        # then is the quiet case, where the step exits 0 whatever happens to its pipe.
+        after = os.environ.get("BADREAD_AFTER")
+        deadline = time.monotonic() + 5
+        while after and not os.path.exists(after) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        raise MemoryError("simulated readline failure")
+    def __getattr__(self, attr):
+        return getattr(self._raw, attr)
+_init = subprocess.Popen.__init__
+def _wrapped(self, *args, **kwargs):
+    _init(self, *args, **kwargs)
+    if kwargs.get("stderr") == subprocess.STDOUT and self.stdout is not None:
+        self.stdout = _BadReadline(self.stdout)
+subprocess.Popen.__init__ = _wrapped
+PYC
+wf badread <<'YML'
+jobs:
+  check:
+    steps:
+      - name: output nobody reads
+        run: |
+          echo "::notice::lost with the relay"
+          i=0; while [ $i -lt 3000 ]; do
+            echo "line $i ................................................................................"
+            i=$((i + 1))
+          done
+          touch "@SCRATCH@/m-badread-finished"
+YML
+reset_markers
+RUN_ENV=(PYTHONPATH="$SCRATCH/badread")
+if run_tool "relay-broken" 3 --workflow "$SCRATCH/badread.yml"; then
+  if ! marker badread-finished; then fail "relay-broken: the step did not finish (its pipe was not drained)"
+  elif ! has "the output relay failed for: 'output nobody reads' \(MemoryError\)"; then
+    fail "relay-broken: the failed relay is not named in a note"
+  elif ! has 'PARTIAL.*the output relay of 1 step\(s\) failed; annotations may be missing'; then
+    fail "relay-broken: the verdict does not name the failed relay"
+  else pass "relay-broken: a relay failing on a non-OSError is named and the run PARTIAL; the step still drained"; fi
+fi
+# Quiet variant: the relay fails only after the step has written everything, so the step
+# exits 0 either way — the case where a silent thread death read as a bare ok with the
+# step's annotation gone.
+wf badreadquiet <<'YML'
+jobs:
+  check:
+    steps:
+      - name: done before the relay fails
+        run: |
+          echo "::notice::lost with the relay"
+          touch "@SCRATCH@/m-written"
+          sleep 1
+YML
+reset_markers
+RUN_ENV=(PYTHONPATH="$SCRATCH/badread" BADREAD_AFTER="$SCRATCH/m-written")
+if run_tool "relay-broken-quiet" 3 --workflow "$SCRATCH/badreadquiet.yml"; then
+  if ! marker written; then fail "relay-broken-quiet: the step never ran"
+  elif ! has "the output relay failed for: 'done before the relay fails' \(MemoryError\)"; then
+    fail "relay-broken-quiet: the failed relay is not named in a note"
+  else pass "relay-broken-quiet: a relay failing after a step exits 0 is named and the run PARTIAL, not a bare ok"; fi
+fi
+
 # --- I3: nothing from the branch runs before the first step --------------------------------
 # A module at the repo root named like one the tool imports. `python3 -` would put the repo
 # root first on the import path; this code must never run, not even under --list.
@@ -792,6 +1042,119 @@ jobs:
 $FIRST
 YML
 done
+
+# --- chela#635: test-LOC baseline drift is named as drift, never as a dependency failure ---
+# The two halves of the real check job that met on drift: `gate-dependency self-test` (the
+# real ci/test-gate-dependencies.sh) and `LOC baselines drift check` (the step text taken
+# from the real ci.yml, not re-typed), run by a copy of the tool in a scratch repository
+# whose only crate is synthetic. Drift is planted in that repository's loc-budget.toml —
+# never in the real one. Scripts the harness allowlists are stubbed, except the real
+# ci/update-loc-baselines.sh and the LOC gate it reads; one gate that needs PyYAML keeps
+# the harness's non-vacuity guard satisfied.
+DRIFTREPO="$SCRATCH/driftrepo"
+mkdir -p "$DRIFTREPO/tools" "$DRIFTREPO/ci" "$DRIFTREPO/scripts" "$DRIFTREPO/crates/probe/src" \
+         "$DRIFTREPO/.github/workflows" "$SCRATCH/driftbin"
+cp "$REAL_TOOL" "$DRIFTREPO/tools/"
+allowlist() {  # allowlist <VARIABLE> — the entries of one list in the real harness
+  sed -n "/^$1=\"\$/,/^\"\$/p" ci/test-gate-dependencies.sh | grep -v '"'
+}
+DRIFT_STUBBED=$( { allowlist NO_DEPS_ALLOWLIST; allowlist NOT_DEPENDENCY_TESTABLE; } | sort -u)
+[ "$(printf '%s\n' "$DRIFT_STUBBED" | grep -c .)" -ge 3 ] ||
+  cant_run "the harness's allowlists could not be read from ci/test-gate-dependencies.sh"
+for f in $DRIFT_STUBBED; do
+  mkdir -p "$DRIFTREPO/$(dirname "$f")"
+  printf '#!/bin/sh\nexit 0\n' > "$DRIFTREPO/$f"
+  chmod +x "$DRIFTREPO/$f"
+done
+for f in ci/test-gate-dependencies.sh ci/update-loc-baselines.sh scripts/loc-gate.sh scripts/loc-count.py; do
+  cp -p "$f" "$DRIFTREPO/$f"
+done
+printf '#!/bin/sh\npython3 -c "import yaml"\n' > "$DRIFTREPO/ci/needs-yaml.sh"
+chmod +x "$DRIFTREPO/ci/needs-yaml.sh"
+printf 'pub fn probe() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn probe() {\n        assert_eq!(super::probe(), 1);\n    }\n}\n' \
+  > "$DRIFTREPO/crates/probe/src/lib.rs"
+drift_budget() {  # drift_budget <test-LOC baseline>
+  printf '[budgets]\nprobe = 1000\n\n[total]\nmax = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
+    > "$DRIFTREPO/loc-budget.toml"
+}
+drift_budget 0
+DRIFT_TEST_LOC=$("$DRIFTREPO/scripts/loc-gate.sh" 2>&1 |
+  sed -n 's/^LOC-GATE ok: *probe = [0-9]* \/ [0-9]* (excluded \([0-9][0-9]*\) test LOC.*/\1/p') || true
+[ -n "$DRIFT_TEST_LOC" ] && [ "$DRIFT_TEST_LOC" -gt 0 ] ||
+  cant_run "the drift fixture's test LOC could not be read from scripts/loc-gate.sh"
+# cargo for the tool's precheck only (no step builds); the host's real GNU timeout and the
+# python3 this test runs with (PyYAML present, checked at the top).
+printf '#!/bin/sh\nexit 0\n' > "$SCRATCH/driftbin/cargo"
+chmod +x "$SCRATCH/driftbin/cargo"
+DRIFT_PATH="$SCRATCH/driftbin:$(dirname "$(command -v python3)"):$BASEPATH"
+python3 - "$DRIFTREPO/.github/workflows/ci.yml" "$DRIFT_PATH" <<'PY' ||
+import sys, yaml
+out, path = sys.argv[1:]
+steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check"]["steps"]
+want = ["gate-dependency self-test", "LOC baselines drift check (advisory, chela#574)"]
+picked = [s for s in steps if s.get("name") in want]
+if [s["name"] for s in picked] != want:
+    sys.exit(f"steps {want} not found, in that order, in the real check job")
+yaml.safe_dump({"env": {"PATH": path},
+                "jobs": {"check": {"steps": [{"name": s["name"], "run": s["run"]} for s in picked]}}},
+               open(out, "w"), sort_keys=False, allow_unicode=True)
+PY
+  cant_run "the drift fixture's workflow could not be built from the real check job"
+dg() { git -C "$DRIFTREPO" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \
+         -c init.defaultBranch=main "$@" >/dev/null 2>&1 || cant_run "git $* failed in the drift repo"; }
+drift_commit() {  # drift_commit <message> — commit everything, level with origin/main
+  dg add -A
+  dg commit -q -m "$1"
+  dg update-ref refs/remotes/origin/main HEAD
+}
+dg init -q
+drift_budget "$DRIFT_TEST_LOC"
+drift_commit synced
+summary() { printf '%s\n' "$OUT" | sed -n '/^LOCAL-GATES summary/,$p'; }
+DEPS_WORDING='allowlisted as dependency-free but exits non-zero'
+SAVED_TOOL=$TOOL
+TOOL="$DRIFTREPO/tools/local-gates.sh"
+
+# Control: in sync, nothing is named — the drift wording is not printed unconditionally.
+if run_tool "drift-control" 0; then
+  if summary | grep -qE 'ADVISORY|DRIFT'; then fail "drift-control: drift reported on synced baselines"
+  elif ! summary | grep -qE '^  PASS .*LOC baselines drift check'; then fail "drift-control: the drift step is not PASS"
+  elif ! summary | grep -qE '^  PASS .*gate-dependency self-test'; then fail "drift-control: the harness step is not PASS"
+  else pass "drift-control: synced baselines — both steps PASS, no drift named, exit 0"; fi
+fi
+
+# Drift planted: the summary names it and the fix; the harness does not mistake it for a
+# dependency problem; the advisory step still does not fail the run.
+drift_budget $((DRIFT_TEST_LOC + 1))
+drift_commit drifted
+if run_tool "drift-named" 0; then
+  if printf '%s\n' "$OUT" | grep -qF "$DEPS_WORDING"; then
+    fail "drift-named: drift reported as a gate-dependency failure"
+  elif ! summary | grep -qE '^  PASS .*gate-dependency self-test'; then
+    fail "drift-named: the gate-dependency step did not pass on drift alone"
+  elif ! summary | grep -qE '^  ADVISORY .*LOC baselines drift check'; then
+    fail "drift-named: the drift step reads as a bare PASS in the summary"
+  elif ! summary | grep -qF 'DRIFT (advisory)' || ! summary | grep -qF 'bash ci/update-loc-baselines.sh --apply'; then
+    fail "drift-named: the summary does not name the drift and the fix command"
+  else pass "drift-named: drift is ADVISORY with 'DRIFT (advisory)' and the --apply command in the summary; the harness passes; exit 0"; fi
+fi
+
+# The other arm: a REAL dependency problem in the same script is still caught, and named as
+# one — the harness was not weakened to get drift past it. Baselines back in sync, so the
+# only thing wrong is the dependency.
+drift_budget "$DRIFT_TEST_LOC"
+sed -i 's/^set -euo pipefail$/&\npython3 -c "import yaml"/' "$DRIFTREPO/ci/update-loc-baselines.sh"
+grep -qx 'python3 -c "import yaml"' "$DRIFTREPO/ci/update-loc-baselines.sh" ||
+  cant_run "could not plant the dependency in the drift repo's update-loc-baselines.sh"
+drift_commit needs-yaml
+if run_tool "drift-real-dep" 1; then
+  if ! printf '%s\n' "$OUT" | grep -qF "ci/update-loc-baselines.sh is $DEPS_WORDING"; then
+    fail "drift-real-dep: a real dependency problem is not reported by the harness"
+  elif ! summary | grep -qE '^  FAIL\(2\) .*gate-dependency self-test'; then
+    fail "drift-real-dep: the harness step did not fail"
+  else pass "drift-real-dep: a third-party import in update-loc-baselines.sh still fails the harness, named as a dependency problem"; fi
+fi
+TOOL=$SAVED_TOOL
 
 # --- I2: the result is bound to the commit CI would test --------------------------------
 wf touchtree <<YML

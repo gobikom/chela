@@ -33,10 +33,11 @@ REPO=$(pwd)
 SHIM=$(mktemp -d)
 TOOL_SHIM=$(mktemp -d)
 PROBE_TREE=$(mktemp -d)
+LOC_FIXTURE=$(mktemp -d)
 # One cleanup, registered once. The previous form reassigned `trap` four times as new
 # temporaries appeared, so each new resource depended on every later reassignment being
 # remembered — and an early `exit` between two of them leaked whatever had not been added yet.
-cleanup() { rm -rf "$SHIM" "$TOOL_SHIM" "$PROBE_TREE"; }
+cleanup() { rm -rf "$SHIM" "$TOOL_SHIM" "$PROBE_TREE" "$LOC_FIXTURE"; }
 trap cleanup EXIT
 
 # Third-party Python modules the gates may rely on. Standard library is not shimmed: a
@@ -83,7 +84,8 @@ EXTERNAL_TOOLS="jq yq"
 #   update-loc-baselines.sh      bash + python3 stdlib (re/sys) over loc-gate.sh output; no
 #                                third-party module. No-arg run is check-only (exit 3 on
 #                                drift, never writes), so running it under the shim here is
-#                                side-effect-free (chela#223 / #462).
+#                                side-effect-free (chela#223 / #462). Run from a SYNCED
+#                                FIXTURE, not the tree — see LOC_FIXTURE below (chela#635).
 #   test-vendored-skills.sh      bash + bun + coreutils diff/find/grep/awk; bun is a hard
 #                                dependency the gate fails closed on (`command -v bun`),
 #                                and is not shimmed here. No third-party Python module, no
@@ -328,6 +330,68 @@ rm -rf "$PROBE_TREE/.github"
 
 INVOKED_SCRIPTS=$(reverse_check "$REPO")
 
+# chela#635. ci/update-loc-baselines.sh reports on DATA as well as code: with no argument it
+# exits 3 when the tree's [test_loc_baseline] pins have drifted from the real test LOC. Run
+# against the tree, that made this harness's verdict depend on the tree's baseline state —
+# drift read here as "allowlisted as dependency-free but exits non-zero … its environment is
+# incomplete", a dependency failure that was not one, while the drift step itself (advisory)
+# passed. So the script's dependency behaviour is tested where the data cannot drift: a
+# minimal tree holding the REAL scripts (copied byte for byte, so it is the code under test)
+# over one synthetic crate whose baseline is derived from the real counter, then proven in
+# sync, and proven able to see drift. Every non-zero exit from it under the shim is then a
+# dependency or environment finding again, with no exception carved out for exit 3; drift in
+# the tree is the drift step's to name, not this harness's.
+LOC_SYNCED_SCRIPT=ci/update-loc-baselines.sh
+mkdir -p "$LOC_FIXTURE/scripts" "$LOC_FIXTURE/ci" "$LOC_FIXTURE/crates/probe/src"
+for f in scripts/loc-gate.sh scripts/loc-count.py ci/update-loc-baselines.sh ci/test-loc-gate.sh; do
+  cp -p "$REPO/$f" "$LOC_FIXTURE/$f"
+done
+cat > "$LOC_FIXTURE/crates/probe/src/lib.rs" <<'RS'
+pub fn probe() -> u32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn probe() {
+        assert_eq!(super::probe(), 1);
+    }
+}
+RS
+loc_fixture_budget() {  # $1 = test-LOC baseline for the probe crate
+  printf '[budgets]\nprobe = 1000\n\n[total]\nmax = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
+    > "$LOC_FIXTURE/loc-budget.toml"
+}
+loc_fixture_budget 0
+LOC_FIXTURE_TEST=$("$LOC_FIXTURE/scripts/loc-gate.sh" 2>&1 \
+  | sed -n 's/^LOC-GATE ok: *probe = [0-9]* \/ [0-9]* (excluded \([0-9][0-9]*\) test LOC.*/\1/p') || true
+if [ -z "$LOC_FIXTURE_TEST" ] || [ "$LOC_FIXTURE_TEST" -eq 0 ]; then
+  echo "GATE-DEPS FAILED: could not derive the synced fixture's test LOC from scripts/loc-gate.sh"
+  echo "  (got '${LOC_FIXTURE_TEST}'). Without it $LOC_SYNCED_SCRIPT cannot be run where its"
+  echo "  result depends only on its code, so its dependency behaviour cannot be tested."
+  exit 2
+fi
+# Sensitivity first: one line of drift must read as drift (exit 3), or "in sync" below means
+# nothing.
+loc_fixture_budget $((LOC_FIXTURE_TEST + 1))
+loc_ec=0; "$LOC_FIXTURE/$LOC_SYNCED_SCRIPT" > /dev/null 2>&1 || loc_ec=$?
+if [ "$loc_ec" -ne 3 ]; then
+  echo "GATE-DEPS FAILED: $LOC_SYNCED_SCRIPT exits $loc_ec on a fixture with planted drift,"
+  echo "  expected 3. The synced fixture cannot be shown to be synced by a check that does not"
+  echo "  see drift."
+  exit 2
+fi
+loc_fixture_budget "$LOC_FIXTURE_TEST"
+loc_ec=0; loc_out=$("$LOC_FIXTURE/$LOC_SYNCED_SCRIPT" 2>&1) || loc_ec=$?
+if [ "$loc_ec" -ne 0 ]; then
+  echo "GATE-DEPS FAILED: the synced fixture for $LOC_SYNCED_SCRIPT is not in sync"
+  echo "  (exit $loc_ec with every dependency present). This is a harness problem, not drift"
+  echo "  in the tree — the tree's loc-budget.toml is never read here."
+  printf '%s\n' "$loc_out" | tail -15
+  exit 2
+fi
+
 for script in $ALL_SCRIPTS; do
   # This file is the harness, not a gate under test.
   [ "$script" = "ci/test-gate-dependencies.sh" ] && continue
@@ -339,7 +403,9 @@ for script in $ALL_SCRIPTS; do
   fi
 
   checked=$((checked + 1))
-  script_out=$(PYTHONPATH="$SHIM" PATH="$TOOL_SHIM:$PATH" "$REPO/$script" 2>&1) && script_ec=0 || script_ec=$?
+  run_root=$REPO
+  [ "$script" = "$LOC_SYNCED_SCRIPT" ] && run_root=$LOC_FIXTURE
+  script_out=$(PYTHONPATH="$SHIM" PATH="$TOOL_SHIM:$PATH" "$run_root/$script" 2>&1) && script_ec=0 || script_ec=$?
   if [ "$script_ec" -eq 0 ]; then
     if allowlisted "$script"; then
       echo "GATE-DEPS ok:   $script passes without third-party modules (allowlisted)"
@@ -359,6 +425,7 @@ for script in $ALL_SCRIPTS; do
     # on a host with no cargo: it failed for an unrelated reason and was counted as a pass
     # of this check. Refuse rather than narrate a cause that was not observed.
     echo "GATE-DEPS FAILED: $script is allowlisted as dependency-free but exits non-zero"
+    [ "$run_root" = "$REPO" ] || echo "  (run from the synced fixture $run_root, so baseline drift in the tree cannot cause this)"
     echo "  under the shim, so nothing was learned about its dependency behaviour. Either"
     echo "  its environment is incomplete (it may need a tool this harness does not shim),"
     echo "  or the allowlist entry is wrong. Both are answers this run cannot pick between."
