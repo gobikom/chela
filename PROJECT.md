@@ -1,8 +1,8 @@
 # PROJECT.md — chela
 
 ## What & Why
-**One-liner:** Lean (CI-enforced LOC budgets, total ceiling 34 600), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.37.0 (2026-09-29): #610 Monitor tool (PR #618, monitor_start/check/stop — session-owned supervisor, autonomous reaper, two-stage redaction pipeline, 6-layer policy parity, process-group kill). Also #609 WebFetch HAL, #606 planning-phase skip, #587 web_search, #578 tool-array trim. LOC budgets: kernel 7585, tools 9800, context 4300, chela 5275, total 41200. Next: #567 auto-progress.
+**One-liner:** Lean (CI-enforced LOC budgets, total ceiling 41 480), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
+**Status:** active — v1.38.0 (2026-10-01): #545 `--self-test` post-deploy smoke test (PRs #622, #628, #630, #634 — ops `chela-deploy` installs a build only on self-test PASS) and `tools/local-gates.sh` (#631/#635, PRs #632, #636 — runs CI's `check` job locally; test-LOC baseline drift is named `DRIFT (advisory)` with the `--apply` command, never a gate-dependency failure). Previous: v1.37.0 #610 Monitor tool. LOC budgets: kernel 7585, tools 9800, providers 7200, context 4300, chela 5550, total 41480. Next: #567 auto-progress.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem

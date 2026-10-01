@@ -45,6 +45,22 @@ or the merger instead of by the executor, during chela#545 and after it:
     `vendor verify …` and `vendor audit self-test` steps, names exactly as `--list`
     prints them — and report them unverified.
   - It covers the `check` job only. `bench-separation` runs on the PR in CI.
+  - A step that exits 0 but printed workflow-command annotations (`::notice::`,
+    `::warning::`, `::error::`) reads `ADVISORY`, with each annotation listed under it.
+    It still counts as a pass; act on what the annotation says. `DRIFT (advisory): … run:
+    bash ci/update-loc-baselines.sh --apply` means the test-LOC baselines drifted: fix them
+    per the loc-budget.toml convention (it is never a gate-dependency failure).
+  - An output-relay `note:` makes the result PARTIAL (exit 3, not a pass; a failed step
+    still makes it exit 1). It is not one of the acceptable PARTIAL reasons above. Paste the
+    note verbatim and act on which one it is:
+    - "step output could not be copied to this script's stdout": our own stdout failed (e.g.
+      the run was piped into `head`). The log is incomplete, but annotations were still
+      collected. Re-run with stdout to a file or a terminal.
+    - "output relay still open 5s after the step ended (a process it left holds the pipe)":
+      the step leaked a background process. Later output and annotations were not seen. Fix
+      the step; re-running will not help.
+    - "the output relay failed": reading the step's output failed. Annotations after that
+      point are missing. Report the step unverified; never count it as a pass.
   - It runs the branch's code with your privileges; it is not a sandbox.
 - A step that fails only on your host is **unverified on the runner**, not
   "pre-existing". Say so and leave it to the orchestrator to run it on goko.
