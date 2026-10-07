@@ -14,7 +14,7 @@
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,11 +60,15 @@ OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
         --interactive         Multi-turn mode: read prompts from stdin, one per line.
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
+                          REPL: /model [--list|<name>] switches models (the only way they change),
+                          /retry resumes the last failed task.
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
                           or chatgpt-codex/ to use a ChatGPT subscription
                           (e.g. chatgpt-codex/gpt-5.5) — see AUTH
+        --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
+                          chela never switches models automatically (chela#627)
         --cwd <dir>           Run with this working directory
         --policy <p>          Policy engine: allow-all | headless. Default:
                           headless if a known credential store exists, else allow-all
@@ -90,6 +94,10 @@ EXIT CODES:
     2   policy denied                3   credential unresolved (provider_auth/startup)
     4   context exhausted            10  internal error (--result write / validation)
     101 panic (no result file)
+
+    A 401/403 mid-run is retried on the same model after 30s/60s/120s (credentials
+    reloaded); then -p exits 3, and --interactive keeps the session (/model, then
+    /retry) — exiting 3 at the end if that auth failure was never resolved.
 
     With --result: $? is authoritative; file exit_code matches $?. Missing file +
     non-zero $? is the signal. SQLite row is best-effort (may lag on write failure).
@@ -270,9 +278,9 @@ struct CommonOptions {
     verbose: bool,
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
-    /// chela#325: direct-API models to fall back to if the primary fails or
-    /// is rate-limited. `agent/` models are rejected at parse time — they
-    /// are subprocess-based, not a direct `ApiClient`.
+    /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
+    /// never switched to automatically. `agent/` models are rejected at parse
+    /// time — they are subprocess-based, not a direct `ApiClient`.
     fallback_models: Vec<String>,
     resume: bool,
     continue_session: bool,
@@ -300,9 +308,9 @@ struct OneShotOptions {
     verbose: bool,
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
-    /// chela#325: direct-API models to fall back to if the primary fails or
-    /// is rate-limited. `agent/` models are rejected at parse time — they
-    /// are subprocess-based, not a direct `ApiClient`.
+    /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
+    /// never switched to automatically. `agent/` models are rejected at parse
+    /// time — they are subprocess-based, not a direct `ApiClient`.
     fallback_models: Vec<String>,
     /// chela#412: write WorkerResult JSON at exit.
     result_path: Option<std::path::PathBuf>,
@@ -1881,7 +1889,7 @@ struct RuntimeBundle {
     is_agent_model: bool,
     mcp_server_count: usize,
     /// chela#518: kept so `/model <name>` can build a client for a model not
-    /// already in the fallback chain — the same inputs `wrap_with_fallback`
+    /// already a candidate — the same inputs `wrap_with_fallback`
     /// used at startup.
     config: ChelaConfig,
     allowed_tools: BTreeSet<String>,
@@ -2593,12 +2601,12 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
         }
     };
 
-    // chela#325: wrap the primary client with FallbackApiClient when
-    // --fallback named any models. No --fallback → api_client passes through
-    // unchanged (AC3). Construction lives in chela_tools::fallback_client,
-    // not here — see that module's doc comment for why (loc-budget.toml).
+    // chela#627: ALWAYS wrap the primary in FallbackApiClient so `/model` can
+    // add and switch candidates; --fallback only pre-builds extra ones.
+    // Construction lives in chela_tools::fallback_client, not here — see that
+    // module's doc comment for why (loc-budget.toml).
     // `--auth subscription` is Anthropic-only (chela#103 M4); threaded through
-    // so an Anthropic fallback candidate resolves the same stored OAuth token
+    // so an Anthropic candidate resolves the same stored OAuth token
     // the primary client used, instead of always requiring an env-var key.
     let use_subscription_auth = options.auth == Some(AuthChoice::Subscription);
     let api_client: Box<dyn chela_kernel::ApiClient> =
@@ -3617,7 +3625,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let process_start = std::time::Instant::now();
     let mut tasks_completed: u32 = 0;
     let mut total_cost_usd: f64 = 0.0;
-    let mut auth_fail_count: u32 = 0;
+    // chela#639 review: the last task failed auth and nothing succeeded since —
+    // reported as exit 3 when the session ends, so drivers still see it. Only a
+    // SUCCESSFUL turn clears it (a later non-auth failure keeps it set); exit 3
+    // is auth-only — other failed turns keep the REPL's exit 0, as before.
+    let mut auth_unresolved = false;
     emitter.emit_lossy(&Event::ProcessStart {
         model: model_for_pricing.clone(),
         cwd: std::env::current_dir()
@@ -3690,9 +3702,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // Clone needed data up front to avoid borrow conflict.
                 let retry_info = select_retry_task(runtime.completed_tasks());
                 match retry_info {
-                    Some((outcome, Some(ts)))
-                        if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
-                    {
+                    Some((outcome, Some(ts))) if is_retryable_outcome(outcome) => {
                         let outcome_str = outcome.as_str();
                         let pending: Vec<_> = ts
                             .acceptance_criteria
@@ -3715,14 +3725,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // helper regression still lands on the right error, not
                     // the "not a failure" arm (review round). The Some(_)
                     // arm below is unreachable by the same invariant
-                    // (helper only yields Failed|Exhausted) — both kept
+                    // (helper only yields retryable outcomes) — both kept
                     // defensively (dev-glm S1 review round).
-                    Some((outcome, None))
-                        if outcome == TaskOutcome::Failed || outcome == TaskOutcome::Exhausted =>
-                    {
+                    Some((outcome, None)) if is_retryable_outcome(outcome) => {
                         // chela#518 review: /retry failures were renderer-only —
                         // silent no-ops in stream-json mode, exactly where the
-                        // all-exhausted recovery hint sends drivers. Emit the
+                        // auth-failure `/model` + `/retry` hint sends drivers. Emit the
                         // event and keep an stderr fallback for both modes.
                         emitter.emit_lossy(&Event::Error {
                             code: "retry_failed".to_string(),
@@ -3949,7 +3957,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
 
         match outcome {
             Ok(summary) => {
-                auth_fail_count = 0;
+                auth_unresolved = false;
                 let cost = pricing_for_model(&model_for_pricing).map(|p| {
                     summary
                         .usage
@@ -4093,30 +4101,29 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
-                // chela#518 Phase 2: every fallback candidate exhausted. The
-                // turn failed but the SESSION is fine — return to the prompt so
-                // the operator can `/model <name>` switch and `/retry` with
-                // full context, instead of abandoning the session (the
-                // 2026-09-20 incident: $200 of context lost because no escape
-                // existed). Non-fatal for the same reason the transient branch
-                // is: the session continues.
-                if error.is_all_exhausted() {
+                // chela#627 (was chela#518's all-exhausted path): auth still
+                // failing after the same-model 30/60/120s backoff. The turn
+                // failed but the SESSION is fine — return to the prompt so the
+                // operator can `/model <name>` switch and `/retry` with full
+                // context; nothing switches automatically. Gated on `code`, so
+                // policy-first precedence lives in exit_outcome_for_turn_error.
+                if code == ExitCode::ProviderAuth {
+                    auth_unresolved = true;
+                    let hint = format!(
+                        "{error} — authentication failed on {model_for_pricing} after retries. \
+                         Use /model <name> to switch, then /retry (or re-send). Your context \
+                         is preserved. If the credential expired, run `chela login` in \
+                         another terminal."
+                    );
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
-                            lock_renderer(renderer).render_error(
-                                "turn_error",
-                                &format!(
-                                    "{error} — ALL models exhausted. Use /model <name> to \
-                                     switch, then /retry. Your context is preserved."
-                                ),
-                                true,
-                            );
+                            lock_renderer(renderer).render_error("turn_error", &hint, true);
                         }
                     }
                     emitter.emit_lossy(&Event::Error {
-                        code: "all_models_exhausted".to_string(),
+                        code: error_code.to_string(),
                         fatal: false,
-                        message: format!("{error} — use /model <name> to switch, then /retry"),
+                        message: hint,
                     });
                     // TurnEnd closes the turn pair the kernel already opened
                     // with on_turn_start (chela#280) — same shape as the
@@ -4126,18 +4133,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         cost_usd: None,
                         context_exhausted: false,
                     });
-                    // The task ended exhausted: close the lifecycle pair and
-                    // archive BEFORE the hint, so /retry finds the task state.
+                    // Close the lifecycle pair and archive so /retry finds
+                    // the task state (select_retry_task accepts AuthExpired).
                     emitter.emit_lossy(&Event::TaskEnd {
                         task_number,
                         turns: 0,
                         cost_usd: 0.0,
                         duration_secs: task_start.elapsed().as_secs_f64(),
-                        exit_reason: Some("all_models_exhausted".to_string()),
+                        exit_reason: Some(error_code.to_string()),
                     });
                     tasks_completed += 1;
                     send_pending_delegation_callback(&mut runtime, &Err(error));
-                    runtime.archive_completed_task(TaskOutcome::Exhausted);
+                    runtime.archive_completed_task(TaskOutcome::AuthExpired);
                     if let Some(ref renderer) = text_renderer {
                         let completed = runtime
                             .completed_tasks()
@@ -4150,7 +4157,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             completed.outcome.as_str(),
                         );
                     }
-                    auth_fail_count = 0;
                     let text_failed = text_renderer
                         .as_ref()
                         .is_some_and(|r| lock_renderer(r).delivery_failed());
@@ -4191,7 +4197,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 // Map error to task outcome for archival.
                 let error_outcome = match code {
-                    ExitCode::ProviderAuth => TaskOutcome::AuthExpired,
                     ExitCode::PolicyBlock => TaskOutcome::PolicyDenied,
                     // chela#512: same archival outcome a `TurnEnd::ContextExhausted`
                     // gets — the context is gone, not the task's logic.
@@ -4215,35 +4220,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         completed.outcome.as_str(),
                     );
                 }
-                if code == ExitCode::ProviderAuth {
-                    if let Err(error) = runtime.reload_credentials() {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[chela] WARNING: credential reload failed: {error}"
-                        );
-                    }
-                    auth_fail_count += 1;
-                    if auth_fail_count >= 3 {
-                        final_code = fail_aware(
-                            &emitter,
-                            text_renderer.as_ref(),
-                            output_format,
-                            ExitCode::ProviderAuth,
-                            "auth_persistent",
-                            "Authentication has failed 3 times. Conversation saved — \
-                             resume with `chela --resume` after fixing credentials.",
-                        );
-                        render_end(&text_renderer);
-                        break;
-                    }
-                    continue;
-                }
                 if code == ExitCode::PolicyBlock {
                     final_code = outcome;
                     render_end(&text_renderer);
                     break;
                 }
-                auth_fail_count = 0;
                 // Other errors: continue with conversation preserved.
                 let text_failed = text_renderer
                     .as_ref()
@@ -4265,6 +4246,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         &mut runtime,
         &Err(chela_kernel::RuntimeError::new("session ended")),
     );
+    if auth_unresolved && final_code == ExitCode::Clean {
+        final_code = ExitCode::ProviderAuth;
+    }
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.
     emitter.emit_lossy(&Event::ProcessEnd {
@@ -4290,18 +4274,26 @@ enum LineAction {
     Send(String),
 }
 
+/// Outcomes `/retry` resumes — chela#627 adds `AuthExpired`, the outcome the
+/// auth-failure hint (`/model <name>`, then `/retry`) archives.
+fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
+    matches!(
+        outcome,
+        TaskOutcome::Failed | TaskOutcome::Exhausted | TaskOutcome::AuthExpired
+    )
+}
+
 /// chela#555: pick the completed task `/retry` should resume. The LAST
-/// `Failed|Exhausted` task WITH saved state, scanning backwards — 0-turn
-/// exhaustion husks (state `None` because `set_task_goal` never ran before
-/// every model 429'd) and later non-failures alike are skipped, so the
-/// recovery flow documented in the all-exhausted hint actually works.
+/// retryable task WITH saved state, scanning backwards — 0-turn husks (state
+/// `None` because `set_task_goal` never ran) and later non-failures alike are
+/// skipped, so the recovery flow in the auth-failure hint actually works.
 fn select_retry_task(
     completed: &[chela_kernel::conversation::CompletedTask],
 ) -> Option<(TaskOutcome, Option<TaskState>)> {
     completed
         .iter()
         .rev()
-        .filter(|t| matches!(t.outcome, TaskOutcome::Failed | TaskOutcome::Exhausted))
+        .filter(|t| is_retryable_outcome(t.outcome))
         .find(|t| t.task_state.is_some())
         .map(|t| (t.outcome, t.task_state.clone()))
 }
@@ -4356,8 +4348,10 @@ fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
     None
 }
 
-/// chela#545: the `/model` (no-arg) body — `Current:` plus the fallback chain — shared by
+/// chela#545: the `/model` (no-arg) body — `Current:` plus the candidate list — shared by
 /// the REPL command and `--self-test`. `renderer` colors the chain; `None` is plain text.
+/// chela#627: the CLI always wraps, so the list is never empty there; an unwrapped
+/// client (tests) just shows `Current:`.
 fn model_summary_lines(
     client: &dyn ApiClient,
     fallback_model: &str,
@@ -4366,10 +4360,7 @@ fn model_summary_lines(
     let models = client.available_models();
     let current = client.active_model().unwrap_or(fallback_model);
     if models.is_empty() {
-        return vec![format!(
-            "Current: {current} (no fallback chain — start with --fallback to enable \
-             /model switching)"
-        )];
+        return vec![format!("Current: {current}")];
     }
     // chela#538: compact chain — strip the redundant provider/ prefix (the group is
     // visible in --list); keep [active] on the current one.
@@ -4389,20 +4380,19 @@ fn model_summary_lines(
             .collect::<Vec<_>>()
             .join(" → ")
     };
-    vec![format!("Current: {current}"), format!("Chain:   {chain}")]
+    vec![format!("Current: {current}"), format!("Models:  {chain}")]
 }
 
-/// chela#518 Phase 1/3: the `/model` REPL command. `None` shows the current
-/// model and fallback chain; `Some("--list")` lists every switchable candidate
-/// grouped by provider; `Some(name)` normalizes the name, switches to it when
-/// it is already in the chain, or builds a new client for it (the same auth
-/// resolution `--fallback` uses), appends it, and switches. A switch never
-/// resets the conversation — messages are model-agnostic, so the next turn
-/// continues with full context on the new model.
+/// chela#518 Phase 1/3: the `/model` REPL command — chela#627: the ONLY way the
+/// active model changes. `None` shows the current model and candidate list;
+/// `Some("--list")` lists every candidate grouped by provider; `Some(name)`
+/// normalizes the name, switches to it when it is already a candidate, or
+/// builds a new client for it (the same auth resolution `--fallback` uses),
+/// appends it, and switches. A switch never resets the conversation — messages
+/// are model-agnostic, so the next turn continues with full context.
 ///
 /// Status output goes to stderr: in stream-json mode the renderer is absent
-/// and stdout must stay pure NDJSON, and in text mode the `MODEL:` banner
-/// follows the `FALLBACK:` stderr precedent.
+/// and stdout must stay pure NDJSON.
 #[allow(clippy::too_many_arguments)]
 fn handle_model_command(
     arg: Option<String>,
@@ -4450,13 +4440,6 @@ fn handle_model_command(
     };
     if arg == "--list" {
         let mut models = runtime.api_client_mut().available_models();
-        if models.is_empty() {
-            info(
-                "Model",
-                &["No fallback chain — start with --fallback to enable /model switching."],
-            );
-            return;
-        }
         models.sort_by(|a, b| a.0.cmp(&b.0));
         // chela#538: auth status per model, from the on-disk credential
         // stores only — no network call. Providers whose tokens live in
@@ -4513,8 +4496,12 @@ fn handle_model_command(
     let normalized = chela_providers::fallback::normalize_model_name(&arg);
     // The startup parser hard-rejects agent/ models for --fallback (they are
     // subprocess clients outside this switching surface) — the runtime command
-    // enforces the same guard so both entry points agree.
-    if normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX) {
+    // enforces the same guard so both entry points agree. chela#639 review: this
+    // checked only chela/, so `/model agent/x` built an unbridged, policy-free
+    // Claude Code client; build_bare_client now refuses both prefixes as well.
+    if normalized.starts_with(chela_providers::AGENT_MODEL_PREFIX)
+        || normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX)
+    {
         out(&format!(
             "[model] agent/ models cannot be switched to at runtime — restart with \
              --model {normalized}"
@@ -4708,11 +4695,6 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
         (ExitCode::PolicyBlock, "policy_capability_denied")
     } else if error.is_auth_failure() {
         (ExitCode::ProviderAuth, "provider_auth")
-    } else if error.is_all_exhausted() {
-        // chela#518: distinct code so one-shot drivers (the delegation pool)
-        // can tell "every model failed" from an ordinary turn failure — the
-        // interactive REPL offers /model recovery; a driver must re-launch.
-        (ExitCode::TaskFailed, "all_models_exhausted")
     } else if error.is_context_exhausted_after_compaction() {
         // chela#512: overflow survived compaction — exit 4 (the same code a
         // `TurnEnd::ContextExhausted` produces) so drivers and the exit hook
@@ -4726,13 +4708,9 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
 /// The recovery advice for a failed turn, keyed on the exit code the REPL
 /// will use (chela#525). Extracted so the /clear arm is pinnable by test —
 /// deleting it would fall through to the "re-send" catch-all chela#512 closed.
+/// (ProviderAuth never reaches here: the REPL's chela#627 auth branch runs first.)
 fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) -> String {
     match code {
-        ExitCode::ProviderAuth => {
-            "Authentication expired — re-run `chela login` in another terminal, \
-            then re-send your message. Your conversation is preserved."
-                .to_string()
-        }
         ExitCode::PolicyBlock => "This action is denied by policy (terminal). Your conversation \
             has been saved — resume with `chela --resume`."
             .to_string(),
@@ -4740,6 +4718,17 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
         // "re-send" advice would dead-loop (same payload, same 413). The
         // honest recovery is a fresh context.
         ExitCode::ContextExhausted => format!("{error} — run `/clear` or start a new session"),
+        // chela#639 review r2: an overflow whose retry budget ran out is wrapped
+        // as retries_exhausted too — re-sending the same payload cannot fit.
+        _ if error.is_context_overflow() => format!(
+            "{error} — run `/clear`, or `/model <name>` to a larger-context model, then `/retry`"
+        ),
+        // chela#639 review: a provider outage outlasted the retries and nothing
+        // switches automatically (chela#627) — point at the manual escape.
+        _ if error.kind() == "retries_exhausted" => format!(
+            "{error} — your conversation is preserved; re-send, or `/model <name>` to switch \
+             models, then `/retry`"
+        ),
         _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
     }
 }
@@ -5565,6 +5554,29 @@ truncated-stream gap"
         let (code, error_code) = exit_outcome_for_turn_error(&error);
         assert_eq!(code, ExitCode::TaskFailed);
         assert_eq!(error_code, "turn_failed");
+    }
+
+    #[test]
+    fn retries_exhausted_advice_points_at_model_switch() {
+        // chela#639 review: nothing fails over automatically any more, so an
+        // outage that outlasts the retries must name the manual escape.
+        let error = RuntimeError::exhausted_retries(RuntimeError::transient("zai returned 502"));
+        let advice = super::interactive_error_advice(ExitCode::TaskFailed, &error);
+        assert!(
+            advice.contains("/model <name>") && advice.contains("/retry"),
+            "{advice}"
+        );
+        let plain = super::interactive_error_advice(ExitCode::TaskFailed, &RuntimeError::new("x"));
+        assert!(!plain.contains("/model"), "{plain}");
+        // r2: an exhausted context-overflow retry points at /clear, not re-send.
+        let overflow = RuntimeError::exhausted_retries(RuntimeError::transient(
+            "zai returned 400: context_length_exceeded",
+        ));
+        let advice = super::interactive_error_advice(ExitCode::TaskFailed, &overflow);
+        assert!(
+            advice.contains("/clear") && !advice.contains("re-send"),
+            "{advice}"
+        );
     }
 
     /// chela#125: env-based credentials must trigger policy activation.
@@ -6631,6 +6643,18 @@ truncated-stream gap"
                 .collect();
         let (_, state) = select_retry_task(&tasks).expect("husks must not block");
         assert_eq!(state.expect("state").goal, "goal-real");
+    }
+
+    #[test]
+    fn retry_selects_auth_expired_task_with_state() {
+        // chela#627: the auth-failure hint says `/model <name>`, then `/retry`.
+        let mut auth = husk(1);
+        auth.outcome = TaskOutcome::AuthExpired;
+        auth.task_state = Some(saved_state("auth"));
+        let (outcome, state) = select_retry_task(&[auth]).expect("AuthExpired is retryable");
+        assert_eq!(outcome, TaskOutcome::AuthExpired);
+        assert_eq!(state.expect("state").goal, "goal-auth");
+        assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
     }
 
     #[test]

@@ -1,0 +1,316 @@
+//! chela#627 (review of PR #639): the mid-run auth-failure contract, driven through the real
+//! binary against a loopback Anthropic mock that answers HTTP 401.
+//!
+//! - `-p`: the same model is retried on the auth backoff schedule, then the run exits 3 with a
+//!   `provider_auth` error event;
+//! - `--interactive`: the session survives — a non-fatal `provider_auth` event, then
+//!   `turn_end` and `task_end`, and the process keeps reading stdin. It exits 3 at EOF only
+//!   because that auth failure was never resolved;
+//! - a transient 401 that clears inside the backoff completes the turn normally.
+//!
+//! `CHELA_AUTH_BACKOFF_SECS=0,0,0` replaces the production 30/60/120 s waits so the whole
+//! file runs in seconds. Every fixture lives under a fresh `std::env::temp_dir()` root.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+const TEXT_SSE: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":1}}}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_delta\n",
+    r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":2}}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+const UNAUTHORIZED: &str = r#"{"type":"error","error":{"type":"authentication_error","message":"mock: invalid x-api-key"}}"#;
+
+/// Fresh sandbox under the OS temp dir: HOME, CHELA_HOME, TMPDIR and the cwd, all empty.
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("chela-627-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for sub in ["home", "chela-home", "tmp", "cwd"] {
+            std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
+        }
+        Self(root)
+    }
+
+    /// Run chela with `args`, feeding `stdin`, against the mock at `base_url`.
+    fn run(&self, base_url: &str, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(args)
+            .current_dir(self.0.join("cwd"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.0.join("home"))
+            .env("CHELA_HOME", self.0.join("chela-home"))
+            .env("TMPDIR", self.0.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", base_url)
+            .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn chela");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin.as_bytes())
+            .expect("write stdin");
+        child.wait_with_output().expect("wait chela")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Drain one HTTP request (headers + Content-Length body).
+fn read_request(stream: &mut TcpStream) -> Option<()> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(())
+}
+
+/// Loopback Anthropic mock: the first `fail_first` requests get HTTP 401, the rest a text
+/// reply. Returns the base URL and the shared request counter.
+fn mock_provider(fail_first: usize) -> (String, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                if read_request(&mut stream).is_none() {
+                    return;
+                }
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let _ = if n < fail_first {
+                    write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{UNAUTHORIZED}",
+                        UNAUTHORIZED.len()
+                    )
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{TEXT_SSE}"
+                    )
+                };
+            });
+        }
+    });
+    (url, count)
+}
+
+/// NDJSON events from stdout, parsed; non-JSON lines are ignored.
+fn events(out: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn of_type<'a>(events: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+    events.iter().filter(|e| e["type"] == kind).collect()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn one_shot_retries_the_same_model_then_exits_3() {
+    let sandbox = Sandbox::new("oneshot");
+    let (url, requests) = mock_provider(usize::MAX);
+    let out = sandbox.run(&url, &["-p", "hi", "--output-format", "stream-json"], "");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{err}");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        4,
+        "1 attempt + 3 auth retries"
+    );
+    assert_eq!(
+        err.matches("retrying same model in 0s").count(),
+        3,
+        "stderr:\n{err}"
+    );
+    let evs = events(&out);
+    let errors = of_type(&evs, "error");
+    assert!(
+        errors.iter().any(|e| e["code"] == "provider_auth"),
+        "no provider_auth error event: {evs:?}"
+    );
+}
+
+#[test]
+fn interactive_keeps_the_session_after_auth_failure() {
+    let sandbox = Sandbox::new("repl");
+    let (url, requests) = mock_provider(usize::MAX);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\n",
+    );
+    let err = stderr(&out);
+    let evs = events(&out);
+    // The failure is reported, but NOT as fatal: the session went back to reading stdin.
+    let auth: Vec<_> = of_type(&evs, "error")
+        .into_iter()
+        .filter(|e| e["code"] == "provider_auth")
+        .collect();
+    assert_eq!(auth.len(), 1, "events: {evs:?}");
+    assert_eq!(
+        auth[0]["fatal"], false,
+        "auth failure must be non-fatal: {evs:?}"
+    );
+    let hint = auth[0]["message"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("/model <name>") && hint.contains("/retry"),
+        "{hint}"
+    );
+    // Lifecycle: error → turn_end → task_end(provider_auth), then the process ends only on EOF.
+    let pos = |pred: &dyn Fn(&serde_json::Value) -> bool| evs.iter().position(pred);
+    let error_at = pos(&|e| e["type"] == "error" && e["code"] == "provider_auth").unwrap();
+    let turn_end_at = pos(&|e| e["type"] == "turn_end").expect("turn_end");
+    let task_end_at = pos(&|e| e["type"] == "task_end").expect("task_end");
+    assert!(
+        error_at < turn_end_at && turn_end_at < task_end_at,
+        "{evs:?}"
+    );
+    assert_eq!(evs[task_end_at]["exit_reason"], "provider_auth");
+    let process_end = of_type(&evs, "process_end");
+    assert_eq!(process_end.len(), 1, "{evs:?}");
+    // Unresolved auth failure is still visible to drivers as exit 3.
+    assert_eq!(process_end[0]["exit_code"], 3, "{evs:?}");
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{err}");
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn interactive_later_success_clears_the_unresolved_auth_exit() {
+    // Turn 1 fails auth on every attempt (1 + 3 retries = 4 requests); the re-sent
+    // message succeeds, so the session must end with exit 0, not 3.
+    let sandbox = Sandbox::new("later");
+    let (url, requests) = mock_provider(4);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\nhi again\n",
+    );
+    let err = stderr(&out);
+    let evs = events(&out);
+    let auth: Vec<_> = of_type(&evs, "error")
+        .into_iter()
+        .filter(|e| e["code"] == "provider_auth")
+        .collect();
+    assert_eq!(auth.len(), 1, "turn 1 fails auth once: {evs:?}");
+    assert!(
+        of_type(&evs, "message")
+            .iter()
+            .any(|e| e["text"] == "recovered"),
+        "turn 2 must complete: {evs:?}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn one_shot_recovers_inside_the_backoff() {
+    let sandbox = Sandbox::new("oneshot-recover");
+    let (url, requests) = mock_provider(1);
+    let out = sandbox.run(&url, &["-p", "hi", "--output-format", "stream-json"], "");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert!(
+        of_type(&events(&out), "message")
+            .iter()
+            .any(|e| e["text"] == "recovered"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn interactive_recovers_when_the_auth_failure_clears() {
+    let sandbox = Sandbox::new("recover");
+    let (url, requests) = mock_provider(2);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\n",
+    );
+    let err = stderr(&out);
+    let evs = events(&out);
+    assert!(
+        !of_type(&evs, "error")
+            .iter()
+            .any(|e| e["code"] == "provider_auth"),
+        "no auth error once it clears: {evs:?}"
+    );
+    assert!(
+        of_type(&evs, "message")
+            .iter()
+            .any(|e| e["text"] == "recovered"),
+        "the turn must complete: {evs:?}"
+    );
+    assert_eq!(
+        err.matches("retrying same model in 0s").count(),
+        2,
+        "stderr:\n{err}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+}

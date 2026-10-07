@@ -3344,7 +3344,7 @@ fn push_output_block(
         // Dropped on purpose (chela#475): chela never requests extended thinking, the block
         // arrives unprompted, and replaying it requires its signature. Before this arm existed
         // the enum rejected the whole message and the turn failed with `unknown variant
-        // thinking` — every later turn of a sticky-fallback session with it. `Unknown` is
+        // thinking` — every later turn of a session whose history held one. `Unknown` is
         // any block type serde did not recognise, kept alive for the same reason. Counted so
         // a turn that had NOTHING else can say why it came back empty (see `warn_if_only_dropped`).
         OutputContentBlock::Thinking { .. }

@@ -729,7 +729,12 @@ chela-policy = 1585
 # 6167 -> 6209 (chela#560 PR-B): CacheControl serialization tests,
 # InputContentBlock cache_control tests.
 # 6209 -> 6249 (chela#576): cached_tokens parsing tests.
-chela-providers = 6250
+# 6250 -> 5967 (chela#627): automatic-failover ring/model-gone tests removed;
+# auth-backoff, no-failover, manual-switch and delegation-forwarding tests added.
+# 5967 -> 6141 (chela#627, PR #639 review r1): mixed 429/auth counters, early
+# recovery, per-turn reset, retry ordering, switched-model state/budget, override.
+# 6141 -> 6152 (chela#627, PR #639 review r2): blank/empty override values rejected.
+chela-providers = 6152
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -786,7 +791,9 @@ chela-rpc = 1012
 # 7481 -> 7553 (chela#610 review r4): reader-drain + worker-owned-pipeline
 # regression tests, deterministic ac24 rewrite, cumulative ac23 accounting.
 # regression tests, deterministic ac24 rewrite, cumulative ac23 accounting.
-chela-tools = 7555
+# 7555 -> 7558 (chela#627): fallback_client tests assert always-wrap + grouping.
+# 7558 -> 7571 (chela#627, PR #639 review r1): build_bare_client refuses agent/.
+chela-tools = 7571
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -871,4 +878,7 @@ chela-transport = 2229
 # + REPL helper tests in main.rs.
 # 2715 -> 2775 (chela#625 + chela#626): timeout/panic/empty-run streaming tests,
 # refused-call naming test, full_run helper.
-chela = 2775
+# 2775 -> 2786 (chela#627): /retry accepts AuthExpired test.
+# 2786 -> 2799 (chela#627, PR #639 review r1): retries_exhausted /model advice test.
+# 2799 -> 2808 (chela#627, PR #639 review r2): exhausted-overflow /clear advice test.
+chela = 2808

@@ -270,8 +270,10 @@ resume(session_id) -> session                           # reattach from SQLite s
   - Two of these are narrower than this list once read as a promise, and are stated as they
     are rather than as they were planned. **3** has two producers: a credential that could
     not be resolved before the run started, and a failed `chela login`. An auth failure that lands
-    once the run is under way — a revoked key, a mid-run expiry — is a turn error and arrives
-    as exit 1, so a wrapper that keys on exit 3 to detect revocation will not see it.
+    once the run is under way — a revoked key, a mid-run expiry — is retried on the same model
+    (30s/60s/120s backoff with a credential reload, chela#627); if it persists, `-p` exits 3
+    (`provider_auth`) and the REPL keeps the session, exiting 3 at the end only if that auth
+    failure was never resolved.
     **4 is implemented as of M3 (chela#108)** and was RESERVED-and-unemitted before it, on
     the rule that a code nothing produces is a claim of support that does not exist. It requires
     the token budget to have said the context was full, and then one of two things: compaction

@@ -64,11 +64,21 @@ chela -p "say hello" --model chatgpt-codex/gpt-5.5   # ChatGPT Codex backend
 chela -p "task" --model chatgpt-codex/gpt-6-astra    # GPT-6 Astra (also: gpt-5.6-sol, gpt-5.6-terra)
 ```
 
-Fallbacks chain on provider/model failure — repeatable, comma-separated:
+chela never switches models automatically (chela#627) — only the interactive
+`/model` command changes the model, so a `-p` run always stays on `--model`.
+`--fallback` (repeatable, comma-separated; no `agent/` models) pre-builds extra
+`/model` candidates; `/model <name>` also builds any non-`agent/` model on demand,
+with or without `--fallback`. Errors are retried on the same model: 429 up to 3
+times, a provider outage by the turn-level retry, and an auth failure (401/403)
+after 30s, 60s and 120s with a credential reload before each retry. When retries
+run out the REPL keeps your context and suggests `/model <name>` then `/retry`;
+`-p` exits 3 on auth (1 otherwise). `CHELA_AUTH_BACKOFF_SECS` (1–5 comma-separated
+seconds, each ≤ 600, e.g. `0,0,0` in tests) overrides the 30/60/120 schedule and is
+announced on stderr; an invalid value is warned and ignored.
 
 ```bash
-chela -p "task" --model glm-5.3 --fallback claude-sonnet-5
-chela -p "task" --model claude-sonnet-5 --fallback glm-5.3,gpt-5.5
+chela --interactive --model glm-5.3 --fallback claude-sonnet-5   # then: /model claude-sonnet-5
+chela --interactive --model claude-sonnet-5 --fallback glm-5.3,gpt-5.5
 ```
 
 Cost/context accounting per model family lives in

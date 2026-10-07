@@ -1,38 +1,15 @@
-//! chela#313 — automatic model fallback chain.
+//! chela#313/#627 — model candidates for manual `/model` switching.
 //!
-//! `FallbackApiClient` wraps several pre-built [`ApiClient`]s behind the same
-//! trait, so the kernel retries a failing turn on the next candidate without
-//! knowing a wrapper is present (F1).
+//! `FallbackApiClient` wraps pre-built [`ApiClient`]s behind the same trait.
+//! Candidates live in **provider groups** ([`ProviderGroup`]) of models
+//! ([`ModelEntry`]). chela#627: there is NO automatic failover — only the
+//! active model is ever called, and only `/model` (`set_active`) moves it.
 //!
-//! ## Two levels (R6)
-//!
-//! Candidates live in **provider groups** ([`ProviderGroup`]), each holding a
-//! list of models ([`ModelEntry`]). Errors are classified three ways:
-//!
-//! - **Provider-down** (502, connection refused, DNS…) — skip the whole group,
-//!   next provider. Another model on the same endpoint would hit the same
-//!   failure (F3).
-//! - **Model-level** (429, rate limit, overloaded) — try the next model in the
-//!   SAME provider group first (F2).
-//! - **Non-retryable** (400/401/403/404, content policy, parse errors, and
-//!   everything not explicitly listed) — stop immediately (F13). The default
-//!   is deliberate: an unknown error retried onto another provider is cost
-//!   spent on a failure mode nobody has classified.
-//!
-//! Both levels are CIRCULAR from the sticky position: models wrap within their
-//! group (active → end → 0 → active-1), providers form a ring tried at most
-//! one full cycle per `stream()` (F9).
-//!
-//! ## Sticky semantics
-//!
-//! `active_group`/`active_model` persist across turns after a success (F5) and
-//! reset to the primary on [`ApiClient::reset_conversation`] (F11) — or when
-//! the sticky model itself reports it is GONE (404 / model not found; F17,
-//! chela#442): a fallback model removed upstream must not lock the session, so
-//! the next turn re-probes the primary. Other non-retryable errors (content
-//! policy, 400, parse) say nothing about model health and keep the position.
-//! Retry counts are local to each `stream()` call (F4): 3 attempts per model
-//! with 200/400 ms backoff (F15, injectable [`Sleeper`]).
+//! Retries stay on the active model, per `stream()` call (F4): model-level
+//! errors (429, overloaded) get 3 attempts with 200/400 ms backoff (F15,
+//! injectable [`Sleeper`]); provider-down and non-retryable errors surface at
+//! once, flags intact (the kernel retries transient ones); auth failures get
+//! [`AUTH_BACKOFF_SECS`] waits with a credential reload before each retry.
 //!
 //! ## Error strings
 //!
@@ -42,8 +19,8 @@
 //! errors — chela#486), `http error: error sending request …` (reqwest
 //! transport, the 2026-08-16 ZAI incident) — plus explicit `status:`/`http`
 //! contexts. Bare numbers never match (R4: a body containing "502" is not a
-//! status). `STATUS_CONTEXTS` uses `" returned "` (label-agnostic) so
-//! classification works regardless of which provider label prefixes it.
+//! status). `STATUS_CONTEXTS` lists one `"<label> returned "` context per known
+//! provider label (a label-agnostic `" returned "` matched body text — chela#486).
 
 use std::io::Write;
 
@@ -55,6 +32,24 @@ use crate::provider::ProviderKind;
 const DEFAULT_MAX_ATTEMPTS: usize = 3;
 /// First backoff between attempts of one model; doubles per attempt.
 const BASE_BACKOFF_MILLIS: u64 = 200;
+/// chela#627: auth retries on the SAME model; credentials reloaded before each.
+pub const AUTH_BACKOFF_SECS: [u64; 3] = [30, 60, 120];
+
+/// chela#639 review: parse a `CHELA_AUTH_BACKOFF_SECS` override — 1 to 5
+/// comma-separated whole seconds, each ≤ 600 (empty or blank segments are
+/// rejected, so a stray empty variable can never silently disable retries).
+/// Lets binary-level tests drive the auth path without real 210 s waits.
+pub fn parse_auth_backoff(raw: &str) -> Result<Vec<u64>, String> {
+    let secs = raw
+        .split(',')
+        .map(|s| s.trim().parse::<u64>().ok().filter(|n| *n <= 600))
+        .collect::<Option<Vec<u64>>>()
+        .ok_or_else(|| format!("expected comma-separated seconds 0-600, got {raw:?}"))?;
+    if secs.len() > 5 {
+        return Err(format!("at most 5 waits, got {}", secs.len()));
+    }
+    Ok(secs)
+}
 
 /// Injectable sleep so tests observe backoff without waiting (F15).
 pub trait Sleeper: Send {
@@ -82,42 +77,28 @@ struct ModelEntry {
     model_name: String,
 }
 
-/// How a model's attempts ended — decides the next move in `stream()`.
-enum ModelFailure {
-    /// Model-specific exhaustion (e.g. 429 × 3) → next model, same provider.
-    ModelExhausted(RuntimeError),
-    /// Provider-wide failure (502, conn refused) → skip the whole group.
-    ProviderDown(RuntimeError),
-    /// Non-retryable → stop everything, surface the error.
-    NonRetryable(RuntimeError),
-}
-
-/// Two-level fallback wrapper: provider groups × model lists, behind
-/// [`ApiClient`] (F1). Built via [`Self::new`] + [`Self::add_model`] /
-/// [`Self::add_provider`] so the CLI can merge the primary into its group
-/// before appending other providers.
+/// Candidate set behind [`ApiClient`] (F1): provider groups × model lists.
+/// Built via [`Self::new`] + [`Self::add_model`] / [`Self::add_provider`] so
+/// the CLI can merge the primary into its group before appending others.
 pub struct FallbackApiClient {
     groups: Vec<ProviderGroup>,
-    /// Sticky position after the last success (F5).
+    /// The active model — moved ONLY by `set_active` (`/model`, chela#627).
     active_group: usize,
     active_model: usize,
     max_attempts: usize,
-    /// Invoked before EVERY candidate switch, with model names (F7).
-    #[allow(clippy::type_complexity)]
-    on_fallback: Option<Box<dyn Fn(&str, &str) + Send>>,
+    auth_backoff_secs: Vec<u64>,
     sleeper: Box<dyn Sleeper>,
-    /// Stored in the wrapper and applied inside `try_model`, so a same-turn
-    /// fallback model still receives the turn's ping routing (F12).
+    /// Stored in the wrapper and applied to the active client inside
+    /// `try_model`, so a `/model` switch still receives the turn's ping
+    /// routing (F12).
     current_ping: Option<PingContext>,
-    /// Stored in the wrapper and applied inside `try_model`, mirroring the
-    /// ping pattern (F12): the kernel pushes task state EVERY turn, before
-    /// any candidate may fail over, so every candidate — including one a
-    /// mid-turn failover lands on — must receive it. Without this, an
-    /// agent/ primary under `--fallback` never sees the live task state:
-    /// its bridge's task tools still execute (the model sees them "work")
-    /// but every mutation dies in the wrapper and nothing persists —
-    /// chela#285 review H1.
+    /// Same pattern for task state: without it an agent/ primary's bridge
+    /// task tools "work" but every mutation dies in the wrapper (chela#285
+    /// review H1).
     current_task_state: Option<TaskState>,
+    /// chela#627 review F1: same pattern for delegation, so a bridge-mode
+    /// `ping_reply` still credits the callback AC (chela#346).
+    current_delegation: Option<chela_context::DelegationInfo>,
     /// chela#397: mirrors the kernel's budget snapshot so BudgetPolicy fires
     /// in bridge mode even when wrapped by FallbackApiClient.
     current_budget_spent: u64,
@@ -134,10 +115,11 @@ impl FallbackApiClient {
             active_group: 0,
             active_model: 0,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
-            on_fallback: None,
+            auth_backoff_secs: AUTH_BACKOFF_SECS.to_vec(),
             sleeper: Box::new(RealSleeper),
             current_ping: None,
             current_task_state: None,
+            current_delegation: None,
             current_budget_spent: 0,
         }
     }
@@ -164,19 +146,42 @@ impl FallbackApiClient {
         self
     }
 
-    /// Set the fallback callback (`fn(from_model, to_model)`), rendered by the
-    /// CLI as a stderr banner.
-    #[must_use]
-    pub fn on_fallback(mut self, cb: impl Fn(&str, &str) + Send + 'static) -> Self {
-        self.on_fallback = Some(Box::new(cb));
-        self
-    }
-
     /// Replace the sleeper (tests inject a recorder).
     #[must_use]
     pub fn with_sleeper(mut self, sleeper: Box<dyn Sleeper>) -> Self {
         self.sleeper = sleeper;
         self
+    }
+
+    /// Replace the auth backoff schedule (default [`AUTH_BACKOFF_SECS`]).
+    #[must_use]
+    pub fn with_auth_backoff(mut self, secs: Vec<u64>) -> Self {
+        self.auth_backoff_secs = secs;
+        self
+    }
+
+    /// Apply a `CHELA_AUTH_BACKOFF_SECS` value (`None` = unset). Binary-level
+    /// tests use `0,0,0`. An invalid value is reported and ignored — the
+    /// default schedule stays, never a silent zero.
+    #[must_use]
+    pub fn with_auth_backoff_override(self, raw: Option<String>) -> Self {
+        let Some(raw) = raw else { return self };
+        match parse_auth_backoff(&raw) {
+            Ok(secs) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] NOTE: CHELA_AUTH_BACKOFF_SECS override active: {secs:?}s"
+                );
+                self.with_auth_backoff(secs)
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: ignoring CHELA_AUTH_BACKOFF_SECS: {error}"
+                );
+                self
+            }
+        }
     }
 
     // ── chela#518: runtime model switching (`/model`) ──
@@ -195,9 +200,8 @@ impl FallbackApiClient {
         })
     }
 
-    /// Move the sticky position to a known candidate. The position is
-    /// user-chosen, so it persists across turns exactly like a success-side
-    /// fallback move (F5).
+    /// Move the active position to a known candidate — the ONLY way it moves
+    /// (chela#627). It persists across turns and `reset_conversation`.
     pub fn set_active(&mut self, group: usize, model: usize) -> Result<(), String> {
         let count = self.groups.get(group).map_or(0, |g| g.models.len());
         if count == 0 || model >= count {
@@ -211,9 +215,8 @@ impl FallbackApiClient {
     /// Append a model as a switchable candidate — the `&mut self` twin of
     /// [`Self::add_model`], which consumes `self` and only runs at startup.
     /// Routes by provider exactly like startup `plan_provider_groups`: a model
-    /// joins the group of its own provider when one exists (so same-provider
-    /// models keep F2 model-level failover between them), and only a genuinely
-    /// new provider opens a new group.
+    /// joins the group of its own provider when one exists, and only a
+    /// genuinely new provider opens a new group.
     pub fn add_model_runtime(&mut self, client: Box<dyn ApiClient>, model_name: String) {
         let provider = provider_name_for_model(&model_name);
         match self
@@ -245,72 +248,65 @@ impl FallbackApiClient {
         out
     }
 
-    /// One model: `max_attempts` tries with 200/400 ms backoff. A
-    /// provider-level error returns immediately — the remaining attempts on
-    /// THIS model cannot help if the endpoint is down, and neither can the
-    /// sibling models the caller will now skip (F3).
-    fn try_model(
-        &mut self,
-        group_idx: usize,
-        model_idx: usize,
-        request: &ApiRequest,
-    ) -> Result<StreamOutcome, ModelFailure> {
-        if let Some(ref ping) = self.current_ping {
-            self.groups[group_idx].models[model_idx]
-                .client
-                .set_ping_context(ping.clone());
+    /// The active model, with retries that never leave it (chela#627).
+    /// Model-level errors (429): `max_attempts` tries, 200/400 ms backoff.
+    /// Provider-down and non-retryable errors: returned at once with their
+    /// flags intact — the kernel retries transient ones itself. Auth
+    /// failures: one retry after each auth-backoff wait (default
+    /// [`AUTH_BACKOFF_SECS`]), reloading credentials first (a rotated key or
+    /// refreshed OAuth token is picked up); the final auth error keeps
+    /// `is_auth_failure()` for exit code 3. Every retry first rolls the client
+    /// back (chela#639 review): a stateful agent/ client that streamed part
+    /// of the failed attempt must not be reused dirty.
+    fn try_active(&mut self, request: &ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        let name = self.active_model_name();
+        let (ping, state) = (self.current_ping.clone(), self.current_task_state.clone());
+        let (delegation, spent) = (self.current_delegation.clone(), self.current_budget_spent);
+        let client = &mut self.groups[self.active_group].models[self.active_model].client;
+        if let Some(ping) = ping {
+            client.set_ping_context(ping);
         }
-        if let Some(ref state) = self.current_task_state {
-            self.groups[group_idx].models[model_idx]
-                .client
-                .set_task_state_context(Some(state.clone()));
-        } else {
-            self.groups[group_idx].models[model_idx]
-                .client
-                .set_task_state_context(None);
-        }
-        self.groups[group_idx].models[model_idx]
-            .client
-            .set_budget_spent(self.current_budget_spent);
-        // chela#511: proactive credential refresh for non-active candidates.
-        // When the primary is GLM, fallback Anthropic tokens may have expired
-        // since startup. reload_credentials() is a no-op when fresh (~0ms).
-        if group_idx != self.active_group || model_idx != self.active_model {
-            if let Err(error) = self.groups[group_idx].models[model_idx]
-                .client
-                .reload_credentials()
-            {
-                let name = &self.groups[group_idx].models[model_idx].model_name;
+        client.set_task_state_context(state);
+        client.set_delegation_context(delegation);
+        client.set_budget_spent(spent);
+        let (mut attempt, mut auth_retry) = (0, 0);
+        loop {
+            let error = match client.stream(request.clone()) {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => error,
+            };
+            if error.is_auth_failure() {
+                let Some(&secs) = self.auth_backoff_secs.get(auth_retry) else {
+                    return Err(error);
+                };
+                auth_retry += 1;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[chela] WARNING: pre-fallback credential refresh failed for {name}: {error}"
+                    "[chela] auth failed on {name} ({error}) — retrying same model in {secs}s \
+                     ({auth_retry}/{})",
+                    self.auth_backoff_secs.len()
                 );
-            }
-        }
-        let mut last_error = None;
-        for attempt in 0..self.max_attempts {
-            let outcome = self.groups[group_idx].models[model_idx]
-                .client
-                .stream(request.clone());
-            match outcome {
-                Ok(outcome) => return Ok(outcome),
-                Err(error) => {
-                    if !is_retryable_error(&error) {
-                        return Err(ModelFailure::NonRetryable(error));
-                    }
-                    if is_provider_error(&error) {
-                        return Err(ModelFailure::ProviderDown(error));
-                    }
-                    last_error = Some(error);
-                    if attempt + 1 < self.max_attempts {
-                        self.sleeper.sleep(BASE_BACKOFF_MILLIS * (1 << attempt));
-                    }
+                client.rollback_failed_turn();
+                self.sleeper.sleep(secs * 1000);
+                if let Err(reload) = client.reload_credentials() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] WARNING: credential reload failed for {name}: {reload}"
+                    );
                 }
+                continue;
             }
+            attempt += 1;
+            if !is_retryable_error(&error)
+                || is_provider_error(&error)
+                || attempt >= self.max_attempts
+            {
+                return Err(error);
+            }
+            client.rollback_failed_turn();
+            self.sleeper
+                .sleep(BASE_BACKOFF_MILLIS * (1 << (attempt - 1)));
         }
-        Err(ModelFailure::ModelExhausted(
-            last_error.expect("the loop only ends after an Err"),
-        ))
     }
 
     fn active_model_name(&self) -> String {
@@ -318,113 +314,11 @@ impl FallbackApiClient {
             .model_name
             .clone()
     }
-
-    fn notify_fallback(&self, from: &str, to: &str) {
-        if let Some(ref cb) = self.on_fallback {
-            cb(from, to);
-        }
-    }
 }
 
 impl ApiClient for FallbackApiClient {
-    #[allow(unused_assignments)]
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-        let num_groups = self.groups.len();
-        let start_group = self.active_group;
-        let start_model = self.active_model;
-        let mut last_error: Option<RuntimeError> = None;
-        let mut last_from = self.active_model_name();
-
-        // 1. Sticky model, 3 attempts.
-        match self.try_model(start_group, start_model, &request) {
-            Ok(outcome) => return Ok(outcome),
-            Err(ModelFailure::NonRetryable(error)) => {
-                // chela#442 (F17): only a GONE sticky model resets the position —
-                // retrying it next turn can never succeed. Request-shaped errors
-                // (content policy, 400, parse) keep sticky: resetting on those
-                // would re-probe a down primary (3 attempts + backoff) every turn.
-                if is_model_gone(&error) {
-                    let gone = self.active_model_name();
-                    self.active_group = 0;
-                    self.active_model = 0;
-                    let primary = self.active_model_name();
-                    eprintln!(
-                        "[chela] fallback: sticky model {gone} is gone ({error}) — \
-                         next turn starts at primary {primary}"
-                    );
-                }
-                return Err(error);
-            }
-            Err(ModelFailure::ProviderDown(error)) => last_error = Some(error),
-            Err(ModelFailure::ModelExhausted(error)) => {
-                last_error = Some(error);
-                // 2. Next models in the SAME group, circular from start_model.
-                let len = self.groups[start_group].models.len();
-                for offset in 1..len {
-                    let mi = (start_model + offset) % len;
-                    let to = self.groups[start_group].models[mi].model_name.clone();
-                    self.notify_fallback(&last_from, &to);
-                    match self.try_model(start_group, mi, &request) {
-                        Ok(outcome) => {
-                            self.active_model = mi;
-                            return Ok(outcome);
-                        }
-                        Err(ModelFailure::NonRetryable(error)) => return Err(error),
-                        Err(ModelFailure::ProviderDown(error)) => {
-                            last_error = Some(error);
-                            last_from = to;
-                            break; // whole group is down → provider ring
-                        }
-                        Err(ModelFailure::ModelExhausted(error)) => {
-                            last_error = Some(error);
-                            last_from = to;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Provider ring: every other group once, circular from start_group.
-        for offset in 1..num_groups {
-            let gi = (start_group + offset) % num_groups;
-            let first = self.groups[gi].models[0].model_name.clone();
-            self.notify_fallback(&last_from, &first);
-            for mi in 0..self.groups[gi].models.len() {
-                if mi > 0 {
-                    let from = self.groups[gi].models[mi - 1].model_name.clone();
-                    let to = self.groups[gi].models[mi].model_name.clone();
-                    self.notify_fallback(&from, &to);
-                }
-                match self.try_model(gi, mi, &request) {
-                    Ok(outcome) => {
-                        self.active_group = gi;
-                        self.active_model = mi;
-                        return Ok(outcome);
-                    }
-                    Err(ModelFailure::NonRetryable(error)) => return Err(error),
-                    Err(ModelFailure::ProviderDown(error)) => {
-                        last_error = Some(error);
-                        break; // skip the rest of this group
-                    }
-                    Err(ModelFailure::ModelExhausted(error)) => {
-                        last_error = Some(error);
-                        last_from = self.groups[gi].models[mi].model_name.clone();
-                    }
-                }
-            }
-        }
-
-        // 4. Ring exhausted → the last ACTUAL error, never a synthetic one (F6).
-        // chela#518 Phase 2: tagged `all_exhausted` so the interactive REPL can
-        // offer `/model` + `/retry` recovery. The message keeps the original
-        // error for display; auth/transient flags are NOT carried over — this
-        // classifies the whole chain, not the last model.
-        Err(RuntimeError::of_known_kind(
-            last_error
-                .expect("step 1 always runs and records an error")
-                .to_string(),
-            "all_exhausted",
-        ))
+        self.try_active(&request)
     }
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
@@ -433,23 +327,18 @@ impl ApiClient for FallbackApiClient {
                 model.client.reset_conversation()?;
             }
         }
-        self.active_group = 0;
-        self.active_model = 0;
+        // chela#627: the active position is the operator's choice — kept.
         self.current_ping = None;
         self.current_task_state = None;
+        self.current_delegation = None;
         Ok(())
     }
 
-    /// chela#378: roll back EVERY candidate, not just the one that failed.
-    /// The fallback loop may have attempted several clients before returning
-    /// the error, and tracking exactly which were attempted is an
-    /// accident-prone second model of `stream()`'s control flow. Rolling
-    /// back all is safe by construction: stateless clients no-op, and any
-    /// subprocess that streamed part of a failed turn is dirty and MUST be
-    /// dropped. Unlike [`Self::reset_conversation`], this never moves the
-    /// sticky group/model position — the conversation continues. (The one
-    /// cross-turn reset is the model-gone case inside `stream()`, F17 /
-    /// chela#442, which has already run by the time the kernel calls this.)
+    /// chela#378: roll back EVERY candidate. Only the active one is ever
+    /// streamed (chela#627), but rolling back all is safe by construction —
+    /// stateless clients no-op, and a candidate that streamed part of a turn
+    /// before a `/model` switch is dirty and MUST be dropped. Like
+    /// [`Self::reset_conversation`], this never moves the active position.
     fn rollback_failed_turn(&mut self) {
         for group in &mut self.groups {
             for model in &mut group.models {
@@ -499,11 +388,9 @@ impl ApiClient for FallbackApiClient {
         self.current_task_state = task_state;
     }
 
-    /// Pull a bridge-mode mutation from the ACTIVE candidate. Polling every
-    /// candidate would be wrong twice over: `take` is destructive, so it
-    /// would steal an update belonging to the active client, and a failed-
-    /// over client's bridge was never sent this turn's context (its
-    /// subprocess is dead anyway).
+    /// Pull a bridge-mode mutation from the ACTIVE candidate — the only one
+    /// that received this turn's state push. `take` is destructive, so
+    /// polling other candidates could only steal or invent updates.
     fn take_task_state_update(&mut self) -> Option<TaskState> {
         self.groups[self.active_group].models[self.active_model]
             .client
@@ -516,6 +403,10 @@ impl ApiClient for FallbackApiClient {
 
     fn set_ping_context(&mut self, ping: PingContext) {
         self.current_ping = Some(ping);
+    }
+
+    fn set_delegation_context(&mut self, delegation: Option<chela_context::DelegationInfo>) {
+        self.current_delegation = delegation;
     }
 
     fn clear_ping_context(&mut self) {
@@ -540,7 +431,16 @@ impl ApiClient for FallbackApiClient {
 
     fn switch_model(&mut self, group: usize, model: usize) -> Result<String, String> {
         FallbackApiClient::set_active(self, group, model)?;
-        Ok(self.active_model_name())
+        let name = self.active_model_name();
+        // chela#511 intent under chela#627: a candidate built hours ago may
+        // hold a stale token — refresh at switch time, best-effort.
+        if let Err(error) = self.groups[group].models[model].client.reload_credentials() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: credential refresh on switch to {name} failed: {error}"
+            );
+        }
+        Ok(name)
     }
 
     fn add_model_runtime(
@@ -604,7 +504,7 @@ const MODEL_PHRASES: &[&str] = &[
     "overloaded",
     "at capacity",
 ];
-/// chela#472: request-level errors that no fallback can fix — the conversation
+/// chela#472: request-level errors that no retry or model switch can fix — the conversation
 /// itself is the problem. Checked BEFORE provider/model phrases so a wrapper
 /// status (e.g. 502 "bad gateway" from the Responses API) does not mask them.
 /// Uses the shared constant from chela-context to stay in sync with
@@ -617,23 +517,6 @@ fn has_status_context(lower: &str, code: &str) -> bool {
         .any(|ctx| lower.contains(&format!("{ctx}{code}")))
 }
 
-/// chela#442 (F17): the model itself no longer exists at the provider — the
-/// one NonRetryable class where staying sticky can never recover. Matches the
-/// strings the providers render for a removed/unknown model plus a contextual
-/// 404 (a bare "404" in a body never matches, same rule as the status table).
-const MODEL_GONE_PHRASES: &[&str] = &[
-    "model_not_found",
-    "model not found",
-    "does not exist or you do not have access",
-    "no such model",
-    "unknown model",
-];
-
-fn is_model_gone(error: &RuntimeError) -> bool {
-    let lower = error.to_string().to_lowercase();
-    has_status_context(&lower, "404") || MODEL_GONE_PHRASES.iter().any(|p| lower.contains(p))
-}
-
 /// Whether the error is worth retrying at all (model OR provider level).
 /// Conservative: anything unclassified is `false` (R2 decision, F13).
 #[must_use]
@@ -641,8 +524,8 @@ pub fn is_retryable_error(error: &RuntimeError) -> bool {
     !matches!(classify(error), Class::NonRetryable)
 }
 
-/// Whether the error is provider-WIDE: skip the remaining models of the
-/// group and move to the next provider (F16).
+/// Whether the error is provider-WIDE (F16): the endpoint is down, so more
+/// attempts on the active model cannot help — surface it at once.
 #[must_use]
 pub fn is_provider_error(error: &RuntimeError) -> bool {
     matches!(classify(error), Class::Provider)
@@ -658,6 +541,7 @@ enum Class {
 /// transport phrases so "408 request timeout" lands on the MODEL row, not the
 /// transport row.
 fn classify(error: &RuntimeError) -> Class {
+    // Auth gets its own backoff in `try_active`, before classify is consulted.
     if error.is_auth_failure() {
         return Class::NonRetryable;
     }
@@ -674,7 +558,7 @@ fn classify(error: &RuntimeError) -> Class {
     // Errors marked transient at the ApiError→RuntimeError mapping site are
     // always transport-class (the endpoint failed mid-stream), and
     // "error decoding response body" matches NO transport phrase below —
-    // without this check fallback would treat a retryable body-decode fault
+    // without this check the wrapper would treat a retryable body-decode fault
     // as terminal because the words are unrecognised.
     if error.is_transient() {
         return Class::Provider;
@@ -790,6 +674,13 @@ mod tests {
         task_goals: Arc<Mutex<Vec<String>>>,
         /// A pending update `take_task_state_update` hands out once.
         pending_update: Arc<Mutex<Option<TaskState>>>,
+        /// chela#627 F1: recorded `set_delegation_context` callers (None → "<none>").
+        delegations: Arc<Mutex<Vec<String>>>,
+        /// Recorded `set_budget_spent` values.
+        budgets: Arc<Mutex<Vec<u64>>>,
+        /// Shared event log (stream/reload/rollback); share with a
+        /// `RecordingSleeper::log` to assert cross-object ordering.
+        log: Arc<Mutex<Vec<String>>>,
     }
 
     impl ScriptedClient {
@@ -805,6 +696,9 @@ mod tests {
                 rollbacks: Arc::new(Mutex::new(0)),
                 task_goals: Arc::new(Mutex::new(Vec::new())),
                 pending_update: Arc::new(Mutex::new(None)),
+                delegations: Arc::new(Mutex::new(Vec::new())),
+                budgets: Arc::new(Mutex::new(Vec::new())),
+                log: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -844,6 +738,7 @@ mod tests {
     impl ApiClient for ScriptedClient {
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             *self.attempts.lock().unwrap() += 1;
+            self.log.lock().unwrap().push("stream".to_string());
             let mut script = self.outcomes.lock().unwrap();
             if script.len() > 1 {
                 script.pop_front().unwrap()
@@ -862,10 +757,12 @@ mod tests {
 
         fn rollback_failed_turn(&mut self) {
             *self.rollbacks.lock().unwrap() += 1;
+            self.log.lock().unwrap().push("rollback".to_string());
         }
 
         fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
             *self.reloads.lock().unwrap() += 1;
+            self.log.lock().unwrap().push("reload".to_string());
             match self.reload_error.lock().unwrap().clone() {
                 Some(error) => Err(RuntimeError::auth(error)),
                 None => Ok(()),
@@ -887,30 +784,34 @@ mod tests {
         fn take_task_state_update(&mut self) -> Option<TaskState> {
             self.pending_update.lock().unwrap().take()
         }
+
+        fn set_delegation_context(&mut self, delegation: Option<chela_context::DelegationInfo>) {
+            let caller = delegation.map_or_else(|| "<none>".to_string(), |d| d.caller);
+            self.delegations.lock().unwrap().push(caller);
+        }
+
+        fn set_budget_spent(&mut self, spent: u64) {
+            self.budgets.lock().unwrap().push(spent);
+        }
     }
 
     #[derive(Clone, Default)]
     struct RecordingSleeper {
         slept: Arc<Mutex<Vec<u64>>>,
+        log: Arc<Mutex<Vec<String>>>,
     }
 
     impl Sleeper for RecordingSleeper {
         fn sleep(&self, millis: u64) {
             self.slept.lock().unwrap().push(millis);
+            self.log.lock().unwrap().push(format!("sleep {millis}"));
         }
-    }
-
-    /// Shared capture of fallback notifications, from→to.
-    #[derive(Clone, Default)]
-    struct Notifications {
-        switches: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     fn wrapper(
         clients: Vec<ScriptedClient>,
         group_layout: Vec<usize>,
         sleeper: RecordingSleeper,
-        notes: Notifications,
     ) -> FallbackApiClient {
         // group_layout: how many models per group, in order.
         assert_eq!(group_layout.iter().sum::<usize>(), clients.len());
@@ -943,14 +844,6 @@ mod tests {
                 idx += 1;
             }
         }
-        let notes_for_cb = notes.clone();
-        fb = fb.on_fallback(move |from, to| {
-            notes_for_cb
-                .switches
-                .lock()
-                .unwrap()
-                .push((from.to_string(), to.to_string()));
-        });
         fb.with_sleeper(Box::new(sleeper))
     }
 
@@ -963,15 +856,9 @@ mod tests {
 
     #[test]
     fn fallback_primary_3_retries() {
-        // F2/F15: a model-level error gets 3 attempts on the SAME model
-        // before anything else is tried.
+        // F15: a model-level error gets 3 attempts on the SAME model.
         let primary = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let mut fb = wrapper(
-            vec![primary.clone()],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![primary.clone()], vec![1], RecordingSleeper::default());
         assert!(fb.stream(request()).is_err());
         assert_eq!(primary.attempts(), 3);
     }
@@ -981,72 +868,9 @@ mod tests {
         // F15: 3 total attempts = exactly two sleeps, 200 ms then 400 ms.
         let sleeper = RecordingSleeper::default();
         let primary = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let mut fb = wrapper(
-            vec![primary],
-            vec![1],
-            sleeper.clone(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![primary], vec![1], sleeper.clone());
         assert!(fb.stream(request()).is_err());
         assert_eq!(*sleeper.slept.lock().unwrap(), vec![200, 400]);
-    }
-
-    #[test]
-    fn wrapper_single_group_retries_models() {
-        // F2: 429 on opus → sonnet (SAME provider) is tried and succeeds.
-        let notes = Notifications::default();
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus.clone(), sonnet.clone()],
-            vec![2],
-            RecordingSleeper::default(),
-            notes.clone(),
-        );
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(opus.attempts(), 3);
-        assert_eq!(sonnet.attempts(), 1);
-        assert_eq!(
-            *notes.switches.lock().unwrap(),
-            vec![("opus".to_string(), "sonnet".to_string())]
-        );
-    }
-
-    #[test]
-    fn provider_down_skips_remaining_models() {
-        // F3: 502 on opus → sonnet (same group) is SKIPPED → glm tried.
-        let opus = ScriptedClient::new("opus", ScriptedClient::provider_down_502());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
-        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus, sonnet.clone(), glm],
-            vec![2, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(sonnet.attempts(), 0, "provider-down must skip the group");
-    }
-
-    #[test]
-    fn fallback_sticky_after_success() {
-        // F5: success on glm → the NEXT turn starts at glm, not at opus.
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let glm = ScriptedClient::new("glm", vec![Err(err("status: 429")), Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus.clone(), glm.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
-        assert!(fb.stream(request()).is_ok());
-        let opus_attempts_after_turn1 = opus.attempts();
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(
-            opus.attempts(),
-            opus_attempts_after_turn1,
-            "sticky: turn 2 must start at the successful model"
-        );
     }
 
     #[test]
@@ -1061,12 +885,7 @@ mod tests {
                 Ok(ok_outcome()),
             ],
         );
-        let mut fb = wrapper(
-            vec![primary.clone()],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![primary.clone()], vec![1], RecordingSleeper::default());
         assert!(fb.stream(request()).is_err());
         assert_eq!(primary.attempts(), 3);
         assert!(fb.stream(request()).is_ok(), "counts are per-turn");
@@ -1075,7 +894,7 @@ mod tests {
 
     #[test]
     fn fallback_non_retryable_immediate() {
-        // F13: 403 stops everything — no model OR provider fallback, 1 attempt.
+        // F13: 403 returns at once — 1 attempt, no switch (chela#627).
         let opus = ScriptedClient::new("opus", vec![Err(err("status: 403 forbidden"))]);
         let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
         let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
@@ -1083,7 +902,6 @@ mod tests {
             vec![opus.clone(), sonnet.clone(), glm.clone()],
             vec![2, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
         let error = fb.stream(request()).expect_err("403 must surface");
         assert!(error.to_string().contains("403"));
@@ -1092,317 +910,374 @@ mod tests {
         assert_eq!(glm.attempts(), 0);
     }
 
-    #[test]
-    fn fallback_all_exhausted_last_error() {
-        // F6: everything exhausted → the LAST model's actual error, verbatim.
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
-        let gpt = ScriptedClient::new(
-            "gpt",
-            vec![Err(err("status: 429 rate limit on the last model"))],
-        );
-        let mut fb = wrapper(
-            vec![opus, glm, gpt],
-            vec![1, 1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
-        let error = fb.stream(request()).expect_err("all models exhausted");
-        assert!(
-            error.to_string().contains("last model"),
-            "expected the last actual error, got: {error}"
-        );
+    // ── chela#627: no automatic failover; auth backs off on the same model ──
+
+    fn auth_err() -> Result<StreamOutcome, RuntimeError> {
+        Err(RuntimeError::auth("zai returned 401 Unauthorized"))
     }
 
     #[test]
-    fn fallback_provider_ring_circular() {
-        // F9: glm starts as primary (index 0), succeeds turn 1 → sticky.
-        // Turn 2: glm fails → ring continues: opus (next), gpt (wrap). Each 3 attempts.
+    fn auth_failure_retries_same_model_with_30_60_120_backoff() {
+        let sleeper = RecordingSleeper::default();
         let glm = ScriptedClient::new(
             "glm",
-            vec![
-                Ok(ok_outcome()),                   // turn 1: succeeds → sticky on glm
-                Err(err("status: 429 rate limit")), // turn 2: exhausts (3 attempts)
-                Err(err("status: 429 rate limit")),
-                Err(err("status: 429 rate limit")),
-            ],
+            vec![auth_err(), auth_err(), auth_err(), Ok(ok_outcome())],
         );
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let gpt = ScriptedClient::new("gpt", ScriptedClient::exhausted_429());
-        let mut fb = wrapper(
-            vec![glm.clone(), opus.clone(), gpt.clone()],
-            vec![1, 1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![glm.clone(), gpt.clone()], vec![1, 1], sleeper.clone());
+        assert!(fb.stream(request()).is_ok(), "the 3rd auth retry recovers");
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![30_000, 60_000, 120_000]
         );
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!((opus.attempts(), gpt.attempts()), (0, 0));
+        assert_eq!((glm.attempts(), gpt.attempts()), (4, 0));
+    }
+
+    #[test]
+    fn auth_failure_exhausts_backoff_and_returns_auth_error() {
+        let sleeper = RecordingSleeper::default();
+        let glm = ScriptedClient::new("glm", vec![auth_err()]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![glm.clone(), gpt.clone()], vec![1, 1], sleeper.clone());
+        let error = fb.stream(request()).expect_err("auth never recovers");
+        assert!(error.is_auth_failure(), "auth flag must survive: {error}");
+        assert_eq!(sleeper.slept.lock().unwrap().len(), 3);
+        assert_eq!((glm.attempts(), gpt.attempts()), (4, 0));
+    }
+
+    #[test]
+    fn auth_retry_reloads_credentials_before_each_attempt() {
+        let glm = ScriptedClient::new("glm", vec![auth_err()]);
+        glm.fail_reload("still bad");
+        let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default());
         assert!(fb.stream(request()).is_err());
-        // Ring order from glm: opus (next), then gpt (wrap). All tried 3x.
-        assert_eq!(opus.attempts(), 3);
-        assert_eq!(gpt.attempts(), 3);
+        assert_eq!(
+            glm.reloads(),
+            3,
+            "a failing reload is warned, retries continue"
+        );
     }
 
     #[test]
-    fn non_retryable_resets_sticky_to_primary() {
-        // chela#442: sticky on gpt (index 2) after GLM outage. gpt returns 404
-        // (NonRetryable). Next turn must start at primary (glm, index 0), not
-        // retry gpt forever.
-        let glm = ScriptedClient::new(
-            "glm",
-            vec![
-                Err(err("status: 429 rate limit")), // turn 1: exhaust
-                Err(err("status: 429 rate limit")),
-                Err(err("status: 429 rate limit")),
-                Ok(ok_outcome()), // turn 3: primary works again
-            ],
-        );
-        let sonnet = ScriptedClient::new(
-            "sonnet",
-            vec![
-                Err(err("status: 429 rate limit")), // turn 1: exhaust
-                Err(err("status: 429 rate limit")),
-                Err(err("status: 429 rate limit")),
-            ],
-        );
-        let gpt = ScriptedClient::new(
-            "gpt",
-            vec![
-                Ok(ok_outcome()),                             // turn 1: succeeds → sticky
-                Err(err("status: 404 model does not exist")), // turn 2: NonRetryable
-            ],
-        );
+    fn no_automatic_failover_on_provider_down() {
+        let glm = ScriptedClient::new("glm", ScriptedClient::provider_down_502());
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
+        let sleeper = RecordingSleeper::default();
+        let mut fb = wrapper(vec![glm.clone(), gpt.clone()], vec![1, 1], sleeper.clone());
+        let error = fb.stream(request()).expect_err("502 surfaces");
+        assert!(error.to_string().contains("502"));
+        assert_eq!((glm.attempts(), gpt.attempts()), (1, 0));
+        assert!(sleeper.slept.lock().unwrap().is_empty());
+        assert_eq!(fb.active_model(), Some("glm"));
+    }
+
+    #[test]
+    fn no_automatic_failover_on_429() {
+        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
         let mut fb = wrapper(
             vec![glm.clone(), sonnet.clone(), gpt.clone()],
             vec![2, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
-        assert!(
-            fb.stream(request()).is_ok(),
-            "turn 1: gpt fallback succeeds"
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(
+            (glm.attempts(), sonnet.attempts(), gpt.attempts()),
+            (3, 0, 0)
         );
-        assert!(fb.stream(request()).is_err(), "turn 2: gpt 404 fails");
-        let (glm_t2, sonnet_t2, gpt_t2) = (glm.attempts(), sonnet.attempts(), gpt.attempts());
-        // Key assertion: sticky reset to primary, so turn 3 starts AND ends at glm —
-        // nothing else is touched, and the dead gpt is never retried.
-        assert!(fb.stream(request()).is_ok(), "turn 3: glm primary works");
-        assert_eq!(glm.attempts(), glm_t2 + 1, "turn 3 must start at glm");
-        assert_eq!(sonnet.attempts(), sonnet_t2, "turn 3 must not reach sonnet");
-        assert_eq!(gpt.attempts(), gpt_t2, "turn 3 must not retry the dead gpt");
+        assert_eq!(fb.active_model(), Some("glm"));
     }
 
     #[test]
-    fn non_retryable_request_error_keeps_sticky() {
-        // chela#442 review: a request-shaped NonRetryable error (content policy)
-        // on the sticky model says nothing about the model's health — sticky
-        // must NOT reset, or a down primary gets re-probed (3 attempts + backoff)
-        // on every subsequent turn.
-        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
-        let gpt = ScriptedClient::new(
-            "gpt",
-            vec![
-                Ok(ok_outcome()),           // turn 1: succeeds via ring → sticky
-                Err(err("content policy")), // turn 2: NonRetryable, request-shaped
-                Ok(ok_outcome()),           // turn 3: still sticky on gpt
-            ],
-        );
+    fn model_gone_does_not_move_position() {
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Err(err("status: 404 model does not exist"))]);
         let mut fb = wrapper(
             vec![glm.clone(), gpt.clone()],
             vec![1, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
-        assert!(
-            fb.stream(request()).is_ok(),
-            "turn 1: gpt via ring succeeds"
-        );
-        let glm_t1 = glm.attempts();
-        assert!(
-            fb.stream(request()).is_err(),
-            "turn 2: content policy fails"
-        );
-        assert!(fb.stream(request()).is_ok(), "turn 3: gpt still sticky");
-        assert_eq!(
-            glm.attempts(),
-            glm_t1,
-            "turn 3 must not re-probe the down primary"
-        );
-        assert_eq!(gpt.attempts(), 3, "turn 3 starts at the sticky gpt");
+        fb.set_active(1, 0).expect("switch to gpt");
+        assert!(fb.stream(request()).is_err());
+        assert!(fb.stream(request()).is_err(), "still on gpt next turn");
+        assert_eq!((glm.attempts(), gpt.attempts()), (0, 2));
     }
 
     #[test]
-    fn is_model_gone_classification() {
-        for gone in [
-            "status: 404 model does not exist",
-            "anthropic api returned 404 Not Found: The model `gpt-5.5` does not exist or you do not have access to it.",
-            "model_not_found",
-        ] {
-            assert!(is_model_gone(&err(gone)), "case: {gone}");
-        }
-        for kept in [
-            "content policy",
-            "status: 400 bad request",
-            "json parse error",
-            "token 404 in body",
-        ] {
-            assert!(!is_model_gone(&err(kept)), "case: {kept}");
-        }
-    }
-
-    #[test]
-    fn model_circular_within_sticky_group() {
-        // R6 #27: sticky on models[1] of a 3-model group; it exhausts →
-        // models[2], then WRAPS to models[0]. Earlier siblings are not skipped.
-        let opus = ScriptedClient::new(
-            "opus",
-            vec![
-                Err(err("status: 429")), // turn 1: exhausts (attempts 1-3)
-                Err(err("status: 429")),
-                Err(err("status: 429")),
-                Ok(ok_outcome()), // turn 2 wrap: succeeds
-            ],
-        );
-        let sonnet = ScriptedClient::new(
-            "sonnet",
-            vec![
-                Ok(ok_outcome()),                   // turn 1: succeeds → sticky (0,1)
-                Err(err("status: 429 rate limit")), // turn 2: exhausts (attempts 2-4)
-                Err(err("status: 429")),
-                Err(err("status: 429")),
-            ],
-        );
-        let haiku = ScriptedClient::new(
-            "haiku",
-            vec![Err(err("status: 429 rate limit on haiku"))], // turn 2: exhausts
-        );
-        let mut fb = wrapper(
-            vec![opus.clone(), sonnet.clone(), haiku.clone()],
-            vec![3],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
-        // Turn 1: opus exhausts → sonnet succeeds. Sticky = (group 0, model 1).
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(sonnet.attempts(), 1);
-        // Turn 2: sonnet exhausts → haiku (model 2) exhausts → WRAP to opus,
-        // which now succeeds. The ring within the group covered every model.
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(haiku.attempts(), 3);
-        assert_eq!(opus.attempts(), 4, "the wrap must retry models[0]");
-    }
-
-    #[test]
-    fn model_switch_callback_all_groups() {
-        // R6 #26/F7: callback fires before EVERY candidate switch — model to
-        // model inside the active group, and the first model of a new group.
-        let notes = Notifications::default();
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", ScriptedClient::provider_down_502());
+    fn manual_switch_survives_reset_conversation() {
         let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
         let mut fb = wrapper(
-            vec![opus, sonnet, glm],
-            vec![2, 1],
-            RecordingSleeper::default(),
-            notes.clone(),
-        );
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(
-            *notes.switches.lock().unwrap(),
-            vec![
-                ("opus".to_string(), "sonnet".to_string()),
-                ("sonnet".to_string(), "glm".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn fallback_reset_all_back_to_primary() {
-        // F11: sticky on glm → reset_conversation() → back to the primary,
-        // every inner client reset, ping context dropped.
-        let opus = ScriptedClient::new(
-            "opus",
-            vec![
-                Err(err("status: 429")),
-                Err(err("status: 429")),
-                Err(err("status: 429")),
-                Ok(ok_outcome()),
-            ],
-        );
-        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus.clone(), glm.clone()],
+            vec![glm.clone(), gpt.clone()],
             vec![1, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
-        assert!(fb.stream(request()).is_ok()); // sticky → glm
-        fb.set_ping_context(PingContext {
-            caller: "psak".to_string(),
-            tmux_target: None,
-            reply_path: "/tmp/x".to_string(),
-        });
+        fb.set_active(1, 0).expect("switch to gpt");
         fb.reset_conversation().expect("reset");
-        assert_eq!(*glm.resets.lock().unwrap(), 1);
-        assert_eq!(*opus.resets.lock().unwrap(), 1);
-        // Turn after reset starts at the primary (opus), which now succeeds.
+        assert_eq!(
+            (*glm.resets.lock().unwrap(), *gpt.resets.lock().unwrap()),
+            (1, 1)
+        );
         assert!(fb.stream(request()).is_ok());
-        assert_eq!(opus.attempts(), 4);
+        assert_eq!((glm.attempts(), gpt.attempts()), (0, 1));
     }
 
     #[test]
-    fn fallback_ping_context_applied_to_same_turn_fallback() {
-        // F12: the wrapper stores the ping context; the model the SAME turn
-        // falls back to receives it.
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+    fn ping_context_reaches_manually_switched_model() {
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
         let mut fb = wrapper(
-            vec![opus, sonnet.clone()],
-            vec![2],
+            vec![glm.clone(), gpt.clone()],
+            vec![1, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
+        fb.set_active(1, 0).expect("switch to gpt");
         fb.set_ping_context(PingContext {
             caller: "psak".to_string(),
             tmux_target: Some("cw-1".to_string()),
             reply_path: "/tmp/reply".to_string(),
         });
         assert!(fb.stream(request()).is_ok());
-        assert_eq!(sonnet.ping_callers(), vec!["psak".to_string()]);
+        assert_eq!(gpt.ping_callers(), vec!["psak".to_string()]);
+        assert!(glm.ping_callers().is_empty());
     }
 
     #[test]
-    fn fallback_task_state_context_reaches_every_candidate() {
-        // chela#285 review H1: the kernel pushes task state every turn; the
-        // wrapper must forward it so an agent/ primary under --fallback does
-        // not run its bridge task tools against `None`.
+    fn delegation_context_reaches_active_client() {
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus.clone()],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
+        let mut fb = wrapper(vec![opus.clone()], vec![1], RecordingSleeper::default());
+        fb.set_delegation_context(Some(chela_context::DelegationInfo {
+            caller: "psak".to_string(),
+            caller_tmux: None,
+            reply_path: None,
+            task_id: None,
+            issue: None,
+            repo: None,
+            ping_form: true,
+        }));
+        assert!(fb.stream(request()).is_ok());
+        fb.reset_conversation().expect("reset");
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *opus.delegations.lock().unwrap(),
+            vec!["psak".to_string(), "<none>".to_string()]
         );
+    }
+
+    #[test]
+    fn switch_model_reloads_credentials_on_new_active() {
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
+        gpt.fail_reload("expired");
+        let mut fb = wrapper(
+            vec![glm.clone(), gpt.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+        );
+        let boxed: &mut dyn ApiClient = &mut fb;
+        assert_eq!(
+            boxed.switch_model(1, 0),
+            Ok("gpt".to_string()),
+            "reload failure is a warning"
+        );
+        assert_eq!((glm.reloads(), gpt.reloads()), (0, 1));
+        assert_eq!(boxed.active_model(), Some("gpt"));
+    }
+
+    #[test]
+    fn fallback_task_state_context_reaches_active_client() {
+        // chela#285 review H1: the kernel pushes task state every turn; the
+        // wrapper must forward it so a wrapped agent/ primary does not run
+        // its bridge task tools against `None`.
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![opus.clone()], vec![1], RecordingSleeper::default());
         fb.set_task_state_context(Some(TaskState::new("ship it")));
         assert!(fb.stream(request()).is_ok());
         assert_eq!(opus.recorded_task_goals(), vec!["ship it".to_string()]);
     }
 
     #[test]
-    fn fallback_task_state_context_applied_to_same_turn_fallback() {
-        // Mirror of F12: the candidate a mid-turn failover lands on must
-        // still get the turn's task state.
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+    fn task_state_and_budget_reach_only_the_switched_model() {
+        // chela#639 review: after /model, the turn's state and budget go to
+        // the NEW active client only, and its bridge update flows back.
+        let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
         let mut fb = wrapper(
-            vec![opus, sonnet.clone()],
-            vec![2],
+            vec![glm.clone(), gpt.clone()],
+            vec![1, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
+        fb.set_active(1, 0).expect("switch to gpt");
         fb.set_task_state_context(Some(TaskState::new("ship it")));
+        fb.set_budget_spent(42);
+        gpt.stage_update("mutated on gpt");
+        glm.stage_update("must stay unread");
         assert!(fb.stream(request()).is_ok());
-        assert_eq!(sonnet.recorded_task_goals(), vec!["ship it".to_string()]);
+        assert_eq!(gpt.recorded_task_goals(), vec!["ship it".to_string()]);
+        assert_eq!(*gpt.budgets.lock().unwrap(), vec![42]);
+        assert!(glm.recorded_task_goals().is_empty());
+        assert!(glm.budgets.lock().unwrap().is_empty());
+        let update = fb.take_task_state_update().expect("gpt's update");
+        assert_eq!(update.goal, "mutated on gpt");
+    }
+
+    // ── chela#639 review: auth/quick-retry counter edge cases ──
+
+    #[test]
+    fn mixed_429_and_auth_use_independent_counters() {
+        let sleeper = RecordingSleeper::default();
+        let script = vec![
+            Err(err("status: 429 slow down")),
+            auth_err(),
+            Err(err("status: 429 slow down")),
+            Ok(ok_outcome()),
+        ];
+        let glm = ScriptedClient::new("glm", script);
+        let mut fb = wrapper(vec![glm.clone()], vec![1], sleeper.clone());
+        assert!(
+            fb.stream(request()).is_ok(),
+            "the auth wait must not eat the 429 budget"
+        );
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![200, 30_000, 400]);
+        assert_eq!(glm.attempts(), 4);
+
+        // Auth first, then 429 until the quick budget runs out: the 429 wins,
+        // and its error (not an auth error) surfaces.
+        let sleeper = RecordingSleeper::default();
+        let script = vec![auth_err(), Err(err("status: 429 slow down"))];
+        let glm = ScriptedClient::new("glm", script);
+        let mut fb = wrapper(vec![glm.clone()], vec![1], sleeper.clone());
+        let error = fb.stream(request()).expect_err("429 exhausts");
+        assert!(!error.is_auth_failure(), "{error}");
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![30_000, 200, 400]);
+        assert_eq!(glm.attempts(), 4);
+    }
+
+    #[test]
+    fn auth_recovery_stops_the_backoff_early() {
+        for (failures, expected) in [(1, vec![30_000]), (2, vec![30_000, 60_000])] {
+            let sleeper = RecordingSleeper::default();
+            let mut script: Vec<_> = (0..failures).map(|_| auth_err()).collect();
+            script.push(Ok(ok_outcome()));
+            let glm = ScriptedClient::new("glm", script);
+            let mut fb = wrapper(vec![glm.clone()], vec![1], sleeper.clone());
+            assert!(fb.stream(request()).is_ok());
+            assert_eq!(*sleeper.slept.lock().unwrap(), expected);
+            assert_eq!(glm.reloads(), failures);
+        }
+    }
+
+    #[test]
+    fn auth_backoff_restarts_every_turn() {
+        let sleeper = RecordingSleeper::default();
+        let glm = ScriptedClient::new("glm", vec![auth_err()]);
+        let mut fb = wrapper(vec![glm.clone()], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_err());
+        assert!(fb.stream(request()).is_err());
+        let expected = [30_000, 60_000, 120_000].repeat(2);
+        assert_eq!(*sleeper.slept.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn auth_retry_ending_on_another_class_returns_that_error() {
+        // [auth, 502]: the 502 surfaces at once with its own classification.
+        let sleeper = RecordingSleeper::default();
+        let glm = ScriptedClient::new(
+            "glm",
+            vec![
+                auth_err(),
+                Err(RuntimeError::transient("zai returned 502 Bad Gateway")),
+            ],
+        );
+        let mut fb = wrapper(vec![glm.clone()], vec![1], sleeper.clone());
+        let error = fb.stream(request()).expect_err("502 surfaces");
+        assert!(error.is_transient() && !error.is_auth_failure(), "{error}");
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![30_000]);
+        // [auth, 400]: a non-retryable error after an auth retry also surfaces as-is.
+        let glm = ScriptedClient::new("glm", vec![auth_err(), Err(err("status: 400 bad request"))]);
+        let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default());
+        let error = fb.stream(request()).expect_err("400 surfaces");
+        assert!(error.to_string().contains("400") && !error.is_auth_failure());
+        assert_eq!(glm.attempts(), 2);
+    }
+
+    #[test]
+    fn auth_retry_order_is_rollback_sleep_reload_stream() {
+        let sleeper = RecordingSleeper::default();
+        let mut glm = ScriptedClient::new("glm", vec![auth_err(), Ok(ok_outcome())]);
+        glm.log = Arc::clone(&sleeper.log);
+        let mut fb = wrapper(vec![glm], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *sleeper.log.lock().unwrap(),
+            vec!["stream", "rollback", "sleep 30000", "reload", "stream"]
+        );
+    }
+
+    #[test]
+    fn quick_retry_rolls_the_client_back_before_each_retry() {
+        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
+        let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default());
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(*glm.rollbacks.lock().unwrap(), 2, "3 attempts = 2 retries");
+    }
+
+    #[test]
+    fn custom_auth_backoff_schedule_is_used() {
+        let sleeper = RecordingSleeper::default();
+        let glm = ScriptedClient::new("glm", vec![auth_err()]);
+        let mut fb =
+            wrapper(vec![glm.clone()], vec![1], sleeper.clone()).with_auth_backoff(vec![0, 0]);
+        assert!(fb.stream(request()).expect_err("auth").is_auth_failure());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![0, 0]);
+        assert_eq!(glm.attempts(), 3);
+        let glm = ScriptedClient::new("glm", vec![auth_err()]);
+        let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default())
+            .with_auth_backoff(Vec::new());
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(glm.attempts(), 1, "empty schedule = no auth retry");
+    }
+
+    #[test]
+    fn auth_backoff_override_applies_or_keeps_default() {
+        let run = |raw: Option<&str>| {
+            let sleeper = RecordingSleeper::default();
+            let glm = ScriptedClient::new("glm", vec![auth_err()]);
+            let mut fb = wrapper(vec![glm], vec![1], sleeper.clone())
+                .with_auth_backoff_override(raw.map(str::to_string));
+            let _ = fb.stream(request());
+            let slept = sleeper.slept.lock().unwrap().clone();
+            slept
+        };
+        assert_eq!(run(None), vec![30_000, 60_000, 120_000]);
+        assert_eq!(run(Some("0,0")), vec![0, 0]);
+        assert_eq!(
+            run(Some("bogus")),
+            vec![30_000, 60_000, 120_000],
+            "invalid keeps default"
+        );
+    }
+
+    #[test]
+    fn parse_auth_backoff_accepts_and_rejects() {
+        assert_eq!(parse_auth_backoff("0,0,0"), Ok(vec![0, 0, 0]));
+        assert_eq!(parse_auth_backoff(" 1, 2 "), Ok(vec![1, 2]));
+        assert_eq!(parse_auth_backoff("0"), Ok(vec![0]));
+        // chela#639 review r2: blank values never silently disable retries.
+        for bad in [
+            "",
+            " ",
+            "30,,60",
+            "1,",
+            "x",
+            "1,-2",
+            "601",
+            "1,1,1,1,1,1",
+            "1.5",
+        ] {
+            assert!(parse_auth_backoff(bad).is_err(), "{bad} must be rejected");
+        }
     }
 
     #[test]
@@ -1410,12 +1285,7 @@ mod tests {
         // The bridge's mutation must survive the wrapper: `take` on the
         // wrapper must reach the ACTIVE client's pending update, exactly once.
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus.clone()],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![opus.clone()], vec![1], RecordingSleeper::default());
         opus.stage_update("mutated in bridge");
         assert!(fb.stream(request()).is_ok());
         let update = fb.take_task_state_update().expect("update must flow back");
@@ -1428,12 +1298,7 @@ mod tests {
     fn fallback_task_state_update_returns_none_when_no_bridge_mutated() {
         // The default (pre-fix) behaviour for direct-API clients: None.
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![opus], vec![1], RecordingSleeper::default());
         assert!(fb.stream(request()).is_ok());
         assert!(fb.take_task_state_update().is_none());
     }
@@ -1443,12 +1308,7 @@ mod tests {
         // reset_conversation must drop the stored task state with the ping
         // context — stale state must not survive into a new conversation.
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus.clone()],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![opus.clone()], vec![1], RecordingSleeper::default());
         fb.set_task_state_context(Some(TaskState::new("old goal")));
         fb.reset_conversation().expect("reset");
         fb.set_task_state_context(None);
@@ -1465,7 +1325,6 @@ mod tests {
             vec![opus.clone(), sonnet.clone()],
             vec![2],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
         fb.set_ping_context(PingContext {
             caller: "a".to_string(),
@@ -1584,7 +1443,7 @@ mod tests {
     fn non_retryable_context_length_exceeded_despite_502_wrapper() {
         // chela#472: the Responses API wraps context_length_exceeded in a 502
         // "bad gateway". Without the REQUEST_ERROR_PHRASES check, "bad gateway"
-        // matches PROVIDER_PHRASES and the fallback skips the entire group.
+        // matches PROVIDER_PHRASES and the error is treated as provider-down.
         let error_msg = "anthropic api returned 502 Bad Gateway \
             (responses_stream_error): error (context_length_exceeded): \
             Your input exceeds the context window of this model.";
@@ -1622,7 +1481,7 @@ mod tests {
         assert!(!is_provider_error(&err("parse error: token 502 in body")));
     }
 
-    // ── group planning (R6 #29, F17 shape) ──
+    // ── group planning (R6 #29) ──
 
     #[test]
     fn primary_merged_into_provider_group() {
@@ -1702,7 +1561,6 @@ mod tests {
             vec![a.clone(), b.clone(), c.clone()],
             vec![1, 1, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
 
         fb.reload_credentials()
@@ -1719,12 +1577,7 @@ mod tests {
         let b = ScriptedClient::new("b", vec![Ok(ok_outcome())]);
         a.fail_reload("a expired");
         b.fail_reload("b expired");
-        let mut fb = wrapper(
-            vec![a, b],
-            vec![1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![a, b], vec![1, 1], RecordingSleeper::default());
 
         let error = fb
             .reload_credentials()
@@ -1773,26 +1626,21 @@ mod tests {
     /// streamed part of the failed turn must be dropped.
     #[test]
     fn rollback_failed_turn_reaches_all_clients() {
-        let a = ScriptedClient::new("a", vec![Err(err("status: 429 slow down"))]);
+        let a = ScriptedClient::new("a", vec![Err(err("status: 403 forbidden"))]);
         let b = ScriptedClient::new(
             "b",
             vec![Err(err("anthropic api returned 502 Bad Gateway"))],
         );
         let c = ScriptedClient::new("c", vec![Err(err("connection refused"))]);
         let clients = vec![a.clone(), b.clone(), c.clone()];
-        let mut fb = wrapper(
-            clients,
-            vec![1, 1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(clients, vec![1, 1, 1], RecordingSleeper::default());
 
-        // Drain the ring so every client is attempted and the call fails.
+        // The active client fails at once (non-retryable: no in-loop rollback).
         let result = fb.stream(ApiRequest {
             system_prompt: Vec::new(),
             messages: Vec::new(),
         });
-        assert!(result.is_err(), "fixture: the ring must exhaust");
+        assert!(result.is_err(), "fixture: the active client must fail");
 
         fb.rollback_failed_turn();
         for (client, name) in [(a.clone(), "a"), (b.clone(), "b"), (c.clone(), "c")] {
@@ -1802,7 +1650,7 @@ mod tests {
                 "rollback must reach client {name}"
             );
         }
-        // And it must NOT have reset the sticky position semantics —
+        // And it must NOT touch the active position or reset anything —
         // reset_conversation is the conversation-ENDING call; rollback is not.
         assert_eq!(*a.resets.lock().unwrap(), 0);
     }
@@ -1838,22 +1686,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_labeled_model_gone_detection() {
-        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
-            let msg = format!("{provider} returned 404 Not Found: model not found");
-            assert!(
-                is_model_gone(&err(&msg)),
-                "'{provider} returned 404' with model phrase must be model-gone"
-            );
-        }
-        let contextual_404 = "zai returned 404 Not Found: {}";
-        assert!(
-            is_model_gone(&err(contextual_404)),
-            "contextual 404 from labeled provider must be model-gone"
-        );
-    }
-
-    #[test]
     fn body_text_with_status_code_does_not_false_positive_via_status_contexts() {
         // The body mentions "returned 502" but no known provider label
         // prefixes it — STATUS_CONTEXTS must NOT match "upstream returned 502".
@@ -1872,16 +1704,15 @@ mod tests {
     // ── chela#518: runtime model switching (/model) ──
 
     #[test]
-    fn set_active_moves_sticky_position() {
-        // /model <name> within the chain: the sticky position moves and the
-        // NEXT stream() starts there (same F5 persistence as a fallback move).
+    fn set_active_moves_active_position() {
+        // /model <name> among the candidates: the active position moves and
+        // persists across turns until the next /model (chela#627).
         let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
         let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
         let mut fb = wrapper(
             vec![opus, glm.clone()],
             vec![1, 1],
             RecordingSleeper::default(),
-            Notifications::default(),
         );
         assert_eq!(fb.active_model(), Some("opus"));
         fb.set_active(1, 0).expect("valid indices");
@@ -1897,18 +1728,13 @@ mod tests {
     #[test]
     fn set_active_rejects_out_of_range() {
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![opus],
-            vec![1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let mut fb = wrapper(vec![opus], vec![1], RecordingSleeper::default());
         assert!(fb.set_active(0, 1).is_err());
         assert!(fb.set_active(5, 0).is_err());
         assert_eq!(
             fb.active_model(),
             Some("opus"),
-            "failed switch keeps sticky"
+            "failed switch keeps the active model"
         );
     }
 
@@ -1917,12 +1743,7 @@ mod tests {
     fn find_model_returns_position() {
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
         let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
-        let fb = wrapper(
-            vec![opus, glm],
-            vec![1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let fb = wrapper(vec![opus, glm], vec![1, 1], RecordingSleeper::default());
         assert_eq!(fb.find_model("opus"), Some((0, 0)));
         assert_eq!(fb.find_model("glm"), Some((1, 0)));
         assert_eq!(fb.find_model("missing"), None);
@@ -1941,7 +1762,7 @@ mod tests {
     }
 
     // chela#518 review: runtime adds route by provider, matching startup
-    // plan_provider_groups — same-provider models share a group (F2 failover),
+    // plan_provider_groups — same-provider models share a group,
     // only a new provider opens one.
     #[test]
     fn add_model_runtime_routes_to_matching_provider_group() {
@@ -2006,35 +1827,10 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_returns_all_exhausted_kind() {
-        // Phase 2: ring exhaustion is TAGGED, not just the last raw error —
-        // the interactive REPL keys its /model + /retry recovery on this.
-        let opus = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
-        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
-        let mut fb = wrapper(
-            vec![opus, glm],
-            vec![1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
-        let error = fb.stream(request()).expect_err("all models 429");
-        assert!(error.is_all_exhausted(), "ring exhaustion is tagged");
-        assert!(
-            error.to_string().contains("429"),
-            "original message preserved for display"
-        );
-    }
-
-    #[test]
     fn available_models_marks_active() {
         let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
         let glm = ScriptedClient::new("glm", vec![Ok(ok_outcome())]);
-        let fb = wrapper(
-            vec![opus, glm],
-            vec![1, 1],
-            RecordingSleeper::default(),
-            Notifications::default(),
-        );
+        let fb = wrapper(vec![opus, glm], vec![1, 1], RecordingSleeper::default());
         let models = fb.available_models();
         assert_eq!(models.len(), 2);
         assert!(models[0].2, "primary is active at start");

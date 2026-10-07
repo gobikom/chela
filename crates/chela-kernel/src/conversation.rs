@@ -134,8 +134,8 @@ pub trait ApiClient {
     fn set_budget_spent(&mut self, _spent: u64) {}
 
     /// chela#472: the model name that actually serviced the last `stream()`
-    /// call. Fallback clients override this — it may differ from the primary
-    /// `--model` when a fallback fired. The conversation loop uses it to
+    /// call. The candidate wrapper overrides this — it differs from the
+    /// primary `--model` after a `/model` switch. The conversation loop uses it to
     /// re-derive the context window after a model switch.
     fn active_model(&self) -> Option<&str> {
         None
@@ -148,7 +148,8 @@ pub trait ApiClient {
         None
     }
 
-    /// chela#518: move the sticky position to a known candidate; returns the
+    /// chela#518: move the active model to a known candidate (chela#627: the
+    /// only way it changes); returns the
     /// model name now active. `Err` when the client cannot switch (a bare,
     /// unwrapped client) or the indices are out of range.
     fn switch_model(&mut self, _group: usize, _model: usize) -> Result<String, String> {
@@ -167,7 +168,7 @@ pub trait ApiClient {
     }
 
     /// chela#518: every switchable candidate as `(provider, model, is_active)`
-    /// for `/model` display — empty for clients without a fallback chain.
+    /// for `/model` display — empty for an unwrapped client (tests).
     fn available_models(&self) -> Vec<(String, String, bool)> {
         Vec::new()
     }
@@ -546,8 +547,8 @@ impl RuntimeError {
     /// out, this one means compaction itself gave up — different remedies.
     ///
     /// The overflow phrase is kept inside the message so
-    /// [`Self::is_context_overflow`] still classifies it — fallback chains and
-    /// any future re-classification keep working.
+    /// [`Self::is_context_overflow`] still classifies it — the candidate
+    /// wrapper's retry classification and any future one keep working.
     #[must_use]
     pub fn context_exhausted_after_compaction(inner: RuntimeError) -> Self {
         Self {
@@ -604,15 +605,6 @@ impl RuntimeError {
     pub fn is_context_overflow(&self) -> bool {
         let lower = self.message.to_lowercase();
         CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
-    }
-
-    /// chela#518 Phase 2: every fallback candidate failed — set by
-    /// `FallbackApiClient` when its provider ring is exhausted, so the
-    /// interactive REPL can offer `/model` + `/retry` recovery instead of
-    /// failing the session.
-    #[must_use]
-    pub fn is_all_exhausted(&self) -> bool {
-        self.known_kind == Some("all_exhausted")
     }
 
     /// chela#512: whether this error is a context overflow that already went
@@ -2843,12 +2835,8 @@ where
         }
     }
 
-    pub fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
-        self.api_client.reload_credentials()
-    }
-
     /// chela#518: mutable access to the boxed API client so the `/model`
-    /// command can switch or extend the fallback chain at runtime.
+    /// command can switch or extend the candidate list at runtime.
     pub fn api_client_mut(&mut self) -> &mut C {
         &mut self.api_client
     }
@@ -3172,7 +3160,7 @@ where
             // Direct API path (unchanged)
             let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)?;
             if let Some(usage) = usage {
-                // chela#472: re-derive context window when fallback switches models.
+                // chela#472: re-derive context window when `/model` switches models.
                 if let Some(model) = self.api_client.active_model() {
                     let new_window = context_window_for_model(model);
                     if new_window != self.usage_tracker.context_window_size() {
@@ -4505,7 +4493,7 @@ mod tests {
 
     // chela#518: a client that does not override the switching surface must
     // degrade to the documented defaults — None/Err/empty — never panic. This
-    // is the bare (no --fallback) session's /model behavior, on the same
+    // is an unwrapped client's /model behavior (tests; the CLI always wraps), on the same
     // Box<dyn ApiClient> path production uses.
     #[test]
     fn default_model_switching_surface_degrades_gracefully() {
@@ -6021,7 +6009,7 @@ mod tests {
             error.kind()
         );
         assert_eq!(error.kind(), "context_exhausted_after_compaction");
-        // Still recognisable as an overflow for fallback re-classification.
+        // Still recognisable as an overflow for the wrapper's retry classification.
         assert!(error.is_context_overflow());
         // NOT transient: retrying the identical payload cannot succeed.
         assert!(!error.is_transient());
@@ -6062,7 +6050,7 @@ mod tests {
         let inner = RuntimeError::new("413: context_length_exceeded");
         let wrapped = RuntimeError::context_exhausted_after_compaction(inner);
         // The message must still match a CONTEXT_OVERFLOW_PHRASES entry so
-        // provider-side fallback classification keeps seeing an overflow.
+        // provider-side retry classification keeps seeing an overflow.
         assert!(wrapped.is_context_overflow());
         assert!(wrapped.to_string().contains("context_length_exceeded"));
     }
