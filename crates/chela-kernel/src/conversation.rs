@@ -1145,6 +1145,8 @@ pub enum TaskOutcome {
     Exhausted,
     AuthExpired,
     PolicyDenied,
+    /// chela#624: a delegation auto-closed on its callback with work ACs unverified.
+    Replied,
 }
 
 impl TaskOutcome {
@@ -1156,6 +1158,7 @@ impl TaskOutcome {
             Self::Exhausted => "exhausted",
             Self::AuthExpired => "auth_expired",
             Self::PolicyDenied => "policy_denied",
+            Self::Replied => "replied",
         }
     }
 }

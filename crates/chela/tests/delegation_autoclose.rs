@@ -1,0 +1,292 @@
+//! chela#624: an interactive delegated task closes itself once its completion callback has
+//! gone out, even when the model ends its turn with `AssistantStopped` instead of calling
+//! the done tool. Driven through the real binary against a loopback Anthropic mock:
+//!
+//! - the model answers the delegation with a `ping_reply` tool call, then a plain text
+//!   reply (end_turn → `AssistantStopped`). The task must close with
+//!   `task_end.exit_reason == "delegation_callback_sent"` and the reply file must exist;
+//! - a delegation the model never answers stays open: no such `task_end`.
+//!
+//! Every fixture lives under a fresh `std::env::temp_dir()` root; the tmux target named in
+//! the delegation prefix does not exist, so `ping_reply` falls back to the reply file only.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+const PING_REPLY_SSE: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"ping_reply","input":{}}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"message\": \"done: CHELA624\"}"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_delta\n",
+    r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":5,"output_tokens":9}}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+const TEXT_SSE: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"m2","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":1}}}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"replied"}}"#,
+    "\n\n",
+    "event: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\n",
+    "event: message_delta\n",
+    r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":2}}"#,
+    "\n\n",
+    "event: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+/// Fresh sandbox under the OS temp dir: HOME, CHELA_HOME, TMPDIR and the cwd, all empty.
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("chela-624-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for sub in ["home", "chela-home", "tmp", "cwd/reply"] {
+            std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
+        }
+        Self(root)
+    }
+
+    fn reply_dir(&self) -> PathBuf {
+        self.0.join("cwd/reply")
+    }
+
+    fn run(&self, base_url: &str, stdin: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(["--interactive", "--output-format", "stream-json"])
+            .current_dir(self.0.join("cwd"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.0.join("home"))
+            .env("CHELA_HOME", self.0.join("chela-home"))
+            .env("TMPDIR", self.0.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", base_url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn chela");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin.as_bytes())
+            .expect("write stdin");
+        child.wait_with_output().expect("wait chela")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Read one HTTP request (headers + Content-Length body); returns the body text.
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Answer the first request that offers `ping_reply` with a ping_reply call.
+    Reply,
+    /// Never call ping_reply: always answer with text.
+    Never,
+    /// Call ping_reply only once a ping from `vera` (another caller) is in the
+    /// conversation — the reply goes to vera, not to the armed delegation.
+    OtherCaller,
+}
+
+/// Loopback Anthropic mock; returns the URL and every request body it received.
+fn mock_provider(mode: Mode) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = std::sync::Arc::clone(&seen);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let captured = std::sync::Arc::clone(&captured);
+            std::thread::spawn(move || {
+                let Some(body) = read_request(&mut stream) else {
+                    return;
+                };
+                captured.lock().unwrap().push(body.clone());
+                let fresh = body.contains(r#""name":"ping_reply""#)
+                    && !body.contains(r#""type":"tool_result""#);
+                let call = match mode {
+                    Mode::Reply => fresh,
+                    Mode::Never => false,
+                    Mode::OtherCaller => fresh && body.contains("Ping from vera"),
+                };
+                let sse = if call { PING_REPLY_SSE } else { TEXT_SSE };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
+                );
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn events(out: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn count(evs: &[serde_json::Value], kind: &str, field: &str, value: &str) -> usize {
+    evs.iter()
+        .filter(|e| e["type"] == kind && e[field] == value)
+        .count()
+}
+
+fn delegation_prompt(sandbox: &Sandbox) -> String {
+    format!(
+        "[Ping from psak | tmux:chela-624-no-such-session | reply:{}] please check the build\n",
+        sandbox.reply_dir().display()
+    )
+}
+
+#[test]
+fn delegated_task_closes_once_its_callback_went_out() {
+    let sandbox = Sandbox::new("closes");
+    let (url, bodies) = mock_provider(Mode::Reply);
+    // The /retry after the close proves the archive outcome: a task closed with its
+    // work AC unverified is archived as `replied` (retryable), not `done`.
+    let stdin = format!("{}/retry\n", delegation_prompt(&sandbox));
+    let out = sandbox.run(&url, &stdin);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let evs = events(&out);
+    let reply = std::fs::read_to_string(sandbox.reply_dir().join("reply.md"))
+        .unwrap_or_else(|e| panic!("reply.md must exist ({e}); stderr:\n{err}"));
+    assert!(reply.contains("done: CHELA624"), "{reply}");
+    assert_eq!(
+        count(&evs, "task_end", "exit_reason", "delegation_callback_sent"),
+        1,
+        "events: {evs:?}\nstderr:\n{err}"
+    );
+    assert!(
+        !err.contains("auto-callback sent"),
+        "the write-once callback must not be sent twice:\n{err}"
+    );
+    let bodies = bodies.lock().unwrap();
+    assert!(
+        bodies.iter().any(|b| b.contains("(failed: replied)")),
+        "/retry must resume the task archived as replied; requests: {}",
+        bodies.len()
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+}
+
+#[test]
+fn unanswered_delegation_stays_open() {
+    let sandbox = Sandbox::new("open");
+    let (url, bodies) = mock_provider(Mode::Never);
+    let out = sandbox.run(&url, &delegation_prompt(&sandbox));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let evs = events(&out);
+    // Anchors: the delegation was armed (ping_reply offered) and the turn ran to an
+    // AssistantStopped end — so "no close" below is the guard working, not a crash.
+    assert!(
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains(r#""name":"ping_reply""#)),
+        "the delegation must be armed; stderr:\n{err}"
+    );
+    assert_eq!(
+        count(&evs, "turn_end", "stop_reason", "assistant_stopped"),
+        1,
+        "{evs:?}"
+    );
+    assert_eq!(
+        count(&evs, "task_end", "exit_reason", "delegation_callback_sent"),
+        0,
+        "{evs:?}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+}
+
+#[test]
+fn reply_to_another_caller_does_not_close_the_delegation() {
+    let sandbox = Sandbox::new("other");
+    std::fs::create_dir_all(sandbox.0.join("cwd/vera")).expect("vera reply dir");
+    let (url, _bodies) = mock_provider(Mode::OtherCaller);
+    let vera = format!(
+        "[Ping from vera | tmux:chela-624-no-such-session | reply:{}] status?\n",
+        sandbox.0.join("cwd/vera").display()
+    );
+    let stdin = format!("{}{vera}", delegation_prompt(&sandbox));
+    let out = sandbox.run(&url, &stdin);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let evs = events(&out);
+    assert!(
+        sandbox.0.join("cwd/vera/reply.md").is_file(),
+        "the reply to vera must land; stderr:\n{err}"
+    );
+    assert_eq!(
+        count(&evs, "task_end", "exit_reason", "delegation_callback_sent"),
+        0,
+        "{evs:?}"
+    );
+    assert_eq!(
+        count(&evs, "turn_end", "stop_reason", "assistant_stopped"),
+        2,
+        "{evs:?}"
+    );
+}

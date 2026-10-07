@@ -145,6 +145,23 @@ impl TaskState {
             phase_total: None,
         }
     }
+
+    /// chela#624: the delegation `callback` AC has passed — the delegator already has
+    /// its result (the callback is write-once).
+    #[must_use]
+    pub fn callback_passed(&self) -> bool {
+        self.acceptance_criteria
+            .iter()
+            .any(|ac| ac.id == "callback" && ac.status == AcStatus::Passed)
+    }
+
+    /// chela#624 review: every AC other than the delegation `callback` has passed.
+    #[must_use]
+    pub fn work_acs_passed(&self) -> bool {
+        self.acceptance_criteria
+            .iter()
+            .all(|ac| ac.id == "callback" || ac.status == AcStatus::Passed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,6 +771,28 @@ mod tests {
     use crate::usage::TokenUsage;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn callback_passed_only_for_a_passed_callback_ac() {
+        use super::{AcStatus, AcceptanceCriterion, TaskState};
+        let ac = |id: &str, status| AcceptanceCriterion {
+            id: id.to_string(),
+            description: String::new(),
+            status,
+        };
+        let mut state = TaskState::new("delegated");
+        assert!(!state.callback_passed(), "no ACs");
+        state.acceptance_criteria = vec![
+            ac("ac1", AcStatus::Passed),
+            ac("callback", AcStatus::Pending),
+        ];
+        assert!(!state.callback_passed(), "callback still pending");
+        state.acceptance_criteria[1].status = AcStatus::Passed;
+        assert!(state.callback_passed());
+        assert!(state.work_acs_passed(), "ac1 passed, callback ignored");
+        state.acceptance_criteria[0].status = AcStatus::Pending;
+        assert!(!state.work_acs_passed(), "ac1 pending");
+    }
 
     fn sample_session() -> Session {
         let mut session = Session::new();

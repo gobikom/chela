@@ -3979,11 +3979,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     cost_usd: cost,
                     context_exhausted: summary.context_exhausted,
                 });
-                // Task boundary accounting (chela#280): a task ENDS when the turn ends
-                // without AssistantStopped (Done/DoneFailed/ContextExhausted) — the same
-                // condition that triggers runtime.reset() below. AssistantStopped means
-                // the conversation continues; no TaskEnd yet.
-                let task_done = !matches!(summary.ended, TurnEnd::AssistantStopped);
+                // Task boundary (chela#280): a task ENDS when the turn ends without
+                // AssistantStopped (Done/DoneFailed/ContextExhausted), or (chela#624) when
+                // a delegation's callback already went out — harness-observable; archived
+                // as Replied, not Done, while its work ACs are unverified. delegation_info
+                // is required: /retry restores a passed callback without the delegation.
+                let state = runtime.task_state();
+                let callback_sent = summary.ended == TurnEnd::AssistantStopped
+                    && runtime.delegation_info().is_some()
+                    && state.is_some_and(TaskState::callback_passed);
+                let unverified = callback_sent && !state.is_some_and(TaskState::work_acs_passed);
+                let task_done =
+                    !matches!(summary.ended, TurnEnd::AssistantStopped) || callback_sent;
                 let text_failed = text_renderer
                     .as_ref()
                     .is_some_and(|r| lock_renderer(r).delivery_failed());
@@ -4004,21 +4011,30 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     break;
                 }
                 if task_done {
-                    // Task completed (Done/DoneFailed/ContextExhausted) — close the
-                    // task lifecycle pair before the reset (chela#280).
+                    // Task completed (Done/DoneFailed/ContextExhausted, or a delegation
+                    // whose callback went out) — close the lifecycle pair (chela#280).
+                    let reason = if callback_sent {
+                        "delegation_callback_sent"
+                    } else {
+                        stop_reason
+                    };
                     emitter.emit_lossy(&Event::TaskEnd {
                         task_number,
                         turns: 1,
                         cost_usd: cost.unwrap_or(0.0),
                         duration_secs: task_start.elapsed().as_secs_f64(),
-                        exit_reason: Some(stop_reason.to_string()),
+                        exit_reason: Some(reason.to_string()),
                     });
                     tasks_completed += 1;
                     total_cost_usd += cost.unwrap_or(0.0);
                     // chela#347 (AC3): task boundary in interactive mode —
                     // send any pending delegation callback BEFORE archive takes
                     // task_state/delegation_info.
-                    let outcome_for_archive = task_outcome_for(summary.ended);
+                    let outcome_for_archive = if unverified {
+                        TaskOutcome::Replied
+                    } else {
+                        task_outcome_for(summary.ended)
+                    };
                     send_pending_delegation_callback(&mut runtime, &Ok(summary));
                     runtime.archive_completed_task(outcome_for_archive);
                     if let Some(ref renderer) = text_renderer {
@@ -4274,13 +4290,10 @@ enum LineAction {
     Send(String),
 }
 
-/// Outcomes `/retry` resumes — chela#627 adds `AuthExpired`, the outcome the
-/// auth-failure hint (`/model <name>`, then `/retry`) archives.
+/// Outcomes `/retry` resumes: every unfinished one — Failed, Exhausted, AuthExpired
+/// (chela#627) and Replied (chela#624) — never Done or PolicyDenied (terminal).
 fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
-    matches!(
-        outcome,
-        TaskOutcome::Failed | TaskOutcome::Exhausted | TaskOutcome::AuthExpired
-    )
+    !matches!(outcome, TaskOutcome::Done | TaskOutcome::PolicyDenied)
 }
 
 /// chela#555: pick the completed task `/retry` should resume. The LAST
