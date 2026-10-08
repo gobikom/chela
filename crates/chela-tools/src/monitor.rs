@@ -1472,6 +1472,38 @@ pub fn render_finished(result: &FinishedResult) -> String {
 }
 
 #[cfg(test)]
+/// chela#633: a `sleep` whose argv is unique to this test process, and the
+/// `pgrep -f` pattern that matches only it. A bare `pgrep -f "sleep 60"` also matches a
+/// concurrent test's sleeper (this binary runs tests in parallel) or any other process on a
+/// shared CI host, which made the "no survivor" asserts fail intermittently.
+fn unique_sleep(secs: u32) -> (String, String) {
+    let pid = std::process::id();
+    // Unanchored start, so a surviving `sh -c '…; sleep N.PID'` still matches; the
+    // `( |$)` end keeps PID 123 from matching PID 1234.
+    (
+        format!("sleep {secs}.{pid}"),
+        format!("sleep {secs}\\.{pid}( |$)"),
+    )
+}
+
+#[cfg(test)]
+/// chela#633: the PIDs `pgrep -f pattern` finds, trimmed (empty = no survivor). The oracle
+/// must prove it ran: pgrep exits 1 for "no match" (the success case) and 2+ for a bad
+/// pattern or an internal error, whose empty stdout would otherwise pass as "no survivor".
+fn pgrep_survivors(pattern: &str) -> String {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep must be available for this test to mean anything");
+    assert!(
+        out.status.code().is_some_and(|code| code <= 1),
+        "pgrep failed ({:?}) for {pattern:?}, so survivors cannot be judged",
+        out.status
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1720,26 +1752,19 @@ mod tests {
 
     #[test]
     fn ac8_group_kill_after_leader_exits() {
+        let (sleeper, pattern) = unique_sleep(999);
         let mut sup = MonitorSupervisor::new();
         let id = sup
-            .start(&start_input("sleep 999 & exec sleep 1", 30), None)
+            .start(&start_input(&format!("{sleeper} & exec sleep 1"), 30), None)
             .expect("start");
         // Leader exits ~1s; descendant `sleep 999` holds the pipes.
         std::thread::sleep(Duration::from_secs(2));
         let _ = sup.stop(&id);
         // Group must be gone: kill(-pgid, 0) — we cannot see pgid here, but the
         // descendant's death is observable via the finished result arriving.
-        // Assert the stronger property: no orphaned `sleep 999` from this test.
-        let out = std::process::Command::new("pgrep")
-            .arg("-f")
-            .arg("sleep 999")
-            .output()
-            .expect("pgrep");
-        let found = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            !found.contains("sleep 999"),
-            "descendant survived group kill: {found}"
-        );
+        // Assert the stronger property: no orphan of THIS test's `sleep 999.<pid>`.
+        let found = pgrep_survivors(&pattern);
+        assert!(found.is_empty(), "descendant survived group kill: {found}");
     }
 
     #[test]
@@ -1832,25 +1857,19 @@ mod tests_lifecycle {
     /// AC12/AC36: Drop SIGKILLs all groups, joins reaper and workers, bounded <5s.
     #[test]
     fn ac12_drop_kills_all_and_joins_reaper() {
+        let (sleeper, pattern) = unique_sleep(300);
         let start = Instant::now();
         {
             let mut sup = MonitorSupervisor::new();
             for i in 0..3 {
-                sup.start(&start_input(&format!("sleep 300 #{i}"), 300), None)
+                sup.start(&start_input(&format!("{sleeper} #{i}"), 300), None)
                     .expect("start");
             }
         } // Drop here
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(5), "Drop took {elapsed:?}");
-        let out = std::process::Command::new("pgrep")
-            .arg("-f")
-            .arg("sleep 300")
-            .output()
-            .expect("pgrep");
-        assert!(
-            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-            "survivors after Drop"
-        );
+        let found = pgrep_survivors(&pattern);
+        assert!(found.is_empty(), "survivors after Drop: {found}");
     }
 
     /// AC15: natural exit — child exits, readers drain to EOF BEFORE stop_flag, and
@@ -1899,22 +1918,44 @@ mod tests_lifecycle {
     /// bounded (SIGKILL after grace + ≤2s drain).
     #[test]
     fn ac26_descendant_ignoring_term_still_bounded() {
+        let (sleeper, pattern) = unique_sleep(60);
         let mut sup = MonitorSupervisor::new();
         // trap '' TERM makes the shell ignore SIGTERM; the sleep holds the pipe.
         let id = sup
-            .start(&start_input("trap '' TERM; sleep 60", 60), None)
+            .start(&start_input(&format!("trap '' TERM; {sleeper}"), 60), None)
             .expect("start");
         std::thread::sleep(Duration::from_millis(500));
         let start = Instant::now();
         let _ = sup.stop(&id).expect("stop");
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(10), "stop took {elapsed:?}");
-        let out = std::process::Command::new("pgrep")
-            .arg("-f")
-            .arg("sleep 60")
-            .output()
-            .expect("pgrep");
-        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+        let found = pgrep_survivors(&pattern);
+        assert!(found.is_empty(), "survivors after stop: {found}");
+    }
+
+    /// chela#633: the probe pattern matches only THIS process's sleeper (and a surviving
+    /// shell running it), never another test's `sleep 60` or a PID that starts with ours.
+    #[test]
+    fn unique_sleep_pattern_matches_only_our_sleeper() {
+        let (sleeper, pattern) = unique_sleep(60);
+        let re = regex::Regex::new(&pattern).expect("valid pattern");
+        let pid = std::process::id();
+        let hits = [
+            sleeper.clone(),
+            format!("sh -c trap '' TERM; {sleeper}"),
+            format!("sh -c {sleeper} #0"),
+        ];
+        for hit in hits {
+            assert!(re.is_match(&hit), "must match {hit:?}");
+        }
+        let misses = [
+            "sleep 60".to_string(),
+            format!("sleep 60.{pid}9"),
+            format!("sleep 600.{pid}"),
+        ];
+        for miss in misses {
+            assert!(!re.is_match(&miss), "must not match {miss:?}");
+        }
     }
 
     /// AC33: three simultaneous TTL expirations — all SIGTERM'd before any wait.
