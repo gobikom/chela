@@ -44,7 +44,7 @@ jobs:
     # next growth should add a cargo cache step rather than bumping again.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
       # dependency explicit instead of trusting the runner image to keep shipping it.
       - name: install gate dependencies
@@ -245,14 +245,18 @@ jobs:
     # minutes is already an order of magnitude of headroom.
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: executor/bench separation gate
         # Refs arrive as env values, never as interpolated code. See the note above.
+        # chela#647: rule B (branch-name) is NOT applied here — PR metadata must not steer a
+        # pull_request check (merger-policy GATE-INTEGRITY-VERIFIED). bench-branch-guard.yml
+        # (pull_request_target, base-branch code) enforces it instead.
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: scripts/bench-separation-gate.sh "origin/$BASE_REF" HEAD "$HEAD_REF"
+        run: scripts/bench-separation-gate.sh "origin/$BASE_REF" HEAD --no-branch-rule
       - name: bench separation self-test
         run: ci/test-bench-separation.sh
+      - name: bench branch-rule self-test (chela#647)
+        run: ci/test-bench-branch-check.sh

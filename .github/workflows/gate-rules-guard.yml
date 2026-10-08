@@ -44,7 +44,7 @@ jobs:
     steps:
       # On pull_request_target the default ref is the BASE branch: trusted workflow, trusted
       # guard. fetch-depth 0 so the merge-base with the PR head exists locally.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: fetch PR head (objects only — never checked out, never executed)

@@ -90,6 +90,8 @@ EXTERNAL_TOOLS="jq yq"
 #                                dependency the gate fails closed on (`command -v bun`),
 #                                and is not shimmed here. No third-party Python module, no
 #                                jq/yq — verified exit 0 under the shim (chela#465).
+#   test-bench-branch-check.sh   wraps bench-branch-check.sh: pure bash + grep/tr over a
+#                                scratch tsv, no git, no python, no network (chela#647).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -106,6 +108,7 @@ ci/test-orchestrate.sh
 ci/stub-chela-orchestrate.sh
 ci/update-loc-baselines.sh
 ci/test-vendored-skills.sh
+ci/test-bench-branch-check.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
@@ -116,9 +119,11 @@ ci/test-vendored-skills.sh
 #
 #   bench-separation-gate.sh  needs <base-ref> <head-ref>; pure bash + git
 #   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
+#   bench-branch-check.sh     needs <files.tsv> <count> <branch>; pure bash + grep/tr (chela#647)
 NOT_DEPENDENCY_TESTABLE="
 scripts/bench-separation-gate.sh
 scripts/gate-rules-guard.sh
+scripts/bench-branch-check.sh
 "
 
 for module in $THIRD_PARTY_MODULES; do
