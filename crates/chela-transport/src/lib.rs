@@ -278,6 +278,47 @@ struct EmitterInner {
     agent_id: String,
 }
 
+/// The `[code] message` of the last fatal `error` event any emitter in this process sent
+/// (chela#626). Startup fails before a caller holds the emitter, and a text-mode emitter is
+/// log-only, so this is where the cause can still be read and shown on stderr.
+static LAST_FATAL: Mutex<Option<String>> = Mutex::new(None);
+
+/// What [`LAST_FATAL`] records for `event`: `[code] message` for a FATAL error, else nothing
+/// — a non-fatal error (e.g. an MCP server that failed to start) never masks the real cause.
+fn fatal_line(event: &Event) -> Option<String> {
+    match event {
+        Event::Error {
+            code,
+            fatal: true,
+            message,
+        } => Some(format!("[{code}] {message}")),
+        _ => None,
+    }
+}
+
+/// See [`LAST_FATAL`]; `None` until a fatal error has been emitted.
+#[must_use]
+pub fn last_fatal_error() -> Option<String> {
+    LAST_FATAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Pass `code` through after `build_runtime` returned it. In text mode the emitter is
+/// log-only, so a startup FAILURE would otherwise exit silently: name its cause on stderr.
+/// In stream-json every `fail()` path already emitted that cause as an `error` event on
+/// stdout (or, if that delivery failed, `emit_lossy` said so on stderr), so nothing is printed. `Clean` is not a failure (`--sessions` lists and stops
+/// through the same channel) and prints nothing either.
+#[must_use]
+pub fn startup_failed(code: ExitCode, text_mode: bool) -> ExitCode {
+    if text_mode && code != ExitCode::Clean {
+        let cause = last_fatal_error().unwrap_or_else(|| "no error event was recorded".into());
+        eprintln!("❌ startup failed (exit code {}): {cause}", code.code());
+    }
+    code
+}
+
 /// Serialises events as newline-delimited JSON to a shared sink, with an optional
 /// second sink (a JSONL log file) tee'd alongside it.
 ///
@@ -424,6 +465,11 @@ impl StreamEmitter {
     /// with stdout) but its errors are swallowed to stderr rather than returned — see
     /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
+        if let Some(line) = fatal_line(event) {
+            *LAST_FATAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(line);
+        }
         // Serialise before taking the lock so a serialisation failure cannot poison it.
         // The envelope injects `ts` (ISO 8601 UTC) and `agent` (agent ID) alongside the
         // event's own fields via #[serde(flatten)] (chela#280).
@@ -695,6 +741,34 @@ mod tests {
     use std::io::{BufWriter, Write};
     use std::sync::atomic::{AtomicBool, AtomicU8};
     use std::sync::{Arc, Mutex};
+
+    // chela#626: only FATAL errors are recorded as the startup cause. Tested on the pure
+    // rule, not the process-global, which other tests in this binary also write.
+    #[test]
+    fn only_fatal_errors_become_the_startup_cause() {
+        let error = |fatal| Event::Error {
+            code: "mcp_init_failed".to_string(),
+            fatal,
+            message: "server x did not start".to_string(),
+        };
+        assert_eq!(super::fatal_line(&error(false)), None);
+        assert_eq!(
+            super::fatal_line(&error(true)).as_deref(),
+            Some("[mcp_init_failed] server x did not start")
+        );
+        assert_eq!(super::fatal_line(&Event::TurnStart { turn: 1 }), None);
+    }
+
+    // chela#626: a clean exit through the startup channel (`--sessions`) prints nothing, and
+    // stream-json never prints — only a text-mode failure does (stderr is checked e2e).
+    #[test]
+    fn startup_failed_passes_every_code_through() {
+        use super::startup_failed;
+        for code in [ExitCode::Clean, ExitCode::Internal, ExitCode::ProviderAuth] {
+            assert_eq!(startup_failed(code, false), code);
+            assert_eq!(startup_failed(code, true), code);
+        }
+    }
 
     /// Unique path for a test-owned log file. `process::id()` keeps separate `cargo test`
     /// invocations from colliding; the literal `name` keeps concurrently-running tests

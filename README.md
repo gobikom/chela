@@ -115,6 +115,10 @@ that succeeded).
 | 10 | — | internal error (write failure / validation) |
 | 101 | — | panic (no result file; documented gap) |
 
+A startup failure (for example a missing `--cwd`, exit 10) in text mode prints
+`❌ startup failed (exit code N): [code] message` on stderr. In stream-json the same cause is
+an `error` event (followed by `turn_end`) on stdout, and no `❌` line is printed (chela#626).
+
 ## Event log (JSONL)
 
 chela always streams NDJSON events to stdout. Set `CHELA_EVENT_LOG=1` to also tee every

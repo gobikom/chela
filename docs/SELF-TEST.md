@@ -14,8 +14,8 @@ environment (`CHELA_MODEL`, `ANTHROPIC_API_KEY`, …).
 
 | Check | Passes when |
 |-------|-------------|
-| `/model` | the `/model` output has a `Current:` line (same helper as the REPL command) — a formatting smoke check, not a probe of the live provider |
-| `/status` | the `/status` output has the `MCP` line (same renderer as the REPL command) — proves the line renders, not that any server is healthy |
+| `/model` | the `/model` output's first line is `Current: <configured model>` (same helper as the REPL command), read from the client's **active** model with no fallback name — so a runtime that came up on a different model, or with none, fails (chela#626). It does not probe the live provider |
+| `/status` | the `/status` output has the `MCP` line (same renderer as the REPL command) **and** the runtime reports 0 connected MCP servers — the self-test allowlist is empty, so any connected server fails (chela#626) |
 | `echo task` | a task asking the model to `echo test` yields a `bash` tool call, no tool result is an error, and a result's `stdout` has a line that is exactly `test` |
 
 ## Exit codes and output
@@ -26,6 +26,7 @@ environment (`CHELA_MODEL`, `ANTHROPIC_API_KEY`, …).
 - One line per check on **stderr**: `self-test: PASS <check>` or `self-test: FAIL <check>: <detail>`,
   then `self-test: OK` / `self-test: FAILED`. The echo task's progress output may also appear on stdout; only stderr is part of the contract.
 - No credential for the configured model → `FAIL startup: provider unavailable (…)`, not a hang.
+- Any other startup failure names its cause: `FAIL startup: runtime init failed (exit code N): [<code>] <message>` — for example `[provider_init] ANTHROPIC_BASE_URL rejected: …` (chela#626).
 
 ## Time limit
 
@@ -44,8 +45,8 @@ No session, MCP or content-store state outlives the process, with the exceptions
 
 - no session is persisted (`persist: false`);
 - **no MCP server is connected** (`--mcp none` semantics), so `/status` reports `0 servers` and
-  nothing can be written to an MCP server — the check proves the `MCP` line renders, not that
-  the configured servers are reachable;
+  nothing can be written to an MCP server — the `/status` check fails if any server connected,
+  and does not probe whether the configured servers are reachable;
 - the scratch directory is created `0700`;
 - the trusted root and the content store are redirected into a scratch directory under the OS
   temp dir, and `CHELA_EVENT_LOG` is ignored; the directory is removed on exit;
@@ -87,8 +88,8 @@ Exceptions and limits:
 - If the run times out, the abandoned worker (and any `bash` child) is not killed before the
   scratch directory is removed; it dies with the process, but a child can be orphaned.
 - The scratch directory is not removed if the process is killed by a signal.
-- A startup failure that is not a config/credential problem is reported as
-  `FAIL startup: runtime init failed (exit code N; …)` without the underlying cause.
+- A startup failure that emitted no fatal `error` event would read `… (exit code N): cause
+  unknown`. Every `build_runtime` failure path emits one today (chela#626).
 
 ## Deploy gate (ops host)
 

@@ -1,10 +1,11 @@
 //! chela#545: `chela --self-test` — post-deploy smoke test.
 //!
 //! Three checks against a freshly started runtime, then exit 0 (all pass) or 1 (any fail,
-//! per-check detail on stderr): `/model` output has `Current:`, `/status` has the `MCP` line,
-//! and an "echo test" task yields a tool call plus its result. The whole run is bounded by
-//! [`TIMEOUT`] and is hermetic — every startup write lands in a scratch dir removed on exit,
-//! no session is persisted, and no MCP server is connected.
+//! per-check detail on stderr): `/model` shows the configured model as active, `/status`
+//! has the `MCP` line with no server connected, and an "echo test" task yields a tool call
+//! plus its result. The whole run is bounded by [`TIMEOUT`] and is hermetic — every startup
+//! write lands in a scratch dir removed on exit, no session is persisted, and no MCP server
+//! is connected.
 
 use std::io::Write;
 use std::sync::mpsc;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use chela_context::ContentBlock;
 use chela_kernel::{ApiClient, ConversationRuntime, SkillPreparer, ToolExecutor};
+use chela_transport::last_fatal_error;
 
 use super::{build_runtime, lock_renderer, model_summary_lines, CommonOptions, OutputFormat};
 
@@ -28,6 +30,22 @@ fn has_line(lines: &[String], needle: &str, what: &str) -> Result<(), String> {
     } else {
         Err(format!("no `{needle}` line in {what} output: {lines:?}"))
     }
+}
+
+/// chela#626: the active model must BE the configured one — not merely render a line.
+fn check_model(lines: &[String], configured: &str) -> Result<(), String> {
+    let want = format!("Current: {configured}");
+    (lines.first() == Some(&want))
+        .then_some(())
+        .ok_or_else(|| format!("active model is not the configured `{configured}`: {lines:?}"))
+}
+
+/// chela#626: the self-test allowlist is empty, so any connected MCP server is a failure.
+fn check_status(lines: &[String], mcp_servers: usize) -> Result<(), String> {
+    has_line(lines, "MCP", "/status")?;
+    (mcp_servers == 0)
+        .then_some(())
+        .ok_or_else(|| format!("{mcp_servers} MCP server(s) connected under an empty allowlist"))
 }
 
 fn check_echo<C: ApiClient, T: ToolExecutor + SkillPreparer>(
@@ -74,16 +92,16 @@ fn check_echo<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     })
 }
 
-/// Run the three checks, handing each result to `emit` as soon as it is known.
-/// `model`/`status` are the lines the REPL commands would show.
+/// Run the three checks, emitting each result as soon as it is known. `model`/`status` are
+/// what the REPL shows; `configured`/`mcp_servers` are the state they must reflect.
 fn run_checks<C: ApiClient, T: ToolExecutor + SkillPreparer>(
-    model: &[String],
-    status: &[String],
+    (model, configured): (&[String], &str),
+    (status, mcp_servers): (&[String], usize),
     runtime: &mut ConversationRuntime<C, T>,
     emit: &mut dyn FnMut(Check),
 ) {
-    emit(("/model", has_line(model, "Current:", "/model")));
-    emit(("/status", has_line(status, "MCP", "/status")));
+    emit(("/model", check_model(model, configured)));
+    emit(("/status", check_status(status, mcp_servers)));
     emit(("echo task", check_echo(runtime)));
 }
 
@@ -124,24 +142,16 @@ where
 
 /// Print one `PASS`/`FAIL` line per check to `out`; the exit code is 1 if any failed.
 fn report(checks: &[Check], out: &mut impl Write) -> u8 {
-    let mut code = u8::from(checks.is_empty());
+    // No checks at all is a broken run, not a pass.
+    let failed = checks.is_empty() || checks.iter().any(|(_, r)| r.is_err());
     for (name, result) in checks {
-        match result {
-            Ok(()) => {
-                let _ = writeln!(out, "self-test: PASS {name}");
-            }
-            Err(detail) => {
-                code = 1;
-                let _ = writeln!(out, "self-test: FAIL {name}: {detail}");
-            }
-        }
+        let _ = match result {
+            Ok(()) => writeln!(out, "self-test: PASS {name}"),
+            Err(detail) => writeln!(out, "self-test: FAIL {name}: {detail}"),
+        };
     }
-    let _ = writeln!(
-        out,
-        "self-test: {}",
-        if code == 0 { "OK" } else { "FAILED" }
-    );
-    code
+    let _ = writeln!(out, "self-test: {}", if failed { "FAILED" } else { "OK" });
+    u8::from(failed)
 }
 
 /// Scratch dir for the run's startup writes; removed on drop. Created fresh under the OS
@@ -175,7 +185,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
     std::env::set_var("CHELA_STORE_DIR", scratch.join("store"));
     // A model that keeps retrying refused calls ends the turn, not the 25 s budget.
     std::env::set_var("CHELA_MAX_ITERATIONS", "4");
-    // Name a missing credential up front: build_runtime's errors go to a log-only emitter.
+    // Credential first for a precise message; later failures are named by last_fatal_error.
     let mut startup = |reason: String| emit(("startup", Err(reason)));
     let config = match chela_kernel::ChelaConfig::load() {
         Ok(c) => c,
@@ -205,10 +215,9 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
     }) {
         Ok(b) => b,
         Err(code) => {
-            return startup(format!(
-                "runtime init failed (exit code {}; the cause is only in the event log)",
-                code.code()
-            ))
+            let cause = last_fatal_error().unwrap_or_else(|| "cause unknown".into());
+            let why = format!("runtime init failed (exit code {}): {cause}", code.code());
+            return startup(why);
         }
     };
     // chela#625: agent/ models (also chela/agent/…) run tools in the Claude Code subprocess,
@@ -217,24 +226,18 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         return startup("agent/ models are not supported — set CHELA_MODEL to an API model".into());
     }
     let mut runtime = bundle.runtime;
-    let model = model_summary_lines(&*runtime.api_client_mut(), &bundle.model_for_pricing, None);
+    // No fallback name: an unset active model must show as a mismatch, not as the config.
+    let model = model_summary_lines(&*runtime.api_client_mut(), "", None);
+    // The client reports the NORMALIZED name (`sonnet` → `claude-sonnet-5`): compare to that.
+    let configured = chela_providers::normalize_model_name(&bundle.model_for_pricing);
+    let (mcp, skills) = (bundle.mcp_server_count, bundle.skill_summaries.len());
     let status = bundle.text_renderer.map_or_else(Vec::new, |renderer| {
         let mut r = lock_renderer(&renderer);
-        let auth = if bundle.is_agent_model {
-            "subscription"
-        } else {
-            "API"
-        };
-        r.set_session_info(
-            &bundle.model_for_pricing,
-            auth,
-            "self-test",
-            bundle.skill_summaries.len(),
-            bundle.mcp_server_count,
-        );
+        // "API": agent/ (subscription) models returned above.
+        r.set_session_info(&configured, "API", "self-test", skills, mcp);
         r.status_lines()
     });
-    run_checks(&model, &status, &mut runtime, emit);
+    run_checks((&model, &configured), (&status, mcp), &mut runtime, emit);
 }
 
 /// Entry point for `chela --self-test`; returns the process exit code.
@@ -319,41 +322,93 @@ mod tests {
         ])
     }
 
-    fn check_model(l: &[String]) -> Result<(), String> {
-        has_line(l, "Current:", "/model")
-    }
-
-    fn check_status(l: &[String]) -> Result<(), String> {
-        has_line(l, "MCP", "/status")
-    }
-
     fn lines(s: &[&str]) -> Vec<String> {
         s.iter().map(|l| (*l).to_string()).collect()
     }
 
-    // AC1: /model output contains "Current:".
-    #[test]
-    fn model_check_requires_current_line() {
-        assert!(check_model(&lines(&["Current: claude-x"])).is_ok());
-        assert!(check_model(&lines(&["Chain: a → b"]))
-            .unwrap_err()
-            .contains("Current:"));
+    /// A client whose active model is `active` (or none), as the CLI's wrapper reports it.
+    struct Active(Option<&'static str>);
+
+    impl ApiClient for Active {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Err(RuntimeError::new("unused"))
+        }
+        fn active_model(&self) -> Option<&str> {
+            self.0
+        }
     }
 
-    // AC1: the shared helper is what feeds the check — its no-chain shape passes.
+    // chela#626 AC2: /model passes only when the ACTIVE model is the configured one.
     #[test]
-    fn model_check_accepts_the_repl_helper_output() {
-        let plain = model_summary_lines(&Fake { script: vec![] }, "claude-x", None);
-        assert!(check_model(&plain).is_ok(), "{plain:?}");
+    fn model_check_asserts_the_active_model() {
+        assert!(check_model(&lines(&["Current: claude-x"]), "claude-x").is_ok());
+        let err = check_model(&lines(&["Current: glm-5.2"]), "claude-x").unwrap_err();
+        assert!(err.contains("not the configured `claude-x`"), "{err}");
+        assert!(check_model(&lines(&["Chain: a → b"]), "claude-x").is_err());
     }
 
-    // AC1: /status shows the MCP line — checked against the real renderer's output.
+    // chela#626 AC2: the same helper and the same empty fallback as real_checks — a matching
+    // active model passes; a different or MISSING one fails (no fallback name to hide it).
     #[test]
-    fn status_check_requires_mcp_line() {
-        let mut r = chela_transport::text::TextRenderer::new();
-        r.set_session_info("m", "API", "self-test", 0, 0);
-        assert!(check_status(&r.status_lines()).is_ok());
-        assert!(check_status(&lines(&["  Model   m"]))
+    fn model_check_on_the_repl_helper_output() {
+        let shown = |a| model_summary_lines(&Active(a), "", None);
+        assert!(check_model(&shown(Some("claude-x")), "claude-x").is_ok());
+        assert!(check_model(&shown(Some("glm-5.2")), "claude-x").is_err());
+        assert!(check_model(&shown(None), "claude-x").is_err());
+        // Exact match: a model whose name merely starts with the configured one fails.
+        assert!(check_model(&shown(Some("claude-x-2")), "claude-x").is_err());
+    }
+
+    /// A wrapped client's candidate chain: `a`, `b` (active), `c`.
+    struct Chain;
+
+    impl ApiClient for Chain {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Err(RuntimeError::new("unused"))
+        }
+        fn active_model(&self) -> Option<&str> {
+            Some("b")
+        }
+        fn available_models(&self) -> Vec<(String, String, bool)> {
+            [("a", false), ("b", true), ("c", false)]
+                .map(|(m, on)| ("p".to_string(), m.to_string(), on))
+                .to_vec()
+        }
+    }
+
+    // chela#626 (PR #648 review): the de-duplicated chain renderer — both arms. Plain text
+    // marks the active model and joins with ` → `; a coloured renderer styles the same chain.
+    #[test]
+    fn model_summary_renders_the_chain_in_both_arms() {
+        let want = vec![
+            "Current: b".to_string(),
+            "Models:  a → b [active] → c".to_string(),
+        ];
+        assert_eq!(model_summary_lines(&Chain, "", None), want);
+        // Renderer arm: the same chain built from that renderer's own formatters (coloured
+        // or not, depending on the test's terminal).
+        let r = chela_transport::text::TextRenderer::new();
+        let entries = ["a", "b", "c"].map(|m| r.fmt_model_chain_entry(m, m == "b"));
+        let chain = format!("Models:  {}", entries.join(&r.fmt_chain_separator()));
+        assert_eq!(
+            model_summary_lines(&Chain, "", Some(&r)),
+            vec!["Current: b".to_string(), chain]
+        );
+    }
+
+    // chela#626 AC2: /status needs the MCP line AND zero connected servers — checked
+    // against the real renderer's output.
+    #[test]
+    fn status_check_asserts_no_mcp_server() {
+        let status = |n| {
+            let mut r = chela_transport::text::TextRenderer::new();
+            r.set_session_info("m", "API", "self-test", 0, n);
+            r.status_lines()
+        };
+        assert!(check_status(&status(0), 0).is_ok());
+        let err = check_status(&status(2), 2).unwrap_err();
+        assert!(err.contains("2 MCP server(s) connected"), "{err}");
+        assert!(check_status(&lines(&["  Model   m"]), 0)
             .unwrap_err()
             .contains("MCP"));
     }
@@ -487,7 +542,7 @@ mod tests {
     fn full_run(rt: &mut ConversationRuntime<Fake, StaticToolExecutor>) -> Vec<Check> {
         let mut checks = Vec::new();
         let (model, status) = (lines(&["Current: m"]), lines(&["  MCP  0 servers"]));
-        run_checks(&model, &status, rt, &mut |c| checks.push(c));
+        run_checks((&model, "m"), (&status, 0), rt, &mut |c| checks.push(c));
         checks
     }
 

@@ -101,13 +101,14 @@ impl Sandbox {
             .env("HOME", self.0.join("home"))
             .env("CHELA_HOME", self.0.join("chela-home"))
             .env("TMPDIR", self.0.join("tmp"));
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
         if let Some(url) = base_url {
             cmd.env("CHELA_MODEL", "claude-opus-5")
                 .env("ANTHROPIC_API_KEY", "sk-ant-mock")
                 .env("ANTHROPIC_BASE_URL", url);
+        }
+        // Applied last, so a test can override the defaults above (e.g. CHELA_MODEL).
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         let start = Instant::now();
         let out = cmd.output().expect("spawn chela --self-test");
@@ -266,6 +267,39 @@ fn provider_unavailable_exits_one_with_detail() {
     assert!(err.contains("self-test: FAILED"), "stderr:\n{err}");
     assert!(took < Duration::from_secs(30), "took {took:?}");
     assert_eq!(sandbox.entries(), Vec::<String>::new(), "left files behind");
+}
+
+// chela#626 AC1: a runtime-init failure names its cause on stderr — it used to say only
+// "the cause is only in the event log". A non-https, non-loopback base URL passes the
+// credential pre-check and is rejected inside build_runtime (provider_init).
+#[test]
+fn runtime_init_failure_names_its_cause() {
+    let sandbox = Sandbox::new("initcause");
+    let (out, took) = sandbox.run(Some("ftp://example.invalid"));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+    assert!(
+        err.contains("FAIL startup: runtime init failed (exit code 10): [provider_init]")
+            && err.contains("ANTHROPIC_BASE_URL rejected"),
+        "stderr:\n{err}"
+    );
+    assert!(!err.contains("only in the event log"), "stderr:\n{err}");
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+    assert_eq!(sandbox.entries(), Vec::<String>::new(), "left files behind");
+}
+
+// chela#626 (PR #648 review): an alias config is healthy — the client reports the normalized
+// name (`sonnet` → `claude-sonnet-…`), and /model must compare against that, not fail.
+#[test]
+fn an_alias_model_config_passes_the_model_check() {
+    let sandbox = Sandbox::new("alias");
+    let (out, _) = sandbox.run_with(
+        Some(&mock_provider(Mode::Echo)),
+        &[("CHELA_MODEL", Path::new("sonnet"))],
+    );
+    let err = stderr(&out);
+    assert!(err.contains("PASS /model"), "stderr:\n{err}");
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
 }
 
 // AC3: a provider that accepts the request and never answers is cut off, not waited on.

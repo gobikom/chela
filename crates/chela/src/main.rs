@@ -3006,7 +3006,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             Ok(p) => Some(p),
             Err(msg) => {
                 let EmitterConfig { emitter, .. } = build_emitter(output_format);
-                return fail(&emitter, ExitCode::Internal, "result_path", &msg);
+                let code = fail(&emitter, ExitCode::Internal, "result_path", &msg);
+                return chela_transport::startup_failed(code, output_format == OutputFormat::Text);
             }
         }
     } else {
@@ -3033,13 +3034,17 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     }) {
         Ok(b) => b,
         Err(code) => {
+            // chela#626: a text-mode startup failure names its cause on stderr — first, so a
+            // failed result write below cannot skip it.
+            let code = chela_transport::startup_failed(code, output_format == OutputFormat::Text);
             if let Some(ref rp) = validated_result_path {
                 use chela_context::worker_result::{CostSummary, NewResult, WorkerResult};
                 let r = WorkerResult::new_capped(NewResult {
                     status: chela_context::WorkerStatus::Error,
                     exit_reason: "startup",
                     exit_code: code.code(),
-                    summary: "startup failed (see stream error event)".to_string(),
+                    summary: chela_transport::last_fatal_error()
+                        .unwrap_or_else(|| "startup stopped".into()),
                     session_id: None,
                     pending: vec![],
                     ctx_pct: 0,
@@ -3577,7 +3582,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let output_format = options.output_format;
     let bundle = match build_runtime(options) {
         Ok(b) => b,
-        Err(code) => return code,
+        Err(code) => {
+            return chela_transport::startup_failed(code, output_format == OutputFormat::Text)
+        }
     };
     let RuntimeBundle {
         mut runtime,
@@ -4363,8 +4370,8 @@ fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
 
 /// chela#545: the `/model` (no-arg) body — `Current:` plus the candidate list — shared by
 /// the REPL command and `--self-test`. `renderer` colors the chain; `None` is plain text.
-/// chela#627: the CLI always wraps, so the list is never empty there; an unwrapped
-/// client (tests) just shows `Current:`.
+/// chela#627: the CLI always wraps, so the list is never empty there (tests: `Current:` only).
+/// `fallback_model` shows only with no active model; `--self-test` passes `""` to fail that.
 fn model_summary_lines(
     client: &dyn ApiClient,
     fallback_model: &str,
@@ -4377,22 +4384,14 @@ fn model_summary_lines(
     }
     // chela#538: compact chain — strip the redundant provider/ prefix (the group is
     // visible in --list); keep [active] on the current one.
-    let chain = if let Some(r) = renderer {
-        models
-            .iter()
-            .map(|(_provider, model, is_active)| r.fmt_model_chain_entry(model, *is_active))
-            .collect::<Vec<_>>()
-            .join(&r.fmt_chain_separator())
-    } else {
-        models
-            .iter()
-            .map(|(_provider, model, is_active)| {
-                let marker = if *is_active { " [active]" } else { "" };
-                format!("{model}{marker}")
-            })
-            .collect::<Vec<_>>()
-            .join(" → ")
-    };
+    let chain = models
+        .iter()
+        .map(|(_provider, model, active)| match renderer {
+            Some(r) => r.fmt_model_chain_entry(model, *active),
+            None => format!("{model}{}", if *active { " [active]" } else { "" }),
+        })
+        .collect::<Vec<_>>()
+        .join(&renderer.map_or_else(|| " → ".into(), TextRenderer::fmt_chain_separator));
     vec![format!("Current: {current}"), format!("Models:  {chain}")]
 }
 

@@ -824,7 +824,8 @@ chela-tools = 7571
 # reproduction, strip_ansi/visual_rows units). The Item-4 commit bumped the
 # gate pin but missed this baseline (CI gate-deps caught it — psak verify).
 # 2163 -> 2229 (chela#568): step_progress_shown/omitted tests + TaskStatus constructors.
-chela-transport = 2229
+# 2229 -> 2255 (chela#626, PR #648 review r1-r2): fatal_line + startup_failed pass-through tests.
+chela-transport = 2255
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -884,4 +885,6 @@ chela-transport = 2229
 # 2775 -> 2786 (chela#627): /retry accepts AuthExpired test.
 # 2786 -> 2799 (chela#627, PR #639 review r1): retries_exhausted /model advice test.
 # 2799 -> 2808 (chela#627, PR #639 review r2): exhausted-overflow /clear advice test.
-chela = 2808
+# 2808 -> 2821 (chela#626): state-asserting /model + /status self-test checks (Active fake).
+# 2821 -> 2857 (chela#626, PR #648 review r1): model chain renderer both arms, prefix-model case.
+chela = 2857
