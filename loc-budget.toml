@@ -614,7 +614,8 @@ chela-hooks = 215
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
 # 280 -> 312 (chela#489): Decision::Retry parse + orchestrate retry tests.
-chela-orchestrate = 312
+# 312 -> 400 (chela#469): llm_decide fresh/0700/unpredictable result-dir test (fake chela).
+chela-orchestrate = 400
 # NEW (chela#440): content store tests — put/peek/load/gc lifecycle, blob dedup,
 # concurrent writes, degraded mode, ref_id uniqueness, GC 2-step, SHA verify.
 chela-store = 414

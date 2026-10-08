@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -261,12 +262,15 @@ fn llm_decide(
         task.prompt,
     );
 
+    // chela#469: an unpredictable name, created (never adopted) with 0700 — a peer can
+    // neither pre-plant this dir nor write the result file inside it.
     let result_dir = std::env::temp_dir().join(format!(
-        "chela-orch-decision-{}-{}",
+        "chela-orch-decision-{}-{}-{}",
         std::process::id(),
-        task.dedupe_id
+        task.dedupe_id,
+        make_nonce()
     ));
-    if let Err(e) = std::fs::create_dir_all(&result_dir) {
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&result_dir) {
         eprintln!(
             "[orchestrate] ERROR: could not create decision result dir {}: {e} — defaulting to ABORT for task {}",
             result_dir.display(),
@@ -285,16 +289,12 @@ fn llm_decide(
         cmd.arg(arg);
     }
 
-    let status = match cmd.status() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
-            let _ = std::fs::remove_dir_all(&result_dir);
-            return Decision::Abort;
-        }
-    };
-
-    let _ = status; // exit code doesn't matter — we parse the result file
+    // The exit code doesn't matter — the result file is parsed below.
+    if let Err(e) = cmd.status() {
+        eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
+        let _ = std::fs::remove_dir_all(&result_dir);
+        return Decision::Abort;
+    }
     let decision = match parse_decision(&result_path, &nonce) {
         Ok(d) => d,
         Err(e) => {
@@ -972,6 +972,98 @@ fn truncate_prompt(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#469: the decision result dir is created fresh (never adopted), 0700, under an
+    /// unpredictable name — and a dir pre-planted at the old predictable name is ignored.
+    #[test]
+    fn llm_decide_uses_a_fresh_private_unpredictable_result_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("chela-469-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let seen = root.join("seen-dir");
+        // Fake `chela`: SKIP only when the result dir is mode 700, and record the dir path.
+        let fake = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+prompt="$2"; result=""
+while [ $# -gt 0 ]; do [ "$1" = "--result" ] && result="$2"; shift; done
+dir=$(dirname "$result")
+nonce=$(printf '%s' "$prompt" | sed -n 's/.*DECISION:\([0-9a-f]*\):SKIP.*/\1/p' | head -1)
+verdict=ABORT; [ "$(stat -c %a "$dir")" = 700 ] && verdict=SKIP
+printf '{"summary":"DECISION:%s:%s"}' "$nonce" "$verdict" > "$result"
+printf '%s' "$dir" > SEEN
+"#
+        .replace("SEEN", &seen.display().to_string());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task = Task {
+            dedupe_id: "abc123def456".to_string(),
+            worker_task_id: "w".to_string(),
+            prompt: "fix the build".to_string(),
+            completed: false,
+            line_number: 1,
+        };
+        // The pre-#469 predictable path, pre-planted by a "peer".
+        let planted = std::env::temp_dir().join(format!(
+            "chela-orch-decision-{}-{}",
+            std::process::id(),
+            task.dedupe_id
+        ));
+        let _ = std::fs::remove_dir_all(&planted);
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join("result-0.json"), r#"{"summary":"planted"}"#).unwrap();
+
+        let result = chela_context::worker_result::WorkerResult::new_capped(
+            chela_context::worker_result::NewResult {
+                status: chela_context::worker_result::WorkerStatus::Failed,
+                exit_reason: "turn_failed",
+                exit_code: 1,
+                summary: "worker failed".to_string(),
+                session_id: None,
+                pending: vec![],
+                ctx_pct: 0,
+                cost: chela_context::worker_result::CostSummary {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cache_read_tokens: 0,
+                    usd: None,
+                },
+                duration_secs: 0.0,
+                prompt: "fix the build",
+                cwd: "/tmp",
+            },
+        );
+        let decision = llm_decide(&fake, Some(&result), &task, &[]);
+
+        assert_eq!(
+            decision,
+            Decision::Skip,
+            "fake chela saw a non-0700 or no result dir"
+        );
+        let used = std::fs::read_to_string(&seen).expect("fake chela recorded its dir");
+        assert_ne!(
+            used,
+            planted.display().to_string(),
+            "the planted dir was adopted"
+        );
+        assert!(
+            used.starts_with(&format!("{}-", planted.display())),
+            "name keeps pid+dedupe and adds a random suffix: {used}"
+        );
+        assert!(
+            !Path::new(&used).exists(),
+            "the result dir is removed afterwards"
+        );
+        assert_eq!(
+            std::fs::read_to_string(planted.join("result-0.json")).unwrap(),
+            r#"{"summary":"planted"}"#,
+            "the planted dir is left untouched"
+        );
+        let _ = std::fs::remove_dir_all(&planted);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn plan_sha_normalizes_checkboxes() {
