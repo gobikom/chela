@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "chela"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "chela-context"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "libc",
  "rusqlite",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "chela-hooks"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "chela-policy",
  "regex",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "chela-kernel"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "chela-orchestrate"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "chela-context",
  "chela-transport",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "chela-policy"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "libc",
  "serde",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "chela-providers"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "base64 0.22.1",
  "chela-context",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "chela-rpc"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "futures-util",
  "libc",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "chela-store"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "chela-tools"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "chela-context",
  "chela-kernel",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "chela-transport"
-version = "1.39.0"
+version = "1.39.1"
 dependencies = [
  "libc",
  "serde",

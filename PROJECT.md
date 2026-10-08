@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean (CI-enforced LOC budgets, total ceiling 41 480), learning agent harness in Rust — replaces Claude Code/Codex for OpenClaw pool agents.
-**Status:** active — v1.39.0 (2026-10-07): #627 manual-only model switching (PR #639) — no automatic model/provider failover; `/model` is the only way the model changes and works without `--fallback` (primary always wrapped; `agent/` refused); auth 401/403 retried on the same model after 30/60/120 s with credential reload, then the REPL keeps the session (`/model` + `/retry`, exit 3 only if never resolved) and `-p` exits 3; `CHELA_AUTH_BACKOFF_SECS` test override. Previous: v1.38.0 #545 `--self-test` + `tools/local-gates.sh`. LOC budgets: kernel 7585, tools 9800, providers 7200, context 4300, chela 5550, total 41480. Next: #567 auto-progress.
+**Status:** active — v1.39.1 (2026-10-08): #624 interactive delegated tasks auto-close once their callback went out (PR #643) — archived Done only if every work AC passed, else the new `replied` outcome (`/retry`-able). Previous: v1.39.0 #627 manual-only model switching (PR #639) — no automatic failover, `/model` works without `--fallback`, auth 401/403 retried on the same model 30/60/120 s then REPL keeps the session / `-p` exits 3. LOC budgets: kernel 7585, tools 9800, providers 7200, context 4300, chela 5550, total 41480. Next: #469 llm_decide temp-dir hardening.
 **Owner:** นุด (decisions) / PSak (architect+orchestrator) / DevLead-claude (executor)
 
 ## Problem
