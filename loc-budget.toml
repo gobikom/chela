@@ -797,7 +797,8 @@ chela-rpc = 1012
 # 7555 -> 7558 (chela#627): fallback_client tests assert always-wrap + grouping.
 # 7558 -> 7571 (chela#627, PR #639 review r1): build_bare_client refuses agent/.
 # 7571 -> 7609 (chela#633): unique_sleep + pgrep_survivors + pattern unit test: ac8/ac12/ac26 probe only their own sleeper.
-chela-tools = 7609
+# 7609 -> 7784 (chela#633): front_abs partial-line, invariant and eviction tests via real check_handle; ac38 exact accounting; finished-tail cap test.
+chela-tools = 7784
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

@@ -195,9 +195,12 @@ impl BoundedBuffer {
         self.data.iter().copied().collect()
     }
 
-    /// Absolute offset of the oldest retained byte (evictions move it forward).
+    /// Absolute offset of the oldest retained byte (evictions move it forward). The ring
+    /// precedes `partial_line`: `total_in` counts the partial bytes too, so they come off
+    /// as well — without that, a check landing mid-line saw `front` too high by the
+    /// partial length and skipped real, unevicted bytes as "evicted" (chela#633 ac38).
     pub(crate) fn front_abs(&self) -> usize {
-        self.total_in - self.data.len()
+        self.total_in - self.partial_line.len() - self.data.len()
     }
 
     /// Absolute end offset of the retained raw stream (ring + partial_line).
@@ -233,7 +236,7 @@ impl BoundedBuffer {
         self.data.iter().skip(start).take(len).copied().collect()
     }
 
-    /// Raw bytes retained at-or-after absolute `cursor` (ring only).
+    /// Raw bytes retained at-or-after absolute `cursor`: ring plus any unterminated tail.
     pub(crate) fn raw_pending_from(&self, cursor: usize) -> usize {
         self.end_abs().saturating_sub(cursor.max(self.front_abs()))
     }
@@ -2046,25 +2049,27 @@ mod tests_pipeline {
         .expect("valid input")
     }
 
-    /// AC38: 100 × 445-byte lines (44 500 bytes) are delivered exactly once
-    /// across polls (pages ≤32 KiB, one budget across stdout+stderr, pagination
-    /// converges). Deterministic: poll until finished, then drain to empty.
+    /// AC38: 100 × 445-byte lines (44 500 bytes) are each delivered at most once across
+    /// polls, and every byte not delivered is accounted for in `dropped_bytes` (chela#633).
     #[test]
     fn ac38_short_lines_paginate_exactly() {
         let mut sup = MonitorSupervisor::new();
         let cmd = "awk 'BEGIN { for (i = 0; i < 100; i++) { printf \"%03d_\", i; for (j = 0; j < 44; j++) printf \"abcdefghij\"; printf \"\\n\" } }'";
-        let id = sup.start(&start_input(cmd, 30), None).expect("start");
+        let id = sup.start(&start_input(cmd, 60), None).expect("start");
         let mut collected: Vec<u8> = Vec::new();
-        let mut pages = 0usize;
+        let (mut pages, mut dropped) = (0usize, 0usize);
         let deadline = Instant::now() + Duration::from_secs(30);
         // Poll until finished AND fully drained. Every page's byte count is
         // accounted for; the loop ends only on an empty, nothing-pending result.
         loop {
             let r = sup.check(&id).expect("check");
-            if r.output.is_empty() && r.pending_bytes == 0 {
-                if r.remaining_secs.is_none() {
+            dropped = dropped.max(r.dropped_bytes);
+            if r.output.is_empty() {
+                if r.pending_bytes == 0 && r.remaining_secs.is_none() {
                     break; // finished and drained
                 }
+                // Nothing yet, or backpressure while the cleanup worker owns the tail:
+                // wait — an empty poll is not a page.
                 assert!(Instant::now() < deadline, "monitor never finished");
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -2073,23 +2078,75 @@ mod tests_pipeline {
             pages += 1;
             assert!(pages < 40, "pagination did not converge");
         }
-        // Finished retain caps the tail at 32 KiB; anything beyond the cap is
-        // reported dropped, so the invariant is: delivered ≤ total, and either
-        // everything arrived or the finished cap explains the difference.
+        // Every byte is delivered once or REPORTED dropped (the finished tail is capped at
+        // 32 KiB; see the next test). A silent loss — #633: a check landing mid-line used to
+        // skip unwritten bytes as "evicted" — breaks this sum.
         assert!(
             collected.len() <= 44_500,
             "duplication: {} > 44500",
             collected.len()
         );
-        assert!(
-            collected.len() == 44_500 || collected.len() <= FINISHED_RETAIN_BYTES,
-            "delivered {} is neither complete nor within the finished retain cap {}",
-            collected.len(),
-            FINISHED_RETAIN_BYTES
+        assert_eq!(
+            collected.len() + dropped,
+            44_500,
+            "delivered {} + reported dropped {dropped} must account for every byte",
+            collected.len()
         );
+        if dropped == 0 {
+            // Nothing dropped: the bytes themselves must match — a duplicate and a loss of
+            // equal size would cancel out in the sum above.
+            let expected: String = (0..100)
+                .map(|i| format!("{i:03}_{}\n", "abcdefghij".repeat(44)))
+                .collect();
+            assert_eq!(String::from_utf8_lossy(&collected), expected);
+        }
         assert!(pages >= 1, "at least one page expected");
         assert!(collected.starts_with(b"000_"));
         let _ = sup.stop(&id);
+    }
+
+    /// chela#633: the finished-tail cap is ACCOUNTED. With no check until the monitor has
+    /// finished, the 44 500 bytes meet the 32 KiB cap in one piece: the delivered tail plus
+    /// the reported `dropped_bytes` must cover every byte. (ac38 rarely reaches this path.)
+    #[test]
+    fn ac38_finished_tail_overflow_is_reported_dropped() {
+        let mut sup = MonitorSupervisor::new();
+        let cmd = "awk 'BEGIN { for (i = 0; i < 100; i++) { printf \"%03d_\", i; for (j = 0; j < 44; j++) printf \"abcdefghij\"; printf \"\\n\" } }'";
+        let id = sup.start(&start_input(cmd, 30), None).expect("start");
+        // Wait for "finished" WITHOUT a draining check, so nothing is delivered live.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !sup
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(poisoned)
+            .finished
+            .iter()
+            .any(|f| f.monitor_id == id)
+        {
+            assert!(Instant::now() < deadline, "monitor never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (mut collected, mut dropped) = (Vec::new(), 0usize);
+        loop {
+            let r = sup.check(&id).expect("check");
+            dropped = dropped.max(r.dropped_bytes);
+            if r.output.is_empty() && r.pending_bytes == 0 {
+                break;
+            }
+            collected.extend_from_slice(r.output.as_bytes());
+            assert!(Instant::now() < deadline, "drain did not converge");
+        }
+        assert_eq!(collected.len(), FINISHED_RETAIN_BYTES, "tail is capped");
+        assert_eq!(
+            dropped,
+            44_500 - FINISHED_RETAIN_BYTES,
+            "overflow is reported"
+        );
+        assert!(
+            collected.starts_with(b"000_"),
+            "the cap keeps the first bytes, in order"
+        );
     }
 
     /// AC23: per-poll cap 32 KiB TOTAL with stderr first.
@@ -2290,5 +2347,131 @@ mod tests_isolation {
             pipe.advance_raw(len);
         }
         assert_eq!(delivered.len(), 44_500, "duplication or loss");
+    }
+
+    /// A live-state handle with no process behind it (`armed: false`, so Drop is a no-op),
+    /// for driving the production `check_handle` over hand-pushed stdout bytes.
+    fn disarmed_handle(stdout: BoundedBuffer) -> MonitorHandle {
+        MonitorHandle {
+            state: MonitorState::Running,
+            armed: false,
+            pgid: 0,
+            child: None,
+            stdout: None,
+            stderr: None,
+            stdout_buf: Arc::new(Mutex::new(stdout)),
+            stderr_buf: Arc::new(Mutex::new(BoundedBuffer::new())),
+            stdout_pipe: RedactionPipeline::new(),
+            stderr_pipe: RedactionPipeline::new(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            description: "chela#633 test".to_string(),
+            redactor: None,
+        }
+    }
+
+    /// chela#633: when the ring REALLY evicts while a partial line is held, check_handle's
+    /// clamp skips exactly the evicted span — what arrives is the written stream minus its
+    /// evicted head, and the evicted count is reported, not lost.
+    #[test]
+    fn eviction_with_a_partial_line_skips_exactly_the_evicted_span() {
+        let mut handle = disarmed_handle(BoundedBuffer::with_caps(64, 64));
+        let mut written: Vec<u8> = Vec::new();
+        for i in 0..10 {
+            written.extend_from_slice(format!("{i:02}_{}\n", "x".repeat(16)).as_bytes());
+        }
+        written.extend_from_slice(b"ta"); // a partial line is held when the check runs
+        handle.stdout_buf.lock().unwrap().push(&written);
+        let mut delivered: Vec<u8> = Vec::new();
+        // Evictions BEFORE the first check: the ring keeps delivered bytes, so later
+        // pushes evict already-delivered bytes and the lifetime counter keeps growing.
+        let evicted_unseen = handle.stdout_buf.lock().unwrap().dropped_bytes();
+        for tail in [&b""[..], b"il\n"] {
+            handle.stdout_buf.lock().unwrap().push(tail);
+            written.extend_from_slice(tail);
+            loop {
+                let r = check_handle(&mut handle, PAGE_BUDGET_BYTES).expect("check");
+                if r.output.is_empty() {
+                    break;
+                }
+                delivered.extend_from_slice(r.output.as_bytes());
+            }
+        }
+        assert!(evicted_unseen > 0, "the 64-byte ring must have evicted");
+        assert_eq!(
+            delivered,
+            written[evicted_unseen..],
+            "exactly the evicted head is missing"
+        );
+    }
+
+    /// chela#633: `front_abs` stays the ring start through force-breaks at the line cap
+    /// and evictions WHILE a partial line is held — every byte is in the ring, in the
+    /// partial line, or counted dropped (no `drain_front` here, so front == dropped).
+    #[test]
+    fn front_abs_tracks_ring_start_through_breaks_and_evictions() {
+        let mut buf = BoundedBuffer::with_caps(8, 4);
+        for chunk in [&b"abcdef"[..], b"gh\nij", b"klmnopq", b"r\n"] {
+            buf.push(chunk);
+            assert_eq!(
+                buf.front_abs() + buf.pending_bytes(),
+                buf.end_abs(),
+                "{chunk:?}"
+            );
+            assert_eq!(buf.front_abs(), buf.dropped_bytes(), "{chunk:?}");
+            // pending counts the partial tail, and a cursor behind front is clamped to it.
+            assert_eq!(
+                buf.raw_pending_from(buf.front_abs()),
+                buf.pending_bytes(),
+                "{chunk:?}"
+            );
+            assert_eq!(buf.raw_pending_from(0), buf.pending_bytes(), "{chunk:?}");
+        }
+        assert!(buf.dropped_bytes() > 0, "the cap must have evicted");
+    }
+
+    /// chela#633 ac38 regression, deterministic: a check that lands while a line is only
+    /// partly written must not treat the unwritten-line bytes as evicted. `front_abs()`
+    /// used to count `partial_line` as consumed, so the cursor skipped real bytes silently
+    /// (CI saw 20- and 182-byte losses). Push in chunks that split lines; check between pushes.
+    #[test]
+    fn ac38_check_between_partial_writes_loses_nothing() {
+        let mut data = Vec::new();
+        for i in 0..100 {
+            data.extend_from_slice(format!("{i:03}_abc").as_bytes());
+            data.extend(std::iter::repeat_n(b'x', 437));
+            data.push(b'\n');
+        }
+        // A real, disarmed handle (no process): the PRODUCTION check_handle runs below.
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        let mut delivered: Vec<u8> = Vec::new();
+        let mut check = |handle: &mut MonitorHandle| loop {
+            let r = check_handle(handle, PAGE_BUDGET_BYTES).expect("check");
+            assert_eq!(r.dropped_bytes, 0, "nothing is evicted in this test");
+            if r.output.is_empty() {
+                break;
+            }
+            delivered.extend_from_slice(r.output.as_bytes());
+        };
+        // The first write is a bare partial line; it must not look like an eviction.
+        handle.stdout_buf.lock().unwrap().push(&data[..7]);
+        assert_eq!(
+            handle.stdout_buf.lock().unwrap().front_abs(),
+            0,
+            "a partial line is not an eviction"
+        );
+        check(&mut handle);
+        // The rest arrives in writes of several sizes that end mid-line (and, for 445, on a
+        // line end), with a real check between each.
+        let mut at = 7;
+        for size in [1, 7, 445, 446, 1000].into_iter().cycle() {
+            if at >= data.len() {
+                break;
+            }
+            let end = (at + size).min(data.len());
+            handle.stdout_buf.lock().unwrap().push(&data[at..end]);
+            at = end;
+            check(&mut handle);
+        }
+        assert_eq!(delivered, data, "every byte delivered once, in order");
     }
 }
