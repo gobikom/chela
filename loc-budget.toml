@@ -247,7 +247,11 @@ chela-hooks = 300
 # 1560 -> 1690 (chela#440): content store — orchestrate ref integration (+130).
 # Approved: นุด 2026-09-09.
 # 1690 -> 1700 (chela#489): Decision::Retry, claim_retry, ContinueContext.task_state check.
-chela-orchestrate = 1700
+# 1700 -> 1710 (chela#469 part 2): decision prompt in a 0600 file via --prompt-file, out of argv.
+# Measured 1708. Approved: นุด 2026-10-09 in Claude Code session
+# acbc9219-80f5-4f51-add3-e064f1594f01 (agent-psak), recorded at
+# https://github.com/gobikom/chela/issues/469#issuecomment-6084002207
+chela-orchestrate = 1710
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
@@ -415,7 +419,10 @@ chela-rpc = 1540
 # (+28 self_test.rs). Measured 5550. Approved: นุด 2026-09-29 — PR #628 comment
 # https://github.com/gobikom/chela/pull/628#issuecomment-5893094491, confirmed in
 # Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
-chela = 5550
+# 5550 -> 5570 (chela#469 part 2): --prompt-file flag, read and mutually exclusive with -p.
+# Measured 5565. Approved: นุด 2026-10-09 in
+# https://github.com/gobikom/chela/issues/469#issuecomment-6079220380
+chela = 5570
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -615,7 +622,9 @@ chela-hooks = 215
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
 # 280 -> 312 (chela#489): Decision::Retry parse + orchestrate retry tests.
 # 312 -> 400 (chela#469): llm_decide fresh/0700/unpredictable result-dir test (fake chela).
-chela-orchestrate = 400
+# 400 -> 412 (chela#469 part 2): fake chela records argv and checks the 0600 prompt file; argv-leak assertion.
+# 412 -> 484 (chela#469 part 2 review r1): prompt-write failure under ulimit -f 0 aborts, never spawns, leaves no dir.
+chela-orchestrate = 484
 # NEW (chela#440): content store tests — put/peek/load/gc lifecycle, blob dedup,
 # concurrent writes, degraded mode, ref_id uniqueness, GC 2-step, SHA verify.
 chela-store = 414
@@ -891,4 +900,5 @@ chela-transport = 2255
 # 2799 -> 2808 (chela#627, PR #639 review r2): exhausted-overflow /clear advice test.
 # 2808 -> 2821 (chela#626): state-asserting /model + /status self-test checks (Active fake).
 # 2821 -> 2857 (chela#626, PR #648 review r1): model chain renderer both arms, prefix-model case.
-chela = 2857
+# 2857 -> 2909 (chela#469 part 2): --prompt-file is the prompt, feeds supervise, and its errors are usage errors.
+chela = 2909

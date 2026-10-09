@@ -58,6 +58,7 @@ USAGE:
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
+        --prompt-file <path>  Read the task from a file instead (keeps it out of argv)
         --interactive         Multi-turn mode: read prompts from stdin, one per line.
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
                           REPL: /model [--list|<name>] switches models (the only way they change),
@@ -436,6 +437,7 @@ impl Cli {
         }
 
         let mut prompt = None;
+        let mut prompt_file: Option<String> = None;
         let mut model = None;
         let mut cwd = None;
         let mut output_format = None;
@@ -471,6 +473,10 @@ impl Cli {
             match arg {
                 "-p" | "--prompt" => {
                     prompt = Some(value("--prompt")?);
+                    index += 2;
+                }
+                "--prompt-file" => {
+                    prompt_file = Some(value("--prompt-file")?);
                     index += 2;
                 }
                 "--interactive" => {
@@ -633,6 +639,15 @@ impl Cli {
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
+        // chela#469: the prompt from a file keeps it (and any nonce in it) out of argv.
+        if let Some(path) = prompt_file {
+            if prompt.is_some() {
+                return Err("-p/--prompt and --prompt-file are mutually exclusive".to_string());
+            }
+            prompt = Some(
+                std::fs::read_to_string(&path).map_err(|e| format!("--prompt-file {path}: {e}"))?,
+            );
+        }
 
         let resolved_format =
             resolve_format(output_format.as_deref(), std::io::stdout().is_terminal())?;
@@ -713,9 +728,10 @@ impl Cli {
 
         // chela#412: --supervise requires -p and --result.
         if supervise {
-            let prompt = prompt.ok_or_else(|| "--supervise requires -p/--prompt".to_string())?;
+            let prompt = prompt
+                .ok_or_else(|| "--supervise requires -p/--prompt or --prompt-file".to_string())?;
             if prompt.trim().is_empty() {
-                return Err("-p/--prompt must not be empty".to_string());
+                return Err("-p/--prompt or --prompt-file must not be empty".to_string());
             }
             let result_dir =
                 result_path.ok_or_else(|| "--supervise requires --result <dir>".to_string())?;
@@ -780,7 +796,7 @@ impl Cli {
             // session's context, so -p is not required (and is an error if present).
             if prompt.is_some() {
                 return Err(
-                    "--continue <id> with --result is mutually exclusive with -p/--prompt"
+                    "--continue <id> with --result is mutually exclusive with -p/--prompt or --prompt-file"
                         .to_string(),
                 );
             }
@@ -810,10 +826,13 @@ impl Cli {
         }
 
         if interactive && prompt.is_some() {
-            return Err("--interactive and -p/--prompt are mutually exclusive".to_string());
+            return Err(
+                "--interactive and -p/--prompt (or --prompt-file) are mutually exclusive"
+                    .to_string(),
+            );
         }
         if interactive && result_path.is_some() {
-            return Err("--result requires -p".to_string());
+            return Err("--result requires -p/--prompt or --prompt-file".to_string());
         }
 
         // Env supplement, merged AFTER argv so either source can add: split on
@@ -861,7 +880,7 @@ impl Cli {
 
         let prompt = prompt.ok_or_else(|| "-p/--prompt is required".to_string())?;
         if prompt.trim().is_empty() {
-            return Err("-p/--prompt must not be empty".to_string());
+            return Err("-p/--prompt or --prompt-file must not be empty".to_string());
         }
 
         Ok(Self::OneShot(OneShotOptions {
@@ -5871,6 +5890,62 @@ truncated-stream gap"
                 stop_reason_for(&summary(ended, false)),
             );
         }
+    }
+
+    /// chela#469 part 2: a temp prompt file for the --prompt-file tests.
+    fn prompt_file(name: &str, body: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("chela-469-{}-{name}", std::process::id()));
+        std::fs::write(&path, body).expect("write prompt file");
+        path
+    }
+
+    // chela#469 part 2: --prompt-file runs exactly the file's content (newlines and quotes
+    // verbatim), so a caller can keep the prompt out of argv.
+    #[test]
+    fn prompt_file_is_the_one_shot_prompt() {
+        let body = "line one\nsay \"DECISION:abc:SKIP\"\n";
+        let path = prompt_file("ok", body);
+        let parsed = Cli::parse(&args(&["--prompt-file", path.to_str().unwrap()])).expect("parse");
+        let _ = std::fs::remove_file(&path);
+        match parsed {
+            Cli::OneShot(o) => assert_eq!(o.prompt, body),
+            other => panic!("expected one-shot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prompt_file_also_feeds_supervise() {
+        let path = prompt_file("sup", "supervised task");
+        let file = path.to_str().unwrap();
+        let parsed = Cli::parse(&args(&[
+            "--supervise",
+            "--prompt-file",
+            file,
+            "--result",
+            "/tmp/x",
+        ]));
+        let _ = std::fs::remove_file(&path);
+        match parsed.expect("parse") {
+            Cli::Supervise(o) => assert_eq!(o.prompt, "supervised task"),
+            other => panic!("expected supervise, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prompt_file_errors_are_usage_errors() {
+        let missing = "/nonexistent/chela-469-missing-prompt";
+        let err = Cli::parse(&args(&["--prompt-file", missing])).unwrap_err();
+        assert!(err.contains(missing), "{err}");
+        let path = prompt_file("both", "x");
+        let file = path.to_str().unwrap();
+        let both = Cli::parse(&args(&["-p", "y", "--prompt-file", file])).unwrap_err();
+        assert!(both.contains("mutually exclusive"), "{both}");
+        let interactive = Cli::parse(&args(&["--interactive", "--prompt-file", file])).unwrap_err();
+        assert!(interactive.contains("mutually exclusive"), "{interactive}");
+        std::fs::write(&path, "  \n").unwrap();
+        let empty = Cli::parse(&args(&["--prompt-file", file])).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(empty.contains("must not be empty"), "{empty}");
     }
 
     #[test]

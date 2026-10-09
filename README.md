@@ -62,7 +62,13 @@ chela -p "say hello" --model glm-5.3                 # GLM 5.3 — current GLM e
 chela -p "say hello" --model agent/claude-opus-4-6   # Claude subscription
 chela -p "say hello" --model chatgpt-codex/gpt-5.5   # ChatGPT Codex backend
 chela -p "task" --model chatgpt-codex/gpt-6-astra    # GPT-6 Astra (also: gpt-5.6-sol, gpt-5.6-terra)
+chela --prompt-file task.txt --model glm-5.3         # task read from a file, kept out of argv
 ```
+
+`--prompt-file <path>` replaces `-p` (the two are mutually exclusive). Use it when the prompt
+must not appear in `ps` or `/proc/<pid>/cmdline`, which any local user can read. `chela
+orchestrate` passes its LLM-decision prompt this way (chela#469), in a 0600 file inside the
+0700 decision dir.
 
 chela never switches models automatically (chela#627) — only the interactive
 `/model` command changes the model, so a `-p` run always stays on `--model`.

@@ -7,7 +7,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::os::unix::fs::DirBuilderExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -262,8 +263,7 @@ fn llm_decide(
         task.prompt,
     );
 
-    // chela#469: an unpredictable name, created (never adopted) with 0700 — a peer can
-    // neither pre-plant this dir nor write the result file inside it.
+    // chela#469: unpredictable name, created (never adopted) 0700 — no pre-plant, no peer write.
     let result_dir = std::env::temp_dir().join(format!(
         "chela-orch-decision-{}-{}-{}",
         std::process::id(),
@@ -280,8 +280,14 @@ fn llm_decide(
     }
     let result_path = result_dir.join("result-0.json");
 
+    // chela#469: prompt (nonce + untrusted output) in a 0600 file, never in /proc-visible argv.
+    let (prompt_path, mut opts) = (result_dir.join("prompt.txt"), std::fs::OpenOptions::new());
+    opts.write(true).create_new(true).mode(0o600);
+    let wrote = opts
+        .open(&prompt_path)
+        .and_then(|mut f| f.write_all(prompt.as_bytes()));
     let mut cmd = Command::new(chela_bin);
-    cmd.arg("-p").arg(&prompt);
+    cmd.arg("--prompt-file").arg(&prompt_path);
     cmd.arg("--profile").arg("orchestrate");
     cmd.arg("--result").arg(&result_path);
 
@@ -290,22 +296,28 @@ fn llm_decide(
     }
 
     // The exit code doesn't matter — the result file is parsed below.
-    if let Err(e) = cmd.status() {
+    let decision = if let Err(e) = wrote {
+        eprintln!("[orchestrate] ERROR: could not write the decision prompt: {e} — ABORT");
+        Decision::Abort
+    } else if let Err(e) = cmd.status() {
         eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
-        let _ = std::fs::remove_dir_all(&result_dir);
-        return Decision::Abort;
-    }
-    let decision = match parse_decision(&result_path, &nonce) {
-        Ok(d) => d,
-        Err(e) => {
+        Decision::Abort
+    } else {
+        parse_decision(&result_path, &nonce).unwrap_or_else(|e| {
             eprintln!(
                 "[orchestrate] ERROR: defaulting to ABORT — could not read decision result for task {}: {e}",
                 task.dedupe_id,
             );
             Decision::Abort
-        }
+        })
     };
-    let _ = std::fs::remove_dir_all(&result_dir);
+    // The dir holds the prompt (nonce + untrusted output): a failed removal must be seen.
+    if let Err(e) = std::fs::remove_dir_all(&result_dir) {
+        eprintln!(
+            "[orchestrate] WARN: could not remove {}: {e}",
+            result_dir.display()
+        );
+    }
     decision
 }
 
@@ -973,6 +985,102 @@ fn truncate_prompt(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A failed worker's result, the input `llm_decide` needs before it builds a prompt.
+    fn failed_worker_result() -> chela_context::worker_result::WorkerResult {
+        chela_context::worker_result::WorkerResult::new_capped(
+            chela_context::worker_result::NewResult {
+                status: chela_context::worker_result::WorkerStatus::Failed,
+                exit_reason: "turn_failed",
+                exit_code: 1,
+                summary: "worker failed".to_string(),
+                session_id: None,
+                pending: vec![],
+                ctx_pct: 0,
+                cost: chela_context::worker_result::CostSummary {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cache_read_tokens: 0,
+                    usd: None,
+                },
+                duration_secs: 0.0,
+                prompt: "fix the build",
+                cwd: "/tmp",
+            },
+        )
+    }
+
+    /// chela#469 part 2: a decision prompt that cannot be written fails closed: ABORT, the
+    /// subprocess is never spawned, and the decision dir (holding a partial prompt) is removed.
+    /// The write is made to fail for real: a child test process runs under `ulimit -f 0` with
+    /// SIGXFSZ ignored, so `write_all` gets EFBIG while mkdir and the 0-byte create still work.
+    #[test]
+    fn llm_decide_aborts_without_spawning_when_the_prompt_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("chela-469-wfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // The fake only leaves a 0-byte marker (allowed under the limit) if it is ever run.
+        let (fake, marker) = (root.join("fake-chela"), root.join("spawned"));
+        let script = format!("#!/bin/sh\n: > '{}'\n", marker.display());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("trap '' XFSZ; ulimit -f 0; exec \"$0\" prompt_write_failure_child --ignored --nocapture")
+            .arg(std::env::current_exe().unwrap())
+            .env("CHELA_469_WFAIL_FAKE", &fake)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        let spawned = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "child run failed: {text}"
+        );
+        assert!(
+            text.contains("could not write the decision prompt"),
+            "no ERROR line: {text}"
+        );
+        assert!(
+            !spawned,
+            "the decision subprocess ran although its prompt was never written"
+        );
+    }
+
+    /// Body of the test above; runs only in its `ulimit -f 0` child (the env var is its key).
+    #[test]
+    #[ignore = "run by llm_decide_aborts_without_spawning_when_the_prompt_cannot_be_written"]
+    fn prompt_write_failure_child() {
+        let Some(fake) = std::env::var_os("CHELA_469_WFAIL_FAKE") else {
+            return;
+        };
+        let task = Task {
+            dedupe_id: "wfail469".to_string(),
+            worker_task_id: "w".to_string(),
+            prompt: "fix the build".to_string(),
+            completed: false,
+            line_number: 1,
+        };
+        let result = failed_worker_result();
+        let decision = llm_decide(Path::new(&fake), Some(&result), &task, &[]);
+        assert_eq!(decision, Decision::Abort);
+        let prefix = format!(
+            "chela-orch-decision-{}-{}-",
+            std::process::id(),
+            task.dedupe_id
+        );
+        let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        assert!(left.is_empty(), "decision dir left behind: {left:?}");
+    }
+
     /// chela#469: the decision result dir is created fresh (never adopted), 0700, under an
     /// unpredictable name — and a dir pre-planted at the old predictable name is ignored.
     #[test]
@@ -981,19 +1089,25 @@ mod tests {
         let root = std::env::temp_dir().join(format!("chela-469-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let seen = root.join("seen-dir");
-        // Fake `chela`: SKIP only when the result dir is mode 700, and record the dir path.
+        let (seen, argv) = (root.join("seen-dir"), root.join("argv"));
+        // Fake `chela`: SKIP only when the result dir is 0700 AND the prompt came from a 0600
+        // file (part 2); records its dir and its own argv.
         let fake = root.join("fake-chela");
         let script = r#"#!/bin/sh
-prompt="$2"; result=""
-while [ $# -gt 0 ]; do [ "$1" = "--result" ] && result="$2"; shift; done
+prompt=""; result=""; pmode=""; printf '%s' "$*" > ARGV
+while [ $# -gt 0 ]; do
+  [ "$1" = "-p" ] && prompt="$2"
+  [ "$1" = "--prompt-file" ] && prompt=$(cat "$2") && pmode=$(stat -c %a "$2")
+  [ "$1" = "--result" ] && result="$2"; shift
+done
 dir=$(dirname "$result")
 nonce=$(printf '%s' "$prompt" | sed -n 's/.*DECISION:\([0-9a-f]*\):SKIP.*/\1/p' | head -1)
-verdict=ABORT; [ "$(stat -c %a "$dir")" = 700 ] && verdict=SKIP
+verdict=ABORT; [ "$(stat -c %a "$dir")" = 700 ] && [ "$pmode" = 600 ] && verdict=SKIP
 printf '{"summary":"DECISION:%s:%s"}' "$nonce" "$verdict" > "$result"
 printf '%s' "$dir" > SEEN
 "#
-        .replace("SEEN", &seen.display().to_string());
+        .replace("SEEN", &seen.display().to_string())
+        .replace("ARGV", &argv.display().to_string());
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1014,33 +1128,19 @@ printf '%s' "$dir" > SEEN
         std::fs::create_dir_all(&planted).unwrap();
         std::fs::write(planted.join("result-0.json"), r#"{"summary":"planted"}"#).unwrap();
 
-        let result = chela_context::worker_result::WorkerResult::new_capped(
-            chela_context::worker_result::NewResult {
-                status: chela_context::worker_result::WorkerStatus::Failed,
-                exit_reason: "turn_failed",
-                exit_code: 1,
-                summary: "worker failed".to_string(),
-                session_id: None,
-                pending: vec![],
-                ctx_pct: 0,
-                cost: chela_context::worker_result::CostSummary {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_creation_tokens: 0,
-                    cache_read_tokens: 0,
-                    usd: None,
-                },
-                duration_secs: 0.0,
-                prompt: "fix the build",
-                cwd: "/tmp",
-            },
-        );
+        let result = failed_worker_result();
         let decision = llm_decide(&fake, Some(&result), &task, &[]);
 
         assert_eq!(
             decision,
             Decision::Skip,
-            "fake chela saw a non-0700 or no result dir"
+            "fake chela saw a non-0700 result dir or no 0600 prompt file"
+        );
+        // chela#469 part 2: argv (readable by any local user via /proc) carries no prompt.
+        let argv = std::fs::read_to_string(&argv).expect("fake chela recorded its argv");
+        assert!(
+            !argv.contains("DECISION:") && !argv.contains("Worker output"),
+            "the decision prompt leaked into argv: {argv}"
         );
         let used = std::fs::read_to_string(&seen).expect("fake chela recorded its dir");
         assert_ne!(
