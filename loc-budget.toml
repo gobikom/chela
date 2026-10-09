@@ -13,6 +13,12 @@
 # change when the counting was corrected to match — only the quantity measured did.
 # Excluded test LOC is reported per crate by the gate, so it stays observable.
 # A crate dir not listed here fails the gate (allowlist).
+# Comments between the budgets table header and the total table header must not contain an
+# equals sign or a square bracket: scripts/loc-gate.sh reads every line in that region that
+# has an equals sign as a row (a non-numeric row fails the gate), and ci/test-loc-gate.sh
+# cuts that region at its first square bracket. Comments above the budgets table header must
+# also not spell that header literally, because ci/test-loc-gate.sh splits on its first
+# occurrence.
 
 [budgets]
 # 6000 -> 6150 (chela#288): Memory as Loop Phase — MemoryConfig (+50),
@@ -74,7 +80,17 @@
 # Approved: นุด 2026-09-26.
 # 7570 -> 7580 (chela#578 PR-A): autoload field parse in McpServerEntry. Measured 7577.
 # 7580 -> 7585 (chela#606): delegation skip-planning docstring. Measured 7581.
-chela-kernel = 7585
+# 7585 -> 8085 (epic chela#651 Phase 1, spike chela#649, PR #659): TUI kernel prerequisites,
+# expected to include K1 event seq + replay, K2 approval answers, K4 external-edit notice,
+# K6 `!` shell-escape request, K7 plan mode and F6 framed multi-line input; K5 (touched
+# files) only if the spike's client-side derivation proves insufficient. Estimate ~500,
+# spike-calibrated (not measured); #649 sized the whole K-set, the per-crate split is
+# PSak's. Approved: นุด 2026-10-09, D2: option A — options
+# https://github.com/gobikom/chela/issues/649#issuecomment-6084897669, decision
+# https://github.com/gobikom/chela/issues/649#issuecomment-6084941335, recorded by PSak on
+# นุด's Mac, i.e. a relay; merging PR #659 therefore required นุด's own approval turn in the
+# merger session.
+chela-kernel = 8085
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -152,7 +168,11 @@ chela-kernel = 7585
 # reader final drain after stop (drain_after_stop) + worker-owned pipeline freeze
 # closing the tombstone-window duplication race (+35 measured prod LOC).
 # Approved: นุด 2026-09-28 (same approval as 8300→9750 above).
-chela-tools = 9800
+# 9800 -> 9950 (epic chela#651 Phase 1): K3 `read_file` request for the TUI viewer, routed
+# through the policy engine + chela#491 secret isolation. Estimate ~150 (not measured).
+# Approved: นุด 2026-10-09, D2: option A — same relayed decision as chela-kernel 8085
+# (chela#649 comment 6084941335); merging PR #659 required นุด's own merger-session approval.
+chela-tools = 9950
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -268,7 +288,12 @@ chela-policy = 2780
 # B2 error reason on ✗, B4 repeated-call collapse state, B6 spinner cost snapshot,
 # B7 double-prompt guard, B8 elapsed time, B9 model name, B10 realtime cost, B11 compact
 # AC list, B3 render_notification (~300 total, text.rs). Approved: นุด 2026-09-22.
-chela-transport = 2150
+# 2150 -> 2400 (epic chela#651 Phase 1): stream-json additions for the TUI client, expected
+# to include event sequence numbers, plan_proposed / plan_decision, approval-answer and
+# framed multi-line input messages. Estimate ~250 (not measured). Approved: นุด 2026-10-09,
+# D2: option A — same relayed decision as chela-kernel 8085 (chela#649 comment
+# 6084941335); merging PR #659 required นุด's own merger-session approval.
+chela-transport = 2400
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -571,8 +596,21 @@ chela = 5570
 # (SelfTestPolicy). Measured 41473. Approved: นุด 2026-09-29 — PR #628 comment
 # https://github.com/gobikom/chela/pull/628#issuecomment-5893094491, confirmed in
 # Claude Code session 5f319271-38fd-4450-99ac-72fc9b3604e0 (agent-psak).
+# 41480 -> 42400 (epic chela#651 Phase 1, PR #659; D2: option A, approved นุด 2026-10-09 —
+# chela#649 comment 6084941335, relayed; merging required นุด's own merger-session approval).
+# The approved ceiling is 46900, made of chela-kernel +500, chela-transport +250,
+# chela-tools +150, a NEW chela-tui row capped at 4500, and +20 rounding slack.
+# PR #659 lands the first three plus the slack: 42400 is 41480 + 900 + 20. The +20 is
+# unassigned; whichever crate draws on it must say so in its own row comment.
+# Phase 2 T1 adds the chela-tui row with cap C (at most 4500) and raises this total by
+# exactly C (to 46900 when C is 4500 and nothing else landed between) in the SAME PR that
+# creates crates/chela-tui/src — scripts/loc-gate.sh fails a budget row whose crates/<name>
+# directory is missing (and a crate directory without src/), and an earlier raise would hand
+# 4500 lines of unclaimed headroom to unrelated work. That PR must also rewrite this
+# paragraph, the three Phase 1 row comments above, the chela.yaml approved_bumps notes and
+# the PROJECT.md budget lines in past tense (epic chela#651, T1).
 [total]
-max = 41480
+max = 42400
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
