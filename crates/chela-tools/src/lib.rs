@@ -143,7 +143,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             name: "monitor_check".to_string(),
             description: "Poll a monitor started by monitor_start. Returns one \
                           redacted output page (stderr first), pending_bytes, \
-                          has_more, dropped_bytes, remaining_secs.".to_string(),
+                          has_more, dropped_bytes (never delivered), remaining_secs.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

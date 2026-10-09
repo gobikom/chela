@@ -171,6 +171,9 @@ impl BoundedBuffer {
         self.data.len() + self.partial_line.len()
     }
 
+    #[cfg(test)]
+    /// The ring's lifetime eviction count — includes bytes a reader already received, so
+    /// production reports the pipeline's undelivered count instead (chela#654).
     pub(crate) fn dropped_bytes(&self) -> usize {
         self.dropped_bytes
     }
@@ -376,7 +379,8 @@ pub(crate) struct RedactionPipeline {
     redacted_pending: VecDeque<u8>,
     raw_cursor: usize,
     rendered_cursor: usize,
-    dropped_redacted_bytes: usize,
+    /// Undelivered-forever bytes: queue overflow + ring evictions not yet reached (#654).
+    dropped_bytes: usize,
     max_redacted: usize,
     /// Set by `take_for_worker` — raw pulls are frozen while a cleanup worker
     /// owns the stream tail (tombstone window between handoff and push_finished).
@@ -393,7 +397,7 @@ impl RedactionPipeline {
             redacted_pending: VecDeque::new(),
             raw_cursor: 0,
             rendered_cursor: 0,
-            dropped_redacted_bytes: 0,
+            dropped_bytes: 0,
             max_redacted,
             worker_owned: false,
         }
@@ -424,7 +428,7 @@ impl RedactionPipeline {
             redacted_pending: queue,
             raw_cursor: self.raw_cursor,
             rendered_cursor: self.rendered_cursor,
-            dropped_redacted_bytes: self.dropped_redacted_bytes,
+            dropped_bytes: self.dropped_bytes,
             max_redacted: self.max_redacted,
             worker_owned: false,
         }
@@ -440,8 +444,15 @@ impl RedactionPipeline {
         self.redacted_pending.len()
     }
 
-    pub(crate) fn dropped_redacted_bytes(&self) -> usize {
-        self.dropped_redacted_bytes
+    pub(crate) fn dropped_bytes(&self) -> usize {
+        self.dropped_bytes
+    }
+
+    /// Step past ring bytes evicted before this pipeline reached them (dropped); no-op once worker-owned (its drain delivers).
+    pub(crate) fn clamp_to(&mut self, front: usize) {
+        let gap = front.saturating_sub(self.raw_cursor) * usize::from(!self.worker_owned);
+        self.raw_cursor += gap;
+        self.dropped_bytes += gap;
     }
 
     /// Queue redacted bytes under the cap, evicting oldest on overflow.
@@ -451,7 +462,7 @@ impl RedactionPipeline {
         }
         while self.redacted_pending.len() > self.max_redacted {
             self.redacted_pending.pop_front();
-            self.dropped_redacted_bytes += 1;
+            self.dropped_bytes += 1;
         }
     }
 
@@ -522,7 +533,7 @@ pub struct FinishedResult {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
-    /// Bytes evicted from the retained-output cap.
+    /// Every byte the stream will never deliver (live drops + finish-time overflow, #654).
     pub dropped_final_bytes: usize,
     /// chela#610: flips after the final output has been delivered by a check/stop,
     /// so repeat polls on a finished id are idempotent (empty page) rather than
@@ -1002,12 +1013,8 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
                 // pending below reports the frozen tail as backpressure.
                 break;
             }
-            let cursor = pipe.raw_cursor();
-            if cursor < buf.front_abs() {
-                // Ring evicted past the cursor: skip the evicted span so the
-                // pipeline cannot stall. Evicted bytes are counted as dropped.
-                pipe.advance_raw(buf.front_abs() - cursor);
-            }
+            // Ring evicted past the cursor: skip (and count) the span so it cannot stall.
+            pipe.clamp_to(buf.front_abs());
             let Some(len) = buf.complete_line_len_at(pipe.raw_cursor()) else {
                 break; // no complete line yet
             };
@@ -1029,14 +1036,15 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
         .stderr_buf
         .lock()
         .map_err(|e| format!("monitor buffer lock: {e}"))?;
+    // chela#654: a check that stopped on its page budget never reached the clamp above.
+    handle.stdout_pipe.clamp_to(stdout_buf.front_abs());
+    handle.stderr_pipe.clamp_to(stderr_buf.front_abs());
     let pending = stdout_buf.raw_pending_from(handle.stdout_pipe.raw_cursor())
         + handle.stdout_pipe.pending_len()
         + stderr_buf.raw_pending_from(handle.stderr_pipe.raw_cursor())
         + handle.stderr_pipe.pending_len();
-    let dropped = stdout_buf.dropped_bytes()
-        + handle.stdout_pipe.dropped_redacted_bytes()
-        + stderr_buf.dropped_bytes()
-        + handle.stderr_pipe.dropped_redacted_bytes();
+    // chela#654: undelivered bytes only, never the ring's lifetime eviction count.
+    let dropped = handle.stdout_pipe.dropped_bytes() + handle.stderr_pipe.dropped_bytes();
     Ok(MonitorCheckResult {
         output: String::from_utf8_lossy(&output).into_owned(),
         pending_bytes: pending,
@@ -1192,12 +1200,12 @@ fn build_finished_result(
         let queued = pipe.drain_redacted(FINISHED_RETAIN_BYTES);
         dropped_final += pipe.pending_len();
         combined.extend_from_slice(&queued);
+        // A full cap does not skip the stream: its undelivered tail must still be counted.
         let room = FINISHED_RETAIN_BYTES.saturating_sub(combined.len().min(FINISHED_RETAIN_BYTES));
-        if room == 0 {
-            continue;
-        }
         let mut buf = buf_arc.lock().unwrap_or_else(poisoned);
         let _ = buf.flush_partial();
+        // chela#654: bytes the ring evicted before any check reached them are dropped.
+        pipe.clamp_to(buf.front_abs());
         // Raw bytes never consumed by any check are the final tail. Redact them as
         // one batch with the incomplete-guard (the tail may split a secret).
         let mut tail = Vec::new();
@@ -1211,7 +1219,7 @@ fn build_finished_result(
             _ => text,
         };
         combined.extend_from_slice(redacted.as_bytes());
-        dropped_final += buf.pending_bytes();
+        dropped_final += buf.pending_bytes() + pipe.dropped_bytes();
     }
     let (exit_code, signal) = match status {
         Some(s) => (
@@ -2382,14 +2390,18 @@ mod tests_isolation {
         written.extend_from_slice(b"ta"); // a partial line is held when the check runs
         handle.stdout_buf.lock().unwrap().push(&written);
         let mut delivered: Vec<u8> = Vec::new();
-        // Evictions BEFORE the first check: the ring keeps delivered bytes, so later
-        // pushes evict already-delivered bytes and the lifetime counter keeps growing.
+        // Evictions BEFORE the first check. Later pushes evict already-delivered bytes,
+        // which grow the ring's lifetime counter but are NOT reported dropped (chela#654).
         let evicted_unseen = handle.stdout_buf.lock().unwrap().dropped_bytes();
         for tail in [&b""[..], b"il\n"] {
             handle.stdout_buf.lock().unwrap().push(tail);
             written.extend_from_slice(tail);
             loop {
                 let r = check_handle(&mut handle, PAGE_BUDGET_BYTES).expect("check");
+                assert_eq!(
+                    r.dropped_bytes, evicted_unseen,
+                    "only the unseen span is dropped"
+                );
                 if r.output.is_empty() {
                     break;
                 }
@@ -2473,5 +2485,201 @@ mod tests_isolation {
             check(&mut handle);
         }
         assert_eq!(delivered, data, "every byte delivered once, in order");
+    }
+
+    /// chela#654 helpers: drain every live page from a disarmed handle; finish its streams.
+    fn drain_live(handle: &mut MonitorHandle, delivered: &mut Vec<u8>) -> usize {
+        loop {
+            let r = check_handle(handle, PAGE_BUDGET_BYTES).expect("check");
+            if r.output.is_empty() {
+                return r.dropped_bytes;
+            }
+            delivered.extend_from_slice(r.output.as_bytes());
+        }
+    }
+
+    fn finish(handle: &mut MonitorHandle) -> FinishedResult {
+        let (stdout, stderr) = (
+            handle.stdout_pipe.take_for_worker(),
+            handle.stderr_pipe.take_for_worker(),
+        );
+        build_finished_result(
+            "m".into(),
+            "d".into(),
+            &handle.stdout_buf,
+            &handle.stderr_buf,
+            stdout,
+            stderr,
+            None,
+            None,
+            false,
+        )
+    }
+
+    fn lines(n: usize, width: usize) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| format!("{i:03}_{}\n", "x".repeat(width - 5)).into_bytes())
+            .collect()
+    }
+
+    /// chela#654: both streams on 64-byte rings; `ring(h, err)` picks stdout or stderr.
+    fn small_rings() -> MonitorHandle {
+        let mut handle = disarmed_handle(BoundedBuffer::with_caps(64, 64));
+        handle.stderr_buf = Arc::new(Mutex::new(BoundedBuffer::with_caps(64, 64)));
+        handle
+    }
+
+    fn ring(handle: &MonitorHandle, stderr: bool) -> &Arc<Mutex<BoundedBuffer>> {
+        if stderr {
+            &handle.stderr_buf
+        } else {
+            &handle.stdout_buf
+        }
+    }
+
+    /// chela#654: a live check never reports bytes the reader already received as dropped —
+    /// only the evicted span no check reached (the #652 repro: 136, never 141). Both streams.
+    #[test]
+    fn live_dropped_bytes_count_only_undelivered_evictions() {
+        for stderr in [false, true] {
+            let mut handle = small_rings();
+            let mut written = lines(10, 20);
+            ring(&handle, stderr).lock().unwrap().push(&written);
+            let mut delivered = Vec::new();
+            let unseen = written.len() - 64;
+            assert_eq!(
+                drain_live(&mut handle, &mut delivered),
+                unseen,
+                "stderr={stderr}"
+            );
+            // A later write evicts bytes the reader ALREADY has — not a drop.
+            ring(&handle, stderr).lock().unwrap().push(b"tail\n");
+            written.extend_from_slice(b"tail\n");
+            let again = drain_live(&mut handle, &mut delivered);
+            assert_eq!(
+                again, unseen,
+                "delivered bytes are not dropped (stderr={stderr})"
+            );
+            assert_eq!(delivered.len() + unseen, written.len(), "stderr={stderr}");
+        }
+    }
+
+    /// chela#654: bytes the ring evicted before ANY check are dropped in the finished result —
+    /// it used to report only the finish-time overflow (here: 0) and hide the loss. Both.
+    #[test]
+    fn finished_dropped_bytes_count_evictions_no_check_saw() {
+        for stderr in [false, true] {
+            let mut handle = small_rings();
+            let written = lines(10, 20);
+            ring(&handle, stderr).lock().unwrap().push(&written);
+            let f = finish(&mut handle);
+            assert_eq!(f.dropped_final_bytes, written.len() - 64, "stderr={stderr}");
+            let total = f.output.len() + f.remainder.len() + f.dropped_final_bytes;
+            assert_eq!(total, written.len(), "stderr={stderr}");
+        }
+    }
+
+    /// chela#654: live drops carry across the cleanup handoff, on BOTH streams at once —
+    /// delivered (live + finished) + dropped == everything written to either stream.
+    #[test]
+    fn dropped_bytes_are_cumulative_from_live_to_finished() {
+        let mut handle = small_rings();
+        let (first, second) = (lines(5, 20), lines(8, 20));
+        for stderr in [false, true] {
+            ring(&handle, stderr).lock().unwrap().push(&first);
+        }
+        let mut delivered = Vec::new();
+        let live = drain_live(&mut handle, &mut delivered);
+        for stderr in [false, true] {
+            ring(&handle, stderr).lock().unwrap().push(&second); // evicts never-checked bytes
+        }
+        let f = finish(&mut handle);
+        assert!(
+            f.dropped_final_bytes > live,
+            "evictions after the last check add to the count"
+        );
+        let total = 2 * (first.len() + second.len());
+        let accounted =
+            delivered.len() + f.output.len() + f.remainder.len() + f.dropped_final_bytes;
+        assert_eq!(accounted, total);
+    }
+
+    /// chela#654 review: a redacted-queue overflow is a drop (`queue_redacted`), counted live.
+    #[test]
+    fn a_live_queue_overflow_is_counted_dropped() {
+        let mut handle = small_rings();
+        handle.stdout_pipe = RedactionPipeline::with_cap(16);
+        let written = lines(2, 30);
+        handle.stdout_buf.lock().unwrap().push(&written);
+        let mut delivered = Vec::new();
+        let dropped = drain_live(&mut handle, &mut delivered);
+        assert_eq!(
+            dropped,
+            2 * (30 - 16),
+            "each 30-byte line overflows a 16-byte queue"
+        );
+        assert_eq!(delivered.len() + dropped, written.len());
+    }
+
+    /// chela#654 review: when stderr's own queue fills the finished cap, stderr's ring tail
+    /// and the queue beyond the cap are both counted (B5/B13: either term may not vanish).
+    #[test]
+    fn stderr_over_the_finished_cap_counts_queue_and_ring_tails() {
+        let mut handle = small_rings();
+        handle.stderr_pipe = RedactionPipeline::with_cap(64 * 1024);
+        let queued = vec![b'q'; 40_000];
+        handle.stderr_pipe.queue_redacted(&queued);
+        handle.stderr_buf.lock().unwrap().push(b"ring tail\n");
+        let f = finish(&mut handle);
+        assert_eq!(f.output.len() + f.remainder.len(), FINISHED_RETAIN_BYTES);
+        let expect = queued.len() - FINISHED_RETAIN_BYTES + b"ring tail\n".len();
+        assert_eq!(f.dropped_final_bytes, expect);
+    }
+
+    /// chela#654: when stderr fills the finished cap, stdout's undelivered tail is dropped —
+    /// and counted (the old `room == 0 => continue` skipped the stream uncounted).
+    #[test]
+    fn a_stream_left_out_of_a_full_finished_cap_is_counted_dropped() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        let err = lines(100, 400); // 40 000 bytes > the 32 KiB cap
+        let out = lines(3, 50);
+        handle.stderr_buf.lock().unwrap().push(&err);
+        handle.stdout_buf.lock().unwrap().push(&out);
+        let f = finish(&mut handle);
+        assert_eq!(f.output.len() + f.remainder.len(), FINISHED_RETAIN_BYTES);
+        assert_eq!(
+            f.dropped_final_bytes,
+            err.len() + out.len() - FINISHED_RETAIN_BYTES
+        );
+    }
+
+    /// chela#654 review: a check that ends on its page budget with the queue still full
+    /// never reaches the pull step — bytes the ring evicted past the cursor meanwhile must
+    /// still be counted dropped, not vanish from both pending and dropped.
+    #[test]
+    fn a_budget_limited_check_still_counts_evictions() {
+        for stderr in [false, true] {
+            let mut handle = small_rings();
+            ring(&handle, stderr).lock().unwrap().push(&lines(2, 30));
+            let first = check_handle(&mut handle, 10).expect("check");
+            assert_eq!((first.output.len(), first.dropped_bytes), (10, 0));
+            ring(&handle, stderr).lock().unwrap().push(&lines(6, 30)); // evicts past the cursor
+            let r = check_handle(&mut handle, 5).expect("check");
+            let accounted = 10 + r.output.len() + r.pending_bytes + r.dropped_bytes;
+            assert_eq!(accounted, 240, "stderr={stderr}: {r:?}");
+        }
+    }
+
+    /// Tombstone window: a check after the worker drained the ring must not call that drain a drop.
+    #[test]
+    fn a_check_after_finish_does_not_count_the_worker_drain_as_dropped() {
+        for stderr in [false, true] {
+            let mut handle = small_rings();
+            ring(&handle, stderr).lock().unwrap().push(&lines(3, 20)); // fits, no eviction
+            let f = finish(&mut handle);
+            assert_eq!((f.output.len(), f.dropped_final_bytes), (60, 0), "{stderr}");
+            let r = check_handle(&mut handle, PAGE_BUDGET_BYTES).expect("check");
+            assert_eq!(r.dropped_bytes, 0, "stderr={stderr}: {r:?}");
+        }
     }
 }

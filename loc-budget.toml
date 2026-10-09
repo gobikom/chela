@@ -798,7 +798,9 @@ chela-rpc = 1012
 # 7558 -> 7571 (chela#627, PR #639 review r1): build_bare_client refuses agent/.
 # 7571 -> 7609 (chela#633): unique_sleep + pgrep_survivors + pattern unit test: ac8/ac12/ac26 probe only their own sleeper.
 # 7609 -> 7784 (chela#633): front_abs partial-line, invariant and eviction tests via real check_handle; ac38 exact accounting; finished-tail cap test.
-chela-tools = 7784
+# 7784 -> 7965 (chela#654): undelivered-only dropped_bytes tests on both streams, queue overflow, full cap, budget-limited.
+# 7965 -> 7977 (chela#654 r2): a check after finish does not count the worker drain as dropped, both streams.
+chela-tools = 7977
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
