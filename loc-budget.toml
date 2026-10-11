@@ -90,7 +90,13 @@
 # https://github.com/gobikom/chela/issues/649#issuecomment-6084941335, recorded by PSak on
 # นุด's Mac, i.e. a relay; merging PR #659 therefore required นุด's own approval turn in the
 # merger session.
-chela-kernel = 8085
+# 8085 -> 8285 (epic chela#651 Phase 1, sub-PR P1a): CancellationToken module,
+# turn-loop interrupt polls, TurnEnd Interrupted variant and its exhaustive
+# matches. Approved: นุด 2026-10-10, N1 — issue 651 comment 6090885258.
+# 8285 -> 8500 (epic chela#651 Phase 1, N5): measured 7714 at P1a — the raise
+# is headroom for P1b to P1d, not P1a need. Approved: นุด 2026-10-10, N5
+# option B — issue 651 comment 6096906676, relayed by PSak.
+chela-kernel = 8500
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -172,7 +178,17 @@ chela-kernel = 8085
 # through the policy engine + chela#491 secret isolation. Estimate ~150 (not measured).
 # Approved: นุด 2026-10-09, D2: option A — same relayed decision as chela-kernel 8085
 # (chela#649 comment 6084941335); merging PR #659 required นุด's own merger-session approval.
-chela-tools = 9950
+# 9950 -> 10220 (epic chela#651 Phase 1): N1 raise 9950 -> 10140 (includes
+# N2 B gate +80) plus N3 identity-gate +80. P1a itself adds no tools code;
+# the row lands with the phase's first PR per the approved_bumps wording.
+# Approved: นุด 2026-10-10, N1 and N3 — issue 651 comments 6090885258 and the
+# N3+N4 decision comment. Merging the budget rows required นุด's own
+# merger-session approval (standing instruction, mandate comment 6091083614).
+# 10220 -> 10400 (epic chela#651 Phase 1, N5): measured 9800 at P1a — the
+# raise is headroom for P1b to P1d (fake-tool test fixtures, interrupt
+# child-reaping). Approved: นุด 2026-10-10, N5 option B — issue 651 comment
+# 6096906676, relayed by PSak.
+chela-tools = 10400
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -293,7 +309,20 @@ chela-policy = 2780
 # framed multi-line input messages. Estimate ~250 (not measured). Approved: นุด 2026-10-09,
 # D2: option A — same relayed decision as chela-kernel 8085 (chela#649 comment
 # 6084941335); merging PR #659 required นุด's own merger-session approval.
-chela-transport = 2400
+# 2400 -> 2730 (epic chela#651 Phase 1, sub-PR P1a): N1 2650 (seq in the
+# emitter lock, spool sink, framed parser, input-spool tailer, reader thread
+# and demux, attach bridge with epoch fence, new event variants) plus N3 +80
+# HMAC authentication over sha2, auth_init handshake, canonical_json.
+# Approved: นุด 2026-10-10, N1 and N3 — issue 651 comments 6090885258 and the
+# N3+N4 decision comment. Same relayed-decision and merger-approval rules as
+# the kernel row above.
+# 2730 -> 4400 (epic chela#651 Phase 1, N5): P1a measured 3590 at the
+# escalation head, over even the N1+N3 caps; N5 re-priced the whole of the
+# remaining Phase 1 (P1a to P1d) from P1a actuals plus per-sub-PR projections.
+# Approved: นุด 2026-10-10, N5 option B — issue 651 comment 6096906676,
+# relayed by PSak. Exceeding the cap stops and asks นุด again; no code moves
+# between crates to fit.
+chela-transport = 4400
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -447,7 +476,15 @@ chela-rpc = 1540
 # 5550 -> 5570 (chela#469 part 2): --prompt-file flag, read and mutually exclusive with -p.
 # Measured 5565. Approved: นุด 2026-10-09 in
 # https://github.com/gobikom/chela/issues/469#issuecomment-6079220380
-chela = 5570
+# 5570 -> 5920 (epic chela#651 Phase 1, sub-PR P1a): six new flags plus
+# CommonOptions fields, framed-input routing in run_interactive, session_mode
+# module with the detach bootstrap, attach replay and sigwait signal thread.
+# Approved: นุด 2026-10-10, N1 — issue 651 comment 6090885258.
+# 5920 -> 6700 (epic chela#651 Phase 1, N5): P1a measured 6464-6477 at the
+# escalation and completion heads, over the N1 cap; N5 covers the remaining
+# Phase 1 sub-PRs. Approved: นุด 2026-10-10, N5 option B — issue 651 comment
+# 6096906676, relayed by PSak. Same stop-and-ask and no-crate-shuffling rules.
+chela = 6700
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -609,8 +646,19 @@ chela = 5570
 # 4500 lines of unclaimed headroom to unrelated work. That PR must also rewrite this
 # paragraph, the three Phase 1 row comments above, the chela.yaml approved_bumps notes and
 # the PROJECT.md budget lines in past tense (epic chela#651, T1).
+# 42400 -> 43540 (epic chela#651 Phase 1): N1 43380 plus N3 +160. The total
+# is the tighter ceiling — the per-crate raises sum higher. Approved: นุด
+# 2026-10-10, N1 and N3 — issue 651 comments 6090885258 and the N3+N4
+# decision comment. T1 raises the total by exactly C beyond this per its
+# invariant.
+# 43540 -> 46500 (epic chela#651 Phase 1, N5): P1a measured 43946-43959,
+# over the N1+N3 total; N5 sets the Phase 1 ceiling from P1a actuals plus
+# per-sub-PR projections. The total is the binding number — exceeding any
+# per-crate cap or this total stops and asks นุด again. Approved: นุด
+# 2026-10-10, N5 option B — issue 651 comment 6096906676, relayed by PSak.
+# T1 raises the total by exactly C beyond 46500 per its invariant.
 [total]
-max = 42400
+max = 46500
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -745,7 +793,10 @@ chela-store = 414
 # 8389 -> 8426 (chela#606): delegation_starts_in_executing_phase + policy gate assertion.
 # 8428 -> 8456 (chela#608): 2 rejection tests for invalid task_phase transitions.
 # 8509 -> 8531 (chela#629): hermetic self-test kernel unit test (discover_without_parents_reads_only_cwd) + updated call sites.
-chela-kernel = 8531
+# 8531 -> 8552 (chela#651 P1a, PR #664): CancellationToken unit tests + TurnEnd Interrupted rows.
+# 8552 -> 8670 (chela#651 P1a review r1, PR #664): interrupt-between-tools and pending-at-turn-start turn tests.
+# 8670 -> 8744 (chela#651 P1a L2 I1, PR #664): interrupted turn releases its dedup slot test.
+chela-kernel = 8744
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -876,7 +927,18 @@ chela-tools = 7977
 # gate pin but missed this baseline (CI gate-deps caught it — psak verify).
 # 2163 -> 2229 (chela#568): step_progress_shown/omitted tests + TaskStatus constructors.
 # 2229 -> 2255 (chela#626, PR #648 review r1-r2): fatal_line + startup_failed pass-through tests.
-chela-transport = 2255
+# 2255 -> 2843 (chela#651 N5, PR #664): P1a session-spool suite (HMAC vectors, epoch fence,
+# spool fail-closed, InputSpoolTail, RejectAggregator) re-based on the N5 measured head.
+# 2843 -> 2848 (chela#651 P1a review, PR #664): InterruptSink plumbed through handle_line —
+# existing call-site tests gain the new argument (+5, all inside #[cfg(test)]).
+# 2848 -> 3224 (chela#651 P1a review r1, PR #664): splitter, tail, attach-lock and steal,
+# private-dir, raw-fd auth_init, base64 padding, epoch-fence, seen-id, reader demux and raw
+# golden tests.
+# 3224 -> 3269 (chela#651 P1a review r2, PR #664): end-halts-queued-work test, failure-hook
+# check in the latch test, write-order seq assertion.
+# 3269 -> 3283 (chela#651 P1a L2 I2, PR #664): latch test child stderr on /dev/full,
+# best-effort child diagnostics.
+chela-transport = 3283
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -939,4 +1001,11 @@ chela-transport = 2255
 # 2808 -> 2821 (chela#626): state-asserting /model + /status self-test checks (Active fake).
 # 2821 -> 2857 (chela#626, PR #648 review r1): model chain renderer both arms, prefix-model case.
 # 2857 -> 2909 (chela#469 part 2): --prompt-file is the prompt, feeds supervise, and its errors are usage errors.
-chela = 2909
+# 2909 -> 2933 (chela#651 P1a, PR #664): session flags in existing CommonOptions test literals.
+# 2933 -> 2949 (chela#651 P1a review r1, PR #664): input-spool overflow cap test in session_mode.rs.
+# 2949 -> 3051 (chela#651 P1a review r3, PR #664): TerminalGuard ordering, turn_may_start and
+# undelivered-turn_end fail-closed tests in session_mode.rs.
+# 3051 -> 3112 (chela#651 P1a review r4, PR #664): begin_turn / finish_turn loop-wiring tests.
+# 3112 -> 3122 (chela#651 P1a review r6, PR #664): attach fail-closed reason mapping test.
+# 3122 -> 3153 (chela#651 P1a L2 round B, PR #664): failed turn emits error then turn_end test.
+chela = 3153

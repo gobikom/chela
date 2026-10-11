@@ -1,0 +1,1116 @@
+//! chela#651 P1a: the framed-input session — `--input-format stream-json`,
+//! the authoritative spool (`--session-dir`), the self-daemonising
+//! `--detach` bootstrap, `--attach` replay, and the sigwait signal thread.
+//!
+//! Reached ONLY through `--input-format stream-json` (+ `--session-dir` /
+//! `--detach`) or `--attach`. Plain-line `--interactive` never enters this
+//! module.
+
+use std::io::{BufRead, Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chela_kernel::interrupt::CancellationToken;
+use chela_transport::session_spool::input::{
+    read_auth_init, wait_readable, FrameVerifier, RejectReason, SessionKey,
+};
+use chela_transport::session_spool::reader::{
+    spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
+};
+use chela_transport::session_spool::session::{
+    create_private_file, open_session_file, pid_alive, validate_private_session_dir,
+    validate_session_dir, AttachLock, BoundedLine, LineSplitter, SessionSpool, SessionStatus,
+    EVENTS_SPOOL, INPUT_SPOOL, KERNEL_LOG, PID_FILE,
+};
+use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
+use chela_transport::{AckStatus, EndReason, Event, ExitCode, StreamEmitter};
+
+use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputFormat};
+
+/// chela#651 P1a (L2 I2): every diagnostic in session mode is best-effort.
+/// When detached, stderr is `kernel.log` on the session's own disk; on a full
+/// disk a panicking `eprintln!` would turn a fail-closed exit 10 into 101.
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// Exit 10, the fail-closed terminal path: a spool write error, the reader or
+/// signal thread dying, input-spool overflow, a failed bootstrap.
+const FAIL_CLOSED: ExitCode = ExitCode::Internal;
+/// The `auth_init` handshake and the detach readiness wait (plan: 10 s each).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The session ends cleanly after this long with no work frame (plan: 24 h).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often the supervisor re-checks its terminal conditions.
+const TICK: Duration = Duration::from_millis(250);
+
+/// The reader's ack/event sink: the session emitter.
+struct EmitterSink {
+    emitter: StreamEmitter,
+}
+
+impl ReaderEventSink for EmitterSink {
+    fn input_ack(&self, id: &str, status: AckStatus, reason: Option<RejectReason>) {
+        self.emitter.emit_lossy(&Event::InputAck {
+            input_id: id.to_string(),
+            status,
+            reason,
+        });
+    }
+    fn attach_changed(&self, epoch: u64, nonce_c: &str) {
+        self.emitter.emit_lossy(&Event::AttachChanged {
+            epoch,
+            nonce_c: nonce_c.to_string(),
+        });
+    }
+}
+
+/// The kernel token behind the reader's `InterruptSink`.
+struct TokenInterrupt(CancellationToken);
+
+impl InterruptSink for TokenInterrupt {
+    fn interrupt_now(&self) {
+        self.0.cancel();
+    }
+}
+
+/// The terminal-signal set (SIGTERM/SIGINT/SIGHUP).
+fn terminal_sigset() -> Result<libc::sigset_t, String> {
+    // SAFETY: sigset_t manipulation only.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut set) != 0 {
+            return Err("sigemptyset failed".to_string());
+        }
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            if libc::sigaddset(&mut set, signal) != 0 {
+                return Err("sigaddset failed".to_string());
+            }
+        }
+        Ok(set)
+    }
+}
+
+/// Session-mode process setup, run in `main`'s thread before any other
+/// thread exists: SIGXFSZ ignored (an over-limit spool write returns EFBIG and
+/// takes the fail-closed path instead of killing the process), and the
+/// terminal signals blocked so every later thread — and a forked child —
+/// inherits the block; a signal sent before the collector starts stays
+/// pending until it does.
+fn prepare_process_signals() -> Result<(), String> {
+    let set = terminal_sigset()?;
+    // SAFETY: called once on the main thread before any thread is spawned.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            return Err("pthread_sigmask failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The ordering rule for every session-ending cancel (`end`, a terminal
+/// signal, the spool latch): PUBLISH the sticky terminal flag first, THEN
+/// cancel the token. The supervisor re-arms the token with `reset()` and then
+/// re-checks the flags, so a cancel it erased was always preceded by a flag
+/// it will see. (`end` halts the demux before `interrupt_now`; the spool latch
+/// sets `spool_failed` before its hook; this guard does it for the signal
+/// thread, on any exit of that thread.)
+struct TerminalGuard<F: Fn()> {
+    flag: Arc<AtomicBool>,
+    cancel: F,
+}
+
+impl<F: Fn()> Drop for TerminalGuard<F> {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::SeqCst);
+        (self.cancel)();
+    }
+}
+
+/// The sigwait collector. On a terminal signal it cancels the running turn
+/// (which then ends `interrupted`) and records the signal; if the thread ends
+/// any other way (sigwait error, panic) a drop guard still marks it exited,
+/// and the supervisor fails the session closed.
+struct SignalThread {
+    exited: Arc<AtomicBool>,
+    collected: Arc<AtomicBool>,
+}
+
+impl SignalThread {
+    /// Spawn the collector. `prepare_process_signals` must already have run.
+    fn spawn(token: CancellationToken) -> Result<Self, String> {
+        let set = terminal_sigset()?;
+        let exited = Arc::new(AtomicBool::new(false));
+        let collected = Arc::new(AtomicBool::new(false));
+        let guard = TerminalGuard {
+            flag: exited.clone(),
+            cancel: move || token.cancel(),
+        };
+        let seen = collected.clone();
+        std::thread::Builder::new()
+            .name("chela-signal".to_string())
+            .spawn(move || {
+                let _guard = guard;
+                loop {
+                    let mut signal: libc::c_int = 0;
+                    // SAFETY: waits on the blocked set; writes one c_int.
+                    match unsafe { libc::sigwait(&set, &mut signal) } {
+                        0 => {
+                            elog!("chela: received signal {signal}; ending the session");
+                            seen.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        libc::EINTR => {}
+                        error => {
+                            elog!("chela: sigwait failed ({error}); failing the session closed");
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("spawn signal thread: {error}"))?;
+        Ok(Self { exited, collected })
+    }
+
+    /// `Some` once the thread has ended: the clean signal exit, or its death.
+    fn outcome(&self) -> Option<(ExitCode, EndReason)> {
+        if !self.exited.load(Ordering::SeqCst) {
+            None
+        } else if self.collected.load(Ordering::SeqCst) {
+            Some((ExitCode::Clean, EndReason::Signal))
+        } else {
+            Some((FAIL_CLOSED, EndReason::SignalThreadDead))
+        }
+    }
+}
+
+/// Entry from `run_interactive` when `--input-format stream-json` is set.
+pub fn run_framed_interactive(options: CommonOptions) -> ExitCode {
+    if let Err(error) = prepare_process_signals() {
+        elog!("chela: {error}");
+        return FAIL_CLOSED;
+    }
+    // $CHELA_HOME is resolved once and must resolve: a session dir inside it
+    // is rejected, and an unresolvable home must not silently skip the rule.
+    let home = match &options.session_dir {
+        None => None,
+        Some(dir) => match chela_kernel::default_home() {
+            Ok(home) => {
+                if let Err(error) = validate_session_dir(dir, Some(&home)) {
+                    elog!("chela: --session-dir rejected: {error}");
+                    return FAIL_CLOSED;
+                }
+                Some(home)
+            }
+            Err(error) => {
+                elog!("chela: cannot resolve $CHELA_HOME for --session-dir: {error}");
+                return FAIL_CLOSED;
+            }
+        },
+    };
+    let key = match read_auth_init(0, HANDSHAKE_TIMEOUT) {
+        Ok(key) => key,
+        Err(error) => {
+            elog!("chela: auth_init handshake failed: {error}");
+            return FAIL_CLOSED;
+        }
+    };
+    let token = CancellationToken::new();
+    match (&options.session_dir, options.detach) {
+        (Some(dir), true) => {
+            let dir = dir.clone();
+            detach_bootstrap(options, key, &dir, home.as_deref(), token)
+        }
+        _ => match SignalThread::spawn(token.clone()) {
+            Ok(signals) => run_framed_loop(options, key, &signals, token, home.as_deref(), false),
+            Err(error) => {
+                elog!("chela: {error}");
+                FAIL_CLOSED
+            }
+        },
+    }
+}
+
+/// The self-daemonising bootstrap (plan "Process ownership"). Runs with no
+/// other thread in the process: the signal collector is spawned only in the
+/// child, after the fork.
+/// 1. a CLOEXEC readiness pipe;
+/// 2. fork. The child: setsid; creates the session dir and every session
+///    file (single creator); stdin → /dev/null, stdout/stderr → kernel.log
+///    (0600, create_new); closes every other fd but the readiness end;
+///    starts the signal thread; writes pid + `status: starting`; writes `ok`;
+///    runs the session.
+/// 3. the parent waits ≤ 10 s (poll): `ok` → prints `{"type":"detached",
+///    "pid":N}` and exits 0; `err:<reason>`, EOF or timeout → kills the
+///    child, writes `status: failed` best-effort, exits 10.
+fn detach_bootstrap(
+    options: CommonOptions,
+    key: SessionKey,
+    dir: &Path,
+    home: Option<&Path>,
+    token: CancellationToken,
+) -> ExitCode {
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe2 writes two fds into a valid array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        elog!(
+            "chela: readiness pipe failed: {}",
+            std::io::Error::last_os_error()
+        );
+        return FAIL_CLOSED;
+    }
+    // SAFETY: both fds were just created and are owned here.
+    let (read_end, mut write_end) = unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    };
+    // SAFETY: no other thread exists (see the function doc).
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        elog!("chela: fork failed: {}", std::io::Error::last_os_error());
+        return FAIL_CLOSED;
+    }
+    if pid > 0 {
+        drop(write_end);
+        let outcome = await_readiness(read_end);
+        if outcome == "ok" {
+            println!("{{\"type\":\"detached\",\"pid\":{pid}}}");
+            return ExitCode::Clean;
+        }
+        elog!(
+            "chela: detach failed — {}",
+            outcome.strip_prefix("err:").unwrap_or(&outcome)
+        );
+        // SAFETY: signals and reaps only our own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        write_status_best_effort(dir, SessionStatus::Failed);
+        return FAIL_CLOSED;
+    }
+    drop(read_end);
+    // Every child failure before `ok` reports its cause on the readiness pipe.
+    fn fail(pipe: &mut std::fs::File, reason: String) -> ! {
+        let _ = writeln!(pipe, "err:{reason}");
+        std::process::exit(FAIL_CLOSED.code());
+    }
+    // SAFETY: plain syscall in the child.
+    if unsafe { libc::setsid() } == -1 {
+        fail(
+            &mut write_end,
+            format!("setsid:{}", std::io::Error::last_os_error()),
+        );
+    }
+    if let Err(error) = SessionSpool::open(dir, home) {
+        fail(&mut write_end, format!("session_dir:{error}"));
+    }
+    let devnull = match std::fs::File::open("/dev/null") {
+        Ok(file) => file,
+        Err(error) => fail(&mut write_end, format!("devnull:{error}")),
+    };
+    let log = match create_private_file(&dir.join(KERNEL_LOG)) {
+        Ok(file) => file,
+        Err(error) => fail(&mut write_end, format!("kernel_log:{error}")),
+    };
+    for (from, to) in [
+        (devnull.as_raw_fd(), 0),
+        (log.as_raw_fd(), 1),
+        (log.as_raw_fd(), 2),
+    ] {
+        // SAFETY: both fds are open; dup2 replaces the stdio slot.
+        if unsafe { libc::dup2(from, to) } == -1 {
+            fail(
+                &mut write_end,
+                format!("dup2:{}", std::io::Error::last_os_error()),
+            );
+        }
+    }
+    drop(devnull);
+    drop(log);
+    // fd allowlist after this point: 0/1/2 and the readiness write end.
+    close_fds_except(write_end.as_raw_fd());
+    let signals = match SignalThread::spawn(token.clone()) {
+        Ok(signals) => signals,
+        Err(error) => fail(&mut write_end, format!("signal_thread:{error}")),
+    };
+    if let Err(error) = write_pid_and_status(dir, SessionStatus::Starting) {
+        fail(&mut write_end, format!("pid:{error}"));
+    }
+    if writeln!(write_end, "ok").is_err() {
+        std::process::exit(FAIL_CLOSED.code());
+    }
+    drop(write_end);
+    write_status_best_effort(dir, SessionStatus::Running);
+    let code = run_framed_loop(options, key, &signals, token, home, true);
+    std::process::exit(code.code());
+}
+
+/// Read the child's readiness line within [`HANDSHAKE_TIMEOUT`]: `"ok"`, or
+/// an `err:<reason>` (including `err:timeout`, `err:child_died` on EOF, and
+/// the read errno).
+fn await_readiness(mut pipe: std::fs::File) -> String {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut text = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match wait_readable(pipe.as_raw_fd(), remaining) {
+            Ok(false) => return "err:timeout".to_string(),
+            Ok(true) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return format!("err:readiness_poll:{error}"),
+        }
+        let mut chunk = [0u8; 128];
+        match pipe.read(&mut chunk) {
+            Ok(0) => return "err:child_died".to_string(),
+            Ok(n) => text.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return format!("err:readiness_read:{error}"),
+        }
+        if let Some(end) = text.iter().position(|b| *b == b'\n') {
+            return String::from_utf8_lossy(&text[..end]).into_owned();
+        }
+        if text.len() > 512 {
+            return "err:readiness_garbage".to_string();
+        }
+    }
+}
+
+/// Close every fd above stderr except `keep`. The /proc listing is
+/// SNAPSHOTTED before any close: `read_dir` holds an fd on /proc/self/fd, and
+/// closing it mid-iteration panics the iterator's Drop on `closedir(EBADF)`.
+fn close_fds_except(keep: i32) {
+    let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                .filter(|fd| *fd > 2 && *fd != keep)
+                .collect()
+        })
+        .unwrap_or_default();
+    for fd in fds {
+        // SAFETY: closing an inherited fd we do not otherwise own.
+        unsafe { libc::close(fd) };
+    }
+}
+
+fn write_pid_and_status(dir: &Path, status: SessionStatus) -> std::io::Result<()> {
+    SessionSpool::write_atomic(dir, PID_FILE, &std::process::id().to_string())?;
+    SessionSpool::write_status(dir, status)
+}
+
+/// `status` writes on the way out are best-effort by design: the process
+/// (pid + last spool line), not this file, is the failure signal (plan).
+fn write_status_best_effort(dir: &Path, status: SessionStatus) {
+    if let Err(error) = SessionSpool::write_status(dir, status) {
+        elog!("chela: could not write status {}: {error}", status.as_str());
+    }
+}
+
+/// The framed REPL loop shared by the detach child (`existing`: the dir was
+/// created pre-`ok`) and the in-process framed modes.
+fn run_framed_loop(
+    mut options: CommonOptions,
+    key: SessionKey,
+    signals: &SignalThread,
+    token: CancellationToken,
+    home: Option<&Path>,
+    existing: bool,
+) -> ExitCode {
+    // Framed clients consume events, never prose: the text renderer stays off.
+    options.output_format = OutputFormat::StreamJson;
+    let (agent_id, _) = chela_kernel::agent_config();
+    let session_dir = options.session_dir.clone();
+    let emitter = match &session_dir {
+        None => StreamEmitter::stdout(&agent_id),
+        Some(dir) => {
+            let built = if existing {
+                StreamEmitter::session_spool_existing(dir, home, &agent_id)
+            } else {
+                StreamEmitter::session_spool(dir, home, &agent_id)
+                    .and_then(|e| write_pid_and_status(dir, SessionStatus::Running).map(|()| e))
+            };
+            match built {
+                Ok(emitter) => emitter,
+                Err(error) => {
+                    elog!("chela: session dir rejected: {error}");
+                    return FAIL_CLOSED;
+                }
+            }
+        }
+    };
+    let started = Instant::now();
+    // One emitter for every event: kernel turn events, acks, process_end. The
+    // bundle stays bound for the whole session (it owns the MCP runtime).
+    let mut bundle = match build_runtime_with_emitter(options, Some(emitter.clone())) {
+        Ok(bundle) => bundle,
+        Err(code) => {
+            emitter.emit_lossy(&process_end(
+                0,
+                started,
+                code,
+                Some(EndReason::StartupFailed),
+            ));
+            if let Some(dir) = &session_dir {
+                write_status_best_effort(dir, SessionStatus::Failed);
+            }
+            return code;
+        }
+    };
+    // Emitted through the BUNDLE's emitter — the one the runtime observer
+    // holds — so a spool whose first line is this process_start proves the
+    // kernel's turn events share the session spool (ci/test-session-dir.sh).
+    bundle.emitter.emit_lossy(&Event::ProcessStart {
+        model: bundle.model_for_pricing.clone(),
+        cwd: std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        interactive: true,
+        skill_count: bundle.skill_summaries.len(),
+        mcp_server_count: bundle.mcp_server_count,
+    });
+    let runtime = &mut bundle.runtime;
+    runtime.with_interrupt_token(token.clone());
+
+    let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
+    let demux = Arc::new(Demux::default());
+    let sink = Arc::new(EmitterSink {
+        emitter: emitter.clone(),
+    });
+    // A spool write failure stops ACTING, not only writing: the running turn
+    // is cancelled and input is halted at once (lock-free, see the hook doc).
+    {
+        let (token, demux) = (token.clone(), demux.clone());
+        emitter.set_spool_failure_hook(Box::new(move || {
+            token.cancel();
+            demux.halt();
+        }));
+    }
+    let source = match &session_dir {
+        Some(dir) => InputSource::Spool(dir.clone()),
+        None => InputSource::Stdin,
+    };
+    let reader = spawn_reader(
+        source,
+        ReaderContext {
+            verifier: verifier.clone(),
+            sink: sink.clone(),
+            interrupt: Arc::new(TokenInterrupt(token.clone())),
+            demux: demux.clone(),
+        },
+    );
+
+    let mut tasks_completed: u32 = 0;
+    let mut last_work = Instant::now();
+    let (code, reason) = match &reader {
+        Err(error) => {
+            elog!("chela: input reader failed to start: {error}");
+            (FAIL_CLOSED, Some(EndReason::ReaderDead))
+        }
+        Ok(reader) => 'session: loop {
+            if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
+                break end;
+            }
+            match reader.recv_timeout(TICK) {
+                Ok(ReaderMessage::WorkQueued) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                }
+                Ok(ReaderMessage::End) => break (ExitCode::Clean, None),
+                Ok(ReaderMessage::InputRejected { count, bytes }) => {
+                    emitter.emit_lossy(&Event::InputRejected {
+                        count,
+                        bytes,
+                        since_seq: emitter.last_seq(),
+                    });
+                }
+                Ok(ReaderMessage::AttachRejected { count }) => {
+                    let epoch = verifier
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .epoch();
+                    emitter.emit_lossy(&Event::AttachRejected {
+                        reason: RejectReason::StaleHello,
+                        epoch,
+                        count,
+                    });
+                }
+                Ok(ReaderMessage::ReaderDead { error }) => {
+                    elog!("chela: input reader stopped: {error}");
+                    break (FAIL_CLOSED, Some(EndReason::ReaderDead));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break (FAIL_CLOSED, Some(EndReason::ReaderDead));
+                }
+            }
+            // Turn boundary: queued work in arrival order. The token is
+            // re-armed BEFORE the turn is marked running, so an interrupt the
+            // reader accepts for this turn is never erased. A SESSION-ENDING
+            // cancel (end, signal, spool latch) is sticky instead: it lives in
+            // `demux.halted` / the signal outcome, which no reset clears, and
+            // is re-checked right after the re-arm — so a cancel that landed
+            // before the reset still stops the session before this turn runs.
+            while let Some(frame) = demux.pop() {
+                if !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work) {
+                    sink.input_ack(
+                        frame.id().unwrap_or(""),
+                        AckStatus::Rejected,
+                        Some(RejectReason::NotDelivered),
+                    );
+                    continue 'session;
+                }
+                let text = frame
+                    .payload
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let result = runtime.run_turn(text);
+                demux.set_turn_running(false);
+                tasks_completed += 1;
+                last_work = Instant::now();
+                finish_turn(&emitter, &result);
+                if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
+                    break 'session end;
+                }
+            }
+        },
+    };
+
+    // Halt and drain FIRST, then join the reader (it sees the halt at its
+    // next poll), so no ack can land after process_end.
+    let undelivered = demux.close_and_drain();
+    drop(reader);
+    for frame in undelivered {
+        sink.input_ack(
+            frame.id().unwrap_or(""),
+            AckStatus::Rejected,
+            Some(RejectReason::NotDelivered),
+        );
+    }
+    emitter.emit_lossy(&process_end(tasks_completed, started, code, reason));
+    let code = final_exit_code(&emitter, &session_dir, code, reason);
+    if let Some(dir) = &session_dir {
+        let status = if code == ExitCode::Clean {
+            SessionStatus::Ended
+        } else {
+            SessionStatus::Failed
+        };
+        write_status_best_effort(dir, status);
+    }
+    code
+}
+
+fn process_end(tasks: u32, started: Instant, code: ExitCode, reason: Option<EndReason>) -> Event {
+    Event::ProcessEnd {
+        tasks_completed: tasks,
+        total_cost_usd: 0.0,
+        duration_secs: started.elapsed().as_secs_f64(),
+        exit_code: code.code(),
+        reason,
+    }
+}
+
+/// Start a queued turn: re-arm the token, mark the turn running, then do the
+/// sticky re-check. Returns false — with the turn NOT marked running — when a
+/// session-ending condition was published, even if its cancel was just erased
+/// by this re-arm (see [`TerminalGuard`] for the publish-then-cancel rule).
+fn begin_turn(
+    token: &CancellationToken,
+    demux: &Demux,
+    emitter: &StreamEmitter,
+    signals: &SignalThread,
+    session_dir: &Option<PathBuf>,
+    last_work: Instant,
+) -> bool {
+    token.reset();
+    demux.set_turn_running(true);
+    if turn_may_start(demux, emitter, signals, session_dir, last_work) {
+        return true;
+    }
+    demux.set_turn_running(false);
+    false
+}
+
+/// Report a finished turn. `emit_lossy` records a stdout delivery failure,
+/// which `terminal_condition` (checked right after) and `final_exit_code`
+/// act on — so an undelivered `turn_end` ends the session with exit 10.
+fn finish_turn(
+    emitter: &StreamEmitter,
+    result: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
+) {
+    match result {
+        Ok(summary) => emitter.emit_lossy(&Event::TurnEnd {
+            stop_reason: crate::stop_reason_for(summary).to_string(),
+            cost_usd: None,
+            context_exhausted: summary.context_exhausted,
+        }),
+        // The TurnEnd closes the lifecycle pair the kernel's turn_start
+        // opened (chela#280), exactly as the plain REPL does on a turn error.
+        Err(error) => {
+            emitter.emit_lossy(&Event::Error {
+                code: "turn_error".to_string(),
+                fatal: false,
+                message: error.to_string(),
+            });
+            emitter.emit_lossy(&Event::TurnEnd {
+                stop_reason: "error".to_string(),
+                cost_usd: None,
+                context_exhausted: false,
+            });
+        }
+    }
+}
+
+/// The sticky re-check after the supervisor re-arms the token: a queued turn
+/// starts only if no session-ending condition was published.
+fn turn_may_start(
+    demux: &Demux,
+    emitter: &StreamEmitter,
+    signals: &SignalThread,
+    session_dir: &Option<PathBuf>,
+    last_work: Instant,
+) -> bool {
+    !demux.is_halted() && terminal_condition(emitter, signals, session_dir, last_work).is_none()
+}
+
+/// The session's exit code after `process_end` was written: a failed spool,
+/// or undelivered events in framed stdout mode (non-EPIPE), overrides
+/// everything — the session never reports success. The `event delivery
+/// failed` line names the ending cause only when delivery WAS the cause;
+/// any other ending keeps its own cause in the message.
+fn final_exit_code(
+    emitter: &StreamEmitter,
+    session_dir: &Option<PathBuf>,
+    code: ExitCode,
+    reason: Option<EndReason>,
+) -> ExitCode {
+    if session_dir.is_none() && emitter.delivery_failed() {
+        if reason == Some(EndReason::DeliveryFailed) {
+            elog!("chela: event delivery failed — session is fail-closed");
+        } else {
+            elog!("chela: session ended ({reason:?}); event delivery also failed");
+        }
+        return FAIL_CLOSED;
+    }
+    if emitter.spool_failed() {
+        return FAIL_CLOSED;
+    }
+    code
+}
+
+/// Every terminal condition, checked at the top of each supervisor iteration,
+/// after each turn, and in the sticky re-check — never only on idle ticks.
+fn terminal_condition(
+    emitter: &StreamEmitter,
+    signals: &SignalThread,
+    session_dir: &Option<PathBuf>,
+    last_work: Instant,
+) -> Option<(ExitCode, Option<EndReason>)> {
+    if emitter.spool_failed() {
+        return Some((FAIL_CLOSED, None));
+    }
+    if session_dir.is_none() && emitter.delivery_failed() {
+        return Some((FAIL_CLOSED, Some(EndReason::DeliveryFailed)));
+    }
+    if let Some((code, reason)) = signals.outcome() {
+        return Some((code, Some(reason)));
+    }
+    if session_dir.as_deref().is_some_and(input_spool_overflowed) {
+        return Some((FAIL_CLOSED, Some(EndReason::InputSpoolOverflow)));
+    }
+    if last_work.elapsed() >= IDLE_TIMEOUT {
+        return Some((ExitCode::Clean, Some(EndReason::IdleTimeout)));
+    }
+    None
+}
+
+/// True when the input spool crossed the 64 MiB fail-closed cap (plan 5a).
+fn input_spool_overflowed(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(INPUT_SPOOL)).is_ok_and(|m| m.len() > INPUT_SPOOL_MAX_BYTES)
+}
+
+/// `chela --attach <dir> [--from-seq N] [--steal]`: validate the dir as a
+/// private chela session, take the single-writer lock, replay then follow
+/// `events.ndjson`, and append stdin lines to `input.ndjson`. Never writes
+/// to `events.ndjson`. Ends when stdin closes (the kernel keeps running), or
+/// when the kernel is gone: cleanly if its last event is `process_end`,
+/// otherwise reporting the failure.
+pub fn run_attach(options: AttachOptions) -> ExitCode {
+    let dir = &options.dir;
+    let home = chela_kernel::default_home().ok();
+    if let Err(error) = validate_private_session_dir(dir, home.as_deref()) {
+        elog!("chela: cannot attach to {}: {error}", dir.display());
+        return ExitCode::TaskFailed;
+    }
+    let lock = if options.steal {
+        AttachLock::acquire_stealing(dir, Duration::from_secs(5))
+    } else {
+        AttachLock::acquire(dir)
+    };
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(error) => {
+            elog!("chela: {error}");
+            return ExitCode::TaskFailed;
+        }
+    };
+    match replay_and_follow(dir, options.from_seq) {
+        Ok(()) => ExitCode::Clean,
+        Err(error) => {
+            elog!("chela: {error}");
+            ExitCode::TaskFailed
+        }
+    }
+}
+
+fn read_pid(dir: &Path) -> Result<u32, String> {
+    let text = std::fs::read_to_string(dir.join(PID_FILE))
+        .map_err(|error| format!("session has no readable pid file ({error})"))?;
+    text.trim()
+        .parse()
+        .map_err(|_| format!("session pid file is not a pid: {:?}", text.trim()))
+}
+
+/// Replay every complete event line (`seq > from_seq`, or all), then follow
+/// new complete lines every 100 ms. Lines are written only when they parse as
+/// a JSON object with a `seq` (the spool is serde output, so control bytes are
+/// escaped; anything else is skipped, never forwarded to the terminal).
+fn replay_and_follow(dir: &Path, from_seq: Option<u64>) -> Result<(), String> {
+    let pid = read_pid(dir)?;
+    let mut events = open_session_file(dir, EVENTS_SPOOL, false).map_err(|e| e.to_string())?;
+    let input_dir = dir.to_path_buf();
+    let stdin_thread = std::thread::spawn(move || -> Result<(), String> {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line.map_err(|error| format!("stdin read failed: {error}"))?;
+            chela_transport::session_spool::session::append_input_line(&input_dir, &line)
+                .map_err(|error| format!("input spool append failed: {error}"))?;
+        }
+        Ok(())
+    });
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut splitter = LineSplitter::default();
+    let mut lines = Vec::new();
+    // The last event, when it is process_end: (exit_code, reason). `None` when
+    // the last complete event is anything else.
+    let mut last_end: Option<(i64, Option<String>)> = None;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let mut read_any = false;
+        loop {
+            let n = events
+                .read(&mut chunk)
+                .map_err(|error| format!("event spool read failed: {error}"))?;
+            if n == 0 {
+                break;
+            }
+            read_any = true;
+            splitter.feed(&chunk[..n], usize::MAX, &mut lines);
+        }
+        for line in lines.drain(..) {
+            let BoundedLine::Line(line) = line else {
+                continue;
+            };
+            // A full parse is the point: only a valid JSON event reaches the
+            // terminal (serde escapes control bytes), never raw spool bytes.
+            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+            let Some((seq, kind)) = parsed.as_ref().and_then(|v| {
+                Some((
+                    v.get("seq")?.as_u64()?,
+                    v.get("type")?.as_str()?.to_string(),
+                ))
+            }) else {
+                elog!("chela: skipping a non-event line in {EVENTS_SPOOL}");
+                continue;
+            };
+            last_end = (kind == "process_end").then(|| {
+                let event = parsed.as_ref();
+                (
+                    // A process_end without exit_code is not trusted as clean.
+                    event
+                        .and_then(|v| v.get("exit_code")?.as_i64())
+                        .unwrap_or(-1),
+                    event.and_then(|v| Some(v.get("reason")?.as_str()?.to_string())),
+                )
+            });
+            if from_seq.is_none_or(|n| seq > n) {
+                writeln!(out, "{line}").map_err(|error| format!("stdout write failed: {error}"))?;
+            }
+        }
+        out.flush()
+            .map_err(|error| format!("stdout write failed: {error}"))?;
+        if stdin_thread.is_finished() {
+            return stdin_thread
+                .join()
+                .map_err(|_| "stdin thread panicked".to_string())?;
+        }
+        if !read_any && !pid_alive(pid) {
+            return match last_end {
+                Some((0, reason)) => {
+                    let how = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                    elog!("chela: the session has ended{how}");
+                    Ok(())
+                }
+                Some((code, reason)) => Err(session_failure(code, reason.as_deref())),
+                None => Err(format!(
+                    "session failed (spool write error or crash) — pid {pid} is dead with no process_end"
+                )),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The attach-side report for a session whose `process_end` carries a
+/// non-zero `exit_code`: the kernel failed closed and said why (plan P1a: the
+/// attach maps the reason, e.g. input-spool overflow, not a generic error).
+fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
+    let cause = match reason {
+        Some("input_spool_overflow") => "input spool exceeded 64 MiB, session closed",
+        Some("reader_dead") => "the session's input reader stopped",
+        Some("signal_thread_dead") => "the session's signal handling failed",
+        Some("startup_failed") => "the session failed to start",
+        Some("delivery_failed") => "the session could not deliver its events",
+        Some(other) => other,
+        None => "the session failed (spool write error or crash)",
+    };
+    format!("session failed — {cause} (exit {exit_code})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_failure_maps_each_fail_closed_reason() {
+        assert_eq!(
+            session_failure(10, Some("input_spool_overflow")),
+            "session failed — input spool exceeded 64 MiB, session closed (exit 10)"
+        );
+        assert!(session_failure(10, Some("reader_dead")).contains("input reader stopped"));
+        assert!(session_failure(3, Some("startup_failed")).contains("(exit 3)"));
+        assert!(session_failure(10, None).contains("spool write error or crash"));
+    }
+
+    fn quiet_signals() -> SignalThread {
+        SignalThread {
+            exited: Arc::new(AtomicBool::new(false)),
+            collected: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The ordering rule of the sticky-cancel family: when the cancel runs,
+    /// the terminal flag is ALREADY visible — so a supervisor reset that
+    /// erases the cancel is always followed by a re-check that sees the flag.
+    #[test]
+    fn terminal_guard_publishes_the_flag_before_cancelling() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen_at_cancel = Arc::new(AtomicBool::new(false));
+        let (observed, record) = (flag.clone(), seen_at_cancel.clone());
+        drop(TerminalGuard {
+            flag: flag.clone(),
+            cancel: move || record.store(observed.load(Ordering::SeqCst), Ordering::SeqCst),
+        });
+        assert!(
+            seen_at_cancel.load(Ordering::SeqCst),
+            "flag set before cancel"
+        );
+    }
+
+    /// After the re-arm, a queued turn must not start once any session-ending
+    /// condition is published: a halt (end / spool latch) or a signal.
+    #[test]
+    fn turn_may_start_refuses_after_a_halt_or_a_signal() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "t");
+        let demux = Demux::default();
+        let signals = quiet_signals();
+        assert!(turn_may_start(
+            &demux,
+            &emitter,
+            &signals,
+            &None,
+            Instant::now()
+        ));
+        signals.exited.store(true, Ordering::SeqCst);
+        signals.collected.store(true, Ordering::SeqCst);
+        assert!(!turn_may_start(
+            &demux,
+            &emitter,
+            &signals,
+            &None,
+            Instant::now()
+        ));
+        let signals = quiet_signals();
+        demux.halt();
+        assert!(!turn_may_start(
+            &demux,
+            &emitter,
+            &signals,
+            &None,
+            Instant::now()
+        ));
+    }
+
+    /// A failed turn closes its lifecycle pair: `error{turn_error}` THEN
+    /// `turn_end{stop_reason: "error"}` — a framed client waiting for the
+    /// turn's `turn_end` is never left hanging (chela#280, L2 round B).
+    #[test]
+    fn failed_turn_emits_error_then_turn_end() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Capture::default();
+        let emitter = StreamEmitter::new(Box::new(sink.clone()), "t");
+        finish_turn(&emitter, &Err(chela_kernel::RuntimeError::new("boom")));
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json line"))
+            .collect();
+        assert_eq!(events.len(), 2, "{out}");
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["code"], "turn_error");
+        assert_eq!(events[1]["type"], "turn_end");
+        assert_eq!(events[1]["stop_reason"], "error");
+        assert!(!emitter.delivery_failed());
+    }
+
+    /// The post-turn path in framed stdout mode: a `turn_end` that cannot be
+    /// delivered (ENOSPC, not EPIPE) ends the session (terminal_condition)
+    /// and forces exit 10 (final_exit_code) — never exit 0.
+    #[test]
+    fn undelivered_turn_end_fails_the_framed_stdout_session_closed() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // finish_turn is EXACTLY what the turn loop calls after run_turn: a
+        // regression back to a result-ignoring emit leaves delivery_failed
+        // unset and this test fails.
+        let emitter = StreamEmitter::new(Box::new(Full), "t");
+        finish_turn(
+            &emitter,
+            &Err(chela_kernel::RuntimeError::new("provider failed")),
+        );
+        let signals = quiet_signals();
+        assert_eq!(
+            terminal_condition(&emitter, &signals, &None, Instant::now()),
+            Some((FAIL_CLOSED, Some(EndReason::DeliveryFailed)))
+        );
+        assert_eq!(
+            final_exit_code(
+                &emitter,
+                &None,
+                ExitCode::Clean,
+                Some(EndReason::DeliveryFailed)
+            ),
+            FAIL_CLOSED
+        );
+        // Another ending cause with a failed stdout still exits 10.
+        assert_eq!(
+            final_exit_code(
+                &emitter,
+                &None,
+                ExitCode::Clean,
+                Some(EndReason::ReaderDead)
+            ),
+            FAIL_CLOSED
+        );
+        // A broken pipe is the consumer leaving, not a delivery failure.
+        struct Gone;
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let gone = StreamEmitter::new(Box::new(Gone), "t");
+        finish_turn(&gone, &Err(chela_kernel::RuntimeError::new("x")));
+        assert_eq!(
+            final_exit_code(&gone, &None, ExitCode::Clean, None),
+            ExitCode::Clean
+        );
+    }
+
+    /// begin_turn is EXACTLY what the turn loop calls for each queued frame:
+    /// a terminal signal published before the re-arm is NOT erased by it —
+    /// the turn is refused and not marked running — and with nothing
+    /// published the turn starts on a re-armed token.
+    #[test]
+    fn begin_turn_rearms_but_never_erases_a_published_terminal_cancel() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "t");
+        let demux = Demux::default();
+        let token = CancellationToken::new();
+        let signals = quiet_signals();
+        token.cancel(); // a stale interrupt from the previous turn
+        assert!(begin_turn(
+            &token,
+            &demux,
+            &emitter,
+            &signals,
+            &None,
+            Instant::now()
+        ));
+        assert!(!token.is_cancelled(), "a stale interrupt is re-armed away");
+        demux.set_turn_running(false);
+        // The signal thread published then cancelled; the re-arm erases the cancel.
+        signals.collected.store(true, Ordering::SeqCst);
+        signals.exited.store(true, Ordering::SeqCst);
+        token.cancel();
+        assert!(!begin_turn(
+            &token,
+            &demux,
+            &emitter,
+            &signals,
+            &None,
+            Instant::now()
+        ));
+        let signals = quiet_signals();
+        demux.halt();
+        assert!(!begin_turn(
+            &token,
+            &demux,
+            &emitter,
+            &signals,
+            &None,
+            Instant::now()
+        ));
+    }
+
+    #[test]
+    fn input_spool_overflow_trips_only_past_the_cap() {
+        let dir = std::env::temp_dir().join(format!("chela-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let file = std::fs::File::create(dir.join(INPUT_SPOOL)).unwrap();
+        file.set_len(INPUT_SPOOL_MAX_BYTES).unwrap(); // sparse: no real disk use
+        assert!(!input_spool_overflowed(&dir));
+        file.set_len(INPUT_SPOOL_MAX_BYTES + 1).unwrap();
+        assert!(input_spool_overflowed(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

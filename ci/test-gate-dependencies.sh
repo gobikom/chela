@@ -92,6 +92,12 @@ EXTERNAL_TOOLS="jq yq"
 #                                jq/yq — verified exit 0 under the shim (chela#465).
 #   test-bench-branch-check.sh   wraps bench-branch-check.sh: pure bash + grep/tr over a
 #                                scratch tsv, no git, no python, no network (chela#647).
+#   test-session-dir.sh          bash + cargo + grep/stat + python3 STANDARD LIBRARY only
+#                                (hmac, hashlib, base64, json — to sign the detach case's
+#                                end frame). No third-party module, no jq/yq, so it passes
+#                                under the shim for the right reason — the same shape as
+#                                test-auth-negative.sh above. A missing cargo or python3
+#                                exits 2 (harness), never a silent pass (chela#651 P1a).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -109,6 +115,7 @@ ci/stub-chela-orchestrate.sh
 ci/update-loc-baselines.sh
 ci/test-vendored-skills.sh
 ci/test-bench-branch-check.sh
+ci/test-session-dir.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so

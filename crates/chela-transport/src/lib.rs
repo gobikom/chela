@@ -11,6 +11,7 @@
 //! discipline (approved plan, "v0 non-foreclosure requirements" §2). If you find yourself
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
+pub mod session_spool;
 pub mod text;
 
 use std::fs::File;
@@ -27,6 +28,36 @@ use serde::Serialize;
 /// measured the baselines, and its threshold is 35s — so 30s leaves headroom for a
 /// scheduling hiccup without tripping it (approved plan, M4/AC7).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// chela#651 P1a: `input_ack.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckStatus {
+    Accepted,
+    Rejected,
+}
+
+/// chela#651 P1a: `process_end.reason` — why a framed session ended other
+/// than by a user `end`. Every non-clean cause exits 10 (fail-closed) except
+/// `idle_timeout` and `signal`, which end cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// The input spool crossed 64 MiB.
+    InputSpoolOverflow,
+    /// 24 h with no input frame.
+    IdleTimeout,
+    /// SIGTERM/SIGINT/SIGHUP (the running turn ends `interrupted` first).
+    Signal,
+    /// The input reader stopped (EOF, read error, panic).
+    ReaderDead,
+    /// The signal thread died.
+    SignalThreadDead,
+    /// The runtime could not be built after the session dir was created.
+    StartupFailed,
+    /// Writing to stdout failed (framed mode without a session dir).
+    DeliveryFailed,
+}
 
 /// ARI stream events.
 ///
@@ -139,6 +170,38 @@ pub enum Event {
         from: String,
         to: String,
     },
+    /// chela#651 P1a: ack for an authenticated input frame — every `prompt`,
+    /// `interrupt`, `end` and P1b–P1d type, and every authenticated rejection —
+    /// so a reattached client knows which inputs were consumed. An accepted
+    /// `attach_hello` is answered by `attach_changed` instead.
+    InputAck {
+        input_id: String,
+        status: AckStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<session_spool::input::RejectReason>,
+    },
+    /// chela#651 P1a: an attach_hello was accepted and a new epoch opened.
+    AttachChanged {
+        epoch: u64,
+        nonce_c: String,
+    },
+    /// chela#651 P1a (bounded ingress): aggregated rejection of
+    /// unauthenticated lines, ≤1/s with trailing flush — a flood cannot
+    /// amplify into the authoritative event spool.
+    InputRejected {
+        count: u64,
+        bytes: u64,
+        since_seq: u64,
+    },
+    /// chela#651 P1a: `count` authenticated `attach_hello` copies with a stale
+    /// `epoch_seen` (`reason: stale_hello`) since the last such event;
+    /// aggregated under the same ≤1/s rule as `input_rejected`. `epoch` is the
+    /// current one.
+    AttachRejected {
+        reason: session_spool::input::RejectReason,
+        epoch: u64,
+        count: u64,
+    },
     /// Compaction ran on the session. Wired from `TurnObserver::on_compact` (chela#181) —
     /// previously that callback only `eprintln!`ed, so an operator watching the NDJSON
     /// stream (or its optional log-file tee) had no structured signal that a compaction
@@ -175,6 +238,10 @@ pub enum Event {
         total_cost_usd: f64,
         duration_secs: f64,
         exit_code: i32,
+        /// chela#651 P1a (session modes only): why the session ended when it
+        /// was not a user `end`. Absent on ordinary exits.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<EndReason>,
     },
     /// Emitted once per user prompt — the task-level lifecycle boundary (chela#280).
     /// In interactive mode, multiple TaskStart/TaskEnd pairs occur within one process.
@@ -223,6 +290,10 @@ impl Event {
             Self::PhaseChange { .. } => "phase_change",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
+            Self::InputAck { .. } => "input_ack",
+            Self::AttachChanged { .. } => "attach_changed",
+            Self::InputRejected { .. } => "input_rejected",
+            Self::AttachRejected { .. } => "attach_rejected",
         }
     }
 }
@@ -276,6 +347,16 @@ struct EmitterInner {
     log_file: Option<BufWriter<File>>,
     /// Agent identity for event envelope injection (chela#280).
     agent_id: String,
+    /// chela#651 P1a: the next `seq`, assigned INSIDE this struct's lock so seq
+    /// order equals file/stdout order even with the concurrent heartbeat
+    /// thread (plan "Event sequence numbers"). Starts at 0.
+    seq: u64,
+    /// chela#651 P1a: the AUTHORITATIVE session-dir spool. `None` in every
+    /// non-session mode (stdout mode unchanged). A write error here is fatal
+    /// and fail-closed: [`StreamEmitter::emit`] returns it and
+    /// [`StreamEmitter::spool_failed`] latches, so the supervisor stops
+    /// consuming input, emits no later `turn_end`, and exits 10.
+    spool: Option<session_spool::session::SessionSpool>,
 }
 
 /// The `[code] message` of the last fatal `error` event any emitter in this process sent
@@ -338,6 +419,14 @@ pub struct StreamEmitter {
     /// A log-file write failure never sets this flag — the log is best-effort observability,
     /// not the delivery contract (chela#181).
     delivery_failed: Arc<AtomicBool>,
+    /// chela#651 P1a: latched on the first event-spool write failure. The
+    /// supervisor polls this after every emit-bearing operation and takes the
+    /// fail-closed terminal path (exit 10) — it never relies on a later write
+    /// succeeding.
+    spool_failed: Arc<AtomicBool>,
+    /// chela#651 P1a: last assigned seq, readable without the emitter lock
+    /// (the `input_rejected` aggregate cites it as `since_seq`).
+    last_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Set on the FIRST failed write/flush to the log file. Once set, `emit` skips even
     /// attempting the log write on every later call — a circuit breaker so a log file that
     /// goes bad mid-run (disk full, permissions changed underneath it) does not spam stderr
@@ -355,8 +444,12 @@ impl StreamEmitter {
                 stdout: sink,
                 log_file: None,
                 agent_id: agent_id.to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -389,8 +482,12 @@ impl StreamEmitter {
                 stdout: Box::new(io::stdout()),
                 log_file: Some(BufWriter::new(file)),
                 agent_id: agent_id.to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -430,8 +527,12 @@ impl StreamEmitter {
                 stdout: Box::new(io::sink()),
                 log_file,
                 agent_id: agent_id.to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -454,6 +555,95 @@ impl StreamEmitter {
         })
     }
 
+    /// chela#651 P1a: session-dir mode over a dir THIS call creates —
+    /// `events.ndjson` is the AUTHORITATIVE sink (stdout unused), seq is
+    /// assigned under the lock, and the first spool write error latches
+    /// [`Self::spool_failed`]: that emit and every later one returns `Err`
+    /// and writes nothing (fail-closed; the supervisor exits 10).
+    ///
+    /// # Errors
+    /// Session-dir validation or spool creation failure, naming the rule.
+    pub fn session_spool(
+        dir: &Path,
+        chela_home: Option<&Path>,
+        agent_id: &str,
+    ) -> io::Result<Self> {
+        let spool = session_spool::session::SessionSpool::open(dir, chela_home)?;
+        Ok(Self::over_spool(spool, agent_id))
+    }
+
+    /// chela#651 P1a: the same authoritative-spool emitter over an
+    /// ALREADY-CREATED session dir (the detach child, which created the dir
+    /// before its readiness `ok`), via [`SessionSpool::open_existing`].
+    ///
+    /// # Errors
+    /// Any identity-check failure of the existing dir.
+    pub fn session_spool_existing(
+        dir: &Path,
+        chela_home: Option<&Path>,
+        agent_id: &str,
+    ) -> io::Result<Self> {
+        let spool = session_spool::session::SessionSpool::open_existing(dir, chela_home)?;
+        Ok(Self::over_spool(spool, agent_id))
+    }
+
+    fn over_spool(spool: session_spool::session::SessionSpool, agent_id: &str) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(EmitterInner {
+                stdout: Box::new(io::sink()),
+                log_file: None,
+                agent_id: agent_id.to_string(),
+                seq: 0,
+                spool: Some(spool),
+            })),
+            delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            log_failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The last seq assigned (readable without the lock; for
+    /// `input_rejected`'s `since_seq`).
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq.load(Ordering::Relaxed)
+    }
+
+    /// True once an event-spool write failed — the supervisor's fail-closed
+    /// signal (exit 10; see [`Self::session_spool`]).
+    #[must_use]
+    pub fn spool_failed(&self) -> bool {
+        self.spool_failed.load(Ordering::SeqCst)
+    }
+
+    /// chela#651 P1a: in session-dir mode, run `hook` once when the spool
+    /// latch trips (see [`session_spool::session::SessionSpool::set_failure_hook`]
+    /// for the lock-free requirement). No-op without a spool.
+    pub fn set_spool_failure_hook(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(spool) = inner.spool.as_mut() {
+            spool.set_failure_hook(hook);
+        }
+    }
+
+    /// The session dir, when in session mode (for `pid`/`status` writes).
+    #[must_use]
+    pub fn session_dir(&self) -> Option<std::path::PathBuf> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .spool
+            .as_ref()
+            .map(session_spool::session::SessionSpool::dir)
+            .map(std::path::Path::to_path_buf)
+    }
+
     /// Write one event as a single line and flush, to stdout and (if configured and not
     /// yet tripped — see [`Self::log_failed`]) the log file.
     ///
@@ -470,17 +660,27 @@ impl StreamEmitter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(line);
         }
-        // Serialise before taking the lock so a serialisation failure cannot poison it.
-        // The envelope injects `ts` (ISO 8601 UTC) and `agent` (agent ID) alongside the
-        // event's own fields via #[serde(flatten)] (chela#280).
-        let agent_id = {
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.agent_id.clone()
-        };
+        // chela#651 P1a: seq is assigned INSIDE the same lock that serializes
+        // the write and flush, so seq order equals file/stdout order even with
+        // the concurrent heartbeat thread. The assignment and both sink writes
+        // happen under one critical section below; the envelope is built
+        // between acquire and write using the assigned value.
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Fail-closed latch: after the first spool write error NOTHING more is
+        // written — no later turn_end or input_ack, even if the disk recovers.
+        if self.spool_failed.load(Ordering::SeqCst) {
+            return Err(io::Error::other(
+                "event spool failed earlier; session is fail-closed",
+            ));
+        }
+        let seq = inner.seq;
+        inner.seq += 1;
+        let agent_id = inner.agent_id.clone();
         let envelope = EventEnvelope {
+            seq,
             ts: iso8601_now(),
             agent: agent_id,
             event,
@@ -488,11 +688,27 @@ impl StreamEmitter {
         let mut line = serde_json::to_string(&envelope)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         line.push('\n');
+        self.last_seq.store(seq, Ordering::Relaxed);
 
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // chela#651 P1a: session-dir mode — the spool is the AUTHORITATIVE
+        // sink and stdout is unused. A spool error latches (checked above) and
+        // its cause is logged once to stderr (kernel.log when detached); the
+        // supervisor then writes status failed best-effort and exits 10.
+        if let Some(spool) = inner.spool.as_mut() {
+            if let Err(error) = spool.append_event(&line) {
+                // L2 I2: latch and stop-acting hook FIRST, then a non-panicking
+                // diagnostic — stderr is kernel.log on the same (full) disk, and a
+                // panicking `eprintln!` there would skip the hook and exit 101.
+                self.spool_failed.store(true, Ordering::SeqCst);
+                spool.notify_failure();
+                let _ = writeln!(
+                    io::stderr(),
+                    "chela: event spool write failed: {error} — session is fail-closed"
+                );
+                return Err(error);
+            }
+            return Ok(());
+        }
 
         // stdout first, under the same lock as the log write below — this is what keeps
         // the two sinks in the same order when multiple threads (main turn + heartbeat)
@@ -540,8 +756,8 @@ impl StreamEmitter {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
             Err(error) => {
-                eprintln!("chela: failed to emit event: {error}");
                 self.delivery_failed.store(true, Ordering::Relaxed);
+                let _ = writeln!(io::stderr(), "chela: failed to emit event: {error}");
             }
         }
     }
@@ -623,8 +839,11 @@ impl Drop for HeartbeatGuard {
             // heartbeat thread produced a clean exit, and the heartbeat is what the bench
             // stall detector reads.
             if handle.join().is_err() {
-                eprintln!("chela: the heartbeat thread panicked; the stream may be incomplete");
                 self.emitter.note_delivery_failure();
+                let _ = writeln!(
+                    io::stderr(),
+                    "chela: the heartbeat thread panicked; the stream may be incomplete"
+                );
             }
         }
     }
@@ -689,6 +908,10 @@ fn iso8601_from_unix(unix_secs: u64, millis: u32) -> String {
 /// (chela#280).
 #[derive(Serialize)]
 struct EventEnvelope<'a> {
+    /// chela#651 P1a: monotone per-process sequence number, assigned under the
+    /// emitter lock so it equals write order. Additive: parsers that ignore
+    /// unknown keys are unaffected (plan "Event sequence numbers").
+    seq: u64,
     ts: String,
     agent: String,
     #[serde(flatten)]
@@ -807,6 +1030,358 @@ mod tests {
             StreamEmitter::new(Box::new(recorder.clone()), "test-agent"),
             recorder,
         )
+    }
+
+    // chela#651 P1a: every stream-json line carries a monotone `seq`, assigned
+    // under the emitter lock so seq order equals write order even with the
+    // concurrent heartbeat thread.
+    // chela#651 P1a golden transcript: the DEFAULT (no --session-dir) wire format
+    // pinned byte-for-byte, with `ts` the only normalized field (it is a clock).
+    // The sequence is a representative plain-REPL lifecycle: process start, one
+    // task with one turn (tool call + result), turn end, task end, process end.
+    // If this test fails, the default wire format drifted — the plan's
+    // "plain-line mode is byte-for-byte unchanged" invariant is broken, and the
+    // change must either be reverted or re-approved as a wire-format change.
+    #[test]
+    fn golden_transcript_pins_the_default_wire_format() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::ProcessStart {
+                model: "test-model".to_string(),
+                cwd: "/tmp".to_string(),
+                version: "0.0.0-test".to_string(),
+                interactive: true,
+                skill_count: 0,
+                mcp_server_count: 0,
+            })
+            .expect("emit");
+        emitter
+            .emit(&Event::TaskStart {
+                task_number: 1,
+                prompt: None,
+                prompt_truncated: false,
+            })
+            .expect("emit");
+        emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
+        emitter
+            .emit(&Event::ToolCall {
+                id: "call_1".to_string(),
+                name: "bash".to_string(),
+                input: "ls".to_string(),
+            })
+            .expect("emit");
+        emitter
+            .emit(&Event::ToolResult {
+                id: "call_1".to_string(),
+                output: "ok".to_string(),
+                is_error: false,
+            })
+            .expect("emit");
+        emitter
+            .emit(&Event::TurnEnd {
+                stop_reason: "done".to_string(),
+                cost_usd: Some(0.001),
+                context_exhausted: false,
+            })
+            .expect("emit");
+        emitter
+            .emit(&Event::TaskEnd {
+                task_number: 1,
+                turns: 1,
+                cost_usd: 0.001,
+                duration_secs: 1.0,
+                exit_reason: None,
+            })
+            .expect("emit");
+        emitter
+            .emit(&Event::ProcessEnd {
+                tasks_completed: 1,
+                total_cost_usd: 0.001,
+                duration_secs: 1.0,
+                exit_code: 0,
+                reason: None,
+            })
+            .expect("emit");
+
+        // The base-commit (d48ee96d4, pre-P1a) wire lines for this lifecycle,
+        // RAW — key order and bytes exactly as serialized, `ts` value replaced.
+        // P1a's only change to the default format is the additive envelope
+        // `seq` as the first key; every other byte must be identical.
+        let base_lines: [&str; 8] = [
+            r#"{"ts":"<TS>","agent":"test-agent","type":"process_start","model":"test-model","cwd":"/tmp","version":"0.0.0-test","interactive":true,"skill_count":0,"mcp_server_count":0}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"task_start","task_number":1}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"turn_start","turn":1}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"tool_call","id":"call_1","name":"bash","input":"ls"}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"tool_result","id":"call_1","output":"ok","is_error":false}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"turn_end","stop_reason":"done","cost_usd":0.001}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"task_end","task_number":1,"turns":1,"cost_usd":0.001,"duration_secs":1.0}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"process_end","tasks_completed":1,"total_cost_usd":0.001,"duration_secs":1.0,"exit_code":0}"#,
+        ];
+        let text = recorder.text();
+        let raw: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            raw.len(),
+            base_lines.len(),
+            "golden transcript length drifted"
+        );
+        for (seq, (line, base)) in raw.iter().zip(base_lines).enumerate() {
+            let ts_start = line.find(r#""ts":""#).expect("ts present") + 6;
+            let ts_end = ts_start + line[ts_start..].find('"').expect("ts closes");
+            let normalized = format!("{}<TS>{}", &line[..ts_start], &line[ts_end..]);
+            let expected = format!("{{\"seq\":{seq},{}", &base[1..]);
+            assert_eq!(
+                normalized, expected,
+                "default wire line drifted beyond the additive seq"
+            );
+        }
+    }
+
+    #[test]
+    fn seq_is_monotone_in_the_wire_lines() {
+        let (emitter, recorder) = emitter();
+        for turn in 0..5u32 {
+            emitter
+                .emit(&Event::TurnStart { turn })
+                .expect("emit turn start");
+        }
+        let seqs: Vec<u64> = recorder
+            .text()
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("json");
+                value["seq"].as_u64().expect("seq present")
+            })
+            .collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+        assert_eq!(emitter.last_seq(), 4);
+    }
+
+    #[test]
+    fn seq_monotone_under_concurrent_heartbeat() {
+        // The heartbeat thread holds a clone and emits concurrently; the lock
+        // that serializes writes also serializes seq, so the merged stream has
+        // NO duplicate and NO gap.
+        let (emitter, recorder) = emitter();
+        let heartbeat_emitter = emitter.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..50 {
+                heartbeat_emitter.emit_lossy(&Event::Heartbeat {
+                    heartbeat_unix_secs: 1,
+                    context_pct: None,
+                });
+            }
+        });
+        for turn in 0..50u32 {
+            emitter.emit(&Event::TurnStart { turn }).expect("emit");
+        }
+        handle.join().expect("heartbeat thread");
+        // In WRITE order (no sorting): the lines as they landed must carry
+        // 0, 1, 2, … — any seq assigned outside the write's critical section
+        // shows up here as an out-of-order pair, not only as a gap.
+        let seqs: Vec<u64> = recorder
+            .text()
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("json");
+                value["seq"].as_u64().expect("seq present")
+            })
+            .collect();
+        let expected: Vec<u64> = (0..100).collect();
+        assert_eq!(
+            seqs, expected,
+            "seq must equal write order under concurrency"
+        );
+    }
+
+    // Session-dir mode: the spool is authoritative, a write error is latched
+    // fail-closed, and stdout carries nothing.
+    #[test]
+    fn session_spool_is_authoritative_and_stdout_silent() {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-spool-test-{}-{}",
+            line!(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let emitter = StreamEmitter::session_spool(&dir, None, "test-agent").expect("open spool");
+        emitter
+            .emit(&Event::TurnStart { turn: 1 })
+            .expect("emit to spool");
+        emitter
+            .emit(&Event::TurnStart { turn: 2 })
+            .expect("emit to spool");
+        let events = std::fs::read_to_string(dir.join("events.ndjson")).expect("spool");
+        assert!(events.ends_with('\n'), "every spool line is complete");
+        let seqs: Vec<u64> = events
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).expect("json")["seq"]
+                    .as_u64()
+                    .expect("seq")
+            })
+            .collect();
+        assert_eq!(seqs, vec![0, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_write_failure_latches_fail_closed() {
+        // ENOSPC via RLIMIT_FSIZE=0 is the failure mode the plan names, and it
+        // is per-process — so the write runs in a CHILD of this test binary
+        // (the repo's own kill-9-recovery convention for process-scoped
+        // failure injection), re-entering this test under an env flag.
+        if std::env::var("CHELA_SPOOL_FAIL_CHILD").is_ok() {
+            let dir = std::env::var("CHELA_SPOOL_FAIL_DIR").expect("dir passed to child");
+            let emitter = StreamEmitter::session_spool(std::path::Path::new(&dir), None, "t")
+                .expect("open spool");
+            static HOOK_FIRED: AtomicBool = AtomicBool::new(false);
+            emitter.set_spool_failure_hook(Box::new(|| {
+                HOOK_FIRED.store(true, std::sync::atomic::Ordering::SeqCst)
+            }));
+            // Distinctive exit codes: an unmatched --exact filter would exit 0
+            // having run nothing, which would launder this test into green.
+            let first = emitter.emit(&Event::TurnStart { turn: 1 });
+            if !matches!(&first, Err(error) if error.raw_os_error() == Some(libc::EFBIG)) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "child: first emit was not EFBIG: {first:?}"
+                );
+                std::process::exit(8);
+            }
+            if !emitter.spool_failed() {
+                std::process::exit(9);
+            }
+            // The session's stop-acting hook (cancel turn + halt input) fired.
+            if !HOOK_FIRED.load(std::sync::atomic::Ordering::SeqCst) {
+                std::process::exit(12);
+            }
+            // The "disk recovers": lift the file-size limit. The latch must
+            // still refuse — no later event (turn_end, input_ack) ever lands.
+            let unlimited = libc::rlimit {
+                rlim_cur: libc::RLIM_INFINITY,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &unlimited) } != 0 {
+                std::process::exit(10);
+            }
+            let later = emitter.emit(&Event::TurnEnd {
+                stop_reason: "done".to_string(),
+                cost_usd: None,
+                context_exhausted: false,
+            });
+            let written = std::fs::metadata(std::path::Path::new(&dir).join("events.ndjson"))
+                .map(|m| m.len())
+                .unwrap_or(u64::MAX);
+            if later.is_ok() || written != 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "child: latch leaked: later={later:?} spool bytes={written}"
+                );
+                std::process::exit(11);
+            }
+            std::process::exit(7);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "chela-spool-fail-{}-{}",
+            line!(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("exe"));
+        command
+            .arg("tests::spool_write_failure_latches_fail_closed")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("CHELA_SPOOL_FAIL_CHILD", "1")
+            .env("CHELA_SPOOL_FAIL_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            // L2 I2: stderr is UNWRITABLE (ENOSPC), as kernel.log is on a full
+            // disk — the fail-closed path must still latch, fire the hook and
+            // reach exit 7; a panicking diagnostic would end the child at 101.
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .expect("/dev/full"),
+            );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                command.pre_exec(|| {
+                    // Soft limit 0, hard limit unlimited, so the child can
+                    // lift it again to simulate the disk recovering.
+                    let limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: libc::RLIM_INFINITY,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // SIGXFSZ ignored, as `chela`'s session mode does at
+                    // startup (session_mode::prepare_process_signals): the over-limit
+                    // write returns EFBIG instead of killing the process.
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
+        let status = command.status().expect("run child");
+        assert_eq!(
+            status.code(),
+            Some(7),
+            "child exit codes: 7 = EFBIG, latched, hook fired, nothing written after the limit \
+             was lifted; 8 = first write not EFBIG; 9 = not latched; 11 = a later event \
+             landed; 12 = failure hook not fired; anything else (an unmatched filter exits 0) is a failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_dir_validation_rejects_world_writable_parent_without_sticky() {
+        let base = std::env::temp_dir().join(format!(
+            "chela-spool-valid-{}-{}",
+            line!(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        }
+        let candidate = base.join("session");
+        let result = super::session_spool::session::SessionSpool::open(&candidate, None);
+        assert!(
+            result.is_err(),
+            "world-writable non-sticky parent must reject"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_dir_validation_rejects_existing_dir_and_chela_home() {
+        let base = std::env::temp_dir().join(format!(
+            "chela-spool-valid2-{}-{}",
+            line!(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let candidate = base.join("session");
+        std::fs::create_dir(&candidate).expect("exists");
+        assert!(
+            super::session_spool::session::SessionSpool::open(&candidate, None).is_err(),
+            "an existing dir must reject — a new session needs a fresh dir"
+        );
+        let home_candidate = base.join("inside-home");
+        assert!(
+            super::session_spool::session::SessionSpool::open(&home_candidate, Some(&base))
+                .is_err(),
+            "inside $CHELA_HOME must reject"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1185,8 +1760,12 @@ mod tests {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1222,8 +1801,12 @@ mod tests {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(readonly_file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1255,8 +1838,12 @@ mod tests {
                 stdout: Box::new(FullSink),
                 log_file: Some(BufWriter::new(file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1290,8 +1877,12 @@ mod tests {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1355,8 +1946,12 @@ mod tests {
                 stdout: Box::new(recorder),
                 log_file: Some(BufWriter::new(file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1445,8 +2040,12 @@ mod tests {
                 stdout: Box::new(Recorder::default()),
                 log_file: Some(BufWriter::new(readonly_file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1478,8 +2077,12 @@ mod tests {
                 stdout: Box::new(recorder.clone()),
                 log_file: Some(BufWriter::new(file)),
                 agent_id: "test-agent".to_string(),
+                seq: 0,
+                spool: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
+            spool_failed: Arc::new(AtomicBool::new(false)),
+            last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(true)),
         };
 
@@ -1641,6 +2244,7 @@ mod tests {
                 total_cost_usd: 1.25,
                 duration_secs: 120.0,
                 exit_code: 0,
+                reason: None,
             })
             .expect("emit");
 

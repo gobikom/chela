@@ -232,9 +232,30 @@ resume(session_id) -> session                           # reattach from SQLite s
   {stop_reason, cost, context_exhausted}`, `error {code, fatal}`. Superset-compatible with
   `claude -p --output-format stream-json` where fields overlap; chela-specific events are
   additive so the existing multi-agents parser degrades gracefully.
+  - **(chela#651 P1a) Framed sessions.** Every line carries an envelope `seq` (u64,
+    monotone per process, assigned under the emitter lock so seq order equals write order);
+    this is the only change to the default wire format, pinned by a golden test against
+    the pre-P1a lines. With `--input-format stream-json` the first stdin line must be
+    `{"type":"auth_init","key":<base64 32 bytes>}` (≤ 256 bytes, within 10 s); every later
+    frame `{id, type, epoch, n, …}` carries `mac` = HMAC-SHA256(K, canonical JSON of the
+    frame without `mac`). Session events:
+    `input_ack {input_id, status: accepted|rejected, reason?}` for every authenticated
+    frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
+    `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`;
+    `input_rejected {count, bytes, since_seq}` and
+    `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
+    and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`
+    answers an accepted hello; `process_end.reason` (only when not a user `end`) is one of
+    `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
+    `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
+    is then the authoritative sink and stdout is unused. **Interrupt in P1a** ends the turn
+    `interrupted` at the next poll point (before the next provider request, or between tool
+    calls); a running provider call or tool is not pre-empted. Per-class pre-emption with
+    the ≤ 6 s bound and `interrupt_pending` is sub-PR P1a-int. Tier 3 (chela-tui) remains
+    an add-on client per §5, on P1b–P1d plumbing.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
     `done_failure`, `assistant_stopped`, `context_exhausted`, `error`, `panic`, or
-    (v1) `interrupted`. `done_failure` is a
+    `interrupted` (framed sessions, chela#651 P1a — the session stays alive). `done_failure` is a
     `done` call whose `success` field said the agent did not accomplish the task; it is
     additive, so `done` keeps its existing meaning and every consumer matching it still
     works. `panic` is additive in the same direction (chela#367): it is emitted only
@@ -256,7 +277,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     boolean set, exactly as chela#35 left it.
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
   3 = credential could not be resolved at startup, 4 = context exhausted after compaction,
-  10 = internal error. One exception to the code list itself: a turn that PANICS emits
+  10 = internal error (in a framed session also the fail-closed exit: spool write error,
+  reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
+  bootstrap — named by `process_end.reason` when the spool is still writable). One exception to the code list itself: a turn that PANICS emits
   `process_end.exit_code: 101` (chela#370) — the Rust panic exit code the process will
   actually report as `$?`, not `10`. This is scoped to the panic path: delivery failures
   can still rewrite the process return after a `ProcessEnd` has already been emitted, so

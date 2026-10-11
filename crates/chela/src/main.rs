@@ -36,6 +36,7 @@ use chela_transport::{Event, ExitCode, StreamEmitter};
 
 mod logs;
 mod self_test;
+mod session_mode;
 
 /// `--auth subscription` is an Anthropic OAuth credential (chela#103 M4). Before chela#473 it
 /// replaced the startup credential for EVERY provider, so a GLM primary died with "GLM provider
@@ -76,6 +77,24 @@ OPTIONS:
         --result <path>       Write a WorkerResult JSON (schema 1) at exit — see EXIT CODES
         --verbose             Print thinking, tool calls, and results inline to stderr.
                           Also enabled by CHELA_VERBOSE=1.
+        --input-format <f>    Interactive input framing: stream-json (one JSON object
+                          per line, with id + type fields). Default: one plain prompt
+                          per line, unchanged. Requires --interactive.
+                          The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
+                          (≤256 bytes, within 10 s); every later frame carries an
+                          HMAC-SHA256 `mac` under K.
+        --session-dir <dir>   Authoritative spool session (requires --input-format
+                          stream-json): events append to <dir>/events.ndjson, frames
+                          are read from <dir>/input.ndjson; a spool write error fails
+                          the session closed (exit 10).
+        --detach              With --session-dir: self-daemonise after the auth_init
+                          handshake; prints a detached+pid JSON line once ready.
+        --attach <dir>        Rejoin a session dir: replay events.ndjson then follow it
+                          live; stdin lines (already-signed frames) are appended
+                          verbatim to the input spool.
+        --from-seq <n>        With --attach: replay only events with seq > n.
+        --steal               With --attach: take the single-writer lock from the current
+                          holder (SIGTERM, then SIGKILL after 5s; same uid only).
     -h, --help                Print this help
     -V, --version             Print the version
 
@@ -93,7 +112,10 @@ AUTH:
 EXIT CODES:
     0   clean (completed/stopped)    1   task failed (done_failure/turn_failed)
     2   policy denied                3   credential unresolved (provider_auth/startup)
-    4   context exhausted            10  internal error (--result write / validation)
+    4   context exhausted            10  internal error (--result write / validation;
+                                         session: auth_init/detach bootstrap, spool
+                                         write, reader/signal death, input-spool
+                                         overflow — see process_end.reason)
     101 panic (no result file)
 
     A 401/403 mid-run is retried on the same model after 30s/60s/120s (credentials
@@ -178,6 +200,7 @@ fn main() -> ProcessExitCode {
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
+        Ok(Cli::Attach(options)) => exit(session_mode::run_attach(options)),
         Ok(Cli::Orchestrate(opts)) => {
             let chela_bin = std::env::var_os("CHELA_BIN")
                 .map(std::path::PathBuf::from)
@@ -296,6 +319,33 @@ struct CommonOptions {
     /// chela#545: `--self-test` scratch dir. `Some` moves the default trusted root inside it
     /// instead of `~/.task-state`.
     hermetic: Option<std::path::PathBuf>,
+    /// chela#651 P1a: `--input-format stream-json` — framed input, only with
+    /// `--interactive`. Plain-line mode (the default) is byte-for-byte
+    /// unchanged.
+    input_format: Option<InputFormat>,
+    /// chela#651 P1a: `--session-dir <dir>` — the authoritative spool session.
+    /// Requires framed input.
+    session_dir: Option<std::path::PathBuf>,
+    /// chela#651 P1a: `--detach` — self-daemonising bootstrap (session-dir
+    /// mode only).
+    detach: bool,
+}
+
+/// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
+/// enum keeps the flag's value space explicit for the error message.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum InputFormat {
+    StreamJson,
+}
+
+/// chela#651 P1a: `chela --attach <dir>` options.
+#[derive(Debug, PartialEq)]
+struct AttachOptions {
+    dir: std::path::PathBuf,
+    /// Replay only events with seq > n; `None` replays everything (seq 0 too).
+    from_seq: Option<u64>,
+    /// Steal the attach lock from a live holder.
+    steal: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -350,6 +400,8 @@ enum Cli {
     Interactive(CommonOptions),
     Supervise(SuperviseCliOptions),
     Orchestrate(OrchestrateCliOptions),
+    /// chela#651 P1a: replay a session dir's event spool then follow it live.
+    Attach(AttachOptions),
 }
 
 #[derive(Debug, PartialEq)]
@@ -460,6 +512,13 @@ impl Cli {
         let mut profile: Option<String> = None;
         let mut mcp_allowlist: Option<Vec<String>> = None;
         let mut recall_server: Option<String> = None;
+        // chela#651 P1a
+        let mut input_format: Option<InputFormat> = None;
+        let mut session_dir: Option<std::path::PathBuf> = None;
+        let mut detach = false;
+        let mut from_seq: Option<u64> = None;
+        let mut steal = false;
+        let mut attach_dir: Option<std::path::PathBuf> = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -636,6 +695,42 @@ impl Cli {
                     recall_server = Some(value("--recall")?);
                     index += 2;
                 }
+                // chela#651 P1a: framed input / session dir / detach / attach.
+                "--input-format" => {
+                    let raw = value("--input-format")?;
+                    input_format = Some(match raw.as_str() {
+                        "stream-json" => InputFormat::StreamJson,
+                        other => {
+                            return Err(format!(
+                                "unsupported --input-format {other:?}; supports: stream-json"
+                            ))
+                        }
+                    });
+                    index += 2;
+                }
+                "--session-dir" => {
+                    session_dir = Some(std::path::PathBuf::from(value("--session-dir")?));
+                    index += 2;
+                }
+                "--detach" => {
+                    detach = true;
+                    index += 1;
+                }
+                "--from-seq" => {
+                    from_seq =
+                        Some(value("--from-seq")?.parse::<u64>().map_err(|_| {
+                            "--from-seq must be a non-negative integer".to_string()
+                        })?);
+                    index += 2;
+                }
+                "--steal" => {
+                    steal = true;
+                    index += 1;
+                }
+                "--attach" => {
+                    attach_dir = Some(std::path::PathBuf::from(value("--attach")?));
+                    index += 2;
+                }
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
@@ -656,6 +751,22 @@ impl Cli {
             || std::env::var("CHELA_VERBOSE")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+        // chela#651 P1a: the session flags belong to --interactive/--attach only;
+        // reject them before the orchestrate/supervise/continue early returns,
+        // which would otherwise drop them silently.
+        let session_flag = input_format.is_some()
+            || session_dir.is_some()
+            || detach
+            || attach_dir.is_some()
+            || from_seq.is_some()
+            || steal;
+        if session_flag && (orchestrate || supervise || result_path.is_some()) {
+            return Err(
+                "--input-format/--session-dir/--detach/--attach/--from-seq/--steal cannot be combined with --orchestrate, --supervise or --result"
+                    .to_string(),
+            );
+        }
 
         // chela#412 Phase 3: --orchestrate requires --tasks.
         if orchestrate {
@@ -835,6 +946,40 @@ impl Cli {
             return Err("--result requires -p/--prompt or --prompt-file".to_string());
         }
 
+        // chela#651 P1a: --attach is its own subcommand shape — replay then
+        // follow. Validated here so a bad combo fails before any runtime work.
+        if let Some(dir) = attach_dir {
+            if prompt.is_some() || interactive {
+                return Err("--attach is mutually exclusive with -p and --interactive".to_string());
+            }
+            if session_dir.is_some() || detach || input_format.is_some() {
+                return Err(
+                    "--attach is mutually exclusive with --session-dir, --detach and --input-format"
+                        .to_string(),
+                );
+            }
+            return Ok(Self::Attach(AttachOptions {
+                dir,
+                from_seq,
+                steal,
+            }));
+        }
+        if from_seq.is_some() || steal {
+            return Err("--from-seq and --steal require --attach <dir>".to_string());
+        }
+        if detach && session_dir.is_none() {
+            return Err("--detach requires --session-dir <dir>".to_string());
+        }
+        if session_dir.is_some() && input_format.is_none() {
+            return Err(
+                "--session-dir requires --input-format stream-json (the spool session is framed)"
+                    .to_string(),
+            );
+        }
+        if input_format.is_some() && !interactive {
+            return Err("--input-format requires --interactive".to_string());
+        }
+
         // Env supplement, merged AFTER argv so either source can add: split on
         // ':', empty segments dropped.
         if let Ok(extra) = std::env::var("CHELA_TRUSTED_PATHS") {
@@ -875,6 +1020,9 @@ impl Cli {
                 mcp_allowlist: mcp_allowlist.clone(),
                 recall_server: recall_server.clone(),
                 hermetic: None,
+                input_format,
+                session_dir,
+                detach,
             }));
         }
 
@@ -1916,11 +2064,31 @@ struct RuntimeBundle {
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
+    build_runtime_with_emitter(options, None)
+}
+
+/// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
+/// THAT emitter (the session spool), so every kernel event shares its seq
+/// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
+fn build_runtime_with_emitter(
+    options: CommonOptions,
+    emitter: Option<StreamEmitter>,
+) -> Result<RuntimeBundle, ExitCode> {
     let EmitterConfig {
         emitter,
         agent_id,
         log_prompts,
-    } = build_emitter(options.output_format);
+    } = match emitter {
+        Some(emitter) => {
+            let (agent_id, log_prompts) = chela_kernel::agent_config();
+            EmitterConfig {
+                emitter,
+                agent_id,
+                log_prompts,
+            }
+        }
+        None => build_emitter(options.output_format),
+    };
 
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
@@ -2988,6 +3156,8 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
         // chela#517 A3: no work happened — the input was a duplicate skip. Not
         // a failure of the worker; closest honest status is Stopped.
         chela_kernel::TurnEnd::DuplicateSkipped => chela_context::WorkerStatus::Stopped,
+        // chela#651 P1a: interrupted is not a failure — the session continues.
+        chela_kernel::TurnEnd::Interrupted => chela_context::WorkerStatus::Stopped,
     }
 }
 
@@ -3050,6 +3220,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         mcp_allowlist: options.mcp_allowlist,
         recall_server: options.recall_server,
         hermetic: None,
+        input_format: None,
+        session_dir: None,
+        detach: false,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -3400,6 +3573,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 total_cost_usd: cost.unwrap_or(0.0),
                 duration_secs: process_start.elapsed().as_secs_f64(),
                 exit_code: returned_code.code(),
+                reason: None,
             });
 
             runtime.archive_completed_task(task_outcome_for(summary.ended));
@@ -3483,6 +3657,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 total_cost_usd: 0.0,
                 duration_secs: process_start.elapsed().as_secs_f64(),
                 exit_code: code.code(),
+                reason: None,
             });
             let returned = fail_aware(
                 &emitter,
@@ -3595,6 +3770,12 @@ fn warn_on_binary_version_mismatch() {
 }
 
 fn run_interactive(options: CommonOptions) -> ExitCode {
+    // chela#651 P1a: framed input is a different loop entirely (reader
+    // thread, demux, spools). Plain-line mode falls through UNCHANGED — the
+    // golden transcript pins it byte-for-byte.
+    if options.input_format.is_some() {
+        return session_mode::run_framed_interactive(options);
+    }
     // chela#542: cheap one-shot subprocess probe before the REPL — a stale
     // in-memory binary after a deploy is the #542 confusion source.
     warn_on_binary_version_mismatch();
@@ -4298,6 +4479,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         total_cost_usd,
         duration_secs: process_start.elapsed().as_secs_f64(),
         exit_code: final_code.code(),
+        reason: None,
     });
     if emitter.delivery_failed() {
         ExitCode::Internal
@@ -4782,6 +4964,9 @@ fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
         TurnEnd::Done | TurnEnd::AssistantStopped => ExitCode::Clean,
         TurnEnd::ContextExhausted => ExitCode::ContextExhausted,
         TurnEnd::DoneFailed => ExitCode::TaskFailed,
+        // chela#651 P1a: an interrupted turn is a clean stop — the session
+        // stays alive; exit 0 unless a later event says otherwise.
+        TurnEnd::Interrupted => ExitCode::Clean,
         // chela#517 A3: a skipped duplicate did no work and reported no
         // failure — the run is clean; the skip is operator-visible on stderr.
         TurnEnd::DuplicateSkipped => ExitCode::Clean,
@@ -4796,6 +4981,9 @@ fn task_outcome_for(ended: TurnEnd) -> TaskOutcome {
         TurnEnd::ContextExhausted => TaskOutcome::Exhausted,
         // chela#517 A3: skipped duplicate — nothing was done, nothing failed.
         TurnEnd::DuplicateSkipped => TaskOutcome::Done,
+        // chela#651 P1a: interrupted — the session continues; the task is not
+        // failed, it simply did not finish this turn.
+        TurnEnd::Interrupted => TaskOutcome::Replied,
     }
 }
 
@@ -4849,13 +5037,14 @@ fn log_cache_hit_rate(usage: &chela_context::TokenUsage, model: &str) {
     );
 }
 
-fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
+pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
     match summary.ended {
         TurnEnd::Done => "done",
         TurnEnd::DoneFailed => "done_failure",
         TurnEnd::AssistantStopped => "assistant_stopped",
         TurnEnd::ContextExhausted => "context_exhausted",
         TurnEnd::DuplicateSkipped => "duplicate_skipped",
+        TurnEnd::Interrupted => "interrupted",
     }
 }
 
@@ -4979,6 +5168,7 @@ where
                 // resume_unwind — literal, not ExitCode::Internal (10), so the
                 // wire matches `$?` exactly.
                 exit_code: 101,
+                reason: None,
             });
             // chela#365: best-effort delegation callback on panic path —
             // the normal send_pending_delegation_callback runs AFTER this
@@ -5687,6 +5877,7 @@ truncated-stream gap"
             TurnEnd::AssistantStopped,
             TurnEnd::ContextExhausted,
             TurnEnd::DuplicateSkipped,
+            TurnEnd::Interrupted,
         ];
         for ended in &all {
             match ended {
@@ -5694,7 +5885,8 @@ truncated-stream gap"
                 | TurnEnd::DoneFailed
                 | TurnEnd::AssistantStopped
                 | TurnEnd::ContextExhausted
-                | TurnEnd::DuplicateSkipped => {}
+                | TurnEnd::DuplicateSkipped
+                | TurnEnd::Interrupted => {}
             }
         }
         all
@@ -5851,7 +6043,9 @@ truncated-stream gap"
             let clean_label = matches!(
                 stop_reason_for(&summary(ended, false)),
                 // chela#517 A3: a skipped duplicate is clean — no work, no failure.
-                "done" | "assistant_stopped" | "duplicate_skipped"
+                // chela#651 P1a: a user interrupt is clean too — the session
+                // survives, the next prompt runs, exit 0 (plan "Concurrent input").
+                "done" | "assistant_stopped" | "duplicate_skipped" | "interrupted"
             );
             let clean_exit = exit_code_for_completed_turn(ended) == ExitCode::Clean;
             assert_eq!(
@@ -6511,6 +6705,9 @@ truncated-stream gap"
                 mcp_allowlist: None,
                 recall_server: None,
                 hermetic: None,
+                input_format: None,
+                session_dir: None,
+                detach: false,
             })
         );
     }
@@ -6537,6 +6734,9 @@ truncated-stream gap"
                 mcp_allowlist: None,
                 recall_server: None,
                 hermetic: None,
+                input_format: None,
+                session_dir: None,
+                detach: false,
             })
         );
     }
@@ -6576,6 +6776,9 @@ truncated-stream gap"
                 mcp_allowlist: None,
                 recall_server: None,
                 hermetic: None,
+                input_format: None,
+                session_dir: None,
+                detach: false,
             })
         );
     }
@@ -7096,6 +7299,9 @@ truncated-stream gap"
                 mcp_allowlist: None,
                 recall_server: None,
                 hermetic: None,
+                input_format: None,
+                session_dir: None,
+                detach: false,
             })
         );
     }
@@ -7385,6 +7591,14 @@ truncated-stream gap"
                 WorkerStatus::Stopped,
                 0,
                 "duplicate_skipped",
+            ),
+            // chela#651 P1a: user interrupt — stopped status, clean exit (the
+            // session survives), own wire label.
+            (
+                TurnEnd::Interrupted,
+                WorkerStatus::Stopped,
+                0,
+                "interrupted",
             ),
         ];
         for ended in all_endings() {

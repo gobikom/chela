@@ -878,6 +878,13 @@ pub enum TurnEnd {
     /// the model said. A variant (not a flag on another ending) so every
     /// exhaustive match has to decide how a skipped turn is accounted.
     DuplicateSkipped,
+    /// chela#651 P1a: the user interrupted the turn. The session STAYS ALIVE
+    /// (design §7 lifecycle) — the next prompt starts a fresh turn with the
+    /// conversation intact. A harness property like
+    /// [`Self::ContextExhausted`], and a variant for the same reason every
+    /// sibling is: an exhaustive match must decide how an interrupted turn is
+    /// accounted, and `stop_reason: "interrupted"` is what the wire reports.
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1233,6 +1240,13 @@ pub struct ConversationRuntime<C, T> {
     /// turn — turn cleanup truncates back to this, removing recall/retry/
     /// phase sections pushed during the turn regardless of push order.
     turn_base_len: usize,
+    /// chela#651 P1a: the turn-scoped cancellation token. The supervisor sets
+    /// it on an `interrupt`/`end` input or terminal SIGTERM and re-arms it
+    /// before each turn; the loop polls it at loop top and between tool
+    /// calls. `None` keeps today's behaviour
+    /// (no interrupt surface) for every existing construction site — plain
+    /// REPL, one-shot, pool — which is the byte-for-byte-unchanged guarantee.
+    interrupt_token: Option<crate::interrupt::CancellationToken>,
 }
 
 impl CompletedTask {
@@ -1389,6 +1403,7 @@ where
             last_report_step: None,
             recall_section_index: None,
             turn_base_len,
+            interrupt_token: None,
         }
     }
 
@@ -1417,6 +1432,27 @@ where
     pub fn set_turn_number(&mut self, turn: u32) {
         self.turn_number = turn;
         CURRENT_TURN.with(|cell| cell.set(turn));
+    }
+
+    /// chela#651 P1a: install the turn-scoped cancellation token (framed-input
+    /// sessions only). The supervisor cancels it on `interrupt`/terminal
+    /// SIGTERM and resets it before each turn (`run_turn` never resets it, so
+    /// an interrupt that lands just before a turn starts is not lost); the
+    /// loop polls it between provider requests and between tool calls.
+    /// `None` (the default) keeps the plain-loop behaviour unchanged.
+    pub fn with_interrupt_token(
+        &mut self,
+        token: crate::interrupt::CancellationToken,
+    ) -> &mut Self {
+        self.interrupt_token = Some(token);
+        self
+    }
+
+    /// chela#651 P1a: the installed token, if any (supervisor reset at turn
+    /// boundaries).
+    #[must_use]
+    pub fn interrupt_token(&self) -> Option<&crate::interrupt::CancellationToken> {
+        self.interrupt_token.as_ref()
     }
 
     pub fn set_completed_task_count(&mut self, count: u32) {
@@ -2715,6 +2751,12 @@ where
             match result {
                 Ok(summary) => {
                     cleanup_prompts(self, turn_base_len);
+                    // chela#651 P1a (L2 I1): an INTERRUPTED turn, like a failed
+                    // one below, never delivered the input's effect — evict its
+                    // hash so the user's re-send runs instead of DuplicateSkipped.
+                    if summary.ended == TurnEnd::Interrupted {
+                        self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                    }
                     self.perform_learn(&summary);
                     return Ok(summary);
                 }
@@ -3028,6 +3070,25 @@ where
         let mut exhausted_ending = false;
 
         loop {
+            // chela#651 P1a: the interrupt check runs at the TOP of every
+            // iteration, before the next provider request is built. An
+            // interrupted turn ends HERE with the session intact. P1a does
+            // not pre-empt an in-flight provider call or tool: it lands on
+            // this check (or the between-tools one) when it returns.
+            if self
+                .interrupt_token
+                .as_ref()
+                .is_some_and(crate::interrupt::CancellationToken::is_cancelled)
+            {
+                return Ok(TurnSummary {
+                    assistant_messages,
+                    tool_results,
+                    iterations,
+                    usage: self.usage_tracker.cumulative_usage(),
+                    context_exhausted: false,
+                    ended: TurnEnd::Interrupted,
+                });
+            }
             iterations += 1;
             // chela#350: SAFETY BACKSTOP only — the operational terminators
             // are `done`, the model stopping, and context exhaustion
@@ -3254,7 +3315,35 @@ where
 
             let iter_n_tools = pending_tool_uses.len();
             let iter_tool_start = Instant::now();
-            for (tool_use_id, tool_name, input) in pending_tool_uses {
+            let mut pending = pending_tool_uses.into_iter();
+            while let Some((tool_use_id, tool_name, input)) = pending.next() {
+                // chela#651 P1a: between tool calls — a batch interrupted after
+                // one tool stops before starting the next. Every tool_use the
+                // assistant message already carries gets an error tool_result,
+                // so the next turn's request has no unanswered tool_use.
+                if self
+                    .interrupt_token
+                    .as_ref()
+                    .is_some_and(crate::interrupt::CancellationToken::is_cancelled)
+                {
+                    let skipped = std::iter::once((tool_use_id, tool_name, input)).chain(pending);
+                    for (id, name, _) in skipped {
+                        const SKIPPED: &str = "interrupted before this tool ran";
+                        // The wire saw this tool_call; close it on the wire too.
+                        self.observer.on_tool_result(&id, SKIPPED, true);
+                        let result = ConversationMessage::tool_result(id, name, SKIPPED, true);
+                        self.session.push(result.clone());
+                        tool_results.push(result);
+                    }
+                    return Ok(TurnSummary {
+                        assistant_messages,
+                        tool_results,
+                        iterations,
+                        usage: self.usage_tracker.cumulative_usage(),
+                        context_exhausted: false,
+                        ended: TurnEnd::Interrupted,
+                    });
+                }
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);
                 // chela#347: the match below MOVES tool_name into each arm's
@@ -5372,6 +5461,208 @@ mod tests {
             ["execute:alpha".to_string(), "execute:beta".to_string()],
             "both tools should run after the single occupancy read: {events:?}"
         );
+    }
+
+    /// chela#651 P1a: an interrupt that lands while the first of two tools runs
+    /// ends the turn `Interrupted` before the second tool starts, answers the
+    /// skipped tool_use with an error result, and the next turn's request has
+    /// no unanswered tool_use (the session stays usable).
+    #[test]
+    fn interrupt_between_tools_ends_turn_and_keeps_every_tool_use_answered() {
+        struct TwoToolsThenCheck {
+            calls: usize,
+        }
+        impl ApiClient for TwoToolsThenCheck {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "alpha".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::ToolUse {
+                            id: "tool-2".to_string(),
+                            name: "beta".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                let mut uses = Vec::new();
+                let mut results = Vec::new();
+                for message in &request.messages {
+                    for block in &message.blocks {
+                        match block {
+                            ContentBlock::ToolUse { id, .. } => uses.push(id.clone()),
+                            ContentBlock::ToolResult { tool_use_id, .. } => {
+                                results.push(tool_use_id.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert_eq!(uses, results, "every tool_use must be answered");
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("next turn ran".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        struct CancelOnFirstTool {
+            token: crate::interrupt::CancellationToken,
+            ran: Rc<RefCell<Vec<String>>>,
+        }
+        impl ToolExecutor for CancelOnFirstTool {
+            fn execute(&mut self, tool_name: &str, _input: &str) -> Result<String, ToolError> {
+                self.ran.borrow_mut().push(tool_name.to_string());
+                self.token.cancel(); // the user's interrupt arrives mid-tool
+                Ok("alpha output".to_string())
+            }
+        }
+        impl SkillPreparer for CancelOnFirstTool {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("unsupported".to_string()))
+            }
+        }
+
+        let token = crate::interrupt::CancellationToken::new();
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoToolsThenCheck { calls: 0 },
+            CancelOnFirstTool {
+                token: token.clone(),
+                ran: Rc::clone(&ran),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+
+        let first = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(first.ended, TurnEnd::Interrupted);
+        assert_eq!(*ran.borrow(), vec!["alpha".to_string()], "beta never ran");
+        let skipped = first
+            .tool_results
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .any(|b| {
+                matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: true, .. }
+                    if tool_use_id == "tool-2")
+            });
+        assert!(skipped, "the skipped tool gets an error tool_result");
+
+        // The supervisor re-arms the token before the next turn; it then runs.
+        token.reset();
+        let second = runtime.run_turn("again").expect("next turn runs");
+        assert_ne!(second.ended, TurnEnd::Interrupted);
+    }
+
+    /// chela#651 P1a (L2 I1): an interrupted turn releases its dedup slot —
+    /// re-sending the IDENTICAL prompt inside the dedup window runs a real
+    /// turn (provider called), never `DuplicateSkipped`.
+    #[test]
+    fn interrupted_turn_never_makes_the_same_prompts_resend_a_duplicate_skip() {
+        struct ToolThenText {
+            calls: Rc<RefCell<usize>>,
+        }
+        impl ApiClient for ToolThenText {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                *self.calls.borrow_mut() += 1;
+                if *self.calls.borrow() == 1 {
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "alpha".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("re-send ran".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        struct CancelOnTool {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ToolExecutor for CancelOnTool {
+            fn execute(&mut self, _tool_name: &str, _input: &str) -> Result<String, ToolError> {
+                self.token.cancel(); // the user's interrupt arrives mid-tool
+                Ok("alpha output".to_string())
+            }
+        }
+        impl SkillPreparer for CancelOnTool {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("unsupported".to_string()))
+            }
+        }
+
+        let token = crate::interrupt::CancellationToken::new();
+        let calls = Rc::new(RefCell::new(0));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ToolThenText {
+                calls: Rc::clone(&calls),
+            },
+            CancelOnTool {
+                token: token.clone(),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+
+        let first = runtime
+            .run_turn("same prompt")
+            .expect("interrupted turn is Ok");
+        assert_eq!(first.ended, TurnEnd::Interrupted);
+        assert_eq!(*calls.borrow(), 1);
+
+        token.reset();
+        let resend = runtime.run_turn("same prompt").expect("re-send runs");
+        assert_ne!(
+            resend.ended,
+            TurnEnd::DuplicateSkipped,
+            "re-send was skipped"
+        );
+        assert_eq!(resend.ended, TurnEnd::AssistantStopped);
+        assert_eq!(*calls.borrow(), 2, "the re-send must reach the provider");
+
+        // Control: a COMPLETED turn keeps its slot — the dedup rule is unchanged.
+        let dup = runtime.run_turn("same prompt").expect("duplicate is Ok");
+        assert_eq!(dup.ended, TurnEnd::DuplicateSkipped);
+        assert_eq!(*calls.borrow(), 2);
+    }
+
+    /// chela#651 P1a: an interrupt that lands before a turn starts is NOT
+    /// erased by `run_turn` (only the supervisor re-arms the token): the turn
+    /// ends `Interrupted` at the loop-top poll, before any provider call.
+    #[test]
+    fn interrupt_pending_at_turn_start_ends_turn_before_the_provider_call() {
+        struct NeverCalled;
+        impl ApiClient for NeverCalled {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("provider must not be called"))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NeverCalled,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+        token.cancel();
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert!(token.is_cancelled(), "run_turn must not reset the token");
     }
 
     #[test]

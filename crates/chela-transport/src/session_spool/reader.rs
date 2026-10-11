@@ -1,0 +1,756 @@
+//! The always-running input reader thread and the demux (plan "Concurrent
+//! input").
+//!
+//! The reader owns the input source (framed stdin, or the input spool in
+//! session-dir mode) for the whole session. Its death is FATAL and detected:
+//! it runs under `catch_unwind` and, on any exit (EOF, error, panic), sends a
+//! terminal `ReaderDead` on the demux channel, which the supervisor turns into
+//! the fail-closed path (exit 10).
+//!
+//! Demux by class, all decided HERE at arrival time (the supervisor may be
+//! inside a turn and cannot drain messages):
+//! - Control: `interrupt` cancels the running turn (or is rejected with
+//!   `no_turn_running`); `end` cancels any running turn and stops the reader;
+//!   an accepted `attach_hello` opens a new epoch.
+//! - Work (`prompt`): admitted to the shared bounded FIFO (64) and acked
+//!   `accepted`, or acked `rejected: queue_full` — never dropped silently.
+//! - P1b–P1d types: acked `rejected: unsupported_in_this_phase`.
+//!
+//! Unauthenticated lines and stale-hello copies get no per-line event; they
+//! feed `input_rejected` / `attach_rejected` aggregates emitted at most once
+//! per second each, with the last batch flushed when the reader exits.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::input::{wait_readable, Frame, FrameKind, FrameVerifier, RejectReason, Verified};
+use super::session::{BoundedLine, InputSpoolTail, LineSplitter};
+use super::{INPUT_LINE_MAX_BYTES, REJECT_AGGREGATE_INTERVAL, WORK_QUEUE_CAPACITY};
+use crate::AckStatus;
+
+/// What the reader sends the supervisor.
+#[derive(Debug)]
+pub enum ReaderMessage {
+    /// A work frame was admitted to the shared queue (wake-up only).
+    WorkQueued,
+    /// `end` arrived: the running turn (if any) was already cancelled; shut down.
+    End,
+    /// Aggregated unauthenticated ingress → `input_rejected {count, bytes}`.
+    InputRejected { count: u64, bytes: u64 },
+    /// Aggregated stale `attach_hello` copies → `attach_rejected {count}`.
+    AttachRejected { count: u64 },
+    /// The reader is DONE (EOF, error, panic). Terminal: fail-closed.
+    ReaderDead { error: String },
+}
+
+/// Where the reader reads from.
+pub enum InputSource {
+    /// Framed stdin (fd 0, read raw — nothing was buffered by the handshake).
+    Stdin,
+    /// The session dir's input spool, tailed in file order.
+    Spool(std::path::PathBuf),
+}
+
+/// How the reader emits acks/events (the emitter, in production).
+pub trait ReaderEventSink: Send + Sync {
+    /// `input_ack` for an authenticated frame.
+    fn input_ack(&self, id: &str, status: AckStatus, reason: Option<RejectReason>);
+    /// `attach_changed {epoch, nonce_c}`.
+    fn attach_changed(&self, epoch: u64, nonce_c: &str);
+}
+
+/// The reader's handle on "cancel the running turn now" — a tiny trait, not a
+/// dependency on chela-kernel's `CancellationToken` (transport cannot depend
+/// on kernel). The cancel runs IN THE READER THREAD, because the supervisor is
+/// inside `run_turn` and cannot drain messages until the turn returns.
+pub trait InterruptSink: Send + Sync {
+    fn interrupt_now(&self);
+}
+
+/// State shared by the reader (admission) and the supervisor (consumption).
+#[derive(Default)]
+pub struct Demux {
+    queue: Mutex<WorkQueue>,
+    turn_running: AtomicBool,
+    /// Set once the session is ending (`end`, or the spool latch). Lock-free
+    /// on purpose: the spool-failure hook sets it from inside the emitter
+    /// lock, and the reader takes the queue lock BEFORE the emitter lock, so
+    /// taking the queue lock here could deadlock.
+    halted: AtomicBool,
+}
+
+impl Demux {
+    /// Pop the next queued work frame (supervisor side, at turn boundaries).
+    /// `None` once halted: no queued work starts after `end` or a spool
+    /// failure; the remainder is drained and acked `not_delivered`.
+    pub fn pop(&self) -> Option<Frame> {
+        if self.is_halted() {
+            return None;
+        }
+        self.lock().pop()
+    }
+
+    /// Stop the session's input side: no more work is admitted or started,
+    /// and the reader stops consuming. Lock-free; idempotent.
+    pub fn halt(&self) {
+        self.halted.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::SeqCst)
+    }
+
+    /// Halt, close admission and return every frame still queued, so the
+    /// caller can ack each `not_delivered`. After this, the reader acks any
+    /// new work `not_delivered` itself — nothing is accepted that will never
+    /// run.
+    pub fn close_and_drain(&self) -> Vec<Frame> {
+        self.halt();
+        let mut queue = self.lock();
+        queue.closed = true;
+        queue.queue.drain(..).collect()
+    }
+
+    /// Mark a turn as running. The supervisor MUST re-arm its cancellation
+    /// token BEFORE setting this, so an interrupt accepted after it is never
+    /// erased by the re-arm.
+    pub fn set_turn_running(&self, running: bool) {
+        self.turn_running.store(running, Ordering::SeqCst);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WorkQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The running reader: the channel end and the join handle.
+pub struct ReaderHandle {
+    receiver: Receiver<ReaderMessage>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ReaderHandle {
+    /// Wait up to `timeout` for the next reader message.
+    ///
+    /// # Errors
+    /// `Timeout`, or `Disconnected` when the reader thread is gone.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ReaderMessage, RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+impl Drop for ReaderHandle {
+    fn drop(&mut self) {
+        // BOUNDED teardown: an unbounded join hangs shutdown whenever the
+        // reader is parked between polls. Park the join behind a helper
+        // thread with a 2 s deadline; past it, the process exits anyway.
+        if let Some(handle) = self.handle.take() {
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&done);
+            let _janitor = std::thread::spawn(move || {
+                let _ = handle.join();
+                flag.store(true, Ordering::Release);
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Everything one reader thread needs.
+pub struct ReaderContext {
+    pub verifier: Arc<Mutex<FrameVerifier>>,
+    pub sink: Arc<dyn ReaderEventSink>,
+    pub interrupt: Arc<dyn InterruptSink>,
+    pub demux: Arc<Demux>,
+}
+
+/// Spawn the reader thread.
+///
+/// # Errors
+/// The thread-spawn error; the caller takes the fail-closed path.
+pub fn spawn_reader(source: InputSource, context: ReaderContext) -> std::io::Result<ReaderHandle> {
+    let (sender, receiver) = mpsc::channel::<ReaderMessage>();
+    let handle = std::thread::Builder::new()
+        .name("chela-input-reader".to_string())
+        .spawn(move || {
+            let mut reader = Reader {
+                context,
+                sender,
+                aggregate: RejectAggregator::default(),
+            };
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.run(source)));
+            reader.aggregate.flush(&reader.sender);
+            let error = match result {
+                Ok(cause) => cause,
+                Err(payload) => format!("input reader panicked: {}", panic_text(&*payload)),
+            };
+            let _ = reader.sender.send(ReaderMessage::ReaderDead { error });
+        })?;
+    Ok(ReaderHandle {
+        receiver,
+        handle: Some(handle),
+    })
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_string())
+}
+
+struct Reader {
+    context: ReaderContext,
+    sender: Sender<ReaderMessage>,
+    aggregate: RejectAggregator,
+}
+
+/// The poll cadence of both sources (also the aggregate's flush tick).
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+impl Reader {
+    /// Read until the source ends, an `end` frame arrives, or the demux is
+    /// halted (session ending: input is no longer consumed). Returns the
+    /// terminal cause, which the caller reports as `ReaderDead`; after `end`
+    /// or a halt the supervisor is already shutting down and ignores it.
+    fn run(&mut self, source: InputSource) -> String {
+        let mut lines = Vec::new();
+        match source {
+            InputSource::Stdin => {
+                let mut splitter = LineSplitter::default();
+                let mut chunk = vec![0u8; 64 * 1024];
+                loop {
+                    if self.context.demux.is_halted() {
+                        return "session halted".to_string();
+                    }
+                    match wait_readable(0, POLL_INTERVAL) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            // SAFETY: reads into a valid buffer of chunk.len().
+                            let n =
+                                unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+                            if n == 0 {
+                                return "input source ended (stdin EOF)".to_string();
+                            }
+                            if n < 0 {
+                                let error = std::io::Error::last_os_error();
+                                if error.kind() != std::io::ErrorKind::Interrupted {
+                                    return format!("stdin read error: {error}");
+                                }
+                            } else {
+                                splitter.feed(
+                                    &chunk[..n.unsigned_abs()],
+                                    INPUT_LINE_MAX_BYTES,
+                                    &mut lines,
+                                );
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) => return format!("stdin poll error: {error}"),
+                    }
+                    if !self.handle_all(&mut lines) {
+                        return "end frame received".to_string();
+                    }
+                }
+            }
+            InputSource::Spool(dir) => {
+                let mut tail = match InputSpoolTail::open(&dir) {
+                    Ok(tail) => tail,
+                    Err(error) => return format!("input spool open error: {error}"),
+                };
+                loop {
+                    if self.context.demux.is_halted() {
+                        return "session halted".to_string();
+                    }
+                    match tail.poll_lines(INPUT_LINE_MAX_BYTES) {
+                        Ok(polled) => lines.extend(polled),
+                        Err(error) => return format!("input spool read error: {error}"),
+                    }
+                    if !self.handle_all(&mut lines) {
+                        return "end frame received".to_string();
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            }
+        }
+    }
+
+    fn handle_all(&mut self, lines: &mut Vec<BoundedLine>) -> bool {
+        for line in lines.drain(..) {
+            if !self.handle(line) {
+                return false;
+            }
+        }
+        self.aggregate.flush_if_due(&self.sender);
+        true
+    }
+
+    /// Verify, fence, ack and route one line. Returns false after `end`.
+    fn handle(&mut self, line: BoundedLine) -> bool {
+        let text = match line {
+            BoundedLine::Oversize(bytes) => {
+                self.aggregate.record_unauthenticated(bytes);
+                return true;
+            }
+            BoundedLine::Line(text) => text,
+        };
+        let context = &self.context;
+        let mut verifier = context
+            .verifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let frame = match verifier.verify_line(&text) {
+            Verified::Frame(frame) => frame,
+            Verified::Rejected {
+                reason: RejectReason::StaleHello,
+                ..
+            } => {
+                self.aggregate.record_stale_hello();
+                return true;
+            }
+            Verified::Rejected { id, reason } => {
+                context.sink.input_ack(
+                    id.as_deref().unwrap_or(""),
+                    AckStatus::Rejected,
+                    Some(reason),
+                );
+                return true;
+            }
+            Verified::Unauthenticated => {
+                self.aggregate.record_unauthenticated(text.len() as u64 + 1);
+                return true;
+            }
+        };
+        let id = frame.id().unwrap_or("").to_string();
+        let ack = |status, reason| context.sink.input_ack(&id, status, reason);
+        match frame.kind {
+            FrameKind::AttachHello => {
+                let nonce = frame
+                    .payload
+                    .get("nonce_c")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                verifier.accept_hello();
+                context.sink.attach_changed(verifier.epoch(), &nonce);
+            }
+            FrameKind::Interrupt => {
+                if context.demux.turn_running.load(Ordering::SeqCst) {
+                    context.interrupt.interrupt_now();
+                    ack(AckStatus::Accepted, None);
+                } else {
+                    ack(AckStatus::Rejected, Some(RejectReason::NoTurnRunning));
+                }
+            }
+            FrameKind::End => {
+                // End is terminal for EVERYTHING: halt first (no queued
+                // prompt starts after this), cancel the running turn, ack,
+                // and answer every still-queued prompt not_delivered.
+                let undelivered = context.demux.close_and_drain();
+                context.interrupt.interrupt_now();
+                ack(AckStatus::Accepted, None);
+                for frame in undelivered {
+                    context.sink.input_ack(
+                        frame.id().unwrap_or(""),
+                        AckStatus::Rejected,
+                        Some(RejectReason::NotDelivered),
+                    );
+                }
+                // Trailing flush BEFORE End: the supervisor stops reading
+                // messages at End, so a later aggregate would be lost.
+                self.aggregate.flush(&self.sender);
+                let _ = self.sender.send(ReaderMessage::End);
+                return false;
+            }
+            FrameKind::Prompt => {
+                let has_text = frame
+                    .payload
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|t| !t.trim().is_empty());
+                if !has_text {
+                    ack(AckStatus::Rejected, Some(RejectReason::Malformed));
+                    return true;
+                }
+                let mut queue = context.demux.lock();
+                if queue.closed || context.demux.is_halted() {
+                    ack(AckStatus::Rejected, Some(RejectReason::NotDelivered));
+                } else if queue.push(frame).is_err() {
+                    ack(AckStatus::Rejected, Some(RejectReason::QueueFull));
+                } else {
+                    // Ack while still holding the queue lock, so a concurrent
+                    // close_and_drain cannot ack this frame not_delivered first.
+                    ack(AckStatus::Accepted, None);
+                    let _ = self.sender.send(ReaderMessage::WorkQueued);
+                }
+            }
+            FrameKind::ApprovalAnswer
+            | FrameKind::UserShell
+            | FrameKind::ReadFile
+            | FrameKind::ExternalEdit
+            | FrameKind::Share
+            | FrameKind::PlanDecision => {
+                ack(
+                    AckStatus::Rejected,
+                    Some(RejectReason::UnsupportedInThisPhase),
+                );
+            }
+        }
+        true
+    }
+}
+
+/// The bounded work FIFO (64): overflow is refused to the caller, which acks
+/// it `queue_full` — nothing is dropped silently.
+#[derive(Default)]
+pub struct WorkQueue {
+    queue: std::collections::VecDeque<Frame>,
+    closed: bool,
+}
+
+impl WorkQueue {
+    /// Admit a work frame; `Err(frame)` when full.
+    ///
+    /// # Errors
+    /// Returns the frame back when the queue holds `WORK_QUEUE_CAPACITY`.
+    pub fn push(&mut self, frame: Frame) -> Result<(), Frame> {
+        if self.queue.len() >= WORK_QUEUE_CAPACITY {
+            return Err(frame);
+        }
+        self.queue.push_back(frame);
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<Frame> {
+        self.queue.pop_front()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+/// The two ingress aggregates (plan 5a): each emits at most one event per
+/// [`REJECT_AGGREGATE_INTERVAL`]; a pending batch goes out at the first poll
+/// tick after the interval since that aggregate's previous emit, and any
+/// remainder is flushed when the reader exits — the last batch is never lost.
+#[derive(Default)]
+pub struct RejectAggregator {
+    unauthenticated: (u64, u64),
+    stale_hellos: u64,
+    last_input_rejected: Option<Instant>,
+    last_attach_rejected: Option<Instant>,
+}
+
+impl RejectAggregator {
+    pub fn record_unauthenticated(&mut self, bytes: u64) {
+        self.unauthenticated.0 += 1;
+        self.unauthenticated.1 += bytes;
+    }
+
+    pub fn record_stale_hello(&mut self) {
+        self.stale_hellos += 1;
+    }
+
+    /// Emit whichever aggregate is pending and outside its rate window.
+    pub fn flush_if_due(&mut self, sender: &Sender<ReaderMessage>) {
+        let due =
+            |last: Option<Instant>| last.is_none_or(|t| t.elapsed() >= REJECT_AGGREGATE_INTERVAL);
+        if self.unauthenticated.0 > 0 && due(self.last_input_rejected) {
+            self.emit_input_rejected(sender);
+        }
+        if self.stale_hellos > 0 && due(self.last_attach_rejected) {
+            self.emit_attach_rejected(sender);
+        }
+    }
+
+    /// Force out everything pending (reader exit).
+    pub fn flush(&mut self, sender: &Sender<ReaderMessage>) {
+        if self.unauthenticated.0 > 0 {
+            self.emit_input_rejected(sender);
+        }
+        if self.stale_hellos > 0 {
+            self.emit_attach_rejected(sender);
+        }
+    }
+
+    fn emit_input_rejected(&mut self, sender: &Sender<ReaderMessage>) {
+        let (count, bytes) = std::mem::take(&mut self.unauthenticated);
+        let _ = sender.send(ReaderMessage::InputRejected { count, bytes });
+        self.last_input_rejected = Some(Instant::now());
+    }
+
+    fn emit_attach_rejected(&mut self, sender: &Sender<ReaderMessage>) {
+        let count = std::mem::take(&mut self.stale_hellos);
+        let _ = sender.send(ReaderMessage::AttachRejected { count });
+        self.last_attach_rejected = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_spool::input::{sign_frame, SessionKey};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        acks: Mutex<Vec<(String, AckStatus, Option<RejectReason>)>>,
+        attach_changed: AtomicUsize,
+    }
+    impl ReaderEventSink for RecordingSink {
+        fn input_ack(&self, id: &str, status: AckStatus, reason: Option<RejectReason>) {
+            self.acks
+                .lock()
+                .unwrap()
+                .push((id.to_string(), status, reason));
+        }
+        fn attach_changed(&self, _epoch: u64, _nonce: &str) {
+            self.attach_changed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingInterrupt(AtomicUsize);
+    impl InterruptSink for RecordingInterrupt {
+        fn interrupt_now(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Fixture {
+        reader: Reader,
+        receiver: Receiver<ReaderMessage>,
+        sink: Arc<RecordingSink>,
+        interrupt: Arc<RecordingInterrupt>,
+        demux: Arc<Demux>,
+    }
+
+    fn fixture() -> Fixture {
+        let (sender, receiver) = mpsc::channel();
+        let sink = Arc::new(RecordingSink::default());
+        let interrupt = Arc::new(RecordingInterrupt::default());
+        let demux = Arc::new(Demux::default());
+        let reader = Reader {
+            context: ReaderContext {
+                verifier: Arc::new(Mutex::new(FrameVerifier::new(SessionKey::new([3u8; 32])))),
+                sink: sink.clone(),
+                interrupt: interrupt.clone(),
+                demux: demux.clone(),
+            },
+            sender,
+            aggregate: RejectAggregator::default(),
+        };
+        Fixture {
+            reader,
+            receiver,
+            sink,
+            interrupt,
+            demux,
+        }
+    }
+
+    fn signed(value: serde_json::Value) -> BoundedLine {
+        BoundedLine::Line(sign_frame(&SessionKey::new([3u8; 32]), &value))
+    }
+
+    fn work(kind: &str, id: &str, n: u64) -> BoundedLine {
+        signed(serde_json::json!({"type": kind, "id": id, "epoch": 0, "n": n, "text": "hi"}))
+    }
+
+    fn acks(fixture: &Fixture) -> Vec<(String, AckStatus, Option<RejectReason>)> {
+        fixture.sink.acks.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn prompts_are_admitted_and_acked_at_arrival_and_overflow_is_refused() {
+        let mut f = fixture();
+        for n in 1..=WORK_QUEUE_CAPACITY as u64 + 1 {
+            assert!(f.reader.handle(work("prompt", &format!("p{n}"), n)));
+        }
+        let recorded = acks(&f);
+        assert_eq!(recorded.len(), WORK_QUEUE_CAPACITY + 1);
+        assert!(recorded[..WORK_QUEUE_CAPACITY]
+            .iter()
+            .all(|(_, status, _)| *status == AckStatus::Accepted));
+        assert_eq!(
+            recorded[WORK_QUEUE_CAPACITY],
+            (
+                format!("p{}", WORK_QUEUE_CAPACITY + 1),
+                AckStatus::Rejected,
+                Some(RejectReason::QueueFull)
+            )
+        );
+        assert_eq!(f.demux.close_and_drain().len(), WORK_QUEUE_CAPACITY);
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Ok(ReaderMessage::WorkQueued)
+        ));
+        // After close, new work is refused as not_delivered, never accepted.
+        f.reader.handle(work("prompt", "late", 999));
+        assert_eq!(
+            acks(&f).last().cloned(),
+            Some((
+                "late".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NotDelivered)
+            ))
+        );
+    }
+
+    #[test]
+    fn prompt_without_text_is_rejected_not_accepted() {
+        let mut f = fixture();
+        f.reader.handle(signed(
+            serde_json::json!({"type": "prompt", "id": "p1", "epoch": 0, "n": 1}),
+        ));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "p1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::Malformed)
+            )]
+        );
+        assert!(f.demux.pop().is_none());
+    }
+
+    /// The interrupt is applied IN THE READER THREAD while a turn runs (the
+    /// supervisor cannot drain messages mid-turn), and is acked either way.
+    #[test]
+    fn interrupt_cancels_only_while_a_turn_runs_and_is_always_acked() {
+        let mut f = fixture();
+        f.reader.handle(work("interrupt", "i1", 1));
+        assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
+        f.demux.set_turn_running(true);
+        f.reader.handle(work("interrupt", "i2", 2));
+        assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            acks(&f),
+            vec![
+                (
+                    "i1".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::NoTurnRunning)
+                ),
+                ("i2".to_string(), AckStatus::Accepted, None),
+            ]
+        );
+    }
+
+    /// `end` behind queued prompts is terminal for them too: the demux halts
+    /// (the supervisor's pop returns None, so no queued turn starts) and every
+    /// queued prompt is acked not_delivered after the `end` ack.
+    #[test]
+    fn end_halts_queued_work_and_acks_it_not_delivered() {
+        let mut f = fixture();
+        f.reader.handle(work("prompt", "q1", 1));
+        f.reader.handle(work("prompt", "q2", 2));
+        assert!(!f.reader.handle(work("end", "e1", 3)));
+        assert!(f.demux.is_halted());
+        assert!(
+            f.demux.pop().is_none(),
+            "no queued turn may start after end"
+        );
+        let tail: Vec<_> = acks(&f).into_iter().skip(2).collect();
+        assert_eq!(
+            tail,
+            vec![
+                ("e1".to_string(), AckStatus::Accepted, None),
+                (
+                    "q1".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::NotDelivered)
+                ),
+                (
+                    "q2".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::NotDelivered)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn end_cancels_the_running_turn_and_stops_the_reader() {
+        let mut f = fixture();
+        assert!(!f.reader.handle(work("end", "e1", 1)));
+        assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(f.receiver.try_recv(), Ok(ReaderMessage::End)));
+    }
+
+    #[test]
+    fn stale_hello_copies_aggregate_and_attach_changed_fires_once() {
+        let mut f = fixture();
+        let hello =
+            signed(serde_json::json!({"type": "attach_hello", "epoch_seen": 0, "nonce_c": "n"}));
+        for _ in 0..50 {
+            assert!(f.reader.handle(hello.clone()));
+        }
+        assert_eq!(f.sink.attach_changed.load(Ordering::SeqCst), 1);
+        assert!(acks(&f).is_empty(), "stale hellos get no per-line ack");
+        f.reader.aggregate.flush_if_due(&f.reader.sender);
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Ok(ReaderMessage::AttachRejected { count: 49 })
+        ));
+    }
+
+    #[test]
+    fn unauthenticated_lines_aggregate_at_most_once_per_interval() {
+        let mut f = fixture();
+        f.reader.handle(BoundedLine::Line("garbage".to_string()));
+        f.reader.handle(BoundedLine::Oversize(70_000));
+        f.reader.aggregate.flush_if_due(&f.reader.sender);
+        match f.receiver.try_recv() {
+            Ok(ReaderMessage::InputRejected { count, bytes }) => {
+                assert_eq!(count, 2);
+                assert_eq!(bytes, 70_008);
+            }
+            other => panic!("expected InputRejected, got {other:?}"),
+        }
+        f.reader.handle(BoundedLine::Line("more".to_string()));
+        f.reader.aggregate.flush_if_due(&f.reader.sender);
+        assert!(
+            f.receiver.try_recv().is_err(),
+            "rate-limited within the interval"
+        );
+        f.reader.aggregate.flush(&f.reader.sender);
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Ok(ReaderMessage::InputRejected { count: 1, .. })
+        ));
+        assert!(acks(&f).is_empty());
+    }
+
+    #[test]
+    fn unsupported_phase_types_are_acked_rejected() {
+        let mut f = fixture();
+        f.reader.handle(work("user_shell", "u1", 1));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "u1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::UnsupportedInThisPhase)
+            )]
+        );
+    }
+}

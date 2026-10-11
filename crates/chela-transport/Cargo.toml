@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# chela#651 P1a: HMAC-SHA256 over the workspace sha2 (frame MACs) — no new
+# dependency, no `hmac` crate; see session_spool::input::hmac_sha256.
+sha2 = { workspace = true }
 unicode-width = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

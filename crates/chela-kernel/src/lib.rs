@@ -18,6 +18,7 @@ pub mod callback;
 pub mod compact;
 pub mod config;
 pub mod conversation;
+pub mod interrupt;
 pub mod permissions;
 pub mod prompt;
 pub mod secrets;

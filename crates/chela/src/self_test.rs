@@ -212,6 +212,9 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         mcp_allowlist: Some(Vec::new()),
         recall_server: None,
         hermetic: Some(scratch),
+        input_format: None,
+        session_dir: None,
+        detach: false,
     }) {
         Ok(b) => b,
         Err(code) => {
