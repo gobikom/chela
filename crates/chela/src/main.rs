@@ -5203,6 +5203,8 @@ fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str
     });
     // If the error itself could not be delivered, the caller learns nothing from the exit
     // code we intended — so an undeliverable stream outranks the logical failure.
+    // In a framed session these emits are only queued (chela#678 hold), so this check
+    // cannot see their delivery; session_mode's startup arm re-checks after the flush.
     if emitter.delivery_failed() {
         return ExitCode::Internal;
     }

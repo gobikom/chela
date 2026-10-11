@@ -235,7 +235,11 @@ resume(session_id) -> session                           # reattach from SQLite s
   - **(chela#651 P1a) Framed sessions.** Every line carries an envelope `seq` (u64,
     monotone per process, assigned under the emitter lock so seq order equals write order);
     this is the only change to the default wire format, pinned by a golden test against
-    the pre-P1a lines. With `--input-format stream-json` the first stdin line must be
+    the pre-P1a lines. In a framed session `seq` 0 is always `process_start` (chela#678):
+    events the runtime build emits first (`policy_waived`, `mcp_init_failed`, a startup
+    failure's cause) are held and follow it in order, and a startup failure is
+    `process_start` (requested model, zero counts), its cause, then `process_end`
+    `startup_failed`. With `--input-format stream-json` the first stdin line must be
     `{"type":"auth_init","key":<base64 32 bytes>}` (≤ 256 bytes, within 10 s); every later
     frame `{id, type, epoch, n, …}` carries `mac` = HMAC-SHA256(K, canonical JSON of the
     frame without `mac`). Session events:

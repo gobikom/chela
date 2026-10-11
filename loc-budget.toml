@@ -971,7 +971,8 @@ chela-tools = 7977
 # 3269 -> 3283 (chela#651 P1a L2 I2, PR #664): latch test child stderr on /dev/full,
 # best-effort child diagnostics.
 # 3283 -> 3365 (chela#651 P1a-int): seq gap-free across turn_retry/compact and multi-line framed prompt tests (Warden r21).
-chela-transport = 3365
+# 3365 -> 3493 (chela#678): hold-until-process_start ordering tests (held, unheld, a failed flush write).
+chela-transport = 3493
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

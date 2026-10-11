@@ -363,6 +363,11 @@ struct EmitterInner {
     /// [`StreamEmitter::spool_failed`] latches, so the supervisor stops
     /// consuming input, emits no later `turn_end`, and exits 10.
     spool: Option<session_spool::session::SessionSpool>,
+    /// chela#678: while `Some`, every event except `ProcessStart` is queued here
+    /// WITHOUT a seq. The `ProcessStart` that ends the hold is written first and
+    /// the queue right after it, in order — so seq 0 is `process_start` by
+    /// ORDERING, never by renumbering. `None` outside framed-session startup.
+    held: Option<Vec<Event>>,
 }
 
 /// The `[code] message` of the last fatal `error` event any emitter in this process sent
@@ -452,6 +457,7 @@ impl StreamEmitter {
                 agent_id: agent_id.to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -490,6 +496,7 @@ impl StreamEmitter {
                 agent_id: agent_id.to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -535,6 +542,7 @@ impl StreamEmitter {
                 agent_id: agent_id.to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -601,6 +609,7 @@ impl StreamEmitter {
                 agent_id: agent_id.to_string(),
                 seq: 0,
                 spool: Some(spool),
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -677,6 +686,50 @@ impl StreamEmitter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Fail-closed latch: after the first spool write error NOTHING more is
         // written — no later turn_end or input_ack, even if the disk recovers.
+        if self.spool_failed.load(Ordering::SeqCst) {
+            return Err(io::Error::other(
+                "event spool failed earlier; session is fail-closed",
+            ));
+        }
+        // chela#678: during a hold, queue everything but the ProcessStart that
+        // ends it; that one is written first and the queue after it.
+        if let Some(held) = inner.held.as_mut() {
+            if !matches!(event, Event::ProcessStart { .. }) {
+                held.push(event.clone());
+                return Ok(());
+            }
+        }
+        // Every held event is attempted even after a failed write (a dead
+        // stdout still leaves the log-file sink, and a latched spool refuses
+        // each one at once); the FIRST error is returned, so the caller's
+        // delivery_failed / spool_failed reflect the whole flush.
+        let held = inner.held.take();
+        let mut result = self.write_locked(&mut inner, event);
+        for queued in held.unwrap_or_default() {
+            let written = self.write_locked(&mut inner, &queued);
+            if result.is_ok() {
+                result = written;
+            }
+        }
+        result
+    }
+
+    /// chela#678: hold every event until the next `ProcessStart`, which is then
+    /// written first (taking the next seq — 0 on a fresh emitter) with the held
+    /// events after it in their original order. Framed sessions call this before
+    /// building the runtime, whose non-fatal startup events (`policy_waived`,
+    /// `mcp_init_failed`) would otherwise take seq 0. A hold that is never ended
+    /// writes nothing, so every hold must be ended by a `ProcessStart`.
+    pub fn hold_until_process_start(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held = Some(Vec::new());
+    }
+
+    /// One event under the already-held emitter lock: assign its seq and write it
+    /// to the spool, or to stdout and the log file.
+    fn write_locked(&self, inner: &mut EmitterInner, event: &Event) -> io::Result<()> {
         if self.spool_failed.load(Ordering::SeqCst) {
             return Err(io::Error::other(
                 "event spool failed earlier; session is fail-closed",
@@ -1217,6 +1270,133 @@ mod tests {
                 "turn_retry",
                 "turn_end"
             ]
+        );
+    }
+
+    fn warning(code: &str) -> Event {
+        Event::Error {
+            code: code.to_string(),
+            fatal: false,
+            message: format!("{code} during startup"),
+        }
+    }
+
+    fn started() -> Event {
+        Event::ProcessStart {
+            model: "m".to_string(),
+            cwd: "/".to_string(),
+            version: "0".to_string(),
+            interactive: true,
+            skill_count: 0,
+            mcp_server_count: 0,
+        }
+    }
+
+    /// chela#678 Invariant: with a hold, seq 0 is `process_start` even when
+    /// startup events were emitted first; they follow it in their original order
+    /// (ordering, never renumbering), and events after it are not held.
+    #[test]
+    fn held_startup_events_follow_process_start() {
+        let (emitter, recorder) = emitter();
+        emitter.hold_until_process_start();
+        emitter.emit(&warning("policy_waived")).expect("held");
+        emitter.emit(&warning("mcp_init_failed")).expect("held");
+        assert_eq!(recorder.text(), "", "nothing is written during a hold");
+        emitter.emit(&started()).expect("process_start");
+        emitter
+            .emit(&Event::TurnStart { turn: 1 })
+            .expect("turn start");
+        let lines: Vec<serde_json::Value> = recorder
+            .text()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        let shape: Vec<(u64, String)> = lines
+            .iter()
+            .map(|v| {
+                let kind = v["code"].as_str().or(v["type"].as_str()).expect("type");
+                (v["seq"].as_u64().expect("seq"), kind.to_string())
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, "process_start".to_string()),
+                (1, "policy_waived".to_string()),
+                (2, "mcp_init_failed".to_string()),
+                (3, "turn_start".to_string()),
+            ]
+        );
+        assert_eq!(emitter.last_seq(), 3);
+    }
+
+    /// Without a hold (every non-framed mode) nothing changes: events are
+    /// written as they come, so a pre-start event keeps seq 0.
+    #[test]
+    fn without_a_hold_events_are_written_in_emit_order() {
+        let (emitter, recorder) = emitter();
+        emitter.emit(&warning("policy_waived")).expect("emit");
+        emitter.emit(&started()).expect("emit");
+        let types: Vec<String> = recorder
+            .text()
+            .lines()
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).expect("json");
+                v["type"].as_str().expect("type").to_string()
+            })
+            .collect();
+        assert_eq!(types, ["error", "process_start"]);
+    }
+
+    /// Fails its first write with ENOSPC, then records like a [`Recorder`].
+    struct FailFirst {
+        failed: bool,
+        recorder: Recorder,
+    }
+    impl Write for FailFirst {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.failed {
+                self.failed = true;
+                return Err(std::io::Error::from_raw_os_error(28)); // ENOSPC
+            }
+            self.recorder.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// chela#678 review r1: a failed write while ending a hold neither drops the
+    /// rest of the queue nor hides the failure — every held event is still
+    /// attempted, and the first error is what the caller sees.
+    #[test]
+    fn a_failed_flush_write_keeps_the_queue_and_reports_the_failure() {
+        let recorder = Recorder::default();
+        let sink = FailFirst {
+            failed: false,
+            recorder: recorder.clone(),
+        };
+        let emitter = StreamEmitter::new(Box::new(sink), "test-agent");
+        emitter.hold_until_process_start();
+        emitter.emit(&warning("policy_waived")).expect("held");
+        emitter.emit(&warning("bad_cwd")).expect("held");
+        emitter.emit_lossy(&started());
+        assert!(
+            emitter.delivery_failed(),
+            "the failed process_start write must surface as a delivery failure"
+        );
+        let codes: Vec<String> = recorder
+            .text()
+            .lines()
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).expect("json");
+                v["code"].as_str().expect("code").to_string()
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            ["policy_waived", "bad_cwd"],
+            "the queue is not dropped"
         );
     }
 
@@ -1826,6 +2006,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -1867,6 +2048,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -1904,6 +2086,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -1943,6 +2126,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -2012,6 +2196,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -2106,6 +2291,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
@@ -2143,6 +2329,7 @@ mod tests {
                 agent_id: "test-agent".to_string(),
                 seq: 0,
                 spool: None,
+                held: None,
             })),
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),

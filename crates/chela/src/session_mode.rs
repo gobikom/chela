@@ -495,11 +495,20 @@ fn run_framed_loop(
         }
     };
     let started = Instant::now();
+    // chela#678 Invariant: seq 0 of every framed session (spool or stdout) is
+    // process_start. The runtime build can emit non-fatal events (policy_waived,
+    // mcp_init_failed) and, on failure, the fatal cause; they are held and
+    // written right AFTER process_start — ordering, never renumbering.
+    emitter.hold_until_process_start();
+    let requested_model = options.model.clone().unwrap_or_default();
     // One emitter for every event: kernel turn events, acks, process_end. The
     // bundle stays bound for the whole session (it owns the MCP runtime).
     let mut bundle = match build_runtime_with_emitter(options, Some(emitter.clone())) {
         Ok(bundle) => bundle,
         Err(code) => {
+            // The runtime never came up, so only what was asked for is known.
+            // This ends the hold: the held cause follows at seq 1.
+            emitter.emit_lossy(&process_start(requested_model, 0, 0));
             emitter.emit_lossy(&process_end(
                 0,
                 started,
@@ -509,22 +518,22 @@ fn run_framed_loop(
             if let Some(dir) = &session_dir {
                 write_status_best_effort(dir, SessionStatus::Failed);
             }
-            return code;
+            // The build's fail() only QUEUED its error during the hold, so it
+            // could not see a delivery failure; the writes happened just now.
+            // Delivery and the spool outrank the startup code, as on every
+            // other terminal path.
+            return final_exit_code(&emitter, &session_dir, code, Some(EndReason::StartupFailed));
         }
     };
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
-    bundle.emitter.emit_lossy(&Event::ProcessStart {
-        model: bundle.model_for_pricing.clone(),
-        cwd: std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        interactive: true,
-        skill_count: bundle.skill_summaries.len(),
-        mcp_server_count: bundle.mcp_server_count,
-    });
+    // It also ends the chela#678 hold: events the build emitted follow it.
+    bundle.emitter.emit_lossy(&process_start(
+        bundle.model_for_pricing.clone(),
+        bundle.skill_summaries.len(),
+        bundle.mcp_server_count,
+    ));
     let runtime = &mut bundle.runtime;
     runtime.with_interrupt_token(token.clone());
     // chela#651 P1a-int: the same token, process-wide, so the bash tool and the
@@ -662,6 +671,19 @@ fn run_framed_loop(
         write_status_best_effort(dir, status);
     }
     code
+}
+
+fn process_start(model: String, skill_count: usize, mcp_server_count: usize) -> Event {
+    Event::ProcessStart {
+        model,
+        cwd: std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        interactive: true,
+        skill_count,
+        mcp_server_count,
+    }
 }
 
 fn process_end(tasks: u32, started: Instant, code: ExitCode, reason: Option<EndReason>) -> Event {
