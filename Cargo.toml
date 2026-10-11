@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.39.4"
+version = "1.39.5"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
