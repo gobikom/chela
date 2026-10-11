@@ -1,33 +1,71 @@
-//! chela#651 P1a: the kernel-side, turn-scoped cancellation token.
+//! chela#651: the kernel-side, turn-scoped cancellation token and the
+//! per-operation-class interrupt table (P1a, then P1a-int).
 //!
-//! What P1a delivers: the token is polled at the top of every turn-loop
-//! iteration and between tool calls. An interrupt therefore ends the turn
-//! as `turn_end {stop_reason: interrupted}` at the next poll point; an
-//! in-flight provider call or a running tool runs to completion first (no
-//! pre-emption, no time bound).
-//!
-//! Target, delivered by sub-PR P1a-int (PSak L2 2026-10-10, H11 split,
-//! recorded on #651) — NOT implemented here:
+//! The token is polled at the top of every turn-loop iteration and between
+//! tool calls (P1a). P1a-int adds pre-emption for the operation classes that
+//! can be stopped, and an honest report for the ones that cannot:
 //!
 //! | Operation class | On interrupt | Bound |
 //! |---|---|---|
-//! | Provider HTTP stream | read loop polls the token between chunks, 1 s socket read timeout, drops the stream | ≤ 6 s |
-//! | `agent/` subprocess, Bash, child-spawning tools | process-group SIGTERM → 5 s → SIGKILL, then reaped | ≤ 6 s |
-//! | MCP stdio calls, sync file syscalls | not pre-empted; `interrupt_pending {tool}` is emitted | chela-rpc timeout / none |
+//! | Provider HTTP stream (direct API) | the `block_on` around the request races a 100 ms token tick and drops the request future, which closes the connection; the turn ends `interrupted` | ≤ 6 s (normally < 0.2 s) |
+//! | `agent/` subprocess provider | process-group SIGTERM → 5 s → SIGKILL, then the leader is reaped | ≤ 6 s |
+//! | Bash tool (and its whole process tree) | process-group SIGTERM → 5 s → SIGKILL, then reaped | ≤ 6 s |
+//! | Every other tool: MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control | not pre-empted. `interrupt_pending {tool}` is emitted at once; the turn ends `interrupted` when the call returns (an MCP call is still bounded by chela-rpc's request timeout) | the tool's own bound; none for a blocked syscall |
 //!
-//! The token is deliberately tiny: an `Arc<AtomicBool>` meaning "cancel was
-//! requested for the CURRENT turn". The supervisor owns set/clear (it
-//! re-arms the token before each turn); operation sites only ever POLL it.
+//! An uninterruptible blocked syscall (hung NFS, a D-state process) has no
+//! bound: the turn ends only when the syscall returns. A second terminal
+//! signal ends the process (session mode), but a D-state syscall delays even
+//! that until it returns.
+//!
+//! ## Error-path precedence (one rule, `ConversationRuntime::interrupt_ends_turn`)
+//!
+//! An interrupt observed on a `run_turn` error path ends the turn
+//! `interrupted` ONLY when that path's own outcome is not terminal. It never
+//! drops or truncates history, never leaves a `tool_use` without a
+//! `tool_result`, and never masks a terminal outcome.
+//!
+//! | Arm | Under an interrupt | Boundary test |
+//! |---|---|---|
+//! | Provider error (dropped request) | `Interrupted` | `a_provider_error_during_an_interrupt_ends_the_turn_interrupted` |
+//! | Provider error that is a terminal policy block (agent/ bridge) | stays `Err` (exit code kept) | `precedence_a_terminal_policy_error_from_the_provider_is_not_an_interrupt` |
+//! | In-loop `DenyTerminal` | stays `Err` (never re-read) | `precedence_a_deny_terminal_keeps_its_exit_code_under_an_interrupt` |
+//! | Transient retry backoff | backoff cut short; `Interrupted` at the retry's loop-top poll, no second request | `precedence_an_interrupt_during_a_retry_backoff_ends_the_turn_at_once` |
+//! | Context overflow → compaction completed, exhausted | stays `Err` (exhaustion kept) | `precedence_a_completed_exhausting_compaction_wins_over_an_interrupt` |
+//! | Context overflow → summariser dropped by the interrupt | `Interrupted`, no retry, history untouched | `an_interrupt_during_overflow_compaction_ends_the_turn_without_a_retry` |
+//! | Proactive compaction, summariser dropped (`SummariserFailed`) | no drop-oldest fallback; history untouched; `Interrupted` | `an_interrupted_summariser_never_rewrites_history` |
+//! | Tool returns an error | error `tool_result` (data); the next tool never runs; every `tool_use` answered; `Interrupted` | `precedence_a_failing_tool_under_an_interrupt_ends_the_turn_answered` |
+//! | Between tools / loop top (P1a) | `Interrupted`; unrun `tool_use`s answered | `interrupt_between_tools_ends_turn_and_keeps_every_tool_use_answered` |
+//! | Overflow → second consecutive decline (`compact declined 2 times`) | deliberately DEFERRED: an interrupted compaction is not a decline, so the turn ends `Interrupted` and the next turn re-detects a real mismatch after two more overflows | covered by the overflow rows |
+//! | Skill bash steps | stop before the next step; the running step's bash tree is torn down | bash teardown tests (no dedicated skill test) |
+//! | Iteration backstop, `build_assistant_message`, non-retryable / retries-exhausted | never read the token; the loop-top poll precedes them, and a dropped request returns `Err` before assembly | — (no interrupt branch to test) |
+//! | Session spool latch (session-level) | exit 10 regardless of the turn outcome (`final_exit_code` reads the latch first) | `spool_write_failure_latches_fail_closed`, `ci/test-session-dir.sh` full-disk case |
+//!
+//! The token is an `Arc<AtomicBool>` meaning "cancel was requested for the
+//! CURRENT turn", plus the name of the non-pre-emptible operation running
+//! now (for `interrupt_pending`). The supervisor owns set/clear (it re-arms
+//! the token before each turn); operation sites only ever POLL it. In session
+//! mode the supervisor also installs it as the process-wide
+//! [`session_token`], which is how tools and providers reach it without a new
+//! trait method on every executor and client wrapper. Outside session mode
+//! nothing is installed and no operation site changes behaviour.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// How often an async operation site re-checks the token.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Grace between the process-group SIGTERM and SIGKILL (plan: 5 s).
+pub const TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// A turn-scoped cancellation flag, shared between the supervisor (which sets
-/// it on `interrupt`/`end`/terminal SIGTERM) and the turn loop (which polls it
-/// before each provider request and between tool calls).
+/// it on `interrupt`/`end`/terminal SIGTERM) and the turn loop and operation
+/// sites (which poll it).
 #[derive(Clone, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    /// The non-pre-emptible operation running now, if any.
+    pending_op: Arc<Mutex<Option<String>>>,
 }
 
 impl CancellationToken {
@@ -53,12 +91,91 @@ impl CancellationToken {
     pub fn reset(&self) {
         self.cancelled.store(false, Ordering::SeqCst);
     }
+
+    /// Mark `tool` as running. A tool the interrupt cannot pre-empt is
+    /// recorded so the interrupt can report `interrupt_pending {tool}`; the
+    /// record is cleared when the guard drops (also on unwind).
+    #[must_use]
+    pub fn enter_tool(&self, tool: &str) -> OperationGuard {
+        let pending = (!is_preemptible_tool(tool)).then(|| tool.to_string());
+        *lock(&self.pending_op) = pending;
+        OperationGuard {
+            slot: Arc::clone(&self.pending_op),
+        }
+    }
+
+    /// The non-pre-emptible tool running now, if any.
+    #[must_use]
+    pub fn pending_tool(&self) -> Option<String> {
+        lock(&self.pending_op).clone()
+    }
+
+    /// Resolves once the token is cancelled (polled every [`POLL_INTERVAL`]).
+    pub async fn cancelled_wait(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+}
+
+/// Clears the running-operation record on drop.
+pub struct OperationGuard {
+    slot: Arc<Mutex<Option<String>>>,
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        *lock(&self.slot) = None;
+    }
+}
+
+fn lock(slot: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+    // A poisoned slot only ever holds a tool name; the data is still valid.
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Sleep up to `duration`, waking within [`POLL_INTERVAL`] once `token` is
+/// cancelled — so a retry or auth backoff never outlasts an interrupt.
+pub fn sleep_unless_cancelled(token: Option<&CancellationToken>, duration: Duration) {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline || token.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(POLL_INTERVAL));
+    }
+}
+
+/// The tools an interrupt pre-empts (process-group teardown). Everything
+/// else runs to completion and gets `interrupt_pending`.
+#[must_use]
+pub fn is_preemptible_tool(tool: &str) -> bool {
+    tool == "bash"
+}
+
+static SESSION_TOKEN: OnceLock<CancellationToken> = OnceLock::new();
+
+/// Session mode only: make `token` the process-wide turn token that tools
+/// and providers poll. The first install wins; returns false if a different
+/// token was already installed.
+pub fn install_session_token(token: &CancellationToken) -> bool {
+    let installed = SESSION_TOKEN.get_or_init(|| token.clone());
+    Arc::ptr_eq(&installed.cancelled, &token.cancelled)
+}
+
+/// The process-wide turn token, if session mode installed one.
+#[must_use]
+pub fn session_token() -> Option<&'static CancellationToken> {
+    SESSION_TOKEN.get()
 }
 
 impl std::fmt::Debug for CancellationToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CancellationToken")
             .field("cancelled", &self.is_cancelled())
+            .field("pending_tool", &self.pending_tool())
             .finish()
     }
 }
@@ -84,5 +201,40 @@ mod tests {
         let twin = token.clone();
         twin.cancel();
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn only_a_non_preemptible_tool_is_reported_pending_and_only_while_it_runs() {
+        let token = CancellationToken::new();
+        {
+            let _bash = token.enter_tool("bash");
+            assert_eq!(
+                token.pending_tool(),
+                None,
+                "bash is pre-empted, not pending"
+            );
+        }
+        {
+            let _read = token.enter_tool("read_file");
+            assert_eq!(token.clone().pending_tool().as_deref(), Some("read_file"));
+        }
+        assert_eq!(token.pending_tool(), None, "cleared when the tool returns");
+    }
+
+    #[test]
+    fn cancelled_wait_resolves_after_cancel() {
+        let token = CancellationToken::new();
+        let twin = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            twin.cancel();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let start = std::time::Instant::now();
+        runtime.block_on(token.cancelled_wait());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

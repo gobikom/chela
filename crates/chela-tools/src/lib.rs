@@ -2478,6 +2478,10 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
         }
         match decision {
             chela_policy::PolicyDecision::Allow => {
+                // chela#651 P1a-int: in bridge mode too, a tool the interrupt
+                // cannot pre-empt is reported `interrupt_pending` while it runs.
+                let _op = chela_kernel::interrupt::session_token()
+                    .map(|token| token.enter_tool(&internal_name));
                 match self.executor.execute(&internal_name, input) {
                     Ok(output) => {
                         // chela#346: a successful bridge-mode ping_reply that
@@ -2783,6 +2787,28 @@ fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
     }
 }
 
+/// chela#651 P1a-int: drive a provider request, DROPPING it — which closes its
+/// connection or tears its subprocess down — if the session's interrupt fires
+/// first (checked every `interrupt::POLL_INTERVAL`). Outside session mode no
+/// token is installed and this is exactly `runtime.block_on(future)`.
+fn block_on_interruptible<T>(
+    runtime: &tokio::runtime::Runtime,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, RuntimeError> {
+    let Some(token) = chela_kernel::interrupt::session_token() else {
+        return Ok(runtime.block_on(future));
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            output = future => Ok(output),
+            () = token.cancelled_wait() => Err(RuntimeError::new(
+                "provider request interrupted by the user",
+            )),
+        }
+    })
+}
+
 impl ApiClient for AnthropicRuntimeClient {
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         let auth = chela_providers::resolve_startup_auth(&self.model)
@@ -2809,6 +2835,8 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut bridge = match self.bridge.take() {
                 Some(b) => b,
                 None => {
+                    // The one-shot subprocess tears its own process group
+                    // down when the session's interrupt fires (agent_sdk).
                     return self
                         .runtime
                         .block_on(chela_providers::agent_sdk::stream(
@@ -2846,7 +2874,22 @@ impl ApiClient for AnthropicRuntimeClient {
             }
 
             let s = session.as_mut().unwrap();
-            let result = self.runtime.block_on(s.send_turn(&request, &mut bridge));
+            let result =
+                match block_on_interruptible(&self.runtime, s.send_turn(&request, &mut bridge)) {
+                    Ok(result) => result,
+                    Err(interrupted) => {
+                        // chela#651 P1a-int: group SIGTERM → 5 s → SIGKILL → reap;
+                        // the next turn respawns (session is cleared below).
+                        Err(match self.runtime.block_on(s.terminate()) {
+                            Ok(()) => interrupted,
+                            // A distinct kind: the kernel prints this one in full.
+                            Err(error) => RuntimeError::of_known_kind(
+                                format!("{interrupted}; agent teardown incomplete: {error}"),
+                                "interrupt-teardown-incomplete",
+                            ),
+                        })
+                    }
+                };
 
             self.bridge = Some(bridge);
             if result.is_err() {
@@ -2883,7 +2926,7 @@ impl ApiClient for AnthropicRuntimeClient {
             &self.allowed_tools,
         );
 
-        self.runtime.block_on(async {
+        block_on_interruptible(&self.runtime, async {
             let to_runtime_error = map_provider_error;
 
             let mut stream = self
@@ -2935,6 +2978,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 provider_finished: true,
             })
         })
+        .and_then(|outcome| outcome)
     }
 
     fn reset_conversation(&mut self) -> Result<(), chela_kernel::RuntimeError> {
@@ -3481,10 +3525,9 @@ impl ApiClient for OpenAIRuntimeClient {
             }),
         };
 
-        let (events, provider_finished) = self
-            .runtime
-            .block_on(self.client.stream_chat(&chat_request))
-            .map_err(map_provider_error)?;
+        let (events, provider_finished) =
+            block_on_interruptible(&self.runtime, self.client.stream_chat(&chat_request))?
+                .map_err(map_provider_error)?;
 
         if !provider_finished {
             eprintln!(
@@ -3599,10 +3642,9 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             tools: chela_providers::responses_api::tools_to_responses(&tools),
         };
 
-        let (events, provider_finished) = self
-            .runtime
-            .block_on(self.client.stream(&responses_request))
-            .map_err(map_provider_error)?;
+        let (events, provider_finished) =
+            block_on_interruptible(&self.runtime, self.client.stream(&responses_request))?
+                .map_err(map_provider_error)?;
 
         if !provider_finished {
             eprintln!(

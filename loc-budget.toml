@@ -96,7 +96,12 @@
 # 8285 -> 8500 (epic chela#651 Phase 1, N5): measured 7714 at P1a — the raise
 # is headroom for P1b to P1d, not P1a need. Approved: นุด 2026-10-10, N5
 # option B — issue 651 comment 6096906676, relayed by PSak.
-chela-kernel = 8500
+# 8500 -> 8830 (epic chela#651 Phase 1, N6): P1a-int measured 7870 (interrupt table, token slot,
+# sleep_unless_cancelled, compaction guard); headroom for P1b to P1d.
+# Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
+# relayed by PSak (verified in the merger session). Within the 48100 Phase 1
+# total, per-crate caps may be rebalanced without asking; over it, stop and ask.
+chela-kernel = 8830
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -188,7 +193,12 @@ chela-kernel = 8500
 # raise is headroom for P1b to P1d (fake-tool test fixtures, interrupt
 # child-reaping). Approved: นุด 2026-10-10, N5 option B — issue 651 comment
 # 6096906676, relayed by PSak.
-chela-tools = 10400
+# 10400 -> 10740 (epic chela#651 Phase 1, N6): P1a-int measured 9918 (bash interrupt arm and
+# reap race, block_on_interruptible); headroom for P1b to P1d.
+# Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
+# relayed by PSak (verified in the merger session). Within the 48100 Phase 1
+# total, per-crate caps may be rebalanced without asking; over it, stop and ask.
+chela-tools = 10740
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -229,7 +239,12 @@ chela-tools = 10400
 # vs +30 planned (re-export + construction-site None initializers).
 # Approved: นุด 2026-09-23.
 # 7190 -> 7200 (chela#576): cached_tokens parse + clamp warning.
-chela-providers = 7200
+# 7200 -> 7300 (epic chela#651 Phase 1, N6): P1a-int measured 7228 (shared process_group
+# teardown and registry, session-only agent groups, interruptible auth backoff).
+# Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
+# relayed by PSak (verified in the merger session). Within the 48100 Phase 1
+# total, per-crate caps may be rebalanced without asking; over it, stop and ask.
+chela-providers = 7300
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -322,7 +337,12 @@ chela-policy = 2780
 # Approved: นุด 2026-10-10, N5 option B — issue 651 comment 6096906676,
 # relayed by PSak. Exceeding the cap stops and asks นุด again; no code moves
 # between crates to fit.
-chela-transport = 4400
+# 4400 -> 4780 (epic chela#651 Phase 1, N6): headroom for P1b to P1d (approval, user
+# request and plan-mode events); P1a-int measured 3954.
+# Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
+# relayed by PSak (verified in the merger session). Within the 48100 Phase 1
+# total, per-crate caps may be rebalanced without asking; over it, stop and ask.
+chela-transport = 4780
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -484,7 +504,12 @@ chela-rpc = 1540
 # escalation and completion heads, over the N1 cap; N5 covers the remaining
 # Phase 1 sub-PRs. Approved: นุด 2026-10-10, N5 option B — issue 651 comment
 # 6096906676, relayed by PSak. Same stop-and-ask and no-crate-shuffling rules.
-chela = 6700
+# 6700 -> 7030 (epic chela#651 Phase 1, N6): P1a-int measured 6664 (interrupt_pending sink,
+# second-signal escalation); headroom for P1b to P1d.
+# Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
+# relayed by PSak (verified in the merger session). Within the 48100 Phase 1
+# total, per-crate caps may be rebalanced without asking; over it, stop and ask.
+chela = 7030
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -658,7 +683,7 @@ chela = 6700
 # 2026-10-10, N5 option B — issue 651 comment 6096906676, relayed by PSak.
 # T1 raises the total by exactly C beyond 46500 per its invariant.
 [total]
-max = 46500
+max = 48100
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -796,7 +821,12 @@ chela-store = 414
 # 8531 -> 8552 (chela#651 P1a, PR #664): CancellationToken unit tests + TurnEnd Interrupted rows.
 # 8552 -> 8670 (chela#651 P1a review r1, PR #664): interrupt-between-tools and pending-at-turn-start turn tests.
 # 8670 -> 8744 (chela#651 P1a L2 I1, PR #664): interrupted turn releases its dedup slot test.
-chela-kernel = 8744
+# 8744 -> 8885 (chela#651 P1a-int): provider-error-during-interrupt, non-pre-emptible-tool pending, token op-slot and cancelled_wait tests.
+# 8885 -> 8950 (chela#651 P1a-int review round 1): interrupted-summariser history test.
+# 8950 -> 9023 (chela#651 P1a-int review round 4): overflow-path interrupt test (no retry scheduled).
+# 9023 -> 9260 (chela#651 P1a-int, three-strikes invariant): one boundary test per run_turn error arm.
+# 9260 -> 9257 (chela#651 P1a-int review round 5): tighter exhaustion assertion.
+chela-kernel = 9257
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -835,7 +865,9 @@ chela-policy = 1585
 # 5967 -> 6141 (chela#627, PR #639 review r1): mixed 429/auth counters, early
 # recovery, per-turn reset, retry ordering, switched-model state/budget, override.
 # 6141 -> 6152 (chela#627, PR #639 review r2): blank/empty override values rejected.
-chela-providers = 6152
+# 6152 -> 6230 (chela#651 P1a-int review round 3): process_group teardown and whole-group grace tests.
+# 6230 -> 6237 (chela#651 P1a-int review round 4): positive controls and member-exit settle in the process_group tests.
+chela-providers = 6237
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -938,7 +970,8 @@ chela-tools = 7977
 # check in the latch test, write-order seq assertion.
 # 3269 -> 3283 (chela#651 P1a L2 I2, PR #664): latch test child stderr on /dev/full,
 # best-effort child diagnostics.
-chela-transport = 3283
+# 3283 -> 3365 (chela#651 P1a-int): seq gap-free across turn_retry/compact and multi-line framed prompt tests (Warden r21).
+chela-transport = 3365
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -1008,4 +1041,5 @@ chela-transport = 3283
 # 3051 -> 3112 (chela#651 P1a review r4, PR #664): begin_turn / finish_turn loop-wiring tests.
 # 3112 -> 3122 (chela#651 P1a review r6, PR #664): attach fail-closed reason mapping test.
 # 3122 -> 3153 (chela#651 P1a L2 round B, PR #664): failed turn emits error then turn_end test.
-chela = 3153
+# 3153 -> 3250 (chela#651 P1a-int): interrupt_pending emission and second-signal escalation tests.
+chela = 3250

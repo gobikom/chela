@@ -12,6 +12,8 @@ use std::io;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use chela_providers::process_group::TrackedGroup;
+
 use chela_context::redactor::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -253,6 +255,9 @@ struct CappedRun {
     status: Option<ExitStatus>,
     incomplete: Option<Incomplete>,
     timed_out: bool,
+    /// chela#651 P1a-int: the session's interrupt stopped the run (process-group
+    /// SIGTERM → grace → SIGKILL), not the deadline.
+    user_interrupted: bool,
     /// The child could not be reaped, so its exit status is genuinely unknown. Distinct
     /// from `status: None` on a killed run, and distinct from a clean exit 0 — a caller
     /// reading `return_code_interpretation` must not see those as the same thing.
@@ -307,8 +312,24 @@ async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<Ca
     // because `execute_bash` builds a single-shot current-thread runtime that is dropped
     // the moment `block_on` returns, there is no reaper left afterwards. A tool call could
     // return having orphaned a running child.
+    // chela#651 P1a-int: registered so a forced exit can SIGKILL it too.
+    let group = child.id().map(TrackedGroup::new);
     let outcome = capture_streams(&mut child, deadline).await;
-    let reap = reap_within(&mut child, deadline).await;
+    let mut user_interrupted = matches!(&outcome, Ok(capture) if capture.user_interrupted);
+    // The reap is interruptible as well: a child that closed both pipes ends
+    // the capture loop, and must not be able to outwait the interrupt here.
+    let reap = if user_interrupted {
+        None
+    } else {
+        reap_unless_interrupted(&mut child, deadline).await
+    };
+    let reap = match reap {
+        Some(reap) => reap,
+        None => {
+            user_interrupted = true;
+            interrupt_teardown(&mut child, group.as_ref()).await
+        }
+    };
     let reaped = reap.status;
 
     let mut capture = match outcome {
@@ -372,9 +393,45 @@ async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<Ca
             .flatten(),
         incomplete: capture.incomplete,
         timed_out: capture.timed_out,
+        user_interrupted,
         reap_failed,
         notes,
     })
+}
+
+/// Resolves when the session interrupt fires; never outside session mode.
+async fn session_interrupt() {
+    match chela_kernel::interrupt::session_token() {
+        Some(token) => token.cancelled_wait().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// [`reap_within`], unless the session interrupt fires first (`None`).
+async fn reap_unless_interrupted(
+    child: &mut tokio::process::Child,
+    deadline: tokio::time::Instant,
+) -> Option<Reap> {
+    tokio::select! {
+        reap = reap_within(child, deadline) => Some(reap),
+        () = session_interrupt() => None,
+    }
+}
+
+/// chela#651 P1a-int: the interrupt teardown — the shared process-group
+/// SIGTERM → grace → SIGKILL → reap (`chela_providers::process_group`).
+async fn interrupt_teardown(
+    child: &mut tokio::process::Child,
+    group: Option<&TrackedGroup>,
+) -> Reap {
+    match group {
+        Some(group) => Reap {
+            status: chela_providers::process_group::terminate(child, group).await,
+            killed_at_deadline: false,
+        },
+        // No pid: the child had already been reaped.
+        None => reap_within(child, tokio::time::Instant::now()).await,
+    }
 }
 
 /// What the bounded reap did.
@@ -443,6 +500,7 @@ struct CaptureOutcome {
     stderr: Vec<u8>,
     incomplete: Option<Incomplete>,
     timed_out: bool,
+    user_interrupted: bool,
 }
 
 /// Reads until both pipes are at EOF, the byte cap is hit, or `deadline` passes.
@@ -470,6 +528,11 @@ async fn capture_streams(
 
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
+    // chela#651 P1a-int: pinned outside the loop so steady output cannot keep
+    // restarting it; pending forever outside session mode.
+    let interrupt = session_interrupt();
+    tokio::pin!(interrupt);
+    let mut user_interrupted = false;
 
     while stdout_open || stderr_open {
         let read_error = tokio::select! {
@@ -487,6 +550,10 @@ async fn capture_streams(
                 timed_out = true;
                 None
             }
+            () = &mut interrupt => {
+                user_interrupted = true;
+                None
+            }
         };
 
         // A read error means the capture is incomplete, so the child must not be left to
@@ -500,7 +567,11 @@ async fn capture_streams(
                 stderr,
                 incomplete: Some(Incomplete::ReadError(error.to_string())),
                 timed_out: false,
+                user_interrupted: false,
             });
+        }
+        if user_interrupted {
+            break; // run_capped tears the group down with a SIGTERM grace
         }
         if timed_out || stdout.len() + stderr.len() > MAX_CAPTURED_OUTPUT_BYTES {
             if !timed_out {
@@ -518,6 +589,7 @@ async fn capture_streams(
         stderr,
         incomplete,
         timed_out,
+        user_interrupted,
     })
 }
 
@@ -614,7 +686,7 @@ async fn execute_bash_async(
         }
     }
 
-    if run.timed_out {
+    if run.timed_out || run.user_interrupted {
         // Partial output is RETURNED, not dropped. Upstream's shape discarded it, which was
         // harmless there because `output()` had nothing buffered to lose — this capture loop
         // does. Throwing it away would be the same silent-truncation defect the byte cap
@@ -624,10 +696,17 @@ async fn execute_bash_async(
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
         }
-        stderr.push_str(&format!(
-            "Command exceeded timeout of {timeout_ms} ms; the command was killed and any \
-             output above is partial"
-        ));
+        stderr.push_str(&if run.user_interrupted {
+            String::from(
+                "Interrupted by the user; the command's process group was terminated and any \
+                 output above is partial",
+            )
+        } else {
+            format!(
+                "Command exceeded timeout of {timeout_ms} ms; the command was killed and any \
+                 output above is partial"
+            )
+        });
         for note in &run.notes {
             stderr.push('\n');
             stderr.push_str(note);
@@ -647,7 +726,11 @@ async fn execute_bash_async(
             backgrounded_by_user: None,
             assistant_auto_backgrounded: None,
             dangerously_disable_sandbox: input.dangerously_disable_sandbox,
-            return_code_interpretation: Some(String::from("timeout")),
+            return_code_interpretation: Some(String::from(if run.user_interrupted {
+                "interrupted"
+            } else {
+                "timeout"
+            })),
             structured_content: None,
             persisted_output_path: None,
             persisted_output_size: None,

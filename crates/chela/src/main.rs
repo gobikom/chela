@@ -82,7 +82,9 @@ OPTIONS:
                           per line, unchanged. Requires --interactive.
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
-                          HMAC-SHA256 `mac` under K.
+                          HMAC-SHA256 `mac` under K. An `interrupt` frame stops
+                          bash and the provider stream (≤6 s); any other running tool
+                          finishes first (`interrupt_pending`). A 2nd SIGTERM exits now.
         --session-dir <dir>   Authoritative spool session (requires --input-format
                           stream-json): events append to <dir>/events.ndjson, frames
                           are read from <dir>/input.ndjson; a spool write error fails

@@ -248,10 +248,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     answers an accepted hello; `process_end.reason` (only when not a user `end`) is one of
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
     `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
-    is then the authoritative sink and stdout is unused. **Interrupt in P1a** ends the turn
-    `interrupted` at the next poll point (before the next provider request, or between tool
-    calls); a running provider call or tool is not pre-empted. Per-class pre-emption with
-    the ≤ 6 s bound and `interrupt_pending` is sub-PR P1a-int. Tier 3 (chela-tui) remains
+    is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
+    the turn `interrupted` and the session stays alive. Per operation class
+    (`chela-kernel/src/interrupt.rs` is the source of truth): the direct-API provider stream
+    is dropped at once (its request future is raced against a 100 ms token check, which
+    closes the connection; ≤ 6 s); the `agent/` subprocess provider and the bash tool are
+    torn down as a process group — SIGTERM, 5 s, SIGKILL, reaped (≤ 6 s); every other tool
+    (MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control) is NOT pre-empted —
+    `interrupt_pending {tool}` is emitted at once and the turn ends when the call returns
+    (MCP stays bounded by chela-rpc's request timeout; a blocked syscall has no bound). A
+    second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
     `done_failure`, `assistant_stopped`, `context_exhausted`, `error`, `panic`, or
@@ -331,9 +337,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     that may have accomplished nothing. Both distinctions are on the wire —
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
-- **Cancel/interrupt:** `interrupt` aborts the in-flight provider call + running tools
-  (SIGTERM to tool subprocesses, 5s grace, SIGKILL), emits `turn_end
-  {stop_reason: interrupted}`, session stays alive.
+- **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call and the bash
+  tool (process-group SIGTERM, 5 s grace, SIGKILL, reaped), reports a tool it cannot
+  pre-empt with `interrupt_pending {tool}` and waits for it, then emits `turn_end
+  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651).
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

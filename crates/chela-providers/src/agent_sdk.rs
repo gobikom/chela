@@ -16,6 +16,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::process_group::TrackedGroup;
+
 /// Strip C0/C1 and Unicode bidi/invisible control characters before writing
 /// subprocess-derived strings to the operator's terminal. Prevents OSC-52
 /// clipboard writes, ANSI display spoofing, and Trojan-Source bidi tricks.
@@ -257,349 +259,388 @@ pub async fn stream(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // chela#651 P1a-int: in session mode only, its own process group, so an
+    // interrupt can tear the whole tree down (plain mode keeps sharing chela's
+    // foreground group, so a terminal Ctrl-C still reaches it).
+    let session = chela_kernel::interrupt::session_token();
+    if session.is_some() {
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
+    let group = session.and_then(|_| child.id()).map(TrackedGroup::new);
+    let drive = async {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RuntimeError::new("agent_sdk: no stdin handle"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::new("agent_sdk: no stdout handle"))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| RuntimeError::new("agent_sdk: no stdin handle"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| RuntimeError::new("agent_sdk: no stdout handle"))?;
-
-    // Drain stderr in a background task so the subprocess never blocks on a full pipe.
-    // The flag is shared so the main loop can detect auth failures from stderr when
-    // the subprocess exits non-zero without emitting a structured error event (chela#151).
-    let stderr_had_auth = Arc::new(AtomicBool::new(false));
-    let mut stderr_task = if let Some(stderr) = child.stderr.take() {
-        let flag = Arc::clone(&stderr_had_auth);
-        Some(tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            loop {
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if is_auth_signal(&line) {
-                            flag.store(true, Ordering::Release);
+        // Drain stderr in a background task so the subprocess never blocks on a full pipe.
+        // The flag is shared so the main loop can detect auth failures from stderr when
+        // the subprocess exits non-zero without emitting a structured error event (chela#151).
+        let stderr_had_auth = Arc::new(AtomicBool::new(false));
+        let mut stderr_task = if let Some(stderr) = child.stderr.take() {
+            let flag = Arc::clone(&stderr_had_auth);
+            Some(tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if is_auth_signal(&line) {
+                                flag.store(true, Ordering::Release);
+                            }
+                            eprint!("[claude] {}", sanitize_diag(&line));
+                            line.clear();
                         }
-                        eprint!("[claude] {}", sanitize_diag(&line));
-                        line.clear();
-                    }
-                    Err(e) => {
-                        eprintln!("[agent_sdk] stderr drain error: {e}");
-                        break;
+                        Err(e) => {
+                            eprintln!("[agent_sdk] stderr drain error: {e}");
+                            break;
+                        }
                     }
                 }
-            }
-        }))
-    } else {
-        None
-    };
-
-    let mut reader = BufReader::new(stdout);
-    let mut line_buf = String::new();
-
-    // Phase 1: send initialize control request.
-    let init_req = json!({
-        "type": "control_request",
-        "request_id": "req_init",
-        "request": { "subtype": "initialize", "hooks": null }
-    });
-    stdin
-        .write_all(init_req.to_string().as_bytes())
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize: {e}")))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize newline: {e}")))?;
-
-    // Phase 2: wait for control_response (30 s timeout).
-    loop {
-        line_buf.clear();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            reader.read_line(&mut line_buf),
-        )
-        .await
-        .map_err(|_| RuntimeError::new("agent_sdk: timed out waiting for initialize response"))?
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
-
-        if n == 0 {
-            // Subprocess died before answering initialize — the most likely real
-            // trigger for an auth failure (bad/expired/revoked token). Wait for
-            // the child to exit (closes stderr pipe), then join the drain task
-            // so the auth flag reflects all lines. Same pattern as Phase 4 EOF.
-            let _ = child.wait().await;
-            if let Some(task) = stderr_task.take() {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
-            }
-            let msg = "agent_sdk: claude exited before initialize response";
-            return Err(if stderr_had_auth.load(Ordering::Acquire) {
-                RuntimeError::auth(msg.to_string())
-            } else {
-                RuntimeError::new(msg)
-            });
-        }
-        let trimmed = line_buf.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            eprintln!(
-                "[agent_sdk] skipping non-JSON line during initialize: {}",
-                sanitize_diag(trimmed)
-            );
-            continue;
+            }))
+        } else {
+            None
         };
-        if v.get("type").and_then(Value::as_str) == Some("control_response") {
-            let success = v.get("success").and_then(Value::as_bool).unwrap_or(true);
-            if !success {
-                let err_msg = v
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("initialization failed");
-                let full_msg = format!("agent_sdk: claude initialize failed: {err_msg}");
-                return Err(if is_auth_signal(err_msg) {
-                    RuntimeError::auth(full_msg)
-                } else {
-                    RuntimeError::new(full_msg)
-                });
-            }
-            break;
-        }
-    }
 
-    // Phase 3: send the user message, then close stdin.
-    let user_msg = json!({
-        "type": "user",
-        "session_id": "",
-        "message": { "role": "user", "content": user_text },
-        "parent_tool_use_id": null,
-    });
-    stdin
-        .write_all(user_msg.to_string().as_bytes())
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write user message: {e}")))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
-    drop(stdin);
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = String::new();
 
-    // Phase 4: stream stdout events until `result` or EOF (300 s timeout per line).
-    let mut events: Vec<AssistantEvent> = Vec::new();
-    let mut latest_turn_usage: Option<TokenUsage> = None;
-    let mut saw_result = false;
-    loop {
-        line_buf.clear();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(300),
-            reader.read_line(&mut line_buf),
-        )
-        .await
-        .map_err(|_| RuntimeError::new("agent_sdk: stream timeout (300s)"))?
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: read stdout: {e}")))?;
+        // Phase 1: send initialize control request.
+        let init_req = json!({
+            "type": "control_request",
+            "request_id": "req_init",
+            "request": { "subtype": "initialize", "hooks": null }
+        });
+        stdin
+            .write_all(init_req.to_string().as_bytes())
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize: {e}")))?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize newline: {e}")))?;
 
-        if n == 0 {
-            // EOF: check the subprocess exit status. A non-zero exit (auth failure,
-            // crash, bad flag) must surface as an error, not a silent empty response.
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| RuntimeError::new(format!("agent_sdk: wait after EOF: {e}")))?;
-            // Join the stderr drain so the auth flag reflects all lines. The pipe
-            // is closed (process exited), so the drain loop terminates promptly.
-            // Mirrors HeartbeatGuard's join-before-read pattern (chela-transport).
-            if let Some(task) = stderr_task.take() {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
-            }
-            if !status.success() {
-                let msg = format!(
-                    "agent_sdk: claude subprocess exited with {} before emitting result event",
-                    status
-                );
+        // Phase 2: wait for control_response (30 s timeout).
+        loop {
+            line_buf.clear();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                reader.read_line(&mut line_buf),
+            )
+            .await
+            .map_err(|_| RuntimeError::new("agent_sdk: timed out waiting for initialize response"))?
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
+
+            if n == 0 {
+                // Subprocess died before answering initialize — the most likely real
+                // trigger for an auth failure (bad/expired/revoked token). Wait for
+                // the child to exit (closes stderr pipe), then join the drain task
+                // so the auth flag reflects all lines. Same pattern as Phase 4 EOF.
+                let _ = child.wait().await;
+                if let Some(task) = stderr_task.take() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
+                }
+                let msg = "agent_sdk: claude exited before initialize response";
                 return Err(if stderr_had_auth.load(Ordering::Acquire) {
-                    RuntimeError::auth(msg)
+                    RuntimeError::auth(msg.to_string())
                 } else {
                     RuntimeError::new(msg)
                 });
             }
-            break;
-        }
-        let trimmed = line_buf.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            eprintln!(
-                "[agent_sdk] skipping non-JSON line from claude: {}",
-                sanitize_diag(trimmed)
-            );
-            continue;
-        };
-
-        match v.get("type").and_then(Value::as_str).unwrap_or("") {
-            "assistant" => {
-                // Occupancy is read HERE, from the per-turn usage, and NOT from the
-                // `result` event below. See `latest_turn_usage` for the measurement
-                // that settled it.
-                // Assign only when something parsed AND the reading has an input side. A
-                // bare `= Some(usage_from_json(..))` lets a later event erase a good
-                // earlier reading — the same "a later zero overwrites a non-zero" bug
-                // `merge_usage` exists to prevent one crate over, and an all-zero
-                // occupancy is a MEASUREMENT of an empty context: it silences the
-                // compaction trigger for the rest of the run just as effectively as a
-                // fabricated one would. Refusing it keeps the last real reading.
-                if let Some(parsed) = v.pointer("/message/usage").and_then(usage_from_json) {
-                    if occupancy_of(parsed) > 0 {
-                        latest_turn_usage = Some(parsed);
-                    } else if latest_turn_usage.is_some() {
-                        eprintln!(
-                            "[agent_sdk] warning: an assistant event reported zero input-side \
-                             usage — keeping the previous occupancy reading"
-                        );
-                    } else {
-                        // No previous reading to keep, so this is the best available —
-                        // but an all-zero input side reads as an empty context and will
-                        // silence the compaction trigger until a real reading arrives.
-                        eprintln!(
-                            "[agent_sdk] warning: the first assistant event reported zero \
-                             input-side usage — occupancy will read 0% until a later turn \
-                             reports one"
-                        );
-                        latest_turn_usage = Some(parsed);
-                    }
-                }
-                let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
-                    eprintln!(
-                        "[agent_sdk] warning: assistant event has no readable \
-                         content array — skipping"
-                    );
-                    continue;
-                };
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    events.push(AssistantEvent::TextDelta(text.to_string()));
-                                }
-                            }
-                        }
-                        Some("tool_use") => {
-                            if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                let input = block
-                                    .get("input")
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_default();
-                                events.push(AssistantEvent::SubprocessToolCall {
-                                    name: name.to_string(),
-                                    input,
-                                });
-                            } else {
-                                eprintln!(
-                                    "[agent_sdk] warning: tool_use block missing/non-string \
-                                     name — dropping"
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            let trimmed = line_buf.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            "result" => {
-                let result_cumulative = v.pointer("/usage").and_then(usage_from_json);
-                let last_turn = latest_turn_usage.take();
-
-                if let Some(turn) = last_turn {
-                    events.push(AssistantEvent::Usage(turn));
-                    if let Some(cum) = result_cumulative {
-                        let tail = TokenUsage {
-                            input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
-                            output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
-                            cache_creation_input_tokens: cum
-                                .cache_creation_input_tokens
-                                .saturating_sub(turn.cache_creation_input_tokens),
-                            cache_read_input_tokens: cum
-                                .cache_read_input_tokens
-                                .saturating_sub(turn.cache_read_input_tokens),
-                        };
-                        if tail.total_tokens() > 0 {
-                            events.push(AssistantEvent::CostTail(tail));
-                        }
-                    }
-                } else if let Some(cum) = result_cumulative {
-                    eprintln!(
-                        "[agent_sdk] warning: no assistant event carried usage — falling \
-                         back to the run's CUMULATIVE total as occupancy, which over-reads"
-                    );
-                    events.push(AssistantEvent::Usage(cum));
-                } else {
-                    eprintln!(
-                        "[agent_sdk] warning: result event carried no readable usage — \
-                         context occupancy not updated for this turn"
-                    );
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                eprintln!(
+                    "[agent_sdk] skipping non-JSON line during initialize: {}",
+                    sanitize_diag(trimmed)
+                );
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) == Some("control_response") {
+                let success = v.get("success").and_then(Value::as_bool).unwrap_or(true);
+                if !success {
+                    let err_msg = v
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("initialization failed");
+                    let full_msg = format!("agent_sdk: claude initialize failed: {err_msg}");
+                    return Err(if is_auth_signal(err_msg) {
+                        RuntimeError::auth(full_msg)
+                    } else {
+                        RuntimeError::new(full_msg)
+                    });
                 }
-                events.push(AssistantEvent::MessageStop);
-                saw_result = true;
                 break;
             }
-            "error" => {
-                let error_obj = v.get("error");
-                let error_type = error_obj
-                    .and_then(|e| e.get("type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let msg = error_obj
-                    .map(|e| {
-                        e.get("message")
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                            .unwrap_or_else(|| e.to_string())
-                    })
-                    .unwrap_or_else(|| "unknown error from claude subprocess".to_string());
-                let full_msg = format!("agent_sdk: {msg}");
-                return Err(if is_auth_signal(error_type) || is_auth_signal(&msg) {
-                    RuntimeError::auth(full_msg)
-                } else {
-                    RuntimeError::new(full_msg)
-                });
-            }
-            _ => {}
         }
-    }
 
-    // A stream that ended without a `result` event still measured something, if any
-    // assistant turn arrived. Reporting it keeps the occupancy signal alive on a
-    // truncated run, where it matters most.
-    if let Some(usage) = latest_turn_usage.take() {
-        events.push(AssistantEvent::Usage(usage));
-    }
+        // Phase 3: send the user message, then close stdin.
+        let user_msg = json!({
+            "type": "user",
+            "session_id": "",
+            "message": { "role": "user", "content": user_text },
+            "parent_tool_use_id": null,
+        });
+        stdin
+            .write_all(user_msg.to_string().as_bytes())
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: write user message: {e}")))?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
+        drop(stdin);
 
-    // If the stream ended without a result event (zero-exit clean EOF), synthesise
-    // MessageStop so the kernel sees a well-formed turn. Log the fallback so
-    // operators can distinguish a truncated response from a normal one.
-    if !events
-        .iter()
-        .any(|e| matches!(e, AssistantEvent::MessageStop))
-    {
-        eprintln!(
-            "[agent_sdk] warning: claude exited without result event — \
+        // Phase 4: stream stdout events until `result` or EOF (300 s timeout per line).
+        let mut events: Vec<AssistantEvent> = Vec::new();
+        let mut latest_turn_usage: Option<TokenUsage> = None;
+        let mut saw_result = false;
+        loop {
+            line_buf.clear();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                reader.read_line(&mut line_buf),
+            )
+            .await
+            .map_err(|_| RuntimeError::new("agent_sdk: stream timeout (300s)"))?
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: read stdout: {e}")))?;
+
+            if n == 0 {
+                // EOF: check the subprocess exit status. A non-zero exit (auth failure,
+                // crash, bad flag) must surface as an error, not a silent empty response.
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| RuntimeError::new(format!("agent_sdk: wait after EOF: {e}")))?;
+                // Join the stderr drain so the auth flag reflects all lines. The pipe
+                // is closed (process exited), so the drain loop terminates promptly.
+                // Mirrors HeartbeatGuard's join-before-read pattern (chela-transport).
+                if let Some(task) = stderr_task.take() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
+                }
+                if !status.success() {
+                    let msg = format!(
+                        "agent_sdk: claude subprocess exited with {} before emitting result event",
+                        status
+                    );
+                    return Err(if stderr_had_auth.load(Ordering::Acquire) {
+                        RuntimeError::auth(msg)
+                    } else {
+                        RuntimeError::new(msg)
+                    });
+                }
+                break;
+            }
+            let trimmed = line_buf.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                eprintln!(
+                    "[agent_sdk] skipping non-JSON line from claude: {}",
+                    sanitize_diag(trimmed)
+                );
+                continue;
+            };
+
+            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                "assistant" => {
+                    // Occupancy is read HERE, from the per-turn usage, and NOT from the
+                    // `result` event below. See `latest_turn_usage` for the measurement
+                    // that settled it.
+                    // Assign only when something parsed AND the reading has an input side. A
+                    // bare `= Some(usage_from_json(..))` lets a later event erase a good
+                    // earlier reading — the same "a later zero overwrites a non-zero" bug
+                    // `merge_usage` exists to prevent one crate over, and an all-zero
+                    // occupancy is a MEASUREMENT of an empty context: it silences the
+                    // compaction trigger for the rest of the run just as effectively as a
+                    // fabricated one would. Refusing it keeps the last real reading.
+                    if let Some(parsed) = v.pointer("/message/usage").and_then(usage_from_json) {
+                        if occupancy_of(parsed) > 0 {
+                            latest_turn_usage = Some(parsed);
+                        } else if latest_turn_usage.is_some() {
+                            eprintln!(
+                                "[agent_sdk] warning: an assistant event reported zero input-side \
+                             usage — keeping the previous occupancy reading"
+                            );
+                        } else {
+                            // No previous reading to keep, so this is the best available —
+                            // but an all-zero input side reads as an empty context and will
+                            // silence the compaction trigger until a real reading arrives.
+                            eprintln!(
+                                "[agent_sdk] warning: the first assistant event reported zero \
+                             input-side usage — occupancy will read 0% until a later turn \
+                             reports one"
+                            );
+                            latest_turn_usage = Some(parsed);
+                        }
+                    }
+                    let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array)
+                    else {
+                        eprintln!(
+                            "[agent_sdk] warning: assistant event has no readable \
+                         content array — skipping"
+                        );
+                        continue;
+                    };
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                    if !text.is_empty() {
+                                        events.push(AssistantEvent::TextDelta(text.to_string()));
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                    let input = block
+                                        .get("input")
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_default();
+                                    events.push(AssistantEvent::SubprocessToolCall {
+                                        name: name.to_string(),
+                                        input,
+                                    });
+                                } else {
+                                    eprintln!(
+                                        "[agent_sdk] warning: tool_use block missing/non-string \
+                                     name — dropping"
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "result" => {
+                    let result_cumulative = v.pointer("/usage").and_then(usage_from_json);
+                    let last_turn = latest_turn_usage.take();
+
+                    if let Some(turn) = last_turn {
+                        events.push(AssistantEvent::Usage(turn));
+                        if let Some(cum) = result_cumulative {
+                            let tail = TokenUsage {
+                                input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
+                                output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
+                                cache_creation_input_tokens: cum
+                                    .cache_creation_input_tokens
+                                    .saturating_sub(turn.cache_creation_input_tokens),
+                                cache_read_input_tokens: cum
+                                    .cache_read_input_tokens
+                                    .saturating_sub(turn.cache_read_input_tokens),
+                            };
+                            if tail.total_tokens() > 0 {
+                                events.push(AssistantEvent::CostTail(tail));
+                            }
+                        }
+                    } else if let Some(cum) = result_cumulative {
+                        eprintln!(
+                            "[agent_sdk] warning: no assistant event carried usage — falling \
+                         back to the run's CUMULATIVE total as occupancy, which over-reads"
+                        );
+                        events.push(AssistantEvent::Usage(cum));
+                    } else {
+                        eprintln!(
+                            "[agent_sdk] warning: result event carried no readable usage — \
+                         context occupancy not updated for this turn"
+                        );
+                    }
+                    events.push(AssistantEvent::MessageStop);
+                    saw_result = true;
+                    break;
+                }
+                "error" => {
+                    let error_obj = v.get("error");
+                    let error_type = error_obj
+                        .and_then(|e| e.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let msg = error_obj
+                        .map(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| e.to_string())
+                        })
+                        .unwrap_or_else(|| "unknown error from claude subprocess".to_string());
+                    let full_msg = format!("agent_sdk: {msg}");
+                    return Err(if is_auth_signal(error_type) || is_auth_signal(&msg) {
+                        RuntimeError::auth(full_msg)
+                    } else {
+                        RuntimeError::new(full_msg)
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // A stream that ended without a `result` event still measured something, if any
+        // assistant turn arrived. Reporting it keeps the occupancy signal alive on a
+        // truncated run, where it matters most.
+        if let Some(usage) = latest_turn_usage.take() {
+            events.push(AssistantEvent::Usage(usage));
+        }
+
+        // If the stream ended without a result event (zero-exit clean EOF), synthesise
+        // MessageStop so the kernel sees a well-formed turn. Log the fallback so
+        // operators can distinguish a truncated response from a normal one.
+        if !events
+            .iter()
+            .any(|e| matches!(e, AssistantEvent::MessageStop))
+        {
+            eprintln!(
+                "[agent_sdk] warning: claude exited without result event — \
              synthesizing MessageStop (events collected: {})",
-            events.len()
-        );
-        events.push(AssistantEvent::MessageStop);
-    }
+                events.len()
+            );
+            events.push(AssistantEvent::MessageStop);
+        }
 
-    Ok(chela_kernel::StreamOutcome {
-        events,
-        provider_finished: saw_result,
+        Ok(chela_kernel::StreamOutcome {
+            events,
+            provider_finished: saw_result,
+        })
+    };
+    let (Some(token), Some(group)) = (session, group.as_ref()) else {
+        return drive.await;
+    };
+    let finished = {
+        tokio::pin!(drive);
+        tokio::select! {
+            biased;
+            outcome = &mut drive => Some(outcome),
+            () = token.cancelled_wait() => None,
+        }
+    };
+    match finished {
+        Some(outcome) => outcome,
+        None => interrupted(crate::process_group::terminate(&mut child, group).await),
+    }
+}
+
+/// chela#651 P1a-int: the turn's result after an interrupt teardown — a
+/// leader that could not be reaped is said, not hidden.
+fn interrupted(
+    teardown: std::io::Result<std::process::ExitStatus>,
+) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+    Err(match teardown {
+        Ok(_) => RuntimeError::new("agent_sdk: interrupted by the user"),
+        Err(error) => RuntimeError::of_known_kind(
+            format!("agent_sdk: interrupted by the user; teardown incomplete: {error}"),
+            "interrupt-teardown-incomplete",
+        ),
     })
 }
 
@@ -611,6 +652,8 @@ pub async fn stream(
 /// `send_turn()` calls write a new user message on the existing stdin.
 pub struct AgentSession {
     child: tokio::process::Child,
+    /// chela#651 P1a-int: the subprocess's own process group (session mode).
+    group: Option<TrackedGroup>,
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -676,10 +719,19 @@ impl AgentSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        // chela#651 P1a-int: session mode only — see the one-shot `stream`.
+        let in_session = chela_kernel::interrupt::session_token().is_some();
+        if in_session {
+            cmd.process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
+        let group = in_session
+            .then(|| child.id())
+            .flatten()
+            .map(TrackedGroup::new);
 
         let stdin = child
             .stdin
@@ -717,6 +769,7 @@ impl AgentSession {
 
         Ok(Self {
             child,
+            group,
             stdin,
             reader: BufReader::new(stdout),
             stderr_task,
@@ -761,6 +814,20 @@ impl AgentSession {
         }
 
         self.send_turn_text(&user_text, bridge).await
+    }
+
+    /// chela#651 P1a-int: tear the subprocess's process group down on interrupt
+    /// (`process_group::terminate`); the session is unusable afterwards.
+    ///
+    /// # Errors
+    /// The leader could not be reaped.
+    pub async fn terminate(&mut self) -> std::io::Result<()> {
+        match &self.group {
+            Some(group) => crate::process_group::terminate(&mut self.child, group)
+                .await
+                .map(|_| ()),
+            None => self.child.kill().await, // not a session: no group was made
+        }
     }
 
     /// Check whether the subprocess is still running.

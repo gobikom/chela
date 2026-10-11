@@ -71,11 +71,20 @@ impl ReaderEventSink for EmitterSink {
 }
 
 /// The kernel token behind the reader's `InterruptSink`.
-struct TokenInterrupt(CancellationToken);
+struct TokenInterrupt {
+    token: CancellationToken,
+    emitter: StreamEmitter,
+}
 
 impl InterruptSink for TokenInterrupt {
+    /// chela#651 P1a-int: cancel, and if the running tool cannot be
+    /// pre-empted, say so at once (`interrupt_pending {tool}`); the turn then
+    /// ends `interrupted` when that tool returns.
     fn interrupt_now(&self) {
-        self.0.cancel();
+        self.token.cancel();
+        if let Some(tool) = self.token.pending_tool() {
+            self.emitter.emit_lossy(&Event::InterruptPending { tool });
+        }
     }
 }
 
@@ -133,6 +142,41 @@ impl<F: Fn()> Drop for TerminalGuard<F> {
     }
 }
 
+/// The signal thread's loop, generic over the wait and the exit so a test can
+/// drive it. The FIRST terminal signal ends the session: the guard publishes
+/// `exited` and cancels the turn, and the supervisor winds down. The thread
+/// keeps collecting (chela#651 P1a-int): a SECOND terminal signal exits the
+/// process at once with `128 + signal`, without waiting for the running turn —
+/// the escape from a turn the first signal could not stop. A sigwait error
+/// ends the loop; the guard's drop then reports a dead signal thread.
+fn collect_signals<F: Fn()>(
+    guard: TerminalGuard<F>,
+    seen: &AtomicBool,
+    mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
+    exit: impl Fn(libc::c_int),
+) {
+    let mut guard = Some(guard);
+    loop {
+        match wait() {
+            Ok(signal) if guard.is_some() => {
+                elog!("chela: received signal {signal}; ending the session");
+                seen.store(true, Ordering::SeqCst);
+                drop(guard.take()); // publish + cancel
+            }
+            Ok(signal) => {
+                elog!("chela: second signal {signal}; exiting without waiting for the turn");
+                exit(128 + signal);
+                return;
+            }
+            Err(libc::EINTR) => {}
+            Err(error) => {
+                elog!("chela: sigwait failed ({error}); failing the session closed");
+                return;
+            }
+        }
+    }
+}
+
 /// The sigwait collector. On a terminal signal it cancels the running turn
 /// (which then ends `interrupted`) and records the signal; if the thread ends
 /// any other way (sigwait error, panic) a drop guard still marks it exited,
@@ -156,23 +200,25 @@ impl SignalThread {
         std::thread::Builder::new()
             .name("chela-signal".to_string())
             .spawn(move || {
-                let _guard = guard;
-                loop {
-                    let mut signal: libc::c_int = 0;
-                    // SAFETY: waits on the blocked set; writes one c_int.
-                    match unsafe { libc::sigwait(&set, &mut signal) } {
-                        0 => {
-                            elog!("chela: received signal {signal}; ending the session");
-                            seen.store(true, Ordering::SeqCst);
-                            return;
+                collect_signals(
+                    guard,
+                    &seen,
+                    || {
+                        let mut signal: libc::c_int = 0;
+                        // SAFETY: waits on the blocked set; writes one c_int.
+                        match unsafe { libc::sigwait(&set, &mut signal) } {
+                            0 => Ok(signal),
+                            error => Err(error),
                         }
-                        libc::EINTR => {}
-                        error => {
-                            elog!("chela: sigwait failed ({error}); failing the session closed");
-                            return;
-                        }
-                    }
-                }
+                    },
+                    |code| {
+                        // chela#651 P1a-int: no bash or agent tree outlives a
+                        // forced exit (they run in their own process groups).
+                        chela_providers::process_group::kill_all();
+                        // SAFETY: immediate process exit; no Rust state is relied on after it.
+                        unsafe { libc::_exit(code) }
+                    },
+                );
             })
             .map_err(|error| format!("spawn signal thread: {error}"))?;
         Ok(Self { exited, collected })
@@ -481,6 +527,13 @@ fn run_framed_loop(
     });
     let runtime = &mut bundle.runtime;
     runtime.with_interrupt_token(token.clone());
+    // chela#651 P1a-int: the same token, process-wide, so the bash tool and the
+    // provider clients can pre-empt their in-flight work (interrupt.rs table).
+    // One session per process, so this cannot already be set; if it ever were,
+    // interrupts would still end the turn at the P1a poll points, unpre-empted.
+    if !chela_kernel::interrupt::install_session_token(&token) {
+        elog!("chela: interrupt pre-emption unavailable (another token is installed)");
+    }
 
     let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
     let demux = Arc::new(Demux::default());
@@ -505,7 +558,10 @@ fn run_framed_loop(
         ReaderContext {
             verifier: verifier.clone(),
             sink: sink.clone(),
-            interrupt: Arc::new(TokenInterrupt(token.clone())),
+            interrupt: Arc::new(TokenInterrupt {
+                token: token.clone(),
+                emitter: emitter.clone(),
+            }),
             demux: demux.clone(),
         },
     );
@@ -958,6 +1014,106 @@ mod tests {
             &None,
             Instant::now()
         ));
+    }
+
+    /// chela#651 P1a-int: an interrupt during a tool it cannot pre-empt emits
+    /// `interrupt_pending {tool}` at once; during a pre-emptible one (bash) or
+    /// between tools it emits nothing — the turn_end reports the outcome.
+    #[test]
+    fn interrupt_reports_pending_only_for_a_tool_it_cannot_preempt() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Capture::default();
+        let token = CancellationToken::new();
+        let interrupt = TokenInterrupt {
+            token: token.clone(),
+            emitter: StreamEmitter::new(Box::new(sink.clone()), "t"),
+        };
+        let events = || -> Vec<serde_json::Value> {
+            String::from_utf8(sink.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("json"))
+                .collect()
+        };
+        {
+            let _bash = token.enter_tool("bash");
+            interrupt.interrupt_now();
+        }
+        interrupt.interrupt_now(); // no tool running
+        assert!(events().is_empty(), "nothing pending: {:?}", events());
+        {
+            let _mcp = token.enter_tool("mcp__docs__search");
+            interrupt.interrupt_now();
+        }
+        let events = events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["type"], "interrupt_pending");
+        assert_eq!(events[0]["tool"], "mcp__docs__search");
+        assert!(token.is_cancelled());
+    }
+
+    /// chela#651 P1a-int: the first terminal signal ends the session (it
+    /// publishes, then cancels); the thread keeps collecting, and a SECOND one
+    /// exits at once with 128 + signal instead of waiting for a turn the first
+    /// could not stop.
+    #[test]
+    fn a_second_terminal_signal_force_exits_without_waiting_for_the_turn() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let token = CancellationToken::new();
+        let guard = TerminalGuard {
+            flag: exited.clone(),
+            cancel: {
+                let token = token.clone();
+                move || token.cancel()
+            },
+        };
+        let seen = AtomicBool::new(false);
+        let mut signals = vec![Ok(libc::SIGTERM), Ok(libc::SIGINT)].into_iter();
+        let forced = std::cell::Cell::new(None);
+        collect_signals(
+            guard,
+            &seen,
+            || {
+                if let Some(next) = signals.next() {
+                    if next == Ok(libc::SIGINT) {
+                        // The first signal was already acted on, before the second arrives.
+                        assert!(exited.load(Ordering::SeqCst) && token.is_cancelled());
+                    }
+                    return next;
+                }
+                panic!("the loop must end on the second signal");
+            },
+            |code| forced.set(Some(code)),
+        );
+        assert!(seen.load(Ordering::SeqCst));
+        assert_eq!(forced.get(), Some(128 + libc::SIGINT));
+
+        // One signal only: the session ends normally and nothing is forced.
+        let (exited, seen) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let guard = TerminalGuard {
+            flag: exited.clone(),
+            cancel: || {},
+        };
+        let mut signals = vec![Ok(libc::SIGTERM), Err(libc::EINVAL)].into_iter();
+        let forced = std::cell::Cell::new(None);
+        collect_signals(
+            guard,
+            &seen,
+            || signals.next().unwrap(),
+            |c| forced.set(Some(c)),
+        );
+        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst));
+        assert_eq!(forced.get(), None);
     }
 
     /// A failed turn closes its lifecycle pair: `error{turn_error}` THEN

@@ -180,6 +180,11 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<session_spool::input::RejectReason>,
     },
+    /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
+    /// pre-empted runs; the turn ends `interrupted` when that tool returns.
+    InterruptPending {
+        tool: String,
+    },
     /// chela#651 P1a: an attach_hello was accepted and a new epoch opened.
     AttachChanged {
         epoch: u64,
@@ -291,6 +296,7 @@ impl Event {
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",
+            Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
             Self::AttachRejected { .. } => "attach_rejected",
@@ -1154,6 +1160,64 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
         assert_eq!(emitter.last_seq(), 4);
+    }
+
+    /// chela#651 (Warden r21): a retried and a compacted turn carry no seq gap —
+    /// `turn_retry` and `compact` take the same counter as every other event.
+    #[test]
+    fn seq_is_gap_free_across_turn_retry_and_compact() {
+        let (emitter, recorder) = emitter();
+        let events = [
+            Event::TurnStart { turn: 1 },
+            Event::TurnRetry {
+                attempt: 1,
+                max: 3,
+                reason: "overloaded".to_string(),
+                backoff_secs: 0.5,
+            },
+            Event::Compact {
+                before_tokens: 900,
+                after_tokens: 300,
+            },
+            Event::TurnRetry {
+                attempt: 2,
+                max: 3,
+                reason: "overloaded".to_string(),
+                backoff_secs: 1.0,
+            },
+            Event::TurnEnd {
+                stop_reason: "done".to_string(),
+                cost_usd: None,
+                context_exhausted: false,
+            },
+        ];
+        for event in &events {
+            emitter.emit(event).expect("emit");
+        }
+        let lines: Vec<serde_json::Value> = recorder
+            .text()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        let seqs: Vec<u64> = lines
+            .iter()
+            .map(|v| v["seq"].as_u64().expect("seq"))
+            .collect();
+        let types: Vec<&str> = lines
+            .iter()
+            .map(|v| v["type"].as_str().expect("type"))
+            .collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            types,
+            [
+                "turn_start",
+                "turn_retry",
+                "compact",
+                "turn_retry",
+                "turn_end"
+            ]
+        );
     }
 
     #[test]

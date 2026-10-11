@@ -18,6 +18,7 @@ pub mod login;
 pub mod login_codex;
 pub mod oauth;
 pub mod openai;
+pub mod process_group;
 pub mod provider;
 pub mod responses_api;
 pub mod secret;

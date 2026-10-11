@@ -657,6 +657,32 @@ mod tests {
         assert_eq!(reason_of(verifier.verify_line(&line)), RejectReason::Replay);
     }
 
+    /// chela#651 (Warden r21, F6): a multi-line prompt travels as ONE framed
+    /// line (JSON-escaped newlines) and its text comes back byte-for-byte.
+    #[test]
+    fn a_multi_line_prompt_is_one_framed_line_and_parses_intact() {
+        let text = "first line\n  indented second\n\nafter a blank line\ttab ✓";
+        let line = sign_frame(
+            &key(),
+            &serde_json::json!({"type": "prompt", "id": "m1", "epoch": 0, "n": 1, "text": text}),
+        );
+        assert!(
+            !line.contains('\n'),
+            "a frame must be a single physical line"
+        );
+        let mut verifier = FrameVerifier::new(key());
+        match verifier.verify_line(&line) {
+            Verified::Frame(frame) => {
+                assert_eq!(frame.kind, FrameKind::Prompt);
+                assert_eq!(
+                    frame.payload.get("text").and_then(|t| t.as_str()),
+                    Some(text)
+                );
+            }
+            other => panic!("expected Frame, got {other:?}"),
+        }
+    }
+
     #[test]
     fn verify_rejects_wrong_mac_without_ack() {
         let mut verifier = FrameVerifier::new(SessionKey::new([9u8; 32]));

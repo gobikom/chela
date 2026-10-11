@@ -61,7 +61,11 @@ pub struct RealSleeper;
 
 impl Sleeper for RealSleeper {
     fn sleep(&self, millis: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(millis));
+        // chela#651 P1a-int: a session interrupt cuts an auth backoff short.
+        chela_kernel::interrupt::sleep_unless_cancelled(
+            chela_kernel::interrupt::session_token(),
+            std::time::Duration::from_millis(millis),
+        );
     }
 }
 

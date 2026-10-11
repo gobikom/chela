@@ -1,0 +1,201 @@
+//! chela#651 P1a-int: process groups a session interrupt tears down — the bash
+//! tool's tree and the `agent/` subprocess. One teardown for both, and a
+//! registry of the live groups so a second terminal signal can SIGKILL them
+//! before the process exits.
+
+use std::io;
+use std::process::ExitStatus;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use chela_kernel::interrupt::TERM_GRACE;
+
+/// Leader reap bound after the group SIGKILL. With the 5 s grace and the
+/// 100 ms interrupt poll the teardown stays ≤ 6 s.
+pub const REAP_GRACE: Duration = Duration::from_millis(500);
+
+static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn live() -> MutexGuard<'static, Vec<i32>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A live process group (`process_group(0)`, so pgid == leader pid),
+/// registered until dropped.
+pub struct TrackedGroup {
+    pgid: i32,
+}
+
+impl TrackedGroup {
+    #[must_use]
+    pub fn new(leader_pid: u32) -> Self {
+        let pgid = leader_pid as i32;
+        live().push(pgid);
+        Self { pgid }
+    }
+}
+
+impl Drop for TrackedGroup {
+    fn drop(&mut self) {
+        live().retain(|pgid| *pgid != self.pgid);
+    }
+}
+
+fn signal(pgid: i32, signal: libc::c_int) -> bool {
+    // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
+    unsafe { libc::kill(-pgid, signal) == 0 }
+}
+
+/// SIGKILL every live tracked group — the second terminal signal's last act
+/// before `_exit`, so no tree outlives a forced exit.
+pub fn kill_all() {
+    for pgid in live().iter() {
+        signal(*pgid, libc::SIGKILL);
+    }
+}
+
+/// The interrupt teardown: group SIGTERM; up to [`TERM_GRACE`] for the WHOLE
+/// group to exit (the leader is reaped as soon as it does); SIGKILL whatever
+/// is left; the leader reaped within [`REAP_GRACE`].
+///
+/// # Errors
+/// The leader could not be reaped, so a process may still exist.
+pub async fn terminate(
+    child: &mut tokio::process::Child,
+    group: &TrackedGroup,
+) -> io::Result<ExitStatus> {
+    signal(group.pgid, libc::SIGTERM);
+    let deadline = Instant::now() + TERM_GRACE;
+    let mut status = None;
+    let mut wait_error = None;
+    let mut gone = false;
+    while Instant::now() < deadline {
+        if status.is_none() {
+            // An error here must not skip the SIGKILL below: keep it, report it.
+            match child.try_wait() {
+                Ok(reaped) => status = reaped,
+                Err(error) => {
+                    wait_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if status.is_some() && !signal(group.pgid, 0) {
+            gone = true; // leader reaped and no member left
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !gone {
+        signal(group.pgid, libc::SIGKILL);
+    }
+    if let Some(error) = wait_error {
+        // Still try to reap the killed leader; report the error only if that fails.
+        return match tokio::time::timeout(REAP_GRACE, child.wait()).await {
+            Ok(Ok(status)) => Ok(status),
+            _ => Err(error),
+        };
+    }
+    if let Some(status) = status {
+        return Ok(status);
+    }
+    match tokio::time::timeout(REAP_GRACE, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => Err(io::Error::other(format!(
+            "process group {} was killed but its leader was not reaped within {} ms",
+            group.pgid,
+            REAP_GRACE.as_millis()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_group(script: &str) -> (tokio::process::Child, TrackedGroup) {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn");
+        let group = TrackedGroup::new(child.id().expect("pid"));
+        (child, group)
+    }
+
+    /// Members of the group that are still RUNNING (zombies excluded: a
+    /// SIGKILLed member whose parent died is reaped by init asynchronously,
+    /// and `kill(-pgid, 0)` still counts it).
+    fn group_alive(group: &TrackedGroup) -> bool {
+        std::fs::read_dir("/proc")
+            .expect("/proc")
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .any(|stat| {
+                // pid (comm) state ppid pgrp …  — comm may contain spaces.
+                let Some(after) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
+                    return false;
+                };
+                let fields: Vec<&str> = after.split_whitespace().collect();
+                fields.len() > 2 && fields[0] != "Z" && fields[2] == group.pgid.to_string()
+            })
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// A group that ignores SIGTERM gets the full grace, then SIGKILL; the
+    /// leader is reaped, no member survives, and the registry forgets it.
+    #[test]
+    fn terminate_kills_a_sigterm_ignoring_group_after_the_grace() {
+        let rt = runtime();
+        let _context = rt.enter(); // tokio's Command spawns inside a runtime
+        let (mut child, group) = spawn_group("trap '' TERM; sleep 30 & while :; do sleep 1; done");
+        let pgid = group.pgid;
+        std::thread::sleep(Duration::from_millis(300)); // let the trap install
+        assert!(group_alive(&group), "positive control: the group runs");
+        let start = Instant::now();
+        let status = rt.block_on(terminate(&mut child, &group)).expect("reaped");
+        let took = start.elapsed();
+        assert!(!status.success());
+        assert!(
+            took >= Duration::from_millis(4_500) && took < Duration::from_secs(6),
+            "{took:?}"
+        );
+        assert!(!group_alive(&group), "a member survived the teardown");
+        assert!(live().contains(&pgid));
+        drop(group);
+        assert!(!live().contains(&pgid), "dropped group still registered");
+    }
+
+    /// The grace covers the WHOLE group: the leader dies on SIGTERM at once,
+    /// but a member that ignores it still gets the grace before SIGKILL (not
+    /// killed the moment the leader is reaped), and is gone afterwards.
+    #[test]
+    fn the_grace_applies_to_the_whole_group_not_only_the_leader() {
+        let rt = runtime();
+        let _context = rt.enter(); // tokio's Command spawns inside a runtime
+        let (mut child, group) = spawn_group("(trap '' TERM; sleep 30) & sleep 30");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(group_alive(&group), "positive control: the group runs");
+        let start = Instant::now();
+        rt.block_on(terminate(&mut child, &group)).expect("reaped");
+        let took = start.elapsed();
+        // The SIGKILLed member may need a moment to exit after `terminate` returns.
+        let settle = Instant::now();
+        while group_alive(&group) && settle.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            took >= Duration::from_millis(4_500),
+            "member SIGKILLed early ({took:?})"
+        );
+        assert!(took < Duration::from_secs(6), "{took:?}");
+        assert!(!group_alive(&group), "the TERM-ignoring member survived");
+    }
+}

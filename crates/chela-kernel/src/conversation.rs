@@ -1448,6 +1448,45 @@ where
         self
     }
 
+    /// chela#651 P1a-int: THE precedence rule for an interrupt observed on a
+    /// `run_turn` error path (the table is in `interrupt.rs`, "Error-path
+    /// precedence"). The interrupt ends the turn `Interrupted` only when the
+    /// path's own outcome is not terminal: a terminal policy error or a context
+    /// exhaustion a completed compaction reports always win. Every kernel site
+    /// that observes the token asks here; none decides on its own. (The
+    /// session spool latch wins one level up: the supervisor reads it before
+    /// any turn outcome.)
+    fn interrupt_ends_turn(&self, outcome_is_terminal: bool) -> bool {
+        !outcome_is_terminal
+            && self
+                .interrupt_token
+                .as_ref()
+                .is_some_and(crate::interrupt::CancellationToken::is_cancelled)
+    }
+
+    /// The summary of a turn the interrupt ended on an error path.
+    fn interrupted_turn(&self) -> TurnSummary {
+        TurnSummary {
+            assistant_messages: vec![],
+            tool_results: vec![],
+            iterations: 0,
+            usage: self.usage_tracker.cumulative_usage(),
+            context_exhausted: false,
+            ended: TurnEnd::Interrupted,
+        }
+    }
+
+    /// chela#651 P1a-int: run a model-requested tool with it recorded on the
+    /// interrupt token, so an interrupt can report `interrupt_pending` for a
+    /// tool it cannot pre-empt (the record clears when the tool returns).
+    fn execute_tracked(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+        let _op = self
+            .interrupt_token
+            .as_ref()
+            .map(|token| token.enter_tool(tool_name));
+        self.tool_executor.execute(tool_name, input)
+    }
+
     /// chela#651 P1a: the installed token, if any (supervisor reset at turn
     /// boundaries).
     #[must_use]
@@ -1954,6 +1993,13 @@ where
         // same invariant every other tool result honours.
         let mut failed = false;
         for step in &prepared.steps {
+            // chela#651 P1a-int: an interrupt stops the skill between steps —
+            // no later step is started against a cancelled token.
+            if self.interrupt_ends_turn(false) {
+                output.push_str("[chela] interrupted — the remaining skill steps were not run\n");
+                failed = true;
+                break;
+            }
             match step {
                 crate::skill_engine::SkillStep::Bash { code, line } => {
                     let substituted =
@@ -2591,6 +2637,21 @@ where
             // summarisation through `record` blinds the trigger above (chela#108).
             self.usage_tracker.record_side_call(usage);
         }
+        // chela#651 P1a-int (interrupt.rs, "Error-path precedence"): only a
+        // FAILED summariser under an interrupt skips the drop-oldest fallback —
+        // that failure is the interrupt's doing, so history stays as it was and
+        // the turn ends `interrupted` at the next poll. A compaction that
+        // completed (summary, decline, nothing to summarise) is applied as
+        // usual, including its exhaustion verdict.
+        if self.interrupt_ends_turn(
+            result.outcome != crate::compact::CompactionOutcome::SummariserFailed,
+        ) {
+            eprintln!(
+                "[compact] interrupted: the summariser outcome is discarded (no \
+                 drop-oldest fallback); history is untouched"
+            );
+            return false;
+        }
         // Reports the OUTCOME, not a guess derived from an empty summary string. The
         // string could not tell "declined, nothing was attempted" from "the provider is
         // failing" — opposite diagnoses — and the line built on it announced a mechanical
@@ -2814,9 +2875,21 @@ where
                             max_retries,
                             compact_decline_streak,
                         );
-                        if self.compact_now() {
+                        let exhausted = self.compact_now();
+                        if exhausted {
                             cleanup_prompts(self, turn_base_len);
                             return Err(RuntimeError::context_exhausted_after_compaction(error));
+                        }
+                        // An interrupt during this compaction is not a decline.
+                        if self.interrupt_ends_turn(false) {
+                            cleanup_prompts(self, turn_base_len);
+                            self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[chela] turn interrupted during overflow compaction; the {} error is dropped",
+                                error.kind()
+                            );
+                            return Ok(self.interrupted_turn());
                         }
                         // chela#570: compact declined (local estimate under
                         // target) but the provider still rejects. After 2
@@ -2865,7 +2938,12 @@ where
                         delay,
                     );
 
-                    std::thread::sleep(std::time::Duration::from_secs_f64(delay));
+                    // chela#651 P1a-int: an interrupt cuts the backoff short; the
+                    // retried attempt then ends at its loop-top poll.
+                    crate::interrupt::sleep_unless_cancelled(
+                        self.interrupt_token.as_ref(),
+                        std::time::Duration::from_secs_f64(delay),
+                    );
 
                     // Re-snapshot after potential compaction.
                     snapshot = TurnSnapshot {
@@ -3075,11 +3153,7 @@ where
             // interrupted turn ends HERE with the session intact. P1a does
             // not pre-empt an in-flight provider call or tool: it lands on
             // this check (or the between-tools one) when it returns.
-            if self
-                .interrupt_token
-                .as_ref()
-                .is_some_and(crate::interrupt::CancellationToken::is_cancelled)
-            {
+            if self.interrupt_ends_turn(false) {
                 return Ok(TurnSummary {
                     assistant_messages,
                     tool_results,
@@ -3115,7 +3189,38 @@ where
             self.api_client
                 .set_task_state_context(self.task_state.clone());
             let iter_model_t0 = Instant::now();
-            let outcome = self.api_client.stream(request)?;
+            let outcome = match self.api_client.stream(request) {
+                Ok(outcome) => outcome,
+                // chela#651 P1a-int: an interrupt drops the in-flight provider
+                // request (or tears the `agent/` subprocess down); the error
+                // that produces is the interrupt, not a provider failure.
+                // A terminal policy error (agent/ bridge DenyTerminal) keeps its
+                // exit code even when an interrupt coincides with it.
+                Err(error) if self.interrupt_ends_turn(error.policy_id().is_some()) => {
+                    // Kept visible: a real provider failure can coincide with
+                    // the cancel. The kind only — the message may carry payloads.
+                    // The teardown error names only a pgid and an io error, so it
+                    // is printed in full; any other message may carry payloads.
+                    let _ = if error.kind() == "interrupt-teardown-incomplete" {
+                        writeln!(std::io::stderr(), "[chela] turn interrupted; {error}")
+                    } else {
+                        writeln!(
+                            std::io::stderr(),
+                            "[chela] turn interrupted; its provider call ended with a {} error",
+                            error.kind()
+                        )
+                    };
+                    return Ok(TurnSummary {
+                        assistant_messages,
+                        tool_results,
+                        iterations,
+                        usage: self.usage_tracker.cumulative_usage(),
+                        context_exhausted: false,
+                        ended: TurnEnd::Interrupted,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             let iter_model_ms = iter_model_t0.elapsed().as_millis();
             if let Some(task_state) = self.api_client.take_task_state_update() {
                 // chela#554: bridge-mode task replacement — reset the
@@ -3321,11 +3426,7 @@ where
                 // one tool stops before starting the next. Every tool_use the
                 // assistant message already carries gets an error tool_result,
                 // so the next turn's request has no unanswered tool_use.
-                if self
-                    .interrupt_token
-                    .as_ref()
-                    .is_some_and(crate::interrupt::CancellationToken::is_cancelled)
-                {
+                if self.interrupt_ends_turn(false) {
                     let skipped = std::iter::once((tool_use_id, tool_name, input)).chain(pending);
                     for (id, name, _) in skipped {
                         const SKIPPED: &str = "interrupted before this tool ran";
@@ -3439,7 +3540,7 @@ where
                             };
                             let (output, is_error) = match handled_as_skill {
                                 Some(outcome) => (outcome.output, outcome.is_error),
-                                None => match self.tool_executor.execute(&tool_name, &input) {
+                                None => match self.execute_tracked(&tool_name, &input) {
                                     Ok(output) => (output, false),
                                     // A failing tool is data for the model, not a
                                     // crash: it comes back as an error result and
@@ -5639,6 +5740,117 @@ mod tests {
         assert_eq!(*calls.borrow(), 2);
     }
 
+    /// chela#651 P1a-int: a provider request that the interrupt DROPPED comes
+    /// back as an error; with the token cancelled that error is the interrupt,
+    /// so the turn ends `Interrupted` — not a failed turn, not a retry.
+    #[test]
+    fn a_provider_error_during_an_interrupt_ends_the_turn_interrupted() {
+        struct DroppedByInterrupt {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for DroppedByInterrupt {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.token.cancel();
+                // Not transient, exactly as `block_on_interruptible` builds it — a
+                // transient error would retry and reach the loop-top check anyway.
+                Err(RuntimeError::new(
+                    "provider request interrupted by the user",
+                ))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DroppedByInterrupt {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+
+        // Control: the same error with no interrupt is still a failed turn.
+        token.reset();
+        struct Fails;
+        impl ApiClient for Fails {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("provider down"))
+            }
+        }
+        let mut plain = ConversationRuntime::new(
+            Session::new(),
+            Fails,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        plain.with_interrupt_token(token);
+        assert!(plain.run_turn("go").is_err());
+    }
+
+    /// chela#651 P1a-int: a tool the interrupt cannot pre-empt is reported as
+    /// pending WHILE it runs (what `interrupt_pending {tool}` is built from),
+    /// runs to completion, and the turn then ends `Interrupted`.
+    #[test]
+    fn a_non_preemptible_tool_is_pending_while_it_runs_then_the_turn_ends_interrupted() {
+        struct OneSlowTool {
+            calls: usize,
+        }
+        impl ApiClient for OneSlowTool {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                assert_eq!(
+                    self.calls, 1,
+                    "the interrupted turn makes no second request"
+                );
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "read_file".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        struct InterruptedMidCall {
+            token: crate::interrupt::CancellationToken,
+            seen_pending: Rc<RefCell<Option<String>>>,
+        }
+        impl ToolExecutor for InterruptedMidCall {
+            fn execute(&mut self, _tool_name: &str, _input: &str) -> Result<String, ToolError> {
+                self.token.cancel(); // the interrupt arrives while the read runs
+                *self.seen_pending.borrow_mut() = self.token.pending_tool();
+                Ok("file content".to_string()) // and the read still completes
+            }
+        }
+        impl SkillPreparer for InterruptedMidCall {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("unsupported".to_string()))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let seen_pending = Rc::new(RefCell::new(None));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneSlowTool { calls: 0 },
+            InterruptedMidCall {
+                token: token.clone(),
+                seen_pending: Rc::clone(&seen_pending),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(seen_pending.borrow().as_deref(), Some("read_file"));
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(token.pending_tool(), None, "cleared once the tool returned");
+    }
+
     /// chela#651 P1a: an interrupt that lands before a turn starts is NOT
     /// erased by `run_turn` (only the supervisor re-arms the token): the turn
     /// ends `Interrupted` at the loop-top poll, before any provider call.
@@ -6200,6 +6412,72 @@ mod tests {
         }
     }
 
+    /// chela#651 P1a-int: an interrupt that drops the SUMMARISER request leaves
+    /// history untouched — no drop-oldest fallback — and ends the turn
+    /// `Interrupted`.
+    #[test]
+    fn an_interrupted_summariser_never_rewrites_history() {
+        struct InterruptedSummariser {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for InterruptedSummariser {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.token.cancel();
+                    return Err(RuntimeError::new(
+                        "provider request interrupted by the user",
+                    ));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 900,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            InterruptedSummariser {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000) // 900 reported tokens: compaction runs after turn 1
+        .with_max_iterations(4); // a regression fails here instead of spinning
+        runtime.with_interrupt_token(token);
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        let messages = &runtime.session().messages;
+        assert!(
+            messages.len() >= 21,
+            "history was dropped: {}",
+            messages.len()
+        );
+        assert_eq!(
+            messages[0].plain_text(),
+            "x".repeat(4_000),
+            "history was rewritten"
+        );
+    }
+
     fn runtime_over_budget(
         message_count: usize,
         message_len: usize,
@@ -6264,6 +6542,321 @@ mod tests {
                 "413 Payload Too Large: context_length_exceeded",
             ))
         }
+    }
+
+    /// chela#651 P1a-int: on the context-overflow retry path, an interrupt that
+    /// lands during the compaction ends the turn `Interrupted` THERE — no retry
+    /// is scheduled (no `turn_retry`, no backoff), the session is untouched and
+    /// the input's dedup slot is released. Red without the post-`compact_now`
+    /// check: the turn then goes through one retry before the loop-top poll.
+    #[test]
+    fn an_interrupt_during_overflow_compaction_ends_the_turn_without_a_retry() {
+        struct OverflowWhileSummaryInterrupted {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for OverflowWhileSummaryInterrupted {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.token.cancel();
+                    return Err(RuntimeError::new(
+                        "provider request interrupted by the user",
+                    ));
+                }
+                Err(RuntimeError::new(
+                    "413 Payload Too Large: context_length_exceeded",
+                ))
+            }
+        }
+        struct CountRetries(Rc<RefCell<u32>>);
+        impl TurnObserver for CountRetries {
+            fn on_turn_retry(&mut self, _attempt: u32, _max: u32, _reason: &str, _backoff: f64) {
+                *self.0.borrow_mut() += 1;
+            }
+        }
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let retries = Rc::new(RefCell::new(0));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            OverflowWhileSummaryInterrupted {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000)
+        .with_observer(Box::new(CountRetries(Rc::clone(&retries))));
+        runtime.with_interrupt_token(token.clone());
+
+        let summary = runtime.run_turn("go").expect("an interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(
+            *retries.borrow(),
+            0,
+            "a retry was scheduled after the interrupt"
+        );
+        let messages = &runtime.session().messages;
+        assert_eq!(
+            messages.len(),
+            20,
+            "the session changed: {}",
+            messages.len()
+        );
+        assert_eq!(messages[0].plain_text(), "x".repeat(4_000));
+        // The dedup slot was released: the same prompt runs again (not skipped).
+        token.reset();
+        let again = runtime.run_turn("go");
+        assert!(
+            !matches!(&again, Ok(s) if s.ended == TurnEnd::DuplicateSkipped),
+            "the interrupted prompt kept its dedup slot"
+        );
+    }
+
+    // ---- chela#651 P1a-int: error-path precedence boundary tests -------------
+    // One per `run_turn` error arm that can observe the interrupt (table in
+    // interrupt.rs, "Error-path precedence"). Each drives the real turn loop.
+
+    /// Provider-error arm, terminal side: a terminal POLICY error coming back
+    /// from the provider (agent/ bridge DenyTerminal) keeps its exit code even
+    /// when an interrupt coincides with it.
+    #[test]
+    fn precedence_a_terminal_policy_error_from_the_provider_is_not_an_interrupt() {
+        struct BridgeDenied {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for BridgeDenied {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.token.cancel();
+                Err(RuntimeError::policy_blocked(
+                    "bridge-terminal",
+                    "denied in the bridge",
+                ))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BridgeDenied {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token);
+        let error = runtime
+            .run_turn("go")
+            .expect_err("a terminal policy error stays an error under an interrupt");
+        assert_eq!(error.policy_id(), Some("bridge-terminal"));
+    }
+
+    /// DenyTerminal arm: the cancel lands while the policy evaluates the tool
+    /// call (after the between-tools poll). The terminal denial wins: Err with
+    /// its policy id, never a clean `Interrupted`.
+    #[test]
+    fn precedence_a_deny_terminal_keeps_its_exit_code_under_an_interrupt() {
+        struct CancelThenDenyTerminally {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl PolicyEngine for CancelThenDenyTerminally {
+            fn check(
+                &self,
+                _tool_name: &str,
+                _input: &serde_json::Value,
+                _ctx: Option<&PolicyContext>,
+            ) -> PolicyDecision {
+                self.token.cancel();
+                PolicyDecision::DenyTerminal {
+                    policy_id: "deny-terminal-under-interrupt".to_string(),
+                    reason: "denied".to_string(),
+                }
+            }
+            fn policy_id(&self) -> &'static str {
+                "deny-terminal-under-interrupt"
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DoneWithInput {
+                input: r#"{"summary": "s"}"#,
+                calls: 0,
+            },
+            StaticToolExecutor::new().register(DONE_TOOL, |_input| {
+                panic!("a terminally denied tool must never execute")
+            }),
+            Box::new(CancelThenDenyTerminally {
+                token: token.clone(),
+            }) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token);
+        let error = runtime
+            .run_turn("go")
+            .expect_err("the terminal denial is not masked by the interrupt");
+        assert_eq!(error.policy_id(), Some("deny-terminal-under-interrupt"));
+    }
+
+    /// Transient-retry arm: an interrupt during the retry backoff cuts it short
+    /// and the retried attempt ends `Interrupted` at its loop-top poll — no
+    /// second provider call, no 30 s wait.
+    #[test]
+    fn precedence_an_interrupt_during_a_retry_backoff_ends_the_turn_at_once() {
+        struct TransientOnce {
+            calls: Rc<RefCell<usize>>,
+        }
+        impl ApiClient for TransientOnce {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                *self.calls.borrow_mut() += 1;
+                Err(RuntimeError::transient("503 overloaded"))
+            }
+        }
+        struct CancelOnRetry(crate::interrupt::CancellationToken);
+        impl TurnObserver for CancelOnRetry {
+            fn on_turn_retry(&mut self, _attempt: u32, _max: u32, _reason: &str, _backoff: f64) {
+                self.0.cancel(); // the user interrupts while the backoff runs
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let calls = Rc::new(RefCell::new(0));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TransientOnce {
+                calls: Rc::clone(&calls),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_retry_backoff_base(30.0)
+        .with_observer(Box::new(CancelOnRetry(token.clone())));
+        runtime.with_interrupt_token(token);
+        let start = std::time::Instant::now();
+        let summary = runtime.run_turn("go").expect("an interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(*calls.borrow(), 1, "the retried request was sent");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the backoff ignored the interrupt ({:?})",
+            start.elapsed()
+        );
+    }
+
+    /// Overflow arm, terminal side: a compaction that COMPLETED and reports the
+    /// context exhausted is honoured even though an interrupt landed during it
+    /// — context exhaustion is not masked as `Interrupted`.
+    #[test]
+    fn precedence_a_completed_exhausting_compaction_wins_over_an_interrupt() {
+        struct OverflowSummaryCompletesUnderInterrupt {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for OverflowSummaryCompletesUnderInterrupt {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.token.cancel(); // lands during the call, which still completes
+                    return Ok(finished(vec![
+                        AssistantEvent::TextDelta("they did some work".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Err(RuntimeError::new(
+                    "413 Payload Too Large: context_length_exceeded",
+                ))
+            }
+        }
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            OverflowSummaryCompletesUnderInterrupt {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000);
+        runtime.with_interrupt_token(token);
+        let error = runtime
+            .run_turn("go")
+            .expect_err("an unrecoverable overflow stays an error under an interrupt");
+        assert!(error.is_context_exhausted_after_compaction(), "{error}");
+    }
+
+    /// Tool-error arm: a tool that fails while the interrupt lands is data, as
+    /// always (an error tool_result); the between-tools poll then ends the turn
+    /// `Interrupted` before the NEXT tool runs, with every tool_use answered and
+    /// no further request.
+    #[test]
+    fn precedence_a_failing_tool_under_an_interrupt_ends_the_turn_answered() {
+        struct OneToolThenNothing {
+            calls: usize,
+        }
+        impl ApiClient for OneToolThenNothing {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                assert_eq!(self.calls, 1, "no request after the interrupted turn");
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-a".to_string(),
+                        name: "fails".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "tool-b".to_string(),
+                        name: "fails".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let cancel = token.clone();
+        let executed = Rc::new(RefCell::new(0));
+        let ran = Rc::clone(&executed);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolThenNothing { calls: 0 },
+            StaticToolExecutor::new().register("fails", move |_input| {
+                *ran.borrow_mut() += 1;
+                cancel.cancel();
+                Err(ToolError::new("boom".to_string()))
+            }),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token);
+        let summary = runtime.run_turn("go").expect("an interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        let answered: Vec<String> = summary
+            .tool_results
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered, ["tool-a", "tool-b"], "every tool_use answered");
+        assert_eq!(
+            *executed.borrow(),
+            1,
+            "the second tool ran after the interrupt"
+        );
     }
 
     fn runtime_overflowing_after_compaction(
