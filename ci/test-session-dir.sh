@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # chela#651 P1a: session-dir mode CLI contract test. Every case is OFFLINE and
-# deterministic — no credential, no network, no model turn. The one case that starts a
+# deterministic — no credential, no network, no model turn. Every chela run reads a
+# SCRATCH CHELA_HOME (no config.json, so no MCP server, no hook, no override): the
+# runner's own ~/.chela config is never loaded (chela#674). The one case that starts a
 # detached daemon ends it with a signed `end` frame, and the EXIT trap kills it if any
 # assertion stops the script first.
 #
@@ -45,6 +47,13 @@ command -v python3 > /dev/null || {
 
 SCRATCH="$(mktemp -d)"
 DAEMON_PID=""
+# chela#674: without this every run loaded the invoking user's ~/.chela/config.json. On
+# the CI runner that config names two HTTP MCP servers (timeouts 30 s and 45 s), which
+# the detached child connects to inside build_runtime, BEFORE it writes process_start;
+# a slow server outlasted the bounded wait below and left the spool empty.
+export CHELA_HOME="$SCRATCH/chela-home"
+export CLAUDE_CONFIG_HOME="$SCRATCH/no-claude-store"
+mkdir -m 700 "$CHELA_HOME"
 cleanup() {
     if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
         kill -KILL "$DAEMON_PID" 2>/dev/null || true
@@ -65,8 +74,22 @@ FAIL=0
 fail() {
     echo "SESSION-DIR FAIL: $1"
     shift
-    for file in "$@"; do sed 's/^/    /' "$file" 2>/dev/null || true; done
+    for file in "$@"; do show "$file"; done
     FAIL=1
+}
+
+# show <file>: the first 40 lines, indented, labelled; a missing or empty file says so
+# instead of printing nothing (chela#674: the failing run's output could not tell an
+# empty spool from a missing one).
+show() {
+    if [ ! -e "$1" ]; then
+        echo "    --- $1: MISSING"
+    elif [ ! -s "$1" ]; then
+        echo "    --- $1: EMPTY (0 bytes)"
+    else
+        echo "    --- $1 (first 40 of $(wc -l < "$1") lines):"
+        head -n 40 "$1" | sed 's/^/    /'
+    fi
 }
 
 run_chela() { # run_chela <stdin-file> <args...>; sets RC, output in $SCRATCH/out + err
@@ -287,12 +310,27 @@ if [ "$DETACH_RC" -ne 0 ] || [ -z "$DAEMON_PID" ]; then
 else
     echo "SESSION-DIR ok: --detach prints the detached line (pid $DAEMON_PID, parent exit 0)"
 fi
-for _ in $(seq 1 40); do
-    [ -n "$DAEMON_PID" ] && ! kill -0 "$DAEMON_PID" 2>/dev/null && break
+# Bounded wait (60 s) for the child to exit. The child writes process_end before it
+# exits, so once it is gone the spool is final and the checks below read all of it
+# (process_end last included). A child still running at the bound is reported as
+# such, never a silent fall-through into those checks (chela#674).
+DAEMON_ALIVE=yes
+WAITED=0
+for _ in $(seq 1 120); do
+    if [ -n "$DAEMON_PID" ] && ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+        DAEMON_ALIVE=no
+        break
+    fi
     sleep 0.5
+    WAITED=$((WAITED + 1))
 done
 LAST="$(tail -n 1 "$DET/events.ndjson" 2>/dev/null || true)"
-if [ ! -d "$DET" ]; then
+if [ -z "$DAEMON_PID" ]; then
+    :   # the bootstrap failure is already reported above
+elif [ "$DAEMON_ALIVE" = yes ]; then
+    fail "detached child (pid $DAEMON_PID) still running after $((WAITED / 2)) s — it never consumed the signed end frame" \
+        "$DET/events.ndjson" "$DET/kernel.log" "$SCRATCH/detach-err"
+elif [ ! -d "$DET" ]; then
     fail "--detach child never created the session dir"
 elif [ "$(stat -c %a "$DET")" != 700 ] || [ "$(stat -c %a "$DET/kernel.log")" != 600 ]; then
     fail "session dir must be 0700 and kernel.log 0600 (got $(stat -c %a "$DET") / $(stat -c %a "$DET/kernel.log" 2>/dev/null))"
@@ -301,7 +339,15 @@ elif [ "$(cat "$DET/pid" 2>/dev/null)" != "$DAEMON_PID" ]; then
 elif ! head -n 1 "$DET/events.ndjson" | grep -q '^{"seq":0,.*"type":"process_start"'; then
     # process_start is emitted through the runtime bundle's own emitter (the one the
     # kernel's turn observer holds): seq 0 in the spool proves they are the same emitter.
-    fail "first spool line must be process_start at seq 0 (runtime emitter == spool)" "$DET/events.ndjson"
+    # Holds for this run's options only: a non-fatal startup event (policy_waived,
+    # mcp_init_failed) can still take seq 0 first — tracked in chela#678.
+    fail "first spool line must be process_start at seq 0 (runtime emitter == spool)" \
+        "$DET/events.ndjson" "$DET/kernel.log"
+elif ! head -n 1 "$DET/events.ndjson" | grep -q '"mcp_server_count":0'; then
+    # Hermeticity guard (chela#674): the scratch CHELA_HOME has no MCP server, so a
+    # non-zero count means the run read a real config again.
+    fail "process_start must report mcp_server_count 0 (scratch CHELA_HOME, no MCP)" \
+        "$DET/events.ndjson" "$DET/kernel.log"
 elif ! grep -q '"input_id":"t-end","status":"accepted"' "$DET/events.ndjson"; then
     fail "the signed end frame must be acked accepted" "$DET/events.ndjson" "$DET/kernel.log"
 elif ! grep -q '"type":"input_rejected","count":1,' "$DET/events.ndjson" \
