@@ -174,6 +174,9 @@ pub struct ReaderContext {
     /// chela#651 P1b: the session started with `--approval-channel`. Without it,
     /// frames that carry the user's authority are refused `no_human_channel`.
     pub human_channel: bool,
+    /// chela#651 P1b: pending approval requests that `approval_answer` frames
+    /// are routed to (only reachable with the human channel).
+    pub approvals: Arc<super::approvals::Approvals>,
 }
 
 /// Spawn the reader thread.
@@ -192,6 +195,9 @@ pub fn spawn_reader(source: InputSource, context: ReaderContext) -> std::io::Res
             };
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.run(source)));
+            // chela#651 P1b: no answer can arrive any more — release every
+            // approval gate that is waiting for one.
+            reader.context.approvals.close();
             reader.aggregate.flush(&reader.sender);
             let error = match result {
                 Ok(cause) => cause,
@@ -406,8 +412,11 @@ impl Reader {
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
             }
-            FrameKind::ApprovalAnswer
-            | FrameKind::UserShell
+            FrameKind::ApprovalAnswer => match self.context.approvals.answer(&frame.payload) {
+                Ok(()) => ack(AckStatus::Accepted, None),
+                Err(reason) => ack(AckStatus::Rejected, Some(reason)),
+            },
+            FrameKind::UserShell
             | FrameKind::ReadFile
             | FrameKind::ExternalEdit
             | FrameKind::Share
@@ -570,6 +579,7 @@ mod tests {
                 interrupt: interrupt.clone(),
                 demux: demux.clone(),
                 human_channel,
+                approvals: Arc::new(super::super::approvals::Approvals::default()),
             },
             sender,
             aggregate: RejectAggregator::default(),
@@ -801,6 +811,43 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RejectReason::NoHumanChannel).expect("json"),
             "no_human_channel"
+        );
+    }
+
+    /// chela#651 P1b: with the human channel, an `approval_answer` reaches the pending
+    /// request it names and is acked; a mismatched one is acked with its reason.
+    #[test]
+    fn approval_answers_are_routed_to_the_pending_request() {
+        let mut f = fixture();
+        let receiver = f.reader.context.approvals.register("req-1", "hash-1", true);
+        let answer = |id: &str, n: u64, hash: &str| {
+            signed(serde_json::json!({
+                "type": "approval_answer", "id": id, "epoch": 0, "n": n,
+                "request_id": "req-1", "action_hash": hash, "decision": "allow"
+            }))
+        };
+        f.reader.handle(answer("a1", 1, "wrong"));
+        f.reader.handle(answer("a2", 2, "hash-1"));
+        f.reader.handle(answer("a3", 3, "hash-1"));
+        assert_eq!(
+            acks(&f),
+            vec![
+                (
+                    "a1".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::ActionMismatch)
+                ),
+                ("a2".to_string(), AckStatus::Accepted, None),
+                (
+                    "a3".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::UnknownRequest)
+                ),
+            ]
+        );
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(super::super::approvals::Decision::Allow)
         );
     }
 }

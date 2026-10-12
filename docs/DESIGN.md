@@ -249,7 +249,19 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer` carry the
     user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input, makes the kernel non-dumpable and refuses to start unless
-    `kernel.yama.ptrace_scope` ≥ 1);
+    `kernel.yama.ptrace_scope` ≥ 1), `unknown_request` and `action_mismatch` (below);
+    **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
+    `require_approval` is the only thing between a tool call and running it, the kernel emits
+    `approval_request {id, tool, action, action_hash, tier, rule, reason}` (one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
+    600 s, `CHELA_APPROVAL_TIMEOUT_SECS`; expiry is a deny with reason `timeout`; an interrupt
+    or a session dir nobody has attached to is a deny too). The answer is the frame
+    `approval_answer {request_id, action_hash, decision: allow|allow_session|edit|deny,
+    edited_command?}`: `action_hash` (sha256 of the canonical `{tool, input}`) must match, the
+    first valid answer wins, a stale or second one is `unknown_request`, `edit` (command tools
+    only) is a new action that goes through the whole policy chain again, and `allow_session`
+    pre-answers the same (rule, normalised action) for the rest of the session. A deny from any
+    other layer (forbidden, git-safety, secret, phase, hook, headless) is never asked, and no
+    other mode ever waits;
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
     and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`

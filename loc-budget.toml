@@ -988,7 +988,8 @@ chela-tools = 8025
 # best-effort child diagnostics.
 # 3283 -> 3365 (chela#651 P1a-int): seq gap-free across turn_retry/compact and multi-line framed prompt tests (Warden r21).
 # 3365 -> 3493 (chela#678): hold-until-process_start ordering tests (held, unheld, a failed flush write).
-chela-transport = 3529
+# 3493 -> 3712 (chela#651 P1b): no_human_channel reader rejection (1/4); approval registry and reader routing (3/4); registry close and withdraw-reports-delivery (3/4 review r1).
+chela-transport = 3712
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -1061,4 +1062,6 @@ chela-transport = 3529
 # 3153 -> 3250 (chela#651 P1a-int): interrupt_pending emission and second-signal escalation tests.
 # 3250 -> 3312 (chela#651 P1b, review r1): --approval-channel parse (incl. never dropped on orchestrate/supervise) and ptrace_scope boundary tests.
 # 3312 -> 3342 (chela#651 P1b 2/4, review r1): CompositeObserver forwards on_approval_request.
-chela = 3342
+# 3342 -> 3498 (chela#651 P1b 3/4): session approval gate (allow, edit, timeout withdraw, interrupt, no attach) tests.
+# 3498 -> 3563 (chela#651 P1b 3/4 review r1): a dead reader or an undeliverable request ends the wait.
+chela = 3563

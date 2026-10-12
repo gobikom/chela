@@ -357,6 +357,12 @@ pub enum RejectReason {
     /// `plan_decision`, `approval_answer`) arrived on a session started without
     /// `--approval-channel`.
     NoHumanChannel,
+    /// chela#651 P1b: an `approval_answer` names no pending request (stale,
+    /// withdrawn after a timeout or interrupt, or already answered).
+    UnknownRequest,
+    /// chela#651 P1b: an `approval_answer`'s `action_hash` does not match the
+    /// pending request's; the request stays pending.
+    ActionMismatch,
 }
 
 /// What the verifier did with one input line.

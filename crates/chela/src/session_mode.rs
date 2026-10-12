@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chela_kernel::approval::{ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause};
 use chela_kernel::interrupt::CancellationToken;
+use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
     read_auth_init, wait_readable, FrameVerifier, RejectReason, SessionKey,
 };
@@ -84,6 +86,111 @@ impl InterruptSink for TokenInterrupt {
         self.token.cancel();
         if let Some(tool) = self.token.pending_tool() {
             self.emitter.emit_lossy(&Event::InterruptPending { tool });
+        }
+    }
+}
+
+/// chela#651 P1b: the human channel as the kernel's [`ApprovalGate`]. It registers a
+/// request BEFORE announcing it (no answer can race the registration), then waits in
+/// `POLL_INTERVAL` slices for the answer, an interrupt, or the bounded timeout —
+/// withdrawing the request on the last two, so a late answer is `unknown_request`.
+struct SessionGate {
+    approvals: Arc<Approvals>,
+    emitter: StreamEmitter,
+    token: CancellationToken,
+    timeout: Duration,
+    verifier: Option<Arc<Mutex<FrameVerifier>>>,
+    /// Framed stdout is the delivery channel (no session dir): a failed stdout write
+    /// means no human will ever see a request.
+    stdout_delivery: bool,
+}
+
+impl SessionGate {
+    /// No answer can be delivered any more: the spool failed (fail-closed session),
+    /// or the request could not reach a framed-stdout client.
+    fn session_over(&self) -> bool {
+        self.emitter.spool_failed() || (self.stdout_delivery && self.emitter.delivery_failed())
+    }
+}
+
+/// What the kernel acts on for one human decision.
+fn answer_for(decision: Decision, mut input: serde_json::Value) -> ApprovalAnswer {
+    match decision {
+        Decision::Allow => ApprovalAnswer::Allow,
+        Decision::AllowSession => ApprovalAnswer::AllowSession,
+        Decision::Deny => ApprovalAnswer::Deny(DenyCause::User),
+        Decision::Edit(command) => {
+            input["command"] = serde_json::Value::String(command);
+            ApprovalAnswer::Edit(input.to_string())
+        }
+    }
+}
+
+impl ApprovalGate for SessionGate {
+    fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
+        let no_attach = self.verifier.as_ref().is_some_and(|verifier| {
+            verifier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .epoch()
+                == 0
+        });
+        if no_attach {
+            return ApprovalAnswer::Deny(DenyCause::NoHuman);
+        }
+        let input: serde_json::Value =
+            serde_json::from_str(&request.input).unwrap_or(serde_json::Value::Null);
+        let hash = action_hash(&request.tool, &input);
+        let editable = input
+            .get("command")
+            .is_some_and(serde_json::Value::is_string);
+        let answers = self.approvals.register(&request.id, &hash, editable);
+        self.emitter.emit_lossy(&Event::ApprovalRequest {
+            id: request.id.clone(),
+            tool: request.tool.clone(),
+            action: request.action.clone(),
+            action_hash: hash,
+            tier: "require_approval".to_string(),
+            rule: request.rule.clone(),
+            reason: request.reason.clone(),
+        });
+        // Invariant (review r1 #691): `ask` returns as soon as no answer can be
+        // delivered, and an answer the reader acked `accepted` is never discarded.
+        let started = Instant::now();
+        loop {
+            use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+            let cause = match answers.recv_timeout(chela_kernel::interrupt::POLL_INTERVAL) {
+                Ok(decision) => return answer_for(decision, input),
+                // The reader is gone and closed the registry: nobody can answer.
+                Err(Disconnected) => DenyCause::NoHuman,
+                Err(Timeout) if self.token.is_cancelled() => DenyCause::Interrupted,
+                Err(Timeout) if self.session_over() => DenyCause::NoHuman,
+                Err(Timeout) if started.elapsed() < self.timeout => continue,
+                Err(Timeout) => DenyCause::Timeout {
+                    secs: self.timeout.as_secs(),
+                },
+            };
+            // An answer accepted between the last poll and this withdraw was sent
+            // under the registry lock; on a timeout, honour it rather than report one.
+            if !self.approvals.withdraw(&request.id) {
+                if let (Ok(decision), DenyCause::Timeout { .. }) = (answers.try_recv(), &cause) {
+                    return answer_for(decision, input);
+                }
+            }
+            return ApprovalAnswer::Deny(cause);
+        }
+    }
+}
+
+/// The bounded approval wait: `CHELA_APPROVAL_TIMEOUT_SECS` when it is a positive
+/// integer, else 600 s (an invalid value is reported, never silently used).
+fn approval_timeout(raw: Option<&str>) -> Duration {
+    match raw.map(|value| value.trim().parse::<u64>()) {
+        Some(Ok(secs)) if secs > 0 => Duration::from_secs(secs),
+        None => Duration::from_secs(600),
+        Some(_) => {
+            elog!("chela: CHELA_APPROVAL_TIMEOUT_SECS must be a positive integer; using 600");
+            Duration::from_secs(600)
         }
     }
 }
@@ -589,6 +696,7 @@ fn run_framed_loop(
 
     let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
     let demux = Arc::new(Demux::default());
+    let approvals = Arc::new(Approvals::default());
     let sink = Arc::new(EmitterSink {
         emitter: emitter.clone(),
     });
@@ -616,8 +724,20 @@ fn run_framed_loop(
             }),
             demux: demux.clone(),
             human_channel,
+            approvals: approvals.clone(),
         },
     );
+    if human_channel {
+        runtime.approval_channel().install(Box::new(SessionGate {
+            approvals,
+            emitter: emitter.clone(),
+            token: token.clone(),
+            timeout: approval_timeout(std::env::var("CHELA_APPROVAL_TIMEOUT_SECS").ok().as_deref()),
+            // Session-dir mode: a human exists only once an attach opened an epoch.
+            verifier: session_dir.as_ref().map(|_| verifier.clone()),
+            stdout_delivery: session_dir.is_none(),
+        }));
+    }
 
     let mut tasks_completed: u32 = 0;
     let mut last_work = Instant::now();
@@ -1352,5 +1472,239 @@ mod tests {
         file.set_len(INPUT_SPOOL_MAX_BYTES + 1).unwrap();
         assert!(input_spool_overflowed(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#651 P1b: the session's approval gate.
+    mod approval_gate {
+        use super::*;
+
+        #[derive(Clone, Default)]
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Shared {
+            fn events(&self) -> Vec<serde_json::Value> {
+                String::from_utf8(self.0.lock().unwrap().clone())
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            }
+        }
+
+        fn gate(
+            timeout: Duration,
+            verifier: Option<Arc<Mutex<FrameVerifier>>>,
+        ) -> (SessionGate, Shared) {
+            let sink = Shared::default();
+            let gate = SessionGate {
+                approvals: Arc::new(Approvals::default()),
+                emitter: StreamEmitter::new(Box::new(sink.clone()), "t"),
+                token: CancellationToken::new(),
+                timeout,
+                verifier,
+                stdout_delivery: false,
+            };
+            (gate, sink)
+        }
+
+        fn request(command: &str) -> ApprovalRequest {
+            ApprovalRequest::new(
+                "t1.0".to_string(),
+                "bash",
+                &serde_json::json!({ "command": command }),
+                "tier.approval-required",
+                "needs approval",
+            )
+        }
+
+        /// Answer request `t1.0` from another thread once it is announced.
+        fn answer_later(
+            approvals: Arc<Approvals>,
+            sink: Shared,
+            decision: &'static str,
+            edit: Option<&'static str>,
+        ) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || loop {
+                let announced = sink
+                    .events()
+                    .into_iter()
+                    .find(|e| e["type"] == "approval_request");
+                if let Some(event) = announced {
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("request_id".into(), event["id"].clone());
+                    payload.insert("action_hash".into(), event["action_hash"].clone());
+                    payload.insert("decision".into(), decision.into());
+                    if let Some(command) = edit {
+                        payload.insert("edited_command".into(), command.into());
+                    }
+                    approvals.answer(&payload).expect("accepted");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            })
+        }
+
+        #[test]
+        fn an_answer_is_awaited_after_the_request_is_announced() {
+            let (mut gate, sink) = gate(Duration::from_secs(30), None);
+            let helper = answer_later(gate.approvals.clone(), sink.clone(), "allow", None);
+            assert_eq!(gate.ask(&request("ls")), ApprovalAnswer::Allow);
+            helper.join().unwrap();
+            let event = &sink.events()[0];
+            assert_eq!(event["type"], "approval_request");
+            assert_eq!(event["action"], r#"bash: {"command":"ls"}"#);
+            assert_eq!(event["tier"], "require_approval");
+            assert_eq!(event["rule"], "tier.approval-required");
+            assert_eq!(event["action_hash"].as_str().map(str::len), Some(64));
+        }
+
+        #[test]
+        fn an_edit_replaces_only_the_command() {
+            let (mut gate, sink) = gate(Duration::from_secs(30), None);
+            let helper = answer_later(gate.approvals.clone(), sink, "edit", Some("ls -l"));
+            let answer = gate.ask(&request("ls"));
+            helper.join().unwrap();
+            assert_eq!(
+                answer,
+                ApprovalAnswer::Edit(serde_json::json!({"command": "ls -l"}).to_string())
+            );
+        }
+
+        #[test]
+        fn a_timeout_withdraws_the_request_so_a_late_answer_is_unknown() {
+            let (mut gate, sink) = gate(Duration::from_millis(150), None);
+            assert_eq!(
+                gate.ask(&request("ls")),
+                ApprovalAnswer::Deny(DenyCause::Timeout { secs: 0 })
+            );
+            assert_eq!(
+                gate.approvals.pending(),
+                0,
+                "a timed-out request is withdrawn"
+            );
+            let event = &sink.events()[0];
+            let mut late = serde_json::Map::new();
+            late.insert("request_id".into(), event["id"].clone());
+            late.insert("action_hash".into(), event["action_hash"].clone());
+            late.insert("decision".into(), "allow".into());
+            assert_eq!(
+                gate.approvals.answer(&late),
+                Err(chela_transport::session_spool::input::RejectReason::UnknownRequest)
+            );
+        }
+
+        #[test]
+        fn an_interrupt_ends_the_wait() {
+            let (mut gate, _sink) = gate(Duration::from_secs(30), None);
+            gate.token.cancel();
+            assert_eq!(
+                gate.ask(&request("ls")),
+                ApprovalAnswer::Deny(DenyCause::Interrupted)
+            );
+            assert_eq!(
+                gate.approvals.pending(),
+                0,
+                "an interrupted request is withdrawn"
+            );
+        }
+
+        #[test]
+        fn a_session_dir_nobody_attached_to_has_no_human_and_announces_nothing() {
+            let key = chela_transport::session_spool::input::SessionKey::generate().unwrap();
+            let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
+            let (mut gate, sink) = gate(Duration::from_secs(30), Some(verifier));
+            assert_eq!(
+                gate.ask(&request("ls")),
+                ApprovalAnswer::Deny(DenyCause::NoHuman)
+            );
+            assert!(sink.events().is_empty());
+        }
+
+        /// Review r1 #691: when the reader dies (stdin EOF, spool error, panic) it
+        /// closes the registry, and a waiting gate returns at once instead of
+        /// blocking the session for the full timeout.
+        #[test]
+        fn a_dead_reader_releases_a_waiting_gate_at_once() {
+            let (mut gate, sink) = gate(Duration::from_secs(600), None);
+            let approvals = gate.approvals.clone();
+            let closer = std::thread::spawn(move || loop {
+                if sink
+                    .events()
+                    .iter()
+                    .any(|e| e["type"] == "approval_request")
+                {
+                    approvals.close();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            });
+            let started = Instant::now();
+            assert_eq!(
+                gate.ask(&request("ls")),
+                ApprovalAnswer::Deny(DenyCause::NoHuman)
+            );
+            closer.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(gate.approvals.pending(), 0);
+        }
+
+        /// Review r1 #691: a request that cannot reach a framed-stdout client ends
+        /// the wait (nobody will ever see it) and is withdrawn.
+        #[test]
+        fn an_undeliverable_request_on_framed_stdout_ends_the_wait() {
+            struct Full;
+            impl Write for Full {
+                fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                    Err(std::io::Error::from_raw_os_error(28))
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut gate = SessionGate {
+                approvals: Arc::new(Approvals::default()),
+                emitter: StreamEmitter::new(Box::new(Full), "t"),
+                token: CancellationToken::new(),
+                timeout: Duration::from_secs(600),
+                verifier: None,
+                stdout_delivery: true,
+            };
+            let started = Instant::now();
+            assert_eq!(
+                gate.ask(&request("ls")),
+                ApprovalAnswer::Deny(DenyCause::NoHuman)
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(gate.approvals.pending(), 0, "withdrawn");
+        }
+
+        #[test]
+        fn the_timeout_is_600_s_unless_a_positive_integer_is_set() {
+            assert_eq!(approval_timeout(None), Duration::from_secs(600));
+            assert_eq!(approval_timeout(Some("30")), Duration::from_secs(30));
+            for bad in ["0", "-1", "soon", ""] {
+                assert_eq!(
+                    approval_timeout(Some(bad)),
+                    Duration::from_secs(600),
+                    "{bad}"
+                );
+            }
+        }
     }
 }

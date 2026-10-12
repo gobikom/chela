@@ -15,6 +15,7 @@
 //! - `CancellationToken`, interrupt plumbing: chela-kernel
 //! - `--detach` bootstrap, `--attach` replay: the `chela` binary crate
 
+pub mod approvals;
 pub mod input;
 pub mod reader;
 pub mod session;

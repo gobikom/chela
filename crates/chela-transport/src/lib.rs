@@ -180,6 +180,18 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<session_spool::input::RejectReason>,
     },
+    /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
+    /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
+    /// and `action_hash`.
+    ApprovalRequest {
+        id: String,
+        tool: String,
+        action: String,
+        action_hash: String,
+        tier: String,
+        rule: String,
+        reason: String,
+    },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
     InterruptPending {
@@ -293,6 +305,7 @@ impl Event {
             Self::TaskStart { .. } => "task_start",
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
+            Self::ApprovalRequest { .. } => "approval_request",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",
