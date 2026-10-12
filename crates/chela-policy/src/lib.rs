@@ -29,6 +29,24 @@ pub enum PolicyDecision {
     },
 }
 
+/// chela#651 P1b: the outcome of an approval-capable evaluation
+/// ([`PolicyEngine::check_with_approval`]).
+///
+/// Invariant: `Ask` comes ONLY from the tier rule's `RequireApproval`, and only when
+/// every other layer allowed the action. A deny from any other layer (forbidden,
+/// git-safety, secret, phase, hook, headless) is `Decided` and is never turned into
+/// `Ask` or `Allow` on this path — not by an override, not by a session rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    Decided(PolicyDecision),
+    /// The user may approve this action. `rule_id` keys session rules
+    /// ([`SessionRules`]); `reason` is shown with the request.
+    Ask {
+        rule_id: String,
+        reason: String,
+    },
+}
+
 /// Facts about the run a [`PolicyEngine`] may need to decide, independent of any
 /// single tool call.
 ///
@@ -90,6 +108,23 @@ pub trait PolicyEngine {
     /// sub-id cannot drift from the engine that owns it (chela#103 M1b review).
     fn sub_id(&self, suffix: &str) -> String {
         format!("{}.{suffix}", self.policy_id())
+    }
+
+    /// chela#651 P1b: like [`Self::check`], but the tier rule's `RequireApproval`
+    /// becomes [`Approval::Ask`] instead of a deny. Only sessions with a human
+    /// channel (`--approval-channel`) call it; every other mode keeps `check`.
+    ///
+    /// The default is correct ONLY for leaf engines that cannot produce `Ask`. Every
+    /// engine that wraps another MUST override it to forward, or an `Ask` below it
+    /// silently becomes the inner `check`'s deny (the chela#627 wrapper trap); each
+    /// wrapper's forwarding is pinned by its own test.
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        Approval::Decided(self.check(tool_name, input, ctx))
     }
 }
 
@@ -387,8 +422,12 @@ impl PhasePolicyLayer {
     }
 }
 
-impl PolicyEngine for PhasePolicyLayer {
-    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+impl PhasePolicyLayer {
+    fn plan_mode_denial(
+        &self,
+        tool_name: &str,
+        ctx: Option<&PolicyContext>,
+    ) -> Option<PolicyDecision> {
         if let Some(ctx) = ctx {
             if ctx.phase_tag.as_deref() == Some("planning")
                 && !PLANNING_ALLOWED_TOOLS.contains(&tool_name)
@@ -398,17 +437,36 @@ impl PolicyEngine for PhasePolicyLayer {
                 // blanket-denied.
                 && !tool_name.starts_with("mcp__")
             {
-                return PolicyDecision::Deny {
+                return Some(PolicyDecision::Deny {
                     policy_id: self.sub_id("plan-mode"),
                     reason: format!(
                         "In Planning phase — {tool_name} is not allowed. Read-only tools \
                          and task-state tools are available; transition to Executing with \
                          the task_phase tool first."
                     ),
-                };
+                });
             }
         }
-        self.inner.check(tool_name, input, ctx)
+        None
+    }
+}
+
+impl PolicyEngine for PhasePolicyLayer {
+    fn check(&self, tool_name: &str, input: &Value, ctx: Option<&PolicyContext>) -> PolicyDecision {
+        self.plan_mode_denial(tool_name, ctx)
+            .unwrap_or_else(|| self.inner.check(tool_name, input, ctx))
+    }
+
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        match self.plan_mode_denial(tool_name, ctx) {
+            Some(denial) => Approval::Decided(denial),
+            None => self.inner.check_with_approval(tool_name, input, ctx),
+        }
     }
 
     fn policy_id(&self) -> &'static str {
@@ -424,6 +482,14 @@ impl PolicyEngine for Box<dyn PolicyEngine> {
     }
     fn policy_id(&self) -> &'static str {
         (**self).policy_id()
+    }
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        (**self).check_with_approval(tool_name, input, ctx)
     }
 }
 
@@ -463,6 +529,28 @@ impl PolicyEngine for PolicyChain {
             }
         }
         PolicyDecision::Allow
+    }
+
+    /// Every layer is evaluated (no short-circuit on `Ask`): the first deny from any
+    /// layer wins — the same "first deny" rule as [`Self::check`] — and an `Ask` stands
+    /// only when every other layer allowed. Two `Ask`s keep the first.
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        let mut ask = None;
+        for policy in &self.policies {
+            match policy.check_with_approval(tool_name, input, ctx) {
+                Approval::Decided(PolicyDecision::Allow) => {}
+                Approval::Decided(denial) => return Approval::Decided(denial),
+                asked @ Approval::Ask { .. } => {
+                    ask.get_or_insert(asked);
+                }
+            }
+        }
+        ask.unwrap_or(Approval::Decided(PolicyDecision::Allow))
     }
 
     fn policy_id(&self) -> &'static str {
@@ -767,6 +855,74 @@ impl PolicyEngine for TierPolicy {
     fn policy_id(&self) -> &'static str {
         "tier"
     }
+
+    /// `RequireApproval` asks instead of denying; the other tiers decide as in
+    /// [`Self::check`]. The rule id is the same sub-id the deny carries.
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        match self.check(tool_name, input, ctx) {
+            PolicyDecision::Deny { policy_id, reason }
+                if policy_id == self.sub_id("approval-required") =>
+            {
+                Approval::Ask {
+                    rule_id: policy_id,
+                    reason,
+                }
+            }
+            decided => Approval::Decided(decided),
+        }
+    }
+}
+
+/// chela#651 P1b `allow_rule_session`: actions the user approved "for this session".
+///
+/// A rule pre-answers only a later tier [`Approval::Ask`] with the SAME `(rule id,
+/// normalised action)`. The kernel consults it only on `Ask`, so it can never bypass
+/// a forbidden, git-safety, secret, phase, hook or headless denial — those are
+/// `Decided` and never reach it. In memory only; listed (in grant order) by `/policy`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionRules {
+    rules: Vec<(String, String)>,
+}
+
+impl SessionRules {
+    /// Remember that `rule_id` is approved for this exact normalised action.
+    pub fn allow(&mut self, rule_id: &str, tool_name: &str, input: &Value) {
+        let key = (rule_id.to_string(), normalised_action(tool_name, input));
+        if !self.rules.contains(&key) {
+            self.rules.push(key);
+        }
+    }
+
+    /// True when an earlier "allow for this session" covers this `Ask`.
+    #[must_use]
+    pub fn pre_answers(&self, rule_id: &str, tool_name: &str, input: &Value) -> bool {
+        let action = normalised_action(tool_name, input);
+        self.rules
+            .iter()
+            .any(|(rule, granted)| rule == rule_id && *granted == action)
+    }
+
+    /// `(rule id, normalised action)` pairs, in the order they were granted.
+    #[must_use]
+    pub fn list(&self) -> &[(String, String)] {
+        &self.rules
+    }
+}
+
+/// The action a session rule is keyed on: the tool name plus its WHOLE input as
+/// canonical JSON (serde_json's map is key-sorted), for every tool. Nothing is
+/// normalised away: a newline is a shell command separator and every other input
+/// field (`dangerouslyDisableSandbox`, `filesystemMode`, `timeout`, …) changes what
+/// runs, so approving `echo a b` must not approve `echo\na b` or the same command
+/// with confinement widened. Key order alone never makes two actions differ.
+#[must_use]
+pub fn normalised_action(tool_name: &str, input: &Value) -> String {
+    format!("{tool_name}: {input}")
 }
 
 // ---- chela#412 Phase 2b: policy profiles (--profile) ----
@@ -1078,6 +1234,19 @@ impl PolicyEngine for OverridePolicy {
 
     fn policy_id(&self) -> &'static str {
         "override"
+    }
+
+    /// The approval path applies NO override: an `Ask` goes to the human, and a
+    /// denial from any layer stays a denial (plan P1b seam rule 1). Overrides keep
+    /// working on [`Self::check`], the path every non-approval mode uses.
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        clear_last_override();
+        self.inner.check_with_approval(tool_name, input, ctx)
     }
 }
 
@@ -1551,9 +1720,10 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AllowAllPolicy, BudgetPolicy, ConfigOverrides, GitSafetyPolicy, HeadlessPolicy,
-        OverrideEntry, OverridePolicy, PhasePolicyLayer, PolicyChain, PolicyContext,
-        PolicyDecision, PolicyEngine, SelfTestPolicy, TierPolicy, ToolTier, PLANNING_ALLOWED_TOOLS,
+        normalised_action, AllowAllPolicy, Approval, BudgetPolicy, ConfigOverrides,
+        GitSafetyPolicy, HeadlessPolicy, OverrideEntry, OverridePolicy, PhasePolicyLayer,
+        PolicyChain, PolicyContext, PolicyDecision, PolicyEngine, SelfTestPolicy, SessionRules,
+        TierPolicy, ToolTier, PLANNING_ALLOWED_TOOLS,
     };
     use serde_json::Value;
     use std::collections::HashMap;
@@ -3280,5 +3450,208 @@ mod tests {
         assert_secret_denies("cat /home/user/.secrets/env | grep KEY");
         // Pipe to non-dump — first sub-command is cat on secret path.
         assert_secret_denies("cat /home/user/.secrets/env | wc -l");
+    }
+
+    // ---- chela#651 P1b: approval-capable evaluation ----
+
+    fn asks(approval: &Approval) -> bool {
+        matches!(approval, Approval::Ask { rule_id, .. } if rule_id == "tier.approval-required")
+    }
+
+    fn approval_tier() -> TierPolicy {
+        tier_policy(&[
+            ("bash", ToolTier::RequireApproval),
+            ("rm_tool", ToolTier::Forbidden),
+        ])
+    }
+
+    #[test]
+    fn tier_require_approval_asks_and_other_tiers_decide() {
+        let tier = approval_tier();
+        let cmd = json!({"command": "ls"});
+        assert!(asks(&tier.check_with_approval("bash", &cmd, None)));
+        assert_eq!(
+            tier.check_with_approval("read_file", &json!({}), None),
+            Approval::Decided(PolicyDecision::Allow)
+        );
+        assert!(matches!(
+            tier.check_with_approval("rm_tool", &json!({}), None),
+            Approval::Decided(PolicyDecision::DenyTerminal { .. })
+        ));
+        // `check` is unchanged: RequireApproval still denies there.
+        assert!(matches!(
+            tier.check("bash", &cmd, None),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn chain_asks_only_when_every_other_layer_allows() {
+        let cmd = json!({"command": "ls"});
+        let chain = PolicyChain::new()
+            .push(AllowAllPolicy)
+            .push(approval_tier());
+        assert!(asks(&chain.check_with_approval("bash", &cmd, None)));
+        let all_allow = PolicyChain::new().push(AllowAllPolicy);
+        assert_eq!(
+            all_allow.check_with_approval("bash", &cmd, None),
+            Approval::Decided(PolicyDecision::Allow)
+        );
+    }
+
+    #[test]
+    fn a_non_tier_deny_wins_over_ask_before_or_after_the_tier_layer() {
+        let cmd = json!({"command": "ls"});
+        let after = PolicyChain::new()
+            .push(approval_tier())
+            .push(DenyMock("secret"));
+        let before = PolicyChain::new()
+            .push(DenyMock("secret"))
+            .push(approval_tier());
+        for chain in [after, before] {
+            assert!(matches!(
+                chain.check_with_approval("bash", &cmd, None),
+                Approval::Decided(PolicyDecision::Deny { ref policy_id, .. }) if policy_id == "secret"
+            ));
+        }
+        let terminal = PolicyChain::new()
+            .push(approval_tier())
+            .push(DenyTerminalMock);
+        assert!(matches!(
+            terminal.check_with_approval("bash", &cmd, None),
+            Approval::Decided(PolicyDecision::DenyTerminal { .. })
+        ));
+    }
+
+    #[test]
+    fn git_safety_deny_is_never_asked() {
+        let chain = PolicyChain::new()
+            .push(GitSafetyPolicy)
+            .push(approval_tier());
+        let push_main = json!({"command": "git push origin main"});
+        assert!(matches!(
+            chain.check_with_approval("bash", &push_main, None),
+            Approval::Decided(PolicyDecision::Deny { .. })
+        ));
+    }
+
+    #[test]
+    fn boxed_and_phase_layers_forward_ask() {
+        let cmd = json!({"command": "ls"});
+        let boxed: Box<dyn PolicyEngine> = Box::new(approval_tier());
+        assert!(asks(&boxed.check_with_approval("bash", &cmd, None)));
+        let layer = PhasePolicyLayer::new(Box::new(approval_tier()));
+        assert!(asks(&layer.check_with_approval(
+            "bash",
+            &cmd,
+            Some(&phase_ctx("executing"))
+        )));
+        // Planning still denies first: the phase deny is never asked.
+        assert!(matches!(
+            layer.check_with_approval("bash", &cmd, Some(&phase_ctx("planning"))),
+            Approval::Decided(PolicyDecision::Deny { ref policy_id, .. }) if policy_id == "phase-policy.plan-mode"
+        ));
+    }
+
+    #[test]
+    fn override_forwards_ask_and_never_overrides_on_the_approval_path() {
+        let cmd = json!({"command": "ls"});
+        let ask = OverridePolicy::new(
+            Box::new(approval_tier()),
+            config_override("tier.approval-required", "pre-approved"),
+            None,
+        );
+        assert!(asks(&ask.check_with_approval("bash", &cmd, None)));
+        // A signed override lifts a git-safety deny on `check`, but not on this path.
+        let push_main = json!({"command": "git push origin main"});
+        let op = OverridePolicy::new(
+            deny_bash_policy(),
+            config_override("git-safety.push-main", "hotfix"),
+            Some("git-safety.push-main".to_string()),
+        );
+        assert_eq!(op.check("bash", &push_main, None), PolicyDecision::Allow);
+        let _ = super::take_last_override();
+        assert!(matches!(
+            op.check_with_approval("bash", &push_main, None),
+            Approval::Decided(PolicyDecision::Deny { .. })
+        ));
+        assert!(super::take_last_override().is_none());
+    }
+
+    #[test]
+    fn a_session_rule_pre_answers_only_the_same_rule_and_action() {
+        let mut rules = SessionRules::default();
+        let ls = json!({"command": "ls -l"});
+        rules.allow("tier.approval-required", "bash", &ls);
+        assert!(rules.pre_answers(
+            "tier.approval-required",
+            "bash",
+            &json!({"command": "ls -l"})
+        ));
+        assert!(!rules.pre_answers(
+            "tier.approval-required",
+            "bash",
+            &json!({"command": "ls -l; rm -rf ~"})
+        ));
+        assert!(!rules.pre_answers("tier.approval-required", "bash", &json!({"command": "ls"})));
+        assert!(!rules.pre_answers("tier.other-rule", "bash", &ls));
+        rules.allow(
+            "tier.approval-required",
+            "bash",
+            &json!({"command": "ls -l"}),
+        );
+        assert_eq!(rules.list().len(), 1, "the same action is one rule");
+    }
+
+    /// Review r1 (#685): nothing that changes what runs is normalised away.
+    #[test]
+    fn a_session_rule_never_covers_a_different_parse_or_wider_confinement() {
+        let mut rules = SessionRules::default();
+        rules.allow(
+            "tier.approval-required",
+            "bash",
+            &json!({"command": "echo a b"}),
+        );
+        let rule = "tier.approval-required";
+        assert!(
+            !rules.pre_answers(rule, "bash", &json!({"command": "echo\na b"})),
+            "newline separates commands"
+        );
+        assert!(
+            !rules.pre_answers(rule, "bash", &json!({"command": "echo  a b"})),
+            "no whitespace collapse"
+        );
+        assert!(!rules.pre_answers(
+            rule,
+            "bash",
+            &json!({"command": "echo a b", "dangerouslyDisableSandbox": true})
+        ));
+        let confined = json!({"command": "./build.sh", "filesystemMode": "workspace-only"});
+        rules.allow(rule, "bash", &confined);
+        assert!(
+            !rules.pre_answers(rule, "bash", &json!({"command": "./build.sh"})),
+            "confinement dropped"
+        );
+        assert!(rules.pre_answers(
+            rule,
+            "bash",
+            &json!({"filesystemMode": "workspace-only", "command": "./build.sh"})
+        ));
+    }
+
+    #[test]
+    fn normalised_action_is_exact_and_key_order_independent() {
+        assert_eq!(
+            normalised_action("bash", &json!({"command": " a \t b "})),
+            r#"bash: {"command":" a \t b "}"#
+        );
+        assert_eq!(
+            normalised_action("edit_file", &json!({"b": 1, "a": 2})),
+            normalised_action("edit_file", &json!({"a": 2, "b": 1}))
+        );
+        assert_ne!(
+            normalised_action("edit_file", &json!({"path": "x"})),
+            normalised_action("write_file", &json!({"path": "x"}))
+        );
     }
 }

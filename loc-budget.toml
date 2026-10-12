@@ -727,7 +727,8 @@ max = 48100
 # 2664 -> 2682 (chela#624): TaskState::callback_passed unit test.
 # 2682 -> 2685 (chela#624, PR #643 review r1): work_acs_passed assertions.
 chela-context = 2685
-chela-hooks = 215
+# 215 -> 251 (chela#651 P1b): hook layer forwards an approval Ask; a hook deny wins.
+chela-hooks = 251
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
@@ -834,7 +835,8 @@ chela-kernel = 9257
 # marker paths, compound subcommands, metadata allows, benign allows.
 # 1384 -> 1512 (chela#286 Steps 5+6): TierPolicy + OverridePolicy tests.
 # 1512 -> 1585 (chela#625): SelfTestPolicy allow/deny matrix + escaping/clipping tests.
-chela-policy = 1585
+# 1585 -> 1777 (chela#651 P1b, review r1): check_with_approval per wrapper, chain deny-wins, exact session-rule keys.
+chela-policy = 1777
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -972,7 +974,7 @@ chela-tools = 7977
 # best-effort child diagnostics.
 # 3283 -> 3365 (chela#651 P1a-int): seq gap-free across turn_retry/compact and multi-line framed prompt tests (Warden r21).
 # 3365 -> 3493 (chela#678): hold-until-process_start ordering tests (held, unheld, a failed flush write).
-chela-transport = 3493
+chela-transport = 3529
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -1043,4 +1045,5 @@ chela-transport = 3493
 # 3112 -> 3122 (chela#651 P1a review r6, PR #664): attach fail-closed reason mapping test.
 # 3122 -> 3153 (chela#651 P1a L2 round B, PR #664): failed turn emits error then turn_end test.
 # 3153 -> 3250 (chela#651 P1a-int): interrupt_pending emission and second-signal escalation tests.
-chela = 3250
+# 3250 -> 3312 (chela#651 P1b, review r1): --approval-channel parse (incl. never dropped on orchestrate/supervise) and ptrace_scope boundary tests.
+chela = 3312

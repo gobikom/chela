@@ -171,6 +171,9 @@ pub struct ReaderContext {
     pub sink: Arc<dyn ReaderEventSink>,
     pub interrupt: Arc<dyn InterruptSink>,
     pub demux: Arc<Demux>,
+    /// chela#651 P1b: the session started with `--approval-channel`. Without it,
+    /// frames that carry the user's authority are refused `no_human_channel`.
+    pub human_channel: bool,
 }
 
 /// Spawn the reader thread.
@@ -395,6 +398,14 @@ impl Reader {
                     let _ = self.sender.send(ReaderMessage::WorkQueued);
                 }
             }
+            // chela#651 P1b: frames that carry the user's authority need the
+            // human channel; checked before the phase, so a session without it
+            // never accepts one, whatever this build routes.
+            FrameKind::ApprovalAnswer | FrameKind::UserShell | FrameKind::PlanDecision
+                if !self.context.human_channel =>
+            {
+                ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
+            }
             FrameKind::ApprovalAnswer
             | FrameKind::UserShell
             | FrameKind::ReadFile
@@ -544,6 +555,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(true)
+    }
+
+    fn fixture_with(human_channel: bool) -> Fixture {
         let (sender, receiver) = mpsc::channel();
         let sink = Arc::new(RecordingSink::default());
         let interrupt = Arc::new(RecordingInterrupt::default());
@@ -554,6 +569,7 @@ mod tests {
                 sink: sink.clone(),
                 interrupt: interrupt.clone(),
                 demux: demux.clone(),
+                human_channel,
             },
             sender,
             aggregate: RejectAggregator::default(),
@@ -751,6 +767,40 @@ mod tests {
                 AckStatus::Rejected,
                 Some(RejectReason::UnsupportedInThisPhase)
             )]
+        );
+    }
+
+    /// chela#651 P1b: without `--approval-channel`, every frame that carries the
+    /// user's authority is refused `no_human_channel`; other P1c types keep
+    /// `unsupported_in_this_phase`.
+    #[test]
+    fn authority_frames_need_the_human_channel() {
+        let mut f = fixture_with(false);
+        f.reader.handle(work("user_shell", "u1", 1));
+        f.reader.handle(work("plan_decision", "p1", 2));
+        f.reader.handle(work("approval_answer", "a1", 3));
+        f.reader.handle(work("read_file", "r1", 4));
+        let no_channel = Some(RejectReason::NoHumanChannel);
+        assert_eq!(
+            acks(&f),
+            vec![
+                ("u1".to_string(), AckStatus::Rejected, no_channel),
+                ("p1".to_string(), AckStatus::Rejected, no_channel),
+                ("a1".to_string(), AckStatus::Rejected, no_channel),
+                (
+                    "r1".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::UnsupportedInThisPhase)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_human_channel_is_the_wire_name() {
+        assert_eq!(
+            serde_json::to_value(RejectReason::NoHumanChannel).expect("json"),
+            "no_human_channel"
         );
     }
 }

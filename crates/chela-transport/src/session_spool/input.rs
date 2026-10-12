@@ -353,6 +353,10 @@ pub enum RejectReason {
     NoTurnRunning,
     /// A P1b–P1d frame type that this build does not route yet.
     UnsupportedInThisPhase,
+    /// chela#651 P1b: a frame that carries the user's authority (`user_shell`,
+    /// `plan_decision`, `approval_answer`) arrived on a session started without
+    /// `--approval-channel`.
+    NoHumanChannel,
 }
 
 /// What the verifier did with one input line.

@@ -215,6 +215,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         input_format: None,
         session_dir: None,
         detach: false,
+        approval_channel: false,
     }) {
         Ok(b) => b,
         Err(code) => {

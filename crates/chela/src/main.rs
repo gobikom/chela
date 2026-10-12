@@ -91,6 +91,11 @@ OPTIONS:
                           the session closed (exit 10).
         --detach              With --session-dir: self-daemonise after the auth_init
                           handshake; prints a detached+pid JSON line once ready.
+        --approval-channel    With --input-format stream-json: a human answers on this
+                          authenticated channel (user_shell, plan_decision and
+                          approval_answer frames are refused without it). The kernel
+                          makes itself non-dumpable and refuses to start unless
+                          kernel.yama.ptrace_scope is at least 1.
         --attach <dir>        Rejoin a session dir: replay events.ndjson then follow it
                           live; stdin lines (already-signed frames) are appended
                           verbatim to the input spool.
@@ -201,7 +206,16 @@ fn main() -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
-        Ok(Cli::Interactive(options)) => exit(run_interactive(options)),
+        Ok(Cli::Interactive(options)) => {
+            // chela#651 P1b: harden before any thread or child exists; a refusal is a
+            // usage error that names the reason.
+            if options.approval_channel {
+                if let Err(message) = session_mode::harden_for_approval_channel() {
+                    return usage_failure(&message);
+                }
+            }
+            exit(run_interactive(options))
+        }
         Ok(Cli::Attach(options)) => exit(session_mode::run_attach(options)),
         Ok(Cli::Orchestrate(opts)) => {
             let chela_bin = std::env::var_os("CHELA_BIN")
@@ -243,16 +257,18 @@ fn main() -> ProcessExitCode {
                 u8::try_from(chela_orchestrate::supervise::run_supervise(args)).unwrap_or(10),
             )
         }
-        Err(message) => {
-            eprintln!("chela: {message}\n");
-            eprint!("{USAGE}");
-            // Emit a terminal error event so a stream-parsing consumer gets a
-            // structured signal rather than an empty stdout + exit code (chela#116 item 2).
-            // Parse errors happen before format is resolved — use stream-json (safe default).
-            let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::StreamJson);
-            exit(fail(&emitter, ExitCode::Internal, "usage", &message))
-        }
+        Err(message) => usage_failure(&message),
     }
+}
+
+fn usage_failure(message: &str) -> ProcessExitCode {
+    eprintln!("chela: {message}\n");
+    eprint!("{USAGE}");
+    // Emit a terminal error event so a stream-parsing consumer gets a
+    // structured signal rather than an empty stdout + exit code (chela#116 item 2).
+    // Parse errors happen before format is resolved — use stream-json (safe default).
+    let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::StreamJson);
+    exit(fail(&emitter, ExitCode::Internal, "usage", message))
 }
 
 fn exit(code: ExitCode) -> ProcessExitCode {
@@ -331,6 +347,9 @@ struct CommonOptions {
     /// chela#651 P1a: `--detach` — self-daemonising bootstrap (session-dir
     /// mode only).
     detach: bool,
+    /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
+    /// authenticated channel. Requires framed input; hardened at startup.
+    approval_channel: bool,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -518,6 +537,7 @@ impl Cli {
         let mut input_format: Option<InputFormat> = None;
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
+        let mut approval_channel = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -718,6 +738,10 @@ impl Cli {
                     detach = true;
                     index += 1;
                 }
+                "--approval-channel" => {
+                    approval_channel = true;
+                    index += 1;
+                }
                 "--from-seq" => {
                     from_seq =
                         Some(value("--from-seq")?.parse::<u64>().map_err(|_| {
@@ -762,10 +786,11 @@ impl Cli {
             || detach
             || attach_dir.is_some()
             || from_seq.is_some()
-            || steal;
+            || steal
+            || approval_channel;
         if session_flag && (orchestrate || supervise || result_path.is_some()) {
             return Err(
-                "--input-format/--session-dir/--detach/--attach/--from-seq/--steal cannot be combined with --orchestrate, --supervise or --result"
+                "--input-format/--session-dir/--detach/--attach/--from-seq/--steal/--approval-channel cannot be combined with --orchestrate, --supervise or --result"
                     .to_string(),
             );
         }
@@ -954,9 +979,10 @@ impl Cli {
             if prompt.is_some() || interactive {
                 return Err("--attach is mutually exclusive with -p and --interactive".to_string());
             }
-            if session_dir.is_some() || detach || input_format.is_some() {
+            if session_dir.is_some() || detach || input_format.is_some() || approval_channel {
                 return Err(
-                    "--attach is mutually exclusive with --session-dir, --detach and --input-format"
+                    "--attach is mutually exclusive with --session-dir, --detach, \
+                     --input-format and --approval-channel"
                         .to_string(),
                 );
             }
@@ -980,6 +1006,13 @@ impl Cli {
         }
         if input_format.is_some() && !interactive {
             return Err("--input-format requires --interactive".to_string());
+        }
+        if approval_channel && input_format.is_none() {
+            return Err(
+                "--approval-channel requires --input-format stream-json (an authenticated, \
+                 framed session)"
+                    .to_string(),
+            );
         }
 
         // Env supplement, merged AFTER argv so either source can add: split on
@@ -1025,6 +1058,7 @@ impl Cli {
                 input_format,
                 session_dir,
                 detach,
+                approval_channel,
             }));
         }
 
@@ -3225,6 +3259,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         input_format: None,
         session_dir: None,
         detach: false,
+        approval_channel: false,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -5345,6 +5380,48 @@ mod tests {
         list.iter().map(|s| (*s).to_string()).collect()
     }
 
+    /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and
+    /// cannot ride on `--attach`.
+    #[test]
+    fn approval_channel_requires_framed_input_and_is_not_an_attach_flag() {
+        let plain = Cli::parse(&args(&["--interactive", "--approval-channel"]));
+        assert!(
+            matches!(&plain, Err(m) if m.contains("--approval-channel requires --input-format")),
+            "plain interactive must be refused"
+        );
+        let attach = Cli::parse(&args(&["--attach", "/tmp/x", "--approval-channel"]));
+        assert!(matches!(&attach, Err(m) if m.contains("--approval-channel")));
+        let framed = Cli::parse(&args(&[
+            "--interactive",
+            "--input-format",
+            "stream-json",
+            "--approval-channel",
+        ]));
+        let Ok(Cli::Interactive(options)) = framed else {
+            panic!("framed --approval-channel must parse");
+        };
+        assert!(options.approval_channel);
+        let Ok(Cli::Interactive(options)) =
+            Cli::parse(&args(&["--interactive", "--input-format", "stream-json"]))
+        else {
+            panic!("framed input must parse");
+        };
+        assert!(!options.approval_channel, "off unless asked for");
+        // Never silently dropped on the orchestrate/supervise/result early returns.
+        for extra in [
+            &["--orchestrate", "--tasks", "t.json"][..],
+            &["--supervise", "-p", "x"][..],
+        ] {
+            let mut argv = extra.to_vec();
+            argv.push("--approval-channel");
+            let parsed = Cli::parse(&args(&argv));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains("--approval-channel cannot be combined")),
+                "{argv:?}"
+            );
+        }
+    }
+
     /// Shared sink for chela#282 tests: records every emitted envelope line so
     /// the tests can assert on the wire stream a consumer actually sees.
     struct EventRecorder {
@@ -6712,6 +6789,7 @@ truncated-stream gap"
                 input_format: None,
                 session_dir: None,
                 detach: false,
+                approval_channel: false,
             })
         );
     }
@@ -6741,6 +6819,7 @@ truncated-stream gap"
                 input_format: None,
                 session_dir: None,
                 detach: false,
+                approval_channel: false,
             })
         );
     }
@@ -6783,6 +6862,7 @@ truncated-stream gap"
                 input_format: None,
                 session_dir: None,
                 detach: false,
+                approval_channel: false,
             })
         );
     }
@@ -7306,6 +7386,7 @@ truncated-stream gap"
                 input_format: None,
                 session_dir: None,
                 detach: false,
+                approval_channel: false,
             })
         );
     }

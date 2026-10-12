@@ -2,7 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use chela_policy::{is_command_tool, PolicyContext, PolicyDecision, PolicyEngine};
+use chela_policy::{is_command_tool, Approval, PolicyContext, PolicyDecision, PolicyEngine};
 use serde_json::Value;
 use wait_timeout::ChildExt;
 
@@ -289,6 +289,30 @@ impl PolicyEngine for HookPolicyEngine {
     fn policy_id(&self) -> &'static str {
         "hook-policy"
     }
+
+    /// chela#651 P1b: hooks still run on an `Ask` — a hook denial is a non-tier deny
+    /// and wins over the request; a core denial is returned unchanged.
+    fn check_with_approval(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        ctx: Option<&PolicyContext>,
+    ) -> Approval {
+        let core = self.inner.check_with_approval(tool_name, input, ctx);
+        if matches!(core, Approval::Decided(ref d) if !matches!(d, PolicyDecision::Allow)) {
+            return core;
+        }
+        match self
+            .hook_engine
+            .run_pre_tool_use(tool_name, &input.to_string())
+        {
+            Ok(()) => core,
+            Err(reason) => Approval::Decided(PolicyDecision::Deny {
+                policy_id: "hook.pre-tool-use".into(),
+                reason,
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +464,44 @@ mod tests {
             PolicyDecision::Deny { .. }
         ));
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    fn require_approval_for_bash() -> Box<dyn PolicyEngine> {
+        Box::new(chela_policy::TierPolicy::new(
+            [("bash".to_string(), chela_policy::ToolTier::RequireApproval)].into(),
+            chela_policy::ToolTier::AutoAllow,
+        ))
+    }
+
+    /// chela#651 P1b: the hook layer forwards an `Ask`, and still runs its hooks on
+    /// one — a hook denial is a non-tier deny and wins over the request.
+    #[test]
+    fn hook_policy_engine_forwards_ask_and_a_hook_deny_wins() {
+        let input = serde_json::json!({"command": "ls"});
+        let passing = HookEngine::new(HooksSection {
+            pre_tool_use: vec![hook(
+                "bash",
+                vec!["sh".into(), "-c".into(), "exit 0".into()],
+            )],
+            post_tool_use: vec![],
+        });
+        let engine = HookPolicyEngine::new(require_approval_for_bash(), passing);
+        assert!(matches!(
+            engine.check_with_approval("bash", &input, None),
+            Approval::Ask { .. }
+        ));
+        let denying = HookEngine::new(HooksSection {
+            pre_tool_use: vec![hook(
+                "bash",
+                vec!["sh".into(), "-c".into(), "exit 1".into()],
+            )],
+            post_tool_use: vec![],
+        });
+        let engine = HookPolicyEngine::new(require_approval_for_bash(), denying);
+        assert!(matches!(
+            engine.check_with_approval("bash", &input, None),
+            Approval::Decided(PolicyDecision::Deny { ref policy_id, .. }) if policy_id == "hook.pre-tool-use"
+        ));
     }
 
     #[test]

@@ -245,7 +245,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame without `mac`). Session events:
     `input_ack {input_id, status: accepted|rejected, reason?}` for every authenticated
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
-    `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`;
+    `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
+    `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer` carry the
+    user's authority and are refused unless the kernel started with `--approval-channel`,
+    which requires framed input, makes the kernel non-dumpable and refuses to start unless
+    `kernel.yama.ptrace_scope` ≥ 1);
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
     and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`

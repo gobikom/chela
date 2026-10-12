@@ -88,6 +88,48 @@ impl InterruptSink for TokenInterrupt {
     }
 }
 
+/// chela#651 P1b K-hardening for `--approval-channel`: called before any thread or
+/// child exists. Refuses to start unless `kernel.yama.ptrace_scope` is at least 1 (so
+/// no descendant — MCP server, provider, tool — can ptrace the kernel and read K),
+/// then makes the process non-dumpable (`/proc/<pid>/mem` and core dumps closed to
+/// same-uid readers). Each refusal names its reason; the caller turns it into a usage
+/// error.
+///
+/// # Errors
+/// The reason the approval channel cannot be offered on this host.
+pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
+    approval_channel_ptrace_scope(
+        std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .ok()
+            .as_deref(),
+    )?;
+    // SAFETY: prctl(PR_SET_DUMPABLE) takes plain integer arguments and touches no memory.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "--approval-channel refused: prctl(PR_SET_DUMPABLE, 0) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// The ptrace-scope half of [`harden_for_approval_channel`], over the file's raw text
+/// (`None` = unreadable) so the boundary cases are testable on any host.
+fn approval_channel_ptrace_scope(raw: Option<&str>) -> Result<(), String> {
+    match raw.map(str::trim).map(str::parse::<u8>) {
+        Some(Ok(scope)) if scope >= 1 => Ok(()),
+        Some(Ok(scope)) => Err(format!(
+            "--approval-channel refused: kernel.yama.ptrace_scope is {scope}; it must be at \
+             least 1 so a spawned tool cannot ptrace the kernel"
+        )),
+        Some(Err(_)) | None => Err(
+            "--approval-channel refused: kernel.yama.ptrace_scope is unreadable or not a \
+             number (is Yama enabled?); it must be at least 1"
+                .to_string(),
+        ),
+    }
+}
+
 /// The terminal-signal set (SIGTERM/SIGINT/SIGHUP).
 fn terminal_sigset() -> Result<libc::sigset_t, String> {
     // SAFETY: sigset_t manipulation only.
@@ -476,6 +518,7 @@ fn run_framed_loop(
     options.output_format = OutputFormat::StreamJson;
     let (agent_id, _) = chela_kernel::agent_config();
     let session_dir = options.session_dir.clone();
+    let human_channel = options.approval_channel;
     let emitter = match &session_dir {
         None => StreamEmitter::stdout(&agent_id),
         Some(dir) => {
@@ -572,6 +615,7 @@ fn run_framed_loop(
                 emitter: emitter.clone(),
             }),
             demux: demux.clone(),
+            human_channel,
         },
     );
 
@@ -967,6 +1011,24 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#651 P1b: the approval channel needs Yama ptrace_scope ≥ 1; anything else,
+    /// including an unreadable or non-numeric value, refuses with the reason.
+    #[test]
+    fn approval_channel_ptrace_scope_boundaries() {
+        for ok in ["1", "1\n", " 2", "3\n"] {
+            assert_eq!(approval_channel_ptrace_scope(Some(ok)), Ok(()), "{ok:?}");
+        }
+        let zero = approval_channel_ptrace_scope(Some("0\n")).expect_err("0 refused");
+        assert!(zero.contains("ptrace_scope is 0"), "{zero}");
+        for bad in [None, Some(""), Some("yes"), Some("-1")] {
+            let error = approval_channel_ptrace_scope(bad).expect_err("refused");
+            assert!(
+                error.contains("unreadable or not a number"),
+                "{bad:?}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn session_failure_maps_each_fail_closed_reason() {
