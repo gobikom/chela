@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use chela_kernel::approval::{ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause};
 use chela_kernel::interrupt::CancellationToken;
+use chela_kernel::{UserShellLedger, UserShellOutcome};
 use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
-    read_auth_init, wait_readable, FrameVerifier, RejectReason, SessionKey,
+    read_auth_init, wait_readable, FrameKind, FrameVerifier, RejectReason, SessionKey,
 };
 use chela_transport::session_spool::reader::{
     spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
@@ -741,6 +742,7 @@ fn run_framed_loop(
 
     let mut tasks_completed: u32 = 0;
     let mut last_work = Instant::now();
+    let mut ledger = UserShellLedger::default();
     let (code, reason) = match &reader {
         Err(error) => {
             elog!("chela: input reader failed to start: {error}");
@@ -796,11 +798,39 @@ fn run_framed_loop(
                     );
                     continue 'session;
                 }
-                let text = frame
-                    .payload
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
+                let field = |name: &str| {
+                    frame
+                        .payload
+                        .get(name)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                };
+                // chela#651 P1c: user requests run here, between turns, never as a turn.
+                if frame.kind != FrameKind::Prompt {
+                    demux.set_turn_running(false);
+                    let id = frame.id().unwrap_or("");
+                    if frame.kind == FrameKind::UserShell {
+                        let event = user_shell(runtime, &mut ledger, id, field("command"));
+                        emitter.emit_lossy(&event);
+                    } else if !ledger.share(field("shell_id")) {
+                        emitter.emit_lossy(&Event::Error {
+                            code: "share_unknown".to_string(),
+                            fatal: false,
+                            message: format!(
+                                "share: no shareable user_shell `{}`",
+                                field("shell_id")
+                            ),
+                        });
+                    }
+                    last_work = Instant::now();
+                    if let Some(end) =
+                        terminal_condition(&emitter, signals, &session_dir, last_work)
+                    {
+                        break 'session end;
+                    }
+                    continue;
+                }
+                let text = ledger.prompt_with_shared(field("text"));
                 let result = runtime.run_turn(text);
                 demux.set_turn_running(false);
                 tasks_completed += 1;
@@ -835,6 +865,35 @@ fn run_framed_loop(
         write_status_best_effort(dir, status);
     }
     code
+}
+
+/// chela#651 P1c (K3): run a `user_shell` command and shape its result event;
+/// a run is kept in `ledger` so the user can `share` it.
+fn user_shell<C, T>(
+    runtime: &mut chela_kernel::ConversationRuntime<C, T>,
+    ledger: &mut UserShellLedger,
+    id: &str,
+    command: &str,
+) -> Event
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    let (exit_code, output, truncated, blocked) = match runtime.run_user_shell(command) {
+        UserShellOutcome::Ran(run) => {
+            ledger.record(id, command, &run);
+            (run.exit_code, run.output, run.truncated, None)
+        }
+        UserShellOutcome::Blocked { policy_id, reason } => (None, reason, false, Some(policy_id)),
+        UserShellOutcome::Failed(error) => (None, error, false, None),
+    };
+    Event::UserShellResult {
+        id: id.to_string(),
+        exit_code,
+        output,
+        truncated,
+        blocked,
+    }
 }
 
 fn process_start(model: String, skill_count: usize, mcp_server_count: usize) -> Event {

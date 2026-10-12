@@ -840,7 +840,8 @@ chela-store = 414
 # 9257 -> 9509 (chela#651 P1b): approval gate mode x policy table, deny/timeout, session rule, edit re-evaluation.
 # 9509 -> 9571 (chela#651 P1b): skill bash steps go through the approval gate.
 # 9571 -> 9624 (chela#651 P1b 2/4, #686-8): the chain (hooks included) runs once per action.
-chela-kernel = 9624
+# 9624 -> 9726 (chela#651 P1c 1/N): user_shell waives only the tier approval (mutants: waive-all, no-waive); results enter the prompt only when shared.
+chela-kernel = 9726
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -946,7 +947,9 @@ chela-rpc = 1012
 # 7784 -> 7965 (chela#654): undelivered-only dropped_bytes tests on both streams, queue overflow, full cap, budget-limited.
 # 7965 -> 7977 (chela#654 r2): a check after finish does not count the worker drain as dropped, both streams.
 # 7977 -> 8025 (chela#651 P1b): agent/ bridge calls asked through the shared approval channel.
-chela-tools = 8025
+# 8025 -> 8068 (chela#651 P1c 1/N): user_shell results redacted then capped at 64 KiB, exit code, allow-list.
+# 8068 -> 8099 (chela#651 P1c 1/N review r1): a signal-killed user_shell has no exit code; a user command retires the read cache.
+chela-tools = 8099
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -989,7 +992,8 @@ chela-tools = 8025
 # 3283 -> 3365 (chela#651 P1a-int): seq gap-free across turn_retry/compact and multi-line framed prompt tests (Warden r21).
 # 3365 -> 3493 (chela#678): hold-until-process_start ordering tests (held, unheld, a failed flush write).
 # 3493 -> 3712 (chela#651 P1b): no_human_channel reader rejection (1/4); approval registry and reader routing (3/4); registry close and withdraw-reports-delivery (3/4 review r1).
-chela-transport = 3712
+# 3712 -> 3741 (chela#651 P1c 1/N): user_shell and share queued as work, need their field and the human channel.
+chela-transport = 3741
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

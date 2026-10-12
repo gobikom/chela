@@ -287,6 +287,103 @@ pub trait ToolExecutor {
     /// [`Self::set_context_pct`]: the workspace is full of `ToolExecutor` impls
     /// in tests, and an executor with no cache has nothing to drop.
     fn invalidate_tool_cache(&mut self) {}
+
+    /// chela#651 P1c (K3): run a command the USER typed (`user_shell`), after the
+    /// runtime's policy check. The same shell as the model's `bash` (sandbox,
+    /// secret env, redaction), but the result goes to the client, not the model.
+    /// The default refuses: an executor with no shell has none to lend.
+    ///
+    /// # Errors
+    /// Returns the reason the command could not be run.
+    fn run_user_shell(&mut self, _command: &str) -> Result<UserShellRun, ToolError> {
+        Err(ToolError::new(
+            "user_shell is not supported by this executor",
+        ))
+    }
+}
+
+/// chela#651 P1c (K3): what a `user_shell` command produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserShellRun {
+    /// `None` when the command did not exit normally (killed, timed out, unreaped).
+    pub exit_code: Option<i32>,
+    /// stdout then stderr, redacted, at most [`USER_SHELL_OUTPUT_MAX_BYTES`].
+    pub output: String,
+    /// The output is incomplete (the 64 KiB cap, the shell's own cap, a read error).
+    pub truncated: bool,
+}
+
+/// chela#651 P1c: the `user_shell_result.output` ceiling.
+pub const USER_SHELL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+
+/// chela#651 P1c (K3): the user's recent `user_shell` outputs, kept so a later
+/// `share {shell_id}` can put one into the model's context. Nothing reaches the
+/// model unless shared; sharing queues it for the NEXT prompt only.
+#[derive(Debug, Default)]
+pub struct UserShellLedger {
+    recent: std::collections::VecDeque<(String, String)>,
+    shared: Vec<String>,
+}
+
+/// How many `user_shell` results stay shareable.
+pub const USER_SHELL_SHAREABLE: usize = 16;
+
+impl UserShellLedger {
+    /// Keep a command's result shareable under its frame id (the oldest goes first).
+    pub fn record(&mut self, id: &str, command: &str, run: &UserShellRun) {
+        let code = run
+            .exit_code
+            .map_or_else(|| "none".to_string(), |c| c.to_string());
+        let note = if run.truncated {
+            " (output truncated)"
+        } else {
+            ""
+        };
+        let block = format!(
+            "[the user ran a shell command and shared its output]\n$ {command}\nexit code: {code}{note}\n{}",
+            run.output
+        );
+        if self.recent.len() == USER_SHELL_SHAREABLE {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((id.to_string(), block));
+    }
+
+    /// Queue `shell_id`'s result for the next prompt; `false` when it is unknown.
+    pub fn share(&mut self, shell_id: &str) -> bool {
+        match self.recent.iter().position(|(id, _)| id == shell_id) {
+            Some(at) => {
+                let (_, block) = self.recent.remove(at).unwrap_or_default();
+                self.shared.push(block);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The prompt text with every shared result in front of it (drains them).
+    pub fn prompt_with_shared(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        for block in self.shared.drain(..) {
+            out.push_str(&block);
+            out.push_str("\n\n");
+        }
+        out.push_str(text);
+        out
+    }
+}
+
+/// chela#651 P1c (K3): the result of [`ConversationRuntime::run_user_shell`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserShellOutcome {
+    Ran(UserShellRun),
+    /// A policy layer other than the tier rule denied it; nothing ran.
+    Blocked {
+        policy_id: String,
+        reason: String,
+    },
+    /// The executor could not run it.
+    Failed(String),
 }
 
 /// chela#303: a parsed skill, ready for the runtime to drive.
@@ -1480,6 +1577,56 @@ where
             usage: self.usage_tracker.cumulative_usage(),
             context_exhausted: false,
             ended: TurnEnd::Interrupted,
+        }
+    }
+
+    /// chela#651 P1c (K3): run a command the user typed. The complete policy
+    /// chain decides, with ONE waiver: the tier rule's `RequireApproval`
+    /// ([`chela_policy::Approval::Ask`]), because the user is the approver. Every
+    /// other layer's deny (command safety, git-safety, secrets, hooks, phase,
+    /// headless) blocks. The result never enters the model's context here.
+    pub fn run_user_shell(&mut self, command: &str) -> UserShellOutcome {
+        let input = serde_json::json!({ "command": command }).to_string();
+        let ctx = self.task_policy_context();
+        let approval =
+            evaluate_with_approval(self.policy_engine.as_ref(), "bash", &input, ctx.as_ref());
+        let decision = match approval {
+            chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
+            chela_policy::Approval::Decided(decision) => decision,
+        };
+        let summary = truncate_with_marker(&input, 200);
+        match &decision {
+            PolicyDecision::Allow => self.observer.on_policy_evaluated(
+                "bash",
+                "allow",
+                self.policy_engine.policy_id(),
+                Some("user_shell: typed by the user"),
+                Some(&summary),
+            ),
+            PolicyDecision::Deny { policy_id, reason }
+            | PolicyDecision::DenyTerminal { policy_id, reason } => {
+                let verdict = if matches!(decision, PolicyDecision::Deny { .. }) {
+                    "deny"
+                } else {
+                    "deny_terminal"
+                };
+                self.observer.on_policy_evaluated(
+                    "bash",
+                    verdict,
+                    policy_id,
+                    Some(reason),
+                    Some(&summary),
+                );
+                self.observer.on_policy_block(policy_id, reason);
+                return UserShellOutcome::Blocked {
+                    policy_id: policy_id.clone(),
+                    reason: reason.clone(),
+                };
+            }
+        }
+        match self.tool_executor.run_user_shell(command) {
+            Ok(run) => UserShellOutcome::Ran(run),
+            Err(error) => UserShellOutcome::Failed(error.to_string()),
         }
     }
 
@@ -11252,6 +11399,112 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     ..
                 } => output.clone(),
                 other => panic!("expected an error result, got {other:?}"),
+            }
+        }
+
+        /// Records each `user_shell` command it is actually asked to run.
+        struct UserShellExec(Rc<RefCell<Vec<String>>>);
+        impl ToolExecutor for UserShellExec {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Err(ToolError::new("no model tools in this test"))
+            }
+            fn run_user_shell(&mut self, command: &str) -> Result<crate::UserShellRun, ToolError> {
+                self.0.borrow_mut().push(command.to_string());
+                Ok(crate::UserShellRun {
+                    exit_code: Some(0),
+                    output: "out".to_string(),
+                    truncated: false,
+                })
+            }
+        }
+
+        impl SkillPreparer for UserShellExec {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("no skills in this test"))
+            }
+        }
+
+        /// Invariant (chela#651 P1c, AC-649-AB): a user_shell result reaches the
+        /// model only after `share`, only in the NEXT prompt, and only once; an
+        /// unknown or already-shared id is refused; only the newest 16 stay.
+        #[test]
+        fn user_shell_output_enters_the_prompt_only_when_shared() {
+            let run = |output: &str| crate::UserShellRun {
+                exit_code: Some(2),
+                output: output.to_string(),
+                truncated: true,
+            };
+            let mut ledger = crate::UserShellLedger::default();
+            ledger.record("u1", "git status", &run("SECRET-ISH OUTPUT"));
+            assert_eq!(
+                ledger.prompt_with_shared("hi"),
+                "hi",
+                "not shared: not in context"
+            );
+            assert!(!ledger.share("nope"));
+            assert!(ledger.share("u1"));
+            assert!(!ledger.share("u1"), "a result is shared once");
+            let prompt = ledger.prompt_with_shared("hi");
+            assert!(
+                prompt.contains("$ git status")
+                    && prompt.contains("exit code: 2 (output truncated)")
+            );
+            assert!(prompt.contains("SECRET-ISH OUTPUT") && prompt.ends_with("\n\nhi"));
+            assert_eq!(
+                ledger.prompt_with_shared("next"),
+                "next",
+                "the next prompt only"
+            );
+            for n in 0..=crate::USER_SHELL_SHAREABLE {
+                ledger.record(&format!("r{n}"), "true", &run(""));
+            }
+            assert!(!ledger.share("r0"), "the oldest falls out");
+            assert!(ledger.share(&format!("r{}", crate::USER_SHELL_SHAREABLE)));
+        }
+
+        /// Invariant (chela#651 P1c, AC-649-AB): a `user_shell` command runs only
+        /// when every layer but the tier rule allows it — the tier rule's
+        /// RequireApproval is the ONE waiver — and running it never touches the
+        /// model's context. Mutants: waive any deny (git-safety/secret rows go red);
+        /// do not waive Ask (the require-approval row goes red).
+        #[test]
+        fn user_shell_waives_only_the_tier_approval() {
+            let cases = [
+                ("require-approval only", "ls", true),
+                (
+                    "git-safety + require-approval",
+                    "git push origin main",
+                    false,
+                ),
+                ("secret + require-approval", "cat secret.env", false),
+            ];
+            for (label, command, runs) in cases {
+                let ran = Rc::new(RefCell::new(Vec::new()));
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: Vec::new(),
+                        calls: 0,
+                    },
+                    UserShellExec(ran.clone()),
+                    engine(),
+                    vec!["system".to_string()],
+                );
+                let outcome = runtime.run_user_shell(command);
+                assert_eq!(
+                    ran.borrow().len(),
+                    usize::from(runs),
+                    "{label}: {outcome:?}"
+                );
+                assert_eq!(
+                    matches!(outcome, crate::UserShellOutcome::Ran(_)),
+                    runs,
+                    "{label}: {outcome:?}"
+                );
+                assert!(
+                    runtime.session().messages.is_empty(),
+                    "{label}: user_shell never enters the model's context"
+                );
             }
         }
 

@@ -45,7 +45,7 @@ use chela_providers::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bash::{execute_bash, BashCommandInput};
+use crate::bash::{execute_bash, BashCommandInput, BashCommandOutput};
 use crate::file_ops::{
     edit_file, fingerprint_confined, glob_search, grep_search, read_file_fingerprinted, write_file,
     write_file_with_ctx, ConfinementContext, GrepSearchInput,
@@ -2157,6 +2157,55 @@ impl ToolExecutor for ChelaToolExecutor {
     fn invalidate_tool_cache(&mut self) {
         self.cache.bump_epoch();
     }
+
+    /// chela#651 P1c (K3): the model's `bash`, for a command the user typed —
+    /// same sandbox, same redaction, and the read cache is told a shell ran.
+    fn run_user_shell(&mut self, command: &str) -> Result<chela_kernel::UserShellRun, ToolError> {
+        if self
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|a| !a.contains("bash"))
+        {
+            return Err(ToolError::new("tool `bash` is not enabled"));
+        }
+        let input: BashCommandInput =
+            from_value(&serde_json::json!({ "command": command })).map_err(ToolError::new)?;
+        let out = execute_bash(input);
+        // As the model's `bash`: anything may have moved, whatever the outcome,
+        // so no cached result may be served as current after this (review r1).
+        self.cache.bump_epoch();
+        self.cache.note_shell_ran();
+        let out = out.map_err(|e| ToolError::new(self.redact_if_needed(e.to_string())))?;
+        Ok(user_shell_run(&out, |text| self.redact_if_needed(text)))
+    }
+}
+
+/// chela#651 P1c: shape a finished shell run for `user_shell_result` — stdout
+/// then stderr, redacted BEFORE the 64 KiB cut so no secret is left half-masked.
+fn user_shell_run(
+    out: &BashCommandOutput,
+    redact: impl Fn(String) -> String,
+) -> chela_kernel::UserShellRun {
+    let exit_code = match out.return_code_interpretation.as_deref() {
+        None if !out.interrupted => Some(0),
+        Some(code) => code.strip_prefix("exit_code:").and_then(|c| c.parse().ok()),
+        None => None,
+    };
+    let mut output = redact(format!("{}{}", out.stdout, out.stderr));
+    let mut truncated = out.output_truncated.unwrap_or(false);
+    if output.len() > chela_kernel::USER_SHELL_OUTPUT_MAX_BYTES {
+        let mut cut = chela_kernel::USER_SHELL_OUTPUT_MAX_BYTES;
+        while !output.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        output.truncate(cut);
+        truncated = true;
+    }
+    chela_kernel::UserShellRun {
+        exit_code,
+        output,
+        truncated,
+    }
 }
 
 #[must_use]
@@ -3704,6 +3753,75 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    /// chela#651 P1c (K3): a user_shell result is stdout+stderr, redacted BEFORE
+    /// the 64 KiB cut (a secret across the cut is masked whole), with the exit
+    /// code read from the shell's own report; any cut sets `truncated`.
+    #[test]
+    fn user_shell_results_are_redacted_then_capped() {
+        let out = |stdout: String, code: Option<&str>| -> crate::bash::BashCommandOutput {
+            serde_json::from_value(serde_json::json!({
+                "stdout": stdout, "stderr": "err\n", "interrupted": false,
+                "returnCodeInterpretation": code,
+            }))
+            .expect("output")
+        };
+        let mask = |t: String| t.replace("SECRET", "[REDACTED]");
+        let ok = super::user_shell_run(&out("hi\n".into(), None), mask);
+        assert_eq!(
+            (ok.exit_code, ok.output.as_str(), ok.truncated),
+            (Some(0), "hi\nerr\n", false)
+        );
+        let three = super::user_shell_run(&out(String::new(), Some("exit_code:3")), mask);
+        assert_eq!(three.exit_code, Some(3));
+        let capped = super::user_shell_run(&out(String::new(), Some("output_limit")), mask);
+        assert_eq!((capped.exit_code, capped.truncated), (None, false));
+        let max = chela_kernel::USER_SHELL_OUTPUT_MAX_BYTES;
+        let big = format!("{}SECRET{}", "a".repeat(max - 3), "é".repeat(10));
+        let cut = super::user_shell_run(&out(big, None), mask);
+        assert!(cut.truncated && cut.output.len() <= max);
+        assert!(
+            !cut.output.contains("SEC"),
+            "no half-masked secret: {}",
+            &cut.output[max - 8..]
+        );
+    }
+
+    /// chela#651 P1c review r1: a command killed by a signal has no exit code
+    /// (never `0`), and after a user command no cached result is served.
+    #[test]
+    fn a_killed_user_shell_has_no_exit_code_and_retires_the_cache() {
+        // A repeat search under the crate's own src (the workspace), for a string
+        // only this test contains.
+        let needle = ["a_killed_user_shell", "_has_no_exit_code"].concat();
+        let grep = serde_json::json!({ "pattern": needle, "path": "src" }).to_string();
+        let mut executor = ChelaToolExecutor::new();
+        executor.execute("grep_search", &grep).expect("grep");
+        let again = executor.execute("grep_search", &grep).expect("grep");
+        assert!(
+            again.contains("identical to an earlier"),
+            "a repeat call is served from the cache: {again}"
+        );
+        let killed = executor.run_user_shell("kill -9 $$").expect("ran");
+        assert_eq!(killed.exit_code, None, "a signal death is not exit 0");
+        let after = executor.execute("grep_search", &grep).expect("grep");
+        assert!(
+            !after.contains("identical to an earlier"),
+            "no stale stub after a user command: {after}"
+        );
+    }
+
+    #[test]
+    fn user_shell_runs_through_the_bash_tool_and_honours_the_allow_list() {
+        let mut executor = ChelaToolExecutor::new();
+        let run = executor
+            .run_user_shell("printf hi; exit 3")
+            .expect("user_shell runs");
+        assert_eq!((run.exit_code, run.output.as_str()), (Some(3), "hi"));
+        let allowed: BTreeSet<String> = ["read_file".to_string()].into();
+        let mut limited = ChelaToolExecutor::new().with_allowed_tools(allowed);
+        assert!(limited.run_user_shell("true").is_err());
+    }
+
     use super::{
         apply_message_cache_breakpoint, build_anthropic_request, build_cached_system_prompt,
         chela_tool_specs, classify_subprocess_error, convert_messages, execute_tool,

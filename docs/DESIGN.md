@@ -262,6 +262,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     pre-answers the same (rule, normalised action) for the rest of the session. A deny from any
     other layer (forbidden, git-safety, secret, phase, hook, headless) is never asked, and no
     other mode ever waits;
+    **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
+    in arrival order): `user_shell {command}` runs a command the user typed through the
+    complete `bash` policy chain with one waiver, the tier rule's `require_approval` (the user
+    is the approver); any other deny blocks it (`policy_block`, then `user_shell_result` with
+    `blocked: <policy_id>`). The result `user_shell_result {id, exit_code, output, truncated}`
+    (stdout then stderr, redacted, cut at 64 KiB) goes to the client only; the model sees it
+    only after `share {shell_id}` names it, and then only in the next prompt (the 16 newest
+    results stay shareable; an unknown one is `error {code: share_unknown}`). `share` uses
+    `shell_id` because a frame's own `id` must be unique;
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
     and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`

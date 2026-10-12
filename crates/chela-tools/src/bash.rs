@@ -648,12 +648,15 @@ fn interpret_return_code(
         Some(Incomplete::OutputCap) => Some(String::from("output_limit")),
         Some(Incomplete::ReadError(_)) => Some(String::from("output_read_error")),
         None if reap_failed => Some(String::from("reap_failed")),
-        None => status.and_then(|status| status.code()).and_then(|code| {
-            if code == 0 {
-                None
-            } else {
-                Some(format!("exit_code:{code}"))
-            }
+        // chela#651 P1c review r1: a death by signal has no code; it must not
+        // read as the `None` of a clean exit 0.
+        None => status.and_then(|status| match status.code() {
+            Some(0) => None,
+            Some(code) => Some(format!("exit_code:{code}")),
+            None => Some(format!(
+                "signal:{}",
+                std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0)
+            )),
         }),
     }
 }
@@ -1734,6 +1737,14 @@ mod tests {
             None,
             "a clean run stays unlabelled"
         );
+        // chela#651 P1c review r1: a signal death is labelled, never a clean exit.
+        let killed = std::os::unix::process::ExitStatusExt::from_raw(9);
+        assert_eq!(
+            interpret_return_code(None, false, Some(killed)).as_deref(),
+            Some("signal:9")
+        );
+        let clean = std::os::unix::process::ExitStatusExt::from_raw(0);
+        assert_eq!(interpret_return_code(None, false, Some(clean)), None);
         // Both at once: incomplete capture wins, by documented precedence.
         assert_eq!(
             interpret_return_code(Some(&Incomplete::OutputCap), true, None).as_deref(),

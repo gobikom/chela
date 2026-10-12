@@ -192,6 +192,17 @@ pub enum Event {
         rule: String,
         reason: String,
     },
+    /// chela#651 P1c (K3): the result of a `user_shell` frame `id`. Not in the
+    /// model's context unless the client sends `share {id}`. `blocked` carries
+    /// the denying policy id when nothing ran (the reason is on `policy_block`).
+    UserShellResult {
+        id: String,
+        exit_code: Option<i32>,
+        output: String,
+        truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blocked: Option<String>,
+    },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
     InterruptPending {
@@ -306,6 +317,7 @@ impl Event {
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
+            Self::UserShellResult { .. } => "user_shell_result",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",

@@ -382,13 +382,32 @@ impl Reader {
                 let _ = self.sender.send(ReaderMessage::End);
                 return false;
             }
-            FrameKind::Prompt => {
-                let has_text = frame
+            // chela#651 P1b: frames that carry the user's authority need the
+            // human channel; checked before the phase, so a session without it
+            // never accepts one, whatever this build routes.
+            FrameKind::ApprovalAnswer
+            | FrameKind::UserShell
+            | FrameKind::Share
+            | FrameKind::PlanDecision
+                if !self.context.human_channel =>
+            {
+                ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
+            }
+            // Work frames (chela#651 P1c adds `user_shell` and `share`): queued and
+            // run at turn boundaries in arrival order, so a user's command never
+            // races the agent's own tools. Each needs its one non-blank field.
+            FrameKind::Prompt | FrameKind::UserShell | FrameKind::Share => {
+                let field = match frame.kind {
+                    FrameKind::Prompt => "text",
+                    FrameKind::UserShell => "command",
+                    _ => "shell_id",
+                };
+                let has_field = frame
                     .payload
-                    .get("text")
+                    .get(field)
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|t| !t.trim().is_empty());
-                if !has_text {
+                if !has_field {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
                     return true;
                 }
@@ -404,23 +423,11 @@ impl Reader {
                     let _ = self.sender.send(ReaderMessage::WorkQueued);
                 }
             }
-            // chela#651 P1b: frames that carry the user's authority need the
-            // human channel; checked before the phase, so a session without it
-            // never accepts one, whatever this build routes.
-            FrameKind::ApprovalAnswer | FrameKind::UserShell | FrameKind::PlanDecision
-                if !self.context.human_channel =>
-            {
-                ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
-            }
             FrameKind::ApprovalAnswer => match self.context.approvals.answer(&frame.payload) {
                 Ok(()) => ack(AckStatus::Accepted, None),
                 Err(reason) => ack(AckStatus::Rejected, Some(reason)),
             },
-            FrameKind::UserShell
-            | FrameKind::ReadFile
-            | FrameKind::ExternalEdit
-            | FrameKind::Share
-            | FrameKind::PlanDecision => {
+            FrameKind::ReadFile | FrameKind::ExternalEdit | FrameKind::PlanDecision => {
                 ack(
                     AckStatus::Rejected,
                     Some(RejectReason::UnsupportedInThisPhase),
@@ -769,15 +776,43 @@ mod tests {
     #[test]
     fn unsupported_phase_types_are_acked_rejected() {
         let mut f = fixture();
-        f.reader.handle(work("user_shell", "u1", 1));
+        f.reader.handle(work("read_file", "r1", 1));
         assert_eq!(
             acks(&f),
             vec![(
-                "u1".to_string(),
+                "r1".to_string(),
                 AckStatus::Rejected,
                 Some(RejectReason::UnsupportedInThisPhase)
             )]
         );
+    }
+
+    /// chela#651 P1c: `user_shell` and `share` are work, queued in arrival order
+    /// behind prompts; each needs its own non-blank field (`command`, `shell_id`).
+    #[test]
+    fn user_shell_and_share_are_queued_as_work_and_need_their_field() {
+        let mut f = fixture();
+        let frame = |kind: &str, id: &str, n: u64, field: &str, value: &str| {
+            signed(serde_json::json!({"type": kind, "id": id, "epoch": 0, "n": n, field: value}))
+        };
+        f.reader
+            .handle(frame("user_shell", "u1", 1, "command", "git status"));
+        f.reader.handle(frame("share", "s1", 2, "shell_id", "u1"));
+        f.reader
+            .handle(frame("user_shell", "u2", 3, "text", "git status"));
+        f.reader.handle(frame("share", "s2", 4, "shell_id", "  "));
+        let malformed = Some(RejectReason::Malformed);
+        assert_eq!(
+            acks(&f),
+            vec![
+                ("u1".to_string(), AckStatus::Accepted, None),
+                ("s1".to_string(), AckStatus::Accepted, None),
+                ("u2".to_string(), AckStatus::Rejected, malformed),
+                ("s2".to_string(), AckStatus::Rejected, malformed),
+            ]
+        );
+        let queued: Vec<_> = f.demux.close_and_drain().iter().map(|w| w.kind).collect();
+        assert_eq!(queued, vec![FrameKind::UserShell, FrameKind::Share]);
     }
 
     /// chela#651 P1b: without `--approval-channel`, every frame that carries the
@@ -790,6 +825,7 @@ mod tests {
         f.reader.handle(work("plan_decision", "p1", 2));
         f.reader.handle(work("approval_answer", "a1", 3));
         f.reader.handle(work("read_file", "r1", 4));
+        f.reader.handle(work("share", "s1", 5));
         let no_channel = Some(RejectReason::NoHumanChannel);
         assert_eq!(
             acks(&f),
@@ -802,6 +838,7 @@ mod tests {
                     AckStatus::Rejected,
                     Some(RejectReason::UnsupportedInThisPhase)
                 ),
+                ("s1".to_string(), AckStatus::Rejected, no_channel),
             ]
         );
     }
