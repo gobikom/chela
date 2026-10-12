@@ -64,9 +64,14 @@ or the merger instead of by the executor, during chela#545 and after it:
   - It runs the branch's code with your privileges; it is not a sandbox.
 - A step that fails only on your host is **unverified on the runner**, not
   "pre-existing". Say so and leave it to the orchestrator to run it on goko.
-- Never edit `[budgets]` or `[total]` in `loc-budget.toml`. If the LOC gate blocks you,
-  report the per-crate numbers from `scripts/loc-gate.sh` in the PR; a budget change is
-  นุด's decision. `[test_loc_baseline]` changes only through `ci/update-loc-baselines.sh
+- Never edit `[budgets]` or `[total]` in `loc-budget.toml` except as a justified bump. If
+  the LOC gate blocks you, report the per-crate numbers from `scripts/loc-gate.sh` in the
+  PR. A cap raise lands in the PR that first uses it, with a comment next to each raised
+  row naming the issue, the rationale and the measured before/after LOC; Merger decides it
+  (soul-orchestra merger-policy `by_class.loc_bump`, chela#668 decision 3) and no approval
+  from นุด is involved. Adding one new crate is such a bump too (measured from zero,
+  soul-orchestra#1319). A PR that removes or renames a crate or budget key, adds more than one
+  crate, lowers a cap, or changes the LOC counter or its CI files is not. Never move code between crates to fit a cap. `[test_loc_baseline]` changes only through `ci/update-loc-baselines.sh
   --apply`, with the `# old -> new (chela#N): why` comment it asks for, and flagged in
   the PR for review.
 - Every new `*.rs` under `crates/*/src` needs a row in `vendor/MANIFEST.md` — for new

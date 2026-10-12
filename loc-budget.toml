@@ -20,6 +20,16 @@
 # also not spell that header literally, because ci/test-loc-gate.sh splits on its first
 # occurrence.
 
+#
+# Approval notes below are HISTORY (chela#668 decision 3, 2026-10-12): a row comment saying a
+# bump was "approved by นุด", is "pending นุด approval", or "stops and asks นุด again" no
+# longer binds. Since decision 3 a cap raise lands in the PR that first uses it with a comment
+# naming the issue, the rationale and the measured before/after LOC, and Merger decides it
+# (soul-orchestra merger-policy by_class.loc_bump). Never move code between crates to fit a cap.
+# A row comment saying per-crate caps may be rebalanced without asking no longer binds either:
+# lowering one cap to raise another is not a loc_bump, so Merger decides it under its other classes.
+# Row comments on the #651 T1 total raise state a structural limit, not an authorization: a PR
+# that adds one crate is a loc_bump measured from zero (soul-orchestra#1319).
 [budgets]
 # 6000 -> 6150 (chela#288): Memory as Loop Phase — MemoryConfig (+50),
 # recall/learn/observer events/argument builders (+360), AutoSkillTrigger (+10),
