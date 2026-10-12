@@ -1,0 +1,565 @@
+//! chela#651 P1b end to end: a real framed session with `--approval-channel`, a
+//! loopback Anthropic mock that asks for one `bash` call, and a client that signs
+//! frames with the session key.
+//!
+//! Invariants checked against the shipped binary:
+//! - Only a frame signed with K, naming the pending request id AND its action_hash,
+//!   can answer it; a forged or mismatched answer acts on nothing.
+//! - A denied call never runs; an approved one runs exactly once.
+//! - With the human channel the kernel is non-dumpable, so a same-uid process (an
+//!   MCP server, a provider, a tool child) cannot open `/proc/<kernel>/fd/0` to inject
+//!   lines; and K never appears in the event stream, the spool, stderr or kernel.log.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame, SessionKey};
+use serde_json::{json, Value};
+
+/// A fixed, test-only session key (32 bytes of 0x07, base64).
+const KEY_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+fn sse(blocks: &str, stop: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n\
+         {blocks}\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn bash_call_sse(command: &str) -> String {
+    let partial = serde_json::to_string(&json!({ "command": command }).to_string()).unwrap();
+    sse(
+        &format!(
+            "event: content_block_start\n\
+             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{{}}}}}}\n\n\
+             event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"
+        ),
+        "tool_use",
+    )
+}
+
+fn text_sse() -> String {
+    sse(
+        "event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n\
+         event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "end_turn",
+    )
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
+}
+
+/// Loopback Anthropic mock: the first request gets one `bash` call; any request that
+/// already carries a tool_result gets plain text.
+fn mock_provider(command: String) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let command = command.clone();
+            std::thread::spawn(move || {
+                let Some(body) = read_request(&mut stream) else {
+                    return;
+                };
+                let reply = if body.contains(r#""type":"tool_result""#) {
+                    text_sse()
+                } else {
+                    bash_call_sse(&command)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+    url
+}
+
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    events: Receiver<Value>,
+    seen: Vec<Value>,
+    key: SessionKey,
+    n: u64,
+    root: PathBuf,
+}
+
+impl Session {
+    fn start(tag: &str, command: &str, approval_channel: bool) -> Self {
+        let root = std::env::temp_dir().join(format!("chela-651-e2e-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "chela-home", "tmp"] {
+            std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+        }
+        std::fs::write(
+            root.join("chela-home/config.json"),
+            r#"{"tool_tiers":{"bash":"require_approval"}}"#,
+        )
+        .expect("config");
+        let url = mock_provider(command.replace("{root}", root.to_str().unwrap()));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args([
+            "--interactive",
+            "--input-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ]);
+        if approval_channel {
+            cmd.arg("--approval-channel");
+        }
+        let mut child = cmd
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", root.join("chela-home"))
+            .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn chela");
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#).expect("auth_init");
+        let stdout = child.stdout.take().expect("stdout");
+        let (sender, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    let _ = sender.send(value);
+                }
+            }
+        });
+        let key = parse_auth_init_line(&format!(r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#))
+            .expect("key");
+        let mut session = Self {
+            child,
+            stdin,
+            events,
+            seen: Vec::new(),
+            key,
+            n: 0,
+            root,
+        };
+        session.wait_for("process_start", |e| e["type"] == "process_start");
+        session
+    }
+
+    fn send(&mut self, mut frame: Value) {
+        self.n += 1;
+        frame["epoch"] = json!(0);
+        frame["n"] = json!(self.n);
+        writeln!(self.stdin, "{}", sign_frame(&self.key, &frame)).expect("write frame");
+    }
+
+    fn wait_for(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(event) => {
+                    self.seen.push(event.clone());
+                    if matches(&event) {
+                        return event;
+                    }
+                }
+                Err(_) => panic!("timed out waiting for {what}; saw {:#?}", self.seen),
+            }
+        }
+    }
+
+    fn ack(&mut self, id: &str) -> Value {
+        let id = id.to_string();
+        self.wait_for(&format!("input_ack {id}"), move |e| {
+            e["type"] == "input_ack" && e["input_id"] == id.as_str()
+        })
+    }
+
+    fn finish(mut self) -> (Vec<Value>, String, PathBuf) {
+        self.send(json!({"type": "end", "id": "end"}));
+        drop(self.stdin);
+        let _ = self.child.wait();
+        let mut stderr = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        // Drain until the reader thread hits EOF and drops its sender, so the absence
+        // checks the tests make on these events see every line the kernel wrote.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(event) => self.seen.push(event),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("stdout never reached EOF"),
+            }
+        }
+        assert!(
+            self.seen.iter().any(|e| e["type"] == "process_end"),
+            "the stream was read to its end: {:#?}",
+            self.seen
+        );
+        (self.seen, stderr, self.root)
+    }
+}
+
+fn answer(request: &Value, id: &str, decision: &str) -> Value {
+    json!({
+        "type": "approval_answer", "id": id,
+        "request_id": request["id"], "action_hash": request["action_hash"],
+        "decision": decision,
+    })
+}
+
+/// Verified by: a forged answer (signed with another key) and a mismatched one
+/// (wrong action_hash) act on nothing; the signed, matching allow runs the call once.
+#[test]
+fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
+    let mut session = Session::start("allow", "echo approved-ran >> {root}/ran.log", true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    assert_eq!(request["tier"], "require_approval");
+    assert_eq!(request["tool"], "bash");
+
+    // Forged: signed with a different key — no ack at all, only the aggregate.
+    let other = parse_auth_init_line(
+        r#"{"type":"auth_init","key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}"#,
+    )
+    .expect("other key");
+    let mut forged = answer(&request, "forged", "allow");
+    forged["epoch"] = json!(0);
+    forged["n"] = json!(99);
+    writeln!(session.stdin, "{}", sign_frame(&other, &forged)).expect("write forged");
+    // Mismatched hash, signed with K: rejected, request stays pending.
+    let mut mismatched = answer(&request, "mismatch", "allow");
+    mismatched["action_hash"] = json!("0".repeat(64));
+    session.send(mismatched);
+    let ack = session.ack("mismatch");
+    assert_eq!(ack["status"], "rejected");
+    assert_eq!(ack["reason"], "action_mismatch");
+
+    session.send(answer(&request, "a1", "allow"));
+    assert_eq!(session.ack("a1")["status"], "accepted");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, stderr, root) = session.finish();
+    assert!(
+        !events.iter().any(|e| e["input_id"] == "forged"),
+        "a forged answer gets no per-line ack"
+    );
+    let ran = std::fs::read_to_string(root.join("ran.log")).unwrap_or_default();
+    assert_eq!(ran.matches("approved-ran").count(), 1, "ran exactly once");
+    // K never leaves the client: not in the event stream, not in stderr.
+    let stream = events.iter().map(Value::to_string).collect::<String>();
+    assert!(!stream.contains(KEY_B64) && !stderr.contains(KEY_B64));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A denied call never runs, and its result says so.
+#[test]
+fn a_denied_call_never_runs() {
+    let mut session = Session::start("deny", "touch {root}/ran.marker", true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    session.send(answer(&request, "a1", "deny"));
+    assert_eq!(session.ack("a1")["status"], "accepted");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("the user denied"),
+        "{result}"
+    );
+    let (_, _, root) = session.finish();
+    assert!(
+        !root.join("ran.marker").exists(),
+        "a denied call must never run"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Without `--approval-channel` nothing waits: the same call is denied by the tier
+/// rule, no approval_request is ever emitted, and an answer frame is refused.
+#[test]
+fn without_the_flag_nothing_waits_and_answers_are_refused() {
+    let mut session = Session::start("noflag", "touch {root}/ran.marker", false);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true);
+    session.send(json!({
+        "type": "approval_answer", "id": "a1", "request_id": "x",
+        "action_hash": "0", "decision": "allow"
+    }));
+    assert_eq!(session.ack("a1")["reason"], "no_human_channel");
+    let (events, _, root) = session.finish();
+    assert!(!events.iter().any(|e| e["type"] == "approval_request"));
+    assert!(!root.join("ran.marker").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Adversarial child: a same-uid process tries to inject lines through the
+/// kernel's `/proc/<pid>/fd/0`. With the human channel the kernel is non-dumpable,
+/// so the open is refused; without it (control) the same open succeeds.
+#[test]
+fn a_same_uid_process_cannot_reach_the_kernel_stdin_through_proc() {
+    let open = |session: &Session| {
+        std::fs::OpenOptions::new().write(true).open(
+            Path::new("/proc")
+                .join(session.child.id().to_string())
+                .join("fd/0"),
+        )
+    };
+    let control = Session::start("proc-control", "true", false);
+    assert!(
+        open(&control).is_ok(),
+        "control: a plain session's stdin is reachable"
+    );
+    let _ = control.finish();
+    let hardened = Session::start("proc-hardened", "true", true);
+    let error = open(&hardened).expect_err("the hardened kernel's stdin must not be reachable");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
+    let (_, _, root) = hardened.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A session-dir session driven through its spools, as an attach client would.
+struct SpoolSession {
+    child: Child,
+    dir: PathBuf,
+    root: PathBuf,
+    key: SessionKey,
+    read: usize,
+}
+
+impl SpoolSession {
+    fn start(tag: &str, command: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("chela-651-spool-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "chela-home", "tmp"] {
+            std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+        }
+        std::fs::write(
+            root.join("chela-home/config.json"),
+            r#"{"tool_tiers":{"bash":"require_approval"}}"#,
+        )
+        .expect("config");
+        let url = mock_provider(command.replace("{root}", root.to_str().unwrap()));
+        // The session dir's parent must not be group/world-writable (P1a).
+        std::fs::set_permissions(
+            &root,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .expect("chmod root");
+        let dir = root.join("session");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args([
+                "--interactive",
+                "--input-format",
+                "stream-json",
+                "--policy",
+                "allow-all",
+            ])
+            .args(["--approval-channel", "--session-dir"])
+            .arg(&dir)
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", root.join("chela-home"))
+            .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn chela");
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#).expect("auth_init");
+        drop(stdin);
+        let key = parse_auth_init_line(&format!(r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#))
+            .expect("key");
+        let mut session = Self {
+            child,
+            dir,
+            root,
+            key,
+            read: 0,
+        };
+        session.wait_for("process_start", |e| e["type"] == "process_start");
+        session
+    }
+
+    fn append(&self, frame: &Value) {
+        let mut spool = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.dir.join("input.ndjson"))
+            .expect("input spool");
+        writeln!(spool, "{}", sign_frame(&self.key, frame)).expect("append frame");
+    }
+
+    fn events(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("events.ndjson"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    fn wait_for(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let events = self.events();
+            if let Some(found) = events[self.read..].iter().position(&matches) {
+                self.read += found + 1;
+                return events[self.read - 1].clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; spool: {events:#?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn hello(&mut self, epoch_seen: u64, nonce: &str) -> u64 {
+        self.append(&json!({"type": "attach_hello", "epoch_seen": epoch_seen, "nonce_c": nonce}));
+        let changed = self.wait_for("attach_changed", |e| e["type"] == "attach_changed");
+        changed["epoch"].as_u64().expect("epoch")
+    }
+
+    fn finish(mut self, epoch: u64, n: u64) -> (Vec<Value>, String, PathBuf) {
+        self.append(&json!({"type": "end", "id": "end", "epoch": epoch, "n": n}));
+        let _ = self.child.wait();
+        let mut stderr = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        let log = std::fs::read_to_string(self.dir.join("kernel.log")).unwrap_or_default();
+        (self.events(), stderr + &log, self.root)
+    }
+}
+
+/// Session-dir mode: before any attach there is no human, so the call is denied
+/// without waiting (no approval_request is announced).
+#[test]
+fn a_session_dir_nobody_attached_to_denies_without_asking() {
+    let mut session = SpoolSession::start("noattach", "touch {root}/ran.marker");
+    session.append(&json!({"type": "prompt", "id": "p1", "epoch": 0, "n": 1, "text": "run it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no human is attached"),
+        "{result}"
+    );
+    let (events, _, root) = session.finish(0, 2);
+    assert!(!events.iter().any(|e| e["type"] == "approval_request"));
+    assert!(!root.join("ran.marker").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Moved from P1a (codex review v2 #4): the client goes away while an approval is
+/// pending; a new client reattaches (new epoch), an answer from the dead epoch is
+/// refused, and the new epoch's answer is accepted and runs the call, so the request
+/// stayed pending across the reattach (a withdrawn request answers `unknown_request`).
+/// K is never written to the spool or log.
+#[test]
+fn a_pending_approval_survives_a_reattach_and_stays_answerable() {
+    let mut session = SpoolSession::start("reattach", "echo approved-ran >> {root}/ran.log");
+    let first = session.hello(0, "c1");
+    session
+        .append(&json!({"type": "prompt", "id": "p1", "epoch": first, "n": 1, "text": "run it"}));
+    let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    // The first client is gone; a new one attaches.
+    let second = session.hello(first, "c2");
+    assert!(second > first);
+    let mut stale = answer(&request, "old", "allow");
+    stale["epoch"] = json!(first);
+    stale["n"] = json!(2);
+    session.append(&stale);
+    let ack = session.wait_for("ack old", |e| {
+        e["type"] == "input_ack" && e["input_id"] == "old"
+    });
+    assert_eq!(ack["status"], "rejected", "{ack}");
+    let mut fresh = answer(&request, "a1", "allow");
+    fresh["epoch"] = json!(second);
+    fresh["n"] = json!(1);
+    session.append(&fresh);
+    let ack = session.wait_for("ack a1", |e| {
+        e["type"] == "input_ack" && e["input_id"] == "a1"
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    let (events, logs, root) = session.finish(second, 2);
+    let spool = events.iter().map(Value::to_string).collect::<String>();
+    assert!(
+        !spool.contains(KEY_B64) && !logs.contains(KEY_B64),
+        "K never leaves the client"
+    );
+    let ran = std::fs::read_to_string(root.join("ran.log")).unwrap_or_default();
+    assert_eq!(ran.matches("approved-ran").count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
