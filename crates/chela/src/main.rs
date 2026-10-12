@@ -1517,6 +1517,12 @@ macro_rules! call_b_safe {
 }
 
 impl TurnObserver for CompositeObserver {
+    // chela#651 P1b: every hook is forwarded — a missing one falls to the trait's
+    // no-op default silently (the chela#627 wrapper trap).
+    fn on_approval_request(&mut self, request: &chela_kernel::approval::ApprovalRequest) {
+        self.a.on_approval_request(request);
+        call_b_safe!(self, on_approval_request, request);
+    }
     fn on_turn_start(&mut self, turn: u32) {
         self.a.on_turn_start(turn);
         call_b_safe!(self, on_turn_start, turn);
@@ -2595,6 +2601,9 @@ fn build_runtime_with_emitter(
     // so it can dispatch tool calls from the subprocess. The ConversationRuntime
     // gets a plain executor (unused in agent/ mode).
     let mut _mcp_runtime_guard = None;
+    // chela#651 P1b: one approval channel for the runtime AND the agent/ bridge;
+    // empty (never waits) unless an --approval-channel session installs a gate.
+    let approval_channel = std::sync::Arc::new(chela_kernel::approval::ApprovalChannel::default());
     let (bridge, executor) = match mcp_registry {
         Some((registry, rt)) if is_agent_model => {
             let handle = rt.handle().clone();
@@ -2635,7 +2644,8 @@ fn build_runtime_with_emitter(
                 bridge_executor,
                 bridge_policy,
                 Some(policy_context.clone()),
-            );
+            )
+            .with_approval_channel(approval_channel.clone());
             (
                 Some(bridge),
                 ChelaToolExecutor::new()
@@ -2918,6 +2928,7 @@ fn build_runtime_with_emitter(
         system_prompt,
     )
     .with_policy_context(policy_context)
+    .with_approval_channel(approval_channel)
     .with_hook_engine(hook_engine)
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
@@ -5378,6 +5389,37 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// chela#651 P1b (review r1 #688): the composite forwards `on_approval_request`
+    /// to both observers instead of falling to the trait's no-op default.
+    #[test]
+    fn the_composite_observer_forwards_approval_requests() {
+        use std::sync::{Arc, Mutex};
+        struct Recording(Arc<Mutex<Vec<String>>>);
+        impl chela_kernel::TurnObserver for Recording {
+            fn on_approval_request(&mut self, request: &chela_kernel::approval::ApprovalRequest) {
+                self.0.lock().unwrap().push(request.id.clone());
+            }
+        }
+        let (a, b) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut composite = super::CompositeObserver {
+            a: Box::new(Recording(a.clone())),
+            b: Box::new(Recording(b.clone())),
+        };
+        let request = chela_kernel::approval::ApprovalRequest::new(
+            "approval-0".to_string(),
+            "bash",
+            &serde_json::json!({"command": "ls"}),
+            "tier.approval-required",
+            "needs approval",
+        );
+        chela_kernel::TurnObserver::on_approval_request(&mut composite, &request);
+        assert_eq!(*a.lock().unwrap(), ["approval-0"]);
+        assert_eq!(*b.lock().unwrap(), ["approval-0"]);
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and

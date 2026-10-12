@@ -13,6 +13,7 @@
 //! and kept only so existing `PermissionPolicy::allow_all()` call sites keep
 //! compiling. See PATCHES.md for both verdicts.
 
+pub mod approval;
 pub mod builtin_skills;
 pub mod callback;
 pub mod compact;
@@ -37,9 +38,9 @@ pub use config::{
     VerifyConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
-    apply_task_tool_call, done_reported_success, evaluate_policy, is_task_state_tool,
-    parse_ping_prefix, ApiClient, ApiRequest, AssistantEvent, BridgeCallResult, BridgeTool,
-    BridgeToolHandler, ConversationRuntime, NoopObserver, PingContext, RuntimeError,
+    apply_task_tool_call, done_reported_success, evaluate_policy, evaluate_with_approval,
+    is_task_state_tool, parse_ping_prefix, ApiClient, ApiRequest, AssistantEvent, BridgeCallResult,
+    BridgeTool, BridgeToolHandler, ConversationRuntime, NoopObserver, PingContext, RuntimeError,
     SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskOutcome, ToolError,
     ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
 };

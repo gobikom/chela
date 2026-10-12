@@ -22,6 +22,7 @@ use chela_policy::{
     UPDATE_TASK_AC_TOOL,
 };
 
+use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
 use crate::compact::{compact_session, is_context_exhausted, CompactionConfig};
 use crate::prompt::render_task_state;
 
@@ -1065,6 +1066,8 @@ pub trait TurnObserver {
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
+    /// chela#651 P1b: a tier `Ask` is about to be put to the human.
+    fn on_approval_request(&mut self, _request: &ApprovalRequest) {}
     /// chela#286: every tool-call policy outcome (allow AND deny) for audit.
     fn on_policy_evaluated(
         &mut self,
@@ -1175,6 +1178,9 @@ pub struct ConversationRuntime<C, T> {
     api_client: C,
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
+    /// chela#651 P1b: the human channel, shared with the `agent/` bridge. Empty
+    /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
+    approvals: std::sync::Arc<ApprovalChannel>,
     hook_engine: Option<HookEngine>,
     /// `None` means never measured — distinct from `Some(PolicyContext::default())`, which
     /// an explicit `.with_policy_context(..)` call chose. See the [`PolicyEngine::check`]
@@ -1375,6 +1381,7 @@ where
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
+            approvals: std::sync::Arc::default(),
             hook_engine: None,
             policy_context: None,
             system_prompt,
@@ -1479,6 +1486,24 @@ where
     /// chela#651 P1a-int: run a model-requested tool with it recorded on the
     /// interrupt token, so an interrupt can report `interrupt_pending` for a
     /// tool it cannot pre-empt (the record clears when the tool returns).
+    /// chela#651 P1b: the per-call decision through the shared approval channel
+    /// (see [`ApprovalChannel::decide`]); requests are announced to the observer.
+    fn decide_with_approval(
+        &mut self,
+        tool_name: &str,
+        input: String,
+        ctx: Option<&PolicyContext>,
+    ) -> (PolicyDecision, String) {
+        let observer = &mut self.observer;
+        self.approvals.decide(
+            self.policy_engine.as_ref(),
+            tool_name,
+            input,
+            ctx,
+            &mut |request| observer.on_approval_request(request),
+        )
+    }
+
     fn execute_tracked(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         let _op = self
             .interrupt_token
@@ -1544,6 +1569,26 @@ where
     pub fn with_policy_engine(mut self, policy_engine: Box<dyn PolicyEngine>) -> Self {
         self.policy_engine = policy_engine;
         self
+    }
+
+    /// chela#651 P1b: install the human channel (`--approval-channel` sessions only).
+    #[must_use]
+    pub fn with_approval_gate(self, gate: Box<dyn ApprovalGate>) -> Self {
+        self.approvals.install(gate);
+        self
+    }
+
+    /// Share one approval channel between this runtime and the `agent/` bridge.
+    #[must_use]
+    pub fn with_approval_channel(mut self, approvals: std::sync::Arc<ApprovalChannel>) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    /// The channel a session installs its gate into.
+    #[must_use]
+    pub fn approval_channel(&self) -> &ApprovalChannel {
+        &self.approvals
     }
 
     #[must_use]
@@ -2010,12 +2055,9 @@ where
                     })
                     .to_string();
                     let policy_context = self.task_policy_context();
-                    let decision = evaluate_policy(
-                        self.policy_engine.as_ref(),
-                        "bash",
-                        &bash_input,
-                        policy_context.as_ref(),
-                    );
+                    // chela#651 P1b: a skill's bash step is asked like any bash call.
+                    let (decision, bash_input) =
+                        self.decide_with_approval("bash", bash_input, policy_context.as_ref());
                     {
                         let (v, pid, reason) = match &decision {
                             PolicyDecision::Allow => {
@@ -3452,12 +3494,10 @@ where
                 // post-match annotation.
                 let tool_name_for_annotation = tool_name.clone();
                 let policy_context = self.task_policy_context();
-                let decision = evaluate_policy(
-                    self.policy_engine.as_ref(),
-                    &tool_name,
-                    &input,
-                    policy_context.as_ref(),
-                );
+                let original_input = input.clone();
+                let (decision, input) =
+                    self.decide_with_approval(&tool_name, input, policy_context.as_ref());
+                let edited_by_user = input != original_input;
                 {
                     let (v, pid, reason) = match &decision {
                         PolicyDecision::Allow => ("allow", self.policy_engine.policy_id(), None),
@@ -3638,6 +3678,14 @@ where
                 // place before the observer/push below so session history and
                 // the model's next request both carry the annotation.
                 let mut result_message = result_message;
+                // chela#651 P1b: the transcript keeps the model's original call, so
+                // the result says what was evaluated instead.
+                if edited_by_user {
+                    append_to_tool_result(
+                        &mut result_message,
+                        &crate::approval::edited_call_note(&input),
+                    );
+                }
                 if self.task_state.is_none() {
                     annotate_unplanned_tool_result(
                         &mut result_message,
@@ -4443,6 +4491,23 @@ fn truncate_with_marker(s: &str, max_chars: usize) -> String {
 /// could read as nothing to deny. Every real tool call is an object (`ChelaToolExecutor`
 /// deserialises into a typed struct and rejects anything else too), so this tightens the
 /// gate to match what it already implicitly promised.
+/// chela#651 P1b: [`evaluate_policy`] on the approval path — the same structural
+/// guard (a non-object or invalid input is denied, never asked), then
+/// `PolicyEngine::check_with_approval`.
+pub fn evaluate_with_approval(
+    engine: &dyn PolicyEngine,
+    tool_name: &str,
+    input: &str,
+    ctx: Option<&PolicyContext>,
+) -> chela_policy::Approval {
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(parsed @ serde_json::Value::Object(_)) => {
+            engine.check_with_approval(tool_name, &parsed, ctx)
+        }
+        _ => chela_policy::Approval::Decided(evaluate_policy(engine, tool_name, input, ctx)),
+    }
+}
+
 pub fn evaluate_policy(
     engine: &dyn PolicyEngine,
     tool_name: &str,
@@ -8583,6 +8648,69 @@ for line in sys.stdin:
             );
         }
 
+        /// chela#651 P1b: a skill's bash step is asked like any bash call — an
+        /// approved step runs, a denied one stops the sequence; without a gate the
+        /// step is denied and nothing waits.
+        #[test]
+        fn skill_bash_steps_go_through_the_approval_gate() {
+            use crate::approval::{ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause};
+            struct TwoAnswers(Vec<ApprovalAnswer>);
+            impl ApprovalGate for TwoAnswers {
+                fn ask(&mut self, _request: &ApprovalRequest) -> ApprovalAnswer {
+                    self.0.remove(0)
+                }
+            }
+            let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
+            let policy = || -> Box<dyn PolicyEngine> {
+                Box::new(chela_policy::TierPolicy::new(
+                    tiers.clone().into(),
+                    chela_policy::ToolTier::AutoAllow,
+                ))
+            };
+            let run = |gate: Option<TwoAnswers>| {
+                let log = Rc::new(RefCell::new(Vec::new()));
+                let executor = SkillExecutor {
+                    log: log.clone(),
+                    fail_bash: false,
+                };
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    OneToolCallApi {
+                        tool_name: "skill",
+                        tool_input: r#"{"skill":"demo","args":"psak"}"#.to_string(),
+                    },
+                    executor,
+                    policy(),
+                    system_prompt(),
+                );
+                if let Some(gate) = gate {
+                    runtime = runtime.with_approval_gate(Box::new(gate));
+                }
+                runtime.run_turn("run the demo skill").expect("turn");
+                let bash: Vec<String> = log
+                    .borrow()
+                    .iter()
+                    .filter(|e| e.starts_with("bash:"))
+                    .cloned()
+                    .collect();
+                bash
+            };
+            let asked = run(Some(TwoAnswers(vec![
+                ApprovalAnswer::Allow,
+                ApprovalAnswer::Deny(DenyCause::User),
+            ])));
+            assert_eq!(
+                asked.len(),
+                1,
+                "step one approved and ran, step two denied: {asked:?}"
+            );
+            assert!(asked[0].contains("echo step-one"));
+            assert!(
+                run(None).is_empty(),
+                "no gate: the step is denied, nothing waits"
+            );
+        }
+
         #[test]
         fn a_failing_bash_step_stops_the_sequence() {
             // C5: first bash error halts — the second step must NOT run.
@@ -10978,6 +11106,325 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             );
             let result = runtime.save_current_task_result_json(r#"{"test":true}"#);
             assert!(!result.unwrap());
+        }
+    }
+
+    /// chela#651 P1b: the kernel side of interactive approvals.
+    mod approvals {
+        use super::*;
+        use crate::approval::{ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause};
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        /// Requests `tools` in the first round, then ends with text.
+        struct ToolsThenText {
+            tools: Vec<(&'static str, &'static str, String)>,
+            calls: usize,
+        }
+        impl ApiClient for ToolsThenText {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    let mut events: Vec<AssistantEvent> = self
+                        .tools
+                        .iter()
+                        .map(|(id, name, input)| AssistantEvent::ToolUse {
+                            id: (*id).to_string(),
+                            name: (*name).to_string(),
+                            input: input.clone(),
+                        })
+                        .collect();
+                    events.push(AssistantEvent::MessageStop);
+                    return Ok(finished(events));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Gate {
+            answers: Arc<Mutex<VecDeque<ApprovalAnswer>>>,
+            asked: Arc<Mutex<Vec<ApprovalRequest>>>,
+        }
+        impl Gate {
+            fn answering(answers: Vec<ApprovalAnswer>) -> Self {
+                let gate = Self::default();
+                *gate.answers.lock().expect("lock") = answers.into();
+                gate
+            }
+            fn asked(&self) -> Vec<ApprovalRequest> {
+                self.asked.lock().expect("lock").clone()
+            }
+        }
+        impl ApprovalGate for Gate {
+            fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
+                self.asked.lock().expect("lock").push(request.clone());
+                self.answers
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .expect("the test scripted an answer for every request")
+            }
+        }
+
+        /// Denies any command containing "secret" — a stand-in for the secret layer.
+        struct SecretLayer;
+        impl PolicyEngine for SecretLayer {
+            fn check(
+                &self,
+                _tool: &str,
+                input: &serde_json::Value,
+                _ctx: Option<&PolicyContext>,
+            ) -> PolicyDecision {
+                if input.to_string().contains("secret") {
+                    return PolicyDecision::Deny {
+                        policy_id: "secret-test".into(),
+                        reason: "secret path".into(),
+                    };
+                }
+                PolicyDecision::Allow
+            }
+            fn policy_id(&self) -> &'static str {
+                "secret-test"
+            }
+        }
+
+        fn engine() -> Box<dyn PolicyEngine> {
+            let tiers = [
+                ("bash".to_string(), chela_policy::ToolTier::RequireApproval),
+                ("rm_all".to_string(), chela_policy::ToolTier::Forbidden),
+            ];
+            Box::new(chela_policy::PhasePolicyLayer::new(Box::new(
+                chela_policy::PolicyChain::new()
+                    .push(chela_policy::GitSafetyPolicy)
+                    .push(SecretLayer)
+                    .push(chela_policy::TierPolicy::new(
+                        tiers.into(),
+                        chela_policy::ToolTier::AutoAllow,
+                    )),
+            )))
+        }
+
+        fn bash(command: &str) -> String {
+            serde_json::json!({ "command": command }).to_string()
+        }
+
+        struct Run {
+            result: Result<TurnSummary, RuntimeError>,
+            ran: Vec<String>,
+        }
+
+        fn run(tools: Vec<(&'static str, &'static str, String)>, gate: Option<Gate>) -> Run {
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            let mut executor = StaticToolExecutor::new();
+            for name in ["bash", "rm_all", "read_file"] {
+                let ran = ran.clone();
+                executor = executor.register(name, move |input| {
+                    ran.borrow_mut().push(input.to_string());
+                    Ok("ran".to_string())
+                });
+            }
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText { tools, calls: 0 },
+                executor,
+                engine(),
+                vec!["system".to_string()],
+            );
+            if let Some(gate) = gate {
+                runtime = runtime.with_approval_gate(Box::new(gate));
+            }
+            let result = runtime.run_turn("go");
+            let ran = ran.borrow().clone();
+            Run { result, ran }
+        }
+
+        fn error_output(run: &Run, index: usize) -> String {
+            let summary = run.result.as_ref().expect("turn completes");
+            match &summary.tool_results[index].blocks[0] {
+                ContentBlock::ToolResult {
+                    is_error: true,
+                    output,
+                    ..
+                } => output.clone(),
+                other => panic!("expected an error result, got {other:?}"),
+            }
+        }
+
+        /// Invariant: no human channel, never wait — and with one, only the tier
+        /// rule's Ask reaches the human. Mode × policy table over {forbidden,
+        /// git-safety deny, secret deny, RequireApproval, allow}.
+        #[test]
+        fn mode_by_policy_table() {
+            let cases: [(&str, &'static str, String); 5] = [
+                ("forbidden", "rm_all", "{}".to_string()),
+                ("git-safety", "bash", bash("git push origin main")),
+                ("secret", "bash", bash("cat secret.env")),
+                ("require-approval", "bash", bash("ls")),
+                ("allow", "read_file", "{}".to_string()),
+            ];
+            for (label, tool, input) in cases {
+                // No gate: every mode except --approval-channel.
+                let plain = run(vec![("t1", tool, input.clone())], None);
+                // A gate that would allow anything it is asked.
+                let gate = Gate::answering(vec![ApprovalAnswer::Allow]);
+                let asked = run(vec![("t1", tool, input.clone())], Some(gate.clone()));
+                match label {
+                    "forbidden" => {
+                        assert!(plain.result.is_err() && asked.result.is_err(), "{label}");
+                        assert!(gate.asked().is_empty(), "{label}: never asked");
+                    }
+                    "git-safety" | "secret" => {
+                        assert!(plain.ran.is_empty() && asked.ran.is_empty(), "{label}");
+                        assert!(
+                            gate.asked().is_empty(),
+                            "{label}: a non-tier deny is never asked"
+                        );
+                    }
+                    "require-approval" => {
+                        assert!(
+                            plain.ran.is_empty(),
+                            "no gate: RequireApproval denies, no wait"
+                        );
+                        assert!(error_output(&plain, 0).contains("requires explicit user approval"));
+                        assert_eq!(asked.ran, vec![input.clone()], "gate: asked, allowed, ran");
+                        assert_eq!(gate.asked().len(), 1);
+                        assert_eq!(gate.asked()[0].rule, "tier.approval-required");
+                        assert_eq!(gate.asked()[0].action, format!("bash: {}", bash("ls")));
+                    }
+                    "allow" => {
+                        assert_eq!(plain.ran.len(), 1, "{label}");
+                        assert_eq!(asked.ran.len(), 1, "{label}");
+                        assert!(gate.asked().is_empty(), "{label}: an allow is never asked");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        #[test]
+        fn a_user_deny_and_a_timeout_are_deny_results_naming_the_cause() {
+            let gate = Gate::answering(vec![
+                ApprovalAnswer::Deny(DenyCause::User),
+                ApprovalAnswer::Deny(DenyCause::Timeout { secs: 600 }),
+            ]);
+            let run = run(
+                vec![("a", "bash", bash("ls")), ("b", "bash", bash("pwd"))],
+                Some(gate),
+            );
+            assert!(run.ran.is_empty());
+            assert!(error_output(&run, 0).contains("the user denied"));
+            assert!(error_output(&run, 1).contains("timeout"));
+        }
+
+        #[test]
+        fn allow_for_the_session_pre_answers_the_same_action_only() {
+            let gate = Gate::answering(vec![
+                ApprovalAnswer::AllowSession,
+                ApprovalAnswer::Deny(DenyCause::User),
+            ]);
+            let run = run(
+                vec![
+                    ("a", "bash", bash("ls -l")),
+                    ("b", "bash", bash("ls -l")),
+                    ("c", "bash", bash("ls -la")),
+                ],
+                Some(gate.clone()),
+            );
+            assert_eq!(
+                run.ran.len(),
+                2,
+                "the granted action ran twice; the other was denied"
+            );
+            assert_eq!(
+                gate.asked().len(),
+                2,
+                "the second identical call was pre-answered"
+            );
+            assert_eq!(gate.asked()[1].action, format!("bash: {}", bash("ls -la")));
+        }
+
+        /// #686-8: the chain (PreToolUse hooks included) is evaluated once per action —
+        /// an approval is acted on, never re-evaluated; only an edit (a new action) is.
+        #[test]
+        fn the_chain_runs_once_per_action_hooks_included() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            /// Counts evaluations — stands in for the hook layer, which runs on `Allow`
+            /// and `Ask` alike.
+            struct Counting(Arc<AtomicUsize>);
+            impl PolicyEngine for Counting {
+                fn check(
+                    &self,
+                    _tool: &str,
+                    _input: &serde_json::Value,
+                    _ctx: Option<&PolicyContext>,
+                ) -> PolicyDecision {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    PolicyDecision::Allow
+                }
+                fn policy_id(&self) -> &'static str {
+                    "counting"
+                }
+            }
+            let count = |answers: Vec<ApprovalAnswer>| {
+                let evaluations = Arc::new(AtomicUsize::new(0));
+                let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
+                let engine = chela_policy::PolicyChain::new()
+                    .push(Counting(evaluations.clone()))
+                    .push(chela_policy::TierPolicy::new(
+                        tiers.into(),
+                        chela_policy::ToolTier::AutoAllow,
+                    ));
+                let channel = crate::approval::ApprovalChannel::default();
+                channel.install(Box::new(Gate::answering(answers)));
+                let (decision, _) = channel.decide(&engine, "bash", bash("ls"), None, &mut |_| {});
+                assert_eq!(decision, PolicyDecision::Allow);
+                evaluations.load(Ordering::SeqCst)
+            };
+            assert_eq!(
+                count(vec![ApprovalAnswer::Allow]),
+                1,
+                "approved: evaluated once"
+            );
+            assert_eq!(count(vec![ApprovalAnswer::AllowSession]), 1);
+            assert_eq!(
+                count(vec![
+                    ApprovalAnswer::Edit(bash("ls -l")),
+                    ApprovalAnswer::Allow
+                ]),
+                2,
+                "an edit is a new action: evaluated once more, not twice"
+            );
+        }
+
+        #[test]
+        fn an_edit_is_a_new_action_evaluated_by_the_whole_chain() {
+            // Edited into a git-safety deny: denied without asking again.
+            let gate = Gate::answering(vec![ApprovalAnswer::Edit(bash("git push origin main"))]);
+            let denied = run(vec![("a", "bash", bash("ls"))], Some(gate.clone()));
+            assert!(denied.ran.is_empty());
+            assert_eq!(gate.asked().len(), 1);
+            // Edited into another approval-required action: asked again, then run AS EDITED.
+            let gate = Gate::answering(vec![
+                ApprovalAnswer::Edit(bash("ls -l")),
+                ApprovalAnswer::Allow,
+            ]);
+            let edited = run(vec![("a", "bash", bash("ls"))], Some(gate.clone()));
+            assert_eq!(edited.ran, vec![bash("ls -l")]);
+            let asked = gate.asked();
+            assert_eq!(asked.len(), 2);
+            assert_ne!(asked[0].id, asked[1].id, "each request has its own id");
+            assert_eq!(asked[1].action, format!("bash: {}", bash("ls -l")));
+            let summary = edited.result.expect("turn");
+            assert!(matches!(
+                &summary.tool_results[0].blocks[0],
+                ContentBlock::ToolResult { output, .. } if output.contains("the user edited this call")
+            ));
         }
     }
 }

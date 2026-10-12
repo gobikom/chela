@@ -2237,9 +2237,21 @@ pub struct PolicyAwareBridge {
     /// turn so BudgetPolicy fires in bridge/agent mode.
     budget_spent: u64,
     name_map: Vec<(String, String)>,
+    /// chela#651 P1b: the runtime's approval channel, so an `agent/` model's tool
+    /// calls are asked like the direct path's (empty channel: `check`, never wait).
+    approvals: Option<std::sync::Arc<chela_kernel::approval::ApprovalChannel>>,
 }
 
 impl PolicyAwareBridge {
+    #[must_use]
+    pub fn with_approval_channel(
+        mut self,
+        approvals: std::sync::Arc<chela_kernel::approval::ApprovalChannel>,
+    ) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
     pub fn new(
         executor: ChelaToolExecutor,
         policy_engine: Box<dyn chela_policy::PolicyEngine>,
@@ -2255,6 +2267,7 @@ impl PolicyAwareBridge {
             delegation_info: None,
             budget_spent: 0,
             name_map,
+            approvals: None,
         }
     }
 
@@ -2461,12 +2474,27 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 chela_kernel::BridgeCallResult::Ok(output)
             };
         }
-        let decision = chela_kernel::evaluate_policy(
-            self.policy_engine.as_ref(),
-            &internal_name,
-            input,
-            self.policy_context_for_call().as_ref(),
-        );
+        let ctx = self.policy_context_for_call();
+        let original = input;
+        let (decision, input) = match &self.approvals {
+            Some(approvals) => approvals.decide(
+                self.policy_engine.as_ref(),
+                &internal_name,
+                input.to_string(),
+                ctx.as_ref(),
+                &mut |_| {},
+            ),
+            None => (
+                chela_kernel::evaluate_policy(
+                    self.policy_engine.as_ref(),
+                    &internal_name,
+                    input,
+                    ctx.as_ref(),
+                ),
+                input.to_string(),
+            ),
+        };
+        let input = input.as_str();
         // Drain thread-local override state so it doesn't leak to the next call.
         // Bridge has no observer, so we log to stderr (same pattern as policy
         // blocks — see PolicyAwareBridge doc comment at struct def).
@@ -2503,7 +2531,10 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                                 );
                             }
                         }
-                        let output = self.redact_bridge_output(output);
+                        let mut output = self.redact_bridge_output(output);
+                        if input != original {
+                            output.push_str(&chela_kernel::approval::edited_call_note(input));
+                        }
                         chela_kernel::BridgeCallResult::Ok(output)
                     }
                     Err(e) => {
@@ -4757,6 +4788,55 @@ mod tests {
             }
             other => panic!("headless L1 must return PolicyDeniedTerminal, got {other:?}"),
         }
+    }
+
+    /// chela#651 P1b: an `agent/` model's tool calls are asked through the runtime's
+    /// approval channel; an empty channel (no `--approval-channel`) never waits.
+    #[test]
+    fn bridge_calls_are_asked_through_the_shared_approval_channel() {
+        use chela_kernel::approval::{
+            ApprovalAnswer, ApprovalChannel, ApprovalGate, ApprovalRequest,
+        };
+        use chela_kernel::BridgeToolHandler;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Scripted(Arc<Mutex<Vec<ApprovalAnswer>>>, Arc<Mutex<usize>>);
+        impl ApprovalGate for Scripted {
+            fn ask(&mut self, _request: &ApprovalRequest) -> ApprovalAnswer {
+                *self.1.lock().unwrap() += 1;
+                self.0.lock().unwrap().remove(0)
+            }
+        }
+        let bridge = |channel: Arc<ApprovalChannel>| {
+            let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
+            let policy =
+                chela_policy::TierPolicy::new(tiers.into(), chela_policy::ToolTier::AutoAllow);
+            super::PolicyAwareBridge::new(ChelaToolExecutor::new(), Box::new(policy), None)
+                .with_approval_channel(channel)
+        };
+        // Empty channel: denied by the tier rule, nothing asked.
+        let empty = bridge(Arc::new(ApprovalChannel::default()))
+            .call_tool("bash", r#"{"command":"echo hi"}"#);
+        assert!(matches!(
+            empty,
+            chela_kernel::BridgeCallResult::PolicyDenied { ref policy_id, .. } if policy_id == "tier.approval-required"
+        ));
+        // A gate that approves an EDITED command: the edit runs and is noted.
+        let gate = Scripted::default();
+        *gate.0.lock().unwrap() = vec![
+            ApprovalAnswer::Edit(r#"{"command":"echo edited"}"#.to_string()),
+            ApprovalAnswer::Allow,
+        ];
+        let channel = Arc::new(ApprovalChannel::default());
+        channel.install(Box::new(gate.clone()));
+        match bridge(channel).call_tool("bash", r#"{"command":"echo hi"}"#) {
+            chela_kernel::BridgeCallResult::Ok(output) => {
+                assert!(output.contains("edited"), "{output}");
+                assert!(output.contains("the user edited this call"), "{output}");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(*gate.1.lock().unwrap(), 2, "the edit was asked again");
     }
 
     #[test]

@@ -827,7 +827,10 @@ chela-store = 414
 # 8950 -> 9023 (chela#651 P1a-int review round 4): overflow-path interrupt test (no retry scheduled).
 # 9023 -> 9260 (chela#651 P1a-int, three-strikes invariant): one boundary test per run_turn error arm.
 # 9260 -> 9257 (chela#651 P1a-int review round 5): tighter exhaustion assertion.
-chela-kernel = 9257
+# 9257 -> 9509 (chela#651 P1b): approval gate mode x policy table, deny/timeout, session rule, edit re-evaluation.
+# 9509 -> 9571 (chela#651 P1b): skill bash steps go through the approval gate.
+# 9571 -> 9624 (chela#651 P1b 2/4, #686-8): the chain (hooks included) runs once per action.
+chela-kernel = 9624
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -932,7 +935,8 @@ chela-rpc = 1012
 # 7609 -> 7784 (chela#633): front_abs partial-line, invariant and eviction tests via real check_handle; ac38 exact accounting; finished-tail cap test.
 # 7784 -> 7965 (chela#654): undelivered-only dropped_bytes tests on both streams, queue overflow, full cap, budget-limited.
 # 7965 -> 7977 (chela#654 r2): a check after finish does not count the worker drain as dropped, both streams.
-chela-tools = 7977
+# 7977 -> 8025 (chela#651 P1b): agent/ bridge calls asked through the shared approval channel.
+chela-tools = 8025
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -1046,4 +1050,5 @@ chela-transport = 3529
 # 3122 -> 3153 (chela#651 P1a L2 round B, PR #664): failed turn emits error then turn_end test.
 # 3153 -> 3250 (chela#651 P1a-int): interrupt_pending emission and second-signal escalation tests.
 # 3250 -> 3312 (chela#651 P1b, review r1): --approval-channel parse (incl. never dropped on orchestrate/supervise) and ptrace_scope boundary tests.
-chela = 3312
+# 3312 -> 3342 (chela#651 P1b 2/4, review r1): CompositeObserver forwards on_approval_request.
+chela = 3342

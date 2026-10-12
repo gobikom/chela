@@ -1,0 +1,204 @@
+//! chela#651 P1b: interactive approvals — the kernel side of the human channel.
+//!
+//! Invariant: no human channel, never wait. A runtime without an [`ApprovalGate`]
+//! evaluates every tool call with `PolicyEngine::check` exactly as before, so the tier
+//! rule's `RequireApproval` is a deny and nothing ever blocks on a human (`-p`,
+//! headless, pool, plain interactive, framed input without `--approval-channel`).
+//! Only a session started with `--approval-channel` installs a gate; then the tier
+//! rule's `Ask` (and only that — see `chela_policy::Approval`) is put to the human.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use chela_policy::{Approval, PolicyContext, PolicyDecision, PolicyEngine, SessionRules};
+use serde_json::Value;
+
+use crate::conversation::{evaluate_policy, evaluate_with_approval};
+
+/// One question put to the human: may this exact action run?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// Unique per request in this session; an answer must name it.
+    pub id: String,
+    pub tool: String,
+    /// The tool input as canonical JSON (key-sorted), exactly what will run.
+    pub input: String,
+    /// The normalised action a session rule would be keyed on.
+    pub action: String,
+    /// The tier rule that asked (`tier.approval-required`).
+    pub rule: String,
+    pub reason: String,
+}
+
+impl ApprovalRequest {
+    #[must_use]
+    pub fn new(id: String, tool: &str, input: &Value, rule: &str, reason: &str) -> Self {
+        Self {
+            id,
+            tool: tool.to_string(),
+            input: input.to_string(),
+            action: chela_policy::normalised_action(tool, input),
+            rule: rule.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// Why an approval ended in a deny.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenyCause {
+    /// The human said no.
+    User,
+    /// No answer within the bounded wait (default 600 s).
+    Timeout { secs: u64 },
+    /// No human can answer yet (e.g. a session dir nobody has attached to).
+    NoHuman,
+    /// The turn was interrupted while the request was pending.
+    Interrupted,
+}
+
+impl DenyCause {
+    /// The deny reason the model and `policy_evaluated` see.
+    #[must_use]
+    pub fn reason(&self, tool: &str) -> String {
+        match self {
+            Self::User => format!("the user denied `{tool}`."),
+            Self::Timeout { secs } => {
+                format!("timeout: no approval for `{tool}` within {secs} s; denied.")
+            }
+            Self::NoHuman => {
+                format!("`{tool}` needs approval and no human is attached to answer; denied.")
+            }
+            Self::Interrupted => {
+                format!("interrupted while `{tool}` was awaiting approval; not run.")
+            }
+        }
+    }
+}
+
+/// The human's answer, as the kernel acts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    /// Run this action once.
+    Allow,
+    /// Run it, and pre-answer the same (rule, normalised action) for the session.
+    AllowSession,
+    /// Run this input instead (a JSON object). It is a NEW action: the whole policy
+    /// chain is evaluated again, and it may be denied or asked again.
+    Edit(String),
+    Deny(DenyCause),
+}
+
+/// Puts an [`ApprovalRequest`] to the human and blocks until an answer, a timeout, an
+/// interrupt, or "no human". Installed only for `--approval-channel` sessions.
+pub trait ApprovalGate: Send {
+    fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer;
+}
+
+/// The human channel shared by every place a tool call is decided: the runtime's
+/// direct tool loop, skill bash steps, and the `agent/` bridge. Created empty for every
+/// runtime; only an `--approval-channel` session [`install`](Self::install)s a gate.
+/// Until then [`decide`](Self::decide) is exactly `evaluate_policy` — never waits.
+#[derive(Default)]
+pub struct ApprovalChannel {
+    gate: Mutex<Option<Box<dyn ApprovalGate>>>,
+    rules: Mutex<SessionRules>,
+    next_id: AtomicU64,
+}
+
+impl ApprovalChannel {
+    pub fn install(&self, gate: Box<dyn ApprovalGate>) {
+        *self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    /// The session's "allow for this session" grants, for `/policy`.
+    #[must_use]
+    pub fn rules(&self) -> SessionRules {
+        self.rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The per-call policy decision, plus the input that will run.
+    ///
+    /// Without a gate: [`evaluate_policy`]. With one, a tier `Ask` is pre-answered by
+    /// a session rule or put to the human (`announce` sees each request first); an
+    /// edited input is a new action and goes through the whole chain again. Every
+    /// other outcome — every non-tier deny included — is decided without asking.
+    ///
+    /// The chain — PreToolUse hooks included — is evaluated exactly ONCE per action:
+    /// an approval answer is acted on as given, never re-evaluated (only an edit,
+    /// which is a different action, is evaluated again).
+    ///
+    /// Known limit (#686-10): a session grant covers the exact input text, not what
+    /// it refers to — the content of a path or script it runs, environment values, or
+    /// state such as the shell's working directory. Approving `./build.sh` for the
+    /// session also approves a later `./build.sh` whose file content changed.
+    pub fn decide(
+        &self,
+        engine: &dyn PolicyEngine,
+        tool: &str,
+        mut input: String,
+        ctx: Option<&PolicyContext>,
+        announce: &mut dyn FnMut(&ApprovalRequest),
+    ) -> (PolicyDecision, String) {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(gate) = gate.as_mut() else {
+            return (evaluate_policy(engine, tool, &input, ctx), input);
+        };
+        loop {
+            let (rule_id, reason) = match evaluate_with_approval(engine, tool, &input, ctx) {
+                Approval::Decided(decision) => return (decision, input),
+                Approval::Ask { rule_id, reason } => (rule_id, reason),
+            };
+            // evaluate_with_approval only asks about a JSON object.
+            let parsed: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+            let rules = || {
+                self.rules
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            if rules().pre_answers(&rule_id, tool, &parsed) {
+                return (PolicyDecision::Allow, input);
+            }
+            let id = format!("approval-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+            let request = ApprovalRequest::new(id, tool, &parsed, &rule_id, &reason);
+            announce(&request);
+            match gate.ask(&request) {
+                ApprovalAnswer::Allow => return (PolicyDecision::Allow, input),
+                ApprovalAnswer::AllowSession => {
+                    rules().allow(&rule_id, tool, &parsed);
+                    return (PolicyDecision::Allow, input);
+                }
+                ApprovalAnswer::Edit(edited) => input = edited,
+                ApprovalAnswer::Deny(cause) => {
+                    let reason = cause.reason(tool);
+                    return (
+                        PolicyDecision::Deny {
+                            policy_id: rule_id,
+                            reason,
+                        },
+                        input,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The note a tool result carries when the user edited the call before answering
+/// (the transcript keeps the model's original call).
+#[must_use]
+pub fn edited_call_note(input: &str) -> String {
+    let summary: String = input.chars().take(200).collect();
+    format!(
+        "\n[chela] the user edited this call before answering; the call evaluated was: {summary}"
+    )
+}
