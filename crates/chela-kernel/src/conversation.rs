@@ -300,6 +300,41 @@ pub trait ToolExecutor {
             "user_shell is not supported by this executor",
         ))
     }
+
+    /// chela#651 P1c (K4): read a file for the USER (`read_file`). `check` is
+    /// the complete policy decision for a path; the executor runs it on the
+    /// requested path before opening and on the opened fd's resolved path.
+    /// The default refuses.
+    ///
+    /// # Errors
+    /// The refusal, with the rule that refused.
+    fn read_user_file(
+        &mut self,
+        _path: &str,
+        _max_bytes: Option<u64>,
+        _check: &mut dyn FnMut(&std::path::Path) -> Result<(), UserReadRefusal>,
+    ) -> Result<UserFileRead, UserReadRefusal> {
+        Err(UserReadRefusal {
+            policy_id: "read_file.unsupported".to_string(),
+            reason: "read_file is not supported by this executor".to_string(),
+        })
+    }
+}
+
+/// chela#651 P1c (K4): a file read for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserFileRead {
+    /// The path relative to the session root.
+    pub path: std::path::PathBuf,
+    pub content: String,
+    pub size: u64,
+}
+
+/// chela#651 P1c (K4): why a user read was refused, and by which rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserReadRefusal {
+    pub policy_id: String,
+    pub reason: String,
 }
 
 /// chela#651 P1c (K3): what a `user_shell` command produced.
@@ -1674,6 +1709,75 @@ where
             Ok(run) => UserShellOutcome::Ran(run),
             Err(error) => UserShellOutcome::Failed(error.to_string()),
         }
+    }
+
+    /// chela#651 P1c (K4): read a file for the user. The complete `read_file`
+    /// chain plus the #491/#517 secret path rules decide, on the requested path
+    /// and again on the opened fd's resolved path; as for `user_shell`, the tier
+    /// rule's RequireApproval is the one waiver. A refusal emits `policy_block`.
+    pub fn read_user_file(
+        &mut self,
+        path: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<UserFileRead, UserReadRefusal> {
+        let ctx = self.task_policy_context();
+        let engine = self.policy_engine.as_ref();
+        let observer = &mut self.observer;
+        // Review r1: `policy_block` is for POLICY refusals (the two checks and the
+        // #491 content scan), not for an absent file or an oversized one.
+        let policy_refusal = std::cell::Cell::new(false);
+        let mut check = |candidate: &std::path::Path| -> Result<(), UserReadRefusal> {
+            let input = serde_json::json!({ "path": candidate }).to_string();
+            let refusal = match evaluate_with_approval(engine, "read_file", &input, ctx.as_ref()) {
+                chela_policy::Approval::Ask { .. }
+                | chela_policy::Approval::Decided(PolicyDecision::Allow) => {
+                    chela_policy::secret_path_reason(candidate, ctx.as_ref()).map(|reason| {
+                        UserReadRefusal {
+                            policy_id: "read_file.secret_path".to_string(),
+                            reason,
+                        }
+                    })
+                }
+                chela_policy::Approval::Decided(
+                    PolicyDecision::Deny { policy_id, reason }
+                    | PolicyDecision::DenyTerminal { policy_id, reason },
+                ) => Some(UserReadRefusal { policy_id, reason }),
+            };
+            let summary = truncate_with_marker(&input, 200);
+            match refusal {
+                None => {
+                    observer.on_policy_evaluated(
+                        "read_file",
+                        "allow",
+                        engine.policy_id(),
+                        Some("read_file: requested by the user"),
+                        Some(&summary),
+                    );
+                    Ok(())
+                }
+                Some(refusal) => {
+                    observer.on_policy_evaluated(
+                        "read_file",
+                        "deny",
+                        &refusal.policy_id,
+                        Some(&refusal.reason),
+                        Some(&summary),
+                    );
+                    policy_refusal.set(true);
+                    Err(refusal)
+                }
+            }
+        };
+        let result = self
+            .tool_executor
+            .read_user_file(path, max_bytes, &mut check);
+        if let Err(refusal) = &result {
+            if policy_refusal.get() || refusal.policy_id == "read_file.secret_content" {
+                self.observer
+                    .on_policy_block(&refusal.policy_id, &refusal.reason);
+            }
+        }
+        result
     }
 
     /// chela#651 P1a-int: run a model-requested tool with it recorded on the
@@ -11504,6 +11608,100 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert!(
                 !prompt.contains('\u{1b}'),
                 "control characters are stripped"
+            );
+        }
+
+        /// Calls the runtime's check on the path it is given, then "reads" it.
+        struct CheckingReader;
+        impl ToolExecutor for CheckingReader {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Err(ToolError::new("no model tools in this test"))
+            }
+            fn read_user_file(
+                &mut self,
+                path: &str,
+                _max_bytes: Option<u64>,
+                check: &mut dyn FnMut(&std::path::Path) -> Result<(), crate::UserReadRefusal>,
+            ) -> Result<crate::UserFileRead, crate::UserReadRefusal> {
+                check(std::path::Path::new(path))?;
+                if path.contains("missing") {
+                    return Err(crate::UserReadRefusal {
+                        policy_id: "read_file.io".into(),
+                        reason: "cannot open: No such file".into(),
+                    });
+                }
+                Ok(crate::UserFileRead {
+                    path: path.into(),
+                    content: "ok".into(),
+                    size: 2,
+                })
+            }
+        }
+        impl SkillPreparer for CheckingReader {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("no skills in this test"))
+            }
+        }
+
+        /// Invariant (chela#651 P1c, AC-649-AA): a user read passes the complete
+        /// `read_file` chain AND the #491/#517 secret path rules; either refusal
+        /// names its rule. Mutant: drop `secret_path_reason` (the `.env` row goes red).
+        #[test]
+        fn user_read_checks_the_chain_and_the_secret_path_rules() {
+            let tiers = [("read_file".to_string(), chela_policy::ToolTier::Forbidden)];
+            let forbidding: Box<dyn PolicyEngine> = Box::new(chela_policy::TierPolicy::new(
+                tiers.into(),
+                chela_policy::ToolTier::AutoAllow,
+            ));
+            let blocks = Rc::new(RefCell::new(Vec::new()));
+            struct Blocks(Rc<RefCell<Vec<String>>>);
+            impl TurnObserver for Blocks {
+                fn on_policy_block(&mut self, policy_id: &str, _reason: &str) {
+                    self.0.borrow_mut().push(policy_id.to_string());
+                }
+            }
+            for (label, engine, path, expected) in [
+                ("allowed", engine(), "/w/README.md", "ok"),
+                ("absent file", engine(), "/w/missing.txt", "read_file.io"),
+                (
+                    "secret by name",
+                    engine(),
+                    "/w/.env",
+                    "read_file.secret_path",
+                ),
+                (
+                    "secret dir name",
+                    engine(),
+                    "/w/api_token.txt",
+                    "read_file.secret_path",
+                ),
+                ("chain deny", forbidding, "/w/README.md", "tier.forbidden"),
+            ] {
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: Vec::new(),
+                        calls: 0,
+                    },
+                    CheckingReader,
+                    engine,
+                    vec!["system".to_string()],
+                )
+                .with_observer(Box::new(Blocks(blocks.clone())));
+                let rule = match runtime.read_user_file(path, None) {
+                    Ok(_) => "ok".to_string(),
+                    Err(refusal) => refusal.policy_id,
+                };
+                assert!(rule.starts_with(expected), "{label}: {rule}");
+            }
+            // Review r1: only policy refusals are policy blocks — not an absent file.
+            assert_eq!(
+                *blocks.borrow(),
+                vec![
+                    "read_file.secret_path",
+                    "read_file.secret_path",
+                    "tier.forbidden"
+                ]
             );
         }
 

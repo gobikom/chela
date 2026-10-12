@@ -812,6 +812,14 @@ fn run_framed_loop(
                     if frame.kind == FrameKind::UserShell {
                         let event = user_shell(runtime, &mut ledger, id, field("command"));
                         emitter.emit_lossy(&event);
+                    } else if frame.kind == FrameKind::ReadFile {
+                        let max = frame
+                            .payload
+                            .get("max_bytes")
+                            .and_then(serde_json::Value::as_u64);
+                        let (path, read) =
+                            (field("path"), runtime.read_user_file(field("path"), max));
+                        emitter.emit_lossy(&read_file_result(id, path, read));
                     } else if !ledger.share(field("shell_id")) {
                         emitter.emit_lossy(&Event::Error {
                             code: "share_unknown".to_string(),
@@ -865,6 +873,26 @@ fn run_framed_loop(
         write_status_best_effort(dir, status);
     }
     code
+}
+
+/// chela#651 P1c (K4): the `read_file_result` for frame `id`.
+fn read_file_result(
+    id: &str,
+    path: &str,
+    read: Result<chela_kernel::UserFileRead, chela_kernel::UserReadRefusal>,
+) -> Event {
+    let (content, size, refused, reason) = match read {
+        Ok(read) => (Some(read.content), Some(read.size), None, None),
+        Err(refusal) => (None, None, Some(refusal.policy_id), Some(refusal.reason)),
+    };
+    Event::ReadFileResult {
+        id: id.to_string(),
+        path: path.to_string(),
+        content,
+        size,
+        refused,
+        reason,
+    }
 }
 
 /// chela#651 P1c (K3): run a `user_shell` command and shape its result event;

@@ -271,6 +271,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     only after `share {shell_id}` names it, and then only in the next prompt, inside a per-share nonce fence that marks it as untrusted data (control characters stripped; a fence tag or the nonce inside the output is neutralised, so it cannot close the fence; P1c-1b, Warden r29) (the 16 newest
     results stay shareable; an unknown one is `error {code: share_unknown}`). `share` uses
     `shell_id` because a frame's own `id` must be unique;
+    `read_file {path, max_bytes?}` (also work, acked at once and served at the next turn boundary,
+    serialised with the agent's Edit/Write) reads a file under the session root: the complete
+    `read_file` chain plus the #491/#517 secret path rules run on the requested path before
+    anything is opened and again on the path the opened fd resolves to (`/proc/self/fd/N`; a
+    different path is refused as changed during open); the walk is `openat` with `O_NOFOLLOW`
+    on every component, so a symlink anywhere is refused; only a regular UTF-8 file of at most
+    2 MiB (`max_bytes` can only lower it) is read; its whole content is scanned for configured
+    secret values before any byte is emitted; and a change of `(st_dev, st_ino, st_ctime_ns,
+    st_size)` while it was read refuses it. The result is `read_file_result {id, path, content,
+    size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
     and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`

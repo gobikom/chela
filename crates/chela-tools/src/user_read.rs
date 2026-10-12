@@ -1,0 +1,408 @@
+//! chela#651 P1c (K4): the user's `read_file`. The file is opened under the
+//! session root without following any symlink, checked against policy twice
+//! (the requested path, then the path the opened fd resolves to), read whole,
+//! scanned for secrets, and returned only if it did not change meanwhile.
+
+use std::ffi::CString;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use chela_kernel::{UserFileRead, UserReadRefusal};
+
+/// The ceiling on a user read (a request's `max_bytes` can only lower it).
+pub const USER_READ_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Where a test may act between the steps (production passes a no-op).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// The final component is open; its path is not yet resolved.
+    Opened,
+    /// The whole content is read; the identity is not yet re-checked.
+    Read,
+}
+
+fn refuse(rule: &str, reason: impl Into<String>) -> UserReadRefusal {
+    UserReadRefusal {
+        policy_id: format!("read_file.{rule}"),
+        reason: reason.into(),
+    }
+}
+
+/// The requested path as components under `root`, lexically: absolute paths
+/// must lie under `root`, and `..` may not climb out of it.
+fn lexical(root: &Path, requested: &str) -> Result<Vec<PathBuf>, UserReadRefusal> {
+    let path = Path::new(requested);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root)
+            .map_err(|_| refuse("path", format!("`{requested}` is outside the session root")))?
+    } else {
+        path
+    };
+    let mut parts: Vec<PathBuf> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => parts.push(PathBuf::from(name)),
+            Component::CurDir => {}
+            Component::ParentDir if parts.pop().is_some() => {}
+            _ => {
+                return Err(refuse(
+                    "path",
+                    format!("`{requested}` escapes the session root"),
+                ))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(refuse("path", format!("`{requested}` names no file")));
+    }
+    Ok(parts)
+}
+
+fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let name = CString::new(name.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let at = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    // SAFETY: `name` is a valid NUL-terminated string; `at` is an open fd or AT_FDCWD.
+    let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by openat and is owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `(st_dev, st_ino, st_ctime ns, st_size)` and whether it is a regular file.
+/// ctime, not mtime: a same-uid process can set mtime, not ctime.
+fn identity(fd: &OwnedFd) -> std::io::Result<((u64, u64, i128, i64), bool)> {
+    // SAFETY: an all-zero `stat` is a valid value for fstat to overwrite.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `st` is a valid out-pointer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ctime = i128::from(st.st_ctime) * 1_000_000_000 + i128::from(st.st_ctime_nsec);
+    let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    #[allow(clippy::useless_conversion)]
+    Ok((
+        (
+            u64::from(st.st_dev),
+            u64::from(st.st_ino),
+            ctime,
+            st.st_size,
+        ),
+        regular,
+    ))
+}
+
+fn fd_path(fd: &OwnedFd) -> std::io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// Read `requested` for the user. `check` is the complete policy decision for
+/// a path (it runs on the requested path before anything is opened, then on
+/// the path the opened fd resolves to); `has_secret` is the #491 content scan.
+pub(crate) fn read_user_file(
+    root: &Path,
+    requested: &str,
+    max_bytes: Option<u64>,
+    check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
+    has_secret: &dyn Fn(&str) -> bool,
+    seam: &mut dyn FnMut(Stage, &Path),
+) -> Result<UserFileRead, UserReadRefusal> {
+    let parts = lexical(root, requested)?;
+    let relative: PathBuf = parts.iter().collect();
+    check(&root.join(&relative))?;
+
+    let io = |what: &str, e: std::io::Error| refuse("io", format!("{what} `{requested}`: {e}"));
+    let walk = |e: std::io::Error| match e.raw_os_error() {
+        Some(libc::ELOOP | libc::ENOTDIR) => refuse(
+            "symlink",
+            format!("`{requested}`: a path component is a symlink or not a directory"),
+        ),
+        _ => io("cannot open", e),
+    };
+    let root_fd = open_at(None, root, libc::O_RDONLY | libc::O_DIRECTORY)
+        .map_err(|e| io("cannot open the session root for", e))?;
+    let root_now = fd_path(&root_fd).map_err(|e| io("cannot resolve the session root for", e))?;
+    let (last, dirs) = parts.split_last().unwrap_or((&parts[0], &[]));
+    let mut dir = root_fd;
+    for name in dirs {
+        dir = open_at(
+            Some(&dir),
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+        .map_err(walk)?;
+    }
+    // O_NONBLOCK: opening a FIFO must not wait for a writer (it is refused below).
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+    let fd = open_at(Some(&dir), last, flags).map_err(walk)?;
+    seam(Stage::Opened, &root.join(&relative));
+
+    // The object's pathname at open time must be the one asked for, and pass
+    // policy under that name too (a consistency check, not a rename defence).
+    let resolved = fd_path(&fd).map_err(|e| io("cannot resolve", e))?;
+    if resolved != root_now.join(&relative) {
+        return Err(refuse(
+            "changed",
+            format!(
+                "`{requested}`: path changed during open (now `{}`)",
+                resolved.display()
+            ),
+        ));
+    }
+    check(&resolved)?;
+
+    let (before, regular) = identity(&fd).map_err(|e| io("cannot stat", e))?;
+    if !regular {
+        return Err(refuse(
+            "not_regular",
+            format!("`{requested}` is not a regular file"),
+        ));
+    }
+    let cap = max_bytes.map_or(USER_READ_MAX_BYTES, |m| m.min(USER_READ_MAX_BYTES));
+    let too_large = || {
+        refuse(
+            "too_large",
+            format!("`{requested}` is larger than {cap} bytes"),
+        )
+    };
+    if u64::try_from(before.3).unwrap_or(u64::MAX) > cap {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd.try_clone().map_err(|e| io("cannot read", e))?)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io("cannot read", e))?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large());
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| refuse("not_text", format!("`{requested}` is not UTF-8 text")))?;
+    // The whole content is scanned before any byte leaves this function.
+    if has_secret(&content) {
+        return Err(refuse(
+            "secret_content",
+            format!("`{requested}` contains a configured secret value (chela#491)"),
+        ));
+    }
+    seam(Stage::Read, &root.join(&relative));
+    let (after, _) = identity(&fd).map_err(|e| io("cannot stat", e))?;
+    if after != before || usize::try_from(after.3).ok() != Some(content.len()) {
+        return Err(refuse(
+            "changed",
+            format!("`{requested}` changed while it was read"),
+        ));
+    }
+    Ok(UserFileRead {
+        path: relative,
+        size: content.len() as u64,
+        content,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_user_file, Stage, USER_READ_MAX_BYTES};
+    use chela_kernel::{UserFileRead, UserReadRefusal};
+    use std::path::{Path, PathBuf};
+
+    fn root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-651-user-read-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("root");
+        std::fs::write(dir.join("sub/a.txt"), "hello\n").expect("file");
+        dir.canonicalize().expect("canonical")
+    }
+
+    /// Reads with an allow-all check that records every path it was asked about.
+    fn read(
+        root: &Path,
+        path: &str,
+        seam: &mut dyn FnMut(Stage, &Path),
+    ) -> (Result<UserFileRead, UserReadRefusal>, Vec<PathBuf>) {
+        let mut asked = Vec::new();
+        let mut check = |p: &Path| {
+            asked.push(p.to_path_buf());
+            Ok(())
+        };
+        let result = read_user_file(
+            root,
+            path,
+            None,
+            &mut check,
+            &|t| t.contains("SECRET"),
+            seam,
+        );
+        (result, asked)
+    }
+
+    fn rule(result: &Result<UserFileRead, UserReadRefusal>) -> &str {
+        match result {
+            Ok(_) => "ok",
+            Err(refusal) => &refusal.policy_id,
+        }
+    }
+
+    /// Invariant: an admitted read was checked under the requested name before
+    /// opening and under the opened fd's resolved name after.
+    #[test]
+    fn a_plain_file_is_read_and_checked_twice() {
+        let r = root("plain");
+        let (result, asked) = read(&r, "sub/./a.txt", &mut |_, _| {});
+        let read = result.expect("read");
+        assert_eq!((read.content.as_str(), read.size), ("hello\n", 6));
+        assert_eq!(asked, vec![r.join("sub/a.txt"), r.join("sub/a.txt")]);
+    }
+
+    /// Invariant: no symlink is followed anywhere in the path, even one that
+    /// points inside the root (step 2, no-follow dirfd walk).
+    #[test]
+    fn a_symlink_at_any_component_is_refused() {
+        let r = root("symlink");
+        std::os::unix::fs::symlink(r.join("sub/a.txt"), r.join("link.txt")).expect("link");
+        std::os::unix::fs::symlink(r.join("sub"), r.join("dirlink")).expect("link");
+        for path in ["link.txt", "dirlink/a.txt"] {
+            assert_eq!(
+                rule(&read(&r, path, &mut |_, _| {}).0),
+                "read_file.symlink",
+                "{path}"
+            );
+        }
+    }
+
+    /// Invariant: a path that escapes the root is refused before any check or open.
+    #[test]
+    fn an_escaping_path_is_refused_before_anything_is_opened() {
+        let r = root("escape");
+        for path in ["../x", "sub/../../x", "/etc/hostname", ""] {
+            let (result, asked) = read(&r, path, &mut |_, _| {});
+            assert_eq!(rule(&result), "read_file.path", "{path}");
+            assert!(asked.is_empty(), "{path}: nothing checked or opened");
+        }
+        let absolute = r.join("sub/a.txt");
+        assert_eq!(
+            rule(&read(&r, absolute.to_str().expect("utf8"), &mut |_, _| {}).0),
+            "ok"
+        );
+    }
+
+    /// Invariant: a denial of the requested path opens nothing; a denial of the
+    /// resolved path refuses after open (step 1, both checks).
+    #[test]
+    fn a_policy_denial_on_either_check_refuses() {
+        let r = root("policy");
+        for deny_call in [1, 2] {
+            let mut calls = 0;
+            let mut opened = false;
+            let mut check = |_: &Path| {
+                calls += 1;
+                if calls == deny_call {
+                    return Err(UserReadRefusal {
+                        policy_id: "test.deny".into(),
+                        reason: "no".into(),
+                    });
+                }
+                Ok(())
+            };
+            let result = read_user_file(
+                &r,
+                "sub/a.txt",
+                None,
+                &mut check,
+                &|_| false,
+                &mut |s, _| {
+                    opened |= s == Stage::Opened;
+                },
+            );
+            assert_eq!(rule(&result), "test.deny");
+            assert_eq!(opened, deny_call == 2, "deny #{deny_call}");
+        }
+    }
+
+    /// Invariant: only a regular file within the cap, UTF-8, with no secret
+    /// value in its whole content is returned (steps 3 and 4).
+    #[test]
+    fn non_regular_oversized_binary_and_secret_files_are_refused() {
+        let r = root("kinds");
+        let fifo = std::ffi::CString::new(r.join("fifo").into_os_string().into_encoded_bytes())
+            .expect("path");
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::write(r.join("bin"), [0xff, 0xfe]).expect("bin");
+        std::fs::write(r.join("s.txt"), "a\nkey=SECRET\n").expect("secret");
+        let big = vec![b'a'; usize::try_from(USER_READ_MAX_BYTES).expect("cap") + 1];
+        std::fs::write(r.join("big"), big).expect("big");
+        for (path, expected) in [
+            ("fifo", "read_file.not_regular"),
+            ("sub", "read_file.not_regular"),
+            ("bin", "read_file.not_text"),
+            ("s.txt", "read_file.secret_content"),
+            ("big", "read_file.too_large"),
+        ] {
+            assert_eq!(rule(&read(&r, path, &mut |_, _| {}).0), expected, "{path}");
+        }
+        let mut check = |_: &Path| Ok(());
+        let small = read_user_file(
+            &r,
+            "sub/a.txt",
+            Some(3),
+            &mut check,
+            &|_| false,
+            &mut |_, _| {},
+        );
+        assert_eq!(
+            rule(&small),
+            "read_file.too_large",
+            "max_bytes lowers the cap"
+        );
+    }
+
+    /// Invariant: a file whose (dev, ino, ctime, size) moved during the read is
+    /// refused; a ctime-only change (chmod) counts (step 5).
+    #[test]
+    fn a_file_changed_during_the_read_is_refused() {
+        let r = root("toctou");
+        let append = |p: &Path| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(p)
+                .expect("open");
+            f.write_all(b"more\n").expect("write");
+        };
+        let chmod = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        };
+        for change in [&append as &dyn Fn(&Path), &chmod] {
+            let (result, _) = read(&r, "sub/a.txt", &mut |stage, path| {
+                if stage == Stage::Read {
+                    change(path);
+                }
+            });
+            assert_eq!(rule(&result), "read_file.changed");
+        }
+    }
+
+    /// Invariant: the opened object's name at open time must be the requested
+    /// one — a parent renamed between open and resolve is refused.
+    #[test]
+    fn a_path_that_changes_during_open_is_refused() {
+        let r = root("rename");
+        let (result, _) = read(&r, "sub/a.txt", &mut |stage, _| {
+            if stage == Stage::Opened {
+                std::fs::rename(r.join("sub"), r.join("moved")).expect("rename");
+            }
+        });
+        assert_eq!(rule(&result), "read_file.changed");
+    }
+}

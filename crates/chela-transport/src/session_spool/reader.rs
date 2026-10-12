@@ -387,19 +387,23 @@ impl Reader {
             // never accepts one, whatever this build routes.
             FrameKind::ApprovalAnswer
             | FrameKind::UserShell
+            | FrameKind::ReadFile
             | FrameKind::Share
             | FrameKind::PlanDecision
                 if !self.context.human_channel =>
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
             }
-            // Work frames (chela#651 P1c adds `user_shell` and `share`): queued and
-            // run at turn boundaries in arrival order, so a user's command never
-            // races the agent's own tools. Each needs its one non-blank field.
-            FrameKind::Prompt | FrameKind::UserShell | FrameKind::Share => {
+            // Work frames (chela#651 P1c adds `user_shell`, `read_file` and `share`):
+            // acked at once, run at turn boundaries in arrival order, so a user's
+            // command never races the agent's own tools and a read sees the agent's
+            // writes settled (PSak L2 read_file timing amendment). Each needs its
+            // one non-blank field.
+            FrameKind::Prompt | FrameKind::UserShell | FrameKind::ReadFile | FrameKind::Share => {
                 let field = match frame.kind {
                     FrameKind::Prompt => "text",
                     FrameKind::UserShell => "command",
+                    FrameKind::ReadFile => "path",
                     _ => "shell_id",
                 };
                 let has_field = frame
@@ -427,7 +431,7 @@ impl Reader {
                 Ok(()) => ack(AckStatus::Accepted, None),
                 Err(reason) => ack(AckStatus::Rejected, Some(reason)),
             },
-            FrameKind::ReadFile | FrameKind::ExternalEdit | FrameKind::PlanDecision => {
+            FrameKind::ExternalEdit | FrameKind::PlanDecision => {
                 ack(
                     AckStatus::Rejected,
                     Some(RejectReason::UnsupportedInThisPhase),
@@ -776,7 +780,7 @@ mod tests {
     #[test]
     fn unsupported_phase_types_are_acked_rejected() {
         let mut f = fixture();
-        f.reader.handle(work("read_file", "r1", 1));
+        f.reader.handle(work("external_edit", "r1", 1));
         assert_eq!(
             acks(&f),
             vec![(
@@ -833,12 +837,52 @@ mod tests {
                 ("u1".to_string(), AckStatus::Rejected, no_channel),
                 ("p1".to_string(), AckStatus::Rejected, no_channel),
                 ("a1".to_string(), AckStatus::Rejected, no_channel),
-                (
-                    "r1".to_string(),
-                    AckStatus::Rejected,
-                    Some(RejectReason::UnsupportedInThisPhase)
-                ),
+                ("r1".to_string(), AckStatus::Rejected, no_channel),
                 ("s1".to_string(), AckStatus::Rejected, no_channel),
+            ]
+        );
+    }
+
+    /// chela#651 P1c (PSak L2 read_file timing amendment): a `read_file` sent
+    /// while a turn runs is acked at once but only QUEUED — served at the next
+    /// turn boundary, after earlier work (FIFO with a queued `user_shell`).
+    /// Mutant: route `read_file` as an immediate control frame (the queue goes red).
+    #[test]
+    fn a_read_file_during_a_turn_is_acked_now_and_queued_in_order() {
+        let mut f = fixture();
+        f.demux.set_turn_running(true);
+        let frame = |kind: &str, id: &str, n: u64, field: &str, value: &str| {
+            signed(serde_json::json!({"type": kind, "id": id, "epoch": 0, "n": n, field: value}))
+        };
+        f.reader
+            .handle(frame("user_shell", "u1", 1, "command", "ls"));
+        f.reader
+            .handle(frame("read_file", "r1", 2, "path", "README.md"));
+        f.reader
+            .handle(frame("read_file", "r2", 3, "max_bytes", "9"));
+        assert_eq!(
+            acks(&f),
+            vec![
+                ("u1".to_string(), AckStatus::Accepted, None),
+                ("r1".to_string(), AckStatus::Accepted, None),
+                (
+                    "r2".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::Malformed)
+                ),
+            ]
+        );
+        let queued: Vec<_> = f
+            .demux
+            .close_and_drain()
+            .iter()
+            .map(|w| (w.kind, w.id().map(str::to_string)))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                (FrameKind::UserShell, Some("u1".to_string())),
+                (FrameKind::ReadFile, Some("r1".to_string())),
             ]
         );
     }

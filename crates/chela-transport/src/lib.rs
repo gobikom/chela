@@ -203,6 +203,22 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         blocked: Option<String>,
     },
+    /// chela#651 P1c (K4): the result of a `read_file` frame `id`: the content,
+    /// or `refused` naming the rule with its `reason`.
+    ReadFileResult {
+        id: String,
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        /// Why it was refused (review r1: on the result itself, not only on a
+        /// `policy_block` that policy refusals alone emit).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
     InterruptPending {
@@ -318,6 +334,7 @@ impl Event {
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
             Self::UserShellResult { .. } => "user_shell_result",
+            Self::ReadFileResult { .. } => "read_file_result",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",

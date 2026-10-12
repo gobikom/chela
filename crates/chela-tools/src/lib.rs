@@ -63,6 +63,7 @@ pub mod sandbox;
 mod await_reply;
 mod read_files;
 mod schema_project;
+mod user_read;
 pub mod web_search;
 
 /// Name of the tool the model calls to end the turn.
@@ -1448,6 +1449,9 @@ pub struct ChelaToolExecutor {
     content_store: Option<std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>>,
     /// chela#491: secret redactor for output sanitization.
     redactor: Option<chela_context::redactor::SecretRedactor>,
+    /// chela#651 P1c review r2: the secret config failed to load, so whatever
+    /// redactor is installed is a stand-in — a user read must not trust it.
+    secret_scan_unavailable: bool,
     /// chela#610: session-owned monitor supervisor (plain field — no
     /// Arc<Mutex<Supervisor>>; the executor IS the single owner both call paths
     /// share). Derives Default so test/exec constructions keep compiling; the
@@ -1556,6 +1560,15 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_redactor(mut self, redactor: chela_context::redactor::SecretRedactor) -> Self {
         self.redactor = Some(redactor);
+        self
+    }
+
+    /// chela#651 P1c review r2: mark the secret scan unavailable (the secret
+    /// config failed to load), so a user read is refused rather than returning
+    /// bytes checked against a stand-in redactor.
+    #[must_use]
+    pub fn with_secret_scan_unavailable(mut self, unavailable: bool) -> Self {
+        self.secret_scan_unavailable = unavailable;
         self
     }
 
@@ -2177,6 +2190,36 @@ impl ToolExecutor for ChelaToolExecutor {
         self.cache.note_shell_ran();
         let out = out.map_err(|e| ToolError::new(self.redact_if_needed(e.to_string())))?;
         Ok(user_shell_run(&out, |text| self.redact_if_needed(text)))
+    }
+
+    /// chela#651 P1c (K4): the user's `read_file` under the session root (the
+    /// process cwd), scanned with this executor's #491 redactor.
+    fn read_user_file(
+        &mut self,
+        path: &str,
+        max_bytes: Option<u64>,
+        check: &mut dyn FnMut(&std::path::Path) -> Result<(), chela_kernel::UserReadRefusal>,
+    ) -> Result<chela_kernel::UserFileRead, chela_kernel::UserReadRefusal> {
+        let root = std::env::current_dir().map_err(|e| chela_kernel::UserReadRefusal {
+            policy_id: "read_file.io".to_string(),
+            reason: format!("cannot resolve the session root: {e}"),
+        })?;
+        // Review r1: no redactor means no #491 scan could run — refuse rather than
+        // return bytes nobody scanned. An EMPTY redactor (no secrets configured)
+        // scans against nothing, which is the configuration, not a skipped step.
+        let Some(redactor) = self
+            .redactor
+            .clone()
+            .filter(|_| !self.secret_scan_unavailable)
+        else {
+            return Err(chela_kernel::UserReadRefusal {
+                policy_id: "read_file.secret_scan_unavailable".to_string(),
+                reason: "the #491 content scan cannot run (no redactor installed, or the secret config failed to load)"
+                    .to_string(),
+            });
+        };
+        let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
+        user_read::read_user_file(&root, path, max_bytes, check, &has_secret, &mut |_, _| {})
     }
 }
 
@@ -3790,6 +3833,8 @@ mod tests {
     /// (never `0`), and after a user command no cached result is served.
     #[test]
     fn a_killed_user_shell_has_no_exit_code_and_retires_the_cache() {
+        // Greps relative to the process cwd, which other tests change under this lock.
+        let _lock = super::test_env_lock();
         // A repeat search under the crate's own src (the workspace), for a string
         // only this test contains.
         let needle = ["a_killed_user_shell", "_has_no_exit_code"].concat();
@@ -3807,6 +3852,50 @@ mod tests {
         assert!(
             !after.contains("identical to an earlier"),
             "no stale stub after a user command: {after}"
+        );
+    }
+
+    /// chela#651 P1c review r1: no redactor installed → the user read is refused
+    /// (nothing unscanned is returned); an empty redactor reads; a configured
+    /// secret value in the content refuses it.
+    #[test]
+    fn a_user_read_without_a_secret_scan_is_refused() {
+        // Reads relative to the process cwd, which other tests change under this lock.
+        let _lock = super::test_env_lock();
+        let rule = |executor: &mut ChelaToolExecutor| {
+            let mut allow = |_: &std::path::Path| Ok(());
+            match executor.read_user_file("Cargo.toml", None, &mut allow) {
+                Ok(read) => format!("ok:{}", read.content.contains("[package]")),
+                Err(refusal) => refusal.policy_id,
+            }
+        };
+        assert_eq!(
+            rule(&mut ChelaToolExecutor::new()),
+            "read_file.secret_scan_unavailable"
+        );
+        let empty = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        assert_eq!(
+            rule(&mut ChelaToolExecutor::new().with_redactor(empty)),
+            "ok:true"
+        );
+        let secrets: std::collections::HashMap<String, String> =
+            [("K".to_string(), "chela-tools".to_string())].into();
+        let scanning = chela_context::redactor::SecretRedactor::new(&secrets);
+        assert_eq!(
+            rule(&mut ChelaToolExecutor::new().with_redactor(scanning)),
+            "read_file.secret_content"
+        );
+        // Review r2: a secret config that failed to load leaves an empty stand-in
+        // redactor installed — the read must still be refused, not scanned against nothing.
+        let stand_in =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        assert_eq!(
+            rule(
+                &mut ChelaToolExecutor::new()
+                    .with_redactor(stand_in)
+                    .with_secret_scan_unavailable(true)
+            ),
+            "read_file.secret_scan_unavailable"
         );
     }
 

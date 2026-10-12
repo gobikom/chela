@@ -842,7 +842,10 @@ chela-store = 414
 # 9571 -> 9624 (chela#651 P1b 2/4, #686-8): the chain (hooks included) runs once per action.
 # 9624 -> 9726 (chela#651 P1c 1/N): user_shell waives only the tier approval (mutants: waive-all, no-waive); results enter the prompt only when shared.
 # 9726 -> 9762 (chela#651 P1c-1b, Warden r29): shared output is fenced; a forged close tag, the nonce and control characters cannot break out (mutants: no fence, no neutralise).
-chela-kernel = 9762
+# 9762 -> 9854 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason); review r1: only policy refusals are policy blocks.
+chela-kernel = 9854
+# 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
+# 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.
@@ -851,7 +854,8 @@ chela-kernel = 9762
 # 1384 -> 1512 (chela#286 Steps 5+6): TierPolicy + OverridePolicy tests.
 # 1512 -> 1585 (chela#625): SelfTestPolicy allow/deny matrix + escaping/clipping tests.
 # 1585 -> 1777 (chela#651 P1b, review r1): check_with_approval per wrapper, chain deny-wins, exact session-rule keys.
-chela-policy = 1777
+# 1777 -> 1808 (chela#651 P1c 2/N): secret_path_reason: name markers, .env, configured credential/source/dir paths.
+chela-policy = 1808
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -950,7 +954,11 @@ chela-rpc = 1012
 # 7977 -> 8025 (chela#651 P1b): agent/ bridge calls asked through the shared approval channel.
 # 8025 -> 8068 (chela#651 P1c 1/N): user_shell results redacted then capped at 64 KiB, exit code, allow-list.
 # 8068 -> 8099 (chela#651 P1c 1/N review r1): a signal-killed user_shell has no exit code; a user command retires the read cache.
-chela-tools = 8099
+# 8099 -> 8291 (chela#651 P1c 2/N): user_read: symlink at any component, escape before open, both policy checks, FIFO/oversize/binary/secret refused, TOCTOU append+chmod, rename during open (7 mutants).
+# 8291 -> 8320 (chela#651 P1c 2/N review r1): a user read without a redactor is refused; empty redactor reads; configured secret value refuses.
+# 8320 -> 8332 (chela#651 P1c 2/N review r2): a failed secret-config load refuses user reads (stand-in redactor not trusted).
+# 8332 -> 8336 (chela#651 P1c 2/N review r4): the two cwd-relative tests take test_env_lock (other tests change the cwd under it).
+chela-tools = 8336
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -994,7 +1002,8 @@ chela-tools = 8099
 # 3365 -> 3493 (chela#678): hold-until-process_start ordering tests (held, unheld, a failed flush write).
 # 3493 -> 3712 (chela#651 P1b): no_human_channel reader rejection (1/4); approval registry and reader routing (3/4); registry close and withdraw-reports-delivery (3/4 review r1).
 # 3712 -> 3741 (chela#651 P1c 1/N): user_shell and share queued as work, need their field and the human channel.
-chela-transport = 3741
+# 3741 -> 3780 (chela#651 P1c 2/N): read_file needs the human channel; mid-turn read_file acked now and queued in FIFO order (mutant: serve it at once).
+chela-transport = 3780
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

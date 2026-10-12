@@ -2680,6 +2680,8 @@ fn build_runtime_with_emitter(
                 .with_redactor(secret_redactor.clone()),
         ),
     };
+    // chela#651 P1c review r2: a failed secret-config load must refuse user reads.
+    let executor = executor.with_secret_scan_unavailable(loaded_secrets.is_none());
     // Capture summaries + file paths before the registry is moved into the executor.
     let skill_summaries = skill_registry.summaries();
     let skill_files: std::collections::HashMap<String, std::path::PathBuf> = skill_registry

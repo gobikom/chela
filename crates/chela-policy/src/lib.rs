@@ -1452,6 +1452,38 @@ fn check_tokens_against_secret_patterns(subcmd: &str, cmd_word: &str) -> Option<
     None
 }
 
+/// chela#651 P1c (K4): the #491/#517 secret rules for a PATH (not a command),
+/// for the user's `read_file`: a component that looks like a secret by name
+/// (`secret`/`token`/`credential`/`password`, or a `.env` file), a configured
+/// credential path, secret source or secret directory. `Some(reason)` = refuse.
+#[must_use]
+pub fn secret_path_reason(path: &Path, ctx: Option<&PolicyContext>) -> Option<String> {
+    for component in path.components() {
+        let lower = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if SECRET_NAME_MARKERS.iter().any(|m| lower.contains(m)) || lower.ends_with(".env") {
+            return Some(format!(
+                "`{}` looks like a secret by name (secret/token/credential/password or .env; \
+                 chela#517)",
+                path.display()
+            ));
+        }
+    }
+    let ctx = ctx?;
+    if ctx.credential_paths.contains(path) || ctx.secret_source_paths.iter().any(|s| s == path) {
+        return Some(format!(
+            "`{}` is a configured secret source (chela#491)",
+            path.display()
+        ));
+    }
+    if ctx.secret_dirs.iter().any(|dir| path.starts_with(dir)) {
+        return Some(format!(
+            "`{}` is inside a configured secret directory (chela#491)",
+            path.display()
+        ));
+    }
+    None
+}
+
 /// Split a normalised command string on compound operators (`;`, `&&`, `||`, `|`).
 fn split_compound_command(command: &str) -> Vec<&str> {
     let mut segments = Vec::new();
@@ -1719,6 +1751,38 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// chela#651 P1c (K4): the user's read_file applies the #491/#517 secret
+    /// rules to a PATH: name markers, `.env`, and configured credential paths,
+    /// secret sources and secret dirs; an ordinary path passes.
+    #[test]
+    fn secret_path_reason_covers_names_and_configured_secrets() {
+        use std::path::Path;
+        for path in [
+            "/w/.env",
+            "/w/prod.env",
+            "/w/api_token.txt",
+            "/w/Secrets/x",
+            "/w/passwords",
+        ] {
+            assert!(
+                super::secret_path_reason(Path::new(path), None).is_some(),
+                "{path}"
+            );
+        }
+        assert!(super::secret_path_reason(Path::new("/w/src/main.rs"), None).is_none());
+        let mut ctx = PolicyContext::default();
+        ctx.credential_paths.insert("/w/creds.json".into());
+        ctx.secret_source_paths.push("/w/vault.yaml".into());
+        ctx.secret_dirs.push("/w/vault".into());
+        for path in ["/w/creds.json", "/w/vault.yaml", "/w/vault/db.yaml"] {
+            assert!(
+                super::secret_path_reason(Path::new(path), Some(&ctx)).is_some(),
+                "{path}"
+            );
+        }
+        assert!(super::secret_path_reason(Path::new("/w/vaulted.yaml"), Some(&ctx)).is_none());
+    }
+
     use super::{
         normalised_action, AllowAllPolicy, Approval, BudgetPolicy, ConfigOverrides,
         GitSafetyPolicy, HeadlessPolicy, OverrideEntry, OverridePolicy, PhasePolicyLayer,
