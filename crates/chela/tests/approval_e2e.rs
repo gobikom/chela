@@ -15,10 +15,91 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame, SessionKey};
 use serde_json::{json, Value};
+
+/// How long a test waits for an expected event. A backstop, not a pacing: every
+/// wait returns as soon as its event arrives, so this only bounds a FAILING wait.
+/// 120 s, not 30 s: a loaded CI runner timed one out at 30 s (chela#695, run
+/// 38256652155); a missing event still fails, just later.
+const EVENT_WAIT: Duration = Duration::from_secs(120);
+
+/// The kernel's stderr, drained as it is written (a pipe nobody reads can fill
+/// and block the kernel), so a timeout can show it and `finish` can return it.
+struct Stderr {
+    text: Arc<Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stderr {
+    fn drain(child: &mut Child) -> Self {
+        let text = Arc::new(Mutex::new(String::new()));
+        let mut pipe = child.stderr.take().expect("stderr");
+        let sink = text.clone();
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                sink.lock()
+                    .expect("stderr")
+                    .push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        });
+        Self {
+            text,
+            reader: Some(reader),
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        self.text.lock().expect("stderr").clone()
+    }
+
+    /// All of stderr, once the reader has seen EOF (bounded; a reader still
+    /// running at the deadline fails the test rather than return a partial copy).
+    fn complete(&mut self) -> String {
+        let deadline = Instant::now() + EVENT_WAIT;
+        let reader = self.reader.take().expect("reader");
+        while !reader.is_finished() {
+            assert!(Instant::now() < deadline, "kernel stderr never reached EOF");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        reader.join().expect("stderr reader");
+        self.snapshot()
+    }
+}
+
+/// What a timed-out wait can show: whether the kernel is alive, and its stderr.
+fn timeout_report(child: &mut Child, stderr: &Stderr) -> String {
+    let status = match child.try_wait() {
+        Ok(Some(status)) => format!("kernel exited: {status}"),
+        Ok(None) => "kernel still running".to_string(),
+        Err(error) => format!("kernel status unknown: {error}"),
+    };
+    format!("{status}\n--- kernel stderr ---\n{}", stderr.snapshot())
+}
+
+/// Wait for the kernel to exit after `end`, bounded by [`EVENT_WAIT`]: a kernel
+/// that does not exit is killed and the test fails (never an unbounded wait
+/// that only a CI job timeout ends).
+fn wait_exit(child: &mut Child, stderr: &Stderr, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let report = timeout_report(child, stderr);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the kernel did not exit within {limit:?} after `end`; {report}");
+            }
+            Err(error) => panic!("cannot wait for the kernel: {error}"),
+        }
+    }
+}
 
 /// A fixed, test-only session key (32 bytes of 0x07, base64).
 const KEY_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
@@ -118,6 +199,7 @@ fn mock_provider(command: String) -> String {
 
 struct Session {
     child: Child,
+    stderr: Stderr,
     stdin: ChildStdin,
     events: Receiver<Value>,
     seen: Vec<Value>,
@@ -166,6 +248,7 @@ impl Session {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn chela");
+        let stderr = Stderr::drain(&mut child);
         let mut stdin = child.stdin.take().expect("stdin");
         writeln!(stdin, r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#).expect("auth_init");
         let stdout = child.stdout.take().expect("stdout");
@@ -181,6 +264,7 @@ impl Session {
             .expect("key");
         let mut session = Self {
             child,
+            stderr,
             stdin,
             events,
             seen: Vec::new(),
@@ -200,7 +284,16 @@ impl Session {
     }
 
     fn wait_for(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        self.wait_for_within(what, matches, EVENT_WAIT)
+    }
+
+    fn wait_for_within(
+        &mut self,
+        what: &str,
+        matches: impl Fn(&Value) -> bool,
+        limit: Duration,
+    ) -> Value {
+        let deadline = Instant::now() + limit;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left) {
@@ -210,7 +303,11 @@ impl Session {
                         return event;
                     }
                 }
-                Err(_) => panic!("timed out waiting for {what}; saw {:#?}", self.seen),
+                Err(_) => panic!(
+                    "timed out after {limit:?} waiting for {what}; {}\nsaw {:#?}",
+                    timeout_report(&mut self.child, &self.stderr),
+                    self.seen
+                ),
             }
         }
     }
@@ -225,11 +322,8 @@ impl Session {
     fn finish(mut self) -> (Vec<Value>, String, PathBuf) {
         self.send(json!({"type": "end", "id": "end"}));
         drop(self.stdin);
-        let _ = self.child.wait();
-        let mut stderr = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr);
-        }
+        wait_exit(&mut self.child, &self.stderr, EVENT_WAIT);
+        let stderr = self.stderr.complete();
         // Drain until the reader thread hits EOF and drops its sender, so the absence
         // checks the tests make on these events see every line the kernel wrote.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -303,6 +397,33 @@ fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let stream = events.iter().map(Value::to_string).collect::<String>();
     assert!(!stream.contains(KEY_B64) && !stderr.contains(KEY_B64));
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The longer backstop changes WHEN a missing event fails, never WHETHER: an
+/// event that never arrives still panics, with the kernel's state in the message.
+#[test]
+#[should_panic(expected = "waiting for never-emitted")]
+fn a_missing_event_still_fails_the_test() {
+    let mut session = Session::start("missing", "true", false);
+    session.wait_for_within(
+        "never-emitted",
+        |e| e["type"] == "no_such_event",
+        Duration::from_secs(2),
+    );
+}
+
+/// A process that never exits is killed and fails the test within the limit —
+/// `finish` can no longer hang until a CI job timeout cancels the run.
+#[test]
+#[should_panic(expected = "did not exit within")]
+fn a_kernel_that_never_exits_fails_the_test() {
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sleep");
+    let stderr = Stderr::drain(&mut child);
+    wait_exit(&mut child, &stderr, Duration::from_secs(1));
 }
 
 /// A denied call never runs, and its result says so.
@@ -381,6 +502,7 @@ fn a_same_uid_process_cannot_reach_the_kernel_stdin_through_proc() {
 /// A session-dir session driven through its spools, as an attach client would.
 struct SpoolSession {
     child: Child,
+    stderr: Stderr,
     dir: PathBuf,
     root: PathBuf,
     key: SessionKey,
@@ -433,6 +555,7 @@ impl SpoolSession {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn chela");
+        let stderr = Stderr::drain(&mut child);
         let mut stdin = child.stdin.take().expect("stdin");
         writeln!(stdin, r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#).expect("auth_init");
         drop(stdin);
@@ -440,6 +563,7 @@ impl SpoolSession {
             .expect("key");
         let mut session = Self {
             child,
+            stderr,
             dir,
             root,
             key,
@@ -466,17 +590,19 @@ impl SpoolSession {
     }
 
     fn wait_for(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + EVENT_WAIT;
         loop {
             let events = self.events();
             if let Some(found) = events[self.read..].iter().position(&matches) {
                 self.read += found + 1;
                 return events[self.read - 1].clone();
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}; spool: {events:#?}"
-            );
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out after {EVENT_WAIT:?} waiting for {what}; {}\nspool: {events:#?}",
+                    timeout_report(&mut self.child, &self.stderr)
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -489,11 +615,8 @@ impl SpoolSession {
 
     fn finish(mut self, epoch: u64, n: u64) -> (Vec<Value>, String, PathBuf) {
         self.append(&json!({"type": "end", "id": "end", "epoch": epoch, "n": n}));
-        let _ = self.child.wait();
-        let mut stderr = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr);
-        }
+        wait_exit(&mut self.child, &self.stderr, EVENT_WAIT);
+        let stderr = self.stderr.complete();
         let log = std::fs::read_to_string(self.dir.join("kernel.log")).unwrap_or_default();
         (self.events(), stderr + &log, self.root)
     }
