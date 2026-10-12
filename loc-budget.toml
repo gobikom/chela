@@ -841,7 +841,8 @@ chela-store = 414
 # 9509 -> 9571 (chela#651 P1b): skill bash steps go through the approval gate.
 # 9571 -> 9624 (chela#651 P1b 2/4, #686-8): the chain (hooks included) runs once per action.
 # 9624 -> 9726 (chela#651 P1c 1/N): user_shell waives only the tier approval (mutants: waive-all, no-waive); results enter the prompt only when shared.
-chela-kernel = 9726
+# 9726 -> 9762 (chela#651 P1c-1b, Warden r29): shared output is fenced; a forged close tag, the nonce and control characters cannot break out (mutants: no fence, no neutralise).
+chela-kernel = 9762
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
 # 1187 -> 1319 (chela#491): L2 secret_dirs tests — 10 tests for default-deny policy,
 # compound command splitting, metadata/source allows, evasion catching.

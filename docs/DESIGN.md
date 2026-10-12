@@ -268,7 +268,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     is the approver); any other deny blocks it (`policy_block`, then `user_shell_result` with
     `blocked: <policy_id>`). The result `user_shell_result {id, exit_code, output, truncated}`
     (stdout then stderr, redacted, cut at 64 KiB) goes to the client only; the model sees it
-    only after `share {shell_id}` names it, and then only in the next prompt (the 16 newest
+    only after `share {shell_id}` names it, and then only in the next prompt, inside a per-share nonce fence that marks it as untrusted data (control characters stripped; a fence tag or the nonce inside the output is neutralised, so it cannot close the fence; P1c-1b, Warden r29) (the 16 newest
     results stay shareable; an unknown one is `error {code: share_unknown}`). `share` uses
     `shell_id` because a frame's own `id` must be unique;
     `input_rejected {count, bytes, since_seq}` and
