@@ -1,7 +1,8 @@
 name: ci-integrity-guard
 # chela#426 — a PR that edits `.github/workflows/**` (CI pipeline), or the meta-tests that
 # verify its wiring (`ci/test-gates-wired.sh`, `ci/test-gate-dependencies.sh`,
-# `scripts/workflow-injection-gate.sh`), or the guard itself, must carry the `ci-change` label.
+# `scripts/workflow-injection-gate.sh`, `scripts/workflow-ref-write-gate.sh` + its self-test),
+# or the guard itself, must carry the `ci-change` label.
 #
 # Same security model as gate-rules-guard.yml (chela#417):
 #   - `pull_request_target` so the PR cannot neuter this guard in the same diff.

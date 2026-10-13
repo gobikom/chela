@@ -80,6 +80,13 @@ jobs:
         run: scripts/workflow-injection-gate.sh
       - name: workflow injection self-test
         run: ci/test-workflow-injection.sh
+      # chela#713: no workflow writes a git ref. One github-actions[bot] push (loc-baseline-sync,
+      # #574, now removed) made a PR branch unrunnable for good under the runner's job-started
+      # hook, which audits every actor on the ref. The hook stays strict; the pusher goes.
+      - name: workflow ref-write gate (chela#713)
+        run: scripts/workflow-ref-write-gate.sh
+      - name: workflow ref-write self-test (chela#713)
+        run: ci/test-workflow-ref-write-gate.sh
       # Then the two meta-gates, which check that the gates below are wired at all and that
       # none of them degrades to a pass when a dependency goes missing.
       - name: gates-wired self-test
@@ -128,6 +135,8 @@ jobs:
       # Advisory: drift (exit 3) never fails the job, but it is NAMED as drift in a notice
       # annotation, which tools/local-gates.sh also lists in its summary (chela#635). Any
       # other non-zero exit is a real failure of the step.
+      # The author resolves drift with a human push: no workflow commits it (chela#713 removed
+      # loc-baseline-sync, whose bot push poisoned PR branches for the runner hook).
       - name: LOC baselines drift check (advisory, chela#574)
         run: |
           rc=0; ci/update-loc-baselines.sh --check || rc=$?

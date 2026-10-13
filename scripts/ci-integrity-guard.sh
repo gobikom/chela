@@ -2,7 +2,8 @@
 # CI integrity guard (chela#426) — CI workflows and their meta-tests live INSIDE the repo.
 #
 # `.github/workflows/` holds the CI pipeline; `ci/test-gates-wired.sh`,
-# `ci/test-gate-dependencies.sh`, and `scripts/workflow-injection-gate.sh` are the meta-tests
+# `ci/test-gate-dependencies.sh`, `scripts/workflow-injection-gate.sh` and the workflow
+# ref-write gate (`scripts/workflow-ref-write-gate.sh` + its self-test, chela#713) are the meta-tests
 # that verify the pipeline's own wiring and integrity. An unlabelled PR can edit any of these
 # in the same diff they gate, silently weakening CI without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
@@ -43,6 +44,8 @@ GUARDED_FILES=(
   ci/test-gates-wired.sh
   ci/test-gate-dependencies.sh
   scripts/workflow-injection-gate.sh
+  scripts/workflow-ref-write-gate.sh
+  ci/test-workflow-ref-write-gate.sh
   scripts/ci-integrity-guard.sh
   ci/test-ci-integrity-guard.sh
   .github/workflows/ci-integrity-guard.yml
