@@ -262,7 +262,10 @@ chela-tools = 10960
 # Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
 # relayed by PSak (verified in the merger session). Within the 48100 Phase 1
 # total, per-crate caps may be rebalanced without asking; over it, stop and ask.
-chela-providers = 7300
+# 7300 -> 7400 (chela#665, PR 714, a loc_bump): quota-exhaustion 429 auto-fallback in
+# fallback.rs (exhaustion mark, next-candidate walk, stderr notices). Measured 7250 on
+# main 14cf77607 -> 7371 at this PR; total 47396 -> 47517, within the 48100 total.
+chela-providers = 7400
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -901,7 +904,9 @@ chela-policy = 1808
 # 6141 -> 6152 (chela#627, PR #639 review r2): blank/empty override values rejected.
 # 6152 -> 6230 (chela#651 P1a-int review round 3): process_group teardown and whole-group grace tests.
 # 6230 -> 6237 (chela#651 P1a-int review round 4): positive controls and member-exit settle in the process_group tests.
-chela-providers = 6237
+# 6237 -> 6364 (chela#665): quota-exhaustion 429 fallback tests (fire, session skip, all-exhausted, /model clears, plain-429 unchanged).
+# 6364 -> 6409 (chela#665, PR #714 review r1): quota marks never lock a session out — re-probe and runtime-skip tests.
+chela-providers = 6409
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
