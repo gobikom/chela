@@ -17,6 +17,7 @@
 
 pub mod approvals;
 pub mod input;
+pub mod plans;
 pub mod reader;
 pub mod session;
 

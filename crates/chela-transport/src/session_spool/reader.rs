@@ -14,7 +14,8 @@
 //!   an accepted `attach_hello` opens a new epoch.
 //! - Work (`prompt`): admitted to the shared bounded FIFO (64) and acked
 //!   `accepted`, or acked `rejected: queue_full` — never dropped silently.
-//! - P1b–P1d types: acked `rejected: unsupported_in_this_phase`.
+//! - Authority frames (P1b `approval_answer`, P1d `plan_decision`) go to their
+//!   pending registry and are acked by its verdict; P1c requests are work.
 //!
 //! Unauthenticated lines and stale-hello copies get no per-line event; they
 //! feed `input_rejected` / `attach_rejected` aggregates emitted at most once
@@ -177,6 +178,8 @@ pub struct ReaderContext {
     /// chela#651 P1b: pending approval requests that `approval_answer` frames
     /// are routed to (only reachable with the human channel).
     pub approvals: Arc<super::approvals::Approvals>,
+    /// chela#651 P1d: the plan proposal that `plan_decision` frames are routed to.
+    pub plans: Arc<super::plans::Plans>,
 }
 
 /// Spawn the reader thread.
@@ -198,6 +201,7 @@ pub fn spawn_reader(source: InputSource, context: ReaderContext) -> std::io::Res
             // chela#651 P1b: no answer can arrive any more — release every
             // approval gate that is waiting for one.
             reader.context.approvals.close();
+            reader.context.plans.close();
             reader.aggregate.flush(&reader.sender);
             let error = match result {
                 Ok(cause) => cause,
@@ -367,6 +371,9 @@ impl Reader {
                 // prompt starts after this), cancel the running turn, ack,
                 // and answer every still-queued prompt not_delivered.
                 let undelivered = context.demux.close_and_drain();
+                // chela#651 P1d B19: a pending proposal ends no_human, before
+                // the cancel could let the gate expire it interrupted.
+                context.plans.close();
                 context.interrupt.interrupt_now();
                 ack(AckStatus::Accepted, None);
                 for frame in undelivered {
@@ -437,12 +444,10 @@ impl Reader {
                 Ok(()) => ack(AckStatus::Accepted, None),
                 Err(reason) => ack(AckStatus::Rejected, Some(reason)),
             },
-            FrameKind::PlanDecision => {
-                ack(
-                    AckStatus::Rejected,
-                    Some(RejectReason::UnsupportedInThisPhase),
-                );
-            }
+            FrameKind::PlanDecision => match self.context.plans.decide(&frame.payload) {
+                Ok(()) => ack(AckStatus::Accepted, None),
+                Err(reason) => ack(AckStatus::Rejected, Some(reason)),
+            },
         }
         true
     }
@@ -597,6 +602,9 @@ mod tests {
                 demux: demux.clone(),
                 human_channel,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
+                plans: Arc::new(super::super::plans::Plans::new(
+                    super::super::plans::PlanSink::new(Box::new(|_| {}), Box::new(|_| {})),
+                )),
             },
             sender,
             aggregate: RejectAggregator::default(),
@@ -784,17 +792,70 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_phase_types_are_acked_rejected() {
+    fn plan_decisions_are_acked_by_the_plan_registry() {
         let mut f = fixture();
-        f.reader.handle(work("plan_decision", "r1", 1));
+        f.reader.handle(work("plan_decision", "d1", 1));
+        let steps = [super::super::plans::PlanStep {
+            id: "s1".into(),
+            title: "one".into(),
+        }];
+        let proposed = f
+            .reader
+            .context
+            .plans
+            .propose(&steps)
+            .expect("open registry");
+        let decision = |id: &str, n: u64, hash: &str| {
+            signed(
+                serde_json::json!({"type": "plan_decision", "id": id, "epoch": 0, "n": n,
+                "plan_id": proposed.plan_id, "plan_hash": hash, "decisions": {"s1": "approve"}}),
+            )
+        };
+        f.reader.handle(decision("d2", 2, "0"));
+        f.reader.handle(decision("d3", 3, &proposed.plan_hash));
+        f.reader.handle(decision("d4", 4, &proposed.plan_hash));
+        let rejected = |id: &str, reason| (id.to_string(), AckStatus::Rejected, Some(reason));
         assert_eq!(
             acks(&f),
-            vec![(
-                "r1".to_string(),
-                AckStatus::Rejected,
-                Some(RejectReason::UnsupportedInThisPhase)
-            )]
+            vec![
+                rejected("d1", RejectReason::Malformed),
+                rejected("d2", RejectReason::ActionMismatch),
+                ("d3".to_string(), AckStatus::Accepted, None),
+                rejected("d4", RejectReason::UnknownRequest),
+            ]
         );
+        assert!(proposed.wake.try_recv().is_ok());
+    }
+
+    /// chela#651 P1d: lock order is verifier -> Plans -> emitter. `Plans`
+    /// never takes the verifier, so a proposal and a close complete while the
+    /// reader holds it (5 s watchdog); an `end` frame resolves a pending
+    /// proposal `no_human` (B19), never `interrupted`.
+    #[test]
+    fn plans_never_wait_on_the_verifier_and_end_resolves_no_human() {
+        let mut f = fixture();
+        let plans = f.reader.context.plans.clone();
+        let held = f.reader.context.verifier.lock().unwrap();
+        let (done, finished) = mpsc::channel();
+        let worker = plans.clone();
+        std::thread::spawn(move || {
+            let step = super::super::plans::PlanStep {
+                id: "s1".into(),
+                title: "one".into(),
+            };
+            let proposed = worker.propose(&[step]).expect("open registry");
+            let _ = done.send(proposed);
+        });
+        let proposed = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("propose must not wait on the verifier");
+        drop(held);
+        f.reader.handle(work("end", "e1", 1));
+        assert_eq!(
+            proposed.wake.try_recv(),
+            Ok(super::super::plans::Resolution::NoHuman)
+        );
+        assert!(plans.propose(&[]).is_none(), "closed by end");
     }
 
     /// chela#651 P1c: `user_shell`, `share` and `external_edit` (3b) are work,

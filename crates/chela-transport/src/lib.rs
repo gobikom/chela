@@ -227,6 +227,33 @@ pub enum Event {
         path: String,
         errno: i32,
     },
+    /// chela#651 P1d (K7): `propose_plan` put this plan to the human. A
+    /// proposal answer must name `plan_id` AND echo `plan_hash`.
+    PlanProposed {
+        plan_id: String,
+        plan_hash: String,
+        steps: Vec<session_spool::plans::PlanStep>,
+    },
+    /// chela#651 P1d: how a proposal ended, exactly once per proposal:
+    /// `approved`, `declined`, `timeout`, `interrupted` or `no_human`.
+    PlanResolved {
+        plan_id: String,
+        outcome: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        approved: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<String>,
+    },
+    /// chela#651 P1d: progress of an approved plan. Without `step_id` it ends
+    /// the plan (`superseded`, `no_human`, `cancelled`) and covers every step
+    /// not yet terminal: the plan state alone carries the end; step statuses
+    /// do not change.
+    PlanProgress {
+        plan_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step_id: Option<String>,
+        status: String,
+    },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
     InterruptPending {
@@ -344,6 +371,9 @@ impl Event {
             Self::UserShellResult { .. } => "user_shell_result",
             Self::ReadFileResult { .. } => "read_file_result",
             Self::SessionNote { .. } => "session_note",
+            Self::PlanProposed { .. } => "plan_proposed",
+            Self::PlanResolved { .. } => "plan_resolved",
+            Self::PlanProgress { .. } => "plan_progress",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",
@@ -805,6 +835,8 @@ impl StreamEmitter {
         // its cause is logged once to stderr (kernel.log when detached); the
         // supervisor then writes status failed best-effort and exits 10.
         if let Some(spool) = inner.spool.as_mut() {
+            #[cfg(test)]
+            test_seams::panic_if_armed(&test_seams::PANIC_SPOOL_WRITE);
             if let Err(error) = spool.append_event(&line) {
                 // L2 I2: latch and stop-acting hook FIRST, then a non-panicking
                 // diagnostic — stderr is kernel.log on the same (full) disk, and a
@@ -842,7 +874,8 @@ impl StreamEmitter {
                     // contract. Never escalate this into `delivery_failed` or the
                     // returned `Result` — only trip the breaker and warn once.
                     self.log_failed.store(true, Ordering::Relaxed);
-                    eprintln!(
+                    let _ = writeln!(
+                        io::stderr(),
                         "chela: event log write failed ({}): {error} — log disabled for \
                          remainder of session",
                         event.type_name()
@@ -884,6 +917,60 @@ impl StreamEmitter {
     /// Record an internal failure that is not itself an emit error.
     pub fn note_delivery_failure(&self) {
         self.delivery_failed.store(true, Ordering::Relaxed);
+    }
+
+    /// chela#651 P1d: an event was lost without a write error (a caught panic
+    /// in the plan sink, or a poisoned plan registry). Fails closed like a
+    /// failed write: session-dir mode latches [`Self::spool_failed`] and then
+    /// runs the spool failure hook (once); stdout mode sets
+    /// [`Self::delivery_failed`]. It never clears a failure.
+    pub fn fail_closed_lost_event(&self) {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match inner.spool.as_ref() {
+            Some(spool) => {
+                if !self.spool_failed.swap(true, Ordering::SeqCst) {
+                    spool.notify_failure();
+                }
+            }
+            None => self.delivery_failed.store(true, Ordering::Relaxed),
+        }
+    }
+
+    /// chela#651 P1d: the plan registry's only sink. Emits inside
+    /// `catch_unwind`; a caught panic, or a poisoned registry, takes
+    /// [`Self::fail_closed_lost_event`] and writes one id-only line to `diag`.
+    #[must_use]
+    pub fn plan_event_sink(
+        &self,
+        diag: Box<dyn Fn(&str) + Send + Sync>,
+    ) -> session_spool::plans::PlanSink {
+        let diag: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(diag);
+        let (emitter, lost, lost_diag) = (self.clone(), self.clone(), diag.clone());
+        session_spool::plans::PlanSink::new(
+            Box::new(move |event: &Event| {
+                let emitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    test_seams::panic_if_armed(&test_seams::PANIC_PLAN_EMIT);
+                    emitter.emit_lossy(event);
+                }));
+                if emitted.is_err() {
+                    emitter.fail_closed_lost_event();
+                    diag(&format!(
+                        "chela: plan event lost ({}); session is fail-closed",
+                        session_spool::plans::describe(event)
+                    ));
+                }
+            }),
+            Box::new(move |what: &str| {
+                lost.fail_closed_lost_event();
+                lost_diag(&format!(
+                    "chela: plan registry lock poisoned; lost {what}; session is fail-closed"
+                ));
+            }),
+        )
     }
 
     /// True once a log-file write has failed and the circuit breaker (see
@@ -979,7 +1066,10 @@ pub fn iso8601_now() -> String {
             use std::sync::atomic::{AtomicBool, Ordering};
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
-                eprintln!("chela: system clock before Unix epoch — timestamps will read 1970-01-01T00:00:00.000Z");
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"chela: system clock before Unix epoch - timestamps will read 1970-01-01T00:00:00.000Z\n",
+                );
             }
             std::time::Duration::ZERO
         }
@@ -1065,6 +1155,23 @@ fn create_log_file(path: &Path) -> io::Result<File> {
 #[cfg(not(unix))]
 fn create_log_file(path: &Path) -> io::Result<File> {
     File::create(path)
+}
+
+/// chela#651 P1d: panics armed by a test, on this thread only.
+#[cfg(test)]
+pub(crate) mod test_seams {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        pub(crate) static PANIC_PLAN_EMIT: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static PANIC_SPOOL_WRITE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static PANIC_PLAN_RECORD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn panic_if_armed(seam: &'static LocalKey<Cell<bool>>) {
+        assert!(!seam.with(Cell::take), "test seam armed: panic");
+    }
 }
 
 #[cfg(test)]

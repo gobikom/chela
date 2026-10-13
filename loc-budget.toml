@@ -714,8 +714,14 @@ chela = 7030
 # per-crate cap or this total stops and asks นุด again. Approved: นุด
 # 2026-10-10, N5 option B — issue 651 comment 6096906676, relayed by PSak.
 # T1 raises the total by exactly C beyond 46500 per its invariant.
+# 48100 -> 48450 (epic chela#651 P1d, N7): plan mode measured over the 48100 Phase 1
+# total (slice B alone 48175 at 47751 on main; doc comments count as LOC); N7 covers all
+# of P1d; the total row is applied in slice B (sequencing, PSak 2026-10-13), the chela row
+# with the first slice that needs it (merger first-use rule). Approved: นุด
+# 2026-10-13, N7 option A — issue 651 comment 6147788050, verified by PSak in the merger
+# session. No cap lowered; T1 still adds exactly C.
 [total]
-max = 48100
+max = 48450
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -1039,7 +1045,8 @@ chela-tools = 9349
 # 3712 -> 3741 (chela#651 P1c 1/N): user_shell and share queued as work, need their field and the human channel.
 # 3741 -> 3780 (chela#651 P1c 2/N): read_file needs the human channel; mid-turn read_file acked now and queued in FIFO order (mutant: serve it at once).
 # 3780 -> 3806 (chela#651 P1c 3b): external_edit is work that needs its path and the human channel; the session key seals kernel state domain-separated from frame MACs.
-chela-transport = 3806
+# 3806 -> 4669 (chela#651 P1d B): the enumerated interleaving test (326 orderings x 4 gate actions x 11 second-revision variants, assertions a-f), required cases 2-5, the reader lock-order and end-frame test, a lost event and a poisoned registry fail closed in both modes, non-string decision/step_id fields, a proposal refused while one is pending (mutants M-P1-3, M-P10, M-P16, M-P18, M-P20-22, M-P24, M-P25).
+chela-transport = 4669
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

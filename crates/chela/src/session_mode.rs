@@ -20,6 +20,7 @@ use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision
 use chela_transport::session_spool::input::{
     read_auth_init, wait_readable, FrameKind, FrameVerifier, RejectReason, SessionKey,
 };
+use chela_transport::session_spool::plans::Plans;
 use chela_transport::session_spool::reader::{
     spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
 };
@@ -714,6 +715,9 @@ fn run_framed_loop(
     let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
     let demux = Arc::new(Demux::default());
     let approvals = Arc::new(Approvals::default());
+    let plans = Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|line| {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }))));
     let sink = Arc::new(EmitterSink {
         emitter: emitter.clone(),
     });
@@ -742,6 +746,9 @@ fn run_framed_loop(
             demux: demux.clone(),
             human_channel,
             approvals: approvals.clone(),
+            // chela#651 P1d: nothing proposes until propose_plan (1.39.19),
+            // so every well-formed plan_decision is unknown_request.
+            plans: plans.clone(),
         },
     );
     if human_channel {
@@ -884,6 +891,9 @@ fn run_framed_loop(
     // Halt and drain FIRST, then join the reader (it sees the halt at its
     // next poll), so no ack can land after process_end.
     let undelivered = demux.close_and_drain();
+    // chela#651 P1d: end the current plan before process_end, so no plan
+    // event can follow it (the reader's exit calls it too; idempotent).
+    plans.close();
     drop(reader);
     for frame in undelivered {
         sink.input_ack(

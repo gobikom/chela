@@ -923,3 +923,28 @@ fn an_edit_of_a_shell_copied_secret_is_still_refused() {
     let (_, _, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// chela#651 P1d (B, 1.39.18, interim): `plan_decision` reaches the plan registry,
+/// which nothing proposes into yet: `propose_plan` is not offered even with the human
+/// channel, so every decision is `unknown_request` and no plan event can appear.
+#[test]
+fn before_propose_plan_exists_every_well_formed_plan_decision_is_unknown() {
+    let mut session = Session::start_with("plan-interim", |_| text_sse(), true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(json!({
+        "type": "plan_decision", "id": "d1", "plan_id": "plan-1",
+        "plan_hash": "0", "decisions": {"s1": "approve"}
+    }));
+    assert_eq!(session.ack("d1")["reason"], "unknown_request");
+    let bodies = session.bodies.lock().expect("bodies").clone();
+    assert!(
+        !bodies[0].contains("propose_plan"),
+        "not offered before P1d-1b"
+    );
+    let (events, _, root) = session.finish();
+    assert!(!events
+        .iter()
+        .any(|e| e["type"] == "plan_proposed" || e["type"] == "plan_resolved"));
+    let _ = std::fs::remove_dir_all(root);
+}
