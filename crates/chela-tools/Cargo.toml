@@ -21,6 +21,9 @@ regex = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# chela#651 P1c 3b: the content hash of what Edit/Write wrote (already a
+# workspace dep, no new crate in the graph).
+sha2 = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 walkdir = { workspace = true }

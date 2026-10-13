@@ -686,7 +686,9 @@ fn run_framed_loop(
             .map(|d| d.join(chela_tools::READ_PIN_FILE));
         // Both callers created the session (dir) in this process just now; a
         // future resume path passes false and reads the pin back only.
-        if !chela_tools::install_read_pin(chela_tools::pin_session(pin.as_deref(), true)) {
+        if !chela_tools::install_read_pin(chela_tools::pin_session(pin.as_deref(), true, &|m| {
+            key.seal("chela-read-pin", m)
+        })) {
             elog!("chela: a read_file pin was already installed; this session keeps it");
         }
     }
@@ -834,6 +836,11 @@ fn run_framed_loop(
                         let (path, read) =
                             (field("path"), runtime.read_user_file(field("path"), max));
                         emitter.emit_lossy(&read_file_result(id, path, read));
+                    } else if frame.kind == FrameKind::ExternalEdit {
+                        // P1c 3b: the user edited it in their own editor; no
+                        // identity is recorded (only Edit/Write records one).
+                        runtime.mark_reads_stale();
+                        ledger.external_edit(field("path"));
                     } else if !ledger.share(field("shell_id")) {
                         emitter.emit_lossy(&Event::Error {
                             code: "share_unknown".to_string(),
@@ -857,6 +864,15 @@ fn run_framed_loop(
                 demux.set_turn_running(false);
                 tasks_completed += 1;
                 last_work = Instant::now();
+                // P1c 3b: what Edit/Write wrote but could not record, so the
+                // client can explain a later read_file refusal.
+                for note in chela_tools::take_session_notes() {
+                    emitter.emit_lossy(&Event::SessionNote {
+                        kind: note.kind.to_string(),
+                        path: note.path.display().to_string(),
+                        errno: note.errno,
+                    });
+                }
                 finish_turn(&emitter, &result);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;

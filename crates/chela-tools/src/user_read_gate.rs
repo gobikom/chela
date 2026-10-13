@@ -1,6 +1,7 @@
 //! chela#651 P1c (N2 = B): the identity-bound gate on the user's `read_file`.
 //! The opened file is served only if (ii) its object is the one Edit/Write
-//! recorded this session, `(dev, ino, ctime_ns, size)` all equal, or (i) it
+//! recorded this session from its own write fd, `(dev, ino, ctime_ns, size)`
+//! all equal AND its bytes hash to the SHA-256 of what was written, or (i) it
 //! is committed, unchanged, in the repo state PINNED when the session was
 //! created: the git binary, gitdir, work tree and `HEAD` commit, taken before
 //! any agent tool could run (PSak L2 2026-10-13, N2 branch (i) pin amendment,
@@ -13,12 +14,13 @@
 //! unparseable output and a 5 s timeout all refuse as `git_unavailable`.
 //! "Not a git repo" is only `rev-parse`'s own answer, never a failure.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chela_kernel::UserReadRefusal;
@@ -121,12 +123,133 @@ pub(crate) fn installed_read_pin() -> Option<&'static ReadPin> {
     PIN.get()
 }
 
+/// What Edit/Write recorded for a path this session (branch ii): the object
+/// its write fd named after the write, and the SHA-256 of the bytes written
+/// (ctime is coarse, so a same-size overwrite inside one tick keeps the
+/// identity; the content hash closes that).
+pub(crate) type Written = (Identity, [u8; 32]);
+
+static WRITTEN: Mutex<BTreeMap<PathBuf, Written>> = Mutex::new(BTreeMap::new());
+static NOTES: Mutex<Vec<SessionNote>> = Mutex::new(Vec::new());
+
+/// A failure to record what Edit/Write wrote, for a `session_note` event, so
+/// a later refusal of that file can be explained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionNote {
+    pub kind: &'static str,
+    pub path: PathBuf,
+    pub errno: i32,
+}
+
+/// Record what Edit/Write just wrote through `file`, BEFORE it is closed: the
+/// key is the path that fd resolves to (as a user read resolves it) and the
+/// identity is its own `fstat`, never a re-open by name. `path` names the file
+/// in a failure note.
+pub(crate) fn record_written(file: &std::fs::File, path: &Path, bytes: &[u8]) {
+    let resolved = crate::user_read::fd_path(file);
+    let id = crate::user_read::identity(file).map(|(id, _)| id);
+    record(path, resolved, id, bytes);
+}
+
+/// Whether the object `file` holds before an Edit, `bytes`, could be served
+/// to the user as it is. Edit writes most of those bytes back, so it records
+/// only then: otherwise a shell copy of a secret plus one Edit would be served
+/// under the copy's name (#710 r1 security). With no pin installed only a
+/// session record can make it servable; any refusal is `false`.
+pub(crate) fn servable(pin: Option<&ReadPin>, file: &std::fs::File, bytes: &[u8]) -> bool {
+    let (Ok(at), Ok((id, _))) = (
+        crate::user_read::fd_path(file),
+        crate::user_read::identity(file),
+    ) else {
+        return false;
+    };
+    let pin = pin.unwrap_or(&ReadPin::NotARepo);
+    admit(pin, &at.display().to_string(), &at, id, bytes, written(&at)).is_ok()
+}
+
+/// Drop what was recorded for the object `file` names: an Edit of a file
+/// that was not servable leaves no record.
+pub(crate) fn forget_written(file: &std::fs::File) {
+    if let Ok(at) = crate::user_read::fd_path(file) {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&at);
+    }
+}
+
+/// The recording step, separated so a test can inject an `fstat` failure.
+/// A failure records nothing, drops an older record of the path (under the
+/// fd-resolved key when that resolved), and is never silent: logged and
+/// queued as a `session_note`.
+fn record(
+    path: &Path,
+    resolved: std::io::Result<PathBuf>,
+    id: std::io::Result<Identity>,
+    bytes: &[u8],
+) {
+    use sha2::Digest as _;
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    match (resolved, id) {
+        (Ok(at), Ok(id)) => {
+            written.insert(at, (id, sha2::Sha256::digest(bytes).into()));
+        }
+        (at, id) => {
+            let e = match (&at, id) {
+                (Err(e), _) => std::io::Error::from(e.kind()),
+                (_, Err(e)) => e,
+                (Ok(_), Ok(_)) => unreachable!(),
+            };
+            let e = at
+                .as_ref()
+                .err()
+                .and_then(std::io::Error::raw_os_error)
+                .map_or(e, std::io::Error::from_raw_os_error);
+            written.remove(at.as_deref().unwrap_or(path));
+            let errno = e.raw_os_error().unwrap_or(0);
+            log(&format!(
+                "[read_file] identity_record_failed: {} errno {errno}",
+                path.display()
+            ));
+            NOTES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(SessionNote {
+                    kind: "identity_record_failed",
+                    path: path.to_path_buf(),
+                    errno,
+                });
+        }
+    }
+}
+
+/// What Edit/Write recorded for the resolved `path` this session, if anything.
+pub(crate) fn written(path: &Path) -> Option<Written> {
+    WRITTEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .copied()
+}
+
+/// Drain the recording failures, for `session_note` events.
+pub fn take_session_notes() -> Vec<SessionNote> {
+    std::mem::take(&mut *NOTES.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// The session's pin. `created_now`: this process just created the session
 /// (dir), so the pin is taken now from the cwd and persisted in `file` (0600,
 /// create_new). Otherwise (a resume) it is only read back: a missing pin
 /// refuses every branch-(i) read, never re-pins from the agent-touched repo.
 /// Call it before any agent tool runs.
-pub fn pin_session(file: Option<&Path>, created_now: bool) -> ReadPin {
+/// `seal` is an HMAC under a key the agent never sees (the session key): the
+/// persisted pin is sealed with it, and a read-back pin must verify, so a pin
+/// the same-uid agent forged or planted is refused (#710 r1).
+pub fn pin_session(
+    file: Option<&Path>,
+    created_now: bool,
+    seal: &dyn Fn(&[u8]) -> [u8; 32],
+) -> ReadPin {
     // The #491 redactor, loaded as main loads it: the pin's paths come from git
     // (an agent can plant a `.git` pointer or `core.worktree` whose path holds a
     // secret value) and are persisted, so they are scanned first.
@@ -136,7 +259,7 @@ pub fn pin_session(file: Option<&Path>, created_now: bool) -> ReadPin {
     let pin = match std::env::current_dir() {
         Ok(root) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            pin_session_at(file, created_now, &root, &path, scan.as_ref())
+            pin_session_at(file, created_now, &root, &path, scan.as_ref(), seal)
         }
         Err(e) => ReadPin::Unavailable(format!("cannot resolve the session root: {e}")),
     };
@@ -153,10 +276,32 @@ fn pin_session_at(
     root: &Path,
     path_var: &OsStr,
     scan: Option<&chela_context::redactor::SecretRedactor>,
+    seal: &dyn Fn(&[u8]) -> [u8; 32],
 ) -> ReadPin {
+    let mac = |body: &str| hex(&seal(body.as_bytes()));
     if let Some(file) = file {
         match std::fs::read_to_string(file) {
-            Ok(text) => return ReadPin::from_text(&text),
+            // The session dir was created just now: a pin already in it was
+            // planted between the mkdir and this call (#704 r8).
+            Ok(_) if created_now => {
+                return ReadPin::Unavailable("a read pin already existed in a new session".into())
+            }
+            // Read back on a resume, the pin must carry its seal, and the
+            // pinned git must still be one this uid cannot rewrite, outside
+            // the root, as when it was resolved.
+            Ok(text) => {
+                let body = text.rfind("mac=").and_then(|at| {
+                    let (body, sealed) = (&text[..at], text[at + 4..].trim_end());
+                    (body.ends_with('\n') && sealed == mac(body)).then_some(body)
+                });
+                return match body.map(ReadPin::from_text) {
+                    None => ReadPin::Unavailable("the read pin's seal does not verify".into()),
+                    Some(ReadPin::Repo { git, .. }) if !trusted_git(&git, root) => {
+                        ReadPin::Unavailable("the read pin names an untrusted git".into())
+                    }
+                    Some(pin) => pin,
+                };
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound || !created_now => {
                 return ReadPin::Unavailable(format!("cannot read the session's read pin: {e}"))
             }
@@ -197,7 +342,10 @@ fn pin_session_at(
                 .create_new(true)
                 .mode(0o600)
                 .open(file)
-                .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+                .and_then(|mut f| {
+                    let sealed = format!("{text}mac={}\n", mac(&text));
+                    f.write_all(sealed.as_bytes()).and_then(|()| f.sync_all())
+                })
                 .map_err(|e| e.to_string())
         });
     match persisted {
@@ -210,17 +358,27 @@ fn pin_session_at(
 /// absolute; relative entries, anything under the session root, and a binary
 /// this uid could rewrite (itself or any ancestor dir writable) are skipped.
 fn resolve_git(path_var: &OsStr, root: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let root = root.canonicalize().ok()?;
     std::env::split_paths(path_var)
         .filter(|dir| dir.is_absolute())
         .filter_map(|dir| dir.join("git").canonicalize().ok())
-        .find(|git| {
-            !git.starts_with(&root)
-                && std::fs::metadata(git)
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                && !git.ancestors().any(writable)
-        })
+        .find(|git| trusted_git(git, root))
+}
+
+/// A canonical, executable regular file outside `root` that this uid cannot
+/// rewrite (neither it nor any ancestor dir is writable).
+fn trusted_git(git: &Path, root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    git.canonicalize().is_ok_and(|c| c == git)
+        && !git.starts_with(&root)
+        && std::fs::metadata(git).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        && !git.ancestors().any(writable)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn writable(path: &Path) -> bool {
@@ -575,22 +733,26 @@ fn tree_entry(body: &[u8], name: &str, raw: usize) -> Result<Option<(String, Str
 pub(crate) struct Gate<'a> {
     /// The repo state branch (i) admits against.
     pub pin: &'a ReadPin,
-    /// The identity Edit/Write recorded for a resolved path this session.
-    pub written: &'a dyn Fn(&Path) -> Option<Identity>,
+    /// What Edit/Write recorded for a resolved path this session.
+    pub written: &'a dyn Fn(&Path) -> Option<Written>,
 }
 
 /// Admit the opened file or say why not. `resolved` is the fd's resolved
-/// path; `bytes` were read from that fd; `written` is the identity Edit/Write
-/// recorded for that path this session, if any.
+/// path; `bytes` were read from that fd; `written` is what Edit/Write
+/// recorded for that path this session, if any: branch (ii) admits only when
+/// both the identity and the SHA-256 of the bytes read match it.
 pub(crate) fn admit(
     pin: &ReadPin,
     requested: &str,
     resolved: &Path,
     opened: Identity,
     bytes: &[u8],
-    written: Option<Identity>,
+    written: Option<Written>,
 ) -> Result<(), UserReadRefusal> {
-    if written == Some(opened) {
+    use sha2::Digest as _;
+    if written.is_some_and(|(id, sum)| {
+        id == opened && <[u8; 32]>::from(sha2::Sha256::digest(bytes)) == sum
+    }) {
         return Ok(());
     }
     let (git, gitdir, top, head) = match pin {
@@ -754,8 +916,13 @@ mod tests {
     fn no_secrets() -> chela_context::redactor::SecretRedactor {
         secrets(&[])
     }
+    /// The test session key's seal (the kernel's is an HMAC under K).
+    fn seal(message: &[u8]) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest([b"test-key\0".as_slice(), message].concat()).into()
+    }
 
-    use super::{admit, path_identity, pin_now, pin_session_at, resolve_git, Identity, ReadPin};
+    use super::{admit, path_identity, pin_now, pin_session_at, resolve_git, ReadPin, Written};
     use chela_kernel::UserReadRefusal;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -810,7 +977,7 @@ mod tests {
     }
 
     /// The gate's verdict on `rel` under `root`, as `read_user_file` calls it.
-    fn verdict(pin: &ReadPin, root: &Path, rel: &str, written: Option<Identity>) -> String {
+    fn verdict(pin: &ReadPin, root: &Path, rel: &str, written: Option<Written>) -> String {
         let path = root.join(rel);
         let bytes = std::fs::read(&path).expect("read");
         let opened = path_identity(&path).expect("stat");
@@ -844,7 +1011,7 @@ mod tests {
         sh(r, "printf 'more\\n' >> b.txt");
         assert_eq!(verdict(&p, r, "b.txt", None), NO, "i-b");
         // ... unless Edit/Write then wrote it (branch ii).
-        let rewritten = path_identity(&r.join("b.txt")).ok();
+        let rewritten = rec(&r.join("b.txt"));
         assert_eq!(verdict(&p, r, "b.txt", rewritten), "ok", "i-b + ii");
         // (i-c) committed but matching an ignore pattern.
         assert_eq!(verdict(&p, r, "build.log", None), NO, "i-c");
@@ -1004,8 +1171,14 @@ mod tests {
     }
 
     /// Invariant (condition 2): the pin is taken once, when the session is
-    /// created, and a resumed session reads it back; a corrupt pin refuses.
-    /// Mutant: re-pin when the file exists (the resumed read admits).
+    /// created, and a resumed session reads it back; a corrupt pin refuses. A
+    /// pin already present in a NEW session was planted, and a read-back pin
+    /// whose git this uid could rewrite (or under the root) is refused (3b).
+    /// The persisted pin is sealed with the session key, so a forged `gitdir`,
+    /// `top` or `head` (unsealed, or sealed with another key) never verifies
+    /// (#710 r1). Mutants: re-pin when the file exists (the resumed read
+    /// admits); trust a pin found at creation; skip the read-back git check;
+    /// skip the seal check.
     #[test]
     fn a_resumed_session_reads_its_creation_pin_back() {
         let d = dir("resume", true);
@@ -1013,17 +1186,80 @@ mod tests {
         let state = dir("resume-state", false);
         let file = state.0.join(super::READ_PIN_FILE);
         let path = std::env::var_os("PATH").expect("PATH");
-        let created = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()));
+        let created = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()), &seal);
         assert!(matches!(created, ReadPin::Repo { .. }), "{created:?}");
         sh(
             r,
             "cp .env notes.txt && git add notes.txt && git commit -qm leak",
         );
-        let resumed = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()));
+        let resumed = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()), &seal);
         assert_eq!(resumed, created, "resume reuses the creation pin");
         assert_eq!(verdict(&resumed, r, "notes.txt", None), NO);
+        let planted = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()), &seal);
+        assert!(
+            matches!(&planted, ReadPin::Unavailable(d) if d.contains("already existed")),
+            "{planted:?}"
+        );
+        let ReadPin::Repo {
+            gitdir, top, head, ..
+        } = created.clone()
+        else {
+            unreachable!()
+        };
+        // A forged field, unsealed or sealed with another key, never verifies.
+        let other = |m: &[u8]| {
+            let mut mac = seal(m);
+            mac[0] ^= 1;
+            mac
+        };
+        let sealed = |pin: &ReadPin, key: &dyn Fn(&[u8]) -> [u8; 32]| {
+            let text = pin.to_text().expect("text");
+            format!("{text}mac={}\n", super::hex(&key(text.as_bytes())))
+        };
+        let forge = |field: &str| {
+            let mut pin = (gitdir.clone(), top.clone(), head.clone());
+            match field {
+                "gitdir" => pin.0 = state.0.join(".git"),
+                "top" => pin.1 = state.0.clone(),
+                _ => pin.2 = "0".repeat(head.len()),
+            }
+            ReadPin::Repo {
+                git: real_git(),
+                gitdir: pin.0,
+                top: pin.1,
+                head: pin.2,
+            }
+        };
+        for field in ["gitdir", "top", "head"] {
+            let forged = forge(field);
+            for text in [forged.to_text().expect("text"), sealed(&forged, &other)] {
+                std::fs::write(&file, text).expect("forge");
+                let back = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()), &seal);
+                assert!(
+                    matches!(&back, ReadPin::Unavailable(d) if d.contains("seal")),
+                    "{field}: {back:?}"
+                );
+            }
+        }
+        // Sealed with the session's own key, an untrusted git is still refused.
+        let fake = state.0.join("git");
+        std::fs::copy("/bin/true", &fake).expect("fake git");
+        for git in [fake, r.join("git")] {
+            let forged = ReadPin::Repo {
+                git,
+                gitdir: gitdir.clone(),
+                top: top.clone(),
+                head: head.clone(),
+            };
+            std::fs::write(&file, sealed(&forged, &seal)).expect("forge");
+            let back = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()), &seal);
+            assert!(
+                matches!(&back, ReadPin::Unavailable(d) if d.contains("untrusted git")),
+                "{back:?}"
+            );
+        }
         std::fs::write(&file, "chela-read-pin 1\nhead=zz\n").expect("corrupt");
-        let corrupt = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()));
+        let corrupt = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()), &seal);
         assert!(matches!(corrupt, ReadPin::Unavailable(_)), "{corrupt:?}");
         assert_eq!(verdict(&corrupt, r, "README.md", None), UNAVAILABLE);
     }
@@ -1042,7 +1278,7 @@ mod tests {
         let state = dir("nopin-state", false);
         let file = state.0.join(super::READ_PIN_FILE);
         let path = std::env::var_os("PATH").expect("PATH");
-        let resumed = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()));
+        let resumed = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()), &seal);
         assert!(matches!(resumed, ReadPin::Unavailable(_)), "{resumed:?}");
         assert!(!file.exists(), "a resume writes no pin");
         assert_eq!(verdict(&resumed, r, "notes.txt", None), UNAVAILABLE);
@@ -1211,14 +1447,28 @@ mod tests {
         let path = std::env::var_os("PATH").expect("PATH");
         let state = dir("pin-path-state", false);
         let file = state.0.join(super::READ_PIN_FILE);
-        let p = pin_session_at(Some(&file), true, &root, &path, Some(&secrets(&[SECRET])));
+        let p = pin_session_at(
+            Some(&file),
+            true,
+            &root,
+            &path,
+            Some(&secrets(&[SECRET])),
+            &seal,
+        );
         assert!(matches!(p, ReadPin::Unavailable(_)), "{p:?}");
         let text = std::fs::read_to_string(&file).expect("read-pin");
         assert!(!text.contains(SECRET), "{text}");
         let unscanned = dir("pin-path-state2", false);
-        let p = pin_session_at(Some(&unscanned.0.join("p")), true, &root, &path, None);
+        let p = pin_session_at(
+            Some(&unscanned.0.join("p")),
+            true,
+            &root,
+            &path,
+            None,
+            &seal,
+        );
         assert!(matches!(p, ReadPin::Unavailable(_)), "no scan: {p:?}");
-        let clean = pin_session_at(None, true, &root, &path, Some(&no_secrets()));
+        let clean = pin_session_at(None, true, &root, &path, Some(&no_secrets()), &seal);
         assert!(matches!(clean, ReadPin::Repo { .. }), "{clean:?}");
     }
 
@@ -1345,26 +1595,99 @@ mod tests {
         );
     }
 
-    /// Invariant (N2 = B, branch ii): a session record admits only the very
-    /// object it recorded, `(dev, ino, ctime_ns, size)` all equal; outside a
-    /// git repo it is the only way in. Mutant: compare `(dev, ino)` only.
+    /// A record of `path` as it is now: its identity and its bytes' SHA-256.
+    fn rec(path: &Path) -> Option<Written> {
+        use sha2::Digest as _;
+        let bytes = std::fs::read(path).ok()?;
+        Some((
+            path_identity(path).ok()?,
+            sha2::Sha256::digest(&bytes).into(),
+        ))
+    }
+
+    /// Invariant (N2 = B, branch ii, 3b): a session record admits only the
+    /// object Edit/Write wrote through its own fd, `(dev, ino, ctime_ns,
+    /// size)` AND the SHA-256 of its bytes, keyed by the path that fd resolves
+    /// to; outside a git repo it is the only way in. Shell replacement after
+    /// the write refuses: (ii-a) `mv` over it, (ii-b) `cat >` into it, (ii-c)
+    /// `touch -d`; so does a record whose identity matches but whose bytes do
+    /// not (a same-size overwrite inside one ctime tick). Mutants: compare
+    /// `(dev, ino)` only; skip the hash compare; Write records nothing.
     #[test]
-    fn a_session_record_admits_only_the_recorded_object() {
+    fn a_session_record_admits_only_what_edit_write_wrote() {
         let d = dir("written", false);
-        std::fs::write(d.0.join("public.txt"), "hi\n").expect("write");
         let r = &d.0;
         let p = pin(r);
-        let id = path_identity(&r.join("public.txt")).expect("stat");
-        assert_eq!(verdict(&p, r, "public.txt", Some(id)), "ok", "ii-c2");
+        let ctx = crate::file_ops::ConfinementContext {
+            root: r.clone(),
+            trusted_paths: Vec::new(),
+        };
+        let write = |name: &str, body: &str| {
+            crate::file_ops::write_file_with_ctx(&r.join(name).to_string_lossy(), body, &ctx)
+                .expect("Write");
+            super::written(&r.join(name))
+        };
+        let recorded = write("public.txt", "hi\n").expect("Write records");
+        assert_eq!(recorded, rec(&r.join("public.txt")).expect("now"));
+        assert_eq!(verdict(&p, r, "public.txt", Some(recorded)), "ok", "ii-c2");
         assert_eq!(verdict(&p, r, "public.txt", None), NO, "no record");
-        let (dev, ino, ctime, size) = id;
-        for (label, other) in [
-            ("ctime", (dev, ino, ctime + 1, size)),
-            ("size", (dev, ino, ctime, size + 1)),
-            ("inode", (dev, ino + 1, ctime, size)),
+        let ((dev, ino, ctime, size), sum) = recorded;
+        let mut other = sum;
+        other[0] ^= 1;
+        for (label, forged) in [
+            ("ctime", ((dev, ino, ctime + 1, size), sum)),
+            ("size", ((dev, ino, ctime, size + 1), sum)),
+            ("inode", ((dev, ino + 1, ctime, size), sum)),
+            (
+                "same identity, other bytes",
+                ((dev, ino, ctime, size), other),
+            ),
         ] {
-            assert_eq!(verdict(&p, r, "public.txt", Some(other)), NO, "{label}");
+            assert_eq!(verdict(&p, r, "public.txt", Some(forged)), NO, "{label}");
         }
+        std::fs::write(r.join(".env"), "KEY=hunter2\n").expect(".env");
+        for (label, shell) in [
+            ("ii-a", "cp .env x && mv x public.txt"),
+            ("ii-b", "cat .env > public.txt"),
+            ("ii-c", "touch -d 2001-01-01 public.txt"),
+        ] {
+            let recorded = write("public.txt", "hi\n");
+            // Past the coarse ctime tick, so `touch` cannot land in the same one.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            sh(r, shell);
+            assert_eq!(verdict(&p, r, "public.txt", recorded), NO, "{label}");
+        }
+    }
+
+    /// Invariant (3b): a recording failure records nothing, drops the path's
+    /// older record, and is never silent: a kernel.log line and a
+    /// `session_note {identity_record_failed, path, errno}`. Mutant: keep the
+    /// old record on failure.
+    #[test]
+    fn a_failed_fstat_records_nothing_and_leaves_a_note() {
+        let d = dir("note", false);
+        let path = d.0.join("public.txt");
+        std::fs::write(&path, "hi\n").expect("write");
+        let id = path_identity(&path).expect("stat");
+        super::record(&path, Ok(path.clone()), Ok(id), b"hi\n");
+        assert!(super::written(&path).is_some(), "recorded");
+        let eio = || Err(std::io::Error::from_raw_os_error(libc::EIO));
+        super::record(&path, Ok(path.clone()), eio(), b"hi\n");
+        assert_eq!(super::written(&path), None, "an older record is dropped");
+        let notes = super::take_session_notes();
+        assert!(
+            notes.iter().any(|n| n.kind == "identity_record_failed"
+                && n.path == path
+                && n.errno == libc::EIO),
+            "{notes:?}"
+        );
+        assert!(
+            logged()
+                .iter()
+                .any(|l| l.contains("identity_record_failed")),
+            "{:?}",
+            logged()
+        );
     }
 
     /// Invariant: the gate's git spawns nothing when built and keeps the

@@ -389,21 +389,27 @@ impl Reader {
             | FrameKind::UserShell
             | FrameKind::ReadFile
             | FrameKind::Share
+            | FrameKind::ExternalEdit
             | FrameKind::PlanDecision
                 if !self.context.human_channel =>
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
             }
-            // Work frames (chela#651 P1c adds `user_shell`, `read_file` and `share`):
+            // Work frames (chela#651 P1c adds `user_shell`, `read_file`, `share` and
+            // `external_edit`):
             // acked at once, run at turn boundaries in arrival order, so a user's
             // command never races the agent's own tools and a read sees the agent's
             // writes settled (PSak L2 read_file timing amendment). Each needs its
             // one non-blank field.
-            FrameKind::Prompt | FrameKind::UserShell | FrameKind::ReadFile | FrameKind::Share => {
+            FrameKind::Prompt
+            | FrameKind::UserShell
+            | FrameKind::ReadFile
+            | FrameKind::Share
+            | FrameKind::ExternalEdit => {
                 let field = match frame.kind {
                     FrameKind::Prompt => "text",
                     FrameKind::UserShell => "command",
-                    FrameKind::ReadFile => "path",
+                    FrameKind::ReadFile | FrameKind::ExternalEdit => "path",
                     _ => "shell_id",
                 };
                 let has_field = frame
@@ -431,7 +437,7 @@ impl Reader {
                 Ok(()) => ack(AckStatus::Accepted, None),
                 Err(reason) => ack(AckStatus::Rejected, Some(reason)),
             },
-            FrameKind::ExternalEdit | FrameKind::PlanDecision => {
+            FrameKind::PlanDecision => {
                 ack(
                     AckStatus::Rejected,
                     Some(RejectReason::UnsupportedInThisPhase),
@@ -780,7 +786,7 @@ mod tests {
     #[test]
     fn unsupported_phase_types_are_acked_rejected() {
         let mut f = fixture();
-        f.reader.handle(work("external_edit", "r1", 1));
+        f.reader.handle(work("plan_decision", "r1", 1));
         assert_eq!(
             acks(&f),
             vec![(
@@ -791,8 +797,9 @@ mod tests {
         );
     }
 
-    /// chela#651 P1c: `user_shell` and `share` are work, queued in arrival order
-    /// behind prompts; each needs its own non-blank field (`command`, `shell_id`).
+    /// chela#651 P1c: `user_shell`, `share` and `external_edit` (3b) are work,
+    /// queued in arrival order behind prompts; each needs its own non-blank
+    /// field (`command`, `shell_id`, `path`).
     #[test]
     fn user_shell_and_share_are_queued_as_work_and_need_their_field() {
         let mut f = fixture();
@@ -805,6 +812,9 @@ mod tests {
         f.reader
             .handle(frame("user_shell", "u2", 3, "text", "git status"));
         f.reader.handle(frame("share", "s2", 4, "shell_id", "  "));
+        f.reader
+            .handle(frame("external_edit", "e1", 5, "path", "src/a.rs"));
+        f.reader.handle(frame("external_edit", "e2", 6, "path", ""));
         let malformed = Some(RejectReason::Malformed);
         assert_eq!(
             acks(&f),
@@ -813,10 +823,19 @@ mod tests {
                 ("s1".to_string(), AckStatus::Accepted, None),
                 ("u2".to_string(), AckStatus::Rejected, malformed),
                 ("s2".to_string(), AckStatus::Rejected, malformed),
+                ("e1".to_string(), AckStatus::Accepted, None),
+                ("e2".to_string(), AckStatus::Rejected, malformed),
             ]
         );
         let queued: Vec<_> = f.demux.close_and_drain().iter().map(|w| w.kind).collect();
-        assert_eq!(queued, vec![FrameKind::UserShell, FrameKind::Share]);
+        assert_eq!(
+            queued,
+            vec![
+                FrameKind::UserShell,
+                FrameKind::Share,
+                FrameKind::ExternalEdit
+            ]
+        );
     }
 
     /// chela#651 P1b: without `--approval-channel`, every frame that carries the
@@ -830,6 +849,7 @@ mod tests {
         f.reader.handle(work("approval_answer", "a1", 3));
         f.reader.handle(work("read_file", "r1", 4));
         f.reader.handle(work("share", "s1", 5));
+        f.reader.handle(work("external_edit", "e1", 6));
         let no_channel = Some(RejectReason::NoHumanChannel);
         assert_eq!(
             acks(&f),
@@ -839,6 +859,7 @@ mod tests {
                 ("a1".to_string(), AckStatus::Rejected, no_channel),
                 ("r1".to_string(), AckStatus::Rejected, no_channel),
                 ("s1".to_string(), AckStatus::Rejected, no_channel),
+                ("e1".to_string(), AckStatus::Rejected, no_channel),
             ]
         );
     }

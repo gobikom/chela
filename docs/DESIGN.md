@@ -246,8 +246,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `input_ack {input_id, status: accepted|rejected, reason?}` for every authenticated
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
-    `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer` carry the
-    user's authority and are refused unless the kernel started with `--approval-channel`,
+    `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
+    `read_file`, `share` and `external_edit`, carry the user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input, makes the kernel non-dumpable and refuses to start unless
     `kernel.yama.ptrace_scope` ≥ 1), `unknown_request` and `action_mismatch` (below);
     **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
@@ -281,10 +281,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     secret values before any byte is emitted; and a change of `(st_dev, st_ino, st_ctime_ns,
     st_size)` while it was read refuses it. The opened object must also pass the N2 = B gate
     (P1c 3/N, PSak pin amendment 2026-10-13): Edit/Write recorded its exact `(dev, ino, ctime_ns,
-    size)` this session, or it is committed, byte-identical and not ignored in the repo state
+    size)` this session from the fd it wrote through, before closing it, and the bytes read hash
+    to the SHA-256 of what it wrote (P1c 3b; Edit, which writes most of the old bytes back,
+    records only when the file as it was could itself be served; a recording failure is logged
+    and emitted as `session_note {kind: identity_record_failed, path, errno}`), or it is committed, byte-identical and not ignored in the repo state
     pinned when the session was CREATED (git binary resolved off PATH outside the session root,
     gitdir, work tree, `HEAD` oid; persisted in the session dir as `read-pin` and only read back on
-    a resume; a user-writable binary is never pinned). Git runs with a cleared environment and no
+    a resume; the file is sealed with an HMAC under the session key, so a read-back pin must
+    verify, and one naming a git this uid could rewrite, or already present in a new session dir,
+    is refused; a user-writable binary is never pinned). Git runs with a cleared environment and no
     transport (no lazy fetch through agent config). At read time the gate walks the pinned commit and each tree on the path itself,
     re-hashing every object (`git_object_mismatch` if one does not hash to its oid), and the
     bytes read must hash to the final blob; `check-ignore --no-index` must exit exactly 1, with no
@@ -296,9 +301,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     no byte of git's stderr is written anywhere, kernel.log included: the detail carries a fixed
     class (`bad config`, `corrupt object`, `dubious ownership`, ...). The pin is taken after the runtime build
     (`--cwd` applied) and before process_start, and is never persisted if its git-derived paths
-    hold a configured secret value. The Edit/Write record (branch ii) lands in
-    P1c 3b; until then only the pinned-commit branch admits. "Not a repo" is only `rev-parse`'s own
-    answer. The result is `read_file_result {id, path, content,
+    hold a configured secret value. "Not a repo" is only `rev-parse`'s own
+    answer. `external_edit {path}` (P1c 3b, work, `--approval-channel` only: `/edit` ran the
+    user's editor) records no identity, so an edited file is served only if it is still committed
+    unchanged; it marks every cached read stale, and the next prompt alone carries one system note
+    naming each path edited since the last one. The result is `read_file_result {id, path, content,
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines

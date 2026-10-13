@@ -116,11 +116,15 @@ fn sse(blocks: &str, stop: &str) -> String {
 }
 
 fn bash_call_sse(command: &str) -> String {
-    let partial = serde_json::to_string(&json!({ "command": command }).to_string()).unwrap();
+    tool_call_sse("bash", &json!({ "command": command }))
+}
+
+fn tool_call_sse(tool: &str, input: &Value) -> String {
+    let partial = serde_json::to_string(&input.to_string()).unwrap();
     sse(
         &format!(
             "event: content_block_start\n\
-             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{{}}}}}}\n\n\
+             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"{tool}\",\"input\":{{}}}}}}\n\n\
              event: content_block_delta\n\
              data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
              event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"
@@ -172,20 +176,27 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 /// Loopback Anthropic mock: the first request gets one `bash` call; any request that
 /// already carries a tool_result gets plain text.
 fn mock_provider(command: String) -> String {
+    mock_provider_with(bash_call_sse(&command), Arc::default())
+}
+
+/// The mock with `first` as the reply to a request without a tool_result; every
+/// request body is kept in `bodies`.
+fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let command = command.clone();
+            let (first, bodies) = (first.clone(), bodies.clone());
             std::thread::spawn(move || {
                 let Some(body) = read_request(&mut stream) else {
                     return;
                 };
+                bodies.lock().expect("bodies").push(body.clone());
                 let reply = if body.contains(r#""type":"tool_result""#) {
                     text_sse()
                 } else {
-                    bash_call_sse(&command)
+                    first
                 };
                 let _ = write!(
                     stream,
@@ -251,10 +262,18 @@ struct Session {
     key: SessionKey,
     n: u64,
     root: PathBuf,
+    /// Every request body the mock provider received.
+    bodies: Arc<Mutex<Vec<String>>>,
 }
 
 impl Session {
     fn start(tag: &str, command: &str, approval_channel: bool) -> Self {
+        let first = |root: &Path| bash_call_sse(&command.replace("{root}", root.to_str().unwrap()));
+        Self::start_with(tag, first, approval_channel)
+    }
+
+    /// A session whose mock answers the first request with `first(root)`.
+    fn start_with(tag: &str, first: impl Fn(&Path) -> String, approval_channel: bool) -> Self {
         let root = std::env::temp_dir().join(format!("chela-651-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["home", "chela-home", "tmp"] {
@@ -265,7 +284,8 @@ impl Session {
             r#"{"tool_tiers":{"bash":"require_approval"}}"#,
         )
         .expect("config");
-        let url = mock_provider(command.replace("{root}", root.to_str().unwrap()));
+        let bodies = Arc::default();
+        let url = mock_provider_with(first(&root), Arc::clone(&bodies));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
         cmd.args([
             "--interactive",
@@ -317,6 +337,7 @@ impl Session {
             key,
             n: 0,
             root,
+            bodies,
         };
         session.wait_for("process_start", |e| e["type"] == "process_start");
         session
@@ -809,5 +830,96 @@ fn a_pending_approval_survives_a_reattach_and_stays_answerable() {
     );
     let ran = std::fs::read_to_string(root.join("ran.log")).unwrap_or_default();
     assert_eq!(ran.matches("approved-ran").count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#651 P1c 3b end to end, outside a git repo (branch ii only):
+/// - the agent's `write_file` is recorded, so the user's `read_file` of it is
+///   served byte for byte;
+/// - a file nothing in the session wrote is refused;
+/// - `/edit` (the user's editor, then `external_edit`) records NOTHING: the
+///   edited file is refused, the read cache is marked stale, and the next
+///   prompt alone carries one system note naming it.
+///
+/// Mutants: Write records nothing (the first read is refused); `external_edit`
+/// re-records (the edited read is served); no note (the body check fails).
+#[test]
+fn edit_write_files_are_served_and_an_external_edit_records_nothing() {
+    let first = |root: &Path| {
+        tool_call_sse(
+            "write_file",
+            &json!({"path": root.join("public.txt"), "content": "hello\n"}),
+        )
+    };
+    let mut session = Session::start_with("written", first, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "write it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+
+    let read = |session: &mut Session, id: &str, path: &str| {
+        session.send(json!({"type": "read_file", "id": id, "path": path}));
+        let id = id.to_string();
+        session.wait_for(&format!("read_file_result {id}"), move |e| {
+            e["type"] == "read_file_result" && e["id"] == id.as_str()
+        })
+    };
+    let served = read(&mut session, "r1", "public.txt");
+    assert_eq!(served["content"], "hello\n", "{served}");
+
+    std::fs::write(session.root.join("shell.txt"), "made by a shell\n").expect("shell file");
+    let refused = read(&mut session, "r2", "shell.txt");
+    assert_eq!(refused["refused"], "read_file.not_admitted", "{refused}");
+
+    // `/edit`: the user's editor rewrites it, then the client says so.
+    std::fs::write(session.root.join("public.txt"), "edited\n").expect("editor");
+    session.send(json!({"type": "external_edit", "id": "e1", "path": "public.txt"}));
+    assert_eq!(session.ack("e1")["status"], "accepted");
+    let edited = read(&mut session, "r3", "public.txt");
+    assert_eq!(edited["refused"], "read_file.not_admitted", "{edited}");
+
+    session.send(json!({"type": "prompt", "id": "p2", "text": "go on"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies.lock().expect("bodies").clone();
+    let last = bodies.last().expect("a request for p2");
+    assert_eq!(last.matches("[system note]").count(), 1, "{last}");
+    assert!(last.contains("`public.txt`"), "{last}");
+    let (events, _, root) = session.finish();
+    assert!(
+        !events.iter().any(|e| e["type"] == "session_note"),
+        "every write was recorded: {events:#?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#651 P1c 3b (#710 r1 security): a shell copy of a secret plus ONE agent
+/// Edit is still refused. Edit records only when the file as it was could
+/// itself be served, since it writes most of the old bytes back. Mutant: Edit
+/// records whatever it found (the read is served).
+#[test]
+fn an_edit_of_a_shell_copied_secret_is_still_refused() {
+    let first = |root: &Path| {
+        tool_call_sse(
+            "edit_file",
+            &json!({"path": root.join("public.txt"), "old_string": "MARK", "new_string": "MARK2"}),
+        )
+    };
+    let mut session = Session::start_with("shell-copy", first, true);
+    std::fs::write(
+        session.root.join("public.txt"),
+        "API_KEY=FAKE-not-a-real-value\nMARK\n",
+    )
+    .expect("shell copy");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "edit it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(json!({"type": "read_file", "id": "r1", "path": "public.txt"}));
+    let read = session.wait_for("read_file_result r1", |e| {
+        e["type"] == "read_file_result" && e["id"] == "r1"
+    });
+    assert_eq!(read["refused"], "read_file.not_admitted", "{read}");
+    assert!(read.get("content").is_none(), "{read}");
+    let (_, _, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }

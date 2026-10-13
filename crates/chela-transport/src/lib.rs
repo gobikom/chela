@@ -219,6 +219,14 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// chela#651 P1c 3b: something the client should know to explain a later
+    /// outcome. `identity_record_failed`: what Edit/Write wrote to `path` could
+    /// not be recorded (`errno`), so a user `read_file` of it will be refused.
+    SessionNote {
+        kind: String,
+        path: String,
+        errno: i32,
+    },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
     InterruptPending {
@@ -335,6 +343,7 @@ impl Event {
             Self::ApprovalRequest { .. } => "approval_request",
             Self::UserShellResult { .. } => "user_shell_result",
             Self::ReadFileResult { .. } => "read_file_result",
+            Self::SessionNote { .. } => "session_note",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",

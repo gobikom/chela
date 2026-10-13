@@ -65,7 +65,9 @@ mod read_files;
 mod schema_project;
 mod user_read;
 mod user_read_gate;
-pub use user_read_gate::{install_read_pin, pin_session, ReadPin, READ_PIN_FILE};
+pub use user_read_gate::{
+    install_read_pin, pin_session, take_session_notes, ReadPin, SessionNote, READ_PIN_FILE,
+};
 pub mod web_search;
 
 /// Name of the tool the model calls to end the turn.
@@ -2221,11 +2223,10 @@ impl ToolExecutor for ChelaToolExecutor {
             });
         };
         let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
-        // P1c PR3b records Edit/Write identities; until then only branch (i) admits.
         let unpinned = ReadPin::Unavailable("no read pin was taken at session creation".into());
         let gate = user_read_gate::Gate {
             pin: user_read_gate::installed_read_pin().unwrap_or(&unpinned),
-            written: &|_| None,
+            written: &user_read_gate::written,
         };
         user_read::read_user_file(
             &root,

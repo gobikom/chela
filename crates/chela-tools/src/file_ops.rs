@@ -321,9 +321,19 @@ pub fn edit_file(
     } else {
         original_file.replacen(old_string, new_string, 1)
     };
+    // chela#651 P1c 3b: what a user `read_file` may show as session-written is
+    // taken from this fd before it closes, and only if the file as it was
+    // could have been shown: Edit writes most of its old bytes back.
+    let pin = crate::user_read_gate::installed_read_pin();
+    let servable = crate::user_read_gate::servable(pin, &file, original_file.as_bytes());
     file.seek(io::SeekFrom::Start(0))?;
     file.set_len(0)?;
     file.write_all(updated.as_bytes())?;
+    if servable {
+        crate::user_read_gate::record_written(&file, &absolute_path, updated.as_bytes());
+    } else {
+        crate::user_read_gate::forget_written(&file);
+    }
 
     Ok(EditFileOutput {
         file_path: absolute_path.to_string_lossy().into_owned(),
@@ -1031,6 +1041,7 @@ pub fn write_file_with_ctx(
     file.set_len(0)?;
     file.seek(io::SeekFrom::Start(0))?;
     file.write_all(content.as_bytes())?;
+    crate::user_read_gate::record_written(&file, &absolute_path, content.as_bytes());
 
     Ok(WriteFileOutput {
         kind: if is_new {
@@ -1958,6 +1969,30 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).expect("read back"), "after");
             assert!(output.file_path.ends_with("edit-fd.txt"));
         });
+    }
+
+    /// chela#651 P1c 3b: Edit records what it wrote, from its own fd, under the
+    /// path that fd resolves to, so a user `read_file` admits it (branch ii),
+    /// but only when the file as it was could itself be served: a file a shell
+    /// made (a copy of a secret, say) gains no record from one Edit, and the
+    /// older record of that path is dropped (#710 r1 security). Mutants: Edit
+    /// records nothing; Edit records whatever it found.
+    #[test]
+    fn edit_file_records_only_an_edit_of_a_servable_file() {
+        let after = <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(b"after!"));
+        let (recorded, shell) = in_workspace("record-edit", |root| {
+            let path = root.join("noted.txt");
+            write_file("noted.txt", "before").expect("Write");
+            edit_file("noted.txt", "before", "after!", false).expect("edit");
+            let recorded = crate::user_read_gate::written(&path);
+            // The shell replaces it with a copy of a secret plus a marker.
+            seed(root, "noted.txt", "API_KEY=FAKE-not-a-real-value\nMARK\n");
+            edit_file("noted.txt", "MARK", "MARK2", false).expect("edit");
+            (recorded, crate::user_read_gate::written(&path))
+        });
+        let ((_, _, _, size), sum) = recorded.expect("Edit of a Write-recorded file records");
+        assert_eq!((size, sum), (6, after));
+        assert_eq!(shell, None, "an Edit of a shell-made file records nothing");
     }
 
     #[test]

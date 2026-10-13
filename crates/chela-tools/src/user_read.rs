@@ -77,7 +77,7 @@ fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::R
 
 /// `(st_dev, st_ino, st_ctime ns, st_size)` and whether it is a regular file.
 /// ctime, not mtime: a same-uid process can set mtime, not ctime.
-fn identity(fd: &OwnedFd) -> std::io::Result<(Identity, bool)> {
+pub(crate) fn identity(fd: &impl AsRawFd) -> std::io::Result<(Identity, bool)> {
     // SAFETY: an all-zero `stat` is a valid value for fstat to overwrite.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is open and `st` is a valid out-pointer.
@@ -98,7 +98,7 @@ fn identity(fd: &OwnedFd) -> std::io::Result<(Identity, bool)> {
     ))
 }
 
-fn fd_path(fd: &OwnedFd) -> std::io::Result<PathBuf> {
+pub(crate) fn fd_path(fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
@@ -219,12 +219,17 @@ pub(crate) fn read_user_file(
 #[cfg(test)]
 mod tests {
     use super::{read_user_file, Stage, USER_READ_MAX_BYTES};
-    use crate::user_read_gate::{path_identity, Gate, Identity, ReadPin};
+    use crate::user_read_gate::{path_identity, Gate, ReadPin, Written};
     use chela_kernel::{UserFileRead, UserReadRefusal};
     use std::path::{Path, PathBuf};
 
-    fn as_written(path: &Path) -> Option<Identity> {
-        path_identity(path).ok()
+    fn as_written(path: &Path) -> Option<Written> {
+        use sha2::Digest as _;
+        let bytes = std::fs::read(path).ok()?;
+        Some((
+            path_identity(path).ok()?,
+            sha2::Sha256::digest(&bytes).into(),
+        ))
     }
     /// Every file counts as session-written, so these tests exercise the
     /// reader; `user_read_gate`'s own tests exercise the gate.

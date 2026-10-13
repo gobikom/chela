@@ -62,6 +62,19 @@ impl SessionKey {
         Ok(key)
     }
 
+    /// chela#651 P1c 3b: an HMAC-SHA256 of `message` under K, separated from
+    /// frame MACs by `domain` and a NUL (a frame MAC covers canonical JSON,
+    /// which never starts that way), so kernel state the agent can write (the
+    /// `read-pin`) is authenticated without K leaving this type.
+    #[must_use]
+    pub fn seal(&self, domain: &str, message: &[u8]) -> [u8; 32] {
+        let mut sealed = Vec::with_capacity(domain.len() + 1 + message.len());
+        sealed.extend_from_slice(domain.as_bytes());
+        sealed.push(0);
+        sealed.extend_from_slice(message);
+        hmac_sha256(&self.0, &sealed)
+    }
+
     fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -632,6 +645,18 @@ mod tests {
     fn canonical_json_sorts_keys_and_strips_whitespace() {
         let value = serde_json::json!({"b": 1, "a": {"d": [2, 1], "c": "x"}});
         assert_eq!(canonical_json(&value), r#"{"a":{"c":"x","d":[2,1]},"b":1}"#);
+    }
+
+    /// chela#651 P1c 3b: a seal is an HMAC under K over `domain`, NUL, message,
+    /// so it differs per domain and from a frame MAC over the same bytes.
+    /// Mutant: seal the bare message.
+    #[test]
+    fn a_seal_is_domain_separated_from_frame_macs() {
+        let key = SessionKey::new([7; 32]);
+        let pin = key.seal("chela-read-pin", b"state");
+        assert_eq!(pin, hmac_sha256(&[7; 32], b"chela-read-pin\0state"));
+        assert_ne!(pin, key.seal("another", b"state"));
+        assert_ne!(pin, hmac_sha256(&[7; 32], b"state"));
     }
 
     #[test]

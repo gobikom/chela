@@ -358,6 +358,9 @@ pub const USER_SHELL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 pub struct UserShellLedger {
     recent: std::collections::VecDeque<(String, String)>,
     shared: Vec<String>,
+    /// chela#651 P1c 3b: paths the user edited in their own editor since the
+    /// last prompt (`external_edit`).
+    edited: std::collections::BTreeSet<String>,
 }
 
 /// chela#651 P1c-1b (Warden r29): the tag that fences shared output as data.
@@ -442,9 +445,30 @@ impl UserShellLedger {
         }
     }
 
-    /// The prompt text with every shared result in front of it (drains them).
+    /// chela#651 P1c 3b: the user edited `path` in their own editor. The next
+    /// prompt carries ONE system note naming every such path (control
+    /// characters stripped, each cut at 512 chars), so the model does not rely
+    /// on a copy it read before. `/edit` records no Edit/Write identity.
+    pub fn external_edit(&mut self, path: &str) {
+        let path: String = path.chars().filter(|c| !c.is_control()).take(512).collect();
+        self.edited.insert(path);
+    }
+
+    /// The prompt text with every shared result, and the note of the paths
+    /// edited outside, in front of it (drains them).
     pub fn prompt_with_shared(&mut self, text: &str) -> String {
         let mut out = String::new();
+        if !self.edited.is_empty() {
+            let paths: Vec<String> = std::mem::take(&mut self.edited)
+                .into_iter()
+                .map(|p| format!("`{p}`"))
+                .collect();
+            out.push_str(&format!(
+                "[system note] The user edited {} in their own editor since your last \
+                 turn. Re-read before relying on an earlier copy.\n\n",
+                paths.join(", ")
+            ));
+        }
         for block in self.shared.drain(..) {
             out.push_str(&block);
             out.push_str("\n\n");
@@ -2914,6 +2938,12 @@ where
                 store.mark_degraded();
             }
         }
+    }
+
+    /// chela#651 P1c 3b: the user edited a file outside the kernel
+    /// (`external_edit`): no cached read result may be served as current.
+    pub fn mark_reads_stale(&mut self) {
+        self.tool_executor.invalidate_tool_cache();
     }
 
     /// Reset conversation state for a new task in a persistent (interactive) session.
@@ -8802,6 +8832,39 @@ for line in sys.stdin:
         );
         assert_eq!(runtime.budget().context_window_size(), 500_000);
         assert_eq!(runtime.session().messages.len(), 0);
+    }
+
+    /// Invariant (chela#651 P1c 3b, `external_edit`): the user's edit marks every
+    /// cached read stale, and the NEXT prompt alone carries ONE system note
+    /// naming each edited path once, control characters stripped. Mutants: no
+    /// invalidation; a note per frame; the note never drained.
+    #[test]
+    fn an_external_edit_marks_reads_stale_and_notes_the_next_prompt_once() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            CacheEventRecorder {
+                events: events.clone(),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.mark_reads_stale();
+        assert_eq!(*events.borrow(), vec!["invalidate".to_string()]);
+        let mut ledger = crate::UserShellLedger::default();
+        for path in ["src/a.rs", "src/a.rs", "b\n.rs\u{1b}"] {
+            ledger.external_edit(path);
+        }
+        let prompt = ledger.prompt_with_shared("hi");
+        assert_eq!(prompt.matches("[system note]").count(), 1, "{prompt}");
+        assert_eq!(prompt.matches("`src/a.rs`").count(), 1, "{prompt}");
+        assert!(
+            prompt.contains("`b.rs`") && !prompt.contains('\u{1b}'),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("\n\nhi"), "{prompt}");
+        assert_eq!(ledger.prompt_with_shared("again"), "again");
     }
 
     // ------------------------------------------- chela#302/#303 runtime-side ACs
