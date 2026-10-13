@@ -13,14 +13,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chela_kernel::approval::{ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause};
+use chela_kernel::approval::{
+    ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause, PlanAnswer, PlanStep,
+};
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::{UserShellLedger, UserShellOutcome};
 use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
     read_auth_init, wait_readable, FrameKind, FrameVerifier, RejectReason, SessionKey,
 };
-use chela_transport::session_spool::plans::Plans;
+use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
     spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
 };
@@ -98,6 +100,7 @@ impl InterruptSink for TokenInterrupt {
 /// withdrawing the request on the last two, so a late answer is `unknown_request`.
 struct SessionGate {
     approvals: Arc<Approvals>,
+    plans: Arc<Plans>,
     emitter: StreamEmitter,
     token: CancellationToken,
     timeout: Duration,
@@ -112,6 +115,38 @@ impl SessionGate {
     /// or the request could not reach a framed-stdout client.
     fn session_over(&self) -> bool {
         self.emitter.spool_failed() || (self.stdout_delivery && self.emitter.delivery_failed())
+    }
+
+    /// Session-dir mode before any attach: no human exists to answer.
+    fn no_attach(&self) -> bool {
+        self.verifier.as_ref().is_some_and(|verifier| {
+            let verifier = verifier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            verifier.epoch() == 0
+        })
+    }
+
+    /// Wait in `POLL_INTERVAL` slices for an answer, an interrupt, "no human" or
+    /// the timeout. Invariant (review r1 #691): it returns as soon as no answer
+    /// can be delivered; each caller resolves a raced answer its own way.
+    fn wait<T>(&self, answers: &std::sync::mpsc::Receiver<T>) -> Result<T, DenyCause> {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        let started = Instant::now();
+        loop {
+            match answers.recv_timeout(chela_kernel::interrupt::POLL_INTERVAL) {
+                Ok(answer) => return Ok(answer),
+                // The reader is gone and closed the registry: nobody can answer.
+                Err(Disconnected) => return Err(DenyCause::NoHuman),
+                Err(Timeout) if self.token.is_cancelled() => return Err(DenyCause::Interrupted),
+                Err(Timeout) if self.session_over() => return Err(DenyCause::NoHuman),
+                Err(Timeout) if started.elapsed() < self.timeout => {}
+                Err(Timeout) => {
+                    let secs = self.timeout.as_secs();
+                    return Err(DenyCause::Timeout { secs });
+                }
+            }
+        }
     }
 }
 
@@ -130,14 +165,7 @@ fn answer_for(decision: Decision, mut input: serde_json::Value) -> ApprovalAnswe
 
 impl ApprovalGate for SessionGate {
     fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
-        let no_attach = self.verifier.as_ref().is_some_and(|verifier| {
-            verifier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .epoch()
-                == 0
-        });
-        if no_attach {
+        if self.no_attach() {
             return ApprovalAnswer::Deny(DenyCause::NoHuman);
         }
         let input: serde_json::Value =
@@ -156,30 +184,67 @@ impl ApprovalGate for SessionGate {
             rule: request.rule.clone(),
             reason: request.reason.clone(),
         });
-        // Invariant (review r1 #691): `ask` returns as soon as no answer can be
-        // delivered, and an answer the reader acked `accepted` is never discarded.
-        let started = Instant::now();
-        loop {
-            use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
-            let cause = match answers.recv_timeout(chela_kernel::interrupt::POLL_INTERVAL) {
-                Ok(decision) => return answer_for(decision, input),
-                // The reader is gone and closed the registry: nobody can answer.
-                Err(Disconnected) => DenyCause::NoHuman,
-                Err(Timeout) if self.token.is_cancelled() => DenyCause::Interrupted,
-                Err(Timeout) if self.session_over() => DenyCause::NoHuman,
-                Err(Timeout) if started.elapsed() < self.timeout => continue,
-                Err(Timeout) => DenyCause::Timeout {
-                    secs: self.timeout.as_secs(),
-                },
-            };
-            // An answer accepted between the last poll and this withdraw was sent
-            // under the registry lock; on a timeout, honour it rather than report one.
-            if !self.approvals.withdraw(&request.id) {
-                if let (Ok(decision), DenyCause::Timeout { .. }) = (answers.try_recv(), &cause) {
-                    return answer_for(decision, input);
+        match self.wait(&answers) {
+            Ok(decision) => answer_for(decision, input),
+            Err(cause) => {
+                // An answer accepted between the last poll and this withdraw was sent
+                // under the registry lock; on a timeout, honour it rather than report one.
+                if !self.approvals.withdraw(&request.id) {
+                    if let (Ok(decision), DenyCause::Timeout { .. }) = (answers.try_recv(), &cause)
+                    {
+                        return answer_for(decision, input);
+                    }
                 }
+                ApprovalAnswer::Deny(cause)
             }
-            return ApprovalAnswer::Deny(cause);
+        }
+    }
+
+    /// chela#651 P1d: refused before registration when no human can answer (no
+    /// attach yet, the session is over, the registry is closed or a proposal is
+    /// pending); else the recorded resolution, from the wake or from `expire`.
+    fn propose_plan(&mut self, steps: &[PlanStep]) -> PlanAnswer {
+        if self.no_attach() || self.session_over() {
+            return PlanAnswer::Deny(DenyCause::NoHuman);
+        }
+        let steps: Vec<plans::PlanStep> = steps
+            .iter()
+            .map(|step| plans::PlanStep {
+                id: step.id.clone(),
+                title: step.title.clone(),
+            })
+            .collect();
+        let Some(proposed) = self.plans.propose(&steps) else {
+            return PlanAnswer::Deny(DenyCause::NoHuman);
+        };
+        let resolution = self.wait(&proposed.wake).unwrap_or_else(|cause| {
+            #[cfg(test)]
+            tests::approval_gate::before_expire();
+            let cause = match cause {
+                DenyCause::Timeout { .. } => Cause::Timeout,
+                DenyCause::Interrupted => Cause::Interrupted,
+                DenyCause::User | DenyCause::NoHuman => Cause::NoHuman,
+            };
+            self.plans.expire(&proposed.plan_id, cause)
+        });
+        let plan_id = proposed.plan_id;
+        // A session that failed closed may have lost this plan_resolved: never
+        // tell the model to execute a plan the client may not have seen (#733).
+        if self.session_over() {
+            return PlanAnswer::Deny(DenyCause::NoHuman);
+        }
+        match resolution {
+            Resolution::Approved { approved, skipped } => PlanAnswer::Approved {
+                plan_id,
+                approved,
+                skipped,
+            },
+            Resolution::Declined => PlanAnswer::Declined { plan_id },
+            Resolution::Timeout => PlanAnswer::Deny(DenyCause::Timeout {
+                secs: self.timeout.as_secs(),
+            }),
+            Resolution::Interrupted => PlanAnswer::Deny(DenyCause::Interrupted),
+            Resolution::NoHuman => PlanAnswer::Deny(DenyCause::NoHuman),
         }
     }
 }
@@ -661,20 +726,16 @@ fn run_framed_loop(
             // The runtime never came up, so only what was asked for is known.
             // This ends the hold: the held cause follows at seq 1.
             emitter.emit_lossy(&process_start(requested_model, 0, 0));
-            emitter.emit_lossy(&process_end(
-                0,
-                started,
-                code,
-                Some(EndReason::StartupFailed),
-            ));
-            if let Some(dir) = &session_dir {
-                write_status_best_effort(dir, SessionStatus::Failed);
-            }
             // The build's fail() only QUEUED its error during the hold, so it
             // could not see a delivery failure; the writes happened just now.
             // Delivery and the spool outrank the startup code, as on every
-            // other terminal path.
-            return final_exit_code(&emitter, &session_dir, code, Some(EndReason::StartupFailed));
+            // other terminal path, and process_end says so.
+            let reason = Some(EndReason::StartupFailed);
+            let code = end_session(&emitter, &session_dir, 0, started, code, reason);
+            if let Some(dir) = &session_dir {
+                write_status_best_effort(dir, SessionStatus::Failed);
+            }
+            return code;
         }
     };
     // chela#651 P1c (N2 = B): read_file's branch (i) admits against the repo as
@@ -746,14 +807,13 @@ fn run_framed_loop(
             demux: demux.clone(),
             human_channel,
             approvals: approvals.clone(),
-            // chela#651 P1d: nothing proposes until propose_plan (1.39.19),
-            // so every well-formed plan_decision is unknown_request.
             plans: plans.clone(),
         },
     );
     if human_channel {
         runtime.approval_channel().install(Box::new(SessionGate {
             approvals,
+            plans: plans.clone(),
             emitter: emitter.clone(),
             token: token.clone(),
             timeout: approval_timeout(std::env::var("CHELA_APPROVAL_TIMEOUT_SECS").ok().as_deref()),
@@ -902,8 +962,14 @@ fn run_framed_loop(
             Some(RejectReason::NotDelivered),
         );
     }
-    emitter.emit_lossy(&process_end(tasks_completed, started, code, reason));
-    let code = final_exit_code(&emitter, &session_dir, code, reason);
+    let code = end_session(
+        &emitter,
+        &session_dir,
+        tasks_completed,
+        started,
+        code,
+        reason,
+    );
     if let Some(dir) = &session_dir {
         let status = if code == ExitCode::Clean {
             SessionStatus::Ended
@@ -1050,6 +1116,31 @@ fn turn_may_start(
     !demux.is_halted() && terminal_condition(emitter, signals, session_dir, last_work).is_none()
 }
 
+/// The session has failed closed: its spool, or (no session dir) its stdout delivery.
+fn failed_closed(emitter: &StreamEmitter, session_dir: &Option<PathBuf>) -> bool {
+    emitter.spool_failed() || (session_dir.is_none() && emitter.delivery_failed())
+}
+
+/// chela#651 P1d: emit `process_end` with the code the process exits with, so a
+/// session that failed closed (an event lost at close included) says so on the
+/// wire; a `process_end` that is itself lost still fails the exit status.
+fn end_session(
+    emitter: &StreamEmitter,
+    session_dir: &Option<PathBuf>,
+    tasks: u32,
+    started: Instant,
+    code: ExitCode,
+    reason: Option<EndReason>,
+) -> ExitCode {
+    let code = if failed_closed(emitter, session_dir) {
+        FAIL_CLOSED
+    } else {
+        code
+    };
+    emitter.emit_lossy(&process_end(tasks, started, code, reason));
+    final_exit_code(emitter, session_dir, code, reason)
+}
+
 /// The session's exit code after `process_end` was written: a failed spool,
 /// or undelivered events in framed stdout mode (non-EPIPE), overrides
 /// everything — the session never reports success. The `event delivery
@@ -1061,18 +1152,17 @@ fn final_exit_code(
     code: ExitCode,
     reason: Option<EndReason>,
 ) -> ExitCode {
-    if session_dir.is_none() && emitter.delivery_failed() {
+    if !failed_closed(emitter, session_dir) {
+        return code;
+    }
+    if session_dir.is_none() {
         if reason == Some(EndReason::DeliveryFailed) {
             elog!("chela: event delivery failed — session is fail-closed");
         } else {
             elog!("chela: session ended ({reason:?}); event delivery also failed");
         }
-        return FAIL_CLOSED;
     }
-    if emitter.spool_failed() {
-        return FAIL_CLOSED;
-    }
-    code
+    FAIL_CLOSED
 }
 
 /// Every terminal condition, checked at the top of each supervisor iteration,
@@ -1602,8 +1692,171 @@ mod tests {
     }
 
     /// chela#651 P1b: the session's approval gate.
-    mod approval_gate {
+    pub(super) mod approval_gate {
         use super::*;
+
+        thread_local! {
+            static BEFORE_EXPIRE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+                std::cell::RefCell::new(None);
+        }
+
+        /// The seam that orders a decision between the gate's cause and `expire` (B21).
+        pub(in crate::session_mode) fn before_expire() {
+            if let Some(hook) = BEFORE_EXPIRE.with(|hook| hook.borrow_mut().take()) {
+                hook();
+            }
+        }
+
+        fn plan_steps() -> Vec<PlanStep> {
+            ["s1", "s2"]
+                .map(|id| PlanStep {
+                    id: id.into(),
+                    title: format!("do {id}"),
+                })
+                .to_vec()
+        }
+
+        /// B21 (C half) / M-P19: decide -> expire. The gate stopped for an
+        /// interrupt, but the decision recorded first is the plan answer.
+        #[test]
+        fn a_decision_that_won_the_lock_is_the_plan_answer() {
+            let (mut gate, sink) = gate(Duration::from_secs(600), None);
+            gate.token.cancel();
+            let plans = gate.plans.clone();
+            let events = sink.clone();
+            BEFORE_EXPIRE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let proposed = events
+                        .events()
+                        .into_iter()
+                        .find(|e| e["type"] == "plan_proposed");
+                    let proposed = proposed.expect("plan_proposed before the wait");
+                    let frame = serde_json::json!({
+                        "plan_id": proposed["plan_id"], "plan_hash": proposed["plan_hash"],
+                        "decisions": {"s1": "approve", "s2": "skip"}
+                    });
+                    let frame = frame.as_object().expect("object").clone();
+                    assert_eq!(plans.decide(&frame), Ok(()));
+                }));
+            });
+            let answer = gate.propose_plan(&plan_steps());
+            let PlanAnswer::Approved {
+                approved, skipped, ..
+            } = answer
+            else {
+                panic!("a decision that won the lock was reported as {answer:?}");
+            };
+            assert_eq!(
+                (approved, skipped),
+                (vec!["s1".to_string()], vec!["s2".to_string()])
+            );
+            let resolved: Vec<_> = sink
+                .events()
+                .into_iter()
+                .filter(|e| e["type"] == "plan_resolved")
+                .collect();
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0]["outcome"], "approved");
+        }
+
+        /// B21 (C half): expire -> decide. The interrupt stands and a late
+        /// decision is `unknown_request`; B14: no attach refuses before registering.
+        #[test]
+        fn an_expired_proposal_ignores_a_late_decision() {
+            let (mut gate, sink) = gate(Duration::from_secs(600), None);
+            gate.token.cancel();
+            assert_eq!(
+                gate.propose_plan(&plan_steps()),
+                PlanAnswer::Deny(DenyCause::Interrupted)
+            );
+            let proposed = sink
+                .events()
+                .into_iter()
+                .find(|e| e["type"] == "plan_proposed")
+                .expect("proposed");
+            let frame = serde_json::json!({
+                "plan_id": proposed["plan_id"], "plan_hash": proposed["plan_hash"], "decision": "cancel"
+            });
+            let frame = frame.as_object().expect("object").clone();
+            assert_eq!(gate.plans.decide(&frame), Err(RejectReason::UnknownRequest));
+            let verifier = Arc::new(Mutex::new(FrameVerifier::new(
+                SessionKey::generate().expect("key"),
+            )));
+            let (mut gate, sink) = gate_with_verifier(verifier);
+            assert_eq!(
+                gate.propose_plan(&plan_steps()),
+                PlanAnswer::Deny(DenyCause::NoHuman)
+            );
+            assert!(
+                sink.events().is_empty(),
+                "refused before registration: no plan event"
+            );
+        }
+
+        /// #733 [C]: a session that failed closed after the decision was recorded
+        /// never tells the model to execute the plan.
+        #[test]
+        fn a_failed_closed_session_never_reports_an_approved_plan() {
+            let (mut gate, sink) = gate(Duration::from_secs(600), None);
+            gate.stdout_delivery = true;
+            gate.token.cancel();
+            let (plans, events, emitter) = (gate.plans.clone(), sink.clone(), gate.emitter.clone());
+            BEFORE_EXPIRE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let proposed = events
+                        .events()
+                        .into_iter()
+                        .find(|e| e["type"] == "plan_proposed");
+                    let proposed = proposed.expect("plan_proposed before the wait");
+                    let frame = serde_json::json!({
+                        "plan_id": proposed["plan_id"], "plan_hash": proposed["plan_hash"],
+                        "decisions": {"s1": "approve", "s2": "approve"}
+                    });
+                    assert_eq!(plans.decide(frame.as_object().expect("object")), Ok(()));
+                    emitter.fail_closed_lost_event();
+                }));
+            });
+            assert_eq!(
+                gate.propose_plan(&plan_steps()),
+                PlanAnswer::Deny(DenyCause::NoHuman)
+            );
+        }
+
+        /// The wire exit code equals the exit status (mutant: process_end keeps
+        /// the logical code after an event was lost).
+        #[test]
+        fn process_end_reports_the_exit_status() {
+            for lost in [false, true] {
+                let sink = Shared::default();
+                let emitter = StreamEmitter::new(Box::new(sink.clone()), "t");
+                if lost {
+                    emitter.fail_closed_lost_event();
+                }
+                let code = end_session(&emitter, &None, 0, Instant::now(), ExitCode::Clean, None);
+                let expected = if lost { FAIL_CLOSED } else { ExitCode::Clean };
+                assert_eq!(code, expected);
+                let end = sink
+                    .events()
+                    .into_iter()
+                    .find(|e| e["type"] == "process_end");
+                let end = end.expect("process_end");
+                assert_eq!(
+                    end["exit_code"],
+                    serde_json::json!(expected.code()),
+                    "{end}"
+                );
+            }
+            // With a session dir only the spool decides; a stdout write failure does not.
+            let emitter = StreamEmitter::new(Box::new(Shared::default()), "t");
+            emitter.fail_closed_lost_event();
+            let dir = Some(PathBuf::from("/nonexistent-session-dir"));
+            let code = end_session(&emitter, &dir, 0, Instant::now(), ExitCode::Clean, None);
+            assert_eq!(code, ExitCode::Clean);
+        }
+
+        fn gate_with_verifier(verifier: Arc<Mutex<FrameVerifier>>) -> (SessionGate, Shared) {
+            gate(Duration::from_secs(600), Some(verifier))
+        }
 
         #[derive(Clone, Default)]
         struct Shared(Arc<Mutex<Vec<u8>>>);
@@ -1631,9 +1884,11 @@ mod tests {
             verifier: Option<Arc<Mutex<FrameVerifier>>>,
         ) -> (SessionGate, Shared) {
             let sink = Shared::default();
+            let emitter = StreamEmitter::new(Box::new(sink.clone()), "t");
             let gate = SessionGate {
                 approvals: Arc::new(Approvals::default()),
-                emitter: StreamEmitter::new(Box::new(sink.clone()), "t"),
+                plans: Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|_| {})))),
+                emitter,
                 token: CancellationToken::new(),
                 timeout,
                 verifier,
@@ -1800,9 +2055,11 @@ mod tests {
                     Ok(())
                 }
             }
+            let emitter = StreamEmitter::new(Box::new(Full), "t");
             let mut gate = SessionGate {
                 approvals: Arc::new(Approvals::default()),
-                emitter: StreamEmitter::new(Box::new(Full), "t"),
+                plans: Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|_| {})))),
+                emitter,
                 token: CancellationToken::new(),
                 timeout: Duration::from_secs(600),
                 verifier: None,

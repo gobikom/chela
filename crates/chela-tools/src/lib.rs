@@ -5032,6 +5032,12 @@ mod tests {
                 *self.1.lock().unwrap() += 1;
                 self.0.lock().unwrap().remove(0)
             }
+            fn propose_plan(
+                &mut self,
+                _steps: &[chela_kernel::approval::PlanStep],
+            ) -> chela_kernel::approval::PlanAnswer {
+                chela_kernel::approval::PlanAnswer::Deny(chela_kernel::approval::DenyCause::NoHuman)
+            }
         }
         let bridge = |channel: Arc<ApprovalChannel>| {
             let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];

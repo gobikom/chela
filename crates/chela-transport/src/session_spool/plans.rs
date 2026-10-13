@@ -76,7 +76,9 @@ impl PlanSink {
 
 /// Ids only, never a title (diagnostic lines).
 pub(crate) fn describe(event: &Event) -> String {
-    let value = serde_json::to_value(event).unwrap_or_default();
+    let Ok(value) = serde_json::to_value(event) else {
+        return event.type_name().to_string();
+    };
     let ids = ["type", "plan_id", "step_id", "outcome", "status"]
         .iter()
         .filter_map(|key| value.get(key).and_then(Value::as_str));
@@ -153,7 +155,7 @@ impl Plans {
                 .in_flight
                 .take()
                 .unwrap_or_else(|| "a transition".into());
-            (self.sink.lost)(&lost);
+            (self.sink.lost)(&format!("{lost} (lock poisoned)"));
             state
         })
     }
@@ -257,10 +259,13 @@ impl Plans {
             Cause::Interrupted => Resolution::Interrupted,
             Cause::NoHuman => Resolution::NoHuman,
         };
-        if state.current.as_ref().is_some_and(|p| p.id == plan_id) {
-            let plan = state.current.take().expect("present: checked above");
-            self.resolve(&mut state, plan, resolution.clone());
+        if !state.current.as_ref().is_some_and(|p| p.id == plan_id) {
+            // Never minted: no event backs any answer, so fail closed (#733).
+            (self.sink.lost)(&format!("expire of unknown plan {plan_id}"));
+            return Resolution::NoHuman;
         }
+        let plan = state.current.take().expect("present: checked above");
+        self.resolve(&mut state, plan, resolution.clone());
         resolution
     }
 
@@ -307,8 +312,10 @@ impl Plans {
                 _ => RejectReason::Malformed,
             });
         }
-        let hash = field("plan_hash").ok_or(RejectReason::Malformed)?;
-        if hash != plan.hash {
+        if !has("plan_hash") {
+            return Err(RejectReason::Malformed);
+        }
+        if field("plan_hash") != Some(plan.hash.as_str()) {
             return Err(RejectReason::ActionMismatch);
         }
         let shape = (payload.get("decisions"), has("decision"), has("step_id"));
@@ -898,6 +905,11 @@ mod tests {
         let mut forged = approve(&p);
         forged.insert("plan_hash".into(), Value::from("0".repeat(64)));
         assert_eq!(rig.plans.decide(&forged), Err(RejectReason::ActionMismatch));
+        // Row 4: a present plan_hash that is not this revision's string differs.
+        for hash in [Value::Null, Value::from(7)] {
+            forged.insert("plan_hash".into(), hash);
+            assert_eq!(rig.plans.decide(&forged), Err(RejectReason::ActionMismatch));
+        }
         forged.remove("plan_hash");
         assert_eq!(rig.plans.decide(&forged), Err(RejectReason::Malformed));
         // B4: a bad map, both bodies, a step_id: malformed, still pending.
@@ -1005,6 +1017,23 @@ mod tests {
         let outcome = drive(&rig, &p, &[Call::Wake], Gate::Wake);
         rig.plans.close();
         check(&rig, &[outcome], None, "pending propose");
+    }
+
+    /// #733: `expire` of an id this registry never minted has no event behind
+    /// any answer, so it fails closed instead of inventing an outcome.
+    #[test]
+    fn expire_of_an_unknown_plan_fails_closed() {
+        let rig = new_rig();
+        assert_eq!(
+            rig.plans.expire("plan-9-00000000", Cause::Timeout),
+            Resolution::NoHuman
+        );
+        let lost = rig.lost.lock().unwrap().clone();
+        assert_eq!(
+            lost,
+            vec!["expire of unknown plan plan-9-00000000".to_string()]
+        );
+        assert!(rig.events.lock().unwrap().is_empty());
     }
 
     #[test]

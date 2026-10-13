@@ -3897,6 +3897,20 @@ where
                                 output,
                                 is_error,
                             )
+                        } else if tool_name == crate::plan::PROPOSE_PLAN {
+                            // chela#651 P1d: blocks once for the human's decision.
+                            let (output, is_error) = match crate::plan::parse_proposal(&input) {
+                                Ok(steps) => crate::plan::proposal_result(
+                                    self.approval_channel().propose_plan(&steps),
+                                ),
+                                Err(error) => (error, true),
+                            };
+                            ConversationMessage::tool_result(
+                                tool_use_id,
+                                tool_name,
+                                output,
+                                is_error,
+                            )
                         } else {
                             // chela#303: a skill with bash steps is intercepted so
                             // the RUNTIME drives each step through the same policy
@@ -9027,6 +9041,12 @@ for line in sys.stdin:
                 fn ask(&mut self, _request: &ApprovalRequest) -> ApprovalAnswer {
                     self.0.remove(0)
                 }
+                fn propose_plan(
+                    &mut self,
+                    _steps: &[crate::approval::PlanStep],
+                ) -> crate::approval::PlanAnswer {
+                    crate::approval::PlanAnswer::Deny(crate::approval::DenyCause::NoHuman)
+                }
             }
             let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
             let policy = || -> Box<dyn PolicyEngine> {
@@ -11529,6 +11549,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             }
         }
         impl ApprovalGate for Gate {
+            fn propose_plan(
+                &mut self,
+                _steps: &[crate::approval::PlanStep],
+            ) -> crate::approval::PlanAnswer {
+                crate::approval::PlanAnswer::Deny(crate::approval::DenyCause::NoHuman)
+            }
             fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
                 self.asked.lock().expect("lock").push(request.clone());
                 self.answers

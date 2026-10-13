@@ -394,6 +394,8 @@ pub const PLANNING_ALLOWED_TOOLS: &[&str] = &[
     "agent_list",
     "agent_status",
     "report_phase",
+    // chela#651 P1d: proposing a plan is planning.
+    "propose_plan",
     DONE_TOOL_NAME,
     SET_TASK_GOAL_TOOL,
     UPDATE_TASK_AC_TOOL,
@@ -1978,6 +1980,7 @@ mod tests {
                 "agent_list",
                 "agent_status",
                 "report_phase",
+                "propose_plan",
                 "done",
                 "set_task_goal",
                 "update_task_ac",

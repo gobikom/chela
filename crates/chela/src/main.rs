@@ -95,7 +95,9 @@ OPTIONS:
                           authenticated channel (user_shell, plan_decision and
                           approval_answer frames are refused without it). The kernel
                           makes itself non-dumpable and refuses to start unless
-                          kernel.yama.ptrace_scope is at least 1.
+                          kernel.yama.ptrace_scope is at least 1. It also offers the
+                          advisory propose_plan tool: skip, cancel and decline never
+                          block a tool, and plan approval is not a permission boundary.
         --attach <dir>        Rejoin a session dir: replay events.ndjson then follow it
                           live; stdin lines (already-signed frames) are appended
                           verbatim to the input spool.
@@ -2711,6 +2713,14 @@ fn build_runtime_with_emitter(
             name: spec.name,
             description: spec.description,
             input_schema: spec.input_schema,
+        });
+    }
+    // chela#651 P1d: plan mode exists only with the human channel.
+    if options.approval_channel {
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: chela_kernel::plan::PROPOSE_PLAN.to_string(),
+            description: chela_kernel::plan::PROPOSE_PLAN_DESCRIPTION.to_string(),
+            input_schema: chela_kernel::plan::propose_plan_schema(),
         });
     }
 

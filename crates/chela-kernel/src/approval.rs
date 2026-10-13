@@ -93,6 +93,32 @@ pub enum ApprovalAnswer {
 /// interrupt, or "no human". Installed only for `--approval-channel` sessions.
 pub trait ApprovalGate: Send {
     fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer;
+
+    /// chela#651 P1d: put a plan to the human and block once for the recorded
+    /// resolution. Required, no default: a wrapper must forward it (chela#627).
+    fn propose_plan(&mut self, steps: &[PlanStep]) -> PlanAnswer;
+}
+
+/// chela#651 P1d: one validated step of a proposed plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStep {
+    pub id: String,
+    pub title: String,
+}
+
+/// How a plan proposal ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAnswer {
+    /// Step ids in proposal order.
+    Approved {
+        plan_id: String,
+        approved: Vec<String>,
+        skipped: Vec<String>,
+    },
+    Declined {
+        plan_id: String,
+    },
+    Deny(DenyCause),
 }
 
 /// The human channel shared by every place a tool call is decided: the runtime's
@@ -112,6 +138,15 @@ impl ApprovalChannel {
             .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    /// chela#651 P1d: the gate's answer, or `None` without one (no plan mode).
+    pub fn propose_plan(&self, steps: &[PlanStep]) -> Option<PlanAnswer> {
+        self.gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .map(|gate| gate.propose_plan(steps))
     }
 
     /// The session's "allow for this session" grants, for `/policy`.

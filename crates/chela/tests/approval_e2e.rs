@@ -173,12 +173,6 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
 }
 
-/// Loopback Anthropic mock: the first request gets one `bash` call; any request that
-/// already carries a tool_result gets plain text.
-fn mock_provider(command: String) -> String {
-    mock_provider_with(bash_call_sse(&command), Arc::default())
-}
-
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`.
 fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String {
@@ -274,6 +268,16 @@ impl Session {
 
     /// A session whose mock answers the first request with `first(root)`.
     fn start_with(tag: &str, first: impl Fn(&Path) -> String, approval_channel: bool) -> Self {
+        Self::start_env(tag, first, approval_channel, &[])
+    }
+
+    /// [`Self::start_with`], plus extra kernel environment variables.
+    fn start_env(
+        tag: &str,
+        first: impl Fn(&Path) -> String,
+        approval_channel: bool,
+        env: &[(&str, &str)],
+    ) -> Self {
         let root = std::env::temp_dir().join(format!("chela-651-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["home", "chela-home", "tmp"] {
@@ -308,6 +312,7 @@ impl Session {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", url)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -647,6 +652,13 @@ struct SpoolSession {
 
 impl SpoolSession {
     fn start(tag: &str, command: &str) -> Self {
+        Self::start_with(tag, |root| {
+            bash_call_sse(&command.replace("{root}", root.to_str().unwrap()))
+        })
+    }
+
+    /// A spool session whose mock answers the first request with `first(root)`.
+    fn start_with(tag: &str, first: impl Fn(&Path) -> String) -> Self {
         let root =
             std::env::temp_dir().join(format!("chela-651-spool-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -658,7 +670,7 @@ impl SpoolSession {
             r#"{"tool_tiers":{"bash":"require_approval"}}"#,
         )
         .expect("config");
-        let url = mock_provider(command.replace("{root}", root.to_str().unwrap()));
+        let url = mock_provider_with(first(&root), Arc::default());
         // The session dir's parent must not be group/world-writable (P1a).
         std::fs::set_permissions(
             &root,
@@ -924,27 +936,272 @@ fn an_edit_of_a_shell_copied_secret_is_still_refused() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// chela#651 P1d (B, 1.39.18, interim): `plan_decision` reaches the plan registry,
-/// which nothing proposes into yet: `propose_plan` is not offered even with the human
-/// channel, so every decision is `unknown_request` and no plan event can appear.
+/// chela#651 P1d: the mock asks for this two-step plan.
+fn plan_sse(_root: &Path) -> String {
+    tool_call_sse(
+        "propose_plan",
+        &json!({"steps": [{"id": "s1", "title": "Add parser"}, {"id": "s2", "title": "Docs"}]}),
+    )
+}
+
+/// A `plan_decision` for `proposal`, with `body` merged in.
+fn plan_decision(id: &str, proposal: &Value, body: Value) -> Value {
+    let mut frame = json!({"type": "plan_decision", "id": id, "plan_id": proposal["plan_id"]});
+    for (key, value) in body.as_object().expect("object") {
+        frame[key.as_str()] = value.clone();
+    }
+    frame
+}
+
+fn approve_s1(proposal: &Value) -> Value {
+    json!({"plan_hash": proposal["plan_hash"], "decisions": {"s1": "approve", "s2": "skip"}})
+}
+
+/// P1d B3/B1/B13: a decision binds to the proposal's hash, the first valid one wins
+/// and the model is told exactly which steps were approved; a second one is stale.
+/// The tool is offered only on the human channel.
 #[test]
-fn before_propose_plan_exists_every_well_formed_plan_decision_is_unknown() {
-    let mut session = Session::start_with("plan-interim", |_| text_sse(), true);
-    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+fn a_plan_is_decided_once_and_the_model_sees_the_approved_steps() {
+    let mut session = Session::start_with("plan-ok", plan_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    assert_eq!(proposal["steps"][1]["title"], "Docs", "{proposal}");
+    let forged = json!({"plan_hash": "0".repeat(64), "decisions": {"s1": "approve", "s2": "skip"}});
+    session.send(plan_decision("d1", &proposal, forged));
+    assert_eq!(session.ack("d1")["reason"], "action_mismatch");
+    session.send(plan_decision("d2", &proposal, approve_s1(&proposal)));
+    assert_eq!(session.ack("d2")["status"], "accepted");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    let output = result["output"].as_str().unwrap_or("");
+    assert!(output.contains("in order: s1. Skipped: s2."), "{output}");
+    let resolved = session.wait_for("plan_resolved", |e| e["type"] == "plan_resolved");
+    assert_eq!(resolved["outcome"], "approved");
+    assert_eq!(resolved["approved"], json!(["s1"]));
+    session.send(plan_decision("d3", &proposal, approve_s1(&proposal)));
+    assert_eq!(session.ack("d3")["reason"], "unknown_request");
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
-    session.send(json!({
-        "type": "plan_decision", "id": "d1", "plan_id": "plan-1",
-        "plan_hash": "0", "decisions": {"s1": "approve"}
-    }));
-    assert_eq!(session.ack("d1")["reason"], "unknown_request");
     let bodies = session.bodies.lock().expect("bodies").clone();
     assert!(
-        !bodies[0].contains("propose_plan"),
-        "not offered before P1d-1b"
+        bodies[0].contains(r#""name":"propose_plan""#),
+        "offered with the channel"
     );
     let (events, _, root) = session.finish();
-    assert!(!events
+    let resolutions = events
         .iter()
-        .any(|e| e["type"] == "plan_proposed" || e["type"] == "plan_resolved"));
+        .filter(|e| e["type"] == "plan_resolved")
+        .count();
+    assert_eq!(resolutions, 1, "a proposal resolves exactly once");
+    // The wake comes after the event, inside the registry lock: plan_resolved
+    // precedes the propose_plan tool_result in the stream (state, not an ack).
+    let seq = |kind: &str| {
+        events
+            .iter()
+            .find(|e| e["type"] == kind)
+            .map(|e| e["seq"].clone())
+    };
+    let (resolved_at, result_at) = (seq("plan_resolved"), seq("tool_result"));
+    assert!(resolved_at.and_then(|v| v.as_u64()) < result_at.and_then(|v| v.as_u64()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d T3: a cancelled proposal is declined, and the model is told not to run it.
+#[test]
+fn a_cancelled_plan_is_declined() {
+    let mut session = Session::start_with("plan-cancel", plan_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    let cancel = json!({"plan_hash": proposal["plan_hash"], "decision": "cancel"});
+    session.send(plan_decision("d1", &proposal, cancel));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true, "{result}");
+    assert!(
+        result["output"].as_str().unwrap_or("").contains("declined"),
+        "{result}"
+    );
+    let resolved = session.wait_for("plan_resolved", |e| e["type"] == "plan_resolved");
+    assert_eq!(resolved["outcome"], "declined");
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d B5: with no decision in time the plan is not approved, and a late decision
+/// acts on nothing.
+#[test]
+fn an_undecided_plan_times_out_unapproved() {
+    let timeout = [("CHELA_APPROVAL_TIMEOUT_SECS", "1")];
+    let mut session = Session::start_env("plan-timeout", plan_sse, true, &timeout);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("timeout"),
+        "{result}"
+    );
+    let resolved = session.wait_for("plan_resolved", |e| e["type"] == "plan_resolved");
+    assert_eq!(resolved["outcome"], "timeout");
+    session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
+    assert_eq!(session.ack("d1")["reason"], "unknown_request");
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d B6: an interrupt ends the wait; the turn ends interrupted, unapproved.
+#[test]
+fn an_interrupt_ends_the_plan_wait_unapproved() {
+    let mut session = Session::start_with("plan-interrupt", plan_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    session.send(json!({"type": "interrupt", "id": "i1"}));
+    let resolved = session.wait_for("plan_resolved", |e| e["type"] == "plan_resolved");
+    assert_eq!(resolved["outcome"], "interrupted");
+    let end = session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(end["stop_reason"], "interrupted", "{end}");
+    session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
+    assert_eq!(session.ack("d1")["reason"], "unknown_request");
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d B13: without the human channel the tool is not offered, and a model that
+/// calls it anyway is refused.
+#[test]
+fn without_the_channel_there_is_no_plan_mode() {
+    let mut session = Session::start_with("plan-noflag", plan_sse, false);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true, "{result}");
+    let refusal = result["output"].as_str().unwrap_or("");
+    assert!(
+        refusal.contains("plan mode needs --approval-channel"),
+        "{refusal}"
+    );
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies.lock().expect("bodies").clone();
+    assert!(
+        !bodies[0].contains(r#""name":"propose_plan""#),
+        "not offered"
+    );
+    let (events, _, root) = session.finish();
+    assert!(!events.iter().any(|e| e["type"] == "plan_proposed"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d B8: the proposal survives a reattach; the old epoch's decision is stale and
+/// acts on nothing, the new epoch's decides it.
+#[test]
+fn a_pending_plan_survives_a_reattach() {
+    let mut session = SpoolSession::start_with("plan-reattach", plan_sse);
+    let first = session.hello(0, "c1");
+    session
+        .append(&json!({"type": "prompt", "id": "p1", "epoch": first, "n": 1, "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    let second = session.hello(first, "c2");
+    let mut stale = plan_decision("old", &proposal, approve_s1(&proposal));
+    stale["epoch"] = json!(first);
+    stale["n"] = json!(2);
+    session.append(&stale);
+    let ack = session.wait_for("ack old", |e| {
+        e["type"] == "input_ack" && e["input_id"] == "old"
+    });
+    assert_eq!(ack["reason"], "stale_attach", "{ack}");
+    let mut fresh = plan_decision("d1", &proposal, approve_s1(&proposal));
+    fresh["epoch"] = json!(second);
+    fresh["n"] = json!(1);
+    session.append(&fresh);
+    let resolved = session.wait_for("plan_resolved", |e| e["type"] == "plan_resolved");
+    assert_eq!(resolved["outcome"], "approved", "{resolved}");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    let (_, _, root) = session.finish(second, 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#651 P1d (C, 1.39.19, interim): mid-execution decisions (dispatch rows 10
+/// and 11) arrive with P1d-2; an approved plan's step or plan cancel is acked
+/// `unsupported_in_this_phase` and changes nothing.
+#[test]
+fn active_plan_step_decision_is_unsupported_until_p1d2() {
+    let mut session = Session::start_with("plan-active", plan_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
+    session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    for (id, body) in [
+        ("d2", json!({"step_id": "s1", "decision": "retry"})),
+        ("d3", json!({"decision": "cancel"})),
+    ] {
+        session.send(plan_decision(id, &proposal, body));
+        assert_eq!(session.ack(id)["reason"], "unsupported_in_this_phase");
+    }
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "plan_progress")
+        .collect();
+    assert_eq!(
+        ends.len(),
+        1,
+        "only the teardown no_human ends the plan: {events:?}"
+    );
+    assert_eq!(ends[0]["status"], "no_human");
+    // B20: the plan ends before process_end, nothing after (the supervisor's and the
+    // reader's close both precede it, so M-P17 is not distinguishable here).
+    let position = |kind: &str| events.iter().position(|e| e["type"] == kind).expect(kind);
+    assert!(
+        position("plan_progress") < position("process_end"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().map(|e| e["type"].clone()),
+        Some(json!("process_end"))
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d B14: a session dir nobody attached to refuses the proposal before it is
+/// registered: a tool error, no plan id and no plan event.
+#[test]
+fn a_plan_without_an_attached_human_is_refused_before_registration() {
+    let mut session = SpoolSession::start_with("plan-noattach", plan_sse);
+    session.append(&json!({"type": "prompt", "id": "p1", "epoch": 0, "n": 1, "text": "plan it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], true, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no human is attached"),
+        "{result}"
+    );
+    let (events, _, root) = session.finish(0, 2);
+    assert!(!events.iter().any(|e| {
+        let kind = e["type"].as_str().unwrap_or("");
+        kind.starts_with("plan_")
+    }));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d B19: an `end` frame mid-proposal resolves it `no_human`, never `timeout`
+/// or `interrupted`, and the model is not told it was approved.
+#[test]
+fn an_end_frame_mid_proposal_resolves_it_no_human() {
+    let mut session = Session::start_with("plan-end", plan_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    session.send(json!({"type": "end", "id": "e1"}));
+    let resolved = session.wait_for("plan_resolved", |e| e["type"] == "plan_resolved");
+    assert_eq!(resolved["outcome"], "no_human", "{resolved}");
+    let (events, _, root) = session.finish();
+    let resolutions = events
+        .iter()
+        .filter(|e| e["type"] == "plan_resolved")
+        .count();
+    assert_eq!(resolutions, 1, "{events:?}");
     let _ = std::fs::remove_dir_all(root);
 }

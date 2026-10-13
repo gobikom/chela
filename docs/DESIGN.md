@@ -307,6 +307,31 @@ resume(session_id) -> session                           # reattach from SQLite s
     unchanged; it marks every cached read stale, and the next prompt alone carries one system note
     naming each path edited since the last one. The result is `read_file_result {id, path, content,
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
+    **plan mode** (P1d, `--approval-channel` only; `propose_plan` is not offered otherwise
+    and is refused if called): `propose_plan {steps: [{id, title}]}` (1–32 steps, unique ids
+    of `[A-Za-z0-9._-]{1,64}`, titles 1–200 characters after removing Cc, Cf,
+    Default_Ignorable_Code_Point, U+2800 and U+2028–U+2029) emits
+    `plan_proposed {plan_id, plan_hash, steps}` and blocks once, under the approval wait and
+    timeout, for `plan_decision {plan_id, plan_hash, decisions: {step_id: approve|skip}}`
+    (every proposed step named, at least one approved) or `{plan_id, plan_hash, decision:
+    cancel}`. `plan_id` is `plan-<n>-<8 hex>` (a per-process nonce) and the answer must echo
+    `plan_hash` (sha256 of the canonical `{plan_id, steps}`). `Plans` is the single writer:
+    each transition records the state, emits its event and wakes the waiting gate under one
+    lock, so `plan_resolved` precedes the tool result and the model is always told the
+    recorded resolution. Acks: a wrong hash `action_mismatch`, a bad shape `malformed` (both
+    leave it pending), a stale, second, old-revision or unknown decision `unknown_request`,
+    and a step or plan decision on an approved plan `unsupported_in_this_phase` until P1d-2.
+    A process that reaches teardown emits exactly one `plan_resolved {plan_id, outcome,
+    approved?, skipped?}` per proposal, `outcome` one of `approved`, `declined`, `timeout`,
+    `interrupted`, `no_human`; an approved plan ends with a plan-level `plan_progress
+    {plan_id, status}` (`superseded` by a new proposal, `no_human` at close), which covers
+    every step not yet terminal (step statuses do not change). Plan mode is advisory: skip,
+    cancel and decline never block a tool, and a client must not present plan approval as
+    a permission boundary. **T5 obligation:** render a plan-level `plan_progress` as the end
+    of every open step; if `process_end` is missing and the session is dead, treat every open
+    plan as `no_human`. A plan event that cannot be written (a caught emit panic or a
+    poisoned registry) fails the session closed, and `process_end.exit_code` equals the exit
+    status in every framed session; a gate never reports `approved` once the session has failed closed;
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
     and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`

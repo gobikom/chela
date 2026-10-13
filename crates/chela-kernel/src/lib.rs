@@ -21,6 +21,7 @@ pub mod config;
 pub mod conversation;
 pub mod interrupt;
 pub mod permissions;
+pub mod plan;
 pub mod prompt;
 pub mod secrets;
 pub mod skill_engine;

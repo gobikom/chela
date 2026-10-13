@@ -967,7 +967,7 @@ impl StreamEmitter {
             Box::new(move |what: &str| {
                 lost.fail_closed_lost_event();
                 lost_diag(&format!(
-                    "chela: plan registry lock poisoned; lost {what}; session is fail-closed"
+                    "chela: plan registry lost {what}; session is fail-closed"
                 ));
             }),
         )

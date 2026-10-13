@@ -541,7 +541,13 @@ chela-rpc = 1540
 # Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
 # relayed by PSak (verified in the merger session). Within the 48100 Phase 1
 # total, per-crate caps may be rebalanced without asking; over it, stop and ask.
-chela = 7030
+# 7030 -> 7120 (epic chela#651 P1d, N7, a loc_bump; first use, slice C 1.39.19): plan
+# mode in the chela crate — SessionGate's shared wait and propose_plan through the plan
+# registry, the epoch-0 / session-over refusals, propose_plan offered only with
+# --approval-channel, process_end.exit_code equal to the exit status. C measures 7111
+# (7017 after B). Approved: นุด 2026-10-13, N7 option A — issue 651 comment 6147788050
+# (typed in the merger session 21:24 BKK, verified by PSak). No other cap lowered.
+chela = 7120
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -874,7 +880,8 @@ chela-store = 414
 # 9854 -> 9875 (chela#651 P1c 3/N): the N2 option B gate's refusals (not_admitted, git_unavailable) are policy blocks (mutant: drop them).
 # 9875 -> 9883 (chela#651 P1c 3a r1): git_object_mismatch is a policy block too.
 # 9883 -> 9915 (chela#651 P1c 3b): external_edit marks reads stale and the next prompt alone carries one note naming each edited path (mutants: no invalidation, note never drained).
-chela-kernel = 9915
+# 9915 -> 10040 (chela#651 P1d C): step validation strips the Cc/Cf/Default_Ignorable table, checked against regex at every code point (mutant M-P11); only an approval is a successful tool result; test gates answer propose_plan.
+chela-kernel = 10040
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -886,7 +893,8 @@ chela-kernel = 9915
 # 1512 -> 1585 (chela#625): SelfTestPolicy allow/deny matrix + escaping/clipping tests.
 # 1585 -> 1777 (chela#651 P1b, review r1): check_with_approval per wrapper, chain deny-wins, exact session-rule keys.
 # 1777 -> 1808 (chela#651 P1c 2/N): secret_path_reason: name markers, .env, configured credential/source/dir paths.
-chela-policy = 1808
+# 1808 -> 1809 (chela#651 P1d C): propose_plan is in the exact planning allow-list.
+chela-policy = 1809
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -999,7 +1007,8 @@ chela-rpc = 1012
 # 9096 -> 9103 (chela#651 P1c 3a r6 design narrowing): no byte of git's stderr is written anywhere, only a fixed class; an unknown message is classed other (mutants M21, M25).
 # 9103 -> 9162 (chela#651 P1c 3a r8): deleting or negating a committed ignore rule, top or nested, admits nothing, and an unreadable rules file refuses (mutants M26, M27, M28); git output past the 16 MiB cap is cut off inside the deadline (mutant M29).
 # 9162 -> 9349 (chela#651 P1c 3b): a session record admits only what Edit/Write wrote (identity and content hash; ii-a mv, ii-b cat, ii-c touch refused), Edit records only an edit of a servable file, a failed fstat records nothing and leaves a note, a planted, unsealed, foreign-sealed or untrusted read-pin is refused (mutants M30-M36, M40, M41).
-chela-tools = 9349
+# 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
+chela-tools = 9355
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -1046,7 +1055,8 @@ chela-tools = 9349
 # 3741 -> 3780 (chela#651 P1c 2/N): read_file needs the human channel; mid-turn read_file acked now and queued in FIFO order (mutant: serve it at once).
 # 3780 -> 3806 (chela#651 P1c 3b): external_edit is work that needs its path and the human channel; the session key seals kernel state domain-separated from frame MACs.
 # 3806 -> 4669 (chela#651 P1d B): the enumerated interleaving test (326 orderings x 4 gate actions x 11 second-revision variants, assertions a-f), required cases 2-5, the reader lock-order and end-frame test, a lost event and a poisoned registry fail closed in both modes, non-string decision/step_id fields, a proposal refused while one is pending (mutants M-P1-3, M-P10, M-P16, M-P18, M-P20-22, M-P24, M-P25).
-chela-transport = 4669
+# 4669 -> 4690 (chela#651 P1d C): row 3 tests plan_hash presence (null/7 -> action_mismatch); expire of an unknown plan fails closed (#733).
+chela-transport = 4690
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -1121,4 +1131,5 @@ chela-transport = 4669
 # 3312 -> 3342 (chela#651 P1b 2/4, review r1): CompositeObserver forwards on_approval_request.
 # 3342 -> 3498 (chela#651 P1b 3/4): session approval gate (allow, edit, timeout withdraw, interrupt, no attach) tests.
 # 3498 -> 3563 (chela#651 P1b 3/4 review r1): a dead reader or an undeliverable request ends the wait.
-chela = 3563
+# 3563 -> 3723 (chela#651 P1d C): the gate orders decide/expire through a seam (B21, mutant M-P19), refuses before registration without an attached human (B14), never reports approved once failed closed, and process_end reports the exit status (mutant: the wire keeps the logical code); gate fixtures carry the plan registry.
+chela = 3723
