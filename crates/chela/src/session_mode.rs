@@ -676,6 +676,20 @@ fn run_framed_loop(
             return final_exit_code(&emitter, &session_dir, code, Some(EndReason::StartupFailed));
         }
     };
+    // chela#651 P1c (N2 = B): read_file's branch (i) admits against the repo as
+    // the session was CREATED: after the runtime build (so `--cwd` is applied)
+    // and before process_start (so before any agent tool); a resume reads it back.
+    // read_file needs the human channel, so the pin is taken only with it.
+    if human_channel {
+        let pin = session_dir
+            .as_ref()
+            .map(|d| d.join(chela_tools::READ_PIN_FILE));
+        // Both callers created the session (dir) in this process just now; a
+        // future resume path passes false and reads the pin back only.
+        if !chela_tools::install_read_pin(chela_tools::pin_session(pin.as_deref(), true)) {
+            elog!("chela: a read_file pin was already installed; this session keeps it");
+        }
+    }
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).

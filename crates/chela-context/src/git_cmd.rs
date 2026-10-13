@@ -123,7 +123,18 @@ fn owned_by_current_user(_path: &Path) -> bool {
 
 /// A `git` command hardened per the module doc; append the subcommand. Diff: [`hardened_git_diff`].
 pub fn hardened_git(top_level: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = hardened_git_unprobed("git", top_level);
+    if attr_source_supported() {
+        cmd.arg(format!("--attr-source={}", empty_tree_for(top_level)));
+    }
+    cmd
+}
+
+/// [`hardened_git`] of `program` without `--attr-source`, so building it spawns nothing
+/// (chela#651): for callers that pin the binary, bound every git process themselves and
+/// never apply attributes.
+pub fn hardened_git_unprobed(program: impl AsRef<std::ffi::OsStr>, top_level: &Path) -> Command {
+    let mut cmd = Command::new(program);
     cmd.args([
         "-c",
         "core.fsmonitor=false",
@@ -135,9 +146,6 @@ pub fn hardened_git(top_level: &Path) -> Command {
     if owned_by_current_user(top_level) {
         cmd.arg("-c")
             .arg(format!("safe.directory={}", top_level.display()));
-    }
-    if attr_source_supported() {
-        cmd.arg(format!("--attr-source={}", empty_tree_for(top_level)));
     }
     cmd.arg("--no-optional-locks");
     cmd.env_remove("GIT_EXTERNAL_DIFF");

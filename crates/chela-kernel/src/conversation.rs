@@ -1772,7 +1772,15 @@ where
             .tool_executor
             .read_user_file(path, max_bytes, &mut check);
         if let Err(refusal) = &result {
-            if policy_refusal.get() || refusal.policy_id == "read_file.secret_content" {
+            // The #491 content scan and the N2 = B gate are policy refusals too.
+            let gate_or_scan = matches!(
+                refusal.policy_id.as_str(),
+                "read_file.secret_content"
+                    | "read_file.not_admitted"
+                    | "read_file.git_unavailable"
+                    | "read_file.git_object_mismatch"
+            );
+            if policy_refusal.get() || gate_or_scan {
                 self.observer
                     .on_policy_block(&refusal.policy_id, &refusal.reason);
             }
@@ -11624,11 +11632,18 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 check: &mut dyn FnMut(&std::path::Path) -> Result<(), crate::UserReadRefusal>,
             ) -> Result<crate::UserFileRead, crate::UserReadRefusal> {
                 check(std::path::Path::new(path))?;
-                if path.contains("missing") {
-                    return Err(crate::UserReadRefusal {
-                        policy_id: "read_file.io".into(),
-                        reason: "cannot open: No such file".into(),
-                    });
+                for (marker, policy_id) in [
+                    ("missing", "read_file.io"),
+                    ("untracked", "read_file.not_admitted"),
+                    ("nogit", "read_file.git_unavailable"),
+                    ("forged", "read_file.git_object_mismatch"),
+                ] {
+                    if path.contains(marker) {
+                        return Err(crate::UserReadRefusal {
+                            policy_id: policy_id.into(),
+                            reason: marker.into(),
+                        });
+                    }
                 }
                 Ok(crate::UserFileRead {
                     path: path.into(),
@@ -11676,6 +11691,24 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     "read_file.secret_path",
                 ),
                 ("chain deny", forbidding, "/w/README.md", "tier.forbidden"),
+                (
+                    "N2 gate",
+                    engine(),
+                    "/w/untracked.txt",
+                    "read_file.not_admitted",
+                ),
+                (
+                    "git failed",
+                    engine(),
+                    "/w/nogit.txt",
+                    "read_file.git_unavailable",
+                ),
+                (
+                    "forged object",
+                    engine(),
+                    "/w/forged.txt",
+                    "read_file.git_object_mismatch",
+                ),
             ] {
                 let mut runtime = ConversationRuntime::new(
                     Session::new(),
@@ -11694,13 +11727,17 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 };
                 assert!(rule.starts_with(expected), "{label}: {rule}");
             }
-            // Review r1: only policy refusals are policy blocks — not an absent file.
+            // Review r1: only policy refusals are policy blocks — not an absent
+            // file; the N2 = B gate's refusals are (P1c PR3, mutant: drop them).
             assert_eq!(
                 *blocks.borrow(),
                 vec![
                     "read_file.secret_path",
                     "read_file.secret_path",
-                    "tier.forbidden"
+                    "tier.forbidden",
+                    "read_file.not_admitted",
+                    "read_file.git_unavailable",
+                    "read_file.git_object_mismatch"
                 ]
             );
         }

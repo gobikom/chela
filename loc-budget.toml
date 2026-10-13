@@ -208,7 +208,15 @@ chela-kernel = 8830
 # Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
 # relayed by PSak (verified in the merger session). Within the 48100 Phase 1
 # total, per-crate caps may be rebalanced without asking; over it, stop and ask.
-chela-tools = 10740
+# 10740 -> 10960 (chela#651 P1c 3a, PR 704, a loc_bump): the N2 option B read_file gate,
+# chela-tools grows by 713 counted lines, nearly all in user_read_gate.rs. Its size comes from the PSak L2 2026-10-13 pin amendment
+# and the review rounds: a session-creation pin persisted in the session dir, a pinned git
+# binary, every object on the path re-hashed, a cleared git environment, every git outcome
+# classified under one 5 s deadline with no stderr byte written, ignore rules also read from
+# the pinned commit, and a 16 MiB cap on each git output read. Measured 10233 at the base,
+# 10946 at this head, so 14 lines of headroom. The 48100 total is unchanged. No code moved
+# between crates. 3b (session record plus content hash) is a separate loc_bump in its own PR.
+chela-tools = 10960
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -291,7 +299,10 @@ chela-providers = 7300
 # Approved: นุด 2026-09-28 (same approval as chela-tools 8300→9800).
 # 4250 -> 4280 (chela#568): phase_step/phase_total fields in TaskState +
 # JSON serialization. Measured 4269.
-chela-context = 4300
+# 4300 -> 4310 (chela#651 P1c 3a, PR 704, a loc_bump): hardened_git_unprobed, the probe-free
+# hardened builder of a pinned binary, so every gate git process is time-bounded. Measured
+# 4294 at the base, 4303 at this head. The 48100 total is unchanged.
+chela-context = 4310
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -843,7 +854,9 @@ chela-store = 414
 # 9624 -> 9726 (chela#651 P1c 1/N): user_shell waives only the tier approval (mutants: waive-all, no-waive); results enter the prompt only when shared.
 # 9726 -> 9762 (chela#651 P1c-1b, Warden r29): shared output is fenced; a forged close tag, the nonce and control characters cannot break out (mutants: no fence, no neutralise).
 # 9762 -> 9854 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason); review r1: only policy refusals are policy blocks.
-chela-kernel = 9854
+# 9854 -> 9875 (chela#651 P1c 3/N): the N2 option B gate's refusals (not_admitted, git_unavailable) are policy blocks (mutant: drop them).
+# 9875 -> 9883 (chela#651 P1c 3a r1): git_object_mismatch is a policy block too.
+chela-kernel = 9883
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -958,7 +971,14 @@ chela-rpc = 1012
 # 8291 -> 8320 (chela#651 P1c 2/N review r1): a user read without a redactor is refused; empty redactor reads; configured secret value refuses.
 # 8320 -> 8332 (chela#651 P1c 2/N review r2): a failed secret-config load refuses user reads (stand-in redactor not trusted).
 # 8332 -> 8336 (chela#651 P1c 2/N review r4): the two cwd-relative tests take test_env_lock (other tests change the cwd under it).
-chela-tools = 8336
+# 8336 -> 8571 (chela#651 P1c 3/N): N2 option B gate: tracked-unmodified-unignored only (i-a, i-b, i-c, index dir entry), session record exact (dev, ino, ctime, size), test (h) every git failure is git_unavailable incl. a 5 s hang; reader runs the gate (8 mutants).
+# 8571 -> 8781 (chela#651 P1c 3a r1, PSak pin amendment): agent git add/commit/init after the pin admit nothing, a forged object at a pinned oid is refused, a resumed session reads its creation pin, a planted git is never pinned, gate git spawns nothing when built, git stderr in the detail, broken .git is unavailable (14 mutants).
+# 8781 -> 8979 (chela#651 P1c 3a r2): a resume without its pin refuses, unborn vs broken HEAD, no lazy fetch through agent config, the gate git gets none of the kernel env, a user-writable git is never pinned, tree parser and pin text round-trip (20 mutants).
+# 8979 -> 9053 (chela#651 P1c 3a, PSak L2 r4 decision): a value git echoes from agent-written config (a configured secret or not) reaches no refusal reason, read-pin or unredacted kernel.log line, at the pin probe and at a read (mutants: echo stderr into the detail; log unredacted).
+# 9053 -> 9096 (chela#651 P1c 3a r5): a configured secret straddling the 200-byte cut never reaches kernel.log (redact before cutting), and a pinned path holding a configured secret is never persisted; no scan, no pin (mutants M23, M24).
+# 9096 -> 9103 (chela#651 P1c 3a r6 design narrowing): no byte of git's stderr is written anywhere, only a fixed class; an unknown message is classed other (mutants M21, M25).
+# 9103 -> 9162 (chela#651 P1c 3a r8): deleting or negating a committed ignore rule, top or nested, admits nothing, and an unreadable rules file refuses (mutants M26, M27, M28); git output past the 16 MiB cap is cut off inside the deadline (mutant M29).
+chela-tools = 9162
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

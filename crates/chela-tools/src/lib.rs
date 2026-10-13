@@ -64,6 +64,8 @@ mod await_reply;
 mod read_files;
 mod schema_project;
 mod user_read;
+mod user_read_gate;
+pub use user_read_gate::{install_read_pin, pin_session, ReadPin, READ_PIN_FILE};
 pub mod web_search;
 
 /// Name of the tool the model calls to end the turn.
@@ -2219,7 +2221,21 @@ impl ToolExecutor for ChelaToolExecutor {
             });
         };
         let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
-        user_read::read_user_file(&root, path, max_bytes, check, &has_secret, &mut |_, _| {})
+        // P1c PR3b records Edit/Write identities; until then only branch (i) admits.
+        let unpinned = ReadPin::Unavailable("no read pin was taken at session creation".into());
+        let gate = user_read_gate::Gate {
+            pin: user_read_gate::installed_read_pin().unwrap_or(&unpinned),
+            written: &|_| None,
+        };
+        user_read::read_user_file(
+            &root,
+            path,
+            max_bytes,
+            check,
+            &has_secret,
+            &gate,
+            &mut |_, _| {},
+        )
     }
 }
 
@@ -3856,7 +3872,7 @@ mod tests {
     }
 
     /// chela#651 P1c review r1: no redactor installed → the user read is refused
-    /// (nothing unscanned is returned); an empty redactor reads; a configured
+    /// (nothing unscanned is returned); an empty redactor scans and reaches the gate; a configured
     /// secret value in the content refuses it.
     #[test]
     fn a_user_read_without_a_secret_scan_is_refused() {
@@ -3873,10 +3889,12 @@ mod tests {
             rule(&mut ChelaToolExecutor::new()),
             "read_file.secret_scan_unavailable"
         );
+        // An empty redactor scans and passes; the N2 gate then refuses, because
+        // no test installs a session pin (chela#651 P1c 3a).
         let empty = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
         assert_eq!(
             rule(&mut ChelaToolExecutor::new().with_redactor(empty)),
-            "ok:true"
+            "read_file.git_unavailable"
         );
         let secrets: std::collections::HashMap<String, String> =
             [("K".to_string(), "chela-tools".to_string())].into();

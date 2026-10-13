@@ -1,0 +1,1533 @@
+//! chela#651 P1c (N2 = B): the identity-bound gate on the user's `read_file`.
+//! The opened file is served only if (ii) its object is the one Edit/Write
+//! recorded this session, `(dev, ino, ctime_ns, size)` all equal, or (i) it
+//! is committed, unchanged, in the repo state PINNED when the session was
+//! created: the git binary, gitdir, work tree and `HEAD` commit, taken before
+//! any agent tool could run (PSak L2 2026-10-13, N2 branch (i) pin amendment,
+//! #651). The index, refs and object store are agent-writable, so nothing is
+//! taken from them at read time on trust: the commit, every tree on the path
+//! and the bytes read are hashed and must equal the oids that name them.
+//!
+//! Admission needs POSITIVE evidence. Every git outcome is classified: exit
+//! 128, any other unexpected code, a spawn error, a signal, non-UTF-8 or
+//! unparseable output and a 5 s timeout all refuse as `git_unavailable`.
+//! "Not a git repo" is only `rev-parse`'s own answer, never a failure.
+
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant};
+
+use chela_kernel::UserReadRefusal;
+
+/// `(st_dev, st_ino, st_ctime ns, st_size)` of an opened object.
+pub(crate) type Identity = (u64, u64, i128, i64);
+
+/// The ceiling on ALL the git calls one read (or the pin) makes together.
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The ceiling on what the kernel reads from one git call's stdout or stderr:
+/// a forged packed object can inflate to gigabytes (r8 security).
+const GIT_OUTPUT_CAP: u64 = 16 * 1024 * 1024;
+const OVER_CAP: &str = "output over the 16 MiB cap (object too large)";
+
+/// The session-dir file the pin is persisted in (read back on resume).
+pub const READ_PIN_FILE: &str = "read-pin";
+const PIN_HEADER: &str = "chela-read-pin 1";
+
+/// The repo state branch (i) admits against, for the session's whole life.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadPin {
+    /// The absolute git binary, gitdir and work tree, and the `HEAD` commit.
+    Repo {
+        git: PathBuf,
+        gitdir: PathBuf,
+        top: PathBuf,
+        head: String,
+    },
+    /// Not inside a work tree at creation: only branch (ii) admits.
+    NotARepo,
+    /// A repo without a commit at creation: only branch (ii) admits.
+    UnbornHead,
+    /// No pin could be taken: every branch-(i) read refuses with this detail.
+    Unavailable(String),
+}
+
+impl ReadPin {
+    fn to_text(&self) -> Option<String> {
+        let state = match self {
+            Self::Repo {
+                git,
+                gitdir,
+                top,
+                head,
+            } => {
+                let [git, gitdir, top] = [git, gitdir, top].map(|p| p.to_str());
+                return Some(format!(
+                    "{PIN_HEADER}\ngit={}\ngitdir={}\ntop={}\nhead={head}\n",
+                    git?, gitdir?, top?
+                ))
+                .filter(|t| t.lines().count() == 5);
+            }
+            Self::NotARepo => "not_a_repo_at_start".to_string(),
+            Self::UnbornHead => "unborn_head_at_start".to_string(),
+            Self::Unavailable(detail) => format!("git_unavailable: {}", detail.replace('\n', " ")),
+        };
+        Some(format!("{PIN_HEADER}\nstate={state}\n"))
+    }
+
+    fn from_text(text: &str) -> Self {
+        let mut lines = text.lines();
+        let fields: Vec<(&str, &str)> = match lines.next() {
+            Some(PIN_HEADER) => lines.filter_map(|l| l.split_once('=')).collect(),
+            _ => Vec::new(),
+        };
+        let field = |key: &str| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        let path = |key: &str| field(key).map(PathBuf::from).filter(|p| p.is_absolute());
+        match (
+            field("state"),
+            path("git"),
+            path("gitdir"),
+            path("top"),
+            field("head"),
+        ) {
+            (Some("not_a_repo_at_start"), ..) => Self::NotARepo,
+            (Some("unborn_head_at_start"), ..) => Self::UnbornHead,
+            (Some(state), ..) if state.starts_with("git_unavailable: ") => {
+                Self::Unavailable(state["git_unavailable: ".len()..].to_string())
+            }
+            (None, Some(git), Some(gitdir), Some(top), Some(head)) if is_oid(head) => Self::Repo {
+                git,
+                gitdir,
+                top,
+                head: head.to_string(),
+            },
+            _ => Self::Unavailable("the session's read pin is unreadable".to_string()),
+        }
+    }
+}
+
+static PIN: OnceLock<ReadPin> = OnceLock::new();
+
+/// Install the session's pin; one session per process, so only the first counts.
+pub fn install_read_pin(pin: ReadPin) -> bool {
+    PIN.set(pin).is_ok()
+}
+
+pub(crate) fn installed_read_pin() -> Option<&'static ReadPin> {
+    PIN.get()
+}
+
+/// The session's pin. `created_now`: this process just created the session
+/// (dir), so the pin is taken now from the cwd and persisted in `file` (0600,
+/// create_new). Otherwise (a resume) it is only read back: a missing pin
+/// refuses every branch-(i) read, never re-pins from the agent-touched repo.
+/// Call it before any agent tool runs.
+pub fn pin_session(file: Option<&Path>, created_now: bool) -> ReadPin {
+    // The #491 redactor, loaded as main loads it: the pin's paths come from git
+    // (an agent can plant a `.git` pointer or `core.worktree` whose path holds a
+    // secret value) and are persisted, so they are scanned first.
+    let scan = chela_kernel::secrets::load_secrets(None)
+        .ok()
+        .map(|s| s.redactor);
+    let pin = match std::env::current_dir() {
+        Ok(root) => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            pin_session_at(file, created_now, &root, &path, scan.as_ref())
+        }
+        Err(e) => ReadPin::Unavailable(format!("cannot resolve the session root: {e}")),
+    };
+    if let ReadPin::Unavailable(detail) = &pin {
+        // Only the fixed detail is logged (never git's stderr).
+        log(&format!("[read_file] pin: git_unavailable: {detail}"));
+    }
+    pin
+}
+
+fn pin_session_at(
+    file: Option<&Path>,
+    created_now: bool,
+    root: &Path,
+    path_var: &OsStr,
+    scan: Option<&chela_context::redactor::SecretRedactor>,
+) -> ReadPin {
+    if let Some(file) = file {
+        match std::fs::read_to_string(file) {
+            Ok(text) => return ReadPin::from_text(&text),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound || !created_now => {
+                return ReadPin::Unavailable(format!("cannot read the session's read pin: {e}"))
+            }
+            Err(_) => {}
+        }
+    }
+    let pin = match resolve_git(path_var, root) {
+        Some(git) => pin_now(&git, root),
+        None => ReadPin::Unavailable("no git binary on PATH outside the session root".to_string()),
+    };
+    // Paths that hold a configured secret value are never persisted (or used);
+    // with no scan at all (the secret config failed to load) nothing is pinned.
+    let pin = match (&pin, scan) {
+        (ReadPin::Repo { .. }, None) => {
+            ReadPin::Unavailable("no secret scan for the pinned paths".to_string())
+        }
+        (ReadPin::Repo { .. }, Some(r))
+            if !r.is_empty() && pin.to_text().is_some_and(|t| r.contains_secret(&t)) =>
+        {
+            ReadPin::Unavailable("a pinned path holds a configured secret value".to_string())
+        }
+        _ => pin,
+    };
+    let Some(file) = file else { return pin };
+    // A pin that cannot be written as text is persisted as unavailable, so a
+    // resume never finds the file missing and re-pins.
+    let pin = match pin.to_text() {
+        Some(_) => pin,
+        None => ReadPin::Unavailable("a pinned path is not UTF-8 or has a newline".to_string()),
+    };
+    let persisted = pin
+        .to_text()
+        .ok_or_else(|| "unwritable pin".to_string())
+        .and_then(|text| {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(file)
+                .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+                .map_err(|e| e.to_string())
+        });
+    match persisted {
+        Ok(()) => pin,
+        Err(e) => ReadPin::Unavailable(format!("cannot persist the read pin: {e}")),
+    }
+}
+
+/// The first `git` on `path_var` that is an executable regular file, resolved
+/// absolute; relative entries, anything under the session root, and a binary
+/// this uid could rewrite (itself or any ancestor dir writable) are skipped.
+fn resolve_git(path_var: &OsStr, root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = root.canonicalize().ok()?;
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| dir.join("git").canonicalize().ok())
+        .find(|git| {
+            !git.starts_with(&root)
+                && std::fs::metadata(git)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                && !git.ancestors().any(writable)
+        })
+}
+
+fn writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: a valid NUL-terminated path; access(2) only reads it.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// What a git call returned; `Err` is the `git_unavailable` detail.
+struct Run {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+impl Run {
+    /// The fixed `<what> exit <code> (<class>)` detail. No byte of git's
+    /// stderr is ever written anywhere (reason, `policy_block`, `read-pin`,
+    /// kernel.log): an agent can make git echo any config value there, a
+    /// secret included, and redaction kept losing to git's own framing
+    /// (cuts, multi-line values, a 4096-byte buffer; #704 r4–r6). The class
+    /// is chosen from a fixed list by matching known git message text.
+    fn failed(&self, what: &str) -> String {
+        format!("{what} exit {} ({})", self.code, class(&self.stderr))
+    }
+
+    fn text(&self, what: &str) -> Result<&str, String> {
+        std::str::from_utf8(&self.stdout).map_err(|_| format!("{what}: non-UTF-8 output"))
+    }
+}
+
+/// The gate's git: the pinned binary, hardened, with the pinned gitdir and work
+/// tree, no replace refs and no transport. Building it spawns nothing, so every git process
+/// the gate starts is one `run` bounds (none applies attributes).
+pub(crate) fn pinned_git(git: &Path, gitdir: &Path, top: &Path) -> Command {
+    let mut cmd = chela_context::hardened_git_unprobed(git, top);
+    // No transport at all: an agent-written promisor config would otherwise
+    // lazy-fetch a missing object through a configured `uploadpack` command
+    // (repo config can re-allow a protocol, so `run` also sets the env guard).
+    cmd.args(["-c", "protocol.allow=never"]);
+    cmd.arg("--no-replace-objects")
+        .arg(format!("--git-dir={}", gitdir.display()))
+        .arg(format!("--work-tree={}", top.display()))
+        .current_dir(top);
+    cmd
+}
+
+fn not_admitted(requested: &str, why: &str) -> UserReadRefusal {
+    UserReadRefusal {
+        policy_id: "read_file.not_admitted".to_string(),
+        reason: format!("`{requested}`: not committed-unchanged or session-written ({why})"),
+    }
+}
+
+/// One kernel.log line (stderr when detached); a closed stderr must not panic.
+fn log(line: &str) {
+    let _logged = writeln!(std::io::stderr(), "{line}");
+    #[cfg(test)]
+    tests::LOGGED.with(|l| l.borrow_mut().push(line.to_string()));
+}
+
+/// What git's stderr says, as one of a fixed set of words; never its text.
+fn class(stderr: &str) -> &'static str {
+    const CLASSES: [(&str, &str); 7] = [
+        ("dubious ownership", "dubious ownership"),
+        ("config value", "bad config"),
+        ("bad config", "bad config"),
+        ("hash mismatch", "corrupt object"),
+        ("corrupt", "corrupt object"),
+        ("Permission denied", "permission denied"),
+        ("not a git repository", "not a repository"),
+    ];
+    CLASSES
+        .iter()
+        .find(|(needle, _)| stderr.contains(needle))
+        .map_or(
+            if stderr.is_empty() {
+                "no message"
+            } else {
+                "other"
+            },
+            |(_, class)| class,
+        )
+}
+
+/// A `git_unavailable` refusal; `detail` is fixed text, logged as given.
+fn unavailable(detail: &str) -> UserReadRefusal {
+    let reason = format!("git_unavailable: {detail}");
+    log(&format!("[read_file] {reason}"));
+    UserReadRefusal {
+        policy_id: "read_file.git_unavailable".to_string(),
+        reason,
+    }
+}
+
+/// Kill the process group `process_group(0)` made the child lead.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) on a negative pid signals that process group only.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _reaped = child.wait();
+}
+
+/// Run `cmd` with `input` on stdin, bounded by `deadline` end to end (exit AND
+/// both pipes closed, so a grandchild holding a pipe cannot hang the read).
+fn run(mut cmd: Command, input: &[u8], deadline: Instant) -> Result<Run, String> {
+    use std::os::unix::process::CommandExt as _;
+    // The kernel's environment (provider keys included) never reaches git, and
+    // nothing from it, the system or the user's global config (agent-writable)
+    // can redirect git or let it run a transport.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let timeout = format!("timeout after {}s", GIT_TIMEOUT.as_secs());
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "the {}s budget was spent before this call",
+            GIT_TIMEOUT.as_secs()
+        ));
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let over = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<(u8, std::io::Result<Vec<u8>>)>();
+    let mut stdin = child.stdin.take();
+    let feed = input.to_vec();
+    let fed = tx.clone();
+    std::thread::spawn(move || {
+        let result = stdin.take().map_or(Ok(()), |mut s| s.write_all(&feed));
+        // A git that stops reading has failed; its exit status says how.
+        let result = result.or_else(|e| {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+        let _sent = fed.send((0, result.map(|()| Vec::new())));
+    });
+    for (tag, pipe) in [
+        (
+            1,
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ),
+        (
+            2,
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ),
+    ] {
+        let (tx, over) = (tx.clone(), over.clone());
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let result = pipe.map_or(Ok(0), |p| p.take(GIT_OUTPUT_CAP + 1).read_to_end(&mut buf));
+            if buf.len() as u64 > GIT_OUTPUT_CAP {
+                over.store(true, Ordering::SeqCst);
+            }
+            let _sent = tx.send((tag, result.map(|_| buf)));
+        });
+    }
+    drop(tx);
+    let status = loop {
+        if over.load(Ordering::SeqCst) {
+            kill_group(&mut child);
+            return Err(OVER_CAP.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                kill_group(&mut child);
+                return Err(timeout);
+            }
+            Err(e) => {
+                kill_group(&mut child);
+                return Err(format!("wait: {e}"));
+            }
+        }
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        // The child has exited: its pipes close at once unless a grandchild
+        // holds them, so a short floor keeps a finished call from reading as
+        // a timeout at the deadline's edge.
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(200));
+        match rx.recv_timeout(remaining) {
+            Ok((1, Ok(bytes))) => stdout = bytes,
+            Ok((2, Ok(bytes))) => stderr = bytes,
+            Ok((_, Ok(_))) => {}
+            Ok((tag, Err(e))) => {
+                kill_group(&mut child);
+                return Err(format!("{}: {e}", if tag == 0 { "write" } else { "read" }));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_group(&mut child);
+                return Err(timeout);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                kill_group(&mut child);
+                return Err("a pipe reader thread was lost".to_string());
+            }
+        }
+    }
+    if over.load(Ordering::SeqCst) {
+        kill_group(&mut child);
+        return Err(OVER_CAP.to_string());
+    }
+    let Some(code) = status.code() else {
+        use std::os::unix::process::ExitStatusExt as _;
+        return Err(format!("signal {}", status.signal().unwrap_or(0)));
+    };
+    Ok(Run {
+        code,
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Take the pin from `root` with the resolved `git`, every call bounded.
+fn pin_now(git: &Path, root: &Path) -> ReadPin {
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let mut cmd = chela_context::hardened_git_unprobed(git, root);
+    cmd.current_dir(root).args([
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--absolute-git-dir",
+    ]);
+    let probe = match run(cmd, b"", deadline) {
+        Ok(probe) => probe,
+        Err(e) => return ReadPin::Unavailable(e),
+    };
+    let lines: Vec<&str> = probe.text("rev-parse").unwrap_or("").lines().collect();
+    let (top, gitdir) = match (probe.code, lines.as_slice()) {
+        (0, ["true", top, gitdir]) => (PathBuf::from(top), PathBuf::from(gitdir)),
+        // Only git's own answer (LC_ALL=C); `not a git repository: <gitdir>`
+        // is a broken repo, not "outside a repo".
+        (128, _)
+            if probe
+                .stderr
+                .starts_with("fatal: not a git repository (or any") =>
+        {
+            return ReadPin::NotARepo
+        }
+        _ => return ReadPin::Unavailable(probe.failed("rev-parse")),
+    };
+    let mut cmd = pinned_git(git, &gitdir, &top);
+    cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    match run(cmd, b"", deadline) {
+        Ok(head) if head.code == 0 => match head.text("rev-parse HEAD").map(str::trim_end) {
+            Ok(oid) if is_oid(oid) => ReadPin::Repo {
+                git: git.to_path_buf(),
+                gitdir,
+                top,
+                head: oid.to_string(),
+            },
+            _ => ReadPin::Unavailable("rev-parse HEAD: unparseable oid".to_string()),
+        },
+        // `--quiet` exits 1 for an unborn branch AND for a broken HEAD: only a
+        // symbolic HEAD whose branch does not exist yet is unborn.
+        Ok(head) if head.code == 1 => unborn_or_broken(git, &gitdir, &top, deadline),
+        Ok(head) => ReadPin::Unavailable(head.failed("rev-parse HEAD")),
+        Err(e) => ReadPin::Unavailable(e),
+    }
+}
+
+fn unborn_or_broken(git: &Path, gitdir: &Path, top: &Path, deadline: Instant) -> ReadPin {
+    let ask = |args: &[&str]| {
+        let mut cmd = pinned_git(git, gitdir, top);
+        cmd.args(args);
+        run(cmd, b"", deadline)
+    };
+    let branch = match ask(&["symbolic-ref", "-q", "HEAD"]) {
+        Ok(r) if r.code == 0 => r.text("symbolic-ref").map(|t| t.trim_end().to_string()),
+        Ok(r) => Err(r.failed("symbolic-ref HEAD")),
+        Err(e) => Err(e),
+    };
+    let exists = branch
+        .clone()
+        .and_then(|b| ask(&["show-ref", "--verify", "-q", &b]));
+    match (branch, exists) {
+        (Ok(_), Ok(r)) if r.code == 1 => ReadPin::UnbornHead,
+        // The branch name is agent-chosen text: never put it in the detail.
+        (Ok(_), Ok(_)) => ReadPin::Unavailable("HEAD does not name a readable commit".to_string()),
+        (Err(e), _) | (_, Err(e)) => ReadPin::Unavailable(e),
+    }
+}
+
+/// The identity of `path` as `fstat` of an fd on it would report it.
+#[cfg(test)]
+pub(crate) fn path_identity(path: &Path) -> std::io::Result<Identity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(path)?;
+    let ctime = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+    Ok((
+        m.dev(),
+        m.ino(),
+        ctime,
+        i64::try_from(m.size()).unwrap_or(i64::MAX),
+    ))
+}
+
+fn is_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The `(mode, hex oid)` of `name` in a raw tree body (`raw` bytes per oid).
+fn tree_entry(body: &[u8], name: &str, raw: usize) -> Result<Option<(String, String)>, String> {
+    let mut rest = body;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|&b| b == b' ');
+        let nul = rest.iter().position(|&b| b == 0);
+        let (Some(space), Some(nul)) = (space, nul) else {
+            return Err("unparseable tree".to_string());
+        };
+        let Some(oid) = rest.get(nul + 1..nul + 1 + raw).filter(|_| space < nul) else {
+            return Err("unparseable tree".to_string());
+        };
+        if &rest[space + 1..nul] == name.as_bytes() {
+            let mode = String::from_utf8_lossy(&rest[..space]).into_owned();
+            return Ok(Some((
+                mode,
+                oid.iter().map(|b| format!("{b:02x}")).collect(),
+            )));
+        }
+        rest = &rest[nul + 1 + raw..];
+    }
+    Ok(None)
+}
+
+/// How the gate reaches the session pin and the session's Edit/Write records.
+pub(crate) struct Gate<'a> {
+    /// The repo state branch (i) admits against.
+    pub pin: &'a ReadPin,
+    /// The identity Edit/Write recorded for a resolved path this session.
+    pub written: &'a dyn Fn(&Path) -> Option<Identity>,
+}
+
+/// Admit the opened file or say why not. `resolved` is the fd's resolved
+/// path; `bytes` were read from that fd; `written` is the identity Edit/Write
+/// recorded for that path this session, if any.
+pub(crate) fn admit(
+    pin: &ReadPin,
+    requested: &str,
+    resolved: &Path,
+    opened: Identity,
+    bytes: &[u8],
+    written: Option<Identity>,
+) -> Result<(), UserReadRefusal> {
+    if written == Some(opened) {
+        return Ok(());
+    }
+    let (git, gitdir, top, head) = match pin {
+        ReadPin::Repo {
+            git,
+            gitdir,
+            top,
+            head,
+        } => (git, gitdir, top, head),
+        ReadPin::NotARepo => return Err(not_admitted(requested, "not_a_repo_at_start")),
+        ReadPin::UnbornHead => return Err(not_admitted(requested, "unborn_head_at_start")),
+        ReadPin::Unavailable(detail) => return Err(unavailable(detail)),
+    };
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let call = |args: &[&str], input: &[u8]| {
+        let mut cmd = pinned_git(git, gitdir, top);
+        cmd.args(args);
+        run(cmd, input, deadline).map_err(|e| unavailable(&e))
+    };
+    let fail = |out: &Run, what: &str| unavailable(&out.failed(what));
+    let hash = |kind: &str, body: &[u8]| -> Result<String, UserReadRefusal> {
+        let out = call(
+            &["hash-object", "-t", kind, "--no-filters", "--stdin"],
+            body,
+        )?;
+        match out.text("hash-object").map(str::trim_end) {
+            Ok(oid) if out.code == 0 && is_oid(oid) => Ok(oid.to_string()),
+            _ => Err(fail(&out, "hash-object")),
+        }
+    };
+    // git does not verify an object it reads, and the agent can write the
+    // object store: each object is accepted only if it hashes to its oid.
+    let object = |kind: &str, oid: &str| -> Result<Vec<u8>, UserReadRefusal> {
+        let out = call(&["cat-file", kind, oid], b"")?;
+        if out.code != 0 {
+            return Err(fail(&out, "cat-file"));
+        }
+        if hash(kind, &out.stdout)? != oid {
+            // Tamper evidence: logged as well as refused (oids are hex).
+            log(&format!("[read_file] git_object_mismatch: {kind} {oid}"));
+            return Err(UserReadRefusal {
+                policy_id: "read_file.git_object_mismatch".to_string(),
+                reason: format!("`{requested}`: the {kind} object {oid} does not hash to its id"),
+            });
+        }
+        Ok(out.stdout)
+    };
+    let Some(rel) = resolved.strip_prefix(top).ok().and_then(Path::to_str) else {
+        return Err(not_admitted(
+            requested,
+            "not a UTF-8 path in the pinned work tree",
+        ));
+    };
+    let commit = object("commit", head)?;
+    let mut oid = commit
+        .strip_prefix(b"tree ")
+        .and_then(|rest| rest.get(..head.len()))
+        .and_then(|hex| std::str::from_utf8(hex).ok())
+        .filter(|hex| is_oid(hex))
+        .ok_or_else(|| unavailable("cat-file commit: unparseable"))?
+        .to_string();
+    let parts: Vec<&str> = rel.split('/').collect();
+    // The pinned commit's own `.gitignore` blobs on the path, verified like
+    // every other object: the work tree's rules are the agent's to delete.
+    let mut rules = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let tree = object("tree", &oid)?;
+        let entry =
+            |name: &str| tree_entry(&tree, name, head.len() / 2).map_err(|e| unavailable(&e));
+        if let Some((mode, blob)) = entry(".gitignore")? {
+            if !matches!(mode.as_str(), "100644" | "100755") {
+                return Err(unavailable("a committed .gitignore is not a regular file"));
+            }
+            rules.push((parts[..i].join("/"), object("blob", &blob)?));
+        }
+        let Some((mode, next)) = entry(part)? else {
+            return Err(not_admitted(requested, "not committed at session start"));
+        };
+        let expected = if i + 1 == parts.len() {
+            matches!(mode.as_str(), "100644" | "100755")
+        } else {
+            mode == "40000"
+        };
+        if !expected {
+            return Err(not_admitted(requested, "not a committed regular file"));
+        }
+        oid = next;
+    }
+    if hash("blob", bytes)? != oid {
+        return Err(not_admitted(
+            requested,
+            "its content differs from the commit at session start",
+        ));
+    }
+    // Refused if EITHER the work tree's rules or the pinned commit's rules
+    // ignore it. Inverted polarity: 0 = ignored, 1 = not ignored only with no
+    // warning (an unreadable rules file also exits 1), else an error.
+    let scratch = Scratch::with_rules(&rules, rel)
+        .map_err(|e| unavailable(&format!("ignore scratch: {}", e.kind())))?;
+    for work in [top.as_path(), scratch.0.as_path()] {
+        let mut cmd = pinned_git(git, gitdir, work);
+        cmd.args(["check-ignore", "--no-index", "-q", "--", rel]);
+        let out = run(cmd, b"", deadline).map_err(|e| unavailable(&e))?;
+        match (out.code, out.stderr.is_empty()) {
+            (1, true) => {}
+            (0, _) => return Err(not_admitted(requested, "ignored")),
+            _ => return Err(fail(&out, "check-ignore")),
+        }
+    }
+    Ok(())
+}
+
+/// A private work tree holding only the pinned `.gitignore` blobs on a path
+/// and an empty stand-in for the file, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn with_rules(rules: &[(String, Vec<u8>)], rel: &str) -> std::io::Result<Scratch> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("chela-ignore-{}-{n}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let scratch = Scratch(root);
+        for (dir, body) in rules {
+            std::fs::create_dir_all(scratch.0.join(dir))?;
+            std::fs::write(scratch.0.join(dir).join(".gitignore"), body)?;
+        }
+        let file = scratch.0.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap_or(&scratch.0))?;
+        if !file.exists() {
+            std::fs::write(&file, b"")?;
+        }
+        Ok(scratch)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _gone = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    thread_local! {
+        /// The kernel.log lines this test thread wrote (see `super::log`).
+        pub(super) static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn logged() -> Vec<String> {
+        LOGGED.with(|l| l.borrow().clone())
+    }
+    fn secrets(values: &[&str]) -> chela_context::redactor::SecretRedactor {
+        let map = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("K{i}"), (*v).to_string()))
+            .collect();
+        chela_context::redactor::SecretRedactor::new(&map)
+    }
+    fn no_secrets() -> chela_context::redactor::SecretRedactor {
+        secrets(&[])
+    }
+
+    use super::{admit, path_identity, pin_now, pin_session_at, resolve_git, Identity, ReadPin};
+    use chela_kernel::UserReadRefusal;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A private scratch dir, removed on drop; a committed repo when `git` is set.
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn dir(label: &str, git: bool) -> Dir {
+        let d = std::env::temp_dir().join(format!(
+            "chela-651-gate-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        let d = Dir(d.canonicalize().expect("canonical"));
+        if git {
+            sh(
+                &d.0,
+                "git init -q . && mkdir sub && printf 'readme\\n' > README.md \
+                 && printf 'b\\n' > b.txt && printf 'in\\n' > sub/in.txt && printf 'log\\n' > build.log \
+                 && ln -s README.md link && git add README.md b.txt sub/in.txt build.log link \
+                 && git commit -qm init \
+                 && printf '*.log\\n' > .gitignore && printf 'new\\n' > untracked.txt \
+                 && printf 'KEY=hunter2\\n' > .env",
+            );
+        }
+        d
+    }
+    fn sh(cwd: &Path, script: &str) {
+        let script =
+            format!("git() {{ command git -c user.name=t -c user.email=t@t \"$@\"; }}; {script}");
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(cwd)
+            .output()
+            .expect("sh");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{script}: {err}");
+    }
+    fn real_git() -> PathBuf {
+        let path = std::env::var_os("PATH").expect("PATH");
+        resolve_git(&path, &std::env::temp_dir()).expect("git on PATH")
+    }
+    fn pin(root: &Path) -> ReadPin {
+        pin_now(&real_git(), root)
+    }
+
+    /// The gate's verdict on `rel` under `root`, as `read_user_file` calls it.
+    fn verdict(pin: &ReadPin, root: &Path, rel: &str, written: Option<Identity>) -> String {
+        let path = root.join(rel);
+        let bytes = std::fs::read(&path).expect("read");
+        let opened = path_identity(&path).expect("stat");
+        match admit(pin, rel, &path, opened, &bytes, written) {
+            Ok(()) => "ok".to_string(),
+            Err(UserReadRefusal { policy_id, .. }) => policy_id,
+        }
+    }
+
+    const NO: &str = "read_file.not_admitted";
+    const UNAVAILABLE: &str = "read_file.git_unavailable";
+
+    /// Invariant (N2 = B, branch i, pinned): only a file committed in the
+    /// session-start commit, byte-identical, not ignored, is admitted without a
+    /// session record. Mutants: drop the blob compare (i-a, i-b go green),
+    /// read check-ignore exit 0 as "not ignored" (i-c goes green), accept any
+    /// entry mode on the last component ("symlink entry" goes green).
+    #[test]
+    fn only_a_file_committed_unchanged_at_session_start_is_admitted() {
+        let d = dir("committed", true);
+        let r = &d.0;
+        let p = pin(r);
+        assert!(matches!(p, ReadPin::Repo { .. }), "{p:?}");
+        assert_eq!(verdict(&p, r, "README.md", None), "ok");
+        assert_eq!(verdict(&p, r, "sub/in.txt", None), "ok", "nested");
+        assert_eq!(verdict(&p, r, "untracked.txt", None), NO, "untracked");
+        // (i-a) a committed pathname swapped via mv for an untracked file.
+        sh(r, "cp untracked.txt x && mv x README.md");
+        assert_eq!(verdict(&p, r, "README.md", None), NO, "i-a");
+        // (i-b) a committed file modified by a shell command ...
+        sh(r, "printf 'more\\n' >> b.txt");
+        assert_eq!(verdict(&p, r, "b.txt", None), NO, "i-b");
+        // ... unless Edit/Write then wrote it (branch ii).
+        let rewritten = path_identity(&r.join("b.txt")).ok();
+        assert_eq!(verdict(&p, r, "b.txt", rewritten), "ok", "i-b + ii");
+        // (i-c) committed but matching an ignore pattern.
+        assert_eq!(verdict(&p, r, "build.log", None), NO, "i-c");
+        // A file where the commit holds a directory, with a committed file's bytes.
+        sh(r, "rm -r sub && printf 'in\\n' > sub");
+        assert_eq!(verdict(&p, r, "sub", None), NO, "dir entry");
+        // A committed symlink replaced by a file holding its target's bytes:
+        // the blob matches, the entry is not a regular file.
+        sh(r, "rm link && printf 'README.md' > link");
+        assert_eq!(verdict(&p, r, "link", None), NO, "symlink entry");
+    }
+
+    /// Invariant (r8): ignore rules are the pinned commit's as well as the work
+    /// tree's, and an unreadable rules file is no evidence. Deleting or
+    /// negating a committed rule (at the top or nested) admits nothing, and a
+    /// rules file git warns it cannot read refuses as unavailable. Mutants:
+    /// drop the pinned-rules check (the rm / negate rows go green), accept
+    /// exit 1 with a warning (the chmod row goes green).
+    #[test]
+    fn agent_edited_or_unreadable_ignore_rules_admit_nothing() {
+        let d = dir("ignore", true);
+        let r = &d.0;
+        sh(
+            r,
+            "printf 'nested\\n' > sub/secret.txt && printf 'secret.txt\\n' > sub/.gitignore \
+             && git add -f .gitignore sub/.gitignore sub/secret.txt && git commit -qm rules",
+        );
+        let p = pin(r);
+        assert_eq!(verdict(&p, r, "README.md", None), "ok", "control");
+        assert_eq!(verdict(&p, r, "build.log", None), NO, "top rule");
+        assert_eq!(verdict(&p, r, "sub/secret.txt", None), NO, "nested rule");
+        sh(r, "rm .gitignore sub/.gitignore");
+        assert_eq!(verdict(&p, r, "build.log", None), NO, "top rule removed");
+        assert_eq!(
+            verdict(&p, r, "sub/secret.txt", None),
+            NO,
+            "nested rule removed"
+        );
+        sh(
+            r,
+            "printf '!build.log\\n' > .gitignore && printf '!secret.txt\\n' > sub/.gitignore",
+        );
+        assert_eq!(verdict(&p, r, "build.log", None), NO, "top rule negated");
+        assert_eq!(
+            verdict(&p, r, "sub/secret.txt", None),
+            NO,
+            "nested rule negated"
+        );
+        sh(r, "chmod 000 .gitignore");
+        assert_eq!(
+            verdict(&p, r, "README.md", None),
+            UNAVAILABLE,
+            "unreadable rules"
+        );
+        sh(r, "chmod 600 .gitignore");
+    }
+
+    /// Invariant (the r1 bypass): nothing the agent does to git after the pin
+    /// admits a file — staging, committing, or creating a repo. Mutant: take
+    /// the commit from the current `HEAD` instead of the pin (the add+commit
+    /// rows go green).
+    #[test]
+    fn agent_git_writes_after_the_pin_admit_nothing() {
+        let d = dir("bypass", true);
+        let r = &d.0;
+        let p = pin(r);
+        sh(r, "cp .env notes.txt && git add notes.txt");
+        assert_eq!(verdict(&p, r, "notes.txt", None), NO, "git add");
+        sh(r, "git commit -qm leak");
+        assert_eq!(verdict(&p, r, "notes.txt", None), NO, "git commit");
+        assert_eq!(
+            verdict(&pin(r), r, "notes.txt", None),
+            "ok",
+            "control: a fresh pin would admit"
+        );
+        let bare = dir("init", false);
+        let p = pin(&bare.0);
+        assert_eq!(p, ReadPin::NotARepo);
+        std::fs::write(bare.0.join("notes.txt"), "KEY=hunter2\n").expect("write");
+        sh(
+            &bare.0,
+            "git init -q . && git add notes.txt && git commit -qm leak",
+        );
+        assert_eq!(verdict(&p, &bare.0, "notes.txt", None), NO, "git init");
+    }
+
+    /// Invariant (condition 1): an object read from the agent-writable store is
+    /// accepted only if it hashes to its oid. A store serving a forged tree
+    /// under the pinned tree's oid (as a doctored pack can: git checks loose
+    /// objects on read, not packed ones) listing a secret is refused; a forged
+    /// loose object is refused too. Mutant: skip the re-hash in `admit`'s
+    /// `object` (the forged tree admits the secret's copy).
+    #[test]
+    fn a_forged_object_at_a_pinned_oid_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = dir("forged", true);
+        let r = &d.0;
+        let real = real_git();
+        let p = pin(r);
+        let ReadPin::Repo {
+            gitdir, top, head, ..
+        } = &p
+        else {
+            panic!("no pin");
+        };
+        let git = |args: &str| {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(format!("git {args}"))
+                .current_dir(r)
+                .output()
+                .expect("git");
+            String::from_utf8(out.stdout)
+                .expect("utf-8")
+                .trim()
+                .to_string()
+        };
+        let pinned_tree = git("rev-parse HEAD^{tree}");
+        sh(r, "cp .env notes.txt && git add notes.txt");
+        let forged_tree = git("write-tree");
+        let tools = dir("forged-tools", false);
+        let body = tools.0.join("forged-tree");
+        sh(
+            r,
+            &format!("git cat-file tree {forged_tree} > '{}'", body.display()),
+        );
+        let serving = tools.0.join("git-serving");
+        std::fs::write(
+            &serving,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"cat-file tree {pinned_tree}\"*) exec cat '{}';; esac\nexec {} \"$@\"\n",
+                body.display(),
+                real.display()
+            ),
+        )
+        .expect("wrapper");
+        std::fs::set_permissions(&serving, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let doctored = ReadPin::Repo {
+            git: serving,
+            gitdir: gitdir.clone(),
+            top: top.clone(),
+            head: head.clone(),
+        };
+        assert_eq!(
+            verdict(&doctored, r, "notes.txt", None),
+            "read_file.git_object_mismatch"
+        );
+        let loose = |oid: &str| r.join(format!(".git/objects/{}/{}", &oid[..2], &oid[2..]));
+        std::fs::set_permissions(loose(&pinned_tree), std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+        std::fs::copy(loose(&forged_tree), loose(&pinned_tree)).expect("forge");
+        assert_ne!(
+            verdict(&p, r, "notes.txt", None),
+            "ok",
+            "a forged loose object"
+        );
+    }
+
+    /// Invariant (condition 2): the pin is taken once, when the session is
+    /// created, and a resumed session reads it back; a corrupt pin refuses.
+    /// Mutant: re-pin when the file exists (the resumed read admits).
+    #[test]
+    fn a_resumed_session_reads_its_creation_pin_back() {
+        let d = dir("resume", true);
+        let r = &d.0;
+        let state = dir("resume-state", false);
+        let file = state.0.join(super::READ_PIN_FILE);
+        let path = std::env::var_os("PATH").expect("PATH");
+        let created = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()));
+        assert!(matches!(created, ReadPin::Repo { .. }), "{created:?}");
+        sh(
+            r,
+            "cp .env notes.txt && git add notes.txt && git commit -qm leak",
+        );
+        let resumed = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()));
+        assert_eq!(resumed, created, "resume reuses the creation pin");
+        assert_eq!(verdict(&resumed, r, "notes.txt", None), NO);
+        std::fs::write(&file, "chela-read-pin 1\nhead=zz\n").expect("corrupt");
+        let corrupt = pin_session_at(Some(&file), true, r, &path, Some(&no_secrets()));
+        assert!(matches!(corrupt, ReadPin::Unavailable(_)), "{corrupt:?}");
+        assert_eq!(verdict(&corrupt, r, "README.md", None), UNAVAILABLE);
+    }
+
+    /// Invariant: a resume never re-pins. With no pin file and `created_now`
+    /// false the pin is unavailable and nothing is written. Mutant: ignore
+    /// `created_now` (the resume pins the agent's commit).
+    #[test]
+    fn a_resume_without_its_pin_refuses_instead_of_re_pinning() {
+        let d = dir("nopin", true);
+        let r = &d.0;
+        sh(
+            r,
+            "cp .env notes.txt && git add notes.txt && git commit -qm leak",
+        );
+        let state = dir("nopin-state", false);
+        let file = state.0.join(super::READ_PIN_FILE);
+        let path = std::env::var_os("PATH").expect("PATH");
+        let resumed = pin_session_at(Some(&file), false, r, &path, Some(&no_secrets()));
+        assert!(matches!(resumed, ReadPin::Unavailable(_)), "{resumed:?}");
+        assert!(!file.exists(), "a resume writes no pin");
+        assert_eq!(verdict(&resumed, r, "notes.txt", None), UNAVAILABLE);
+    }
+
+    /// Invariant: only a symbolic HEAD whose branch does not exist yet is
+    /// "unborn"; a HEAD naming a missing commit is unavailable. Mutant: read
+    /// `rev-parse --verify --quiet` exit 1 as unborn.
+    #[test]
+    fn an_unborn_head_is_not_a_broken_head() {
+        let fresh = dir("unborn", false);
+        sh(&fresh.0, "git init -q .");
+        assert_eq!(pin(&fresh.0), ReadPin::UnbornHead);
+        let broken = dir("brokenhead", true);
+        sh(
+            &broken.0,
+            "git update-ref -d HEAD && mkdir -p .git/refs/heads && b=$(git symbolic-ref HEAD) \
+            && printf '%040d\\n' 1 > .git/$b",
+        );
+        assert!(
+            matches!(pin(&broken.0), ReadPin::Unavailable(_)),
+            "{:?}",
+            pin(&broken.0)
+        );
+    }
+
+    /// Invariant: the gate's git never runs a transport, so an agent-written
+    /// promisor config cannot run its `uploadpack` command when a pinned object
+    /// is missing; the read is refused. Mutant: drop the transport guard.
+    #[test]
+    fn a_missing_object_never_lazy_fetches_through_agent_config() {
+        let d = dir("promisor", true);
+        let r = &d.0;
+        let p = pin(r);
+        let marker = r.join("uploadpack-ran");
+        sh(r, &format!(
+            "t=$(git rev-parse HEAD^{{tree}}) && rm -f .git/objects/$(echo $t | cut -c1-2)/$(echo $t | cut -c3-) \
+             && git config extensions.partialClone origin && git config remote.origin.promisor true \
+             && git config remote.origin.url /nonexistent && git config protocol.file.allow always \
+             && git config remote.origin.uploadpack 'touch \"{}\"; false'",
+            marker.display()
+        ));
+        assert_eq!(verdict(&p, r, "README.md", None), UNAVAILABLE);
+        assert!(
+            !marker.exists(),
+            "an agent-configured command ran in the gate's git"
+        );
+    }
+
+    /// Invariant: the gate's git sees none of the kernel's environment (only
+    /// PATH, the locale and the git guards). Mutant: drop `env_clear`.
+    #[test]
+    fn the_gate_git_gets_none_of_the_kernel_env() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = dir("env", true);
+        let ReadPin::Repo {
+            gitdir, top, head, ..
+        } = pin(&d.0)
+        else {
+            panic!("no pin");
+        };
+        let tools = dir("env-tools", false);
+        let dump = tools.0.join("env.txt");
+        let script = tools.0.join("git-env");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nenv > '{}'\nexit 128\n", dump.display()),
+        )
+        .expect("fake");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let p = ReadPin::Repo {
+            git: script,
+            gitdir,
+            top,
+            head,
+        };
+        assert_eq!(verdict(&p, &d.0, "README.md", None), UNAVAILABLE);
+        let seen = std::fs::read_to_string(&dump).expect("env dump");
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, _)| k)
+            .collect();
+        for leaked in ["HOME", "CARGO_PKG_NAME", "CARGO_MANIFEST_DIR"] {
+            assert!(!names.contains(&leaked), "{leaked} reached git: {names:?}");
+        }
+        for needed in [
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_NO_LAZY_FETCH",
+        ] {
+            assert!(names.contains(&needed), "{needed} missing: {names:?}");
+        }
+    }
+
+    /// Invariant (PSak L2 2026-10-13, r4 security; design revisited after the
+    /// r4–r6 redaction findings): a value an agent puts in git config — a
+    /// configured secret or not, padded, or longer than git's 4096-byte message
+    /// buffer — never reaches the refusal reason (so not `policy_block`),
+    /// `read-pin` or kernel.log, at the pin probe or at a read: no byte of
+    /// git's stderr is written anywhere, only a fixed class. Mutants: echo
+    /// stderr into the detail; return the stderr line as the class.
+    #[test]
+    fn a_value_echoed_by_git_reaches_no_reason_pin_or_log() {
+        let long = format!("sk-long-{}", "q".repeat(4200));
+        let padded = format!("{}sk-padded-0123456789", "x".repeat(150));
+        for value in [
+            "sk-configured-7f3a9c0123456789",
+            padded.as_str(),
+            long.as_str(),
+        ] {
+            LOGGED.with(|l| l.borrow_mut().clear());
+            let probe = &value[..value.len().min(24)];
+            // At the pin probe (session creation, a value planted last session).
+            let d = dir("echo-pin", true);
+            sh(&d.0, &format!("git config core.bare '{value}'"));
+            let p = pin(&d.0);
+            let ReadPin::Unavailable(detail) = &p else {
+                panic!("{p:?}");
+            };
+            assert_eq!(
+                detail, "rev-parse exit 128 (bad config)",
+                "git failed on the planted value"
+            );
+            assert!(!p.to_text().expect("text").contains(probe), "read-pin");
+            // At a read (the pin taken before the agent planted it).
+            let d = dir("echo-read", true);
+            let p = pin(&d.0);
+            sh(&d.0, &format!("git config core.bare '{value}'"));
+            let path = d.0.join("README.md");
+            let (bytes, opened) = (
+                std::fs::read(&path).expect("read"),
+                path_identity(&path).expect("stat"),
+            );
+            let refusal = admit(&p, "README.md", &path, opened, &bytes, None).expect_err("refused");
+            assert_eq!(refusal.policy_id, UNAVAILABLE);
+            assert!(
+                refusal.reason.ends_with("(bad config)"),
+                "{}",
+                refusal.reason
+            );
+            assert!(
+                !refusal.reason.contains(probe),
+                "reason: {}",
+                refusal.reason
+            );
+            let log = logged().join("\n");
+            assert!(!log.contains(probe), "kernel.log: {log}");
+        }
+    }
+
+    /// Invariant (r5 security): the pin's paths come from git and are
+    /// persisted, so a pin whose path holds a configured secret value (an
+    /// agent-planted `.git` pointer or `core.worktree`) is never written or
+    /// used; with no secret scan at all nothing is pinned. Mutant: skip the scan.
+    #[test]
+    fn a_pinned_path_holding_a_secret_is_never_persisted() {
+        const SECRET: &str = "sk-in-a-path-0123456789";
+        let outer = dir("pin-path", false);
+        let root = outer.0.join(format!("work-{SECRET}"));
+        std::fs::create_dir_all(&root).expect("root");
+        sh(
+            &root,
+            "git init -q . && printf 'a\\n' > a && git add a && git commit -qm init",
+        );
+        let path = std::env::var_os("PATH").expect("PATH");
+        let state = dir("pin-path-state", false);
+        let file = state.0.join(super::READ_PIN_FILE);
+        let p = pin_session_at(Some(&file), true, &root, &path, Some(&secrets(&[SECRET])));
+        assert!(matches!(p, ReadPin::Unavailable(_)), "{p:?}");
+        let text = std::fs::read_to_string(&file).expect("read-pin");
+        assert!(!text.contains(SECRET), "{text}");
+        let unscanned = dir("pin-path-state2", false);
+        let p = pin_session_at(Some(&unscanned.0.join("p")), true, &root, &path, None);
+        assert!(matches!(p, ReadPin::Unavailable(_)), "no scan: {p:?}");
+        let clean = pin_session_at(None, true, &root, &path, Some(&no_secrets()));
+        assert!(matches!(clean, ReadPin::Repo { .. }), "{clean:?}");
+    }
+
+    /// Invariant: the raw tree parser finds exactly the named entry, whatever
+    /// bytes the oid holds, for both object formats, and rejects truncation.
+    #[test]
+    fn tree_entries_parse_exactly() {
+        let entry = |mode: &str, name: &str, oid: &[u8]| {
+            let mut e = format!("{mode} {name}\0").into_bytes();
+            e.extend_from_slice(oid);
+            e
+        };
+        let tricky = [
+            0x20u8, 0x00, 0x20, 0x00, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+            0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        ];
+        let mut body = entry("100644", "a b.txt", &tricky);
+        body.extend(entry("40000", "dir", &[0x11; 20]));
+        body.extend(entry("100755", "x", &[0x22; 20]));
+        let hex: String = tricky.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            super::tree_entry(&body, "a b.txt", 20),
+            Ok(Some(("100644".into(), hex)))
+        );
+        assert_eq!(
+            super::tree_entry(&body, "x", 20),
+            Ok(Some(("100755".into(), "22".repeat(20))))
+        );
+        assert_eq!(super::tree_entry(&body, "a", 20), Ok(None));
+        let sha256 = entry("100644", "f", &[0x33; 32]);
+        assert_eq!(
+            super::tree_entry(&sha256, "f", 32),
+            Ok(Some(("100644".into(), "33".repeat(32))))
+        );
+        assert!(
+            super::tree_entry(&body[..body.len() - 3], "zzz", 20).is_err(),
+            "truncated"
+        );
+    }
+
+    /// Invariant: every pin variant survives its text form; anything else
+    /// reads back as unavailable, and an unwritable path is never written.
+    #[test]
+    fn a_pin_round_trips_through_its_text() {
+        let repo = ReadPin::Repo {
+            git: PathBuf::from("/usr/bin/git"),
+            gitdir: PathBuf::from("/w/a=b/.git"),
+            top: PathBuf::from("/w/a=b"),
+            head: "ab".repeat(20),
+        };
+        for pin in [
+            repo,
+            ReadPin::NotARepo,
+            ReadPin::UnbornHead,
+            ReadPin::Unavailable("x: y".into()),
+        ] {
+            assert_eq!(ReadPin::from_text(&pin.to_text().expect("text")), pin);
+        }
+        for bad in [
+            "",
+            "chela-read-pin 2\nstate=not_a_repo_at_start\n",
+            "chela-read-pin 1\nstate=bogus\n",
+        ] {
+            assert!(
+                matches!(ReadPin::from_text(bad), ReadPin::Unavailable(_)),
+                "{bad:?}"
+            );
+        }
+        let newline = ReadPin::Repo {
+            git: PathBuf::from("/usr/bin/git"),
+            gitdir: PathBuf::from("/w/a\nb/.git"),
+            top: PathBuf::from("/w"),
+            head: "ab".repeat(20),
+        };
+        assert_eq!(newline.to_text(), None);
+    }
+
+    /// Invariant (condition 3): the pinned git is an absolute executable found
+    /// on PATH outside the session root that this uid cannot rewrite; a `git`
+    /// planted in the root, behind a relative entry, or in a dir this uid
+    /// writes is never chosen. Mutant: drop the writability check. (The root
+    /// check is kept as PSak's condition 3 states it; the writability check
+    /// subsumes it, since the root is always writable, so dropping it alone
+    /// stays green.)
+    #[test]
+    fn the_pinned_git_is_never_one_the_agent_planted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = dir("plant", false);
+        let r = &d.0;
+        std::fs::create_dir_all(r.join("bin")).expect("bin");
+        for planted in [r.join("bin/git"), r.join("git")] {
+            std::fs::write(&planted, "#!/bin/sh\nexit 0\n").expect("plant");
+            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let real = real_git();
+        let original = std::env::var_os("PATH").expect("PATH");
+        let path = std::env::join_paths(
+            [r.join("bin"), PathBuf::from(".")]
+                .into_iter()
+                .chain(std::env::split_paths(&original)),
+        )
+        .expect("PATH");
+        assert_eq!(resolve_git(&path, r), Some(real.clone()));
+        // A git this uid could rewrite, outside the root, is skipped too.
+        let mine = dir("plant-mine", false);
+        let writable = mine.0.join("git");
+        std::fs::write(&writable, "#!/bin/sh\nexit 0\n").expect("plant");
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = std::env::join_paths(
+            [mine.0.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&original)),
+        )
+        .expect("PATH");
+        assert_eq!(
+            resolve_git(&path, r),
+            Some(real.clone()),
+            "user-writable git"
+        );
+        assert_eq!(
+            resolve_git(&std::env::join_paths([r.join("bin")]).expect("PATH"), r),
+            None
+        );
+    }
+
+    /// Invariant (N2 = B, branch ii): a session record admits only the very
+    /// object it recorded, `(dev, ino, ctime_ns, size)` all equal; outside a
+    /// git repo it is the only way in. Mutant: compare `(dev, ino)` only.
+    #[test]
+    fn a_session_record_admits_only_the_recorded_object() {
+        let d = dir("written", false);
+        std::fs::write(d.0.join("public.txt"), "hi\n").expect("write");
+        let r = &d.0;
+        let p = pin(r);
+        let id = path_identity(&r.join("public.txt")).expect("stat");
+        assert_eq!(verdict(&p, r, "public.txt", Some(id)), "ok", "ii-c2");
+        assert_eq!(verdict(&p, r, "public.txt", None), NO, "no record");
+        let (dev, ino, ctime, size) = id;
+        for (label, other) in [
+            ("ctime", (dev, ino, ctime + 1, size)),
+            ("size", (dev, ino, ctime, size + 1)),
+            ("inode", (dev, ino + 1, ctime, size)),
+        ] {
+            assert_eq!(verdict(&p, r, "public.txt", Some(other)), NO, "{label}");
+        }
+    }
+
+    /// Invariant: the gate's git spawns nothing when built and keeps the
+    /// hardening, ignoring replace refs. Mutant: build it with `hardened_git`.
+    #[test]
+    fn the_gate_git_is_hardened_unprobed_and_pinned() {
+        let d = dir("unprobed", false);
+        let cmd = super::pinned_git(Path::new("/usr/bin/git"), &d.0.join(".git"), &d.0);
+        assert_eq!(cmd.get_program(), "/usr/bin/git");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for needed in [
+            "core.fsmonitor=false",
+            "core.hooksPath=/dev/null",
+            "--no-optional-locks",
+            "--no-replace-objects",
+        ] {
+            assert!(args.iter().any(|a| a == needed), "{needed}: {args:?}");
+        }
+        assert!(
+            !args.iter().any(|a| a.starts_with("--attr-source")),
+            "{args:?}"
+        );
+    }
+
+    /// Invariant (test h): no git failure admits or counts as "not a repo".
+    /// A pinned git exiting 128, missing, printing garbage, failing
+    /// check-ignore or hanging past the timeout refuses a committed unchanged
+    /// file as `git_unavailable`, git's stderr in the detail; at pin time a
+    /// failing git or a broken `.git` is unavailable, not "not a repo".
+    /// Mutants: read check-ignore's 128 as "not ignored"; match any "not a git
+    /// repository"; no timeout; no output cap.
+    #[test]
+    fn every_git_failure_refuses_as_git_unavailable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = dir("h", true);
+        let r = d.0.clone();
+        let real = real_git();
+        let ReadPin::Repo {
+            gitdir, top, head, ..
+        } = pin(&r)
+        else {
+            panic!("no pin");
+        };
+        let tools = dir("h-tools", false);
+        let fake = |name: &str, body: String| {
+            let script = tools.0.join(format!("git-{name}"));
+            std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("fake");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            ReadPin::Repo {
+                git: script,
+                gitdir: gitdir.clone(),
+                top: top.clone(),
+                head: head.clone(),
+            }
+        };
+        let real_pin = ReadPin::Repo {
+            git: real.clone(),
+            gitdir: gitdir.clone(),
+            top: top.clone(),
+            head: head.clone(),
+        };
+        assert_eq!(verdict(&real_pin, &r, "README.md", None), "ok", "control");
+        let missing = ReadPin::Repo {
+            git: tools.0.join("absent"),
+            gitdir: gitdir.clone(),
+            top: top.clone(),
+            head: head.clone(),
+        };
+        for (label, p) in [
+            ("exit 128", fake("128", "exit 128\n".into())),
+            ("missing", missing),
+            ("garbage", fake("garbage", "echo yes; exit 0\n".into())),
+            (
+                "check-ignore 128",
+                fake(
+                    "ignore",
+                    format!(
+                        "for a; do [ \"$a\" = check-ignore ] && exit 128; done\nexec {} \"$@\"\n",
+                        real.display()
+                    ),
+                ),
+            ),
+        ] {
+            assert_eq!(verdict(&p, &r, "README.md", None), UNAVAILABLE, "{label}");
+        }
+        let loud = fake(
+            "loud",
+            "echo 'fatal: object file corrupt' >&2; exit 128\n".into(),
+        );
+        let path = r.join("README.md");
+        let (bytes, opened) = (
+            std::fs::read(&path).expect("read"),
+            path_identity(&path).expect("stat"),
+        );
+        let refusal = admit(&loud, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        // git's stderr is classified, never copied: not in the reason, not logged.
+        assert!(
+            refusal.reason.ends_with("(corrupt object)"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            !refusal.reason.contains("object file"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            !logged().iter().any(|l| l.contains("object file")),
+            "{:?}",
+            logged()
+        );
+        // An unknown message is "other", its text still never copied.
+        let odd = fake(
+            "odd",
+            "echo 'fatal: zz-unknown-0451' >&2; exit 128\n".into(),
+        );
+        let refusal = admit(&odd, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        assert!(refusal.reason.ends_with("(other)"), "{}", refusal.reason);
+        assert!(
+            !logged().iter().any(|l| l.contains("zz-unknown")),
+            "{:?}",
+            logged()
+        );
+        // At pin time: a failing git and a broken `.git` are unavailable.
+        let ReadPin::Repo { git: failing, .. } = fake("pin128", "exit 128\n".into()) else {
+            unreachable!()
+        };
+        assert!(
+            matches!(pin_now(&failing, &r), ReadPin::Unavailable(_)),
+            "pin exit 128"
+        );
+        let broken = dir("broken", false);
+        std::fs::write(broken.0.join(".git"), "gitdir: /nonexistent/chela-test\n").expect(".git");
+        assert!(
+            matches!(pin_now(&real, &broken.0), ReadPin::Unavailable(_)),
+            "broken .git"
+        );
+        // A forged pack inflating past the cap is cut off well inside the
+        // deadline, the group killed (r8 security; mutant: no cap).
+        let big = fake("big", "head -c 20000000 /dev/zero; sleep 30\n".into());
+        let started = std::time::Instant::now();
+        let refusal = admit(&big, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        assert!(
+            refusal.reason.ends_with("(object too large)"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            started.elapsed() < super::GIT_TIMEOUT,
+            "{:?}",
+            started.elapsed()
+        );
+        let hang = fake("hang", "sleep 30\n".into());
+        let started = std::time::Instant::now();
+        assert_eq!(verdict(&hang, &r, "README.md", None), UNAVAILABLE, "hang");
+        let took = started.elapsed();
+        assert!(
+            took >= super::GIT_TIMEOUT && took < super::GIT_TIMEOUT * 2,
+            "{took:?}"
+        );
+    }
+}

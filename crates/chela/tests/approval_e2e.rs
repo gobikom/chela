@@ -623,10 +623,20 @@ impl SpoolSession {
 }
 
 /// Session-dir mode: before any attach there is no human, so the call is denied
-/// without waiting (no approval_request is announced).
+/// without waiting (no approval_request is announced). Also: the read_file pin
+/// is in the session dir at process_start (mutant: drop the pin call).
 #[test]
 fn a_session_dir_nobody_attached_to_denies_without_asking() {
     let mut session = SpoolSession::start("noattach", "touch {root}/ran.marker");
+    // chela#651 P1c 3a: read_file's pin was taken at session creation, before
+    // process_start (so before any tool), and persisted 0600 in the session dir;
+    // the scratch root is not a repo, so branch (i) is off for this session.
+    let pin = session.dir.join("read-pin");
+    let mode = std::fs::metadata(&pin)
+        .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777);
+    assert_eq!(mode.ok(), Some(0o600), "read-pin missing or not 0600");
+    let text = std::fs::read_to_string(&pin).expect("read-pin");
+    assert!(text.contains("state=not_a_repo_at_start"), "{text}");
     session.append(&json!({"type": "prompt", "id": "p1", "epoch": 0, "n": 1, "text": "run it"}));
     let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
     assert_eq!(result["is_error"], true);

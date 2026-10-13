@@ -279,7 +279,26 @@ resume(session_id) -> session                           # reattach from SQLite s
     on every component, so a symlink anywhere is refused; only a regular UTF-8 file of at most
     2 MiB (`max_bytes` can only lower it) is read; its whole content is scanned for configured
     secret values before any byte is emitted; and a change of `(st_dev, st_ino, st_ctime_ns,
-    st_size)` while it was read refuses it. The result is `read_file_result {id, path, content,
+    st_size)` while it was read refuses it. The opened object must also pass the N2 = B gate
+    (P1c 3/N, PSak pin amendment 2026-10-13): Edit/Write recorded its exact `(dev, ino, ctime_ns,
+    size)` this session, or it is committed, byte-identical and not ignored in the repo state
+    pinned when the session was CREATED (git binary resolved off PATH outside the session root,
+    gitdir, work tree, `HEAD` oid; persisted in the session dir as `read-pin` and only read back on
+    a resume; a user-writable binary is never pinned). Git runs with a cleared environment and no
+    transport (no lazy fetch through agent config). At read time the gate walks the pinned commit and each tree on the path itself,
+    re-hashing every object (`git_object_mismatch` if one does not hash to its oid), and the
+    bytes read must hash to the final blob; `check-ignore --no-index` must exit exactly 1, with no
+    warning, against both the work tree and a scratch tree of the pinned commit's `.gitignore` blobs.
+    Otherwise it is refused `not_admitted` (incl. `not_a_repo_at_start`). All of one read's git
+    calls share one 5 s deadline, each output read is capped at 16 MiB, and any failure (exit 128 or another code, spawn error, signal,
+    non-UTF-8 or unparseable output, timeout) refuses as `git_unavailable: <what> exit <code> (<class>)`, a
+    FIXED detail, never git's stderr (an agent can make git echo a secret config value there);
+    no byte of git's stderr is written anywhere, kernel.log included: the detail carries a fixed
+    class (`bad config`, `corrupt object`, `dubious ownership`, ...). The pin is taken after the runtime build
+    (`--cwd` applied) and before process_start, and is never persisted if its git-derived paths
+    hold a configured secret value. The Edit/Write record (branch ii) lands in
+    P1c 3b; until then only the pinned-commit branch admits. "Not a repo" is only `rev-parse`'s own
+    answer. The result is `read_file_result {id, path, content,
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines

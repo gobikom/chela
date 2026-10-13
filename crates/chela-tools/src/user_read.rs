@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 
 use chela_kernel::{UserFileRead, UserReadRefusal};
 
+use crate::user_read_gate::{admit, Gate, Identity};
+
 /// The ceiling on a user read (a request's `max_bytes` can only lower it).
 pub const USER_READ_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -75,7 +77,7 @@ fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::R
 
 /// `(st_dev, st_ino, st_ctime ns, st_size)` and whether it is a regular file.
 /// ctime, not mtime: a same-uid process can set mtime, not ctime.
-fn identity(fd: &OwnedFd) -> std::io::Result<((u64, u64, i128, i64), bool)> {
+fn identity(fd: &OwnedFd) -> std::io::Result<(Identity, bool)> {
     // SAFETY: an all-zero `stat` is a valid value for fstat to overwrite.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is open and `st` is a valid out-pointer.
@@ -102,13 +104,15 @@ fn fd_path(fd: &OwnedFd) -> std::io::Result<PathBuf> {
 
 /// Read `requested` for the user. `check` is the complete policy decision for
 /// a path (it runs on the requested path before anything is opened, then on
-/// the path the opened fd resolves to); `has_secret` is the #491 content scan.
+/// the path the opened fd resolves to); `has_secret` is the #491 content scan;
+/// `gate` is the N2 = B tracked-or-session-written gate on the opened object.
 pub(crate) fn read_user_file(
     root: &Path,
     requested: &str,
     max_bytes: Option<u64>,
     check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
     has_secret: &dyn Fn(&str) -> bool,
+    gate: &Gate<'_>,
     seam: &mut dyn FnMut(Stage, &Path),
 ) -> Result<UserFileRead, UserReadRefusal> {
     let parts = lexical(root, requested)?;
@@ -189,6 +193,14 @@ pub(crate) fn read_user_file(
             format!("`{requested}` contains a configured secret value (chela#491)"),
         ));
     }
+    admit(
+        gate.pin,
+        requested,
+        &resolved,
+        before,
+        content.as_bytes(),
+        (gate.written)(&resolved),
+    )?;
     seam(Stage::Read, &root.join(&relative));
     let (after, _) = identity(&fd).map_err(|e| io("cannot stat", e))?;
     if after != before || usize::try_from(after.3).ok() != Some(content.len()) {
@@ -207,8 +219,19 @@ pub(crate) fn read_user_file(
 #[cfg(test)]
 mod tests {
     use super::{read_user_file, Stage, USER_READ_MAX_BYTES};
+    use crate::user_read_gate::{path_identity, Gate, Identity, ReadPin};
     use chela_kernel::{UserFileRead, UserReadRefusal};
     use std::path::{Path, PathBuf};
+
+    fn as_written(path: &Path) -> Option<Identity> {
+        path_identity(path).ok()
+    }
+    /// Every file counts as session-written, so these tests exercise the
+    /// reader; `user_read_gate`'s own tests exercise the gate.
+    const AS_WRITTEN: Gate<'static> = Gate {
+        pin: &ReadPin::NotARepo,
+        written: &as_written,
+    };
 
     fn root(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -239,6 +262,7 @@ mod tests {
             None,
             &mut check,
             &|t| t.contains("SECRET"),
+            &AS_WRITTEN,
             seam,
         );
         (result, asked)
@@ -318,6 +342,7 @@ mod tests {
                 None,
                 &mut check,
                 &|_| false,
+                &AS_WRITTEN,
                 &mut |s, _| {
                     opened |= s == Stage::Opened;
                 },
@@ -356,6 +381,7 @@ mod tests {
             Some(3),
             &mut check,
             &|_| false,
+            &AS_WRITTEN,
             &mut |_, _| {},
         );
         assert_eq!(
@@ -404,5 +430,28 @@ mod tests {
             }
         });
         assert_eq!(rule(&result), "read_file.changed");
+    }
+
+    /// Invariant (N2 = B): the reader runs the gate on the opened object before
+    /// returning anything; an unrecorded file outside git is refused, with a
+    /// policy id the kernel turns into `policy_block`. Mutant: drop `admit`.
+    #[test]
+    fn an_unrecorded_file_outside_git_is_refused_by_the_gate() {
+        let r = root("gate");
+        let gate = Gate {
+            pin: &ReadPin::NotARepo,
+            written: &|_| None,
+        };
+        let mut check = |_: &Path| Ok(());
+        let result = read_user_file(
+            &r,
+            "sub/a.txt",
+            None,
+            &mut check,
+            &|_| false,
+            &gate,
+            &mut |_, _| {},
+        );
+        assert_eq!(rule(&result), "read_file.not_admitted");
     }
 }
