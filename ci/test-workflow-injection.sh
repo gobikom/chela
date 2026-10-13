@@ -397,7 +397,7 @@ if [ "$rc" -ne 0 ]; then
   echo "SELF-TEST FAIL: a symlink out of the repository must not be scanned, got exit $rc"
   exit 1
 fi
-if ! (cd "$SCRATCH" && scripts/workflow-injection-gate.sh 2>&1) | grep -q "left the repository"; then
+if ! grep -q "left the repository" <<<"$(cd "$SCRATCH" && scripts/workflow-injection-gate.sh 2>&1)"; then
   rm -rf "$OUTSIDE"
   echo "SELF-TEST FAIL: an unfollowed symlink out of the repository must be REPORTED."
   echo "  Not following it is correct; not saying so makes the ok line describe a walk"

@@ -286,7 +286,7 @@ PY
 # hard-coded 2700/2701 — every legitimate budget bump otherwise breaks this
 # case by making the "must fail" fixture pass. Keeps the case about the
 # counting, not any one budget number.
-CHELA_BUDGET=$(sed -n "s/^chela[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p" loc-budget.toml | head -1)
+CHELA_BUDGET=$(sed -n "s/^chela[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p" loc-budget.toml | sed -n 1p)
 case "$CHELA_BUDGET" in (""|*[!0-9]*) echo "SELF-TEST FAIL: cannot read chela budget"; exit 1;; esac
 PROD_LINES=$((CHELA_BUDGET + 1))
 PROD_TREE=$(fixture_tree)

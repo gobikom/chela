@@ -31,7 +31,7 @@ for runner in goko-runner-chela goko-runner-chela-2; do
     want="$SCRATCH/home/.cache/chela-ci/$runner/target"
     if [ "$(cat "$envf")" != "CARGO_TARGET_DIR=$want" ]; then fail "ci-$runner: GITHUB_ENV holds '$(cat "$envf")'"
     elif [ ! -d "$want" ]; then fail "ci-$runner: $want was not created"
-    elif ! printf '%s\n' "$OUT" | grep -qxF "cargo target dir for runner $runner: $want"; then fail "ci-$runner: log line missing"
+    elif ! grep -qxF "cargo target dir for runner $runner: $want" <<<"$OUT"; then fail "ci-$runner: log line missing"
     else pass "ci-$runner: own dir $want, exported and logged"; fi
   fi
 done
@@ -61,7 +61,7 @@ fi
 # Local arm: no CARGO_TARGET_DIR — the checkout's own target/, nothing exported or created.
 rm -rf -- "${SCRATCH:?}/home/.cache"
 if run "local" 0; then
-  if ! printf '%s\n' "$OUT" | grep -qxF "cargo target dir (local run, this checkout): $SCRATCH/checkout/target"; then
+  if ! grep -qxF "cargo target dir (local run, this checkout): $SCRATCH/checkout/target" <<<"$OUT"; then
     fail "local: log line missing or wrong: $OUT"
   elif [ -e "$SCRATCH/home/.cache" ]; then fail "local: a dir under .cache was created"
   else pass "local: this checkout's own target/"; fi
@@ -72,7 +72,7 @@ if run "local-refuse-shared" 1 CARGO_TARGET_DIR="$SCRATCH/home/.cache/chela-ci/t
 fi
 # GITHUB_ACTIONS other than "true" is the local arm (only the runner sets "true").
 if run "local-not-true" 0 GITHUB_ACTIONS=false RUNNER_NAME=goko-runner-chela; then
-  if printf '%s\n' "$OUT" | grep -q 'local run'; then pass "local-not-true: GITHUB_ACTIONS=false takes the local arm"
+  if grep -q 'local run' <<<"$OUT"; then pass "local-not-true: GITHUB_ACTIONS=false takes the local arm"
   else fail "local-not-true: wrong arm: $OUT"; fi
 fi
 

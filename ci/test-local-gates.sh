@@ -94,7 +94,9 @@ run_tool() {
   fi
   return 0
 }
-has() { printf '%s\n' "$OUT" | grep -qE -- "$1"; }
+# Fed by a here-string, never `printf | grep -q`: under pipefail grep -q's early exit
+# turns printf's EPIPE into a false "no match" on a large OUT (chela#736).
+has() { grep -qE -- "$1" <<<"$OUT"; }
 
 # Fixtures name the scratch dir as @SCRATCH@: steps get the runner's bare environment, not
 # this script's, so an exported variable would not reach them. A fixture that does not open
@@ -1117,9 +1119,9 @@ TOOL="$DRIFTREPO/tools/local-gates.sh"
 
 # Control: in sync, nothing is named — the drift wording is not printed unconditionally.
 if run_tool "drift-control" 0; then
-  if summary | grep -qE 'ADVISORY|DRIFT'; then fail "drift-control: drift reported on synced baselines"
-  elif ! summary | grep -qE '^  PASS .*LOC baselines drift check'; then fail "drift-control: the drift step is not PASS"
-  elif ! summary | grep -qE '^  PASS .*gate-dependency self-test'; then fail "drift-control: the harness step is not PASS"
+  if grep -qE 'ADVISORY|DRIFT' <<<"$(summary)"; then fail "drift-control: drift reported on synced baselines"
+  elif ! grep -qE '^  PASS .*LOC baselines drift check' <<<"$(summary)"; then fail "drift-control: the drift step is not PASS"
+  elif ! grep -qE '^  PASS .*gate-dependency self-test' <<<"$(summary)"; then fail "drift-control: the harness step is not PASS"
   else pass "drift-control: synced baselines — both steps PASS, no drift named, exit 0"; fi
 fi
 
@@ -1128,13 +1130,13 @@ fi
 drift_budget $((DRIFT_TEST_LOC + 1))
 drift_commit drifted
 if run_tool "drift-named" 0; then
-  if printf '%s\n' "$OUT" | grep -qF "$DEPS_WORDING"; then
+  if grep -qF "$DEPS_WORDING" <<<"$OUT"; then
     fail "drift-named: drift reported as a gate-dependency failure"
-  elif ! summary | grep -qE '^  PASS .*gate-dependency self-test'; then
+  elif ! grep -qE '^  PASS .*gate-dependency self-test' <<<"$(summary)"; then
     fail "drift-named: the gate-dependency step did not pass on drift alone"
-  elif ! summary | grep -qE '^  ADVISORY .*LOC baselines drift check'; then
+  elif ! grep -qE '^  ADVISORY .*LOC baselines drift check' <<<"$(summary)"; then
     fail "drift-named: the drift step reads as a bare PASS in the summary"
-  elif ! summary | grep -qF 'DRIFT (advisory)' || ! summary | grep -qF 'bash ci/update-loc-baselines.sh --apply'; then
+  elif ! grep -qF 'DRIFT (advisory)' <<<"$(summary)" || ! grep -qF 'bash ci/update-loc-baselines.sh --apply' <<<"$(summary)"; then
     fail "drift-named: the summary does not name the drift and the fix command"
   else pass "drift-named: drift is ADVISORY with 'DRIFT (advisory)' and the --apply command in the summary; the harness passes; exit 0"; fi
 fi
@@ -1148,9 +1150,9 @@ grep -qx 'python3 -c "import yaml"' "$DRIFTREPO/ci/update-loc-baselines.sh" ||
   cant_run "could not plant the dependency in the drift repo's update-loc-baselines.sh"
 drift_commit needs-yaml
 if run_tool "drift-real-dep" 1; then
-  if ! printf '%s\n' "$OUT" | grep -qF "ci/update-loc-baselines.sh is $DEPS_WORDING"; then
+  if ! grep -qF "ci/update-loc-baselines.sh is $DEPS_WORDING" <<<"$OUT"; then
     fail "drift-real-dep: a real dependency problem is not reported by the harness"
-  elif ! summary | grep -qE '^  FAIL\(2\) .*gate-dependency self-test'; then
+  elif ! grep -qE '^  FAIL\(2\) .*gate-dependency self-test' <<<"$(summary)"; then
     fail "drift-real-dep: the harness step did not fail"
   else pass "drift-real-dep: a third-party import in update-loc-baselines.sh still fails the harness, named as a dependency problem"; fi
 fi
@@ -1208,7 +1210,7 @@ RUN_ENV=(CARGO_TARGET_DIR="$SCRATCH/shared/chela-ci/target" GITHUB_ACTIONS=true
          RUNNER_NAME=goko-runner-chela GITHUB_ENV="$SCRATCH/leaked-github-env")
 if run_tool "target-dir-local" 0; then
   if has 'reads \$\{?(GITHUB|RUNNER)_'; then fail "target-dir-local: the ensure step was refused for reading a runner variable"
-  elif ! summary | grep -qE '^  PASS .*ensure cargo target cache dir'; then fail "target-dir-local: the ensure step is not PASS"
+  elif ! grep -qE '^  PASS .*ensure cargo target cache dir' <<<"$(summary)"; then fail "target-dir-local: the ensure step is not PASS"
   elif ! has "cargo target dir \(local run, this checkout\): $TDREPO/target"; then fail "target-dir-local: the step did not take the local arm"
   elif [ "$(cat "$SCRATCH/m-tdprobe" 2>/dev/null)" != "unset|$TDREPO" ]; then
     fail "target-dir-local: a later step saw CARGO_TARGET_DIR/PWD '$(cat "$SCRATCH/m-tdprobe" 2>/dev/null)', expected 'unset|$TDREPO'"
@@ -1351,6 +1353,16 @@ if run_tool "prereq-pyyaml" 2 --list; then
   if has 'PyYAML'; then pass "prereq-pyyaml: missing PyYAML refused with exit 2"
   else fail "prereq-pyyaml: refused for another reason"; fi
 fi
+
+# chela#736: has() finds an early match in a large OUT on every run. It used to read
+# printf through a pipe, and pipefail turned grep -q's early exit into a false miss.
+SAVED_OUT=$OUT
+OUT="sigpipe-needle"$'\n'"$(seq 300000)"
+misses=0
+for _ in $(seq 100); do has 'sigpipe-needle' || misses=$((misses + 1)); done
+if [ "$misses" -eq 0 ]; then pass "has-early-match: 100/100 runs find an early match in a large OUT"
+else fail "has-early-match: $misses/100 runs missed an early match in a large OUT"; fi
+OUT=$SAVED_OUT
 
 echo
 if [ "$FAILS" -ne 0 ]; then

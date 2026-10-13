@@ -70,8 +70,8 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 for tree in "$CLAUDE" "$CODEX"; do
   out=$(TMPDIR="$scratch" bun test "./$tree/gate/scripts/__tests__/" 2>&1) || { echo "$out" | tail -20; fail "gate tests failed under $tree"; }
-  echo "$out" | grep -qE '^ *[1-9][0-9]* pass' || { echo "$out" | tail -5; fail "no tests collected under $tree/gate/scripts/__tests__"; }
-  echo "$out" | grep -qE '^ *0 fail' || { echo "$out" | tail -20; fail "gate tests reported failures under $tree"; }
+  grep -qE '^ *[1-9][0-9]* pass' <<<"$out" || { echo "$out" | tail -5; fail "no tests collected under $tree/gate/scripts/__tests__"; }
+  grep -qE '^ *0 fail' <<<"$out" || { echo "$out" | tail -20; fail "gate tests reported failures under $tree"; }
 done
 
 # 2. rules mirror (no symlink following; both directions).
@@ -95,7 +95,7 @@ visible=0
 for dir in "${skills[@]}"; do
   n=$(basename "$dir")
   [ -f "$dir/SKILL.md" ] || fail "$dir/SKILL.md missing"
-  if frontmatter "$dir/SKILL.md" | grep -qE '^hidden:[[:space:]]*true([[:space:]]*#.*)?[[:space:]]*$'; then
+  if grep -qE '^hidden:[[:space:]]*true([[:space:]]*#.*)?[[:space:]]*$' <<<"$(frontmatter "$dir/SKILL.md")"; then
     [ ! -f "$PROMPTS/$n.md" ] || fail "$PROMPTS/$n.md exists for hidden skill '$n'"
     continue
   fi

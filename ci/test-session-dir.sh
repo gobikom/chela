@@ -336,14 +336,14 @@ elif [ "$(stat -c %a "$DET")" != 700 ] || [ "$(stat -c %a "$DET/kernel.log")" !=
     fail "session dir must be 0700 and kernel.log 0600 (got $(stat -c %a "$DET") / $(stat -c %a "$DET/kernel.log" 2>/dev/null))"
 elif [ "$(cat "$DET/pid" 2>/dev/null)" != "$DAEMON_PID" ]; then
     fail "pid file must hold the detached pid $DAEMON_PID" "$DET/pid"
-elif ! head -n 1 "$DET/events.ndjson" | grep -q '^{"seq":0,.*"type":"process_start"'; then
+elif ! grep -q '^{"seq":0,.*"type":"process_start"' <<<"$(sed -n 1p "$DET/events.ndjson")"; then
     # process_start is emitted through the runtime bundle's own emitter (the one the
     # kernel's turn observer holds): seq 0 in the spool proves they are the same emitter.
     # Holds for this run's options only: a non-fatal startup event (policy_waived,
     # mcp_init_failed) can still take seq 0 first — tracked in chela#678.
     fail "first spool line must be process_start at seq 0 (runtime emitter == spool)" \
         "$DET/events.ndjson" "$DET/kernel.log"
-elif ! head -n 1 "$DET/events.ndjson" | grep -q '"mcp_server_count":0'; then
+elif ! grep -q '"mcp_server_count":0' <<<"$(sed -n 1p "$DET/events.ndjson")"; then
     # Hermeticity guard (chela#674): the scratch CHELA_HOME has no MCP server, so a
     # non-zero count means the run read a real config again.
     fail "process_start must report mcp_server_count 0 (scratch CHELA_HOME, no MCP)" \
@@ -353,9 +353,9 @@ elif ! grep -q '"input_id":"t-end","status":"accepted"' "$DET/events.ndjson"; th
 elif ! grep -q '"type":"input_rejected","count":1,' "$DET/events.ndjson" \
     || grep -q '"input_id":"junk"' "$DET/events.ndjson"; then
     fail "the junk line must be aggregated into input_rejected, never acked" "$DET/events.ndjson"
-elif ! printf '%s' "$LAST" | grep -q '"type":"process_end"' \
-    || ! printf '%s' "$LAST" | grep -q '"exit_code":0' \
-    || printf '%s' "$LAST" | grep -q '"reason"'; then
+elif ! grep -q '"type":"process_end"' <<<"$LAST" \
+    || ! grep -q '"exit_code":0' <<<"$LAST" \
+    || grep -q '"reason"' <<<"$LAST"; then
     fail "last event must be process_end with exit_code 0 and no reason" "$DET/events.ndjson" "$DET/kernel.log"
 elif [ "$(cat "$DET/status" 2>/dev/null)" != ended ]; then
     fail "status must be ended" "$DET/status" "$DET/kernel.log"

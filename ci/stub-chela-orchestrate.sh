@@ -32,7 +32,7 @@ fi
 # Extract nonce from prompt for decision stub tests
 NONCE=""
 if [ "${STUB_NONCE_FROM_PROMPT:-0}" = "1" ] && [ -n "$PROMPT" ]; then
-    NONCE=$(echo "$PROMPT" | grep -oP 'DECISION:\K[^:]+' | head -1)
+    NONCE=$(grep -oP 'DECISION:\K[^:]+' <<<"$PROMPT" | sed -n 1p)
 fi
 SUMMARY="${STUB_SUMMARY:-task done}"
 [ -n "$NONCE" ] && SUMMARY="DECISION:${NONCE}:${STUB_DECISION:-ABORT}"
