@@ -197,12 +197,57 @@ fn mock_provider(command: String) -> String {
     url
 }
 
+/// The events a test has read, and which of them a wait has already returned.
+///
+/// Invariant: an event read while waiting for one thing is never lost to a later
+/// wait for another. Each wait returns the first event, in the order read, that no
+/// earlier wait returned and that matches, however many events were read past it.
+/// (chela#702 class: the kernel may write a denied call's `tool_result` before the
+/// answer's `input_ack`; the wait for the ack used to discard the result, and the
+/// wait for the result then timed out, CI run 38387690497.)
+#[derive(Default)]
+struct Inbox {
+    returned: Vec<bool>,
+}
+
+impl Inbox {
+    /// The first event of `events` (everything read so far, in order) that no
+    /// earlier call returned and that `matches`, now marked as returned.
+    fn take(&mut self, events: &[Value], matches: impl Fn(&Value) -> bool) -> Option<Value> {
+        self.returned.resize(events.len(), false);
+        let at = (0..events.len()).find(|&i| !self.returned[i] && matches(&events[i]))?;
+        self.returned[at] = true;
+        Some(events[at].clone())
+    }
+}
+
+/// Reads `events` into `seen` until `inbox` holds a match for `matches` (checked
+/// before reading, so an event read by an earlier wait counts), or until `limit`
+/// passes or the stream ends: `None`.
+fn next_event(
+    events: &Receiver<Value>,
+    seen: &mut Vec<Value>,
+    inbox: &mut Inbox,
+    matches: impl Fn(&Value) -> bool,
+    limit: Duration,
+) -> Option<Value> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(event) = inbox.take(seen, &matches) {
+            return Some(event);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        seen.push(events.recv_timeout(left).ok()?);
+    }
+}
+
 struct Session {
     child: Child,
     stderr: Stderr,
     stdin: ChildStdin,
     events: Receiver<Value>,
     seen: Vec<Value>,
+    inbox: Inbox,
     key: SessionKey,
     n: u64,
     root: PathBuf,
@@ -268,6 +313,7 @@ impl Session {
             stdin,
             events,
             seen: Vec::new(),
+            inbox: Inbox::default(),
             key,
             n: 0,
             root,
@@ -293,22 +339,19 @@ impl Session {
         matches: impl Fn(&Value) -> bool,
         limit: Duration,
     ) -> Value {
-        let deadline = Instant::now() + limit;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
-                Ok(event) => {
-                    self.seen.push(event.clone());
-                    if matches(&event) {
-                        return event;
-                    }
-                }
-                Err(_) => panic!(
-                    "timed out after {limit:?} waiting for {what}; {}\nsaw {:#?}",
-                    timeout_report(&mut self.child, &self.stderr),
-                    self.seen
-                ),
-            }
+        match next_event(
+            &self.events,
+            &mut self.seen,
+            &mut self.inbox,
+            matches,
+            limit,
+        ) {
+            Some(event) => event,
+            None => panic!(
+                "timed out after {limit:?} waiting for {what}; {}\nsaw {:#?}",
+                timeout_report(&mut self.child, &self.stderr),
+                self.seen
+            ),
         }
     }
 
@@ -346,6 +389,28 @@ impl Session {
     }
 }
 
+/// AC-649-K: an allowed call does not run before its signed answer is accepted.
+/// Checked by state, not by stream order: the reader hands an accepted decision
+/// to the waiting gate before it writes the `input_ack` (reader.rs, approvals.rs),
+/// so the call's `tool_result` may come before the ack (chela#702, #726).
+/// Called once every earlier answer was handled and before the signed one is sent.
+/// It is deterministic together with the test's other two checks:
+/// - this absence check alone could miss a wrongly accepted earlier answer whose
+///   tool has not written yet;
+/// - but accepting that answer removes the pending request, so the signed answer
+///   would then be refused (`unknown_request`) and its `accepted` assert fails;
+/// - and `ran.log` must count exactly one run after the signed answer.
+fn assert_not_run_yet(root: &Path, seen: &[Value]) {
+    assert!(
+        !root.join("ran.log").exists(),
+        "the call ran before its signed answer was sent"
+    );
+    assert!(
+        !seen.iter().any(|e| e["type"] == "tool_result"),
+        "a tool_result came before the signed answer was sent: {seen:#?}"
+    );
+}
+
 fn answer(request: &Value, id: &str, decision: &str) -> Value {
     json!({
         "type": "approval_answer", "id": id,
@@ -380,6 +445,8 @@ fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let ack = session.ack("mismatch");
     assert_eq!(ack["status"], "rejected");
     assert_eq!(ack["reason"], "action_mismatch");
+    // Both earlier answers were handled (the reader takes frames in order).
+    assert_not_run_yet(&session.root, &session.seen);
 
     session.send(answer(&request, "a1", "allow"));
     assert_eq!(session.ack("a1")["status"], "accepted");
@@ -424,6 +491,54 @@ fn a_kernel_that_never_exits_fails_the_test() {
         .expect("spawn sleep");
     let stderr = Stderr::drain(&mut child);
     wait_exit(&mut child, &stderr, Duration::from_secs(1));
+}
+
+/// chela#702 class, forced: the kernel writes a denied call's `tool_result` before
+/// the answer's `input_ack`. The wait for the ack reads past the result, and the
+/// wait for the result that follows still gets it, exactly once. The spool
+/// harness takes events by the same rule.
+#[test]
+fn an_event_read_past_by_one_wait_is_returned_to_the_next() {
+    let (sender, events) = mpsc::channel();
+    sender
+        .send(json!({"type": "tool_result", "id": "toolu_1"}))
+        .expect("send");
+    sender
+        .send(json!({"type": "input_ack", "input_id": "a1"}))
+        .expect("send");
+    drop(sender);
+    let (mut seen, mut inbox) = (Vec::new(), Inbox::default());
+    let mut wait = |matches: &dyn Fn(&Value) -> bool| {
+        next_event(
+            &events,
+            &mut seen,
+            &mut inbox,
+            matches,
+            Duration::from_secs(1),
+        )
+    };
+    let ack = wait(&|e| e["type"] == "input_ack" && e["input_id"] == "a1");
+    assert_eq!(ack.map(|e| e["input_id"].clone()), Some(json!("a1")));
+    let result = wait(&|e| e["type"] == "tool_result");
+    assert_eq!(
+        result.map(|e| e["id"].clone()),
+        Some(json!("toolu_1")),
+        "lost"
+    );
+    assert_eq!(
+        wait(&|e| e["type"] == "tool_result"),
+        None,
+        "returned twice"
+    );
+
+    let spool = [json!({"type": "tool_result"}), json!({"type": "input_ack"})];
+    let mut inbox = Inbox::default();
+    assert!(inbox.take(&spool, |e| e["type"] == "input_ack").is_some());
+    assert!(
+        inbox.take(&spool, |e| e["type"] == "tool_result").is_some(),
+        "lost"
+    );
+    assert!(inbox.take(&spool, |e| e["type"] == "tool_result").is_none());
 }
 
 /// A denied call never runs, and its result says so.
@@ -506,7 +621,7 @@ struct SpoolSession {
     dir: PathBuf,
     root: PathBuf,
     key: SessionKey,
-    read: usize,
+    inbox: Inbox,
 }
 
 impl SpoolSession {
@@ -567,7 +682,7 @@ impl SpoolSession {
             dir,
             root,
             key,
-            read: 0,
+            inbox: Inbox::default(),
         };
         session.wait_for("process_start", |e| e["type"] == "process_start");
         session
@@ -593,9 +708,8 @@ impl SpoolSession {
         let deadline = Instant::now() + EVENT_WAIT;
         loop {
             let events = self.events();
-            if let Some(found) = events[self.read..].iter().position(&matches) {
-                self.read += found + 1;
-                return events[self.read - 1].clone();
+            if let Some(event) = self.inbox.take(&events, &matches) {
+                return event;
             }
             if Instant::now() >= deadline {
                 panic!(
@@ -676,6 +790,7 @@ fn a_pending_approval_survives_a_reattach_and_stays_answerable() {
         e["type"] == "input_ack" && e["input_id"] == "old"
     });
     assert_eq!(ack["status"], "rejected", "{ack}");
+    assert_not_run_yet(&session.root, &session.events());
     let mut fresh = answer(&request, "a1", "allow");
     fresh["epoch"] = json!(second);
     fresh["n"] = json!(1);
