@@ -26,12 +26,9 @@ env:
   # the gate hard-fails when bun is missing rather than skipping, so the PATH entry is
   # load-bearing (chela#465 review).
   PATH: /home/goko/.cargo/bin:/home/goko/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
-  # chela#667: persistent target dir outside the workspace so incremental cargo builds
-  # survive checkout's `git clean -ffdx`. The gate-dependency self-test and the dedicated
-  # cargo steps both benefit (~25 min cold → ~15 min warm). Cargo itself handles stale
-  # caches — a Cargo.lock change recompiles only what changed. Cleanup: rm -rf the dir,
-  # or let disk-hygiene handle it.
-  CARGO_TARGET_DIR: /home/goko/.cache/chela-ci/target
+  # chela#667: CARGO_TARGET_DIR is a persistent dir outside the workspace so incremental
+  # cargo builds survive checkout's `git clean -ffdx` (~25 min cold → ~15 min warm). It is
+  # set per runner by the `ensure cargo target cache dir` step below, not here (chela#708).
 
 jobs:
   check:
@@ -54,8 +51,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
+      # target/ under tools/local-gates.sh. A dir shared by goko-runner-chela,
+      # goko-runner-chela-2 and local runs let one execute binaries another compiled, with
+      # env!("CARGO_MANIFEST_DIR") baked to the other checkout (run 38374250347). The logic and
+      # its refusals live in the script, so this run: text reads no runner variable and
+      # local-gates can reproduce the step. Self-test: ci/test-ci-target-dir.sh.
       - name: ensure cargo target cache dir
-        run: mkdir -p "$CARGO_TARGET_DIR"
+        run: bash scripts/ci-target-dir.sh
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
       # dependency explicit instead of trusting the runner image to keep shipping it.
       - name: install gate dependencies
@@ -248,6 +251,9 @@ jobs:
       # failing, skipped or unresolvable step is never reported as verified.
       - name: local-gates self-test (chela#631)
         run: ci/test-local-gates.sh
+      # chela#708: both arms of the per-run cargo target dir, and every refusal.
+      - name: ci-target-dir self-test (chela#708)
+        run: ci/test-ci-target-dir.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.

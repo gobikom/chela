@@ -1156,6 +1156,67 @@ if run_tool "drift-real-dep" 1; then
 fi
 TOOL=$SAVED_TOOL
 
+# --- chela#708: a local gate run builds into its own checkout's target/, never a shared dir ---
+# #706 set CARGO_TARGET_DIR in the workflow's env:, which this tool composes into every step,
+# so local runs on goko shared CI's dir and ran a binary a CI job had built seconds earlier.
+# Two halves: the real workflow's env layers set no CARGO_TARGET_DIR, and the real `ensure
+# cargo target cache dir` step (its text taken from ci.yml, run with the real
+# scripts/ci-target-dir.sh) is reproducible here and takes the local arm, even with a shared
+# dir and the runner's variables in the caller's environment.
+CASES=$((CASES + 1))
+if python3 - <<'PY'
+import sys, yaml
+wf = yaml.safe_load(open(".github/workflows/ci.yml"))
+layers = [("workflow", wf.get("env") or {}), ("job check", wf["jobs"]["check"].get("env") or {})]
+layers += [("step " + repr(s.get("name")), s.get("env") or {}) for s in wf["jobs"]["check"]["steps"]]
+bad = [where for where, env in layers if "CARGO_TARGET_DIR" in env]
+sys.exit("CARGO_TARGET_DIR set in: " + ", ".join(bad) if bad else 0)
+PY
+then pass "no-shared-target-env: no env: layer of the real check job sets CARGO_TARGET_DIR"
+else fail "no-shared-target-env: the real workflow sets CARGO_TARGET_DIR, which this tool would compose into every local step"
+fi
+
+TDREPO="$SCRATCH/tdrepo"
+mkdir -p "$TDREPO/tools" "$TDREPO/scripts" "$TDREPO/.github/workflows"
+cp "$REAL_TOOL" "$TDREPO/tools/"
+cp -p scripts/ci-target-dir.sh "$TDREPO/scripts/"
+python3 - "$TDREPO/.github/workflows/ci.yml" "$FIXPATH" "$SCRATCH/m-tdprobe" <<'PY' ||
+import sys, yaml
+out, path, probe = sys.argv[1:]
+steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check"]["steps"]
+ensure = [s for s in steps if s.get("name") == "ensure cargo target cache dir"]
+if len(ensure) != 1:
+    sys.exit("step 'ensure cargo target cache dir' not found exactly once in the real check job")
+yaml.safe_dump({"env": {"PATH": path},
+                "jobs": {"check": {"steps": [
+                    {"name": ensure[0]["name"], "run": ensure[0]["run"]},
+                    {"name": "probe", "run": 'printf "%s|%s\\n" "${CARGO_TARGET_DIR:-unset}" "$PWD" > ' + probe}]}}},
+               open(out, "w"), sort_keys=False, allow_unicode=True)
+PY
+  cant_run "the target-dir fixture's workflow could not be built from the real check job"
+tdg() { git -C "$TDREPO" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \
+          -c init.defaultBranch=main "$@" >/dev/null 2>&1 || cant_run "git $* failed in the target-dir repo"; }
+tdg init -q
+tdg add -A
+tdg commit -q -m one
+tdg update-ref refs/remotes/origin/main HEAD
+TDREPO=$(cd "$TDREPO" && pwd -P)
+SAVED_TOOL=$TOOL
+TOOL="$TDREPO/tools/local-gates.sh"
+reset_markers
+RUN_ENV=(CARGO_TARGET_DIR="$SCRATCH/shared/chela-ci/target" GITHUB_ACTIONS=true
+         RUNNER_NAME=goko-runner-chela GITHUB_ENV="$SCRATCH/leaked-github-env")
+if run_tool "target-dir-local" 0; then
+  if has 'reads \$\{?(GITHUB|RUNNER)_'; then fail "target-dir-local: the ensure step was refused for reading a runner variable"
+  elif ! summary | grep -qE '^  PASS .*ensure cargo target cache dir'; then fail "target-dir-local: the ensure step is not PASS"
+  elif ! has "cargo target dir \(local run, this checkout\): $TDREPO/target"; then fail "target-dir-local: the step did not take the local arm"
+  elif [ "$(cat "$SCRATCH/m-tdprobe" 2>/dev/null)" != "unset|$TDREPO" ]; then
+    fail "target-dir-local: a later step saw CARGO_TARGET_DIR/PWD '$(cat "$SCRATCH/m-tdprobe" 2>/dev/null)', expected 'unset|$TDREPO'"
+  elif [ -e "$SCRATCH/shared" ] || [ -e "$SCRATCH/leaked-github-env" ]; then fail "target-dir-local: the caller's shared dir or GITHUB_ENV was used"
+  else pass "target-dir-local: the real ensure step runs here, takes the local arm, and no later step inherits the caller's shared CARGO_TARGET_DIR"; fi
+fi
+TOOL=$SAVED_TOOL
+
 # --- I2: the result is bound to the commit CI would test --------------------------------
 wf touchtree <<YML
 jobs:

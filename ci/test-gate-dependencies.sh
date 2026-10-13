@@ -98,6 +98,11 @@ EXTERNAL_TOOLS="jq yq"
 #                                under the shim for the right reason — the same shape as
 #                                test-auth-negative.sh above. A missing cargo or python3
 #                                exits 2 (harness), never a silent pass (chela#651 P1a).
+#   ci-target-dir.sh             pure bash + mkdir: picks the cargo target dir for a gate run
+#                                (chela#708). No-arg run outside Actions is its local arm,
+#                                which checks CARGO_TARGET_DIR is unset — no module, no tool.
+#   test-ci-target-dir.sh        its self-test: bash + env/mktemp/grep, both arms and every
+#                                refusal against scratch dirs; no python, no network.
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -116,6 +121,8 @@ ci/update-loc-baselines.sh
 ci/test-vendored-skills.sh
 ci/test-bench-branch-check.sh
 ci/test-session-dir.sh
+scripts/ci-target-dir.sh
+ci/test-ci-target-dir.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
