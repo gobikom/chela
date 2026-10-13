@@ -64,7 +64,7 @@ trap cleanup EXIT
 
 echo "SESSION-DIR: building chela"
 cargo build --quiet --locked -p chela
-BIN="$(pwd)/target/debug/chela"
+BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 [ -x "$BIN" ] || {
     echo "SESSION-DIR FAILED: $BIN not built or not executable"
     exit 2

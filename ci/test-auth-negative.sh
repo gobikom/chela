@@ -29,7 +29,7 @@ NON_ANTHROPIC_UNSETS=(-u OPENAI_API_KEY -u GLM_API_KEY -u CHATGPT_CODEX_TOKEN)
 
 echo "AUTH-NEGATIVE: building chela"
 cargo build --quiet -p chela
-BIN=$(pwd)/target/debug/chela
+BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 [ -x "$BIN" ] || {
   echo "AUTH-NEGATIVE FAILED: $BIN not built or not executable"
   exit 2

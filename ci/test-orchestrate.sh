@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 STUB="$(pwd)/ci/stub-chela-orchestrate.sh"
-CHELA="$(pwd)/target/debug/chela"
+CHELA="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 SCRATCH_PREFIX="${TMPDIR:-/tmp}/orch-test-$$"
 
 new_scratch() {

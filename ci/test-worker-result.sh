@@ -14,7 +14,7 @@ trap 'rm -rf "$SCRATCH"' EXIT
 
 echo "WORKER-RESULT: building default chela (debug)"
 cargo build --quiet -p chela
-BIN=$(pwd)/target/debug/chela
+BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 [ -x "$BIN" ] || {
   echo "WORKER-RESULT FAILED: $BIN not built or not executable"
   exit 2

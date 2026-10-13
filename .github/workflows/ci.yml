@@ -26,6 +26,12 @@ env:
   # the gate hard-fails when bun is missing rather than skipping, so the PATH entry is
   # load-bearing (chela#465 review).
   PATH: /home/goko/.cargo/bin:/home/goko/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
+  # chela#667: persistent target dir outside the workspace so incremental cargo builds
+  # survive checkout's `git clean -ffdx`. The gate-dependency self-test and the dedicated
+  # cargo steps both benefit (~25 min cold → ~15 min warm). Cargo itself handles stale
+  # caches — a Cargo.lock change recompiles only what changed. Cleanup: rm -rf the dir,
+  # or let disk-hygiene handle it.
+  CARGO_TARGET_DIR: /home/goko/.cache/chela-ci/target
 
 jobs:
   check:
@@ -40,11 +46,16 @@ jobs:
     # vendor gates added). Total ~12m as of chela#484 (was ~11m at chela#350). Runner
     # contention (concurrent PR jobs sharing the same self-hosted runner) adds ~3-4m,
     # pushing past 15m consistently. 20m proved insufficient after #489 (+570 LOC across
-    # 5 crates): 4 consecutive cancellations on PR #499. 30m keeps a ~1.5x margin;
-    # next growth should add a cargo cache step rather than bumping again.
+    # 5 crates): 4 consecutive cancellations on PR #499. chela#667: CARGO_TARGET_DIR now
+    # points at a persistent dir outside the workspace so incremental builds survive
+    # checkout. Measured: gate-dependency self-test ~3 min (was ~9 min cold), cargo test
+    # ~2 min (was ~6 min cold), total ~15 min (was ~25 min). 30m keeps a 2x margin even
+    # under host load ≥ 20.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: ensure cargo target cache dir
+        run: mkdir -p "$CARGO_TARGET_DIR"
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
       # dependency explicit instead of trusting the runner image to keep shipping it.
       - name: install gate dependencies
