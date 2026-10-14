@@ -71,7 +71,14 @@ or the merger instead of by the executor, during chela#545 and after it:
   (soul-orchestra merger-policy `by_class.loc_bump`, chela#668 decision 3) and no approval
   from นุด is involved. Adding one new crate is such a bump too (measured from zero,
   soul-orchestra#1319). A PR that removes or renames a crate or budget key, adds more than one
-  crate, lowers a cap, or changes the LOC counter or its CI files is not. Never move code between crates to fit a cap. `[test_loc_baseline]` changes only through `ci/update-loc-baselines.sh
+  crate, lowers a cap, or changes the LOC counter or its CI files is not. Raising `[total]` is
+  also bounded by an epic's envelope (soul-orchestra merger-policy `by_class.envelope_raise`,
+  chela#729). The ORIGINAL is `original` in `loc-envelope.toml` on the default branch, and
+  Merger self-raises `[total]` only up to +2% of it, never of the last raise. Such a PR names
+  the epic and the ACs that need the code, records an honest-trim attempt, and leaves
+  `loc-envelope.toml` alone. A raise beyond 2% is a STOP for the epic owner. Only a PR that
+  changes `loc-envelope.toml` and nothing else, judged on a decision of นุด typed in the merger
+  session, moves the ORIGINAL. With no `loc-envelope.toml` no envelope binds. Never move code between crates to fit a cap. `[test_loc_baseline]` changes only through `ci/update-loc-baselines.sh
   --apply`, with the `# old -> new (chela#N): why` comment it asks for, and flagged in
   the PR for review.
 - Every new `*.rs` under `crates/*/src` needs a row in `vendor/MANIFEST.md` — for new
