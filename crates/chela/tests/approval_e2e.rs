@@ -174,7 +174,8 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 }
 
 /// The mock with `first` as the reply to a request without a tool_result; every
-/// request body is kept in `bodies`.
+/// request body is kept in `bodies`. `first` may script several replies joined by
+/// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.
 fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -187,11 +188,11 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                     return;
                 };
                 bodies.lock().expect("bodies").push(body.clone());
-                let reply = if body.contains(r#""type":"tool_result""#) {
-                    text_sse()
-                } else {
-                    first
-                };
+                let results = body.matches(r#""type":"tool_result""#).count();
+                let reply = first
+                    .split('\u{1e}')
+                    .nth(results)
+                    .map_or_else(text_sse, str::to_string);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
@@ -1121,23 +1122,15 @@ fn a_pending_plan_survives_a_reattach() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// chela#651 P1d (C, 1.39.19, interim): mid-execution decisions (dispatch rows 10
-/// and 11) arrive with P1d-2; an approved plan's step or plan cancel is acked
-/// `unsupported_in_this_phase` and changes nothing.
+/// B20 (e2e): an approved plan still Active when the session ends gets
+/// `plan_progress{no_human}` before `process_end`, and nothing after it.
 #[test]
-fn active_plan_step_decision_is_unsupported_until_p1d2() {
+fn an_active_plan_ends_no_human_before_process_end() {
     let mut session = Session::start_with("plan-active", plan_sse, true);
     session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
     let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
     session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
     session.wait_for("tool_result", |e| e["type"] == "tool_result");
-    for (id, body) in [
-        ("d2", json!({"step_id": "s1", "decision": "retry"})),
-        ("d3", json!({"decision": "cancel"})),
-    ] {
-        session.send(plan_decision(id, &proposal, body));
-        assert_eq!(session.ack(id)["reason"], "unsupported_in_this_phase");
-    }
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
     let (events, _, root) = session.finish();
     let ends: Vec<&Value> = events
@@ -1203,5 +1196,278 @@ fn an_end_frame_mid_proposal_resolves_it_no_human() {
         .filter(|e| e["type"] == "plan_resolved")
         .count();
     assert_eq!(resolutions, 1, "{events:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// AC-649-AG (P1d-2): the model reports steps; the human retries a failed step,
+/// cancels another and then the plan; each decision is a `plan_progress` event,
+/// an invalid one is `invalid_transition`, and the next prompt carries the notes
+/// (rule 2: after the plan cancel only the plan note).
+#[test]
+fn step_and_plan_decisions_reach_the_model_as_notes() {
+    let step =
+        |status: &str| tool_call_sse("plan_step", &json!({"step_id": "s1", "status": status}));
+    let script =
+        move |root: &Path| [plan_sse(root), step("started"), step("failed")].join("\u{1e}");
+    let mut session = Session::start_with("plan-steps", script, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    let both = json!({"plan_hash": proposal["plan_hash"], "decisions": {"s1": "approve", "s2": "approve"}});
+    session.send(plan_decision("d1", &proposal, both));
+    let progress = |status: &'static str| {
+        move |e: &Value| e["type"] == "plan_progress" && e["status"] == status
+    };
+    session.wait_for("s1 failed", progress("failed"));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let decide = |step: Option<&str>, kind: &str| match step {
+        Some(step) => json!({"step_id": step, "decision": kind}),
+        None => json!({"decision": kind}),
+    };
+    session.send(plan_decision("d2", &proposal, decide(Some("s2"), "retry")));
+    assert_eq!(session.ack("d2")["reason"], "invalid_transition");
+    session.send(plan_decision("d3", &proposal, decide(Some("s1"), "retry")));
+    session.wait_for("s1 retry", progress("retry_requested"));
+    session.send(plan_decision("d4", &proposal, decide(Some("s2"), "cancel")));
+    let cancelled = session.wait_for("s2 cancelled", progress("cancelled"));
+    assert_eq!(cancelled["step_id"], "s2");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "go on"}));
+    session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    let id = proposal["plan_id"].as_str().expect("id");
+    let last = |bodies: &Arc<Mutex<Vec<String>>>| {
+        bodies
+            .lock()
+            .expect("bodies")
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let body = last(&session.bodies);
+    assert!(
+        body.contains(&format!("[plan] {id} step s1: the user asked to retry it.")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "[plan] {id} step s2: the user cancelled this step."
+        )),
+        "{body}"
+    );
+    session.send(plan_decision("d5", &proposal, decide(Some("s1"), "cancel")));
+    session.send(plan_decision("d6", &proposal, decide(None, "cancel")));
+    session.wait_for("plan cancelled", |e| {
+        e["type"] == "plan_progress" && e["status"] == "cancelled" && e.get("step_id").is_none()
+    });
+    session.send(json!({"type": "prompt", "id": "p3", "text": "and now"}));
+    session.wait_for("turn_end 3", |e| e["type"] == "turn_end");
+    let body = last(&session.bodies);
+    assert!(
+        body.contains(&format!(
+            "[plan] {id}: the user cancelled the plan; stop executing its steps."
+        )),
+        "{body}"
+    );
+    assert!(
+        !body.contains(&format!(
+            "[plan] {id} step s1: the user cancelled this step."
+        )),
+        "rule 2: {body}"
+    );
+    let (events, _, root) = session.finish();
+    let resolutions = events
+        .iter()
+        .filter(|e| e["type"] == "plan_resolved")
+        .count();
+    assert_eq!(resolutions, 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Rule 4 (B20-style): a note no turn will read is discarded at teardown and
+/// counted in kernel.log (stderr), never silently lost.
+#[test]
+fn a_note_left_at_teardown_is_discarded_and_logged() {
+    let step =
+        |status: &str| tool_call_sse("plan_step", &json!({"step_id": "s1", "status": status}));
+    let script = move |root: &Path| [plan_sse(root), step("started")].join("\u{1e}");
+    let mut session = Session::start_with("plan-discard", script, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(plan_decision(
+        "d2",
+        &proposal,
+        json!({"step_id": "s1", "decision": "cancel"}),
+    ));
+    session.wait_for("s1 cancelled", |e| {
+        e["type"] == "plan_progress" && e["status"] == "cancelled"
+    });
+    let (_, stderr, root) = session.finish();
+    assert!(
+        stderr.contains("chela: 1 plan note(s) discarded at teardown"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The mock's script for B7/B10: propose, report s1 started, then a bash call that
+/// waits for approval (`tool_tiers.bash = require_approval`).
+fn plan_then_approval_sse(root: &Path) -> String {
+    let started = tool_call_sse("plan_step", &json!({"step_id": "s1", "status": "started"}));
+    let work = bash_call_sse(&format!("echo ran >> {}/ran.log", root.display()));
+    [plan_sse(root), started, work].join("\u{1e}")
+}
+
+/// `(step_id, status)` of every `plan_progress` event, in order.
+fn plan_progress(events: &[Value]) -> Vec<(Value, Value)> {
+    let progress = events.iter().filter(|e| e["type"] == "plan_progress");
+    progress
+        .map(|e| (e["step_id"].clone(), e["status"].clone()))
+        .collect()
+}
+
+/// P1d-2 B7: an interrupt mid-step ends the turn but leaves the plan unchanged: s1
+/// stays `started` (a retry is still `invalid_transition`, a cancel still applies)
+/// and the interrupt itself emits no plan event.
+#[test]
+fn an_interrupt_mid_step_leaves_the_plan_unchanged() {
+    let mut session = Session::start_with("plan-b7", plan_then_approval_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
+    session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    session.send(json!({"type": "interrupt", "id": "i1"}));
+    let end = session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(end["stop_reason"], "interrupted", "{end}");
+    let step = |kind: &str| json!({"step_id": "s1", "decision": kind});
+    session.send(plan_decision("d2", &proposal, step("retry")));
+    assert_eq!(
+        session.ack("d2")["reason"],
+        "invalid_transition",
+        "s1 is still started"
+    );
+    session.send(plan_decision("d3", &proposal, step("cancel")));
+    assert_eq!(session.ack("d3")["status"], "accepted");
+    let (events, _, root) = session.finish();
+    assert_eq!(
+        plan_progress(&events),
+        vec![
+            (json!("s1"), json!("started")),
+            (json!("s1"), json!("cancelled")),
+            (Value::Null, json!("no_human")),
+        ]
+    );
+    assert!(
+        !root.join("ran.log").exists(),
+        "the interrupted call never ran"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d-2 B10: an approval interleaved with plan decisions. The two registries are
+/// independent: while the approval waits, plan decisions are acked by the plan
+/// table, an answer naming the plan is `unknown_request`, and the real answer
+/// still runs the call once.
+#[test]
+fn an_approval_interleaved_with_plan_decisions_is_acked_on_its_own_merits() {
+    let mut session = Session::start_with("plan-b10", plan_then_approval_sse, true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    session.send(plan_decision("d1", &proposal, approve_s1(&proposal)));
+    let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    let step = |kind: &str| json!({"step_id": "s1", "decision": kind});
+    session.send(plan_decision("d2", &proposal, step("retry")));
+    assert_eq!(session.ack("d2")["reason"], "invalid_transition");
+    let mut crossed = answer(&request, "a0", "allow");
+    crossed["request_id"] = proposal["plan_id"].clone();
+    session.send(crossed);
+    assert_eq!(session.ack("a0")["reason"], "unknown_request");
+    session.send(plan_decision("d3", &proposal, step("cancel")));
+    assert_eq!(session.ack("d3")["status"], "accepted");
+    session.send(answer(&request, "a1", "allow"));
+    assert_eq!(session.ack("a1")["status"], "accepted");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "tool_result")
+        .collect();
+    assert_eq!(
+        results.last().map(|e| &e["is_error"]),
+        Some(&json!(false)),
+        "{results:?}"
+    );
+    assert_eq!(
+        plan_progress(&events),
+        vec![
+            (json!("s1"), json!("started")),
+            (json!("s1"), json!("cancelled")),
+            (Value::Null, json!("no_human")),
+        ]
+    );
+    let ran = std::fs::read_to_string(root.join("ran.log")).unwrap_or_default();
+    assert_eq!(ran.matches("ran").count(), 1, "ran exactly once");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// P1d-2 B9 (AC-649-U): reattach mid-execution. A new client that replays the
+/// event spool rebuilds the plan state (s1 failed, s2 approved); an old-epoch step
+/// decision is `stale_attach`; T7 and T8 under the new epoch are accepted.
+#[test]
+fn a_reattach_mid_execution_rebuilds_the_plan_and_takes_new_epoch_decisions() {
+    let step =
+        |status: &str| tool_call_sse("plan_step", &json!({"step_id": "s1", "status": status}));
+    let script =
+        move |root: &Path| [plan_sse(root), step("started"), step("failed")].join("\u{1e}");
+    let mut session = SpoolSession::start_with("plan-b9", script);
+    let first = session.hello(0, "c1");
+    session
+        .append(&json!({"type": "prompt", "id": "p1", "epoch": first, "n": 1, "text": "plan it"}));
+    let proposal = session.wait_for("plan_proposed", |e| e["type"] == "plan_proposed");
+    let both = json!({"plan_hash": proposal["plan_hash"], "decisions": {"s1": "approve", "s2": "approve"}});
+    let frame = |id: &str, epoch: u64, n: u64, body: Value| {
+        let mut frame = plan_decision(id, &proposal, body);
+        frame["epoch"] = json!(epoch);
+        frame["n"] = json!(n);
+        frame
+    };
+    session.append(&frame("d1", first, 2, both));
+    session.wait_for("s1 failed", |e| {
+        e["type"] == "plan_progress" && e["status"] == "failed"
+    });
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let second = session.hello(first, "c2");
+    // The new client folds the whole spool, as T5 would.
+    let mut state = std::collections::BTreeMap::new();
+    for event in session.events() {
+        if event["type"] == "plan_resolved" {
+            for id in event["approved"].as_array().into_iter().flatten() {
+                state.insert(
+                    id.as_str().unwrap_or_default().to_string(),
+                    "approved".to_string(),
+                );
+            }
+        } else if event["type"] == "plan_progress" && event["step_id"].is_string() {
+            let id = event["step_id"].as_str().unwrap_or_default().to_string();
+            state.insert(id, event["status"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    let expected = [("s1", "failed"), ("s2", "approved")];
+    let expected = expected.map(|(id, status)| (id.to_string(), status.to_string()));
+    assert_eq!(state, expected.into_iter().collect());
+    let decide = |step: &str, kind: &str| json!({"step_id": step, "decision": kind});
+    session.append(&frame("old", first, 3, decide("s1", "retry")));
+    let ack = session.wait_for("ack old", |e| {
+        e["type"] == "input_ack" && e["input_id"] == "old"
+    });
+    assert_eq!(ack["reason"], "stale_attach", "{ack}");
+    session.append(&frame("d2", second, 1, decide("s1", "retry")));
+    session.wait_for("s1 retry", |e| {
+        e["type"] == "plan_progress" && e["status"] == "retry_requested" && e["step_id"] == "s1"
+    });
+    session.append(&frame("d3", second, 2, decide("s2", "cancel")));
+    session.wait_for("s2 cancelled", |e| {
+        e["type"] == "plan_progress" && e["status"] == "cancelled" && e["step_id"] == "s2"
+    });
+    let (_, _, root) = session.finish(second, 3);
     let _ = std::fs::remove_dir_all(root);
 }

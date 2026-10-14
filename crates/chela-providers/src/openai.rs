@@ -512,3 +512,36 @@ mod cached_tokens_tests {
         assert_eq!((u.input_tokens, u.cache_read_input_tokens), (0, 100));
     }
 }
+
+#[cfg(test)]
+mod plan_note_tests {
+    use super::*;
+    use chela_context::{ContentBlock, ConversationMessage};
+
+    /// chela#651 P1d-2 B18 (OpenAI): a plan note after a tool batch reaches the
+    /// request as its own `user` message after the `tool` message (a block inside
+    /// the tool message would be dropped).
+    #[test]
+    fn a_plan_note_after_tool_results_is_its_own_user_message() {
+        let messages = vec![
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "read_file".into(),
+                input: "{}".into(),
+            }]),
+            ConversationMessage::tool_result("t1", "read_file", "contents", false),
+            ConversationMessage::user_text(
+                "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
+            ),
+        ];
+        let out = messages_to_openai(None, &messages);
+        let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["assistant", "tool", "user"]);
+        assert_eq!(
+            out[2].content,
+            Some(Value::String(
+                "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.".into()
+            ))
+        );
+    }
+}

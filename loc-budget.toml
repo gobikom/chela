@@ -374,7 +374,12 @@ chela-policy = 2780
 # Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
 # relayed by PSak (verified in the merger session). Within the 48100 Phase 1
 # total, per-crate caps may be rebalanced without asking; over it, stop and ask.
-chela-transport = 4780
+# 4780 -> 4830 (epic chela#651 P1d-2, 1.39.20, a loc_bump; first use): step reports, step
+# decisions (retry, cancel) and the plan-notes queue in the plan registry. P1d-2 measures
+# 4823. Within the N8 and N9 Phase 1 total (issue 651 comments 6150259178 and
+# 6159141499; N9 typed by นุด in the merger session, verified by PSak). The per-crate split
+# is merger's decision on measured numbers (chela#687). No other cap lowered.
+chela-transport = 4830
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -547,7 +552,12 @@ chela-rpc = 1540
 # --approval-channel, process_end.exit_code equal to the exit status. C measures 7111
 # (7017 after B). Approved: นุด 2026-10-13, N7 option A — issue 651 comment 6147788050
 # (typed in the merger session 21:24 BKK, verified by PSak). No other cap lowered.
-chela = 7120
+# 7120 -> 7160 (epic chela#651 P1d-2, 1.39.20, a loc_bump; first use): plan_step offered
+# with --approval-channel, the gate forwards step reports and drains plan notes, notes
+# prepended to the next prompt, teardown discard logged. P1d-2 measures 7149. Within the
+# N8 and N9 Phase 1 total (issue 651 comments 6150259178 and 6159141499). The per-crate
+# split is merger's decision on measured numbers (chela#687). No other cap lowered.
+chela = 7160
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -726,8 +736,13 @@ chela = 7120
 # with the first slice that needs it (merger first-use rule). Approved: นุด
 # 2026-10-13, N7 option A — issue 651 comment 6147788050, verified by PSak in the merger
 # session. No cap lowered; T1 still adds exactly C.
+# 48450 -> 48800 (epic chela#651 P1d-2, N8 then N9; first use, 1.39.20): step reports,
+# step decisions and plan notes. N8 set 48750 (issue 651 comment 6150259178); P1d-2 then
+# measured 48791 and, after an honest compaction, 48773, so N9 option A raised it to 48800
+# (issue 651 comment 6159141499). Both typed by นุด in the merger session and verified by
+# PSak. No cap lowered; T1 still adds exactly C.
 [total]
-max = 48450
+max = 48800
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -881,7 +896,9 @@ chela-store = 414
 # 9875 -> 9883 (chela#651 P1c 3a r1): git_object_mismatch is a policy block too.
 # 9883 -> 9915 (chela#651 P1c 3b): external_edit marks reads stale and the next prompt alone carries one note naming each edited path (mutants: no invalidation, note never drained).
 # 9915 -> 10040 (chela#651 P1d C): step validation strips the Cc/Cf/Default_Ignorable table, checked against regex at every code point (mutant M-P11); only an approval is a successful tool result; test gates answer propose_plan.
-chela-kernel = 10040
+# 10040 -> 10214 (chela#651 P1d-2): plan_step parsing, note rendering (8-note cap, overflow line, a plan note never counted), notes follow the tool batch as one user message; test gates answer plan_step and take_plan_notes.
+# 10214 -> 10324 (chela#651 P1d-2 review r1): notes lead the prompt; a retried attempt delivers the notes its rollback removed; a failed turn keeps its notes for the next turn.
+chela-kernel = 10324
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -894,7 +911,8 @@ chela-kernel = 10040
 # 1585 -> 1777 (chela#651 P1b, review r1): check_with_approval per wrapper, chain deny-wins, exact session-rule keys.
 # 1777 -> 1808 (chela#651 P1c 2/N): secret_path_reason: name markers, .env, configured credential/source/dir paths.
 # 1808 -> 1809 (chela#651 P1d C): propose_plan is in the exact planning allow-list.
-chela-policy = 1809
+# 1809 -> 1810 (chela#651 P1d-2): plan_step is in the exact planning allow-list.
+chela-policy = 1810
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -929,7 +947,8 @@ chela-policy = 1809
 # 6230 -> 6237 (chela#651 P1a-int review round 4): positive controls and member-exit settle in the process_group tests.
 # 6237 -> 6364 (chela#665): quota-exhaustion 429 fallback tests (fire, session skip, all-exhausted, /model clears, plain-429 unchanged).
 # 6364 -> 6409 (chela#665, PR #714 review r1): quota marks never lock a session out — re-probe and runtime-skip tests.
-chela-providers = 6409
+# 6409 -> 6463 (chela#651 P1d-2): a plan note after tool results stays its own user message in the OpenAI and Responses requests.
+chela-providers = 6463
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -1008,7 +1027,8 @@ chela-rpc = 1012
 # 9103 -> 9162 (chela#651 P1c 3a r8): deleting or negating a committed ignore rule, top or nested, admits nothing, and an unreadable rules file refuses (mutants M26, M27, M28); git output past the 16 MiB cap is cut off inside the deadline (mutant M29).
 # 9162 -> 9349 (chela#651 P1c 3b): a session record admits only what Edit/Write wrote (identity and content hash; ii-a mv, ii-b cat, ii-c touch refused), Edit records only an edit of a servable file, a failed fstat records nothing and leaves a note, a planted, unsealed, foreign-sealed or untrusted read-pin is refused (mutants M30-M36, M40, M41).
 # 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
-chela-tools = 9355
+# 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
+chela-tools = 9395
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -1056,7 +1076,9 @@ chela-tools = 9355
 # 3780 -> 3806 (chela#651 P1c 3b): external_edit is work that needs its path and the human channel; the session key seals kernel state domain-separated from frame MACs.
 # 3806 -> 4669 (chela#651 P1d B): the enumerated interleaving test (326 orderings x 4 gate actions x 11 second-revision variants, assertions a-f), required cases 2-5, the reader lock-order and end-frame test, a lost event and a poisoned registry fail closed in both modes, non-string decision/step_id fields, a proposal refused while one is pending (mutants M-P1-3, M-P10, M-P16, M-P18, M-P20-22, M-P24, M-P25).
 # 4669 -> 4690 (chela#651 P1d C): row 3 tests plan_hash presence (null/7 -> action_mismatch); expire of an unknown plan fails closed (#733).
-chela-transport = 4690
+# 4690 -> 5013 (chela#651 P1d-2): the enumerated test extended to step reports and step decisions against an oracle (13,700 orderings), cases 1 and 6, invalid step transitions, supersede and plan-cancel note rules.
+# 5013 -> 5024 (chela#651 P1d-2 review r3): B24, approve then T9 before the wake returns approved and queues the plan note.
+chela-transport = 5024
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

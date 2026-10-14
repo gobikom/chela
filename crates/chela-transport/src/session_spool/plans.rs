@@ -51,6 +51,23 @@ impl Resolution {
     }
 }
 
+/// What the model reports about a step (`plan_step`, T5/T6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpdate {
+    Started,
+    Done,
+    Failed,
+}
+
+/// A human decision the model reads after its tool batch (P1d-2): a retry or a
+/// cancel of `step_id`, or a cancel of the whole plan when `step_id` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub plan_id: String,
+    pub step_id: Option<String>,
+    pub retry: bool,
+}
+
 /// Why the gate stopped waiting (`expire`): only these may end a proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
@@ -63,14 +80,16 @@ pub enum Cause {
 pub struct PlanSink {
     emit: Box<dyn Fn(&Event) + Send + Sync>,
     lost: Box<dyn Fn(&str) + Send + Sync>,
+    log: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl PlanSink {
     pub(crate) fn new(
         emit: Box<dyn Fn(&Event) + Send + Sync>,
         lost: Box<dyn Fn(&str) + Send + Sync>,
+        log: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
-        Self { emit, lost }
+        Self { emit, lost, log }
     }
 }
 
@@ -110,8 +129,15 @@ enum Phase {
 struct Plan {
     id: String,
     hash: String,
-    step_ids: Vec<String>,
+    /// Each step and, once approved, its status (P1d-2 T5-T8).
+    steps: Vec<(String, &'static str)>,
     phase: Phase,
+}
+
+impl Plan {
+    fn step_ids(&self) -> Vec<String> {
+        self.steps.iter().map(|(id, _)| id.clone()).collect()
+    }
 }
 
 struct State {
@@ -122,6 +148,8 @@ struct State {
     closed: bool,
     /// The transition being emitted, named by the poison branch.
     in_flight: Option<String>,
+    /// Decisions for the model, removed only by the five rules (plan §Notes).
+    notes: Vec<Note>,
 }
 
 pub struct Plans {
@@ -141,6 +169,7 @@ impl Plans {
                 resolved: HashMap::new(),
                 closed: false,
                 in_flight: None,
+                notes: Vec::new(),
             }),
             sink,
         }
@@ -176,12 +205,23 @@ impl Plans {
             Resolution::Approved { approved, skipped } => (approved.clone(), skipped.clone()),
             _ => (Vec::new(), Vec::new()),
         };
-        if matches!(resolution, Resolution::Approved { .. }) {
+        if let Resolution::Approved { approved, .. } = &resolution {
+            let status = |id: &String| {
+                if approved.contains(id) {
+                    "approved"
+                } else {
+                    "skipped"
+                }
+            };
             state.current = Some(Plan {
                 phase: Phase::Active,
                 id: plan.id.clone(),
                 hash: plan.hash,
-                step_ids: plan.step_ids,
+                steps: plan
+                    .steps
+                    .iter()
+                    .map(|(id, _)| (id.clone(), status(id)))
+                    .collect(),
             });
         }
         let event = Event::PlanResolved {
@@ -197,13 +237,17 @@ impl Plans {
         }
     }
 
-    fn end_active(&self, state: &mut State, plan_id: String, status: &str) {
+    fn progress(&self, state: &mut State, plan_id: String, step_id: Option<&str>, status: &str) {
         let event = Event::PlanProgress {
             plan_id,
-            step_id: None,
+            step_id: step_id.map(Into::into),
             status: status.into(),
         };
         self.emit(state, &event);
+    }
+
+    fn end_active(&self, state: &mut State, plan_id: String, status: &str) {
+        self.progress(state, plan_id, None, status);
     }
 
     /// T1. `None`: refused (closed, or a proposal is already pending); no id, no event.
@@ -225,13 +269,28 @@ impl Plans {
         let plan_id = format!("plan-{}-{:08x}", state.minted, state.nonce);
         let plan_hash = plan_hash(&plan_id, steps);
         if let Some(old) = state.current.take() {
+            // Rule 1: a superseded plan's step notes go; its plan note stays.
+            let before = state.notes.len();
+            state
+                .notes
+                .retain(|n| n.plan_id != old.id || n.step_id.is_none());
+            let dropped = before - state.notes.len();
+            if dropped > 0 {
+                (self.sink.log)(&format!(
+                    "chela: {dropped} plan note(s) of {} superseded",
+                    old.id
+                ));
+            }
             self.end_active(&mut state, old.id, "superseded");
         }
         let (wake, woken) = mpsc::channel();
         state.current = Some(Plan {
             id: plan_id.clone(),
             hash: plan_hash.clone(),
-            step_ids: steps.iter().map(|step| step.id.clone()).collect(),
+            steps: steps
+                .iter()
+                .map(|step| (step.id.clone(), "proposed"))
+                .collect(),
             phase: Phase::Proposed(wake),
         });
         let event = Event::PlanProposed {
@@ -269,8 +328,53 @@ impl Plans {
         resolution
     }
 
+    /// T5/T6: the model reports a step of the Active plan. Refused, with no
+    /// event: no Active plan (none, finished or closed), an unknown step, or a
+    /// status the step cannot take.
+    ///
+    /// # Errors
+    /// The tool error the model sees.
+    pub fn step(&self, step_id: &str, update: StepUpdate) -> Result<(), String> {
+        let mut state = self.lock();
+        let plan = state
+            .current
+            .as_mut()
+            .filter(|p| matches!(p.phase, Phase::Active));
+        let Some(plan) = plan else {
+            return Err("no approved plan is executing".into());
+        };
+        let Some(step) = plan.steps.iter_mut().find(|(id, _)| id == step_id) else {
+            return Err(format!("step \"{step_id}\" is not in {}", plan.id));
+        };
+        let (to, allowed) = match update {
+            StepUpdate::Started => ("started", matches!(step.1, "approved" | "retry_requested")),
+            StepUpdate::Done => ("done", step.1 == "started"),
+            StepUpdate::Failed => ("failed", step.1 == "started"),
+        };
+        if !allowed {
+            return Err(format!(
+                "step \"{step_id}\" is {}; it cannot become {to}",
+                step.1
+            ));
+        }
+        step.1 = to;
+        let plan_id = plan.id.clone();
+        self.progress(&mut state, plan_id, Some(step_id), to);
+        Ok(())
+    }
+
+    /// Every queued note, in order (the kernel caps and renders them).
+    pub fn take_notes(&self) -> Vec<Note> {
+        std::mem::take(&mut self.lock().notes)
+    }
+
+    /// Rule 4: process teardown discards what no turn will read; the caller logs the count.
+    pub fn discard_notes(&self) -> usize {
+        std::mem::take(&mut self.lock().notes).len()
+    }
+
     /// T10, idempotent: the reader is gone or the session is ending. No plan
-    /// event can follow it.
+    /// event can follow it. Queued notes stay for a turn still running.
     pub fn close(&self) {
         let mut state = self.lock();
         if std::mem::replace(&mut state.closed, true) {
@@ -299,18 +403,21 @@ impl Plans {
         let has = |name: &str| payload.contains_key(name);
         if matches!(plan.phase, Phase::Active) {
             // A present step_id that is not a known id string is unknown (row 9).
-            let step_known = has("step_id")
-                .then(|| field("step_id").is_some_and(|id| plan.step_ids.iter().any(|s| s == id)));
-            return Err(match (has("plan_hash"), step_known, field("decision")) {
-                (true, ..) | (false, Some(false), _) => RejectReason::UnknownRequest,
-                // Rows 10 and 11 (T7/T8/T9) arrive with P1d-2.
-                (false, Some(true), Some("retry" | "cancel")) | (false, None, Some("cancel"))
-                    if !has("decisions") =>
-                {
-                    RejectReason::UnsupportedInThisPhase
-                }
-                _ => RejectReason::Malformed,
+            let step_known = has("step_id").then(|| {
+                field("step_id").is_some_and(|id| plan.steps.iter().any(|(s, _)| s == id))
             });
+            return match (has("plan_hash"), step_known, field("decision")) {
+                (true, ..) | (false, Some(false), _) => Err(RejectReason::UnknownRequest),
+                (false, Some(true), Some(kind @ ("retry" | "cancel"))) if !has("decisions") => {
+                    let step_id = field("step_id").expect("known: checked above").to_string();
+                    self.decide_step(&mut state, &step_id, kind == "retry")
+                }
+                (false, None, Some("cancel")) if !has("decisions") => {
+                    self.cancel_plan(&mut state);
+                    Ok(())
+                }
+                _ => Err(RejectReason::Malformed),
+            };
         }
         if !has("plan_hash") {
             return Err(RejectReason::Malformed);
@@ -321,7 +428,7 @@ impl Plans {
         let shape = (payload.get("decisions"), has("decision"), has("step_id"));
         let resolution = match (shape, field("decision")) {
             ((Some(Value::Object(decisions)), false, false), _) => {
-                approved(&plan.step_ids, decisions)?
+                approved(&plan.step_ids(), decisions)?
             }
             ((None, true, false), Some("cancel")) => Resolution::Declined,
             _ => return Err(RejectReason::Malformed),
@@ -329,6 +436,55 @@ impl Plans {
         let plan = state.current.take().expect("present: checked above");
         self.resolve(&mut state, plan, resolution);
         Ok(())
+    }
+
+    /// T7 (retry a failed step) and T8 (cancel a step not yet terminal), each with a note.
+    fn decide_step(
+        &self,
+        state: &mut State,
+        step_id: &str,
+        retry: bool,
+    ) -> Result<(), RejectReason> {
+        let plan = state.current.as_mut().expect("Active: checked by decide");
+        let step = plan
+            .steps
+            .iter_mut()
+            .find(|(id, _)| id == step_id)
+            .expect("known");
+        let (to, allowed) = if retry {
+            ("retry_requested", step.1 == "failed")
+        } else {
+            (
+                "cancelled",
+                !matches!(step.1, "skipped" | "done" | "cancelled"),
+            )
+        };
+        if !allowed {
+            return Err(RejectReason::InvalidTransition);
+        }
+        step.1 = to;
+        let (plan_id, step) = (plan.id.clone(), Some(step_id.to_string()));
+        let note = Note {
+            plan_id: plan_id.clone(),
+            step_id: step,
+            retry,
+        };
+        state.notes.push(note);
+        self.progress(state, plan_id, Some(step_id), to);
+        Ok(())
+    }
+
+    /// T9: the human cancels the Active plan. Rule 2: its step notes become one plan note.
+    fn cancel_plan(&self, state: &mut State) {
+        let plan = state.current.take().expect("Active: checked by decide");
+        state.notes.retain(|n| n.plan_id != plan.id);
+        let note = Note {
+            plan_id: plan.id.clone(),
+            step_id: None,
+            retry: false,
+        };
+        state.notes.push(note);
+        self.end_active(state, plan.id, "cancelled");
     }
 }
 
@@ -356,6 +512,15 @@ fn approved(
 
 #[cfg(test)]
 impl Plans {
+    fn step_statuses(&self) -> Option<Vec<(String, &'static str)>> {
+        let state = self.lock();
+        let plan = state
+            .current
+            .as_ref()
+            .filter(|p| matches!(p.phase, Phase::Active))?;
+        Some(plan.steps.clone())
+    }
+
     fn phase_of(&self, plan_id: &str) -> Option<&'static str> {
         self.lock()
             .current
@@ -408,15 +573,17 @@ mod tests {
         plans: Arc<Plans>,
         events: Arc<Mutex<Vec<Event>>>,
         lost: Log,
+        logs: Log,
     }
 
     /// A recording sink that asserts every event is emitted under the
     /// `Plans` lock (invariant 5; mutant M-P18).
     fn new_rig() -> Rig {
         let events: Arc<Mutex<Vec<Event>>> = Arc::default();
-        let lost: Log = Arc::default();
+        let (lost, logs): (Log, Log) = (Arc::default(), Arc::default());
         let me: Arc<OnceLock<Weak<Plans>>> = Arc::default();
         let (recorded, lost_lines, registry) = (events.clone(), lost.clone(), me.clone());
+        let log_lines = logs.clone();
         let sink = PlanSink::new(
             Box::new(move |event| {
                 let plans = registry.get().and_then(Weak::upgrade).expect("registry");
@@ -427,6 +594,7 @@ mod tests {
                 recorded.lock().unwrap().push(event.clone());
             }),
             Box::new(move |what| lost_lines.lock().unwrap().push(what.to_string())),
+            Box::new(move |line| log_lines.lock().unwrap().push(line.to_string())),
         );
         let plans = Arc::new(Plans::new(sink));
         me.set(Arc::downgrade(&plans)).ok();
@@ -434,6 +602,7 @@ mod tests {
             plans,
             events,
             lost,
+            logs,
         }
     }
 
@@ -562,7 +731,7 @@ mod tests {
         match (plans.phase_of(plan_id), call) {
             (Some("proposed"), Call::Approve | Call::Cancel) => Ok(()),
             (Some("proposed"), _) => Err(RejectReason::Malformed),
-            (Some("active"), Call::CancelPlan) => Err(RejectReason::UnsupportedInThisPhase),
+            (Some("active"), Call::CancelPlan) => Ok(()),
             _ => Err(RejectReason::UnknownRequest),
         }
     }
@@ -796,10 +965,6 @@ mod tests {
         let rig = new_rig();
         let first = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
         assert_eq!(rig.plans.decide(&approve(&first)), Ok(()));
-        assert_eq!(
-            rig.plans.decide(&cancel_plan(&first.plan_id)),
-            Err(RejectReason::UnsupportedInThisPhase)
-        );
         let second = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
         // B15: the same steps again are a new revision with a new hash.
         assert_ne!(second.plan_id, first.plan_id);
@@ -978,13 +1143,23 @@ mod tests {
             let frame = serde_json::json!({"step_id": step_id, "decision": "cancel"});
             assert_eq!(active(&frame), Err(RejectReason::UnknownRequest), "{frame}");
         }
+        // Rows 10 (P1d-2): a retry needs a failed step; a cancel needs a step
+        // that is not terminal (s2 was skipped).
         assert_eq!(
             active(&serde_json::json!({"step_id": "s1", "decision": "retry"})),
-            Err(RejectReason::UnsupportedInThisPhase)
+            Err(RejectReason::InvalidTransition)
+        );
+        assert_eq!(
+            active(&serde_json::json!({"step_id": "s2", "decision": "cancel"})),
+            Err(RejectReason::InvalidTransition)
         );
         assert_eq!(
             active(&serde_json::json!({"step_id": "s1", "decision": "cancel"})),
-            Err(RejectReason::UnsupportedInThisPhase)
+            Ok(())
+        );
+        assert_eq!(
+            active(&serde_json::json!({"step_id": "s1", "decision": "cancel"})),
+            Err(RejectReason::InvalidTransition)
         );
         assert_eq!(
             active(&serde_json::json!({"decision": "retry"})),
@@ -996,8 +1171,8 @@ mod tests {
         );
         assert_eq!(
             rig.events.lock().unwrap().len(),
-            2,
-            "proposed + resolved only"
+            3,
+            "proposed, resolved and the one cancelled step"
         );
         assert!(rig.plans.propose(&steps(&["s1"])).is_some());
         assert!(rig.lost.lock().unwrap().is_empty());
@@ -1049,6 +1224,331 @@ mod tests {
             "a restarted process does not reuse ids"
         );
         assert_eq!(pa.plan_hash, plan_hash(&pa.plan_id, &steps(&["s1"])));
+    }
+
+    /// P1d-2 calls on an approved plan, for the enumerated extension.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Act {
+        Start,
+        Fail,
+        Retry,
+        CancelStep,
+        CancelPlan,
+        Close,
+        TakeNotes,
+    }
+
+    /// An independent model of the plan table (T5-T10) and the five note rules.
+    #[derive(Default)]
+    struct Oracle {
+        ended: bool,
+        closed: bool,
+        s1: &'static str,
+        notes: Vec<&'static str>,
+        delivered: Vec<&'static str>,
+        /// The plan ended by close (or never by T9).
+        closed_first: bool,
+    }
+
+    impl Oracle {
+        /// `true` when the call is accepted.
+        fn apply(&mut self, act: Act) -> bool {
+            let active = !self.ended;
+            match act {
+                Act::Start if active && matches!(self.s1, "approved" | "retry_requested") => {
+                    self.s1 = "started";
+                }
+                Act::Fail if active && self.s1 == "started" => self.s1 = "failed",
+                Act::Retry if active && self.s1 == "failed" => {
+                    self.s1 = "retry_requested";
+                    self.notes.push("retry");
+                }
+                Act::CancelStep if active && !matches!(self.s1, "done" | "cancelled") => {
+                    self.s1 = "cancelled";
+                    self.notes.push("cancel_step");
+                }
+                Act::CancelPlan if active => {
+                    self.ended = true;
+                    self.notes.retain(|n| *n == "cancel_plan");
+                    self.notes.push("cancel_plan");
+                }
+                Act::Close => {
+                    self.closed_first |= !self.ended;
+                    self.closed = true;
+                    self.ended = true;
+                }
+                Act::TakeNotes => self.delivered.append(&mut self.notes),
+                _ => return false,
+            }
+            true
+        }
+    }
+
+    fn note_kind(note: &Note) -> &'static str {
+        match (&note.step_id, note.retry) {
+            (Some(_), true) => "retry",
+            (Some(_), false) => "cancel_step",
+            (None, _) => "cancel_plan",
+        }
+    }
+
+    fn plan_note(plan_id: &str) -> Note {
+        Note {
+            plan_id: plan_id.into(),
+            step_id: None,
+            retry: false,
+        }
+    }
+
+    /// The enumerated extension (P1d-2): every ordering of every subset of the
+    /// Active-plan calls agrees with the oracle on each result, the step
+    /// statuses, the events and the notes; nothing follows close; a T9 plan
+    /// note is never dropped; teardown discards exactly what is left.
+    #[test]
+    fn every_execution_ordering_matches_the_plan_table_and_note_rules() {
+        let calls = [
+            Act::Start,
+            Act::Fail,
+            Act::Retry,
+            Act::CancelStep,
+            Act::CancelPlan,
+            Act::Close,
+            Act::TakeNotes,
+        ];
+        let orderings = arrangements_of(&calls);
+        assert_eq!(orderings.len(), 13700, "1+7+42+210+840+2520+5040+5040");
+        for ordering in &orderings {
+            let rig = new_rig();
+            let p = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+            let both = answer(&p, &serde_json::json!({"s1": "approve", "s2": "approve"}));
+            assert_eq!(rig.plans.decide(&both), Ok(()));
+            let mut oracle = Oracle {
+                s1: "approved",
+                ..Oracle::default()
+            };
+            let mut closed_at = None;
+            for &act in ordering {
+                let decision = |kind: &str, step: bool| {
+                    let mut body = serde_json::json!({"plan_id": p.plan_id, "decision": kind});
+                    if step {
+                        body["step_id"] = Value::from("s1");
+                    }
+                    rig.plans.decide(&frame(&body))
+                };
+                let accepted = match act {
+                    Act::Start => rig.plans.step("s1", StepUpdate::Started).is_ok(),
+                    Act::Fail => rig.plans.step("s1", StepUpdate::Failed).is_ok(),
+                    Act::Retry => decision("retry", true).is_ok(),
+                    Act::CancelStep => decision("cancel", true).is_ok(),
+                    Act::CancelPlan => decision("cancel", false).is_ok(),
+                    Act::Close => {
+                        rig.plans.close();
+                        closed_at.get_or_insert(rig.events.lock().unwrap().len());
+                        true
+                    }
+                    Act::TakeNotes => {
+                        let kinds: Vec<_> = rig.plans.take_notes().iter().map(note_kind).collect();
+                        let expected = oracle.notes.clone();
+                        assert_eq!(kinds, expected, "{ordering:?}");
+                        true
+                    }
+                };
+                assert_eq!(accepted, oracle.apply(act), "{act:?} in {ordering:?}");
+                let statuses = rig.plans.step_statuses();
+                if !oracle.ended {
+                    assert_eq!(statuses.expect("active")[0].1, oracle.s1, "{ordering:?}");
+                }
+            }
+            rig.plans.close();
+            closed_at.get_or_insert(rig.events.lock().unwrap().len());
+            let left = oracle.notes.len();
+            assert_eq!(rig.plans.discard_notes(), left, "rule 4: {ordering:?}");
+            // A T9 the registry accepted always reaches the model or the teardown count.
+            if oracle.ended && !oracle.closed_first {
+                let notes = oracle.delivered.iter().chain(&oracle.notes);
+                assert_eq!(
+                    notes.filter(|n| **n == "cancel_plan").count(),
+                    1,
+                    "{ordering:?}"
+                );
+            }
+            let events = rig.events.lock().unwrap().clone();
+            assert_eq!(
+                events.len(),
+                closed_at.expect("closed"),
+                "(d) nothing after close: {ordering:?}"
+            );
+            let terminal = events.iter().filter(|e| is_terminal(e, &p.plan_id)).count();
+            assert_eq!(terminal, 1, "(f) {ordering:?}");
+            // Replay: the per-step events rebuild the last status of s1.
+            let replayed = events.iter().rev().find_map(|e| match e {
+                Event::PlanProgress {
+                    step_id: Some(s),
+                    status,
+                    ..
+                } if s == "s1" => Some(status.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                replayed.as_deref().unwrap_or("approved"),
+                oracle.s1,
+                "(c) {ordering:?}"
+            );
+        }
+    }
+
+    fn arrangements_of(calls: &[Act]) -> Vec<Vec<Act>> {
+        let mut out = vec![Vec::new()];
+        for (at, &call) in calls.iter().enumerate() {
+            let rest: Vec<Act> = calls
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != at)
+                .map(|(_, &c)| c)
+                .collect();
+            for tail in arrangements_of(&rest) {
+                let mut ordering = vec![call];
+                ordering.extend(tail);
+                out.push(ordering);
+            }
+        }
+        out
+    }
+
+    /// REQUIRED case 1 (mutant M-P23): a T9 while a turn still runs, then the
+    /// reader closes: the plan note is still delivered (close keeps the queue).
+    #[test]
+    fn case_1_close_keeps_the_plan_note_for_the_running_turn() {
+        let rig = new_rig();
+        let p = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+        assert_eq!(rig.plans.decide(&approve(&p)), Ok(()));
+        assert_eq!(rig.plans.decide(&cancel_plan(&p.plan_id)), Ok(()));
+        rig.plans.close();
+        let notes = rig.plans.take_notes();
+        assert_eq!(notes, vec![plan_note(&p.plan_id)]);
+        assert_eq!(rig.plans.discard_notes(), 0);
+    }
+
+    /// REQUIRED case 6: retry s1, close with a turn running: the note is
+    /// delivered, the plan is finished, and `plan_step` is refused with no event.
+    #[test]
+    fn case_6_a_retry_note_survives_close_but_the_step_cannot_run() {
+        let rig = new_rig();
+        let p = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+        assert_eq!(rig.plans.decide(&approve(&p)), Ok(()));
+        assert_eq!(rig.plans.step("s1", StepUpdate::Started), Ok(()));
+        assert_eq!(rig.plans.step("s1", StepUpdate::Failed), Ok(()));
+        let retry =
+            frame(&serde_json::json!({"plan_id": p.plan_id, "step_id": "s1", "decision": "retry"}));
+        assert_eq!(rig.plans.decide(&retry), Ok(()));
+        rig.plans.close();
+        let notes = rig.plans.take_notes();
+        assert_eq!(
+            notes,
+            vec![Note {
+                plan_id: p.plan_id.clone(),
+                step_id: Some("s1".into()),
+                retry: true
+            }]
+        );
+        let events = rig.events.lock().unwrap().len();
+        assert!(rig.plans.step("s1", StepUpdate::Started).is_err());
+        assert_eq!(
+            rig.events.lock().unwrap().len(),
+            events,
+            "refused: no event"
+        );
+    }
+
+    /// B11, B12: invalid step transitions are refused with no event, and every
+    /// `plan_step` without an executing plan or on an unknown step is an error.
+    #[test]
+    fn b11_b12_invalid_step_transitions_change_nothing() {
+        let rig = new_rig();
+        assert!(
+            rig.plans.step("s1", StepUpdate::Started).is_err(),
+            "no plan"
+        );
+        let p = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+        assert!(
+            rig.plans.step("s1", StepUpdate::Started).is_err(),
+            "still proposed"
+        );
+        assert_eq!(rig.plans.decide(&approve(&p)), Ok(()));
+        let before = rig.events.lock().unwrap().len();
+        for (step, update) in [
+            ("s9", StepUpdate::Started),
+            ("s2", StepUpdate::Started),
+            ("s1", StepUpdate::Done),
+            ("s1", StepUpdate::Failed),
+        ] {
+            assert!(rig.plans.step(step, update).is_err(), "{step} {update:?}");
+        }
+        assert_eq!(rig.events.lock().unwrap().len(), before);
+        assert_eq!(rig.plans.step("s1", StepUpdate::Started), Ok(()));
+        assert_eq!(rig.plans.step("s1", StepUpdate::Done), Ok(()));
+        assert!(
+            rig.plans.step("s1", StepUpdate::Started).is_err(),
+            "done is terminal"
+        );
+        let cancel = frame(
+            &serde_json::json!({"plan_id": p.plan_id, "step_id": "s1", "decision": "cancel"}),
+        );
+        assert_eq!(
+            rig.plans.decide(&cancel),
+            Err(RejectReason::InvalidTransition)
+        );
+        rig.plans.close();
+        assert!(
+            rig.plans.step("s1", StepUpdate::Started).is_err(),
+            "after close"
+        );
+    }
+
+    /// B15 and B17 (rules 1 and 2): a superseded plan's step notes are dropped
+    /// and logged; a T9 replaces its step notes with exactly one plan note.
+    #[test]
+    fn b15_b17_supersede_drops_step_notes_and_t9_keeps_one_plan_note() {
+        let rig = new_rig();
+        let p = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+        let both = answer(&p, &serde_json::json!({"s1": "approve", "s2": "approve"}));
+        assert_eq!(rig.plans.decide(&both), Ok(()));
+        let cancel = |id: &str, step: &str| {
+            frame(&serde_json::json!({"plan_id": id, "step_id": step, "decision": "cancel"}))
+        };
+        assert_eq!(rig.plans.decide(&cancel(&p.plan_id, "s1")), Ok(()));
+        let next = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+        assert_eq!(rig.plans.take_notes(), Vec::<Note>::new(), "rule 1");
+        let logs = rig.logs.lock().unwrap().clone();
+        assert_eq!(
+            logs,
+            vec![format!("chela: 1 plan note(s) of {} superseded", p.plan_id)]
+        );
+        assert_eq!(rig.plans.decide(&both_of(&next)), Ok(()));
+        assert_eq!(rig.plans.decide(&cancel(&next.plan_id, "s1")), Ok(()));
+        assert_eq!(rig.plans.decide(&cancel(&next.plan_id, "s2")), Ok(()));
+        assert_eq!(rig.plans.decide(&cancel_plan(&next.plan_id)), Ok(()));
+        assert_eq!(
+            rig.plans.take_notes(),
+            vec![plan_note(&next.plan_id)],
+            "rule 2"
+        );
+    }
+
+    /// B24: approve, then T9 before the gate wakes. The gate still reads the
+    /// recorded approval, and the plan note is queued for after the batch.
+    #[test]
+    fn b24_approve_then_t9_before_the_wake_returns_approved_and_queues_the_note() {
+        let rig = new_rig();
+        let p = rig.plans.propose(&steps(&["s1", "s2"])).expect("open");
+        assert_eq!(rig.plans.decide(&approve(&p)), Ok(()));
+        assert_eq!(rig.plans.decide(&cancel_plan(&p.plan_id)), Ok(()));
+        assert_eq!(p.wake.try_recv(), Ok(approved_s1()));
+        assert_eq!(rig.plans.take_notes(), vec![plan_note(&p.plan_id)]);
+    }
+
+    fn both_of(p: &Proposed) -> Map<String, Value> {
+        answer(p, &serde_json::json!({"s1": "approve", "s2": "approve"}))
     }
 
     #[derive(Clone, Default)]

@@ -603,7 +603,11 @@ mod tests {
                 human_channel,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
                 plans: Arc::new(super::super::plans::Plans::new(
-                    super::super::plans::PlanSink::new(Box::new(|_| {}), Box::new(|_| {})),
+                    super::super::plans::PlanSink::new(
+                        Box::new(|_| {}),
+                        Box::new(|_| {}),
+                        Box::new(|_| {}),
+                    ),
                 )),
             },
             sender,

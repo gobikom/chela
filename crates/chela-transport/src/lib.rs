@@ -948,7 +948,8 @@ impl StreamEmitter {
         diag: Box<dyn Fn(&str) + Send + Sync>,
     ) -> session_spool::plans::PlanSink {
         let diag: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(diag);
-        let (emitter, lost, lost_diag) = (self.clone(), self.clone(), diag.clone());
+        let (emitter, lost, lost_diag, log) =
+            (self.clone(), self.clone(), diag.clone(), diag.clone());
         session_spool::plans::PlanSink::new(
             Box::new(move |event: &Event| {
                 let emitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -970,6 +971,7 @@ impl StreamEmitter {
                     "chela: plan registry lost {what}; session is fail-closed"
                 ));
             }),
+            Box::new(move |line: &str| log(line)),
         )
     }
 

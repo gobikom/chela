@@ -249,7 +249,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
     `read_file`, `share` and `external_edit`, carry the user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input, makes the kernel non-dumpable and refuses to start unless
-    `kernel.yama.ptrace_scope` ≥ 1), `unknown_request` and `action_mismatch` (below);
+    `kernel.yama.ptrace_scope` ≥ 1), `unknown_request`, `action_mismatch` and `invalid_transition` (below);
     **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
     `require_approval` is the only thing between a tool call and running it, the kernel emits
     `approval_request {id, tool, action, action_hash, tier, rule, reason}` (one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
@@ -319,12 +319,30 @@ resume(session_id) -> session                           # reattach from SQLite s
     each transition records the state, emits its event and wakes the waiting gate under one
     lock, so `plan_resolved` precedes the tool result and the model is always told the
     recorded resolution. Acks: a wrong hash `action_mismatch`, a bad shape `malformed` (both
-    leave it pending), a stale, second, old-revision or unknown decision `unknown_request`,
-    and a step or plan decision on an approved plan `unsupported_in_this_phase` until P1d-2.
+    leave it pending), a stale, second, old-revision or unknown decision `unknown_request`.
+    While an approved plan executes (P1d-2), the model reports each step with
+    `plan_step {step_id, status: started|done|failed}` (only an approved or retry-requested
+    step can start; a refusal is a tool error and emits nothing), and the client may send
+    `plan_decision {plan_id, step_id, decision: retry|cancel}` (retry only a failed step,
+    cancel only a step not yet `skipped`/`done`/`cancelled`; otherwise `invalid_transition`)
+    or `{plan_id, decision: cancel}` for the whole plan; each is a `plan_progress
+    {plan_id, step_id?, status}` (`started`, `done`, `failed`, `retry_requested`,
+    `cancelled`). Decisions reach the model as notes, never pre-empting a running tool:
+    fixed text built from ids only, in ONE separate user message after the tool batch (or
+    leading the next prompt between turns, both done by the kernel), at most 8 step notes per drain with the rest
+    counted in one line, a plan cancel always listed. A note is lost only by these rules:
+    a superseded plan's step notes (logged); a plan cancel replaces that plan's step notes
+    with its one plan note; the step notes over the cap (counted in the message and
+    logged); teardown discards what no turn will read (logged); a forced exit before
+    teardown (second signal, `_exit`) has no delivery guarantee and no log. Closing the registry keeps
+    the queue for a turn still running. A note the kernel took is not lost to a rollback: a
+    retried attempt delivers it again, and a failed turn keeps it, logged, to lead the next
+    prompt (so teardown after a failed turn drops it with only that log line).
     A process that reaches teardown emits exactly one `plan_resolved {plan_id, outcome,
     approved?, skipped?}` per proposal, `outcome` one of `approved`, `declined`, `timeout`,
     `interrupted`, `no_human`; an approved plan ends with a plan-level `plan_progress
-    {plan_id, status}` (`superseded` by a new proposal, `no_human` at close), which covers
+    {plan_id, status}` (`superseded` by a new proposal, `cancelled` by the client,
+    `no_human` at close), which covers
     every step not yet terminal (step statuses do not change). Plan mode is advisory: skip,
     cancel and decline never block a tool, and a client must not present plan approval as
     a permission boundary. **T5 obligation:** render a plan-level `plan_progress` as the end

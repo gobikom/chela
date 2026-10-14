@@ -97,6 +97,33 @@ pub trait ApprovalGate: Send {
     /// chela#651 P1d: put a plan to the human and block once for the recorded
     /// resolution. Required, no default: a wrapper must forward it (chela#627).
     fn propose_plan(&mut self, steps: &[PlanStep]) -> PlanAnswer;
+
+    /// chela#651 P1d-2: the model reports a step of the approved plan.
+    ///
+    /// # Errors
+    /// The tool error the model sees (no executing plan, unknown step, a status
+    /// the step cannot take).
+    fn plan_step(&mut self, step_id: &str, status: StepStatus) -> Result<(), String>;
+
+    /// chela#651 P1d-2: the human's retry/cancel decisions queued since the last drain.
+    fn take_plan_notes(&mut self) -> Vec<PlanNote>;
+}
+
+/// chela#651 P1d-2: what `plan_step` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepStatus {
+    Started,
+    Done,
+    Failed,
+}
+
+/// chela#651 P1d-2: one human decision for the model; `step_id` is `None` for
+/// a cancel of the whole plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanNote {
+    pub plan_id: String,
+    pub step_id: Option<String>,
+    pub retry: bool,
 }
 
 /// chela#651 P1d: one validated step of a proposed plan.
@@ -133,20 +160,40 @@ pub struct ApprovalChannel {
 }
 
 impl ApprovalChannel {
-    pub fn install(&self, gate: Box<dyn ApprovalGate>) {
-        *self
-            .gate
+    /// The gate slot; a gate that panicked mid-answer leaves it usable.
+    fn gate(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn ApprovalGate>>> {
+        self.gate
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn install(&self, gate: Box<dyn ApprovalGate>) {
+        *self.gate() = Some(gate);
     }
 
     /// chela#651 P1d: the gate's answer, or `None` without one (no plan mode).
     pub fn propose_plan(&self, steps: &[PlanStep]) -> Option<PlanAnswer> {
-        self.gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .map(|gate| gate.propose_plan(steps))
+        self.gate().as_mut().map(|gate| gate.propose_plan(steps))
+    }
+
+    /// chela#651 P1d-2: forwarded to the gate; without one there is no plan.
+    ///
+    /// # Errors
+    /// The gate's refusal, or "needs --approval-channel".
+    pub fn plan_step(&self, step_id: &str, status: StepStatus) -> Result<(), String> {
+        let mut gate = self.gate();
+        match gate.as_mut() {
+            Some(gate) => gate.plan_step(step_id, status),
+            None => Err("plan mode needs --approval-channel".into()),
+        }
+    }
+
+    /// chela#651 P1d-2: the queued plan notes, or none without a gate.
+    pub fn take_plan_notes(&self) -> Vec<PlanNote> {
+        let mut gate = self.gate();
+        gate.as_mut()
+            .map(|gate| gate.take_plan_notes())
+            .unwrap_or_default()
     }
 
     /// The session's "allow for this session" grants, for `/policy`.
@@ -181,10 +228,7 @@ impl ApprovalChannel {
         ctx: Option<&PolicyContext>,
         announce: &mut dyn FnMut(&ApprovalRequest),
     ) -> (PolicyDecision, String) {
-        let mut gate = self
-            .gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut gate = self.gate();
         let Some(gate) = gate.as_mut() else {
             return (evaluate_policy(engine, tool, &input, ctx), input);
         };

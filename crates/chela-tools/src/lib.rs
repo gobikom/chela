@@ -4957,6 +4957,37 @@ mod tests {
         assert_eq!(converted[2].role, "user");
     }
 
+    /// chela#651 P1d-2 B18 (Anthropic): a plan note after a tool batch is its own
+    /// consecutive user message, never a block of the tool-result message.
+    #[test]
+    fn a_plan_note_after_tool_results_is_its_own_user_message() {
+        let messages = vec![
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "read_file".to_string(),
+                input: "{}".to_string(),
+            }]),
+            ConversationMessage::tool_result("t1", "read_file", "contents", false),
+            ConversationMessage::user_text(
+                "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
+            ),
+        ];
+        let converted = convert_messages(&messages);
+        assert_eq!(converted.len(), 3);
+        assert_eq!(
+            (converted[1].role.as_str(), converted[1].content.len()),
+            ("user", 1)
+        );
+        assert_eq!(converted[2].role, "user");
+        let chela_providers::InputContentBlock::Text { text, .. } = &converted[2].content[0] else {
+            panic!("the note is text: {:?}", converted[2].content);
+        };
+        assert_eq!(
+            text,
+            "[plan] plan-1-a: the user cancelled the plan; stop executing its steps."
+        );
+    }
+
     // ---- PolicyAwareBridge ----------------------------------------------------------------
 
     #[test]
@@ -5037,6 +5068,16 @@ mod tests {
                 _steps: &[chela_kernel::approval::PlanStep],
             ) -> chela_kernel::approval::PlanAnswer {
                 chela_kernel::approval::PlanAnswer::Deny(chela_kernel::approval::DenyCause::NoHuman)
+            }
+            fn plan_step(
+                &mut self,
+                _: &str,
+                _: chela_kernel::approval::StepStatus,
+            ) -> Result<(), String> {
+                Err("no plan".into())
+            }
+            fn take_plan_notes(&mut self) -> Vec<chela_kernel::approval::PlanNote> {
+                Vec::new()
             }
         }
         let bridge = |channel: Arc<ApprovalChannel>| {

@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chela_kernel::approval::{
-    ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause, PlanAnswer, PlanStep,
+    ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause, PlanAnswer, PlanNote, PlanStep,
+    StepStatus,
 };
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::{UserShellLedger, UserShellOutcome};
@@ -247,6 +248,29 @@ impl ApprovalGate for SessionGate {
             Resolution::NoHuman => PlanAnswer::Deny(DenyCause::NoHuman),
         }
     }
+
+    /// chela#651 P1d-2: T5/T6 through the plan registry (its single writer).
+    fn plan_step(&mut self, step_id: &str, status: StepStatus) -> Result<(), String> {
+        let update = match status {
+            StepStatus::Started => plans::StepUpdate::Started,
+            StepStatus::Done => plans::StepUpdate::Done,
+            StepStatus::Failed => plans::StepUpdate::Failed,
+        };
+        self.plans.step(step_id, update)
+    }
+
+    fn take_plan_notes(&mut self) -> Vec<PlanNote> {
+        kernel_notes(self.plans.take_notes())
+    }
+}
+
+fn kernel_notes(notes: Vec<plans::Note>) -> Vec<PlanNote> {
+    let note = |n: plans::Note| PlanNote {
+        plan_id: n.plan_id,
+        step_id: n.step_id,
+        retry: n.retry,
+    };
+    notes.into_iter().map(note).collect()
 }
 
 /// The bounded approval wait: `CHELA_APPROVAL_TIMEOUT_SECS` when it is a positive
@@ -926,8 +950,8 @@ fn run_framed_loop(
                     }
                     continue;
                 }
-                let text = ledger.prompt_with_shared(field("text"));
-                let result = runtime.run_turn(text);
+                // The kernel prepends the plan notes queued since the last turn.
+                let result = runtime.run_turn(ledger.prompt_with_shared(field("text")));
                 demux.set_turn_running(false);
                 tasks_completed += 1;
                 last_work = Instant::now();
@@ -955,6 +979,11 @@ fn run_framed_loop(
     // event can follow it (the reader's exit calls it too; idempotent).
     plans.close();
     drop(reader);
+    // Rule 4: notes no turn will read are discarded at teardown, and counted.
+    let discarded = plans.discard_notes();
+    if discarded > 0 {
+        elog!("chela: {discarded} plan note(s) discarded at teardown");
+    }
     for frame in undelivered {
         sink.input_ack(
             frame.id().unwrap_or(""),

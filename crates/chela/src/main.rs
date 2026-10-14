@@ -2722,6 +2722,11 @@ fn build_runtime_with_emitter(
             description: chela_kernel::plan::PROPOSE_PLAN_DESCRIPTION.to_string(),
             input_schema: chela_kernel::plan::propose_plan_schema(),
         });
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: chela_kernel::plan::PLAN_STEP.to_string(),
+            description: chela_kernel::plan::PLAN_STEP_DESCRIPTION.to_string(),
+            input_schema: chela_kernel::plan::plan_step_schema(),
+        });
     }
 
     let api_client: Box<dyn chela_kernel::ApiClient> = match provider_kind {

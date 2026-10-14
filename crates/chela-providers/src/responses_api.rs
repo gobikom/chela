@@ -514,6 +514,30 @@ mod tests {
     use super::*;
     use chela_context::{ContentBlock, ConversationMessage, MessageRole};
 
+    /// chela#651 P1d-2 B18 (Responses): a plan note after a tool batch is its own
+    /// `user` input item after the `function_call_output`, never part of it.
+    #[test]
+    fn a_plan_note_after_tool_results_is_its_own_user_item() {
+        let messages = vec![
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "read_file".into(),
+                input: "{}".into(),
+            }]),
+            ConversationMessage::tool_result("t1", "read_file", "contents", false),
+            ConversationMessage::user_text(
+                "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
+            ),
+        ];
+        let input = messages_to_responses_input(None, &messages);
+        assert_eq!(input.len(), 3, "{input:?}");
+        assert_eq!(input[1]["type"], "function_call_output");
+        assert_eq!(
+            input[2],
+            serde_json::json!({"role": "user", "content": "[plan] plan-1-a: the user cancelled the plan; stop executing its steps."})
+        );
+    }
+
     fn tool_definition() -> ToolDefinition {
         ToolDefinition {
             name: "get_weather".into(),

@@ -376,6 +376,9 @@ pub enum RejectReason {
     /// chela#651 P1b: an `approval_answer`'s `action_hash` does not match the
     /// pending request's; the request stays pending.
     ActionMismatch,
+    /// chela#651 P1d-2: a step decision the step's status does not allow (a retry
+    /// of a step that has not failed, a cancel of a terminal step).
+    InvalidTransition,
 }
 
 /// What the verifier did with one input line.

@@ -1,7 +1,9 @@
 //! chela#651 P1d (K7): `propose_plan`, offered only with `--approval-channel` (and
 //! refused without a gate). Advisory: it does not gate the tools the model calls.
 
-use crate::approval::{PlanAnswer, PlanStep};
+use std::io::Write as _;
+
+use crate::approval::{PlanAnswer, PlanNote, PlanStep, StepStatus};
 
 pub const PROPOSE_PLAN: &str = "propose_plan";
 pub const PROPOSE_PLAN_DESCRIPTION: &str = "Propose an ordered plan to the user and wait \
@@ -82,6 +84,85 @@ pub fn parse_proposal(input: &str) -> Result<Vec<PlanStep>, String> {
         });
     }
     Ok(parsed)
+}
+
+/// chela#651 P1d-2: the model reports a step of the approved plan.
+pub const PLAN_STEP: &str = "plan_step";
+pub const PLAN_STEP_DESCRIPTION: &str = "Report a step of the approved plan: \
+started before you work on it, then done or failed. Only an approved step, or one the \
+user asked to retry, can start.";
+/// Step notes listed per drain; the rest are counted (plan §Notes rule 3).
+const MAX_NOTES: usize = 8;
+
+#[must_use]
+pub fn plan_step_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {"step_id": {"type": "string"},
+            "status": {"type": "string", "enum": ["started", "done", "failed"]}},
+        "required": ["step_id", "status"]
+    })
+}
+
+/// # Errors
+/// The tool error the model sees.
+pub fn parse_step(input: &str) -> Result<(String, StepStatus), String> {
+    let value: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let field = |name| value.get(name).and_then(serde_json::Value::as_str);
+    let status = match field("status") {
+        Some("started") => StepStatus::Started,
+        Some("done") => StepStatus::Done,
+        Some("failed") => StepStatus::Failed,
+        _ => return Err("plan_step needs a \"status\": started, done or failed".into()),
+    };
+    let step_id = field("step_id").ok_or("plan_step needs a \"step_id\"")?;
+    Ok((step_id.to_string(), status))
+}
+
+/// One user message for the queued notes: fixed text from ids only. At most
+/// `MAX_NOTES` step notes are listed and the rest counted per plan (logged);
+/// a plan-level note is always listed and never counted.
+#[must_use]
+pub fn render_notes(notes: &[PlanNote]) -> Option<String> {
+    let (mut lines, mut over, mut listed) = (Vec::new(), Vec::<(&str, usize)>::new(), 0);
+    for note in notes {
+        let plan = note.plan_id.as_str();
+        match &note.step_id {
+            None => lines.push(format!(
+                "[plan] {plan}: the user cancelled the plan; stop executing its steps."
+            )),
+            Some(step) if listed < MAX_NOTES => {
+                listed += 1;
+                let what = if note.retry {
+                    "asked to retry it"
+                } else {
+                    "cancelled this step"
+                };
+                lines.push(format!("[plan] {plan} step {step}: the user {what}."));
+            }
+            Some(_) => match over.iter_mut().find(|(id, _)| *id == plan) {
+                Some((_, count)) => *count += 1,
+                None => over.push((plan, 1)),
+            },
+        }
+    }
+    for (plan, count) in over {
+        lines.push(format!("[plan] {plan}: {count} further step decisions are not listed; call plan_step only for steps you still intend to run."));
+        let _ = writeln!(
+            std::io::stderr(),
+            "chela: {count} plan note(s) of {plan} over the cap of {MAX_NOTES}"
+        );
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The tool result the model sees for a step report, and whether it is an error.
+#[must_use]
+pub fn step_result(step_id: &str, result: Result<(), String>) -> (String, bool) {
+    match result {
+        Ok(()) => (format!("Recorded step {step_id}."), false),
+        Err(reason) => (reason, true),
+    }
 }
 
 /// The tool result the model sees, and whether it is an error.
@@ -203,6 +284,78 @@ mod tests {
             );
         }
         assert!(!stripped('ท') && !stripped('a') && !stripped(' '));
+    }
+
+    fn note(plan: &str, step: Option<&str>, retry: bool) -> PlanNote {
+        PlanNote {
+            plan_id: plan.into(),
+            step_id: step.map(Into::into),
+            retry,
+        }
+    }
+
+    /// B22 (rule 3) and B17: at most 8 step notes per drain, the rest counted
+    /// per plan in one fixed line; a plan note is always listed, never counted
+    /// (mutant M-P14: the plan note dropped or put into the overflow).
+    #[test]
+    fn notes_render_as_fixed_text_with_a_cap_of_eight_step_notes() {
+        assert_eq!(render_notes(&[]), None);
+        let mut notes: Vec<PlanNote> = (1..=9)
+            .map(|n| note("plan-1-a", Some(&format!("s{n}")), n % 2 == 0))
+            .collect();
+        notes.push(note("plan-1-a", None, false));
+        let text = render_notes(&notes).expect("text");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            10,
+            "8 listed + the plan note + 1 overflow: {text}"
+        );
+        assert_eq!(
+            lines[0],
+            "[plan] plan-1-a step s1: the user cancelled this step."
+        );
+        assert_eq!(
+            lines[1],
+            "[plan] plan-1-a step s2: the user asked to retry it."
+        );
+        assert!(
+            !text.contains("step s9"),
+            "the 9th step note is counted, not listed"
+        );
+        assert!(lines
+            .contains(&"[plan] plan-1-a: the user cancelled the plan; stop executing its steps."));
+        assert_eq!(
+            lines[9],
+            "[plan] plan-1-a: 1 further step decisions are not listed; call plan_step only for steps you still intend to run."
+        );
+        // A plan note alone is never capped, whatever came before it.
+        let many: Vec<PlanNote> = (0..20)
+            .map(|n| note(&format!("plan-{n}-a"), None, false))
+            .collect();
+        assert_eq!(render_notes(&many).expect("text").lines().count(), 20);
+    }
+
+    #[test]
+    fn a_step_report_names_a_step_and_a_known_status() {
+        assert_eq!(
+            parse_step(r#"{"step_id":"s1","status":"done"}"#),
+            Ok(("s1".into(), StepStatus::Done))
+        );
+        for bad in [
+            "not json",
+            r#"{"step_id":"s1"}"#,
+            r#"{"step_id":"s1","status":"skipped"}"#,
+            r#"{"status":"started"}"#,
+            r#"{"step_id":1,"status":"started"}"#,
+        ] {
+            assert!(parse_step(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            step_result("s1", Ok(())),
+            ("Recorded step s1.".into(), false)
+        );
+        assert_eq!(step_result("s1", Err("no".into())), ("no".into(), true));
     }
 
     #[test]

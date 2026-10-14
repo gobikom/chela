@@ -1433,6 +1433,9 @@ pub struct ConversationRuntime<C, T> {
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
     seen_user_inputs: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
+    plan_notes_taken: Vec<crate::approval::PlanNote>,
+    plan_notes_held: Vec<crate::approval::PlanNote>,
     /// chela#517 A2: first-100-char prefixes of the last few assistant text
     /// outputs, for repeated-output detection. Reset on user input.
     recent_assistant_prefixes: std::collections::VecDeque<String>,
@@ -1608,6 +1611,8 @@ where
             max_retries: 2,
             retry_backoff_base_secs: 2.0,
             seen_user_inputs: std::collections::VecDeque::new(),
+            plan_notes_taken: Vec::new(),
+            plan_notes_held: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
             last_report_step: None,
             recall_section_index: None,
@@ -3149,6 +3154,12 @@ where
         // Truncating back to this length at cleanup removes ALL of them
         // regardless of push order (replaces the pop()-based cleanup whose
         // correctness depended on that order).
+        // chela#651 P1d-2: queued notes lead the prompt (a skipped duplicate takes none).
+        let prompt_notes = self.take_plan_notes();
+        let input_str = match crate::plan::render_notes(&prompt_notes) {
+            Some(notes) => format!("{notes}\n\n{input_str}"),
+            None => input_str,
+        };
         let turn_base_len = self.system_prompt.len();
         self.turn_base_len = turn_base_len;
         // chela#288: recall phase — push memory context before the turn.
@@ -3188,6 +3199,7 @@ where
             let result = self.run_turn_inner(&input_str);
             match result {
                 Ok(summary) => {
+                    self.plan_notes_taken.clear();
                     cleanup_prompts(self, turn_base_len);
                     // chela#651 P1a (L2 I1): an INTERRUPTED turn, like a failed
                     // one below, never delivered the input's effect — evict its
@@ -3208,6 +3220,7 @@ where
 
                     if !retryable || !within_budget || !budget_ok {
                         self.rollback_to_snapshot(&snapshot);
+                        self.keep_plan_notes();
                         self.api_client.rollback_failed_turn();
                         cleanup_prompts(self, turn_base_len);
                         // chela#517 A3 review M1: evict this input's hash —
@@ -3240,6 +3253,9 @@ where
 
                     retry_count += 1;
                     self.rollback_to_snapshot(&snapshot);
+                    // The retried prompt still carries its notes; later ones go again.
+                    let later = self.plan_notes_taken.split_off(prompt_notes.len());
+                    self.plan_notes_held.extend(later);
                     self.api_client.rollback_failed_turn();
 
                     if error.is_context_overflow() {
@@ -3254,11 +3270,13 @@ where
                         );
                         let exhausted = self.compact_now();
                         if exhausted {
+                            self.keep_plan_notes();
                             cleanup_prompts(self, turn_base_len);
                             return Err(RuntimeError::context_exhausted_after_compaction(error));
                         }
                         // An interrupt during this compaction is not a decline.
                         if self.interrupt_ends_turn(false) {
+                            self.keep_plan_notes();
                             cleanup_prompts(self, turn_base_len);
                             self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
                             let _ = writeln!(
@@ -3274,6 +3292,7 @@ where
                         // (wrong context window, proxy limit, upstream cap)
                         // — retrying cannot help.
                         if compact_decline_streak >= 2 {
+                            self.keep_plan_notes();
                             cleanup_prompts(self, turn_base_len);
                             let _ = writeln!(
                                 std::io::stderr(),
@@ -3345,6 +3364,27 @@ where
     /// requests the retry loop actually issued.
     pub fn api_client_ref(&self) -> &C {
         &self.api_client
+    }
+
+    fn take_plan_notes(&mut self) -> Vec<crate::approval::PlanNote> {
+        let mut notes = std::mem::take(&mut self.plan_notes_held);
+        notes.extend(self.approval_channel().take_plan_notes());
+        self.plan_notes_taken.extend(notes.iter().cloned());
+        notes
+    }
+
+    /// The turn failed after a rollback: every note it took waits for the next turn.
+    fn keep_plan_notes(&mut self) {
+        let mut held = std::mem::take(&mut self.plan_notes_taken);
+        held.append(&mut self.plan_notes_held);
+        let n = held.len();
+        if n > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] {n} plan note(s) kept for the next turn"
+            );
+        }
+        self.plan_notes_held = held;
     }
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
@@ -3897,6 +3937,21 @@ where
                                 output,
                                 is_error,
                             )
+                        } else if tool_name == crate::plan::PLAN_STEP {
+                            // chela#651 P1d-2: progress through the plan registry.
+                            let (output, is_error) = match crate::plan::parse_step(&input) {
+                                Ok((step, status)) => crate::plan::step_result(
+                                    &step,
+                                    self.approval_channel().plan_step(&step, status),
+                                ),
+                                Err(error) => (error, true),
+                            };
+                            ConversationMessage::tool_result(
+                                tool_use_id,
+                                tool_name,
+                                output,
+                                is_error,
+                            )
                         } else if tool_name == crate::plan::PROPOSE_PLAN {
                             // chela#651 P1d: blocks once for the human's decision.
                             let (output, is_error) = match crate::plan::parse_proposal(&input) {
@@ -4168,6 +4223,13 @@ where
                 tool_results.push(result_message);
             }
             let iter_tool_ms = iter_tool_start.elapsed().as_millis();
+            // chela#651 P1d-2: the human's step and plan decisions reach the model
+            // at the batch boundary, as one separate user message (never inside a
+            // tool result, which OpenAI drops and Responses sends malformed).
+            let notes = self.take_plan_notes();
+            if let Some(text) = crate::plan::render_notes(&notes) {
+                self.session.push(ConversationMessage::user_text(text));
+            }
 
             // #592: write timing record for this iteration.
             if let Some(ref mut log) = timing_log {
@@ -9047,6 +9109,16 @@ for line in sys.stdin:
                 ) -> crate::approval::PlanAnswer {
                     crate::approval::PlanAnswer::Deny(crate::approval::DenyCause::NoHuman)
                 }
+                fn plan_step(
+                    &mut self,
+                    _: &str,
+                    _: crate::approval::StepStatus,
+                ) -> Result<(), String> {
+                    Err("no plan".into())
+                }
+                fn take_plan_notes(&mut self) -> Vec<crate::approval::PlanNote> {
+                    Vec::new()
+                }
             }
             let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
             let policy = || -> Box<dyn PolicyEngine> {
@@ -11555,6 +11627,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             ) -> crate::approval::PlanAnswer {
                 crate::approval::PlanAnswer::Deny(crate::approval::DenyCause::NoHuman)
             }
+            fn plan_step(&mut self, _: &str, _: crate::approval::StepStatus) -> Result<(), String> {
+                Err("no plan".into())
+            }
+            fn take_plan_notes(&mut self) -> Vec<crate::approval::PlanNote> {
+                Vec::new()
+            }
             fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
                 self.asked.lock().expect("lock").push(request.clone());
                 self.answers
@@ -11668,6 +11746,214 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         impl SkillPreparer for UserShellExec {
             fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
                 Err(ToolError::new("no skills in this test"))
+            }
+        }
+
+        /// A gate whose human decides once: its notes appear on drain `at` (drain 1
+        /// is the turn's prompt, drain 2 the first tool batch); `plan_step` is recorded.
+        #[derive(Clone, Default)]
+        struct NotesGate {
+            steps: Arc<Mutex<Vec<String>>>,
+            drains: Arc<Mutex<usize>>,
+            at: usize,
+        }
+        impl ApprovalGate for NotesGate {
+            fn ask(&mut self, _: &ApprovalRequest) -> ApprovalAnswer {
+                ApprovalAnswer::Allow
+            }
+            fn propose_plan(
+                &mut self,
+                _: &[crate::approval::PlanStep],
+            ) -> crate::approval::PlanAnswer {
+                crate::approval::PlanAnswer::Deny(crate::approval::DenyCause::NoHuman)
+            }
+            fn plan_step(
+                &mut self,
+                step: &str,
+                _: crate::approval::StepStatus,
+            ) -> Result<(), String> {
+                self.steps.lock().expect("lock").push(step.to_string());
+                Ok(())
+            }
+            fn take_plan_notes(&mut self) -> Vec<crate::approval::PlanNote> {
+                let mut drains = self.drains.lock().expect("lock");
+                *drains += 1;
+                if *drains != self.at {
+                    return Vec::new();
+                }
+                let note = |step: Option<&str>| crate::approval::PlanNote {
+                    plan_id: "plan-1-a".into(),
+                    step_id: step.map(Into::into),
+                    retry: step.is_some(),
+                };
+                vec![note(Some("s2")), note(None)]
+            }
+        }
+
+        /// P1d-2 (mutants M-P9, M-P13): the human's decisions reach the model
+        /// after the WHOLE tool batch, as one separate user message, never inside
+        /// a tool result and never between two results of the batch.
+        #[test]
+        fn plan_notes_follow_the_tool_batch_as_one_user_message() {
+            let gate = NotesGate {
+                at: 2,
+                ..NotesGate::default()
+            };
+            let tools = vec![
+                (
+                    "t1",
+                    "plan_step",
+                    r#"{"step_id":"s1","status":"started"}"#.to_string(),
+                ),
+                ("t2", "read_file", r#"{"path":"a"}"#.to_string()),
+            ];
+            let mut executor = StaticToolExecutor::new();
+            executor = executor.register("read_file", |_| Ok("ran".to_string()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText { tools, calls: 0 },
+                executor,
+                engine(),
+                vec!["system".to_string()],
+            )
+            .with_approval_gate(Box::new(gate.clone()));
+            runtime.run_turn("go").expect("turn");
+            assert_eq!(*gate.steps.lock().expect("lock"), vec!["s1".to_string()]);
+            let messages = &runtime.session().messages;
+            let roles: Vec<MessageRole> = messages.iter().map(|m| m.role).collect();
+            let note_at = messages
+                .iter()
+                .position(|m| m.role == MessageRole::User && m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.starts_with("[plan]"))))
+                .expect("a user note message");
+            assert_eq!(
+                &roles[note_at - 2..=note_at],
+                &[MessageRole::Tool, MessageRole::Tool, MessageRole::User],
+                "after both results: {roles:?}"
+            );
+            let ContentBlock::Text { text } = &messages[note_at].blocks[0] else {
+                unreachable!()
+            };
+            assert_eq!(
+                text,
+                "[plan] plan-1-a step s2: the user asked to retry it.\n\
+                 [plan] plan-1-a: the user cancelled the plan; stop executing its steps."
+            );
+            let in_tool = messages.iter().filter(|m| m.role == MessageRole::Tool).any(|m| {
+                m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("[plan]")))
+            });
+            assert!(!in_tool, "a note is never inside a tool result");
+        }
+
+        /// The texts of the user messages that carry plan notes.
+        fn note_messages(
+            runtime: &ConversationRuntime<Scripted, StaticToolExecutor>,
+        ) -> Vec<String> {
+            let texts = runtime
+                .session()
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User);
+            texts
+                .filter_map(|m| match m.blocks.first() {
+                    Some(ContentBlock::Text { text }) if text.starts_with("[plan]") => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Replies in order: `Some(true)` a plan_step call, `Some(false)` text,
+        /// `None` the given error.
+        struct Scripted(VecDeque<Option<bool>>, RuntimeError);
+        impl ApiClient for Scripted {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                match self.0.pop_front().expect("scripted reply") {
+                    None => Err(self.1.clone()),
+                    Some(true) => Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "t1".into(),
+                            name: "plan_step".into(),
+                            input: r#"{"step_id":"s1","status":"started"}"#.into(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ])),
+                    Some(false) => Ok(finished(vec![
+                        AssistantEvent::TextDelta("ok".into()),
+                        AssistantEvent::MessageStop,
+                    ])),
+                }
+            }
+        }
+
+        fn scripted(
+            gate: &NotesGate,
+            replies: &[Option<bool>],
+            error: RuntimeError,
+        ) -> ConversationRuntime<Scripted, StaticToolExecutor> {
+            let client = Scripted(replies.iter().copied().collect(), error);
+            ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                engine(),
+                vec!["system".into()],
+            )
+            .with_approval_gate(Box::new(gate.clone()))
+            .with_retry_backoff_base(0.0)
+        }
+
+        const NOTES: &str = "[plan] plan-1-a step s2: the user asked to retry it.\n\
+                             [plan] plan-1-a: the user cancelled the plan; stop executing its steps.";
+
+        /// P1d-2: notes queued between turns lead the next prompt, in the same user message.
+        #[test]
+        fn plan_notes_queued_between_turns_lead_the_prompt() {
+            let gate = NotesGate {
+                at: 1,
+                ..NotesGate::default()
+            };
+            let mut runtime = scripted(&gate, &[Some(false)], RuntimeError::new("unused"));
+            runtime.run_turn("go").expect("turn");
+            assert_eq!(note_messages(&runtime), vec![format!("{NOTES}\n\ngo")]);
+        }
+
+        /// P1d-2 review r1 (silent-failure High): a transient error after a batch's notes
+        /// were taken rolls the attempt back; the retried attempt delivers them again,
+        /// exactly once. Mutant: rollback forgets the taken notes (no note at all).
+        #[test]
+        fn a_retried_attempt_delivers_the_notes_its_rollback_removed() {
+            let gate = NotesGate {
+                at: 2,
+                ..NotesGate::default()
+            };
+            let replies = [Some(true), None, Some(true), Some(false)];
+            let mut runtime =
+                scripted(&gate, &replies, RuntimeError::transient("blip")).with_max_retries(1);
+            runtime.run_turn("go").expect("retried turn");
+            assert_eq!(note_messages(&runtime), vec![NOTES.to_string()]);
+        }
+
+        /// P1d-2 review r1: a turn that fails after taking notes keeps them (and the
+        /// prompt's own notes) for the next turn, whose prompt they lead.
+        #[test]
+        fn a_failed_turn_keeps_its_notes_for_the_next_turn() {
+            for at in [1, 2] {
+                let gate = NotesGate {
+                    at,
+                    ..NotesGate::default()
+                };
+                let replies = [Some(true), None, Some(false)];
+                let mut runtime =
+                    scripted(&gate, &replies, RuntimeError::new("fatal")).with_max_retries(0);
+                runtime.run_turn("go").expect_err("the turn fails");
+                assert!(note_messages(&runtime).is_empty(), "rolled back (at {at})");
+                runtime.run_turn("again").expect("next turn");
+                assert_eq!(
+                    note_messages(&runtime),
+                    vec![format!("{NOTES}\n\nagain")],
+                    "at {at}"
+                );
             }
         }
 
