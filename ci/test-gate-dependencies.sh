@@ -103,6 +103,10 @@ EXTERNAL_TOOLS="jq yq"
 #                                which checks CARGO_TARGET_DIR is unset — no module, no tool.
 #   test-ci-target-dir.sh        its self-test: bash + env/mktemp/grep, both arms and every
 #                                refusal against scratch dirs; no python, no network.
+#   test-plan-mode.sh            bash + cargo + python3 STANDARD LIBRARY only (http.server
+#                                mock provider, hmac/hashlib/base64/json frame signing,
+#                                subprocess). No third-party module, no jq/yq; a missing
+#                                cargo or python3 exits 2 (harness) (chela#651 P1d).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -123,6 +127,7 @@ ci/test-bench-branch-check.sh
 ci/test-session-dir.sh
 scripts/ci-target-dir.sh
 ci/test-ci-target-dir.sh
+ci/test-plan-mode.sh
 "
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
