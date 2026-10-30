@@ -731,11 +731,12 @@ pub fn provider_name_for_model(model: &str) -> &'static str {
     }
 }
 
-/// Short Claude model aliases → full ids. Unknown strings pass through.
+/// Short Claude model aliases → current full ids (the one table to bump per model
+/// generation; subagent `resolve_model` reads it). Unknown strings pass through.
 #[must_use]
 pub fn normalize_model_name(short: &str) -> String {
     match short.trim() {
-        "opus" => "claude-opus-4-6".to_string(),
+        "opus" => "claude-opus-5".to_string(),
         "sonnet" => "claude-sonnet-5".to_string(),
         "haiku" => "claude-haiku-4-5".to_string(),
         other => other.to_string(),
@@ -1646,12 +1647,12 @@ mod tests {
                 "sonnet".to_string(), // literal duplicate
             ],
         )];
-        let groups = plan_provider_groups("claude-opus-4-6", &specs);
+        let groups = plan_provider_groups("claude-opus-5", &specs);
         assert_eq!(
             groups,
             vec![(
                 "anthropic".to_string(),
-                vec!["claude-opus-4-6".to_string(), "claude-sonnet-5".to_string(),]
+                vec!["claude-opus-5".to_string(), "claude-sonnet-5".to_string(),]
             )]
         );
     }
@@ -1677,7 +1678,10 @@ mod tests {
 
     #[test]
     fn normalize_model_name_maps_short_aliases() {
-        assert_eq!(normalize_model_name("opus"), "claude-opus-4-6");
+        // Pinned to the current generation: an alias must never resolve to a stale id
+        // (a subagent asked for "opus" and got claude-opus-4-6).
+        assert_eq!(normalize_model_name("opus"), "claude-opus-5");
+        assert_eq!(normalize_model_name(" opus "), "claude-opus-5");
         assert_eq!(normalize_model_name("sonnet"), "claude-sonnet-5");
         assert_eq!(normalize_model_name("haiku"), "claude-haiku-4-5");
         assert_eq!(normalize_model_name("glm-5.2"), "glm-5.2");

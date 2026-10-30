@@ -2,8 +2,10 @@
 //!
 //! One call = one isolated `chela -p` child process: the definition body as its system
 //! prompt, `--tools` the intersection of the definition and the parent's final enabled
-//! set (never `agent`), `--policy headless` (a child has no human to ask), the parent's
-//! trusted paths, its own events log linked by `CHELA_PARENT_CALL_ID`. The child's final
+//! set (never `agent`), the parent's policy flags (`--policy`, `--trusted-path`,
+//! `--profile`, passed through as `passthrough`), no approval channel (a child has no human
+//! to ask, so a tool that needs approval is denied at once), its own events log linked by
+//! `CHELA_PARENT_CALL_ID`. The child's final
 //! text comes back as the tool result; a crash, timeout or empty result is an error.
 
 use std::collections::BTreeSet;
@@ -53,8 +55,9 @@ pub struct SubagentContext {
     pub parent_agent_id: String,
     /// The parent's FINAL enabled tool set: a child can never exceed it.
     pub enabled: BTreeSet<String>,
-    /// Extra argv for the child (`--trusted-path`, `--profile`, ...). `--policy headless`
-    /// is always added by the runner and is not repeated here.
+    /// The parent's policy and scope flags for the child (`--policy`, `--trusted-path`,
+    /// `--profile`, ...). The runner adds no `--policy` of its own: the child is never
+    /// looser than the parent. It is never given `--approval-channel` either.
     pub passthrough: Vec<String>,
     pub registry: AgentRegistry,
     pub timeout: Duration,
@@ -306,7 +309,6 @@ impl SubagentContext {
         cmd.arg("--tools")
             .arg(tools.iter().cloned().collect::<Vec<_>>().join(","));
         cmd.arg("--system-prompt-file").arg(&system_file);
-        cmd.arg("--policy").arg("headless");
         cmd.args(&self.passthrough);
         cmd.env("CHELA_EVENT_LOG", "1")
             .env("CHELA_SUBAGENT_FULL_TEXT", &full_text_path)
@@ -666,11 +668,10 @@ mod tests {
     }
 
     #[test]
-    fn child_uses_headless_policy_and_scoped_argv() {
+    fn child_argv_is_scoped_and_carries_the_parents_flags() {
         let f = Fixture::new("argv", &writes("x"));
         f.ctx().run_blocking("toolu_9", CALL).expect("ok");
         let argv = f.argv();
-        assert!(argv.contains("--policy headless"), "{argv}");
         // Exactly `read_file`: the definition's `Write` is not in the parent set, `bash`
         // is not in the definition, and `agent` is never passed down.
         assert!(
@@ -688,6 +689,36 @@ mod tests {
             "prompt stays out of argv: {argv}"
         );
         assert!(!argv.contains("look"), "{argv}");
+        assert!(
+            !argv.contains("--approval-channel"),
+            "a child has no approval channel: {argv}"
+        );
+    }
+
+    #[test]
+    fn child_argv_carries_the_parents_policy_flags_verbatim() {
+        for flags in [
+            vec!["--policy", "allow-all", "--profile", "readonly"],
+            vec!["--policy", "headless", "--trusted-path", "/x"],
+        ] {
+            let f = Fixture::new("policy", &writes("x"));
+            let mut ctx = f.ctx();
+            ctx.passthrough = flags.iter().map(ToString::to_string).collect();
+            ctx.run_blocking("toolu_p", CALL).expect("ok");
+            let argv = f.argv();
+            assert!(argv.contains(&flags.join(" ")), "{flags:?} in {argv}");
+            assert_eq!(argv.matches("--policy").count(), 1, "one policy: {argv}");
+        }
+    }
+
+    #[test]
+    fn child_gets_no_policy_flag_the_parent_did_not_have() {
+        // The runner itself never adds `--policy`: with none passed down, none is sent.
+        let f = Fixture::new("nopolicy", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.passthrough.clear();
+        ctx.run_blocking("toolu_n", CALL).expect("ok");
+        assert!(!f.argv().contains("--policy"), "{}", f.argv());
     }
 
     #[test]

@@ -5263,6 +5263,29 @@ mod tests {
     }
 
     #[test]
+    fn child_without_an_approval_channel_denies_a_require_approval_tool_at_once() {
+        // A subagent child is started without `--approval-channel`, so its bridge has an
+        // empty channel: a RequireApproval tool is denied on the spot, never waited on.
+        use chela_kernel::approval::ApprovalChannel;
+        use chela_kernel::BridgeToolHandler;
+        let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
+        let policy = chela_policy::TierPolicy::new(tiers.into(), chela_policy::ToolTier::AutoAllow);
+        let mut bridge =
+            super::PolicyAwareBridge::new(ChelaToolExecutor::new(), Box::new(policy), None)
+                .with_approval_channel(std::sync::Arc::new(ApprovalChannel::default()));
+        let started = std::time::Instant::now();
+        let result = bridge.call_tool("bash", r#"{"command":"echo hi"}"#);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "denied without waiting"
+        );
+        assert!(matches!(
+            result,
+            chela_kernel::BridgeCallResult::PolicyDenied { ref policy_id, .. } if policy_id == "tier.approval-required"
+        ));
+    }
+
+    #[test]
     fn bridge_per_call_denial_carries_policy_id() {
         use chela_kernel::BridgeToolHandler;
         use std::path::PathBuf;

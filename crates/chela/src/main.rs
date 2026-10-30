@@ -863,12 +863,8 @@ impl Cli {
                 passthrough.push("--cwd".to_string());
                 passthrough.push(c.clone());
             }
-            if let Some(ref p) = policy {
-                passthrough.push("--policy".to_string());
-                passthrough.push(match p {
-                    PolicyChoice::AllowAll => "allow-all".to_string(),
-                    PolicyChoice::Headless => "headless".to_string(),
-                });
+            if let Some(p) = policy {
+                passthrough.extend(["--policy".to_string(), policy_flag(p).to_string()]);
             }
             if verbose {
                 passthrough.push("--verbose".to_string());
@@ -924,12 +920,8 @@ impl Cli {
                 passthrough.push("--cwd".to_string());
                 passthrough.push(c.clone());
             }
-            if let Some(ref p) = policy {
-                passthrough.push("--policy".to_string());
-                passthrough.push(match p {
-                    PolicyChoice::AllowAll => "allow-all".to_string(),
-                    PolicyChoice::Headless => "headless".to_string(),
-                });
+            if let Some(p) = policy {
+                passthrough.extend(["--policy".to_string(), policy_flag(p).to_string()]);
             }
             if verbose {
                 passthrough.push("--verbose".to_string());
@@ -2094,6 +2086,18 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     paths
 }
 
+/// chela#750: a child gets the parent's resolved policy (an auto-detected allow-all passes none).
+fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> Vec<String> {
+    match (explicit, resolved) {
+        (None, PolicyChoice::AllowAll) => Vec::new(),
+        _ => vec!["--policy".to_string(), policy_flag(resolved).to_string()],
+    }
+}
+
+fn policy_flag(p: PolicyChoice) -> &'static str {
+    ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
+}
+
 /// `--policy` absent → `headless` if `has_credentials`, else `allow-all`. Explicit
 /// `--policy` always wins. `has_credentials` is measured ONCE by the caller (not
 /// re-measured here) and reused for `PolicyContext` too — two separate stat()-driven
@@ -2857,6 +2861,7 @@ fn build_runtime_with_emitter(
                 .iter()
                 .flat_map(|p| ["--trusted-path".to_string(), p.clone()])
                 .collect();
+            passthrough.extend(child_policy_args(options.policy, policy_choice));
             if let Some(profile) = &options.profile {
                 passthrough.extend(["--profile".to_string(), profile.clone()]);
             }
@@ -6772,6 +6777,24 @@ truncated-stream gap"
         assert_eq!(super::parent_call_id(), None);
         std::env::remove_var("CHELA_PARENT_CALL_ID");
         assert_eq!(super::parent_call_id(), None);
+    }
+
+    #[test]
+    fn child_inherits_the_parents_policy_flags() {
+        use super::child_policy_args as args;
+        let want = |p: &str| vec!["--policy".to_string(), p.to_string()];
+        assert_eq!(
+            args(Some(PolicyChoice::AllowAll), PolicyChoice::AllowAll),
+            want("allow-all")
+        );
+        // A parent running headless, explicit or auto-detected, gives a headless child.
+        assert_eq!(
+            args(Some(PolicyChoice::Headless), PolicyChoice::Headless),
+            want("headless")
+        );
+        assert_eq!(args(None, PolicyChoice::Headless), want("headless"));
+        // No flag and no credentials: nothing to inherit, the child auto-detects too.
+        assert!(args(None, PolicyChoice::AllowAll).is_empty());
     }
 
     #[test]

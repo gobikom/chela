@@ -445,7 +445,7 @@ mod tests {
         let api = "claude-sonnet-5";
         let cases: &[(Option<&str>, Option<&str>, &str, &str)] = &[
             (None, None, api, api),
-            (Some("opus"), Some("haiku"), api, "claude-opus-4-6"),
+            (Some("opus"), Some("haiku"), api, "claude-opus-5"),
             (None, Some("sonnet"), bridge, "agent/sonnet"),
             (None, Some("haiku"), api, "claude-haiku-4-5"),
             (None, Some("inherit"), api, api),

@@ -990,7 +990,8 @@ chela-policy = 1810
 # 6237 -> 6364 (chela#665): quota-exhaustion 429 fallback tests (fire, session skip, all-exhausted, /model clears, plain-429 unchanged).
 # 6364 -> 6409 (chela#665, PR #714 review r1): quota marks never lock a session out — re-probe and runtime-skip tests.
 # 6409 -> 6463 (chela#651 P1d-2): a plan note after tool results stays its own user message in the OpenAI and Responses requests.
-chela-providers = 6463
+# 6463 -> 6466 (chela#750 child policy): alias pin test (opus resolves to the current id).
+chela-providers = 6466
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -1070,7 +1071,8 @@ chela-rpc = 1012
 # 9162 -> 9349 (chela#651 P1c 3b): a session record admits only what Edit/Write wrote (identity and content hash; ii-a mv, ii-b cat, ii-c touch refused), Edit records only an edit of a servable file, a failed fstat records nothing and leaves a note, a planted, unsealed, foreign-sealed or untrusted read-pin is refused (mutants M30-M36, M40, M41).
 # 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
 # 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
-chela-tools = 10033
+# 10033 -> 10082 (chela#750 child policy): child policy-inheritance argv tests + RequireApproval denied without waiting.
+chela-tools = 10082
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -1196,4 +1198,5 @@ chela-transport = 5080
 # 3342 -> 3498 (chela#651 P1b 3/4): session approval gate (allow, edit, timeout withdraw, interrupt, no attach) tests.
 # 3498 -> 3563 (chela#651 P1b 3/4 review r1): a dead reader or an undeliverable request ends the wait.
 # 3563 -> 3723 (chela#651 P1d C): the gate orders decide/expire through a seam (B21, mutant M-P19), refuses before registration without an attached human (B14), never reports approved once failed closed, and process_end reports the exit status (mutant: the wire keeps the logical code); gate fixtures carry the plan registry.
-chela = 3810
+# 3810 -> 3827 (chela#750 child policy): child_inherits_the_parents_policy_flags test.
+chela = 3827
