@@ -75,6 +75,11 @@ OPTIONS:
         --policy <p>          Policy engine: allow-all | headless. Default:
                           headless if a known credential store exists, else allow-all
         --result <path>       Write a WorkerResult JSON (schema 1) at exit — see EXIT CODES
+        --tools <a,b>         One-shot: narrow the enabled tools to this list (never widens;
+                          `agent` is never kept). Set by the agent tool for a subagent
+        --system-prompt-file <path>
+                          One-shot: replace the default instruction sections with this
+                          file's text (environment and project sections are kept)
         --verbose             Print thinking, tool calls, and results inline to stderr.
                           Also enabled by CHELA_VERBOSE=1.
         --input-format <f>    Interactive input framing: stream-json (one JSON object
@@ -336,6 +341,10 @@ struct CommonOptions {
     mcp_allowlist: Option<Vec<String>>,
     /// chela#412 Phase 4: memory recall server override for --continue sessions.
     recall_server: Option<String>,
+    /// chela#750: `--tools a,b` narrows the enabled tool set (never widens it).
+    tools: Option<Vec<String>>,
+    /// chela#750: `--system-prompt-file` replaces the default instruction sections.
+    system_prompt_file: Option<std::path::PathBuf>,
     /// chela#545: `--self-test` scratch dir. `Some` moves the default trusted root inside it
     /// instead of `~/.task-state`.
     hermetic: Option<std::path::PathBuf>,
@@ -396,6 +405,8 @@ struct OneShotOptions {
     mcp_allowlist: Option<Vec<String>>,
     /// chela#412 Phase 4: memory recall server override for --continue sessions.
     recall_server: Option<String>,
+    tools: Option<Vec<String>>,
+    system_prompt_file: Option<std::path::PathBuf>,
 }
 
 /// chela#412: options for the `--supervise` respawn loop.
@@ -535,6 +546,8 @@ impl Cli {
         let mut profile: Option<String> = None;
         let mut mcp_allowlist: Option<Vec<String>> = None;
         let mut recall_server: Option<String> = None;
+        let mut tools: Option<Vec<String>> = None;
+        let mut system_prompt_file: Option<std::path::PathBuf> = None;
         // chela#651 P1a
         let mut input_format: Option<InputFormat> = None;
         let mut session_dir: Option<std::path::PathBuf> = None;
@@ -717,6 +730,21 @@ impl Cli {
                 }
                 "--recall" => {
                     recall_server = Some(value("--recall")?);
+                    index += 2;
+                }
+                // chela#750: one-shot subagent scoping (set by the `agent` tool).
+                "--tools" => {
+                    let list: Vec<String> = value("--tools")?
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    tools = Some(list);
+                    index += 2;
+                }
+                "--system-prompt-file" => {
+                    system_prompt_file =
+                        Some(std::path::PathBuf::from(value("--system-prompt-file")?));
                     index += 2;
                 }
                 // chela#651 P1a: framed input / session dir / detach / attach.
@@ -957,6 +985,8 @@ impl Cli {
                 profile: profile.clone(),
                 mcp_allowlist: mcp_allowlist.clone(),
                 recall_server: recall_server.clone(),
+                tools: tools.clone(),
+                system_prompt_file: system_prompt_file.clone(),
             }));
         }
 
@@ -965,6 +995,9 @@ impl Cli {
             interactive = true;
         }
 
+        if interactive && (tools.is_some() || system_prompt_file.is_some()) {
+            return Err("--tools and --system-prompt-file require a one-shot run (-p)".to_string());
+        }
         if interactive && prompt.is_some() {
             return Err(
                 "--interactive and -p/--prompt (or --prompt-file) are mutually exclusive"
@@ -1056,6 +1089,8 @@ impl Cli {
                 profile: profile.clone(),
                 mcp_allowlist: mcp_allowlist.clone(),
                 recall_server: recall_server.clone(),
+                tools: None,
+                system_prompt_file: None,
                 hermetic: None,
                 input_format,
                 session_dir,
@@ -1084,6 +1119,8 @@ impl Cli {
             profile,
             mcp_allowlist,
             recall_server,
+            tools,
+            system_prompt_file,
         }))
     }
 
@@ -2107,6 +2144,67 @@ struct RuntimeBundle {
     use_subscription_auth: bool,
 }
 
+/// chela#750: the parent's `agent` tool_use id, when this process is a subagent.
+fn parent_call_id() -> Option<String> {
+    std::env::var("CHELA_PARENT_CALL_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
+/// chela#750: replace the default instruction sections (everything before the dynamic
+/// boundary) with the definition body; the environment and project sections stay.
+fn subagent_system_prompt(
+    sections: Vec<String>,
+    file: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let Some(file) = file else {
+        return Ok(sections);
+    };
+    let body = std::fs::read_to_string(file)
+        .map_err(|e| format!("--system-prompt-file {}: {e}", file.display()))?;
+    let boundary = sections
+        .iter()
+        .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+        .ok_or_else(|| "system prompt has no dynamic boundary".to_string())?;
+    let mut out = vec![body];
+    out.extend(sections.into_iter().skip(boundary));
+    Ok(out)
+}
+
+fn subagent_event_sink(
+    emitter: StreamEmitter,
+) -> std::sync::Arc<dyn Fn(chela_tools::subagent::SubagentNote) + Send + Sync> {
+    use chela_tools::subagent::SubagentNote;
+    std::sync::Arc::new(move |note| {
+        emitter.emit_lossy(&match note {
+            SubagentNote::Start {
+                call_id,
+                subagent_type,
+                model,
+                child_agent_id,
+            } => Event::SubagentStart {
+                call_id,
+                subagent_type,
+                model,
+                child_agent_id,
+            },
+            SubagentNote::End {
+                call_id,
+                status,
+                duration_secs,
+                cost_usd,
+                child_log,
+            } => Event::SubagentEnd {
+                call_id,
+                status: status.to_string(),
+                duration_secs,
+                cost_usd,
+                child_log,
+            },
+        });
+    })
+}
+
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     build_runtime_with_emitter(options, None)
 }
@@ -2410,7 +2508,12 @@ fn build_runtime_with_emitter(
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let mut system_prompt =
         match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model, !hermetic) {
-            Ok(prompt) => prompt,
+            Ok(prompt) => {
+                match subagent_system_prompt(prompt, options.system_prompt_file.as_deref()) {
+                    Ok(prompt) => prompt,
+                    Err(error) => return Err(fail(&emitter, ExitCode::Internal, "prompt", &error)),
+                }
+            }
             Err(error) => {
                 return Err(fail(
                     &emitter,
@@ -2463,12 +2566,31 @@ fn build_runtime_with_emitter(
         system_prompt.push(chela_kernel::PLANNING_GUIDANCE.to_string());
     }
 
+    // chela#750: the `agent` tool. Never offered to a `--tools` child (a subagent
+    // cannot spawn subagents), to agent/ parents, or to --self-test.
+    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(
+        &cwd,
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    );
+    let agent_spec = if is_agent_model || hermetic || options.tools.is_some() {
+        None
+    } else {
+        chela_tools::agent_tool_spec(&agent_registry)
+    };
+    for (path, why) in agent_registry.errors() {
+        eprintln!("[agents] {} did not load: {why}", path.display());
+    }
     let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
         .iter()
         .map(|spec| spec.name.clone())
         .collect();
     if skill_spec.is_some() {
         allowed.insert("skill".to_string());
+    }
+    if agent_spec.is_some() {
+        allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
     }
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
@@ -2537,6 +2659,15 @@ fn build_runtime_with_emitter(
         (None, Vec::new())
     };
 
+    // chela#750: `--tools` only ever narrows, and only after MCP names are in `allowed`
+    // (else they would leak into a restricted child). `agent` is never kept.
+    if let Some(wanted) = &options.tools {
+        allowed.retain(|name| wanted.contains(name) && name != chela_tools::agent_defs::AGENT_TOOL);
+        eprintln!(
+            "[tools] restricted to: {}",
+            allowed.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
     let loaded_secrets = match chela_kernel::secrets::load_secrets(None) {
         Ok(loaded) => {
             for warning in &loaded.warnings {
@@ -2706,8 +2837,50 @@ fn build_runtime_with_emitter(
     // soul-orchestra default. A MISSING dir is the safe degradation, not an
     // error — load_agent_yamls returns empty and discovery stays tmux-only.
     let executor = executor.with_agents_dir(agents_dir());
+    // chela#750: the runner gets the FINAL enabled set, so a restricted parent cannot
+    // spawn a less restricted child.
+    let executor = match &agent_spec {
+        Some(_) => {
+            let mut passthrough: Vec<String> = options
+                .trusted_paths
+                .iter()
+                .flat_map(|p| ["--trusted-path".to_string(), p.clone()])
+                .collect();
+            if let Some(profile) = &options.profile {
+                passthrough.extend(["--profile".to_string(), profile.clone()]);
+            }
+            if options.auth == Some(AuthChoice::Subscription) {
+                passthrough.extend(["--auth".to_string(), "subscription".to_string()]);
+            }
+            match std::env::current_exe() {
+                Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
+                    chela_bin,
+                    parent_model: model.clone(),
+                    parent_agent_id: agent_id.clone(),
+                    enabled: allowed.clone(),
+                    passthrough,
+                    registry: agent_registry,
+                    timeout: chela_tools::subagent::DEFAULT_TIMEOUT,
+                    cancel: None,
+                    on_note: Some(subagent_event_sink(emitter.clone())),
+                }),
+                Err(error) => {
+                    eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
+                    executor
+                }
+            }
+        }
+        None => executor,
+    };
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
+    if let Some(spec) = agent_spec {
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
     if let Some(spec) = skill_spec {
         extra_tools.push(chela_rpc::McpToolDef {
             name: spec.name,
@@ -3283,6 +3456,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         profile: options.profile,
         mcp_allowlist: options.mcp_allowlist,
         recall_server: options.recall_server,
+        tools: options.tools,
+        system_prompt_file: options.system_prompt_file,
         hermetic: None,
         input_format: None,
         session_dir: None,
@@ -3442,6 +3617,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         interactive: false,
         skill_count,
         mcp_server_count,
+        parent_call_id: parent_call_id(),
     });
     // Task-level lifecycle: once per user prompt. In one-shot mode the task
     // and the process overlap — both pairs are emitted (chela#280).
@@ -3658,6 +3834,16 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                             .collect()
                     })
                     .unwrap_or_default();
+                // chela#750 review F6: WorkerResult caps the summary at 500 characters, which
+                // would cut a subagent's report. The agent tool names a file for the full text.
+                if let Some(path) = std::env::var_os("CHELA_SUBAGENT_FULL_TEXT") {
+                    let full = summary
+                        .done_summary()
+                        .or_else(|| summary.last_assistant_text(usize::MAX));
+                    if let Some(text) = full {
+                        let _ = std::fs::write(path, text);
+                    }
+                }
                 let cwd_now = current_cwd_string();
                 let mut result = WorkerResult::new_capped(NewResult {
                     status: result_status,
@@ -3911,6 +4097,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         interactive: true,
         skill_count: skill_summaries.len(),
         mcp_server_count,
+        parent_call_id: None,
     });
 
     // Render the per-task session summary. Called at every task boundary and every
@@ -6308,6 +6495,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -6341,6 +6530,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -6375,6 +6566,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -6409,6 +6602,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -6504,6 +6699,70 @@ truncated-stream gap"
     }
 
     #[test]
+    fn cli_tools_flag_parses_a_list_and_is_one_shot_only() {
+        let parsed = Cli::parse(&args(&[
+            "-p",
+            "x",
+            "--tools",
+            "read_file, grep_search,,",
+            "--system-prompt-file",
+            "/tmp/s.md",
+        ]))
+        .expect("parse");
+        match parsed {
+            Cli::OneShot(options) => {
+                assert_eq!(
+                    options.tools,
+                    Some(vec!["read_file".to_string(), "grep_search".to_string()])
+                );
+                assert_eq!(
+                    options.system_prompt_file,
+                    Some(std::path::PathBuf::from("/tmp/s.md"))
+                );
+            }
+            other => panic!("expected one-shot, got {other:?}"),
+        }
+        assert!(Cli::parse(&args(&["--interactive", "--tools", "bash"])).is_err());
+        assert!(Cli::parse(&args(&["--interactive", "--system-prompt-file", "/tmp/s"])).is_err());
+        assert!(Cli::parse(&args(&["-p", "x", "--tools"])).is_err());
+    }
+
+    #[test]
+    fn subagent_system_prompt_replaces_instructions_keeps_environment() {
+        let dir = std::env::temp_dir().join(format!("chela-750-sp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("s.md");
+        std::fs::write(&file, "BODY").expect("write");
+        let sections = vec![
+            "intro".to_string(),
+            "system".to_string(),
+            chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            "env".to_string(),
+            "project".to_string(),
+        ];
+        let out = super::subagent_system_prompt(sections.clone(), Some(&file)).expect("replaced");
+        assert_eq!(out[0], "BODY");
+        assert_eq!(out[2], "env");
+        assert!(!out.iter().any(|s| s == "intro" || s == "system"));
+        assert_eq!(
+            super::subagent_system_prompt(sections.clone(), None).expect("none"),
+            sections
+        );
+        assert!(super::subagent_system_prompt(sections, Some(&dir.join("missing"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_start_parent_call_id_reads_the_env_var() {
+        std::env::set_var("CHELA_PARENT_CALL_ID", "toolu_42");
+        assert_eq!(super::parent_call_id().as_deref(), Some("toolu_42"));
+        std::env::set_var("CHELA_PARENT_CALL_ID", "");
+        assert_eq!(super::parent_call_id(), None);
+        std::env::remove_var("CHELA_PARENT_CALL_ID");
+        assert_eq!(super::parent_call_id(), None);
+    }
+
+    #[test]
     fn parses_policy_allow_all_and_headless() {
         let parsed = Cli::parse(&args(&["-p", "x", "--policy", "allow-all"])).expect("parse");
         assert_eq!(
@@ -6523,6 +6782,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
 
@@ -6544,6 +6805,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -6844,6 +7107,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
                 hermetic: None,
                 input_format: None,
                 session_dir: None,
@@ -6874,6 +7139,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
                 hermetic: None,
                 input_format: None,
                 session_dir: None,
@@ -6917,6 +7184,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
                 hermetic: None,
                 input_format: None,
                 session_dir: None,
@@ -7336,6 +7605,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -7364,6 +7635,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -7390,6 +7663,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
             })
         );
     }
@@ -7441,6 +7716,8 @@ truncated-stream gap"
                 profile: None,
                 mcp_allowlist: None,
                 recall_server: None,
+                tools: None,
+                system_prompt_file: None,
                 hermetic: None,
                 input_format: None,
                 session_dir: None,

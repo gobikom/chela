@@ -310,6 +310,26 @@ pub enum Event {
         interactive: bool,
         skill_count: usize,
         mcp_server_count: usize,
+        /// chela#750: the parent's `agent` tool_use id when this process is a subagent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
+    },
+    /// chela#750: the `agent` tool started a subagent process.
+    SubagentStart {
+        call_id: String,
+        subagent_type: String,
+        model: String,
+        child_agent_id: String,
+    },
+    /// chela#750: the subagent ended. `status`: ok | error | timeout | interrupted.
+    SubagentEnd {
+        call_id: String,
+        status: String,
+        duration_secs: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        child_log: Option<String>,
     },
     /// Emitted once per chela process, just before exit (chela#280).
     ProcessEnd {
@@ -363,6 +383,8 @@ impl Event {
             Self::Error { .. } => "error",
             Self::Compact { .. } => "compact",
             Self::ProcessStart { .. } => "process_start",
+            Self::SubagentStart { .. } => "subagent_start",
+            Self::SubagentEnd { .. } => "subagent_end",
             Self::ProcessEnd { .. } => "process_end",
             Self::TaskStart { .. } => "task_start",
             Self::TaskEnd { .. } => "task_end",
@@ -1272,6 +1294,7 @@ mod tests {
                 interactive: true,
                 skill_count: 0,
                 mcp_server_count: 0,
+                parent_call_id: None,
             })
             .expect("emit");
         emitter
@@ -1449,6 +1472,7 @@ mod tests {
             interactive: true,
             skill_count: 0,
             mcp_server_count: 0,
+            parent_call_id: None,
         }
     }
 
@@ -2632,6 +2656,7 @@ mod tests {
                 interactive: true,
                 skill_count: 5,
                 mcp_server_count: 2,
+                parent_call_id: None,
             })
             .expect("emit");
 
@@ -2920,5 +2945,61 @@ mod tests {
         assert_eq!(json["to"], "reviewing");
         assert!(json.get("from").is_none() || json["from"].is_null());
         assert!(json.get("step").is_none() || json["step"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod subagent_event_tests {
+    use super::*;
+
+    fn json_of(event: &Event) -> serde_json::Value {
+        serde_json::to_value(event).expect("serialize")
+    }
+
+    /// chela#750: the linkage fields are on the wire, and absent when unset so an
+    /// ordinary process's `process_start` is byte-for-byte what it was.
+    #[test]
+    fn subagent_events_serialize_and_process_start_links_parent() {
+        let start = Event::ProcessStart {
+            model: "m".to_string(),
+            cwd: "/".to_string(),
+            version: "0".to_string(),
+            interactive: false,
+            skill_count: 0,
+            mcp_server_count: 0,
+            parent_call_id: Some("toolu_1".to_string()),
+        };
+        assert_eq!(json_of(&start)["parent_call_id"], "toolu_1");
+        let plain = Event::ProcessStart {
+            parent_call_id: None,
+            model: "m".to_string(),
+            cwd: "/".to_string(),
+            version: "0".to_string(),
+            interactive: false,
+            skill_count: 0,
+            mcp_server_count: 0,
+        };
+        assert!(json_of(&plain).get("parent_call_id").is_none());
+        let begin = Event::SubagentStart {
+            call_id: "toolu_1".to_string(),
+            subagent_type: "code-reviewer".to_string(),
+            model: "agent/sonnet".to_string(),
+            child_agent_id: "chela.code-reviewer".to_string(),
+        };
+        let v = json_of(&begin);
+        assert_eq!(v["type"], "subagent_start");
+        assert_eq!(v["subagent_type"], "code-reviewer");
+        assert_eq!(begin.type_name(), "subagent_start");
+        let end = Event::SubagentEnd {
+            call_id: "toolu_1".to_string(),
+            status: "timeout".to_string(),
+            duration_secs: 1.5,
+            cost_usd: None,
+            child_log: None,
+        };
+        let v = json_of(&end);
+        assert_eq!(v["type"], "subagent_end");
+        assert_eq!(v["status"], "timeout");
+        assert!(v.get("cost_usd").is_none());
     }
 }

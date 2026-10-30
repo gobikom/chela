@@ -158,6 +158,8 @@ traceability.
 | crates/chela-context/src/lib.rs | crate root / re-exports |
 | crates/chela-transport/src/lib.rs | stream-json emitter per design §7 — M2 |
 | crates/chela-transport/src/text.rs | human-readable terminal renderer — text output format with braille spinner, ANSI colors, tool call display (#226) |
+| crates/chela-tools/src/agent_defs.rs | agent definition discovery and frontmatter parsing for the agent tool (chela#750). No claw-code counterpart |
+| crates/chela-tools/src/subagent.rs | blocking subagent runner for the agent tool: child chela process, watchdog, lifecycle notes (chela#750). No claw-code counterpart |
 | crates/chela-policy/src/lib.rs | v1 policy engine — placeholder |
 | crates/chela-rpc/src/lib.rs | v1 script-RPC — placeholder |
 | crates/chela/src/main.rs | CLI arg parsing — M2 |

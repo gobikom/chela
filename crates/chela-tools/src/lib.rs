@@ -52,6 +52,7 @@ use crate::file_ops::{
 };
 use crate::http::HttpFetchInput;
 
+pub mod agent_defs;
 pub mod agents;
 pub mod bash;
 pub mod fallback_client;
@@ -59,6 +60,7 @@ pub mod file_ops;
 pub mod http;
 pub mod monitor;
 pub mod sandbox;
+pub mod subagent;
 
 mod await_reply;
 mod read_files;
@@ -1461,6 +1463,8 @@ pub struct ChelaToolExecutor {
     /// share). Derives Default so test/exec constructions keep compiling; the
     /// supervisor spawns its reaper thread eagerly on construction.
     monitor_supervisor: monitor::MonitorSupervisor,
+    /// chela#750: the `agent` tool's runner; `None` leaves the tool unrouted.
+    subagents: Option<subagent::SubagentContext>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1486,6 +1490,13 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_allowed_tools(mut self, allowed_tools: BTreeSet<String>) -> Self {
         self.allowed_tools = Some(allowed_tools);
+        self
+    }
+
+    /// chela#750: route the `agent` tool through this runner.
+    #[must_use]
+    pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {
+        self.subagents = Some(ctx);
         self
     }
 
@@ -1894,6 +1905,34 @@ impl Drop for ChelaToolExecutor {
 }
 
 impl ToolExecutor for ChelaToolExecutor {
+    fn execute_call(
+        &mut self,
+        call_id: &str,
+        tool_name: &str,
+        input: &str,
+    ) -> Result<String, ToolError> {
+        if tool_name != agent_defs::AGENT_TOOL {
+            return self.execute(tool_name, input);
+        }
+        // chela#750: same enabled gate as `execute`, then the subagent runner. Never
+        // cached and never cacheable: the child may write files.
+        if self
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|a| !a.contains(tool_name))
+        {
+            return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
+        }
+        let Some(ctx) = &self.subagents else {
+            return Err(ToolError::new(
+                "tool `agent` is not available in this session",
+            ));
+        };
+        let result = ctx.run_blocking(call_id, input);
+        self.cache.bump_epoch();
+        result.map(|text| self.redact_if_needed(text))
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         if let Some(allowed) = &self.allowed_tools {
             if !allowed.contains(tool_name) {
@@ -2318,6 +2357,49 @@ pub fn skill_tool_spec(registry: Option<&SkillRegistry>, has_builtins: bool) -> 
             "additionalProperties": false
         }),
         required_permission: PermissionMode::ReadOnly,
+    })
+}
+
+/// chela#750: the `agent` tool spec; `None` while no definition resolves, so a host
+/// with no `.claude/agents` never advertises a tool that could only fail.
+#[must_use]
+pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
+    if reg.is_empty() {
+        return None;
+    }
+    // Every name is always listed (chela#750 review F3: a hard cut dropped
+    // security-reviewer and silent-failure-hunter on a 31-definition host). Descriptions
+    // are shortened, and dropped last-first once the 4 KB budget is spent.
+    let mut listing = String::new();
+    for def in reg.defs() {
+        let first = def.description.lines().next().unwrap_or("");
+        let short: String = first.chars().take(90).collect();
+        let line = if listing.len() < 3072 && !short.is_empty() {
+            format!("\n- {}: {short}", def.name)
+        } else {
+            format!("\n- {}", def.name)
+        };
+        listing.push_str(&line);
+    }
+    Some(ToolSpec {
+        name: agent_defs::AGENT_TOOL.to_string(),
+        description: format!(
+            "Run an isolated subagent (not a tmux peer; see agent_send) with its own context and \
+             tools; only its final result returns. subagent_type must be one of:{listing}"
+        ),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "subagent_type": { "type": "string" },
+                "description": { "type": "string", "description": "3-5 word summary" },
+                "prompt": { "type": "string", "description": "The task for the subagent" },
+                "run_in_background": { "type": "boolean" },
+                "model": { "type": "string" }
+            },
+            "required": ["subagent_type", "description", "prompt"],
+            "additionalProperties": false
+        }),
+        required_permission: PermissionMode::DangerFullAccess,
     })
 }
 
@@ -6549,5 +6631,39 @@ mod tests {
         .expect("client builds with a bearer token");
         let mut boxed: Box<dyn chela_kernel::ApiClient> = Box::new(client);
         boxed.rollback_failed_turn(); // must not panic, must not end the world
+    }
+}
+
+#[cfg(test)]
+mod agent_spec_tests {
+    use super::*;
+
+    #[test]
+    fn agent_tool_spec_lists_every_definition_even_when_descriptions_are_long() {
+        let root = std::env::temp_dir().join(format!("chela-750-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agents = root.join(".claude/agents");
+        std::fs::create_dir_all(&agents).expect("dirs");
+        for i in 0..40 {
+            std::fs::write(
+                agents.join(format!("a{i:02}.md")),
+                format!(
+                    "---\nname: agent-{i:02}\ndescription: {}\n---\nbody",
+                    "x".repeat(300)
+                ),
+            )
+            .expect("def");
+        }
+        let reg = agent_defs::AgentRegistry::discover(&root, None);
+        let spec = agent_tool_spec(&reg).expect("spec");
+        for i in 0..40 {
+            assert!(
+                spec.description.contains(&format!("agent-{i:02}")),
+                "agent-{i:02} missing"
+            );
+        }
+        assert!(spec.description.len() < 6000, "{}", spec.description.len());
+        assert!(agent_tool_spec(&agent_defs::AgentRegistry::default()).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

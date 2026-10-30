@@ -111,7 +111,9 @@
 # Approved: นุด 2026-10-11, N6 option B — issue 651 comment 6109350774,
 # relayed by PSak (verified in the merger session). Within the 48100 Phase 1
 # total, per-crate caps may be rebalanced without asking; over it, stop and ask.
-chela-kernel = 8830
+# 8830 -> 8845 (chela#750 PR-A, a loc_bump; first use): ToolExecutor execute_call carries the
+# model tool_use id to the agent tool. Measured 8825 at the base, 8842 at this head.
+chela-kernel = 8845
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -224,7 +226,17 @@ chela-kernel = 8830
 # session key and a read-back pin must verify, name a git this uid cannot rewrite, and not
 # be found in a new session dir. Measured 10946 at the base, 11109 at this head, so 21
 # lines of headroom. No code moved between crates.
-chela-tools = 11130
+# 11130 -> 11780 (chela#750 PR-A, a loc_bump; first use): the blocking agent tool. agent_defs.rs
+# (definition discovery, tool intersection, model resolution) 248 and subagent.rs (child runner,
+# watchdog, process-group kill) 339, plus the spec and executor routing. Measured 11109 at the
+# base, 11773 at this head. No code moved between crates. นุด approved the stack raise on
+# issue 750 (Q2); this PR measures over the plan estimate, see its body.
+# 11780 -> 11805 (chela#750 PR-A, review fix): the child is killed with its parent (prctl
+# PDEATHSIG). Measured 11800 at this head. Over the approved stack estimate; stated in the PR.
+# 11805 -> 11825 (chela#750 PR-A, review fixes F2 F3 F4 F6): the session token read at wait time,
+# every definition named in the tool spec, a closing audit note on a failed spawn, and the full
+# final text of a subagent. Measured 11818 at this head.
+chela-tools = 11825
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -379,7 +391,9 @@ chela-policy = 2780
 # 4823. Within the N8 and N9 Phase 1 total (issue 651 comments 6150259178 and
 # 6159141499; N9 typed by นุด in the merger session, verified by PSak). The per-crate split
 # is merger's decision on measured numbers (chela#687). No other cap lowered.
-chela-transport = 4830
+# 4830 -> 4850 (chela#750 PR-A, a loc_bump; first use): subagent_start and subagent_end events and
+# parent_call_id on process_start. Measured 4823 at the base, 4845 at this head.
+chela-transport = 4850
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -557,7 +571,12 @@ chela-rpc = 1540
 # prepended to the next prompt, teardown discard logged. P1d-2 measures 7149. Within the
 # N8 and N9 Phase 1 total (issue 651 comments 6150259178 and 6159141499). The per-crate
 # split is merger's decision on measured numbers (chela#687). No other cap lowered.
-chela = 7160
+# 7160 -> 7325 (chela#750 PR-A, a loc_bump; first use): the tools and system-prompt-file flags,
+# parent_call_id on process_start, agent registry discovery and the SubagentContext wiring with
+# its event sink. Measured 7142 at the base, 7319 at this head.
+# 7325 -> 7335 (chela#750 PR-A, review fix F6): the child writes its full final text to the file
+# the agent tool names. Measured 7329 at this head.
+chela = 7335
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -741,8 +760,13 @@ chela = 7160
 # measured 48791 and, after an honest compaction, 48773, so N9 option A raised it to 48800
 # (issue 651 comment 6159141499). Both typed by นุด in the merger session and verified by
 # PSak. No cap lowered; T1 still adds exactly C.
+# 48800 -> 49680 (chela#750 PR-A, a loc_bump; first use): the blocking agent tool. Measured 48790
+# at the base, 49670 at this head, +880, which is over the +770 in the approved plan estimate.
+# The overshoot is stated in the PR body. No cap lowered.
+# 49680 -> 49705 (chela#750 PR-A, review fix): same change. Measured 49697 at this head.
+# 49705 -> 49735 (chela#750 PR-A, review fixes): same changes. Measured 49725 at this head.
 [total]
-max = 48800
+max = 49735
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -1028,7 +1052,7 @@ chela-rpc = 1012
 # 9162 -> 9349 (chela#651 P1c 3b): a session record admits only what Edit/Write wrote (identity and content hash; ii-a mv, ii-b cat, ii-c touch refused), Edit records only an edit of a servable file, a failed fstat records nothing and leaves a note, a planted, unsealed, foreign-sealed or untrusted read-pin is refused (mutants M30-M36, M40, M41).
 # 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
 # 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
-chela-tools = 9395
+chela-tools = 9874
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -1078,7 +1102,7 @@ chela-tools = 9395
 # 4669 -> 4690 (chela#651 P1d C): row 3 tests plan_hash presence (null/7 -> action_mismatch); expire of an unknown plan fails closed (#733).
 # 4690 -> 5013 (chela#651 P1d-2): the enumerated test extended to step reports and step decisions against an oracle (13,700 orderings), cases 1 and 6, invalid step transitions, supersede and plan-cancel note rules.
 # 5013 -> 5024 (chela#651 P1d-2 review r3): B24, approve then T9 before the wake returns approved and queues the plan note.
-chela-transport = 5024
+chela-transport = 5080
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -1154,4 +1178,4 @@ chela-transport = 5024
 # 3342 -> 3498 (chela#651 P1b 3/4): session approval gate (allow, edit, timeout withdraw, interrupt, no attach) tests.
 # 3498 -> 3563 (chela#651 P1b 3/4 review r1): a dead reader or an undeliverable request ends the wait.
 # 3563 -> 3723 (chela#651 P1d C): the gate orders decide/expire through a seam (B21, mutant M-P19), refuses before registration without an attached human (B14), never reports approved once failed closed, and process_end reports the exit status (mutant: the wire keeps the logical code); gate fixtures carry the plan registry.
-chela = 3723
+chela = 3810

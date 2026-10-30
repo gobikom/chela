@@ -1069,6 +1069,7 @@ fn process_start(model: String, skill_count: usize, mcp_server_count: usize) -> 
         interactive: true,
         skill_count,
         mcp_server_count,
+        parent_call_id: None,
     }
 }
 

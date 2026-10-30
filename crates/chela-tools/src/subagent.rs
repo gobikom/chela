@@ -1,0 +1,682 @@
+//! Blocking runner for the `agent` tool (chela#750). Written fresh.
+//!
+//! One call = one isolated `chela -p` child process: the definition body as its system
+//! prompt, `--tools` the intersection of the definition and the parent's final enabled
+//! set (never `agent`), `--policy headless` (a child has no human to ask), the parent's
+//! trusted paths, its own events log linked by `CHELA_PARENT_CALL_ID`. The child's final
+//! text comes back as the tool result; a crash, timeout or empty result is an error.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chela_kernel::interrupt::{CancellationToken, TERM_GRACE};
+use chela_kernel::ToolError;
+use chela_providers::process_group::TrackedGroup;
+use serde::Deserialize;
+
+use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
+const STDERR_TAIL: u64 = 2048;
+const POLL: Duration = Duration::from_millis(25);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Lifecycle notes the binary turns into `subagent_start` / `subagent_end` events
+/// (chela-tools does not depend on chela-transport).
+#[derive(Debug, Clone)]
+pub enum SubagentNote {
+    Start {
+        call_id: String,
+        subagent_type: String,
+        model: String,
+        child_agent_id: String,
+    },
+    End {
+        call_id: String,
+        status: &'static str,
+        duration_secs: f64,
+        cost_usd: Option<f64>,
+        child_log: Option<String>,
+    },
+}
+
+pub struct SubagentContext {
+    pub chela_bin: PathBuf,
+    pub parent_model: String,
+    pub parent_agent_id: String,
+    /// The parent's FINAL enabled tool set: a child can never exceed it.
+    pub enabled: BTreeSet<String>,
+    /// Extra argv for the child (`--trusted-path`, `--profile`, ...). `--policy headless`
+    /// is always added by the runner and is not repeated here.
+    pub passthrough: Vec<String>,
+    pub registry: AgentRegistry,
+    pub timeout: Duration,
+    /// An extra token (tests). The process-wide session token is always honoured too.
+    pub cancel: Option<CancellationToken>,
+    pub on_note: Option<Arc<dyn Fn(SubagentNote) + Send + Sync>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentInput {
+    subagent_type: String,
+    #[allow(dead_code)]
+    description: String,
+    prompt: String,
+    #[serde(default)]
+    run_in_background: bool,
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChildResult {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    cost: Option<ChildCost>,
+    /// `WorkerResult` caps the summary at 500 characters and sets this when it cut.
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct ChildCost {
+    usd: Option<f64>,
+}
+
+/// A private scratch dir under the OS temp dir (never inside the repo), removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "chela-subagent-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn safe_id(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+impl SubagentContext {
+    fn note(&self, note: SubagentNote) {
+        if let Some(sink) = &self.on_note {
+            sink(note);
+        }
+    }
+
+    /// Run one subagent to completion.
+    ///
+    /// # Errors
+    /// Unknown type, background mode (not supported yet), a spawn failure, a non-zero
+    /// exit, a timeout, an interrupt, or an empty result.
+    pub fn run_blocking(&self, call_id: &str, input: &str) -> Result<String, ToolError> {
+        let input: AgentInput = serde_json::from_str(input)
+            .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+        if input.run_in_background {
+            return Err(ToolError::new(
+                "run_in_background is not supported yet; call without it",
+            ));
+        }
+        let def = self
+            .registry
+            .resolve(&input.subagent_type)
+            .map_err(ToolError::new)?;
+        let (tools, dropped) = allowed_for(def, &self.enabled);
+        let model = resolve_model(
+            input.model.as_deref(),
+            def.model.as_deref(),
+            &self.parent_model,
+        );
+        let child_agent_id = safe_id(&format!("{}-{}", self.parent_agent_id, def.name));
+        let scratch = Scratch::new().map_err(|e| ToolError::new(format!("scratch dir: {e}")))?;
+        let write = |name: &str, text: &str| -> Result<PathBuf, ToolError> {
+            let path = scratch.0.join(name);
+            std::fs::write(&path, text)
+                .map_err(|e| ToolError::new(format!("cannot write {name}: {e}")))?;
+            Ok(path)
+        };
+        let prompt_file = write("prompt.md", &input.prompt)?;
+        let system_file = write("system.md", &def.body)?;
+        let result_path = scratch.0.join("result.json");
+        let stderr_path = scratch.0.join("stderr.log");
+        let full_text_path = scratch.0.join("full.txt");
+
+        let mut cmd = Command::new(&self.chela_bin);
+        cmd.arg("--prompt-file").arg(&prompt_file);
+        cmd.arg("--result").arg(&result_path);
+        cmd.arg("--model").arg(&model);
+        cmd.arg("--tools")
+            .arg(tools.iter().cloned().collect::<Vec<_>>().join(","));
+        cmd.arg("--system-prompt-file").arg(&system_file);
+        cmd.arg("--policy").arg("headless");
+        cmd.args(&self.passthrough);
+        cmd.env("CHELA_EVENT_LOG", "1")
+            .env("CHELA_SUBAGENT_FULL_TEXT", &full_text_path)
+            .env("CHELA_PARENT_CALL_ID", call_id)
+            .env("CHELA_AGENT_ID", &child_agent_id)
+            .env("CHELA_SESSION_NAME", &child_agent_id);
+        let stderr = std::fs::File::create(&stderr_path)
+            .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .process_group(0);
+        die_with_parent(&mut cmd);
+
+        self.note(SubagentNote::Start {
+            call_id: call_id.to_string(),
+            subagent_type: def.name.clone(),
+            model: model.clone(),
+            child_agent_id: child_agent_id.clone(),
+        });
+        let started = Instant::now();
+        // One closing note for every path, spawn failure included: a start with no end
+        // would read as a pass still running (review F4).
+        let end = |status: &'static str, cost_usd: Option<f64>, child_log: Option<String>| {
+            self.note(SubagentNote::End {
+                call_id: call_id.to_string(),
+                status,
+                duration_secs: started.elapsed().as_secs_f64(),
+                cost_usd,
+                child_log,
+            });
+        };
+        let mut child = spawn_with_retry(&mut cmd).map_err(|e| {
+            end("error", None, None);
+            ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
+        })?;
+        let pid = child.id();
+        let outcome = self.wait(&mut child);
+        // After the wait: the child creates its log during startup, so a lookup right
+        // after spawn would usually find nothing.
+        let child_log = find_child_log(pid);
+        let result: Option<ChildResult> = std::fs::read_to_string(&result_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let cost = result
+            .as_ref()
+            .and_then(|r| r.cost.as_ref())
+            .and_then(|c| c.usd);
+        let finish = |status: &'static str| end(status, cost, child_log.clone());
+        let fail = |status: &'static str, message: String| {
+            finish(status);
+            Err(ToolError::new(message))
+        };
+        let exit = match outcome {
+            Wait::Exited(exit) => exit,
+            Wait::TimedOut => {
+                return fail(
+                    "timeout",
+                    format!("timed out after {}s", self.timeout.as_secs()),
+                )
+            }
+            Wait::Cancelled => return fail("interrupted", "interrupted".to_string()),
+            Wait::Failed(e) => {
+                return fail("error", format!("waiting for the subagent failed: {e}"))
+            }
+        };
+        if !exit.success() {
+            let how = exit.code().map_or_else(
+                || format!("killed by signal {}", exit.signal().unwrap_or(0)),
+                |code| format!("exited {code}"),
+            );
+            let tail = tail_of(&stderr_path);
+            return fail("error", format!("child {how}: {tail}"));
+        }
+        // The full final text, when the child wrote it (capped at 256 KiB); else the
+        // 500-character WorkerResult summary, flagged when it was cut.
+        let full = std::fs::read(&full_text_path)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned())
+            .filter(|t| !t.trim().is_empty());
+        let truncated = full.is_none() && result.as_ref().is_some_and(|r| r.truncated);
+        let summary = full.unwrap_or_else(|| result.map(|r| r.summary).unwrap_or_default());
+        if summary.trim().is_empty() {
+            return fail("error", "empty result".to_string());
+        }
+        finish("ok");
+        let mut out = format!("[subagent {} · {model}", def.name);
+        if let Some(log) = &child_log {
+            out.push_str(&format!(" · log {log}"));
+        }
+        out.push(']');
+        if !dropped.is_empty() {
+            out.push_str(&format!(
+                "\n[warning: tools not available to this subagent and dropped: {}]",
+                dropped.join(", ")
+            ));
+        }
+        if truncated {
+            out.push_str(
+                "\n[warning: the subagent's result was cut to the WorkerResult summary cap]",
+            );
+        }
+        out.push('\n');
+        out.push_str(summary.trim());
+        Ok(out)
+    }
+
+    fn wait(&self, child: &mut Child) -> Wait {
+        let group = TrackedGroup::new(child.id());
+        let pgid = child.id() as i32;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Wait::Exited(status),
+                Ok(None) => {}
+                Err(e) => return Wait::Failed(e.to_string()),
+            }
+            // Read per poll, not captured at build: in session mode the process-wide token
+            // is installed after this context is built (chela#750 review F2).
+            let cancelled = self
+                .cancel
+                .as_ref()
+                .or_else(|| chela_kernel::interrupt::session_token())
+                .is_some_and(CancellationToken::is_cancelled);
+            if cancelled || Instant::now() >= deadline {
+                terminate(child, pgid);
+                drop(group);
+                return if cancelled {
+                    Wait::Cancelled
+                } else {
+                    Wait::TimedOut
+                };
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+enum Wait {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+    Failed(String),
+}
+
+/// A SIGKILLed or crashed parent runs no handler, and the child is in its own process
+/// group, so nothing else would signal it. On Linux the kernel does it: SIGKILL to the
+/// child when the parent thread that spawned it exits. That thread is the tool-executor
+/// thread, which lives as long as the blocking call. Elsewhere there is no equivalent here.
+#[cfg(target_os = "linux")]
+fn die_with_parent(cmd: &mut Command) {
+    // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
+    unsafe {
+        let parent = libc::getpid();
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            // The parent may have died before prctl took effect.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_parent(_cmd: &mut Command) {}
+
+/// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL, then reap.
+fn terminate(child: &mut Child, pgid: i32) {
+    // SAFETY: kill(2) on a group this process created with process_group(0).
+    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    let deadline = Instant::now() + TERM_GRACE;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            // SAFETY: as above; sweeps any grandchild left in the group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+/// ETXTBSY: another thread's fork can briefly hold a just-written script open.
+fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn tail_of(path: &Path) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    if len > STDERR_TAIL {
+        let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - STDERR_TAIL));
+    }
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+/// The child's events file, named `events-<agent>-<session>-<ts>-<pid>.jsonl`.
+fn find_child_log(pid: u32) -> Option<String> {
+    find_log_in(&chela_kernel::default_home().ok()?.join("logs"), pid)
+}
+
+fn find_log_in(logs: &Path, pid: u32) -> Option<String> {
+    let suffix = format!("-{pid}.jsonl");
+    std::fs::read_dir(logs)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+        })
+        .map(|p| p.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    struct Fixture {
+        dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str, script: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("chela-750-sub-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("proj/.claude/agents")).expect("dirs");
+            std::fs::write(
+                dir.join("proj/.claude/agents/rev.md"),
+                "---\nname: rev\ndescription: reviews\ntools: Read, Write\nmodel: sonnet\n---\nYou review.",
+            )
+            .expect("def");
+            let bin = dir.join("fake-chela");
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho \"$@\" > \"{}/argv\"\n{script}\n",
+                    dir.display()
+                ),
+            )
+            .expect("script");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            Self { dir }
+        }
+
+        fn ctx(&self) -> SubagentContext {
+            SubagentContext {
+                chela_bin: self.dir.join("fake-chela"),
+                parent_model: "claude-sonnet-5".to_string(),
+                parent_agent_id: "parent".to_string(),
+                enabled: ["read_file", "bash", "agent"]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                passthrough: vec!["--trusted-path".to_string(), "/x".to_string()],
+                registry: AgentRegistry::discover(&self.dir.join("proj"), None),
+                timeout: Duration::from_secs(20),
+                cancel: None,
+                on_note: None,
+            }
+        }
+
+        fn argv(&self) -> String {
+            std::fs::read_to_string(self.dir.join("argv")).expect("argv")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
+    /// Writes `{"summary":"<text>"}` to the `--result` path the runner passed.
+    fn writes(summary: &str) -> String {
+        format!(
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+             echo '{{\"status\":\"completed\",\"summary\":\"{summary}\",\"cost\":{{\"usd\":0.5}}}}' > \"$R\""
+        )
+    }
+
+    #[test]
+    fn child_success_returns_summary_with_header_and_dropped_warning() {
+        let f = Fixture::new("ok", &writes("all good"));
+        let out = f.ctx().run_blocking("toolu_1", CALL).expect("ok");
+        assert!(out.starts_with("[subagent rev · claude-sonnet-5"), "{out}");
+        assert!(out.contains("dropped: write_file"), "{out}");
+        assert!(out.ends_with("all good"), "{out}");
+    }
+
+    #[test]
+    fn child_log_is_found_by_pid_suffix_only() {
+        let f = Fixture::new("logs", "exit 0");
+        let logs = f.dir.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs");
+        std::fs::write(logs.join("events-a-b-20261030T000000-4242.jsonl"), "").expect("w");
+        std::fs::write(logs.join("events-a-b-20261030T000000-14242.jsonl"), "").expect("w");
+        let found = find_log_in(&logs, 4242).expect("found");
+        assert!(
+            found.ends_with("-4242.jsonl") && !found.contains("14242"),
+            "{found}"
+        );
+        assert!(find_log_in(&logs, 99).is_none());
+        assert!(find_log_in(&f.dir.join("nope"), 4242).is_none());
+    }
+
+    #[test]
+    fn the_full_final_text_wins_over_the_capped_summary() {
+        let script = format!(
+            "{}\nprintf '%s' \"$CHELA_SUBAGENT_FULL_TEXT\" > \"$0.where\"\n\
+             echo 'the whole report, longer than 500 characters END' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+            writes("cut").replace("\"cost\"", "\"truncated\":true,\"cost\"")
+        );
+        let f = Fixture::new("full", &script);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(out.ends_with("END"), "{out}");
+        assert!(
+            !out.contains("cut to the WorkerResult"),
+            "no warning when the full text came: {out}"
+        );
+        let named = std::fs::read_to_string(f.dir.join("fake-chela.where")).expect("where");
+        assert!(
+            named.ends_with("full.txt") && !named.contains("proj"),
+            "outside the repo: {named}"
+        );
+    }
+
+    #[test]
+    fn truncated_child_result_is_flagged_in_the_header() {
+        let script = writes("cut").replace("\"cost\"", "\"truncated\":true,\"cost\"");
+        let f = Fixture::new("trunc", &script);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(out.contains("cut to the WorkerResult summary cap"), "{out}");
+        assert!(out.ends_with("cut"), "{out}");
+    }
+
+    #[test]
+    fn child_uses_headless_policy_and_scoped_argv() {
+        let f = Fixture::new("argv", &writes("x"));
+        f.ctx().run_blocking("toolu_9", CALL).expect("ok");
+        let argv = f.argv();
+        assert!(argv.contains("--policy headless"), "{argv}");
+        // Exactly `read_file`: the definition's `Write` is not in the parent set, `bash`
+        // is not in the definition, and `agent` is never passed down.
+        assert!(
+            argv.contains("--tools read_file --system-prompt-file"),
+            "{argv}"
+        );
+        assert!(argv.contains("--system-prompt-file"), "{argv}");
+        assert!(
+            argv.contains("--model claude-sonnet-5"),
+            "model alias resolved: {argv}"
+        );
+        assert!(argv.contains("--trusted-path /x"), "{argv}");
+        assert!(
+            argv.contains("--prompt-file"),
+            "prompt stays out of argv: {argv}"
+        );
+        assert!(!argv.contains("look"), "{argv}");
+    }
+
+    #[test]
+    fn child_crash_is_tool_error() {
+        let f = Fixture::new("crash", "echo boom >&2\nexit 3");
+        let error = f
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("crash")
+            .to_string();
+        assert!(
+            error.contains("exited 3") && error.contains("boom"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn child_timeout_is_tool_error() {
+        let f = Fixture::new("timeout", "sleep 30");
+        let mut ctx = f.ctx();
+        ctx.timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("timeout")
+            .to_string();
+        assert!(error.contains("timed out after 1s"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn empty_result_is_tool_error() {
+        let f = Fixture::new("empty", &writes(""));
+        let error = f
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("empty")
+            .to_string();
+        assert!(error.contains("empty result"), "{error}");
+        let g = Fixture::new("missing", "exit 0");
+        let error = g
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("missing")
+            .to_string();
+        assert!(error.contains("empty result"), "{error}");
+    }
+
+    #[test]
+    fn unknown_type_and_background_and_extra_fields_are_refused() {
+        let f = Fixture::new("refuse", &writes("x"));
+        let unknown = r#"{"subagent_type":"nope","description":"d","prompt":"p"}"#;
+        let error = f
+            .ctx()
+            .run_blocking("c", unknown)
+            .expect_err("unknown")
+            .to_string();
+        assert!(error.contains("unknown subagent_type \"nope\""), "{error}");
+        let background =
+            r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true}"#;
+        assert!(f.ctx().run_blocking("c", background).is_err());
+        let isolation =
+            r#"{"subagent_type":"rev","description":"d","prompt":"p","isolation":"worktree"}"#;
+        assert!(f.ctx().run_blocking("c", isolation).is_err());
+        assert!(
+            !f.dir.join("argv").exists(),
+            "no child may start for a refused call"
+        );
+    }
+
+    #[test]
+    fn cancel_kills_the_child() {
+        let f = Fixture::new("cancel", "sleep 30");
+        let mut ctx = f.ctx();
+        let token = CancellationToken::new();
+        ctx.cancel = Some(token.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            token.cancel();
+        });
+        let error = ctx.run_blocking("c", CALL).expect_err("cancel").to_string();
+        assert_eq!(error, "interrupted");
+    }
+
+    #[test]
+    fn a_failed_spawn_still_closes_the_audit_pair() {
+        let f = Fixture::new("nospawn", "exit 0");
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let mut ctx = f.ctx();
+        ctx.chela_bin = f.dir.join("does-not-exist");
+        let sink = Arc::clone(&seen);
+        ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        let error = ctx
+            .run_blocking("toolu_8", CALL)
+            .expect_err("no spawn")
+            .to_string();
+        assert!(error.contains("cannot start"), "{error}");
+        let notes = seen.lock().expect("lock");
+        assert_eq!(notes.len(), 2, "every start has an end: {notes:?}");
+        assert!(
+            matches!(&notes[1], SubagentNote::End { call_id, status: "error", .. }
+            if call_id == "toolu_8")
+        );
+    }
+
+    #[test]
+    fn lifecycle_notes_carry_status_and_call_id() {
+        let f = Fixture::new("notes", "exit 3");
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let mut ctx = f.ctx();
+        let sink = Arc::clone(&seen);
+        ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        let _ = ctx.run_blocking("toolu_7", CALL);
+        let notes = seen.lock().expect("lock");
+        assert!(
+            matches!(&notes[0], SubagentNote::Start { call_id, subagent_type, .. }
+            if call_id == "toolu_7" && subagent_type == "rev")
+        );
+        assert!(
+            matches!(&notes[1], SubagentNote::End { call_id, status: "error", .. }
+            if call_id == "toolu_7")
+        );
+    }
+}

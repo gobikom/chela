@@ -247,6 +247,17 @@ impl ApiClient for Box<dyn ApiClient> {
 pub trait ToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
 
+    /// chela#750: `execute` with the model's tool_use id, for a tool that links its
+    /// work back to the call (`agent`). Defaulted so no other executor changes.
+    fn execute_call(
+        &mut self,
+        _call_id: &str,
+        tool_name: &str,
+        input: &str,
+    ) -> Result<String, ToolError> {
+        self.execute(tool_name, input)
+    }
+
     /// Context occupancy, in whole percent, at the start of this turn.
     ///
     /// Additive with a default body on purpose: many `ToolExecutor` impls exist
@@ -1838,12 +1849,17 @@ where
         )
     }
 
-    fn execute_tracked(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+    fn execute_tracked(
+        &mut self,
+        call_id: &str,
+        tool_name: &str,
+        input: &str,
+    ) -> Result<String, ToolError> {
         let _op = self
             .interrupt_token
             .as_ref()
             .map(|token| token.enter_tool(tool_name));
-        self.tool_executor.execute(tool_name, input)
+        self.tool_executor.execute_call(call_id, tool_name, input)
     }
 
     /// chela#651 P1a: the installed token, if any (supervisor reset at turn
@@ -3984,30 +4000,32 @@ where
                             };
                             let (output, is_error) = match handled_as_skill {
                                 Some(outcome) => (outcome.output, outcome.is_error),
-                                None => match self.execute_tracked(&tool_name, &input) {
-                                    Ok(output) => (output, false),
-                                    // A failing tool is data for the model, not a
-                                    // crash: it comes back as an error result and
-                                    // the loop continues (AC5).
-                                    // chela#517 A6: append an investigation hint —
-                                    // the observed anti-pattern was a silent retry
-                                    // with dropped parameters (no root-cause look).
-                                    // POLICY denials do NOT take the hint: they
-                                    // arrive through the `Deny` arm below with a
-                                    // descriptive reason of their own, and
-                                    // "investigate the error" would misdirect.
-                                    Err(error) => {
-                                        let mut text = error.to_string();
-                                        // Review S2: one chela hint per result.
-                                        if !text.contains("[chela]") {
-                                            text.push_str(
+                                None => {
+                                    match self.execute_tracked(&tool_use_id, &tool_name, &input) {
+                                        Ok(output) => (output, false),
+                                        // A failing tool is data for the model, not a
+                                        // crash: it comes back as an error result and
+                                        // the loop continues (AC5).
+                                        // chela#517 A6: append an investigation hint —
+                                        // the observed anti-pattern was a silent retry
+                                        // with dropped parameters (no root-cause look).
+                                        // POLICY denials do NOT take the hint: they
+                                        // arrive through the `Deny` arm below with a
+                                        // descriptive reason of their own, and
+                                        // "investigate the error" would misdirect.
+                                        Err(error) => {
+                                            let mut text = error.to_string();
+                                            // Review S2: one chela hint per result.
+                                            if !text.contains("[chela]") {
+                                                text.push_str(
                                                 "\n[chela] Tool failed — investigate the error \
                                                  above before retrying with different parameters.",
                                             );
+                                            }
+                                            (text, true)
                                         }
-                                        (text, true)
                                     }
-                                },
+                                }
                             };
                             ConversationMessage::tool_result(
                                 tool_use_id,
