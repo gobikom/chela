@@ -42,6 +42,7 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         timeout: Duration::from_secs(4),
         cancel: None,
         on_note: None,
+        background: Default::default(),
     };
     let token = CancellationToken::new();
     assert!(

@@ -244,6 +244,12 @@ impl ApiClient for Box<dyn ApiClient> {
     }
 }
 
+/// One `(tool_use_id, tool_name, input)` the model asked for.
+type ToolUse = (String, String, String);
+/// A policy decision made ahead of its turn in the loop: the decision, the input it was
+/// made on, and the override it applied, if any.
+type PreDecision = (PolicyDecision, String, Option<chela_policy::OverrideInfo>);
+
 pub trait ToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
 
@@ -256,6 +262,40 @@ pub trait ToolExecutor {
         input: &str,
     ) -> Result<String, ToolError> {
         self.execute(tool_name, input)
+    }
+
+    /// chela#750: whether consecutive calls of this tool may run concurrently. Only the
+    /// `agent` tool says yes; every other tool stays sequential.
+    fn batches(&self, _tool_name: &str) -> bool {
+        false
+    }
+
+    /// chela#750: run policy-allowed calls of a batchable tool together. Results are in
+    /// the order of `calls`. The default is sequential.
+    fn execute_batch(
+        &mut self,
+        calls: &[(String, String, String)],
+    ) -> Vec<Result<String, ToolError>> {
+        calls
+            .iter()
+            .map(|(id, name, input)| self.execute_call(id, name, input))
+            .collect()
+    }
+
+    /// chela#750: finished background work, rendered for the model (drained once).
+    fn take_notices(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// chela#750: background work is running, or finished and not yet reported.
+    fn background_outstanding(&self) -> bool {
+        false
+    }
+
+    /// chela#750: block up to `timeout`, or until background work finishes. True when
+    /// there is something to report.
+    fn wait_background(&mut self, _timeout: Duration) -> bool {
+        false
     }
 
     /// Context occupancy, in whole percent, at the start of this turn.
@@ -1847,6 +1887,68 @@ where
             ctx,
             &mut |request| observer.on_approval_request(request),
         )
+    }
+
+    /// chela#750: runs of two or more consecutive batchable calls, keyed by the id of the
+    /// first call of each run.
+    fn batch_runs(&self, calls: &[(String, String, String)]) -> BTreeMap<String, Vec<ToolUse>> {
+        let mut runs: BTreeMap<String, Vec<ToolUse>> = BTreeMap::new();
+        let mut current: Vec<ToolUse> = Vec::new();
+        let mut flush = |current: &mut Vec<ToolUse>| {
+            if current.len() >= 2 {
+                runs.insert(current[0].0.clone(), std::mem::take(current));
+            }
+            current.clear();
+        };
+        for call in calls {
+            if self.tool_executor.batches(&call.1) {
+                current.push(call.clone());
+            } else {
+                flush(&mut current);
+            }
+        }
+        flush(&mut current);
+        runs
+    }
+
+    /// chela#750: decide every call of a run through the unchanged per-call policy path,
+    /// then run the allowed ones together. The loop body then handles each call in
+    /// order with its decision and result already in hand.
+    fn start_batch(
+        &mut self,
+        run: Vec<ToolUse>,
+        predecided: &mut BTreeMap<String, PreDecision>,
+        prefetched: &mut BTreeMap<String, Result<String, ToolError>>,
+    ) {
+        let mut allowed = Vec::new();
+        for (id, name, input) in run {
+            let ctx = self.task_policy_context();
+            let (decision, input) = self.decide_with_approval(&name, input, ctx.as_ref());
+            let overridden = chela_policy::take_last_override();
+            let terminal = matches!(decision, PolicyDecision::DenyTerminal { .. });
+            if matches!(decision, PolicyDecision::Allow) {
+                allowed.push((id.clone(), name, input.clone()));
+            }
+            predecided.insert(id, (decision, input, overridden));
+            // Sequentially the turn ends at a terminal denial and nothing after it is
+            // decided or run. Calls after it stay undecided and never reached (review F2).
+            if terminal {
+                break;
+            }
+        }
+        if allowed.is_empty() {
+            return;
+        }
+        let _op = self
+            .interrupt_token
+            .as_ref()
+            .map(|token| token.enter_tool(&allowed[0].1));
+        for ((id, _, _), result) in allowed
+            .iter()
+            .zip(self.tool_executor.execute_batch(&allowed))
+        {
+            prefetched.insert(id.clone(), result);
+        }
     }
 
     fn execute_tracked(
@@ -3596,6 +3698,14 @@ where
                     ended: TurnEnd::Interrupted,
                 });
             }
+            // chela#750: finished background agents reach the model here, which is turn
+            // start and every batch boundary, as ONE user message (never inside a tool
+            // result, which OpenAI drops).
+            let notices = self.tool_executor.take_notices();
+            if !notices.is_empty() {
+                self.session
+                    .push(ConversationMessage::user_text(notices.join("\n\n")));
+            }
             iterations += 1;
             // chela#350: SAFETY BACKSTOP only — the operational terminators
             // are `done`, the model stopping, and context exhaustion
@@ -3807,6 +3917,23 @@ where
             assistant_messages.push(assistant_message);
 
             if pending_tool_uses.is_empty() {
+                // chela#750: the model stopped while background agents are still out. The
+                // turn does not end: wait for one wake, then ask again with their result.
+                if self.tool_executor.background_outstanding() {
+                    let mut ready = false;
+                    while !ready
+                        && self.tool_executor.background_outstanding()
+                        && !self.interrupt_ends_turn(false)
+                    {
+                        ready = self
+                            .tool_executor
+                            .wait_background(Duration::from_millis(100));
+                    }
+                    // An interrupt lands on the top-of-loop check.
+                    if ready || self.interrupt_ends_turn(false) {
+                        continue;
+                    }
+                }
                 // #592: emit timing for text-only iterations (no tool calls).
                 if let Some(ref mut log) = timing_log {
                     let (it, ot, ct) = usage.map_or((0, 0, 0), |u| {
@@ -3853,6 +3980,12 @@ where
 
             let iter_n_tools = pending_tool_uses.len();
             let iter_tool_start = Instant::now();
+            // chela#750: runs of 2+ consecutive batchable calls, keyed by the first
+            // call's id. The run starts when the loop reaches that call, so its order
+            // against the other tools in the message is the model's.
+            let mut batch_runs = self.batch_runs(&pending_tool_uses);
+            let mut predecided: BTreeMap<String, PreDecision> = BTreeMap::new();
+            let mut prefetched: BTreeMap<String, Result<String, ToolError>> = BTreeMap::new();
             let mut pending = pending_tool_uses.into_iter();
             while let Some((tool_use_id, tool_name, input)) = pending.next() {
                 // chela#651 P1a: between tool calls — a batch interrupted after
@@ -3878,6 +4011,9 @@ where
                         ended: TurnEnd::Interrupted,
                     });
                 }
+                if let Some(run) = batch_runs.remove(&tool_use_id) {
+                    self.start_batch(run, &mut predecided, &mut prefetched);
+                }
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);
                 // chela#347: the match below MOVES tool_name into each arm's
@@ -3886,8 +4022,14 @@ where
                 let tool_name_for_annotation = tool_name.clone();
                 let policy_context = self.task_policy_context();
                 let original_input = input.clone();
-                let (decision, input) =
-                    self.decide_with_approval(&tool_name, input, policy_context.as_ref());
+                let (decision, input, batch_override) = match predecided.remove(&tool_use_id) {
+                    Some(decided) => decided,
+                    None => {
+                        let (decision, input) =
+                            self.decide_with_approval(&tool_name, input, policy_context.as_ref());
+                        (decision, input, None)
+                    }
+                };
                 let edited_by_user = input != original_input;
                 {
                     let (v, pid, reason) = match &decision {
@@ -3902,7 +4044,7 @@ where
                     let summary = truncate_with_marker(&input, 200);
                     self.observer
                         .on_policy_evaluated(&tool_name, v, pid, reason, Some(&summary));
-                    if let Some(info) = chela_policy::take_last_override() {
+                    if let Some(info) = batch_override.or_else(chela_policy::take_last_override) {
                         self.observer.on_policy_override(
                             &info.tool_name,
                             &info.original_policy_id,
@@ -4001,7 +4143,9 @@ where
                             let (output, is_error) = match handled_as_skill {
                                 Some(outcome) => (outcome.output, outcome.is_error),
                                 None => {
-                                    match self.execute_tracked(&tool_use_id, &tool_name, &input) {
+                                    match prefetched.remove(&tool_use_id).unwrap_or_else(|| {
+                                        self.execute_tracked(&tool_use_id, &tool_name, &input)
+                                    }) {
                                         Ok(output) => (output, false),
                                         // A failing tool is data for the model, not a
                                         // crash: it comes back as an error result and
@@ -12390,5 +12534,400 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 ContentBlock::ToolResult { output, .. } if output.contains("the user edited this call")
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_batch_tests {
+    use super::*;
+    use chela_context::MessageRole;
+    use chela_policy::AllowAllPolicy;
+    use std::sync::{Arc, Mutex};
+
+    fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+        StreamOutcome {
+            events,
+            provider_finished: true,
+        }
+    }
+
+    fn call(id: &str, name: &str) -> AssistantEvent {
+        AssistantEvent::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: format!(r#"{{"who":"{id}"}}"#),
+        }
+    }
+
+    /// Turn 1: the given tool calls. Every later request: text, with a record of what
+    /// the user messages in it said.
+    struct Script {
+        calls: Vec<AssistantEvent>,
+        requests: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ApiClient for Script {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let users = request
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut requests = self.requests.lock().expect("lock");
+            requests.push(users);
+            if requests.len() == 1 {
+                let mut events = std::mem::take(&mut self.calls);
+                if events.is_empty() {
+                    events.push(AssistantEvent::TextDelta("thinking".to_string()));
+                }
+                events.push(AssistantEvent::MessageStop);
+                return Ok(finished(events));
+            }
+            Ok(finished(vec![
+                AssistantEvent::TextDelta("ok".to_string()),
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    /// `agent` is batchable. Records what ran, together or alone, and in what order.
+    #[derive(Default)]
+    struct Batcher {
+        log: Arc<Mutex<Vec<String>>>,
+        background: Arc<Mutex<Vec<String>>>,
+        running: Arc<Mutex<usize>>,
+        wakes: Arc<Mutex<usize>>,
+    }
+
+    impl ToolExecutor for Batcher {
+        fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+            self.log
+                .lock()
+                .expect("lock")
+                .push(format!("single:{tool_name}:{input}"));
+            Ok(format!("ran {tool_name}"))
+        }
+        fn batches(&self, tool_name: &str) -> bool {
+            tool_name == "agent"
+        }
+        fn execute_batch(
+            &mut self,
+            calls: &[(String, String, String)],
+        ) -> Vec<Result<String, ToolError>> {
+            let ids: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
+            self.log
+                .lock()
+                .expect("lock")
+                .push(format!("batch:{}", ids.join(",")));
+            // The LAST call finishes first in a real batch; results must still come back
+            // in call order.
+            calls
+                .iter()
+                .map(|c| Ok(format!("result-{}", c.0)))
+                .collect()
+        }
+        fn take_notices(&mut self) -> Vec<String> {
+            std::mem::take(&mut *self.background.lock().expect("lock"))
+        }
+        fn background_outstanding(&self) -> bool {
+            *self.running.lock().expect("lock") > 0
+                || !self.background.lock().expect("lock").is_empty()
+        }
+        fn wait_background(&mut self, _timeout: Duration) -> bool {
+            *self.wakes.lock().expect("lock") += 1;
+            let mut running = self.running.lock().expect("lock");
+            if *running > 0 {
+                *running -= 1;
+                self.background
+                    .lock()
+                    .expect("lock")
+                    .push("Background agent a1 (rev) finished: ok\nreport".to_string());
+            }
+            !self.background.lock().expect("lock").is_empty()
+        }
+    }
+
+    impl SkillPreparer for Batcher {
+        fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+            Err(ToolError::new("skills are not supported by this executor"))
+        }
+    }
+
+    /// Denies one named `agent` call terminally (the capability, not just the call).
+    struct TerminalDenyAgentNamed(&'static str);
+    impl PolicyEngine for TerminalDenyAgentNamed {
+        fn check(
+            &self,
+            tool_name: &str,
+            input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == "agent" && input["who"] == self.0 {
+                PolicyDecision::DenyTerminal {
+                    policy_id: "terminal-agent-test".to_string(),
+                    reason: "capability denied".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+        fn policy_id(&self) -> &'static str {
+            "terminal-agent-test"
+        }
+    }
+
+    struct DenyAgentNamed(&'static str);
+    impl PolicyEngine for DenyAgentNamed {
+        fn check(
+            &self,
+            tool_name: &str,
+            input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == "agent" && input["who"] == self.0 {
+                PolicyDecision::Deny {
+                    policy_id: "deny-agent-test".to_string(),
+                    reason: "no agent for you".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+        fn policy_id(&self) -> &'static str {
+            "deny-agent-test"
+        }
+    }
+
+    fn outputs(summary: &TurnSummary) -> Vec<(String, String, bool)> {
+        summary
+            .tool_results
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                } => Some((tool_use_id.clone(), output.clone(), *is_error)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run(
+        calls: Vec<AssistantEvent>,
+        executor: Batcher,
+        policy: Box<dyn PolicyEngine>,
+    ) -> (TurnSummary, Arc<Mutex<Vec<Vec<String>>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Script {
+                calls,
+                requests: Arc::clone(&requests),
+            },
+            executor,
+            policy,
+            vec!["system".to_string()],
+        );
+        let summary = runtime.run_turn("go").expect("turn");
+        (summary, requests)
+    }
+
+    #[test]
+    fn execute_batch_preserves_order_and_denies() {
+        let executor = Batcher::default();
+        let log = Arc::clone(&executor.log);
+        let (summary, _) = run(
+            vec![
+                call("a1", "agent"),
+                call("a2", "agent"),
+                call("a3", "agent"),
+                call("b1", "bash"),
+                call("a4", "agent"),
+            ],
+            executor,
+            Box::new(DenyAgentNamed("a2")),
+        );
+        // a1 and a3 ran together (a2 was refused by the unchanged per-call policy); the
+        // lone a4 after bash is not a run of two, so it ran on its own.
+        assert_eq!(
+            *log.lock().expect("lock"),
+            vec![
+                "batch:a1,a3".to_string(),
+                r#"single:bash:{"who":"b1"}"#.to_string(),
+                r#"single:agent:{"who":"a4"}"#.to_string(),
+            ]
+        );
+        // Results come back in the model's order, the denial in its own place.
+        let got = outputs(&summary);
+        let ids: Vec<&str> = got.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(ids, ["a1", "a2", "a3", "b1", "a4"]);
+        assert_eq!(got[0].1, "result-a1");
+        assert!(
+            got[1].2 && got[1].1.contains("no agent for you"),
+            "{:?}",
+            got[1]
+        );
+        assert_eq!(got[2].1, "result-a3");
+        assert_eq!(got[3].1, "ran bash");
+    }
+
+    #[test]
+    fn a_terminal_denial_inside_a_batch_stops_the_calls_after_it() {
+        // Sequentially, a2's terminal denial aborts the turn before a3 is ever reached.
+        // A batch must not run a3 just because it was decided in the same run.
+        let executor = Batcher::default();
+        let log = Arc::clone(&executor.log);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Script {
+                calls: vec![
+                    call("a1", "agent"),
+                    call("a2", "agent"),
+                    call("a3", "agent"),
+                ],
+                requests: Arc::clone(&requests),
+            },
+            executor,
+            Box::new(TerminalDenyAgentNamed("a2")) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        let error = runtime
+            .run_turn("go")
+            .expect_err("terminal denial ends the turn");
+        assert_eq!(error.policy_id(), Some("terminal-agent-test"));
+        let log = log.lock().expect("lock");
+        let ran: Vec<&String> = log.iter().filter(|l| l.contains("a3")).collect();
+        assert!(
+            ran.is_empty(),
+            "a3 ran after the capability was denied: {log:?}"
+        );
+    }
+
+    #[test]
+    fn a_single_agent_call_and_non_agent_calls_are_never_batched() {
+        let executor = Batcher::default();
+        let log = Arc::clone(&executor.log);
+        let (_, _) = run(
+            vec![call("a1", "agent"), call("b1", "bash"), call("b2", "bash")],
+            executor,
+            Box::new(AllowAllPolicy),
+        );
+        assert!(log
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|l| l.starts_with("single:")));
+    }
+
+    #[test]
+    fn background_completion_is_injected_once_as_a_user_message_and_the_turn_waits() {
+        let executor = Batcher::default();
+        *executor.running.lock().expect("lock") = 1;
+        let wakes = Arc::clone(&executor.wakes);
+        // The model makes no tool call, so without the wait the turn would end here.
+        let (summary, requests) = run(vec![], executor, Box::new(AllowAllPolicy));
+        assert_eq!(
+            *wakes.lock().expect("lock"),
+            1,
+            "one wake for one completion"
+        );
+        let requests = requests.lock().expect("lock");
+        assert_eq!(
+            requests.len(),
+            2,
+            "the model was asked again with the result"
+        );
+        assert!(
+            requests[1]
+                .iter()
+                .any(|u| u.contains("Background agent a1 (rev) finished: ok")),
+            "{:?}",
+            requests[1]
+        );
+        let injected = requests[1]
+            .iter()
+            .filter(|u| u.contains("Background agent a1"))
+            .count();
+        assert_eq!(injected, 1, "injected once, as a user message");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+    }
+
+    #[test]
+    fn a_turn_with_no_background_work_ends_without_waiting() {
+        let executor = Batcher::default();
+        let wakes = Arc::clone(&executor.wakes);
+        let (_, requests) = run(vec![], executor, Box::new(AllowAllPolicy));
+        assert_eq!(*wakes.lock().expect("lock"), 0);
+        assert_eq!(requests.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn notices_that_arrive_together_are_one_message() {
+        let executor = Batcher::default();
+        executor.background.lock().expect("lock").extend([
+            "Background agent a1 (rev) finished: ok\none".to_string(),
+            "Background agent a2 (sec) finished: ok\ntwo".to_string(),
+        ]);
+        let (_, requests) = run(vec![], executor, Box::new(AllowAllPolicy));
+        let requests = requests.lock().expect("lock");
+        let carriers: Vec<_> = requests[0]
+            .iter()
+            .filter(|u| u.contains("Background agent"))
+            .collect();
+        assert_eq!(carriers.len(), 1, "one wake for the round: {carriers:?}");
+        assert!(carriers[0].contains("a1") && carriers[0].contains("a2"));
+    }
+
+    /// A model that calls `done` while a background agent is out. What happens to the
+    /// outstanding work is a decision, not an accident: this pins it.
+    struct DoneWhileBackground {
+        requests: Arc<Mutex<usize>>,
+    }
+    impl ApiClient for DoneWhileBackground {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            *self.requests.lock().expect("lock") += 1;
+            Ok(finished(vec![
+                AssistantEvent::ToolUse {
+                    id: "d1".to_string(),
+                    name: DONE_TOOL.to_string(),
+                    input: r#"{"summary":"finished"}"#.to_string(),
+                },
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    #[test]
+    fn done_ends_the_turn_even_while_background_work_is_out() {
+        let executor = Batcher::default();
+        *executor.running.lock().expect("lock") = 1;
+        let wakes = Arc::clone(&executor.wakes);
+        let requests = Arc::new(Mutex::new(0));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DoneWhileBackground {
+                requests: Arc::clone(&requests),
+            },
+            executor,
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        let summary = runtime.run_turn("go").expect("turn");
+        assert_eq!(summary.ended, TurnEnd::Done);
+        assert_eq!(*requests.lock().expect("lock"), 1, "no extra model call");
+        assert_eq!(
+            *wakes.lock().expect("lock"),
+            0,
+            "an explicit done does not wait"
+        );
     }
 }

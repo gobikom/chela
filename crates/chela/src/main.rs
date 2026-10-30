@@ -123,6 +123,17 @@ AUTH:
     in Claude Code's shape (identity system line + oauth beta header), which Anthropic
     requires for that token. Non-Anthropic primaries ignore the flag (chela#247, #473).
 
+TOOLS:
+    agent                     Run an isolated subagent (not a tmux peer; see agent_send).
+                          Registered only when a definition resolves from .claude/agents/*.md
+                          (project first, then ~/.claude/agents). Parameters: subagent_type,
+                          description, prompt, run_in_background, model. Each call is a
+                          `chela -p` child with its own events log (process_start carries
+                          parent_call_id) and only the tools its definition lists and the
+                          parent has. Consecutive agent calls in one message run at once.
+                          run_in_background returns an id; the completion arrives as one
+                          user message and the turn waits for it.
+
 EXIT CODES:
     0   clean (completed/stopped)    1   task failed (done_failure/turn_failed)
     2   policy denied                3   credential unresolved (provider_auth/startup)
@@ -2863,6 +2874,7 @@ fn build_runtime_with_emitter(
                     timeout: chela_tools::subagent::DEFAULT_TIMEOUT,
                     cancel: None,
                     on_note: Some(subagent_event_sink(emitter.clone())),
+                    background: Default::default(),
                 }),
                 Err(error) => {
                     eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");

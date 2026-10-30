@@ -12,13 +12,14 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::{CancellationToken, TERM_GRACE};
 use chela_kernel::ToolError;
 use chela_providers::process_group::TrackedGroup;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
 
@@ -60,6 +61,61 @@ pub struct SubagentContext {
     /// An extra token (tests). The process-wide session token is always honoured too.
     pub cancel: Option<CancellationToken>,
     pub on_note: Option<Arc<dyn Fn(SubagentNote) + Send + Sync>>,
+    /// Background agents: running count and finished-but-unreported notices.
+    pub background: Arc<Background>,
+}
+
+/// Background agents (chela#750 B9). `running` counts threads still waiting on a child;
+/// `done` holds a rendered notice for each one that finished and was not yet reported.
+#[derive(Default)]
+pub struct Background {
+    state: Mutex<BackgroundState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct BackgroundState {
+    running: usize,
+    done: Vec<String>,
+}
+
+impl Background {
+    fn lock(&self) -> MutexGuard<'_, BackgroundState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Something is running, or finished and not yet reported.
+    #[must_use]
+    pub fn outstanding(&self) -> bool {
+        let state = self.lock();
+        state.running > 0 || !state.done.is_empty()
+    }
+
+    /// Drain every finished notice. Completions that arrive together leave together, so
+    /// the model is woken once for them.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().done)
+    }
+
+    /// Block up to `timeout` for a finished notice. True when one is waiting.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let state = self.lock();
+        if !state.done.is_empty() || state.running == 0 {
+            return !state.done.is_empty();
+        }
+        let (state, _) = self
+            .changed
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(PoisonError::into_inner);
+        !state.done.is_empty()
+    }
+
+    fn finish(&self, notice: String) {
+        let mut state = self.lock();
+        state.running = state.running.saturating_sub(1);
+        state.done.push(notice);
+        self.changed.notify_all();
+    }
 }
 
 #[derive(Deserialize)]
@@ -88,6 +144,10 @@ struct ChildResult {
 #[derive(Deserialize)]
 struct ChildCost {
     usd: Option<f64>,
+}
+
+fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
+    serde_json::from_str(input).map_err(|e| ToolError::new(format!("invalid agent input: {e}")))
 }
 
 /// A private scratch dir under the OS temp dir (never inside the repo), removed on drop.
@@ -137,13 +197,84 @@ impl SubagentContext {
     /// Unknown type, background mode (not supported yet), a spawn failure, a non-zero
     /// exit, a timeout, an interrupt, or an empty result.
     pub fn run_blocking(&self, call_id: &str, input: &str) -> Result<String, ToolError> {
-        let input: AgentInput = serde_json::from_str(input)
-            .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+        let input = parse_input(input)?;
         if input.run_in_background {
             return Err(ToolError::new(
-                "run_in_background is not supported yet; call without it",
+                "run_blocking does not take run_in_background; use dispatch",
             ));
         }
+        self.run_parsed(call_id, input)
+    }
+
+    /// One call as the model made it: a background call returns `{agent_id, status}` at
+    /// once and its completion arrives later through [`Background::take`]; any other
+    /// call blocks for the result. An unknown type is refused here, not later.
+    ///
+    /// # Errors
+    /// As [`Self::run_blocking`].
+    pub fn dispatch(self: &Arc<Self>, call_id: &str, input: &str) -> Result<String, ToolError> {
+        let parsed = parse_input(input)?;
+        if !parsed.run_in_background {
+            return self.run_parsed(call_id, parsed);
+        }
+        let kind = self
+            .registry
+            .resolve(&parsed.subagent_type)
+            .map_err(ToolError::new)?
+            .name
+            .clone();
+        self.background.lock().running += 1;
+        let (ctx, id) = (Arc::clone(self), call_id.to_string());
+        let spawned = std::thread::Builder::new()
+            .name(format!("subagent-{call_id}"))
+            .spawn(move || {
+                // A panic must still be reported: `running` only goes down in `finish`, and
+                // the turn waits for it (review F1).
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ctx.run_parsed(&id, parsed)
+                }));
+                let notice = match ran {
+                    Ok(Ok(text)) => format!("Background agent {id} ({kind}) finished: ok\n{text}"),
+                    Ok(Err(error)) => {
+                        format!("Background agent {id} ({kind}) finished: error\n{error}")
+                    }
+                    Err(_) => {
+                        format!("Background agent {id} ({kind}) finished: error\nthe subagent thread panicked")
+                    }
+                };
+                ctx.background.finish(notice);
+            });
+        if let Err(error) = spawned {
+            self.background.lock().running -= 1;
+            return Err(ToolError::new(format!(
+                "cannot start a background thread: {error}"
+            )));
+        }
+        Ok(json!({"agent_id": call_id, "status": "running"}).to_string())
+    }
+
+    /// Several calls at once (B8). Results are in the order of `calls`.
+    pub fn dispatch_all(
+        self: &Arc<Self>,
+        calls: &[(String, String, String)],
+    ) -> Vec<Result<String, ToolError>> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = calls
+                .iter()
+                .map(|(id, _, input)| scope.spawn(move || self.dispatch(id, input)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(ToolError::new("the subagent thread panicked")))
+                })
+                .collect()
+        })
+    }
+
+    fn run_parsed(&self, call_id: &str, input: AgentInput) -> Result<String, ToolError> {
         let def = self
             .registry
             .resolve(&input.subagent_type)
@@ -455,6 +586,7 @@ mod tests {
                 timeout: Duration::from_secs(20),
                 cancel: None,
                 on_note: None,
+                background: Arc::default(),
             }
         }
 
@@ -638,6 +770,174 @@ mod tests {
         });
         let error = ctx.run_blocking("c", CALL).expect_err("cancel").to_string();
         assert_eq!(error, "interrupted");
+    }
+
+    fn ctx_arc(f: &Fixture) -> Arc<SubagentContext> {
+        Arc::new(f.ctx())
+    }
+
+    fn call_for(id: &str, extra: &str) -> (String, String, String) {
+        (
+            id.to_string(),
+            "agent".to_string(),
+            format!(r#"{{"subagent_type":"rev","description":"d","prompt":"look"{extra}}}"#),
+        )
+    }
+
+    #[test]
+    fn parallel_batch_runs_concurrently_in_order() {
+        // Each child sleeps 2 s then reports its own pid-free marker: three in a row
+        // would take 6 s; together they take about 2.
+        let script = format!("sleep 2\n{}", writes("done"));
+        let f = Fixture::new("parallel", &script);
+        let ctx = ctx_arc(&f);
+        let calls = vec![call_for("c1", ""), call_for("c2", ""), call_for("c3", "")];
+        let started = Instant::now();
+        let results = ctx.dispatch_all(&calls);
+        let took = started.elapsed();
+        assert_eq!(results.len(), 3);
+        assert!(
+            results
+                .iter()
+                .all(|r| r.as_ref().is_ok_and(|t| t.ends_with("done"))),
+            "{results:?}"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "ran one after another: {took:?}"
+        );
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn batch_results_follow_call_order_not_finish_order() {
+        // The first call is slow, the second fast; the slow one must still be first.
+        let script = "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; [ \"$1\" = --prompt-file ] && P=\"$2\"; shift; done\n\
+                      if grep -q slow \"$P\"; then sleep 2; fi\n\
+                      echo \"{\\\"status\\\":\\\"completed\\\",\\\"summary\\\":\\\"$(cat $P)\\\"}\" > \"$R\"";
+        let f = Fixture::new("order", script);
+        let ctx = ctx_arc(&f);
+        let slow = (
+            "s".to_string(),
+            "agent".to_string(),
+            r#"{"subagent_type":"rev","description":"d","prompt":"slow"}"#.to_string(),
+        );
+        let fast = (
+            "f".to_string(),
+            "agent".to_string(),
+            r#"{"subagent_type":"rev","description":"d","prompt":"fast"}"#.to_string(),
+        );
+        let results = ctx.dispatch_all(&[slow, fast]);
+        let texts: Vec<String> = results.into_iter().map(|r| r.expect("ok")).collect();
+        assert!(texts[0].ends_with("slow"), "{texts:?}");
+        assert!(texts[1].ends_with("fast"), "{texts:?}");
+    }
+
+    #[test]
+    fn one_failing_call_in_a_batch_does_not_hide_the_others() {
+        let f = Fixture::new("mixed", &writes("fine"));
+        let ctx = ctx_arc(&f);
+        let bad = (
+            "bad".to_string(),
+            "agent".to_string(),
+            r#"{"subagent_type":"nope","description":"d","prompt":"p"}"#.to_string(),
+        );
+        let results = ctx.dispatch_all(&[call_for("ok", ""), bad]);
+        assert!(results[0].is_ok());
+        assert!(results[1]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("unknown subagent_type")));
+    }
+
+    #[test]
+    fn background_returns_id_at_once_and_the_completion_is_reported_once() {
+        let script = format!("sleep 2\n{}", writes("later"));
+        let f = Fixture::new("background", &script);
+        let ctx = ctx_arc(&f);
+        let started = Instant::now();
+        let out = ctx
+            .dispatch("bg1", &call_for("bg1", r#","run_in_background":true"#).2)
+            .expect("started");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "did not return at once"
+        );
+        let value: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(value["agent_id"], "bg1");
+        assert_eq!(value["status"], "running");
+        assert!(ctx.background.outstanding());
+        assert!(ctx.background.take().is_empty(), "nothing finished yet");
+        assert!(
+            ctx.background.wait(Duration::from_secs(20)),
+            "the completion arrives"
+        );
+        let notices = ctx.background.take();
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].starts_with("Background agent bg1 (rev) finished: ok")
+                && notices[0].ends_with("later"),
+            "{notices:?}"
+        );
+        assert!(ctx.background.take().is_empty(), "reported once");
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn background_failure_is_reported_as_an_error_not_dropped() {
+        let f = Fixture::new("bgfail", "exit 3");
+        let ctx = ctx_arc(&f);
+        ctx.dispatch("bg2", &call_for("bg2", r#","run_in_background":true"#).2)
+            .expect("started");
+        assert!(ctx.background.wait(Duration::from_secs(20)));
+        let notices = ctx.background.take();
+        assert!(
+            notices[0].starts_with("Background agent bg2 (rev) finished: error"),
+            "{notices:?}"
+        );
+        assert!(notices[0].contains("exited 3"), "{notices:?}");
+    }
+
+    #[test]
+    fn background_unknown_type_is_refused_before_anything_starts() {
+        let f = Fixture::new("bgunknown", &writes("x"));
+        let ctx = ctx_arc(&f);
+        let error = ctx
+            .dispatch(
+                "bg3",
+                r#"{"subagent_type":"nope","description":"d","prompt":"p","run_in_background":true}"#,
+            )
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("unknown subagent_type"), "{error}");
+        assert!(!ctx.background.outstanding());
+        assert!(!f.dir.join("argv").exists());
+    }
+
+    #[test]
+    fn a_background_thread_that_panics_is_reported_not_waited_on_forever() {
+        let f = Fixture::new("bgpanic", &writes("x"));
+        let mut ctx = f.ctx();
+        // A panic anywhere in the run (here: the audit sink) must not leave `running` up.
+        ctx.on_note = Some(Arc::new(|_| panic!("sink exploded")));
+        let ctx = Arc::new(ctx);
+        ctx.dispatch("bg9", &call_for("bg9", r#","run_in_background":true"#).2)
+            .expect("started");
+        assert!(
+            ctx.background.wait(Duration::from_secs(10)),
+            "a panicked background agent was never reported; the turn would wait forever"
+        );
+        let notices = ctx.background.take();
+        assert!(notices[0].contains("finished: error"), "{notices:?}");
+        assert!(notices[0].contains("panicked"), "{notices:?}");
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn background_wait_does_not_hang_when_nothing_is_running() {
+        let bg = Background::default();
+        let started = Instant::now();
+        assert!(!bg.wait(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -113,7 +113,13 @@
 # total, per-crate caps may be rebalanced without asking; over it, stop and ask.
 # 8830 -> 8845 (chela#750 PR-A, a loc_bump; first use): ToolExecutor execute_call carries the
 # model tool_use id to the agent tool. Measured 8825 at the base, 8842 at this head.
-chela-kernel = 8845
+# 8845 -> 8980 (chela#750 PR-B, a loc_bump): consecutive agent calls run together, each still
+# decided one by one through the unchanged policy path; finished background agents injected as
+# one user message; the turn waits while background work is out. Measured 8842 at the base of
+# this PR, 8973 at this head, +131. The plan estimated +125.
+# 8980 -> 8990 (chela#750 PR-B, review fix F2): a terminal denial inside a batch of agent calls
+# stops the decisions after it, as the sequential path does. Measured 8979 at this head.
+chela-kernel = 8990
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -236,7 +242,12 @@ chela-kernel = 8845
 # 11805 -> 11825 (chela#750 PR-A, review fixes F2 F3 F4 F6): the session token read at wait time,
 # every definition named in the tool spec, a closing audit note on a failed spawn, and the full
 # final text of a subagent. Measured 11818 at this head.
-chela-tools = 11825
+# 11825 -> 12000 (chela#750 PR-B, a loc_bump): the Background registry, dispatch and dispatch_all
+# in subagent.rs, and the executor batch hooks. Measured 11818 at the base of this PR, 11992 at
+# this head, +174. The plan estimated +30; that was low, doc comments count as LOC.
+# 12000 -> 12010 (chela#750 PR-B, review fix F1): a panic in a background agent is reported, so
+# the turn does not wait for it forever. Measured 12000 before this fix, 12005 after.
+chela-tools = 12010
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -576,7 +587,9 @@ chela-rpc = 1540
 # its event sink. Measured 7142 at the base, 7319 at this head.
 # 7325 -> 7335 (chela#750 PR-A, review fix F6): the child writes its full final text to the file
 # the agent tool names. Measured 7329 at this head.
-chela = 7335
+# 7335 -> 7345 (chela#750 PR-B, a loc_bump): the TOOLS help section and the background field.
+# Measured 7329 at the base of this PR, 7340 at this head, +11.
+chela = 7345
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -765,8 +778,13 @@ chela = 7335
 # The overshoot is stated in the PR body. No cap lowered.
 # 49680 -> 49705 (chela#750 PR-A, review fix): same change. Measured 49697 at this head.
 # 49705 -> 49735 (chela#750 PR-A, review fixes): same changes. Measured 49725 at this head.
+# 49735 -> 50050 (chela#750 PR-B, a loc_bump): parallel and background agents. Measured 49725 at
+# the base of this PR, 50041 at this head, +316. Over the whole stack, 48790 at origin main to
+# 50041 is +1251, against about +770 approved in the plan: PR-A measured +935 and this PR +316.
+# That overshoot is stated in both PR bodies. No cap lowered.
+# 50050 -> 50070 (chela#750 PR-B, review fixes F1 and F2): measured 50055 at this head.
 [total]
-max = 49735
+max = 50070
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -922,7 +940,7 @@ chela-store = 414
 # 9915 -> 10040 (chela#651 P1d C): step validation strips the Cc/Cf/Default_Ignorable table, checked against regex at every code point (mutant M-P11); only an approval is a successful tool result; test gates answer propose_plan.
 # 10040 -> 10214 (chela#651 P1d-2): plan_step parsing, note rendering (8-note cap, overflow line, a plan note never counted), notes follow the tool batch as one user message; test gates answer plan_step and take_plan_notes.
 # 10214 -> 10324 (chela#651 P1d-2 review r1): notes lead the prompt; a retried attempt delivers the notes its rollback removed; a failed turn keeps its notes for the next turn.
-chela-kernel = 10324
+chela-kernel = 10699
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -1052,7 +1070,7 @@ chela-rpc = 1012
 # 9162 -> 9349 (chela#651 P1c 3b): a session record admits only what Edit/Write wrote (identity and content hash; ii-a mv, ii-b cat, ii-c touch refused), Edit records only an edit of a servable file, a failed fstat records nothing and leaves a note, a planted, unsealed, foreign-sealed or untrusted read-pin is refused (mutants M30-M36, M40, M41).
 # 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
 # 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
-chela-tools = 9874
+chela-tools = 10033
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

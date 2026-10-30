@@ -34,16 +34,31 @@ fn sse(blocks: &str, stop: &str) -> String {
 }
 
 fn tool_call_sse(tool: &str, input: &Value) -> String {
+    tool_calls_sse(&[(CALL_ID, tool, input.clone())])
+}
+
+fn tool_call_sse_as(id: &str, tool: &str, input: &Value) -> String {
+    tool_calls_sse(&[(id, tool, input.clone())])
+}
+
+/// One assistant message with several tool_use blocks, `(id, tool, input)` each.
+fn tool_calls_sse(calls: &[(&str, &str, Value)]) -> String {
+    let blocks: String = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, tool, input))| block_sse(index, id, tool, input))
+        .collect();
+    sse(&blocks, "tool_use")
+}
+
+fn block_sse(index: usize, id: &str, tool: &str, input: &Value) -> String {
     let partial = serde_json::to_string(&input.to_string()).unwrap();
-    sse(
-        &format!(
-            "event: content_block_start\n\
-             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{CALL_ID}\",\"name\":\"{tool}\",\"input\":{{}}}}}}\n\n\
-             event: content_block_delta\n\
-             data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
-             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"
-        ),
-        "tool_use",
+    format!(
+        "event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{tool}\",\"input\":{{}}}}}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n"
     )
 }
 
@@ -89,9 +104,23 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
 }
 
-/// Parent (offers `agent`): the agent call, then a closing text. Child (does not):
-/// `write_file` first, then its report.
-fn mock(agent_input: Value, child_delay: Duration) -> String {
+/// What the parent's model does.
+#[derive(Clone, Copy)]
+enum Parent {
+    /// One `agent` call (the input given), then a closing text.
+    One,
+    /// Two `agent` calls in ONE assistant message, then a closing text.
+    Two,
+    /// One background `agent` call, then text with no tool call, then (once the
+    /// completion has been injected) a closing text.
+    Background,
+    /// One background `agent` call, then `done` straight away, with the child still out.
+    BackgroundThenDone,
+}
+
+/// Parent (offers `agent`) per `Parent`. Child (does not): `write_file` first, then its
+/// report, after `child_delay`.
+fn mock(parent_mode: Parent, agent_input: Value, child_delay: Duration) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     std::thread::spawn(move || {
@@ -107,13 +136,26 @@ fn mock(agent_input: Value, child_delay: Duration) -> String {
                 if !parent {
                     std::thread::sleep(child_delay);
                 }
-                let reply = match (parent, results) {
-                    (true, 0) => tool_call_sse("agent", &agent_input),
-                    (true, _) => text_sse("parent done"),
-                    (false, 0) => {
+                let reply = match (parent, parent_mode, results) {
+                    (true, Parent::One, 0) => tool_call_sse("agent", &agent_input),
+                    (true, Parent::Two, 0) => tool_calls_sse(&[
+                        ("toolu_1", "agent", agent_input.clone()),
+                        ("toolu_2", "agent", agent_input.clone()),
+                    ]),
+                    (true, Parent::Background | Parent::BackgroundThenDone, 0) => {
+                        tool_call_sse("agent", &agent_input)
+                    }
+                    (true, Parent::BackgroundThenDone, _) => {
+                        tool_call_sse_as("done_1", "done", &json!({"summary": "parent finished"}))
+                    }
+                    (true, Parent::Background, _) if !body.contains("Background agent") => {
+                        text_sse("waiting for it")
+                    }
+                    (true, _, _) => text_sse("parent done"),
+                    (false, _, 0) => {
                         tool_call_sse("write_file", &json!({"file_path": "x", "content": "y"}))
                     }
-                    (false, _) => text_sse(&format!("{} child report END", "long ".repeat(200))),
+                    (false, _, _) => text_sse(&format!("{} child report END", "long ".repeat(200))),
                 };
                 let _ = write!(
                     stream,
@@ -153,7 +195,7 @@ impl Run {
     }
 }
 
-fn run(tag: &str, agent_input: Value) -> Run {
+fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Run {
     let root = std::env::temp_dir().join(format!("chela-750-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     for dir in ["home", "chela-home", "tmp", "work/.claude/agents"] {
@@ -164,7 +206,7 @@ fn run(tag: &str, agent_input: Value) -> Run {
         "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
     )
     .expect("definition");
-    let url = mock(agent_input, Duration::ZERO);
+    let url = mock(mode, agent_input, child_delay);
     let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([
             "-p",
@@ -217,6 +259,37 @@ fn run(tag: &str, agent_input: Value) -> Run {
     Run { root, stdout }
 }
 
+/// The subagent's pid, from its log file name (`events-parent-rev-…-<pid>.jsonl`), waiting
+/// up to a minute for the child to start.
+fn wait_for_child_pid(root: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = std::fs::read_dir(root.join("chela-home/logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_prefix("events-parent-rev-")?
+                    .strip_suffix(".jsonl")?
+                    .rsplit('-')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .next();
+        if let Some(pid) = found {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "the subagent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 fn cleanup(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
@@ -225,7 +298,9 @@ fn cleanup(root: &Path) {
 fn child_refuses_tool_outside_definition_and_events_link_parent_call_id() {
     let run = run(
         "link",
+        Parent::One,
         json!({"subagent_type": "rev", "description": "review", "prompt": "look at it"}),
+        Duration::ZERO,
     );
 
     // The parent got the child's final text, with the provenance header.
@@ -300,7 +375,9 @@ fn child_refuses_tool_outside_definition_and_events_link_parent_call_id() {
 fn unknown_subagent_type_is_a_tool_error_and_starts_no_child() {
     let run = run(
         "unknown",
+        Parent::One,
         json!({"subagent_type": "nope", "description": "d", "prompt": "p"}),
+        Duration::ZERO,
     );
     let result = run.parent_tool_result();
     assert_eq!(result["is_error"], true, "{result}");
@@ -332,6 +409,7 @@ fn killing_the_parent_takes_the_subagent_with_it() {
     .expect("definition");
     // The child's first model call hangs for 60 s, so it is alive until killed.
     let url = mock(
+        Parent::One,
         json!({"subagent_type": "rev", "description": "d", "prompt": "p"}),
         Duration::from_secs(60),
     );
@@ -361,30 +439,7 @@ fn killing_the_parent_takes_the_subagent_with_it() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn chela");
-    // The child's log file name ends in its pid.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let child_pid: u32 = loop {
-        let found = std::fs::read_dir(root.join("chela-home/logs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.strip_prefix("events-parent-rev-")?
-                    .strip_suffix(".jsonl")?
-                    .rsplit('-')
-                    .next()?
-                    .parse()
-                    .ok()
-            })
-            .next();
-        if let Some(pid) = found {
-            break pid;
-        }
-        assert!(Instant::now() < deadline, "the subagent never started");
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
+    let child_pid = wait_for_child_pid(&root);
     assert!(
         alive(child_pid),
         "the subagent must be running before the parent is killed"
@@ -403,4 +458,173 @@ fn killing_the_parent_takes_the_subagent_with_it() {
     }
     cleanup(&root);
     assert!(!survived, "the subagent outlived its parent");
+}
+
+fn ts(event: &Value) -> String {
+    event["ts"].as_str().unwrap_or_default().to_string()
+}
+
+/// B8, on the shipped binary: two `agent` calls in one assistant message run at the same
+/// time. Proven by the children's own logs, not by wall time: both started before either
+/// ended. And the parent got both results, in the order it asked.
+#[test]
+fn two_agent_calls_in_one_message_run_concurrently_and_report_in_order() {
+    let run = run(
+        "parallel",
+        Parent::Two,
+        json!({"subagent_type": "rev", "description": "review", "prompt": "look"}),
+        Duration::from_secs(3),
+    );
+    let children = run.events("events-parent-rev-");
+    let starts: Vec<String> = children
+        .iter()
+        .filter(|e| e["type"] == "process_start")
+        .map(ts)
+        .collect();
+    let ends: Vec<String> = children
+        .iter()
+        .filter(|e| e["type"] == "process_end")
+        .map(ts)
+        .collect();
+    assert_eq!(
+        (starts.len(), ends.len()),
+        (2, 2),
+        "two children: {children:?}"
+    );
+    // ISO-8601 UTC strings order lexicographically.
+    let (last_start, first_end) = (starts.iter().max().unwrap(), ends.iter().min().unwrap());
+    assert!(
+        last_start < first_end,
+        "child 2 started after child 1 ended: {starts:?} {ends:?}"
+    );
+
+    let parent = run.events("events-parent-parent-");
+    let ended: Vec<&Value> = parent
+        .iter()
+        .filter(|e| e["type"] == "subagent_end")
+        .collect();
+    assert_eq!(ended.len(), 2, "{parent:?}");
+    assert!(ended.iter().all(|e| e["status"] == "ok"), "{ended:?}");
+    // Both tool_results reached the parent, each under its own id.
+    let results: Vec<String> = run
+        .stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "tool_result")
+        .map(|e| e["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(results, ["toolu_1", "toolu_2"], "{}", run.stdout);
+    cleanup(&run.root);
+}
+
+/// B9, on the shipped binary: a background call returns an id at once; the model then
+/// stops with no tool call, but the turn does not end. It waits, the completion is
+/// injected as ONE user message, the model is asked again, and only then does it end.
+#[test]
+fn a_background_agent_wakes_the_parent_once_and_the_turn_waits_for_it() {
+    let run = run(
+        "background",
+        Parent::Background,
+        json!({"subagent_type": "rev", "description": "d", "prompt": "p", "run_in_background": true}),
+        Duration::from_secs(2),
+    );
+    let started = run.parent_tool_result();
+    assert_eq!(started["is_error"], false, "{started}");
+    let value: Value = serde_json::from_str(started["output"].as_str().unwrap_or_default())
+        .unwrap_or_else(|e| panic!("not json ({e}): {started}"));
+    assert_eq!(value["agent_id"], CALL_ID);
+    assert_eq!(value["status"], "running");
+    // The turn did not stop at "waiting for it": the closing text came after the wake.
+    assert!(run.stdout.contains("waiting for it"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("parent done"),
+        "the turn ended before the wake: {}",
+        run.stdout
+    );
+    let parent = run.events("events-parent-parent-");
+    let ended: Vec<&Value> = parent
+        .iter()
+        .filter(|e| e["type"] == "subagent_end")
+        .collect();
+    assert_eq!(ended.len(), 1, "{parent:?}");
+    assert_eq!(ended[0]["status"], "ok", "{}", ended[0]);
+    cleanup(&run.root);
+}
+
+/// A background agent still running when the parent ends the turn with `done`: the turn
+/// does not wait for it (an explicit `done` is final), so the child must not be left
+/// running after the parent process has exited.
+#[test]
+fn a_background_agent_still_running_at_done_does_not_outlive_the_parent() {
+    let root = std::env::temp_dir().join(format!("chela-750-e2e-done-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["home", "chela-home", "tmp", "work/.claude/agents"] {
+        std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+    }
+    std::fs::write(
+        root.join("work/.claude/agents/rev.md"),
+        "---\nname: rev\ndescription: d\ntools: Read\n---\nYou review.",
+    )
+    .expect("definition");
+    // The child's first model call hangs for 120 s: it only ends if it is killed.
+    let url = mock(
+        Parent::BackgroundThenDone,
+        json!({"subagent_type": "rev", "description": "d", "prompt": "p", "run_in_background": true}),
+        Duration::from_secs(120),
+    );
+    let mut parent = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "-p",
+            "go",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(root.join("work"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CHELA_HOME", root.join("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("CHELA_EVENT_LOG", "1")
+        .env("CHELA_AGENT_ID", "parent")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn chela");
+    let child_pid = wait_for_child_pid(&root);
+    assert!(
+        alive(child_pid),
+        "the subagent runs while the parent decides"
+    );
+    // The parent finishes on its own, through `done`, without waiting for the child.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = parent.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = parent.kill();
+            panic!("the parent did not finish through done");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let gone_by = Instant::now() + Duration::from_secs(15);
+    while alive(child_pid) && Instant::now() < gone_by {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let survived = alive(child_pid);
+    if survived {
+        // SAFETY: SIGKILL to a pid this test just observed.
+        unsafe { libc::kill(child_pid as i32, libc::SIGKILL) };
+    }
+    cleanup(&root);
+    assert!(status.success(), "the parent ended through done: {status}");
+    assert!(!survived, "the background subagent outlived its parent");
 }

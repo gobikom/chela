@@ -24,6 +24,7 @@
 //! the specs were tuned against.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chela_context::{
     cache_policy_for, render_tool_output_with_limit, truncate_output, CachePolicy, CacheStats,
@@ -1464,7 +1465,7 @@ pub struct ChelaToolExecutor {
     /// supervisor spawns its reaper thread eagerly on construction.
     monitor_supervisor: monitor::MonitorSupervisor,
     /// chela#750: the `agent` tool's runner; `None` leaves the tool unrouted.
-    subagents: Option<subagent::SubagentContext>,
+    subagents: Option<Arc<subagent::SubagentContext>>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1481,6 +1482,18 @@ impl std::fmt::Debug for ChelaToolExecutor {
 }
 
 impl ChelaToolExecutor {
+    /// A subagent may write files, so a cached read cannot be trusted past it. A
+    /// background one keeps running after the call returns, so, like a backgrounded
+    /// `bash`, it stops the cache answering for the rest of the run.
+    fn after_agent(&mut self, input: &str) {
+        self.cache.bump_epoch();
+        if serde_json::from_str::<Value>(input)
+            .is_ok_and(|v| v.get("run_in_background").and_then(Value::as_bool) == Some(true))
+        {
+            self.cache.disable_for_run();
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -1496,7 +1509,7 @@ impl ChelaToolExecutor {
     /// chela#750: route the `agent` tool through this runner.
     #[must_use]
     pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {
-        self.subagents = Some(ctx);
+        self.subagents = Some(Arc::new(ctx));
         self
     }
 
@@ -1923,14 +1936,69 @@ impl ToolExecutor for ChelaToolExecutor {
         {
             return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
         }
-        let Some(ctx) = &self.subagents else {
+        let Some(ctx) = self.subagents.clone() else {
             return Err(ToolError::new(
                 "tool `agent` is not available in this session",
             ));
         };
-        let result = ctx.run_blocking(call_id, input);
-        self.cache.bump_epoch();
+        let result = ctx.dispatch(call_id, input);
+        self.after_agent(input);
         result.map(|text| self.redact_if_needed(text))
+    }
+
+    fn batches(&self, tool_name: &str) -> bool {
+        tool_name == agent_defs::AGENT_TOOL && self.subagents.is_some()
+    }
+
+    fn execute_batch(
+        &mut self,
+        calls: &[(String, String, String)],
+    ) -> Vec<Result<String, ToolError>> {
+        let Some(ctx) = self.subagents.clone() else {
+            return calls
+                .iter()
+                .map(|_| {
+                    Err(ToolError::new(
+                        "tool `agent` is not available in this session",
+                    ))
+                })
+                .collect();
+        };
+        let results = ctx.dispatch_all(calls);
+        for (_, _, input) in calls {
+            self.after_agent(input);
+        }
+        results
+            .into_iter()
+            .map(|r| r.map(|text| self.redact_if_needed(text)))
+            .collect()
+    }
+
+    fn take_notices(&mut self) -> Vec<String> {
+        let Some(ctx) = &self.subagents else {
+            return Vec::new();
+        };
+        let notices = ctx.background.take();
+        if !notices.is_empty() {
+            // The finished child may have written files the cache has not seen.
+            self.cache.bump_epoch();
+        }
+        notices
+            .into_iter()
+            .map(|n| self.redact_if_needed(n))
+            .collect()
+    }
+
+    fn background_outstanding(&self) -> bool {
+        self.subagents
+            .as_ref()
+            .is_some_and(|c| c.background.outstanding())
+    }
+
+    fn wait_background(&mut self, timeout: std::time::Duration) -> bool {
+        self.subagents
+            .as_ref()
+            .is_some_and(|c| c.background.wait(timeout))
     }
 
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {

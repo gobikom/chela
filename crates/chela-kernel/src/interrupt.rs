@@ -152,7 +152,8 @@ pub fn sleep_unless_cancelled(token: Option<&CancellationToken>, duration: Durat
 /// else runs to completion and gets `interrupt_pending`.
 #[must_use]
 pub fn is_preemptible_tool(tool: &str) -> bool {
-    tool == "bash"
+    // chela#750: `agent` too: its runner kills the child's process group on this token.
+    matches!(tool, "bash" | "agent")
 }
 
 static SESSION_TOKEN: OnceLock<CancellationToken> = OnceLock::new();

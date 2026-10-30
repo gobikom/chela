@@ -492,7 +492,7 @@ tool for WHY thclaws stalls (replay + transcript capture).
 |---|---|---|
 | **v0 — prove the loop** | headless binary, 1 provider (claude sub), 5 tools (read/edit/bash/grep/done), stream-json out | ≥60% run-pass rate over 45 runs (protocol §8.1) |
 | **v1 — smarter core** | task state machine, policy engine, compaction, persistent REPL (CLI tier 2), script-RPC | pass rate ≥ thclaws baseline; 0 unrecovered stalls across 45 runs; p95 task time ≤ 1.5× claude-code baseline |
-| **v2 — ecosystem** | MCP client (Oracle/Soul/ck), hooks (SessionStart/Stop/PreToolUse parity), sub-agent spawn, skills loader (agentskills.io) | PRP skills run; hook parity checklist green |
+| **v2 — ecosystem** | MCP client (Oracle/Soul/ck), hooks (SessionStart/Stop/PreToolUse parity), sub-agent spawn (the `agent` tool, chela#750), skills loader (agentskills.io) | PRP skills run; hook parity checklist green |
 | **v3 — fleet** | multi-provider routing (codex sub, GLM), Agent Runtime Interface in pool, migrate dev agents (strangler: dev → vera → devlead → orchestrator) | ≥1 dev agent on chela in production for 2 weeks, success rate ≥ claude-code baseline |
 | **v4 — human surface** | Rich TUI client (CLI tier 3) over stream-json | นุด daily-drives one interactive session |
 
