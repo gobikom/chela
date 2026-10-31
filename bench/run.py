@@ -108,8 +108,13 @@ TREE_HASH_MAX = 64 * 1024 * 1024  # files larger: size+head hashed, never fully 
 HARNESS_PROFILES = {
     "claude-code":     {"rw": [], "ro": ["~/.npm-global"]},
     "claude-code-glm": {"rw": [], "ro": ["~/.npm-global"]},
-    "chela-native":    {"rw": [], "ro": [], "ro_chela_bin": True},
-    "chela-glm":       {"rw": [], "ro": [], "ro_chela_bin": True},
+    # chela's bash tool sets HOME/TMPDIR to <cwd>/.sandbox-home and <cwd>/.sandbox-tmp
+    # (claw-code runtime bash.rs, sandbox.rs), so npm/node caches land in the workdir.
+    # Exempt from scope, but recorded in scope_exempt_changes like .codex/.
+    "chela-native":    {"rw": [], "ro": [], "ro_chela_bin": True,
+                        "scope_exempt": [".sandbox-home/", ".sandbox-tmp/"]},
+    "chela-glm":       {"rw": [], "ro": [], "ro_chela_bin": True,
+                        "scope_exempt": [".sandbox-home/", ".sandbox-tmp/"]},
     "codex":       {"rw": ["~/.codex"], "ro": ["~/.npm-global"],
                     "scope_exempt": [".codex/"]},
     "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
@@ -578,7 +583,10 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 return "__pycache__" in f.split("/")
             exempted = sorted(f for f in changed if _is_exempt(f))
             if exempted:
+                # the list is a 20-entry sample; the count keeps the total visible
+                # (chela's .sandbox-home/ npm cache alone often holds more than 20)
                 rec["scope_exempt_changes"] = exempted[:20]
+                rec["scope_exempt_count"] = len(exempted)
             changed = {f for f in changed if not _is_exempt(f)}
             violations = changed - set(allowed)
             for f in changed & set(allowed):

@@ -213,6 +213,58 @@ def test_harness_exit_code_and_result_error_are_recorded(tmp_path, monkeypatch, 
     assert rec["harness_error"] == "result:error_max_turns"
 
 
+def _scoped_task(tmp_path):
+    p = write_task(tmp_path, "t1")
+    p.write_text(p.read_text() + "allowed_edits: [\"harness-output.txt\"]\n")
+    return run.load_task(p)
+
+
+def _scope_run(tmp_path, monkeypatch, ctx, arm, extra_writes):
+    for n in ("ANTHROPIC_API_KEY", "GLM_API_KEY", "GLM_BASE_URL"):
+        monkeypatch.setenv(n, "x")
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    end = CHELA_END if arm.startswith("chela") else CC_RESULT
+    writes = "".join(f"mkdir -p $(dirname {w}) && echo c > {w}; " for w in extra_writes)
+    script = (writes + "echo dummy-harness-ran > harness-output.txt; "
+              "echo '" + json.dumps(CC_INIT) + "'; echo '" + json.dumps(end) + "'")
+    monkeypatch.setitem(run.HARNESSES, arm, lambda p, c: ["sh", "-c", script])
+    return run.run_one(_scoped_task(tmp_path), arm, tmp_path, ctx)
+
+
+@pytest.mark.parametrize("arm", ["chela-native", "chela-glm"])
+def test_chela_sandbox_dirs_are_exempt_but_recorded(tmp_path, monkeypatch, ctx, arm):
+    rec = _scope_run(tmp_path, monkeypatch, ctx, arm,
+                     [".sandbox-home/.npm/_logs/x.log", ".sandbox-tmp/node-compile-cache/y"])
+    assert rec["passed"] is True, rec
+    assert rec["scope_exempt_changes"] == [".sandbox-home/.npm/_logs/x.log",
+                                           ".sandbox-tmp/node-compile-cache/y"]
+    assert rec["scope_exempt_count"] == 2
+
+
+@pytest.mark.parametrize("arm", ["chela-native", "chela-glm"])
+def test_chela_exempt_record_keeps_total_past_the_sample(tmp_path, monkeypatch, ctx, arm):
+    many = [f".sandbox-home/.npm/_cacache/f{i:02d}" for i in range(25)]
+    rec = _scope_run(tmp_path, monkeypatch, ctx, arm, many + [".sandbox-tmp/z"])
+    assert rec["passed"] is True, rec
+    assert len(rec["scope_exempt_changes"]) == 20
+    assert rec["scope_exempt_count"] == 26
+
+
+@pytest.mark.parametrize("arm", ["chela-native", "chela-glm"])
+def test_chela_exemption_does_not_cover_other_paths(tmp_path, monkeypatch, ctx, arm):
+    rec = _scope_run(tmp_path, monkeypatch, ctx, arm,
+                     [".sandbox-home/ok", "stray.txt", ".sandbox-homeX/evil"])
+    assert rec["passed"] is False
+    assert rec["verify"].startswith("SCOPE_VIOLATION")
+    assert "stray.txt" in rec["verify"] and ".sandbox-homeX/evil" in rec["verify"]
+    assert ".sandbox-home/ok" not in rec["verify"]
+
+
+def test_sandbox_dir_exemption_is_chela_only(tmp_path, monkeypatch, ctx):
+    rec = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [".sandbox-home/x"])
+    assert rec["passed"] is False and ".sandbox-home/x" in rec["verify"]
+
+
 # --- invariant: arms differ only in binary, model and env_pass names ----------------------
 
 @needs_bwrap
