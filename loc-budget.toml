@@ -247,7 +247,13 @@ chela-kernel = 8990
 # this head, +174. The plan estimated +30; that was low, doc comments count as LOC.
 # 12000 -> 12010 (chela#750 PR-B, review fix F1): a panic in a background agent is reported, so
 # the turn does not wait for it forever. Measured 12000 before this fix, 12005 after.
-chela-tools = 12010
+# 12010 -> 12085 (chela#750 stall timeout, a loc_bump): the fixed 1800s agent cap becomes a stall
+# rule (no tool_call/tool_result/turn_end/message event for 600s; heartbeats do not count) plus an
+# optional timeout_secs: an incremental events-log reader (`Progress`), two Wait outcomes and the
+# parse check. Measured 12010 at the base, 12081 at this head, +71. Honest-trim attempt: no new
+# module, the scanner reuses find_log_in and the existing terminate path; doc comments kept to one
+# line each. Tests are excluded from the count. Epic: chela#750.
+chela-tools = 12085
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -783,8 +789,9 @@ chela = 7345
 # 50041 is +1251, against about +770 approved in the plan: PR-A measured +935 and this PR +316.
 # That overshoot is stated in both PR bodies. No cap lowered.
 # 50050 -> 50070 (chela#750 PR-B, review fixes F1 and F2): measured 50055 at this head.
+# 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
 [total]
-max = 50070
+max = 50145
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -1072,7 +1079,7 @@ chela-rpc = 1012
 # 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
 # 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
 # 10033 -> 10082 (chela#750 child policy): child policy-inheritance argv tests + RequireApproval denied without waiting.
-chela-tools = 10082
+chela-tools = 10154
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

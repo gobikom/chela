@@ -6,7 +6,9 @@
 //! `--profile`, passed through as `passthrough`), no approval channel (a child has no human
 //! to ask, so a tool that needs approval is denied at once), its own events log linked by
 //! `CHELA_PARENT_CALL_ID`. The child's final
-//! text comes back as the tool result; a crash, timeout or empty result is an error.
+//! text comes back as the tool result; a crash, a stall, a caller cap or an empty result is
+//! an error. No default wall-clock cap: a child is killed only when its events log shows no
+//! progress for [`STALL`] (heartbeats do not count), or when the caller set `timeout_secs`.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -25,7 +27,10 @@ use serde_json::json;
 
 use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
 
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
+/// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
+pub const STALL: Duration = Duration::from_secs(600);
+/// The events log is scanned once per this many polls (the file is read incrementally).
+const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
 const POLL: Duration = Duration::from_millis(25);
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -60,7 +65,10 @@ pub struct SubagentContext {
     /// looser than the parent. It is never given `--approval-channel` either.
     pub passthrough: Vec<String>,
     pub registry: AgentRegistry,
-    pub timeout: Duration,
+    /// No-progress limit ([`STALL`] in production; tests shrink it).
+    pub stall: Duration,
+    /// Where the child's events log lives; `None` = `<chela home>/logs` (tests point it elsewhere).
+    pub logs_dir: Option<PathBuf>,
     /// An extra token (tests). The process-wide session token is always honoured too.
     pub cancel: Option<CancellationToken>,
     pub on_note: Option<Arc<dyn Fn(SubagentNote) + Send + Sync>>,
@@ -131,6 +139,8 @@ struct AgentInput {
     #[serde(default)]
     run_in_background: bool,
     model: Option<String>,
+    /// Optional total cap in seconds; absent = no total cap (only the stall rule applies).
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -150,7 +160,59 @@ struct ChildCost {
 }
 
 fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
-    serde_json::from_str(input).map_err(|e| ToolError::new(format!("invalid agent input: {e}")))
+    let parsed: AgentInput = serde_json::from_str(input)
+        .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+    if parsed.timeout_secs == Some(0) {
+        return Err(ToolError::new(
+            "invalid agent input: timeout_secs must be at least 1",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Incremental reader of the child's events log: true when a NEW progress event appeared.
+/// Only tool_call, tool_result, turn_end and message count; heartbeats are liveness, not work.
+#[derive(Default)]
+struct Progress {
+    path: Option<PathBuf>,
+    offset: u64,
+    partial: Vec<u8>,
+}
+
+impl Progress {
+    fn advance(&mut self, logs: &Path, pid: u32) -> bool {
+        #[derive(Deserialize)]
+        struct Ev {
+            r#type: String,
+        }
+        if self.path.is_none() {
+            self.path = find_log_in(logs, pid).map(PathBuf::from);
+        }
+        let Some(mut file) = self.path.as_ref().and_then(|p| std::fs::File::open(p).ok()) else {
+            return false;
+        };
+        if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).is_err() {
+            return false;
+        }
+        let mut fresh = Vec::new();
+        if file.read_to_end(&mut fresh).is_err() {
+            return false;
+        }
+        self.offset += fresh.len() as u64;
+        self.partial.extend_from_slice(&fresh);
+        let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else {
+            return false;
+        };
+        let complete: Vec<u8> = self.partial.drain(..=end).collect();
+        complete.split(|b| *b == b'\n').any(|line| {
+            serde_json::from_slice::<Ev>(line).is_ok_and(|ev| {
+                matches!(
+                    ev.r#type.as_str(),
+                    "tool_call" | "tool_result" | "turn_end" | "message"
+                )
+            })
+        })
+    }
 }
 
 /// A private scratch dir under the OS temp dir (never inside the repo), removed on drop.
@@ -346,10 +408,11 @@ impl SubagentContext {
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
         let pid = child.id();
-        let outcome = self.wait(&mut child);
+        let cap = input.timeout_secs.map(Duration::from_secs);
+        let outcome = self.wait(&mut child, cap);
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
-        let child_log = find_child_log(pid);
+        let child_log = find_log_in(&self.logs(), pid);
         let result: Option<ChildResult> = std::fs::read_to_string(&result_path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok());
@@ -364,10 +427,16 @@ impl SubagentContext {
         };
         let exit = match outcome {
             Wait::Exited(exit) => exit,
-            Wait::TimedOut => {
+            Wait::Stalled => {
                 return fail(
                     "timeout",
-                    format!("timed out after {}s", self.timeout.as_secs()),
+                    format!("stalled: no progress for {}s", self.stall.as_secs()),
+                )
+            }
+            Wait::CapReached(cap) => {
+                return fail(
+                    "timeout",
+                    format!("timed out after {}s (caller cap)", cap.as_secs()),
                 )
             }
             Wait::Cancelled => return fail("interrupted", "interrupted".to_string()),
@@ -416,10 +485,18 @@ impl SubagentContext {
         Ok(out)
     }
 
-    fn wait(&self, child: &mut Child) -> Wait {
+    fn logs(&self) -> PathBuf {
+        self.logs_dir.clone().unwrap_or_else(|| {
+            chela_kernel::default_home().map_or_else(|_| PathBuf::from("."), |h| h.join("logs"))
+        })
+    }
+
+    fn wait(&self, child: &mut Child, cap: Option<Duration>) -> Wait {
         let group = TrackedGroup::new(child.id());
-        let pgid = child.id() as i32;
-        let deadline = Instant::now() + self.timeout;
+        let pid = child.id();
+        let pgid = pid as i32;
+        let (logs, began) = (self.logs(), Instant::now());
+        let (mut progress, mut last_progress, mut tick) = (Progress::default(), began, 0u32);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Wait::Exited(status),
@@ -433,13 +510,19 @@ impl SubagentContext {
                 .as_ref()
                 .or_else(|| chela_kernel::interrupt::session_token())
                 .is_some_and(CancellationToken::is_cancelled);
-            if cancelled || Instant::now() >= deadline {
+            if tick % SCAN_EVERY == 0 && progress.advance(&logs, pid) {
+                last_progress = Instant::now();
+            }
+            tick = tick.wrapping_add(1);
+            let capped = cap.filter(|c| began.elapsed() >= *c);
+            let stalled = last_progress.elapsed() >= self.stall;
+            if cancelled || capped.is_some() || stalled {
                 terminate(child, pgid);
                 drop(group);
-                return if cancelled {
-                    Wait::Cancelled
-                } else {
-                    Wait::TimedOut
+                return match capped {
+                    _ if cancelled => Wait::Cancelled,
+                    Some(c) => Wait::CapReached(c),
+                    None => Wait::Stalled,
                 };
             }
             std::thread::sleep(POLL);
@@ -449,7 +532,8 @@ impl SubagentContext {
 
 enum Wait {
     Exited(std::process::ExitStatus),
-    TimedOut,
+    Stalled,
+    CapReached(Duration),
     Cancelled,
     Failed(String),
 }
@@ -523,10 +607,6 @@ fn tail_of(path: &Path) -> String {
 }
 
 /// The child's events file, named `events-<agent>-<session>-<ts>-<pid>.jsonl`.
-fn find_child_log(pid: u32) -> Option<String> {
-    find_log_in(&chela_kernel::default_home().ok()?.join("logs"), pid)
-}
-
 fn find_log_in(logs: &Path, pid: u32) -> Option<String> {
     let suffix = format!("-{pid}.jsonl");
     std::fs::read_dir(logs)
@@ -585,7 +665,8 @@ mod tests {
                     .collect(),
                 passthrough: vec!["--trusted-path".to_string(), "/x".to_string()],
                 registry: AgentRegistry::discover(&self.dir.join("proj"), None),
-                timeout: Duration::from_secs(20),
+                stall: Duration::from_secs(20),
+                logs_dir: Some(self.dir.join("logs")),
                 cancel: None,
                 on_note: None,
                 background: Arc::default(),
@@ -735,18 +816,101 @@ mod tests {
         );
     }
 
+    /// A fake child that writes its events log (`events-fake-s-0-<pid>.jsonl`) the way the real
+    /// one does: `$$` is the pid the runner sees, because the script is not exec'd.
+    fn logging(body: &str) -> String {
+        format!(
+            "mkdir -p \"{d}/logs\"; L=\"{d}/logs/events-fake-s-0-$$.jsonl\"\n{body}",
+            d = "$(dirname \"$0\")"
+        )
+    }
+
+    fn alive(pid: &str) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid.trim().parse().expect("pid"), 0) == 0 }
+    }
+
+    /// Test (d): the child's pid was written by the script; it must be reaped, never orphaned.
+    fn assert_reaped(f: &Fixture) {
+        let pid = std::fs::read_to_string(f.dir.join("pid")).expect("pid file");
+        assert!(!alive(&pid), "orphan child {pid} survived");
+    }
+
     #[test]
-    fn child_timeout_is_tool_error() {
-        let f = Fixture::new("timeout", "sleep 30");
+    fn a_child_that_keeps_making_progress_is_not_killed_by_a_default_limit() {
+        // (a) 3s of tool events against a 2s stall limit and NO total cap: never killed.
+        let f = Fixture::new(
+            "progress",
+            &logging(&format!(
+                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
+                writes("done")
+            )),
+        );
         let mut ctx = f.ctx();
-        ctx.timeout = Duration::from_secs(1);
-        let started = Instant::now();
-        let error = ctx
+        ctx.stall = Duration::from_secs(2);
+        let out = ctx
             .run_blocking("c", CALL)
-            .expect_err("timeout")
-            .to_string();
-        assert!(error.contains("timed out after 1s"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(15));
+            .expect("progress is not a stall");
+        assert!(out.contains("done"), "{out}");
+        assert_reaped(&f);
+    }
+
+    #[test]
+    fn a_heartbeat_only_child_is_killed_at_the_stall_limit_and_reaped() {
+        // (b) + (d)
+        let f = Fixture::new(
+            "stall",
+            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nwhile :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.2; done"),
+        );
+        let mut ctx = f.ctx();
+        ctx.stall = Duration::from_secs(1);
+        let started = Instant::now();
+        let error = ctx.run_blocking("c", CALL).expect_err("stall").to_string();
+        assert_eq!(error, "stalled: no progress for 1s");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_reaped(&f);
+    }
+
+    #[test]
+    fn timeout_secs_fires_with_the_caller_cap_message_and_reaps() {
+        // (c) + (d): the child keeps making progress, so only the caller's cap can fire.
+        let f = Fixture::new(
+            "cap",
+            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nwhile :; do echo '{\"type\":\"tool_result\"}' >> \"$L\"; sleep 0.2; done"),
+        );
+        let mut ctx = f.ctx();
+        ctx.stall = Duration::from_secs(30);
+        let input = r#"{"subagent_type":"rev","description":"d","prompt":"p","timeout_secs":1}"#;
+        let error = ctx.run_blocking("c", input).expect_err("cap").to_string();
+        assert_eq!(error, "timed out after 1s (caller cap)");
+        assert_reaped(&f);
+    }
+
+    #[test]
+    fn a_background_agent_follows_the_same_stall_rule() {
+        // (4) background shares run_parsed; the notice carries the stall text.
+        let f = Fixture::new(
+            "bgstall",
+            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nsleep 30"),
+        );
+        let mut ctx = f.ctx();
+        ctx.stall = Duration::from_secs(1);
+        let ctx = Arc::new(ctx);
+        let input =
+            r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true}"#;
+        ctx.dispatch("bg", input).expect("started");
+        assert!(ctx.background.wait(Duration::from_secs(10)));
+        let notice = ctx.background.take().join("\n");
+        assert!(notice.contains("stalled: no progress for 1s"), "{notice}");
+        assert_reaped(&f);
+    }
+
+    #[test]
+    fn timeout_secs_zero_is_refused() {
+        let f = Fixture::new("zero", &writes("x"));
+        let input = r#"{"subagent_type":"rev","description":"d","prompt":"p","timeout_secs":0}"#;
+        assert!(f.ctx().run_blocking("c", input).is_err());
+        assert!(!f.dir.join("argv").exists());
     }
 
     #[test]

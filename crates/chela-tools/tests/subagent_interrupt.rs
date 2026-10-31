@@ -1,7 +1,7 @@
 //! chela#750 review F2: in session mode the process-wide interrupt token is installed AFTER
 //! the runtime (and so the `agent` tool's context) is built. The runner must read it when it
 //! waits, not capture it at build time, or an interrupt never reaches the subagent and the
-//! call blocks until its timeout.
+//! call blocks until its stall limit.
 //!
 //! Its own test binary: the session token is process-wide and first-install-wins.
 
@@ -39,7 +39,8 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         enabled: ["read_file"].iter().map(ToString::to_string).collect(),
         passthrough: Vec::new(),
         registry: AgentRegistry::discover(&dir.join("proj"), None),
-        timeout: Duration::from_secs(4),
+        stall: Duration::from_secs(4),
+        logs_dir: None,
         cancel: None,
         on_note: None,
         background: Default::default(),
@@ -63,7 +64,10 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         .expect_err("cancelled")
         .to_string();
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(error, "interrupted", "an interrupt, not the 4 s timeout");
+    assert_eq!(
+        error, "interrupted",
+        "an interrupt, not the 4 s stall limit"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",
