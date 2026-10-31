@@ -32,7 +32,7 @@ use chela_policy::{
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
-use chela_transport::{Event, ExitCode, StreamEmitter};
+use chela_transport::{Event, ExitCode, StreamEmitter, UsageTotals};
 
 mod logs;
 mod self_test;
@@ -1407,9 +1407,115 @@ fn run_login_codex_command() -> Result<(), ExitCode> {
 struct StreamObserver {
     emitter: StreamEmitter,
     context_gauge: Arc<AtomicU8>,
+    usage: UsageLedger,
+}
+
+/// chela#758: sums of the `provider_usage` events this process emitted. Each turn's cost is
+/// priced from the turn sums logged beside it, and task and process costs add up their turns'
+/// costs, so every cost in the log is recomputable from token counts in the same log. A
+/// subagent's usage stays in its own log: it is a separate process.
+#[derive(Clone, Default)]
+struct UsageLedger(Arc<Mutex<LedgerState>>);
+
+/// A closed turn's usage sums and cost, as `turn_end` logs them.
+type TurnSpend = (Option<UsageTotals>, Option<f64>);
+
+#[derive(Default)]
+struct LedgerState {
+    turn: UsageTotals,
+    task: UsageTotals,
+    process: UsageTotals,
+    task_cost: f64,
+    process_cost: f64,
+}
+
+impl UsageLedger {
+    fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, usage: Option<&chela_context::TokenUsage>) {
+        let tokens = usage.map(|u| {
+            let (cw, cr) = (u.cache_creation_input_tokens, u.cache_read_input_tokens);
+            [u.input_tokens, u.output_tokens, cw, cr]
+        });
+        let mut state = self.state();
+        state.turn.add(tokens);
+        state.task.add(tokens);
+        state.process.add(tokens);
+    }
+
+    /// Closes the turn: its sums (`None` without a call) and their cost at `model`'s rates.
+    /// The cost is `None`, never 0, when no response carried counts or `model` has no
+    /// pricing; an unpriced turn's counted calls go to `unpriced_calls` on the turn, task and
+    /// process sums, so a total cost that leaves them out says so.
+    fn end_turn(&self, model: &str) -> TurnSpend {
+        let mut state = self.state();
+        let mut usage = std::mem::take(&mut state.turn).nonempty();
+        let counted = usage.map_or(0, |t| t.calls - t.usage_missing_calls);
+        let cost = usage.filter(|_| counted > 0).and_then(|t| {
+            let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+            let tokens = chela_context::TokenUsage {
+                input_tokens: n(t.input_tokens),
+                output_tokens: n(t.output_tokens),
+                cache_creation_input_tokens: n(t.cache_creation_input_tokens),
+                cache_read_input_tokens: n(t.cache_read_input_tokens),
+            };
+            turn_cost_usd(tokens, model)
+        });
+        match cost {
+            Some(c) => {
+                state.task_cost += c;
+                state.process_cost += c;
+            }
+            None if counted > 0 => {
+                if let Some(t) = usage.as_mut() {
+                    t.unpriced_calls += counted;
+                }
+                state.task.unpriced_calls += counted;
+                state.process.unpriced_calls += counted;
+            }
+            None => {}
+        }
+        (usage, cost)
+    }
+
+    /// Closes the task: its sums and the sum of its turns' costs.
+    fn end_task(&self) -> (Option<UsageTotals>, f64) {
+        let mut state = self.state();
+        let usage = std::mem::take(&mut state.task).nonempty();
+        (usage, std::mem::take(&mut state.task_cost))
+    }
+
+    fn process(&self) -> (Option<UsageTotals>, f64) {
+        let state = self.state();
+        (state.process.nonempty(), state.process_cost)
+    }
 }
 
 impl TurnObserver for StreamObserver {
+    fn on_provider_usage(
+        &mut self,
+        iteration: Option<u32>,
+        model: Option<&str>,
+        side_call: bool,
+        usage: Option<&chela_context::TokenUsage>,
+    ) {
+        self.usage.add(usage);
+        self.emitter.emit_lossy(&Event::ProviderUsage {
+            iteration,
+            model: model.map(str::to_string),
+            side_call,
+            input_tokens: usage.map(|u| u.input_tokens),
+            output_tokens: usage.map(|u| u.output_tokens),
+            cache_creation_input_tokens: usage.map(|u| u.cache_creation_input_tokens),
+            cache_read_input_tokens: usage.map(|u| u.cache_read_input_tokens),
+            usage_missing: usage.is_none(),
+        });
+    }
+
     fn on_turn_start(&mut self, turn: u32) {
         self.emitter.emit_lossy(&Event::TurnStart { turn });
     }
@@ -1568,6 +1674,16 @@ impl TurnObserver for CompositeObserver {
     fn on_turn_start(&mut self, turn: u32) {
         self.a.on_turn_start(turn);
         call_b_safe!(self, on_turn_start, turn);
+    }
+    fn on_provider_usage(
+        &mut self,
+        iteration: Option<u32>,
+        model: Option<&str>,
+        side_call: bool,
+        usage: Option<&chela_context::TokenUsage>,
+    ) {
+        self.a.on_provider_usage(iteration, model, side_call, usage);
+        call_b_safe!(self, on_provider_usage, iteration, model, side_call, usage);
     }
     fn on_assistant_text(&mut self, text: &str) {
         self.a.on_assistant_text(text);
@@ -2144,6 +2260,7 @@ struct RuntimeBundle {
     agent_id: String,
     log_prompts: bool,
     context_gauge: Arc<AtomicU8>,
+    usage_ledger: UsageLedger,
     model_for_pricing: String,
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
@@ -3269,6 +3386,7 @@ fn build_runtime_with_emitter(
         runtime = runtime.with_session_store(store);
     }
     let context_gauge = Arc::new(AtomicU8::new(0));
+    let usage_ledger = UsageLedger::default();
 
     // Observer wiring: text mode uses TextObserver (renders to stdout),
     // stream-json mode uses StreamObserver (emits NDJSON to stdout).
@@ -3289,6 +3407,7 @@ fn build_runtime_with_emitter(
         let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
             emitter: emitter.clone(),
             context_gauge: context_gauge.clone(),
+            usage: usage_ledger.clone(),
         });
         Box::new(CompositeObserver {
             a: stream_observer,
@@ -3298,6 +3417,7 @@ fn build_runtime_with_emitter(
         let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
             emitter: emitter.clone(),
             context_gauge: context_gauge.clone(),
+            usage: usage_ledger.clone(),
         });
         if options.verbose {
             Box::new(CompositeObserver {
@@ -3317,6 +3437,7 @@ fn build_runtime_with_emitter(
         agent_id,
         log_prompts,
         context_gauge,
+        usage_ledger,
         model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
@@ -3517,6 +3638,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         agent_id: _,
         log_prompts,
         context_gauge,
+        usage_ledger,
         model_for_pricing,
         text_renderer,
         _mcp_runtime_guard,
@@ -3645,6 +3767,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         task_number: 1,
         prompt: task_prompt,
         prompt_truncated: task_prompt_truncated,
+        model: Some(model_for_pricing.clone()),
     });
 
     let outcome = {
@@ -3656,16 +3779,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         // path has. Outside the closure the guard would only drop during the
         // unwind, leaving a window where a heartbeat lands after process_end.
         // Text mode: no heartbeat (TextRenderer has its own spinner).
-        // chela#369: by-value snapshot — no prior tasks exist in one-shot
-        // mode, and the panicking task's own spend is unknowable, so 0.0 is
-        // the honest accumulated figure at this point (a lower bound).
-        let total_cost_usd_now = 0.0;
         let panic_cb = make_panic_delegation_callback(&runtime);
         run_turn_catching_panic(
             &emitter,
             1,
             0,
-            total_cost_usd_now,
+            (&usage_ledger, &model_for_pricing),
             &task_start,
             &process_start,
             panic_cb,
@@ -3687,22 +3806,25 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     match outcome {
         Ok(summary) => {
+            // `cost` (session usage) stays the worker result's figure; the log prices its own sums.
             let cost = turn_cost_usd(summary.usage, &model_for_pricing);
+            let (turn_usage, turn_cost) = usage_ledger.end_turn(&model_for_pricing);
             let stop_reason = stop_reason_for(&summary);
             log_cache_hit_rate(&summary.usage, &model_for_pricing);
 
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_turn_end(
                     stop_reason,
-                    cost,
+                    turn_cost,
                     summary.context_exhausted,
                     summary.iterations,
                 );
             }
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: stop_reason.to_string(),
-                cost_usd: cost,
+                cost_usd: turn_cost,
                 context_exhausted: summary.context_exhausted,
+                usage: turn_usage,
             });
             let text_failed = text_renderer
                 .as_ref()
@@ -3815,19 +3937,23 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 (code, status_for(summary.ended), stop_reason, code.code())
             };
 
+            let (task_usage, task_cost) = usage_ledger.end_task();
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number: 1,
                 turns: 1,
-                cost_usd: cost.unwrap_or(0.0),
+                cost_usd: task_cost,
                 duration_secs: task_start.elapsed().as_secs_f64(),
                 exit_reason: None,
+                usage: task_usage,
             });
+            let (process_usage, process_cost) = usage_ledger.process();
             emitter.emit_lossy(&Event::ProcessEnd {
                 tasks_completed: 1,
-                total_cost_usd: cost.unwrap_or(0.0),
+                total_cost_usd: process_cost,
                 duration_secs: process_start.elapsed().as_secs_f64(),
                 exit_code: returned_code.code(),
                 reason: None,
+                usage: process_usage,
             });
 
             runtime.archive_completed_task(task_outcome_for(summary.ended));
@@ -3909,20 +4035,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         }
         Err(error) => {
             let (code, error_code) = exit_outcome_for_turn_error(&error);
-            emitter.emit_lossy(&Event::TaskEnd {
-                task_number: 1,
-                turns: 0,
-                cost_usd: 0.0,
-                duration_secs: task_start.elapsed().as_secs_f64(),
-                exit_reason: Some(error_code.to_string()),
-            });
-            emitter.emit_lossy(&Event::ProcessEnd {
-                tasks_completed: 0,
-                total_cost_usd: 0.0,
-                duration_secs: process_start.elapsed().as_secs_f64(),
-                exit_code: code.code(),
-                reason: None,
-            });
+            // chela#758: a failed turn's responses were still billed, so its turn_end (from
+            // fail_aware) carries them and closes before the task and process ends.
             let returned = fail_aware(
                 &emitter,
                 text_renderer.as_ref(),
@@ -3930,7 +4044,31 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 code,
                 error_code,
                 &error.to_string(),
+                usage_ledger.end_turn(&model_for_pricing),
             );
+            let (task_usage, task_cost) = usage_ledger.end_task();
+            emitter.emit_lossy(&Event::TaskEnd {
+                task_number: 1,
+                turns: 0,
+                cost_usd: task_cost,
+                duration_secs: task_start.elapsed().as_secs_f64(),
+                exit_reason: Some(error_code.to_string()),
+                usage: task_usage,
+            });
+            let (process_usage, process_cost) = usage_ledger.process();
+            emitter.emit_lossy(&Event::ProcessEnd {
+                tasks_completed: 0,
+                total_cost_usd: process_cost,
+                duration_secs: process_start.elapsed().as_secs_f64(),
+                exit_code: code.code(),
+                reason: None,
+                usage: process_usage,
+            });
+            let returned = if emitter.delivery_failed() {
+                ExitCode::Internal
+            } else {
+                returned
+            };
             if let Some(ref rp) = validated_result_path {
                 use chela_context::worker_result::{
                     truncate_at_char_boundary, CostSummary, NewResult, WorkerResult, SUMMARY_MAX,
@@ -4057,6 +4195,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         agent_id: _,
         log_prompts,
         context_gauge,
+        usage_ledger,
         // chela#518: mutable — /model <name> repoints pricing at the active model.
         mut model_for_pricing,
         text_renderer,
@@ -4095,7 +4234,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // Process-level lifecycle (chela#280): once per chela process.
     let process_start = std::time::Instant::now();
     let mut tasks_completed: u32 = 0;
-    let mut total_cost_usd: f64 = 0.0;
     // chela#639 review: the last task failed auth and nothing succeeded since —
     // reported as exit 3 when the session ends, so drivers still see it. Only a
     // SUCCESSFUL turn clears it (a later non-auth failure keeps it set); exit 3
@@ -4148,6 +4286,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     ExitCode::Internal,
                     "stdin",
                     &e.to_string(),
+                    (None, None),
                 );
                 render_end(&text_renderer);
                 break;
@@ -4314,6 +4453,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             task_number,
             prompt: task_prompt,
             prompt_truncated: task_prompt_truncated,
+            model: Some(model_for_pricing.clone()),
         });
 
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
@@ -4352,7 +4492,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             &emitter,
                             task_number,
                             tasks_completed,
-                            total_cost_usd,
+                            (&usage_ledger, &model_for_pricing),
                             &task_start,
                             &process_start,
                             panic_cb,
@@ -4386,7 +4526,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &emitter,
                     task_number,
                     tasks_completed,
-                    total_cost_usd,
+                    (&usage_ledger, &model_for_pricing),
                     &task_start,
                     &process_start,
                     panic_cb,
@@ -4409,7 +4549,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 &emitter,
                 task_number,
                 tasks_completed,
-                total_cost_usd,
+                (&usage_ledger, &model_for_pricing),
                 &task_start,
                 &process_start,
                 panic_cb,
@@ -4430,7 +4570,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         match outcome {
             Ok(summary) => {
                 auth_unresolved = false;
-                let cost = turn_cost_usd(summary.usage, &model_for_pricing);
+                // chela#758: this turn's own spend — summary.usage is session-cumulative.
+                let (turn_usage, cost) = usage_ledger.end_turn(&model_for_pricing);
                 let stop_reason = stop_reason_for(&summary);
                 log_cache_hit_rate(&summary.usage, &model_for_pricing);
                 if let Some(ref renderer) = text_renderer {
@@ -4445,6 +4586,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     stop_reason: stop_reason.to_string(),
                     cost_usd: cost,
                     context_exhausted: summary.context_exhausted,
+                    usage: turn_usage,
                 });
                 // Task boundary (chela#280): a task ENDS when the turn ends without
                 // AssistantStopped (Done/DoneFailed/ContextExhausted), or (chela#624) when
@@ -4464,15 +4606,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 if emitter.delivery_failed() || text_failed {
                     // Delivery failure is infrastructure-fatal — a broken stdout pipe
                     // does not heal on a task boundary.
+                    let (task_usage, task_cost) = usage_ledger.end_task();
                     emitter.emit_lossy(&Event::TaskEnd {
                         task_number,
                         turns: 1,
-                        cost_usd: cost.unwrap_or(0.0),
+                        cost_usd: task_cost,
                         duration_secs: task_start.elapsed().as_secs_f64(),
                         exit_reason: Some("delivery_failed".to_string()),
+                        usage: task_usage,
                     });
                     tasks_completed += u32::from(task_done);
-                    total_cost_usd += cost.unwrap_or(0.0);
                     final_code = ExitCode::Internal;
                     render_end(&text_renderer);
                     break;
@@ -4485,15 +4628,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     } else {
                         stop_reason
                     };
+                    let (task_usage, task_cost) = usage_ledger.end_task();
                     emitter.emit_lossy(&Event::TaskEnd {
                         task_number,
                         turns: 1,
-                        cost_usd: cost.unwrap_or(0.0),
+                        cost_usd: task_cost,
                         duration_secs: task_start.elapsed().as_secs_f64(),
                         exit_reason: Some(reason.to_string()),
+                        usage: task_usage,
                     });
                     tasks_completed += 1;
-                    total_cost_usd += cost.unwrap_or(0.0);
                     // chela#347 (AC3): task boundary in interactive mode —
                     // send any pending delegation callback BEFORE archive takes
                     // task_state/delegation_info.
@@ -4566,10 +4710,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                              re-send your message to try again)"
                         ),
                     });
+                    let (turn_usage, cost) = usage_ledger.end_turn(&model_for_pricing);
                     emitter.emit_lossy(&Event::TurnEnd {
                         stop_reason: "error".to_string(),
-                        cost_usd: None,
+                        cost_usd: cost,
                         context_exhausted: false,
+                        usage: turn_usage,
                     });
                     // Delivery failure is infrastructure-fatal on this path
                     // too — a broken pipe does not heal because the turn was
@@ -4611,19 +4757,23 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // TurnEnd closes the turn pair the kernel already opened
                     // with on_turn_start (chela#280) — same shape as the
                     // transient branch above.
+                    let (turn_usage, cost) = usage_ledger.end_turn(&model_for_pricing);
                     emitter.emit_lossy(&Event::TurnEnd {
                         stop_reason: "error".to_string(),
-                        cost_usd: None,
+                        cost_usd: cost,
                         context_exhausted: false,
+                        usage: turn_usage,
                     });
                     // Close the lifecycle pair and archive so /retry finds
                     // the task state (select_retry_task accepts AuthExpired).
+                    let (task_usage, task_cost) = usage_ledger.end_task();
                     emitter.emit_lossy(&Event::TaskEnd {
                         task_number,
                         turns: 0,
-                        cost_usd: 0.0,
+                        cost_usd: task_cost,
                         duration_secs: task_start.elapsed().as_secs_f64(),
                         exit_reason: Some(error_code.to_string()),
+                        usage: task_usage,
                     });
                     tasks_completed += 1;
                     send_pending_delegation_callback(&mut runtime, &Err(error));
@@ -4651,6 +4801,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     continue;
                 }
                 let error_message = interactive_error_advice(code, &error);
+                // The task ended — with an error. Its billed responses still count:
+                // the error turn_end carries them, then the pair closes before any
+                // break/continue decision (chela#280).
                 let outcome = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
@@ -4658,15 +4811,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     code,
                     error_code,
                     &error_message,
+                    usage_ledger.end_turn(&model_for_pricing),
                 );
-                // The task ended — with an error. Close the pair before any
-                // break/continue decision (chela#280).
+                let (task_usage, task_cost) = usage_ledger.end_task();
                 emitter.emit_lossy(&Event::TaskEnd {
                     task_number,
                     turns: 0,
-                    cost_usd: 0.0,
+                    cost_usd: task_cost,
                     duration_secs: task_start.elapsed().as_secs_f64(),
                     exit_reason: Some(error_code.to_string()),
+                    usage: task_usage,
                 });
                 // Delivery outranks reported outcome (same precedence as
                 // run_one_shot and fail_aware's own Internal demotion).
@@ -4734,12 +4888,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     }
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.
+    let (process_usage, total_cost_usd) = usage_ledger.process();
     emitter.emit_lossy(&Event::ProcessEnd {
         tasks_completed,
         total_cost_usd,
         duration_secs: process_start.elapsed().as_secs_f64(),
         exit_code: final_code.code(),
         reason: None,
+        usage: process_usage,
     });
     if emitter.delivery_failed() {
         ExitCode::Internal
@@ -5345,6 +5501,7 @@ fn fail_aware(
     code: ExitCode,
     error_code: &str,
     message: &str,
+    turn: TurnSpend,
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
         if let Some(renderer) = text_renderer {
@@ -5356,7 +5513,7 @@ fn fail_aware(
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
     let text_failed = text_renderer.is_some_and(|r| lock_renderer(r).delivery_failed());
-    let base = fail(emitter, code, error_code, message);
+    let base = fail_turn(emitter, code, error_code, message, turn);
     if emitter.delivery_failed() || text_failed {
         ExitCode::Internal
     } else {
@@ -5400,7 +5557,7 @@ fn run_turn_catching_panic<F>(
     emitter: &StreamEmitter,
     task_number: u32,
     tasks_completed: u32,
-    total_cost_usd: f64,
+    usage: (&UsageLedger, &str),
     task_start: &std::time::Instant,
     process_start: &std::time::Instant,
     panic_callback: Option<Box<dyn FnOnce()>>,
@@ -5429,25 +5586,27 @@ where
                 message,
             });
             // chela#367: close the turn before closing the task/process — same
-            // convention as fail(). cost_usd is None (unknown at panic time);
-            // context_exhausted is false for the same reason fail() emits false.
+            // convention as fail(); context_exhausted is false for the same reason.
+            // chela#758: the spend logged before the panic is in the ledger.
+            let (ledger, model) = usage;
+            let (turn_usage, turn_cost) = ledger.end_turn(model);
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: "panic".to_string(),
-                cost_usd: None,
+                cost_usd: turn_cost,
                 context_exhausted: false,
+                usage: turn_usage,
             });
-            // The panicking task's own partial spend is unknowable without
-            // a pre-armed usage snapshot, so this TaskEnd cost remains 0.0.
+            let (task_usage, task_cost) = ledger.end_task();
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number,
                 turns: 0,
-                cost_usd: 0.0,
+                cost_usd: task_cost,
                 duration_secs: task_start.elapsed().as_secs_f64(),
                 exit_reason: Some("panic".to_string()),
+                usage: task_usage,
             });
-            // chela#369: report the accumulated spend of tasks completed before
-            // this one instead of a hard ProcessEnd total 0.0 that reads as
-            // corrupted data. The panicking task's spend remains a lower bound.
+            // chela#369: the accumulated spend, not a total 0.0 that reads as corrupt.
+            let (process_usage, total_cost_usd) = ledger.process();
             emitter.emit_lossy(&Event::ProcessEnd {
                 tasks_completed,
                 total_cost_usd,
@@ -5457,6 +5616,7 @@ where
                 // wire matches `$?` exactly.
                 exit_code: 101,
                 reason: None,
+                usage: process_usage,
             });
             // chela#365: best-effort delegation callback on panic path —
             // the normal send_pending_delegation_callback runs AFTER this
@@ -5474,6 +5634,17 @@ where
 /// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
 /// that ends the stream without one is indistinguishable from a crash.
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
+    fail_turn(emitter, code, error_code, message, (None, None))
+}
+
+/// `fail` for a turn that may have made provider calls: its `turn_end` carries their spend.
+fn fail_turn(
+    emitter: &StreamEmitter,
+    code: ExitCode,
+    error_code: &str,
+    message: &str,
+    (usage, cost_usd): TurnSpend,
+) -> ExitCode {
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
@@ -5481,11 +5652,12 @@ fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str
     });
     emitter.emit_lossy(&Event::TurnEnd {
         stop_reason: "error".to_string(),
-        cost_usd: None,
+        cost_usd,
         // A run that failed before producing a TurnSummary has no exhaustion measurement.
         // Reporting false asserts "we checked and the context was fine"; it did not get that
         // far. The field is omitted from the wire either way, which is the honest shape here.
         context_exhausted: false,
+        usage,
     });
     // If the error itself could not be delivered, the caller learns nothing from the exit
     // code we intended — so an undeliverable stream outranks the logical failure.
@@ -5596,6 +5768,45 @@ mod tests {
         assert_eq!(super::turn_cost_usd(usage, "no-such-model"), None);
     }
 
+    /// chela#758: a cost is `None`, never 0, when nothing was counted or the model is unpriced,
+    /// and an unpriced turn's counted calls mark every total that leaves them out.
+    #[test]
+    fn ledger_never_prices_what_it_could_not_count() {
+        let ledger = super::UsageLedger::default();
+        let call = chela_context::TokenUsage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        ledger.add(None);
+        let (missing, cost) = ledger.end_turn("claude-sonnet-5-5");
+        assert_eq!(
+            missing.map(|t| (t.calls, t.usage_missing_calls)),
+            Some((1, 1))
+        );
+        assert_eq!(cost, None, "an all-missing turn has no cost");
+        ledger.add(Some(&call));
+        let (unpriced, cost) = ledger.end_turn("no-such-model");
+        assert_eq!((unpriced.map(|t| t.unpriced_calls), cost), (Some(1), None));
+        ledger.add(Some(&call));
+        ledger.add(None);
+        let (priced, cost) = ledger.end_turn("claude-sonnet-5-5");
+        assert_eq!(priced.map(|t| t.unpriced_calls), Some(0));
+        assert!((cost.expect("priced") - 3.0).abs() < 1e-9);
+        let (task, task_cost) = ledger.end_task();
+        let task = task.expect("task sums");
+        assert_eq!(
+            (task.calls, task.usage_missing_calls, task.unpriced_calls),
+            (4, 2, 1)
+        );
+        assert!(
+            (task_cost - 3.0).abs() < 1e-9,
+            "the sum of its turns' costs"
+        );
+        let (process, process_cost) = ledger.process();
+        assert_eq!(process.map(|t| t.unpriced_calls), Some(1));
+        assert!((process_cost - 3.0).abs() < 1e-9);
+    }
+
     /// chela#473: the subscription flag must not hijack a GLM/OpenAI/Codex primary.
     #[test]
     fn subscription_auth_is_anthropic_only() {
@@ -5652,6 +5863,7 @@ mod tests {
         stop_reason_for, today, truncate_prompt, validate_result_path, Cli, CommonOptions,
         LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
+    use super::{turn_cost_usd, UsageLedger};
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
@@ -5791,6 +6003,17 @@ mod tests {
         );
         let task_start = std::time::Instant::now();
         let process_start = std::time::Instant::now();
+        // chela#758: one prior task, then one logged response in the panicking turn.
+        let (model, ledger) = ("claude-sonnet-5", UsageLedger::default());
+        let call = chela_context::TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 100,
+            ..Default::default()
+        };
+        ledger.add(Some(&call));
+        let (_, prior_cost) = ledger.end_turn(model);
+        let _ = ledger.end_task();
+        let turn_cost = turn_cost_usd(call, model).expect("priced model");
 
         // Silence the default hook for the intentional panic (it fires inside
         // catch_unwind, before any assert could), then restore it.
@@ -5801,11 +6024,14 @@ mod tests {
                 &emitter,
                 1,
                 0,
-                12.5,
+                (&ledger, model),
                 &task_start,
                 &process_start,
                 None,
-                || panic!("runtime exploded"),
+                || {
+                    ledger.add(Some(&call));
+                    panic!("runtime exploded")
+                },
             )
         });
         std::panic::set_hook(prev_hook);
@@ -5824,25 +6050,27 @@ mod tests {
         let events: Vec<serde_json::Value> = recorder.events().collect();
         // Positional reads below depend on the full event-order assertion above:
         // if the sequence changes, update that assertion before indexing here.
-        // chela#367: the turn closes with stop_reason "panic" — cost unknown
-        // (None → omitted from the wire), context not measured (false → omitted).
+        // chela#367: the turn closes with stop_reason "panic", context not measured
+        // (false → omitted). chela#758: the response logged before the panic is priced.
         let turn_end = &events[1];
         assert_eq!(turn_end["stop_reason"], "panic", "turn_end.stop_reason");
-        assert!(
-            turn_end.get("cost_usd").is_none(),
-            "cost_usd omitted on panic"
+        assert_eq!(
+            turn_end["cost_usd"], turn_cost,
+            "the panicking turn's logged spend"
         );
+        assert_eq!(turn_end["usage"]["calls"], 1, "one logged response");
         assert!(
             turn_end.get("context_exhausted").is_none(),
             "context_exhausted omitted on panic"
         );
-        // chela#369: the accumulated spend of PRIOR tasks is threaded through,
-        // not a hardcoded 0.0 that reads as corrupted data.
+        // chela#369: the accumulated spend (prior task + this turn), not a hardcoded 0.0.
         let process_end = &events[3];
         assert_eq!(
-            process_end["total_cost_usd"], 12.5,
-            "prior-task cost threads through"
+            process_end["total_cost_usd"],
+            prior_cost.expect("priced") + turn_cost,
+            "process total sums every logged turn"
         );
+        assert_eq!(process_end["usage"]["calls"], 2, "both responses");
         // chela#370: wire exit_code matches what $? will be (101, Rust's panic
         // code) — not ExitCode::Internal (10).
         assert_eq!(
@@ -5867,7 +6095,7 @@ mod tests {
             &emitter,
             1,
             0,
-            0.0,
+            (&UsageLedger::default(), "claude-sonnet-5"),
             &task_start,
             &process_start,
             None,
@@ -5903,7 +6131,7 @@ mod tests {
                 &emitter,
                 1,
                 0,
-                0.0,
+                (&UsageLedger::default(), "claude-sonnet-5"),
                 &task_start,
                 &process_start,
                 None,

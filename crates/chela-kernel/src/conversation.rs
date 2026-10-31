@@ -1341,6 +1341,17 @@ pub trait TurnObserver {
     ) {
     }
     fn on_context_usage(&mut self, _pct: u8) {}
+    /// chela#758: once per provider response, with its usage as reported (`None`: the
+    /// response carried no usage block). `iteration` is `None` for compaction's summariser;
+    /// `side_call` marks a call that is not a conversation turn.
+    fn on_provider_usage(
+        &mut self,
+        _iteration: Option<u32>,
+        _model: Option<&str>,
+        _side_call: bool,
+        _usage: Option<&TokenUsage>,
+    ) {
+    }
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
     fn on_phase_change(
         &mut self,
@@ -3143,6 +3154,9 @@ where
             // `record_side_call`, NOT `record`: see that method for why routing a
             // summarisation through `record` blinds the trigger above (chela#108).
             self.usage_tracker.record_side_call(usage);
+            let model = self.api_client.active_model();
+            self.observer
+                .on_provider_usage(None, model, true, Some(&usage));
         }
         // chela#651 P1a-int (interrupt.rs, "Error-path precedence"): only a
         // FAILED summariser under an interrupt skips the drop-oldest fallback —
@@ -3512,6 +3526,23 @@ where
         self.plan_notes_held = held;
     }
 
+    /// chela#758: one `on_provider_usage` per provider response, and one for its cost tail.
+    fn report_provider_usage(
+        &mut self,
+        iteration: usize,
+        usage: Option<TokenUsage>,
+        tail: Option<TokenUsage>,
+    ) {
+        let iteration = u32::try_from(iteration).ok();
+        let model = self.api_client.active_model();
+        self.observer
+            .on_provider_usage(iteration, model, false, usage.as_ref());
+        if let Some(tail) = tail {
+            self.observer
+                .on_provider_usage(iteration, model, true, Some(&tail));
+        }
+    }
+
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.session.messages.truncate(snapshot.message_count);
         self.turn_number = snapshot.turn_number;
@@ -3839,6 +3870,7 @@ where
                     // accumulated text.
                     self.check_repeated_output(&text_buf);
                 }
+                self.report_provider_usage(iterations, usage, cost_tail);
 
                 if let Some(usage) = usage {
                     if let Some(model) = self.api_client.active_model() {
@@ -3878,6 +3910,7 @@ where
 
             // Direct API path (unchanged)
             let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)?;
+            self.report_provider_usage(iterations, usage, cost_tail);
             if let Some(usage) = usage {
                 // chela#472: re-derive context window when `/model` switches models.
                 if let Some(model) = self.api_client.active_model() {
@@ -5343,6 +5376,81 @@ mod tests {
         assert!(client
             .add_model_runtime(Box::new(SimpleApi), "opus".to_string())
             .is_err());
+    }
+
+    /// chela#758: one observer report per provider response, `None` for the one without a
+    /// usage block, and the reported counts sum to the usage the turn is priced from.
+    #[test]
+    fn every_provider_response_reports_its_usage_once() {
+        struct ThreeCalls(u32);
+        impl ApiClient for ThreeCalls {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                let (n, name) = (self.0, "noop".to_string());
+                let mut events = vec![if n == 3 {
+                    AssistantEvent::TextDelta("done".to_string())
+                } else {
+                    AssistantEvent::ToolUse {
+                        id: format!("t{n}"),
+                        name,
+                        input: "{}".to_string(),
+                    }
+                }];
+                if n != 2 {
+                    let (input_tokens, cache_read_input_tokens) = (100 * n, 50);
+                    let usage = TokenUsage {
+                        input_tokens,
+                        cache_read_input_tokens,
+                        ..TokenUsage::default()
+                    };
+                    events.push(AssistantEvent::Usage(usage));
+                }
+                events.push(AssistantEvent::MessageStop);
+                Ok(finished(events))
+            }
+        }
+        type Seen = Rc<RefCell<Vec<(Option<u32>, bool, Option<u32>)>>>;
+        struct Usages(Seen);
+        impl TurnObserver for Usages {
+            fn on_provider_usage(
+                &mut self,
+                i: Option<u32>,
+                _: Option<&str>,
+                side: bool,
+                u: Option<&TokenUsage>,
+            ) {
+                self.0
+                    .borrow_mut()
+                    .push((i, side, u.map(|u| u.input_tokens)));
+            }
+        }
+        let seen: Seen = Rc::default();
+        let executor = StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string()));
+        let policy = PermissionPolicy::allow_all();
+        let system = vec!["system".to_string()];
+        let mut runtime =
+            ConversationRuntime::new(Session::new(), ThreeCalls(0), executor, policy, system)
+                .with_observer(Box::new(Usages(Rc::clone(&seen))));
+        let summary = runtime.run_turn("go").expect("turn succeeds");
+        let want = vec![
+            (Some(1), false, Some(100)),
+            (Some(2), false, None),
+            (Some(3), false, Some(300)),
+        ];
+        assert_eq!(
+            *seen.borrow(),
+            want,
+            "one report per response, the missing one as None"
+        );
+        let usage = (
+            summary.usage.input_tokens,
+            summary.usage.cache_read_input_tokens,
+        );
+        assert_eq!(
+            usage,
+            (400, 100),
+            "the reports cover every token the turn is priced from"
+        );
     }
 
     #[test]

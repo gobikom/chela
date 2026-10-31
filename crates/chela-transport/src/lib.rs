@@ -151,6 +151,34 @@ pub enum Event {
         /// here — an exhausted run is the exceptional one.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         context_exhausted: bool,
+        /// chela#758: the turn's `provider_usage` sums, which `cost_usd` is priced from.
+        /// Absent when the turn made no provider call.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<UsageTotals>,
+    },
+    /// chela#758: one provider response's token usage, copied as the provider reported it.
+    /// The four counts are absent (never 0) when the response carried no usage block, and
+    /// `usage_missing` says so. Within a block, a count the provider left out logs as 0. A subagent's calls are in its own log, not its parent's.
+    ProviderUsage {
+        /// Absent for compaction's summariser, which runs outside the iteration loop.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iteration: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Not a conversation call: compaction's summariser, or an `agent/` subprocess's
+        /// spend beyond its last turn (its cost tail).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        side_call: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_read_input_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        usage_missing: bool,
     },
     Error {
         code: String,
@@ -341,6 +369,9 @@ pub enum Event {
         /// was not a user `end`. Absent on ordinary exits.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<EndReason>,
+        /// chela#758: every `provider_usage` of the process (absent with none).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<UsageTotals>,
     },
     /// Emitted once per user prompt — the task-level lifecycle boundary (chela#280).
     /// In interactive mode, multiple TaskStart/TaskEnd pairs occur within one process.
@@ -353,6 +384,9 @@ pub enum Event {
         prompt: Option<String>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         prompt_truncated: bool,
+        /// chela#758: the resolved model id the task starts on (after alias resolution).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
     TaskEnd {
@@ -362,7 +396,52 @@ pub enum Event {
         duration_secs: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_reason: Option<String>,
+        /// chela#758: the task's `provider_usage` sums (absent with none).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<UsageTotals>,
     },
+}
+
+/// chela#758: summed `provider_usage` counts for one turn, task or process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    /// Provider responses summed, `usage_missing_calls` included.
+    pub calls: u32,
+    /// Responses without a usage block: when > 0 the token sums are a lower bound.
+    pub usage_missing_calls: u32,
+    /// Counted responses whose model has no pricing: their spend is not in any cost.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unpriced_calls: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl UsageTotals {
+    /// Adds one response's `[input, output, cache_creation, cache_read]`; `None` is a
+    /// response that carried no usage block.
+    pub fn add(&mut self, tokens: Option<[u32; 4]>) {
+        self.calls = self.calls.saturating_add(1);
+        let Some([input, output, creation, read]) = tokens else {
+            self.usage_missing_calls = self.usage_missing_calls.saturating_add(1);
+            return;
+        };
+        self.input_tokens += u64::from(input);
+        self.output_tokens += u64::from(output);
+        self.cache_creation_input_tokens += u64::from(creation);
+        self.cache_read_input_tokens += u64::from(read);
+    }
+
+    /// `None` when no call was summed: a turn without a provider call has no `usage`.
+    #[must_use]
+    pub fn nonempty(self) -> Option<Self> {
+        (self.calls > 0).then_some(self)
+    }
 }
 
 impl Event {
@@ -380,6 +459,7 @@ impl Event {
             Self::Message { .. } => "message",
             Self::Heartbeat { .. } => "heartbeat",
             Self::TurnEnd { .. } => "turn_end",
+            Self::ProviderUsage { .. } => "provider_usage",
             Self::Error { .. } => "error",
             Self::Compact { .. } => "compact",
             Self::ProcessStart { .. } => "process_start",
@@ -1302,6 +1382,7 @@ mod tests {
                 task_number: 1,
                 prompt: None,
                 prompt_truncated: false,
+                model: None,
             })
             .expect("emit");
         emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
@@ -1324,6 +1405,7 @@ mod tests {
                 stop_reason: "done".to_string(),
                 cost_usd: Some(0.001),
                 context_exhausted: false,
+                usage: None,
             })
             .expect("emit");
         emitter
@@ -1333,6 +1415,7 @@ mod tests {
                 cost_usd: 0.001,
                 duration_secs: 1.0,
                 exit_reason: None,
+                usage: None,
             })
             .expect("emit");
         emitter
@@ -1342,6 +1425,7 @@ mod tests {
                 duration_secs: 1.0,
                 exit_code: 0,
                 reason: None,
+                usage: None,
             })
             .expect("emit");
 
@@ -1425,6 +1509,7 @@ mod tests {
                 stop_reason: "done".to_string(),
                 cost_usd: None,
                 context_exhausted: false,
+                usage: None,
             },
         ];
         for event in &events {
@@ -1696,6 +1781,7 @@ mod tests {
                 stop_reason: "done".to_string(),
                 cost_usd: None,
                 context_exhausted: false,
+                usage: None,
             });
             let written = std::fs::metadata(std::path::Path::new(&dir).join("events.ndjson"))
                 .map(|m| m.len())
@@ -1878,6 +1964,7 @@ mod tests {
                 stop_reason: "done".to_string(),
                 cost_usd: Some(0.01),
                 context_exhausted: false,
+                usage: None,
             },
             Event::Error {
                 code: "provider_auth".to_string(),
@@ -1947,6 +2034,7 @@ mod tests {
                 stop_reason: "done".to_string(),
                 cost_usd: None,
                 context_exhausted: false,
+                usage: None,
             })
             .expect("emit");
 
@@ -1974,6 +2062,7 @@ mod tests {
                     stop_reason: stop_reason.to_string(),
                     cost_usd: None,
                     context_exhausted: exhausted,
+                    usage: None,
                 })
                 .expect("emit");
         }
@@ -2053,6 +2142,7 @@ mod tests {
             stop_reason: "done".to_string(),
             cost_usd: None,
             context_exhausted: false,
+            usage: None,
         });
 
         assert!(
@@ -2681,6 +2771,7 @@ mod tests {
                 duration_secs: 120.0,
                 exit_code: 0,
                 reason: None,
+                usage: None,
             })
             .expect("emit");
 
@@ -2701,6 +2792,7 @@ mod tests {
                 task_number: 1,
                 prompt: Some("do the thing".to_string()),
                 prompt_truncated: false,
+                model: None,
             })
             .expect("emit");
 
@@ -2722,6 +2814,7 @@ mod tests {
                 task_number: 1,
                 prompt: None,
                 prompt_truncated: false,
+                model: None,
             })
             .expect("emit");
 
@@ -2748,6 +2841,7 @@ mod tests {
                 task_number: 1,
                 prompt: Some("x".repeat(10_001)),
                 prompt_truncated: true,
+                model: None,
             })
             .expect("emit");
 
@@ -2789,6 +2883,7 @@ mod tests {
             task_number: 1,
             prompt: Some("do a tool thing".to_string()),
             prompt_truncated: false,
+            model: None,
         });
         // Observer side (what on_turn_start does per API iteration): N TurnStarts
         // INSIDE the loop — a tool-using turn is at least 2 iterations.
@@ -2808,6 +2903,7 @@ mod tests {
             stop_reason: "done".to_string(),
             cost_usd: None,
             context_exhausted: false,
+            usage: None,
         });
         emitter.emit_lossy(&Event::TaskEnd {
             task_number: 1,
@@ -2815,6 +2911,7 @@ mod tests {
             cost_usd: 0.0,
             duration_secs: 0.1,
             exit_reason: None,
+            usage: None,
         });
 
         let written = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8");
@@ -2853,6 +2950,7 @@ mod tests {
                 cost_usd: 0.05,
                 duration_secs: 30.0,
                 exit_reason: Some("done".to_string()),
+                usage: None,
             })
             .expect("emit");
 
@@ -2876,6 +2974,7 @@ mod tests {
                 cost_usd: 0.0,
                 duration_secs: 5.0,
                 exit_reason: None,
+                usage: None,
             })
             .expect("emit");
 
@@ -3001,5 +3100,41 @@ mod subagent_event_tests {
         assert_eq!(v["type"], "subagent_end");
         assert_eq!(v["status"], "timeout");
         assert!(v.get("cost_usd").is_none());
+    }
+}
+
+#[cfg(test)]
+mod usage_event_tests {
+    use super::*;
+
+    /// chela#758: wire shape of `provider_usage` (verbatim / marked missing) is pinned
+    /// end to end in crates/chela/tests/usage_events.rs.
+    #[test]
+    fn totals_sum_calls_and_count_missing_ones() {
+        let mut totals = UsageTotals::default();
+        assert_eq!(totals.nonempty(), None, "no call -> no usage object");
+        totals.add(Some([u32::MAX, 1, 2, 3]));
+        totals.add(None);
+        totals.add(Some([u32::MAX, 1, 2, 3]));
+        let totals = totals.nonempty().expect("calls were summed");
+        assert_eq!(
+            totals.input_tokens,
+            2 * u64::from(u32::MAX),
+            "u64 sums do not wrap"
+        );
+        assert_eq!((totals.calls, totals.usage_missing_calls), (3, 1));
+        let end = serde_json::to_value(Event::TaskEnd {
+            task_number: 1,
+            turns: 1,
+            cost_usd: 0.0,
+            duration_secs: 1.0,
+            exit_reason: None,
+            usage: None,
+        })
+        .expect("serialize");
+        assert!(
+            end.get("usage").is_none(),
+            "absent usage leaves the wire unchanged"
+        );
     }
 }

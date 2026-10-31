@@ -755,7 +755,15 @@ fn run_framed_loop(
             // Delivery and the spool outrank the startup code, as on every
             // other terminal path, and process_end says so.
             let reason = Some(EndReason::StartupFailed);
-            let code = end_session(&emitter, &session_dir, 0, started, code, reason);
+            let code = end_session(
+                &emitter,
+                &session_dir,
+                0,
+                started,
+                code,
+                reason,
+                (None, 0.0),
+            );
             if let Some(dir) = &session_dir {
                 write_status_best_effort(dir, SessionStatus::Failed);
             }
@@ -787,6 +795,9 @@ fn run_framed_loop(
         bundle.skill_summaries.len(),
         bundle.mcp_server_count,
     ));
+    // chela#758: the observer fills it per response; each turn_end and process_end drains it.
+    let usage_ledger = bundle.usage_ledger.clone();
+    let model_for_pricing = bundle.model_for_pricing.clone();
     let runtime = &mut bundle.runtime;
     runtime.with_interrupt_token(token.clone());
     // chela#651 P1a-int: the same token, process-wide, so the bash tool and the
@@ -964,7 +975,7 @@ fn run_framed_loop(
                         errno: note.errno,
                     });
                 }
-                finish_turn(&emitter, &result);
+                finish_turn(&emitter, &result, usage_ledger.end_turn(&model_for_pricing));
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;
                 }
@@ -998,6 +1009,7 @@ fn run_framed_loop(
         started,
         code,
         reason,
+        usage_ledger.process(),
     );
     if let Some(dir) = &session_dir {
         let status = if code == ExitCode::Clean {
@@ -1073,15 +1085,25 @@ fn process_start(model: String, skill_count: usize, mcp_server_count: usize) -> 
     }
 }
 
-fn process_end(tasks: u32, started: Instant, code: ExitCode, reason: Option<EndReason>) -> Event {
+fn process_end(
+    tasks: u32,
+    started: Instant,
+    code: ExitCode,
+    reason: Option<EndReason>,
+    (usage, total_cost_usd): ProcessSpend,
+) -> Event {
     Event::ProcessEnd {
         tasks_completed: tasks,
-        total_cost_usd: 0.0,
+        total_cost_usd,
         duration_secs: started.elapsed().as_secs_f64(),
         exit_code: code.code(),
         reason,
+        usage,
     }
 }
+
+/// The process's usage sums and the sum of its turns' costs (chela#758).
+type ProcessSpend = (Option<chela_transport::UsageTotals>, f64);
 
 /// Start a queued turn: re-arm the token, mark the turn running, then do the
 /// sticky re-check. Returns false — with the turn NOT marked running — when a
@@ -1110,12 +1132,14 @@ fn begin_turn(
 fn finish_turn(
     emitter: &StreamEmitter,
     result: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
+    (usage, cost_usd): crate::TurnSpend,
 ) {
     match result {
         Ok(summary) => emitter.emit_lossy(&Event::TurnEnd {
             stop_reason: crate::stop_reason_for(summary).to_string(),
-            cost_usd: None,
+            cost_usd,
             context_exhausted: summary.context_exhausted,
+            usage,
         }),
         // The TurnEnd closes the lifecycle pair the kernel's turn_start
         // opened (chela#280), exactly as the plain REPL does on a turn error.
@@ -1127,8 +1151,9 @@ fn finish_turn(
             });
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: "error".to_string(),
-                cost_usd: None,
+                cost_usd,
                 context_exhausted: false,
+                usage,
             });
         }
     }
@@ -1161,13 +1186,14 @@ fn end_session(
     started: Instant,
     code: ExitCode,
     reason: Option<EndReason>,
+    spend: ProcessSpend,
 ) -> ExitCode {
     let code = if failed_closed(emitter, session_dir) {
         FAIL_CLOSED
     } else {
         code
     };
-    emitter.emit_lossy(&process_end(tasks, started, code, reason));
+    emitter.emit_lossy(&process_end(tasks, started, code, reason, spend));
     final_exit_code(emitter, session_dir, code, reason)
 }
 
@@ -1585,7 +1611,11 @@ mod tests {
         }
         let sink = Capture::default();
         let emitter = StreamEmitter::new(Box::new(sink.clone()), "t");
-        finish_turn(&emitter, &Err(chela_kernel::RuntimeError::new("boom")));
+        finish_turn(
+            &emitter,
+            &Err(chela_kernel::RuntimeError::new("boom")),
+            (None, None),
+        );
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         let events: Vec<serde_json::Value> = out
             .lines()
@@ -1620,6 +1650,7 @@ mod tests {
         finish_turn(
             &emitter,
             &Err(chela_kernel::RuntimeError::new("provider failed")),
+            (None, None),
         );
         let signals = quiet_signals();
         assert_eq!(
@@ -1656,7 +1687,11 @@ mod tests {
             }
         }
         let gone = StreamEmitter::new(Box::new(Gone), "t");
-        finish_turn(&gone, &Err(chela_kernel::RuntimeError::new("x")));
+        finish_turn(
+            &gone,
+            &Err(chela_kernel::RuntimeError::new("x")),
+            (None, None),
+        );
         assert_eq!(
             final_exit_code(&gone, &None, ExitCode::Clean, None),
             ExitCode::Clean
@@ -1862,7 +1897,15 @@ mod tests {
                 if lost {
                     emitter.fail_closed_lost_event();
                 }
-                let code = end_session(&emitter, &None, 0, Instant::now(), ExitCode::Clean, None);
+                let code = end_session(
+                    &emitter,
+                    &None,
+                    0,
+                    Instant::now(),
+                    ExitCode::Clean,
+                    None,
+                    (None, 0.0),
+                );
                 let expected = if lost { FAIL_CLOSED } else { ExitCode::Clean };
                 assert_eq!(code, expected);
                 let end = sink
@@ -1880,7 +1923,15 @@ mod tests {
             let emitter = StreamEmitter::new(Box::new(Shared::default()), "t");
             emitter.fail_closed_lost_event();
             let dir = Some(PathBuf::from("/nonexistent-session-dir"));
-            let code = end_session(&emitter, &dir, 0, Instant::now(), ExitCode::Clean, None);
+            let code = end_session(
+                &emitter,
+                &dir,
+                0,
+                Instant::now(),
+                ExitCode::Clean,
+                None,
+                (None, 0.0),
+            );
             assert_eq!(code, ExitCode::Clean);
         }
 

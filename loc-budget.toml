@@ -119,7 +119,9 @@
 # this PR, 8973 at this head, +131. The plan estimated +125.
 # 8980 -> 8990 (chela#750 PR-B, review fix F2): a terminal denial inside a batch of agent calls
 # stops the decisions after it, as the sequential path does. Measured 8979 at this head.
-chela-kernel = 8990
+# 8990 -> 9018 (chela#758, a loc_bump): on_provider_usage, reported once per provider response and
+# for each side call. Measured 8986 at the base, 9018 at this head, +32. Exact, no headroom.
+chela-kernel = 9018
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -412,7 +414,10 @@ chela-policy = 2780
 # is merger's decision on measured numbers (chela#687). No other cap lowered.
 # 4830 -> 4850 (chela#750 PR-A, a loc_bump; first use): subagent_start and subagent_end events and
 # parent_call_id on process_start. Measured 4823 at the base, 4845 at this head.
-chela-transport = 4850
+# 4850 -> 4921 (chela#758, a loc_bump): the provider_usage event, UsageTotals (with its
+# unpriced_calls marker) and the usage/model fields on the lifecycle events. Measured 4845 at
+# the base, 4921 at this head, +76. Exact.
+chela-transport = 4921
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -601,7 +606,10 @@ chela-rpc = 1540
 # names an unpriced model on stderr once instead of a silent n/a. Measured 7344 at the base of this
 # PR, 7360 at this head, +16 (turn_cost_usd and unpriced_model_warning, the latter split out so
 # the once-per-id warning is testable). The cap is exact, with no headroom.
-chela = 7360
+# 7360 -> 7547 (chela#758, a loc_bump): UsageLedger, which prices each turn from its logged sums
+# and marks unpriced calls, and the usage fields at every lifecycle close, error turns and
+# session mode included. Measured 7360 at the base, 7547 at this head, +187. Exact.
+chela = 7547
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -797,7 +805,8 @@ chela = 7360
 # 50050 -> 50070 (chela#750 PR-B, review fixes F1 and F2): measured 50055 at this head.
 # 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
 [total]
-max = 50180
+# 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
+max = 50469
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

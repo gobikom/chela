@@ -229,7 +229,18 @@ resume(session_id) -> session                           # reattach from SQLite s
   `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
   `policy_block {policy_id, reason}`, `approval_request {action, tier}`, `message
   {text}`, `compact {before, after}`, `heartbeat {ts, context_pct}`, `turn_end
-  {stop_reason, cost, context_exhausted}`, `error {code, fatal}`. Superset-compatible with
+  {stop_reason, cost_usd, context_exhausted, usage}`, `error {code, fatal}`,
+  `provider_usage {iteration, model, side_call, input_tokens, output_tokens,
+  cache_creation_input_tokens, cache_read_input_tokens, usage_missing}`, `task_start {model}`,
+  `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`.
+  - **(chela#758) Usage.** One `provider_usage` line per provider response, with the
+    provider's own counts, or none and `usage_missing: true` when it sent no usage block.
+    `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,
+    `usage_missing_calls`, and `unpriced_calls` for counted calls a model without pricing
+    left out of every cost). A turn's `cost_usd` is priced from its own `usage`, and is
+    absent, never 0, when nothing was counted or the model has no pricing; task and process
+    costs sum their turns' costs. So every cost in the log is recomputable from counts in
+    the same log. Superset-compatible with
   `claude -p --output-format stream-json` where fields overlap; chela-specific events are
   additive so the existing multi-agents parser degrades gracefully.
   - **(chela#651 P1a) Framed sessions.** Every line carries an envelope `seq` (u64,
@@ -401,9 +412,9 @@ resume(session_id) -> session                           # reattach from SQLite s
   re-raised (`resume_unwind`), which preserves the panic hook's message/backtrace; the
   wrapper emits `error {code: "panic", fatal: true}` +
   `turn_end {stop_reason: "panic"}` + `task_end {exit_reason: "panic"}` before it goes.
-  `total_cost_usd` on that path is the spend accumulated by tasks completed before the
-  panicking one — a lower bound, since the panicking task's own partial spend is unknowable
-  (chela#369).
+  `total_cost_usd` on that path is the spend already logged before the panic, the
+  panicking turn's priced responses included (chela#369, chela#758) — a lower bound, since a
+  response in flight when the panic hit is never logged.
   - Two of these are narrower than this list once read as a promise, and are stated as they
     are rather than as they were planned. **3** has two producers: a credential that could
     not be resolved before the run started, and a failed `chela login`. An auth failure that lands

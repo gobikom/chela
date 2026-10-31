@@ -49,8 +49,8 @@ use chela_tools::AnthropicRuntimeClient;
 /// usage figures are real (AC6).
 ///
 /// **AC6 is asserted HERE and not on the wire, on purpose.** `turn_end` carries `cost_usd` and
-/// nothing else, and `bench/validate_stream.py` rejects unknown fields on it, so token counts
-/// cannot be added to the event stream without breaking the bench contract. The `Usage` event
+/// nothing else in the bench contract (`bench/validate_stream.py`; chela#758's wire counts are
+/// learned there in the bench PR, as bench/ changes only there). The `Usage` event
 /// this asserts on is the same value that feeds `TokenBudget` and the cost figure, so it is the
 /// place the counts are observable at all.
 #[test]
