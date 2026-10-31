@@ -1,13 +1,9 @@
-//! chela#313/#627/#665 — model candidates for manual `/model` switching,
-//! with automatic fallback on quota exhaustion.
+//! chela#313/#627 — model candidates for manual `/model` switching.
 //!
 //! `FallbackApiClient` wraps pre-built [`ApiClient`]s behind the same trait.
 //! Candidates live in **provider groups** ([`ProviderGroup`]) of models
-//! ([`ModelEntry`]). chela#627: there is no *general* automatic failover —
-//! only the active model is ever called, and only `/model` (`set_active`)
-//! moves it. **Exception** (chela#665): a 429 whose body signals quota
-//! exhaustion ("usage limit", "quota exceeded") marks the active model
-//! exhausted for the session and advances to the next fallback candidate.
+//! ([`ModelEntry`]). chela#627: there is NO automatic failover — only the
+//! active model is ever called, and only `/model` (`set_active`) moves it.
 //!
 //! Retries stay on the active model, per `stream()` call (F4): model-level
 //! errors (429, overloaded) get 3 attempts with 200/400 ms backoff (F15,
@@ -83,10 +79,6 @@ struct ProviderGroup {
 struct ModelEntry {
     client: Box<dyn ApiClient>,
     model_name: String,
-    /// chela#665: set when this model returns a quota-exhaustion 429. Later
-    /// turns skip it while an unmarked candidate exists; cleared by `/model`
-    /// (`set_active`) and, for every model, when no unmarked candidate is left.
-    quota_exhausted: bool,
 }
 
 /// Candidate set behind [`ApiClient`] (F1): provider groups × model lists.
@@ -122,11 +114,7 @@ impl FallbackApiClient {
         Self {
             groups: vec![ProviderGroup {
                 _provider_name: provider_name,
-                models: vec![ModelEntry {
-                    client,
-                    model_name,
-                    quota_exhausted: false,
-                }],
+                models: vec![ModelEntry { client, model_name }],
             }],
             active_group: 0,
             active_model: 0,
@@ -146,11 +134,7 @@ impl FallbackApiClient {
             .last_mut()
             .expect("constructor guarantees one group")
             .models
-            .push(ModelEntry {
-                client,
-                model_name,
-                quota_exhausted: false,
-            });
+            .push(ModelEntry { client, model_name });
         self
     }
 
@@ -161,7 +145,6 @@ impl FallbackApiClient {
             models: vec![ModelEntry {
                 client,
                 model_name: model,
-                quota_exhausted: false,
             }],
         });
         self
@@ -230,10 +213,6 @@ impl FallbackApiClient {
         }
         self.active_group = group;
         self.active_model = model;
-        // chela#665: a manual `/model` switch clears the exhaustion flag so the
-        // operator's choice is honoured. If the model is still exhausted the
-        // next turn will re-flag it after probing.
-        self.groups[group].models[model].quota_exhausted = false;
         Ok(())
     }
 
@@ -249,18 +228,10 @@ impl FallbackApiClient {
             .iter_mut()
             .find(|group| group._provider_name == provider)
         {
-            Some(group) => group.models.push(ModelEntry {
-                client,
-                model_name,
-                quota_exhausted: false,
-            }),
+            Some(group) => group.models.push(ModelEntry { client, model_name }),
             None => self.groups.push(ProviderGroup {
                 _provider_name: provider.to_string(),
-                models: vec![ModelEntry {
-                    client,
-                    model_name,
-                    quota_exhausted: false,
-                }],
+                models: vec![ModelEntry { client, model_name }],
             }),
         }
     }
@@ -347,96 +318,11 @@ impl FallbackApiClient {
             .model_name
             .clone()
     }
-
-    /// chela#665: find the next non-exhausted model after the current active.
-    /// Returns None when every candidate (or the only candidate) is exhausted.
-    fn next_non_exhausted(&self) -> Option<(usize, usize)> {
-        let total: usize = self.groups.iter().map(|g| g.models.len()).sum();
-        if total <= 1 {
-            return None;
-        }
-        let (mut gi, mut mi) = (self.active_group, self.active_model);
-        for _ in 0..total - 1 {
-            mi += 1;
-            if mi >= self.groups[gi].models.len() {
-                gi = (gi + 1) % self.groups.len();
-                mi = 0;
-            }
-            if !self.groups[gi].models[mi].quota_exhausted {
-                return Some((gi, mi));
-            }
-        }
-        None
-    }
 }
 
 impl ApiClient for FallbackApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-        // chela#665: if the active model was marked exhausted on a previous
-        // turn, skip it and go directly to the next fallback. Invariant: a
-        // quota mark never stops a provider call — when no unmarked candidate
-        // is left (single model, or every model marked), the marks are cleared
-        // and the active model is probed again, since quota windows reset.
-        // Every automatic change of the active model is announced on stderr.
-        if self.groups[self.active_group].models[self.active_model].quota_exhausted {
-            let exhausted_name = self.active_model_name();
-            match self.next_non_exhausted() {
-                Some((gi, mi)) => {
-                    let fallback_name = self.groups[gi].models[mi].model_name.clone();
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] {exhausted_name} quota exhausted earlier this session — \
-                         using {fallback_name}"
-                    );
-                    self.active_group = gi;
-                    self.active_model = mi;
-                }
-                None => {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] every model was quota-exhausted — re-probing {exhausted_name}"
-                    );
-                    for group in &mut self.groups {
-                        for model in &mut group.models {
-                            model.quota_exhausted = false;
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut error = match self.try_active(&request) {
-            Ok(outcome) => return Ok(outcome),
-            Err(e) => e,
-        };
-
-        // chela#665: quota exhaustion on the active model → mark it, advance
-        // to the next fallback, and retry. Loops through all candidates so
-        // that a chain of exhausted models marks each one and stops when one
-        // succeeds or none remain.
-        while is_quota_exhaustion(&error) {
-            let exhausted_name = self.active_model_name();
-            self.groups[self.active_group].models[self.active_model].quota_exhausted = true;
-
-            match self.next_non_exhausted() {
-                Some((gi, mi)) => {
-                    let fallback_name = self.groups[gi].models[mi].model_name.clone();
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] {exhausted_name} quota exhausted — falling back to {fallback_name}"
-                    );
-                    self.active_group = gi;
-                    self.active_model = mi;
-                    match self.try_active(&request) {
-                        Ok(outcome) => return Ok(outcome),
-                        Err(e) => error = e,
-                    }
-                }
-                None => break,
-            }
-        }
-
-        Err(error)
+        self.try_active(&request)
     }
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
@@ -573,20 +459,6 @@ impl ApiClient for FallbackApiClient {
     fn available_models(&self) -> Vec<(String, String, bool)> {
         FallbackApiClient::available_models(self)
     }
-}
-
-/// chela#665: phrases in the error body that mean "this model's quota is gone
-/// for this session, not just a momentary spike." A 429 that matches one of
-/// these marks the model exhausted instead of retrying it next turn.
-const QUOTA_EXHAUSTION_PHRASES: &[&str] = &["usage limit", "quota exceeded", "insufficient_quota"];
-
-/// chela#665: true when the error is a 429 AND the body signals a quota
-/// exhaustion, not just a transient spike. The model should be marked
-/// exhausted so subsequent turns skip it.
-fn is_quota_exhaustion(error: &RuntimeError) -> bool {
-    let lower = error.to_string().to_lowercase();
-    MODEL_STATUSES.iter().any(|s| has_status_context(&lower, s))
-        && QUOTA_EXHAUSTION_PHRASES.iter().any(|p| lower.contains(p))
 }
 
 /// Provider statuses: the endpoint itself is failing.
@@ -1118,6 +990,43 @@ mod tests {
         assert_eq!(
             (glm.attempts(), sonnet.attempts(), gpt.attempts()),
             (3, 0, 0)
+        );
+        assert_eq!(fb.active_model(), Some("glm"));
+    }
+
+    /// chela#767 (นุด 2026-10-31, restoring the #627 decision): a quota-exhaustion
+    /// 429 is a 429 like any other — it never moves the active model, and the next
+    /// turn calls the same model again (no session-long mark). #714 had switched
+    /// here and left trex/mako stuck on a dead fallback.
+    #[test]
+    fn quota_exhaustion_429_never_switches_and_next_turn_reprobes() {
+        let quota = || {
+            Err(err(
+                "zai returned 429 Too Many Requests: \
+                 {\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}}",
+            ))
+        };
+        let glm = ScriptedClient::new("glm", vec![quota(), quota(), quota(), Ok(ok_outcome())]);
+        let codex = ScriptedClient::new("codex", vec![Ok(ok_outcome())]);
+        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![glm.clone(), codex.clone(), sonnet.clone()],
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+        );
+        let turn1 = fb
+            .stream(request())
+            .expect_err("turn 1 fails on the primary");
+        assert!(
+            turn1.to_string().contains("1308"),
+            "the provider's quota body reaches the caller: {turn1}"
+        );
+        assert_eq!(fb.active_model(), Some("glm"));
+        assert!(fb.stream(request()).is_ok(), "turn 2 re-probes the primary");
+        assert_eq!(
+            (glm.attempts(), codex.attempts(), sonnet.attempts()),
+            (4, 0, 0),
+            "no fallback candidate is ever called"
         );
         assert_eq!(fb.active_model(), Some("glm"));
     }
@@ -1971,196 +1880,5 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert!(models[0].2, "primary is active at start");
         assert!(!models[1].2);
-    }
-
-    // ── chela#665: quota-exhaustion auto-fallback ──────────────────────────
-
-    const QUOTA_429: &str = "openai returned 429 Too Many Requests: \
-         {\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}}";
-
-    fn quota_exhausted_429() -> Vec<Result<StreamOutcome, RuntimeError>> {
-        vec![Err(err(QUOTA_429))]
-    }
-
-    #[test]
-    fn quota_exhaustion_advances_to_fallback() {
-        let glm = ScriptedClient::new("glm", quota_exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-        let result = fb.stream(request());
-        assert!(result.is_ok(), "turn must complete on the fallback");
-        assert_eq!(glm.attempts(), 3, "primary retried 3 times");
-        assert_eq!(sonnet.attempts(), 1, "fallback used once");
-    }
-
-    #[test]
-    fn quota_exhaustion_marks_model_for_session() {
-        let glm = ScriptedClient::new("glm", quota_exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-
-        // Turn 1: primary exhausted → falls back to sonnet.
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(glm.attempts(), 3);
-
-        // Turn 2: primary is still marked exhausted → skips directly to sonnet.
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(glm.attempts(), 3, "primary not re-probed");
-        assert_eq!(sonnet.attempts(), 2, "sonnet used directly");
-    }
-
-    #[test]
-    fn quota_exhaustion_all_models_surfaces_error() {
-        let glm = ScriptedClient::new("glm", quota_exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", quota_exhausted_429());
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-        let result = fb.stream(request());
-        assert!(result.is_err(), "all exhausted → error surfaces");
-        assert_eq!(glm.attempts(), 3, "primary retried");
-        assert_eq!(sonnet.attempts(), 3, "fallback also retried");
-    }
-
-    #[test]
-    fn quota_exhaustion_all_models_second_turn_reprobes() {
-        // Both exhaust on turn 1; on turn 2 the quota has reset. The marks
-        // must not lock the session out: the active model is probed again.
-        let glm = ScriptedClient::new("glm", quota_exhausted_429());
-        let sonnet = ScriptedClient::new(
-            "sonnet",
-            vec![
-                Err(err(QUOTA_429)),
-                Err(err(QUOTA_429)),
-                Err(err(QUOTA_429)),
-                Ok(ok_outcome()),
-            ],
-        );
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-
-        // Turn 1: both exhaust; the session stays on the last model tried.
-        assert!(fb.stream(request()).is_err());
-        assert_eq!((glm.attempts(), sonnet.attempts()), (3, 3));
-        assert_eq!(fb.active_model(), Some("sonnet"));
-
-        // Turn 2: marks cleared, sonnet re-probed and succeeds.
-        assert!(fb.stream(request()).is_ok(), "reset quota is used again");
-        assert_eq!(sonnet.attempts(), 4, "active model re-probed once");
-        assert_eq!(glm.attempts(), 3, "glm not touched on turn 2");
-    }
-
-    #[test]
-    fn quota_exhaustion_single_model_reprobes_next_turn() {
-        // No --fallback: a quota 429 surfaces, and the next turn still calls
-        // the provider (pre-PR behaviour), so a reset quota recovers.
-        let glm = ScriptedClient::new(
-            "glm",
-            vec![
-                Err(err(QUOTA_429)),
-                Err(err(QUOTA_429)),
-                Err(err(QUOTA_429)),
-                Ok(ok_outcome()),
-            ],
-        );
-        let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default());
-        let first = fb.stream(request()).expect_err("quota 429 surfaces");
-        assert!(
-            first.to_string().contains("Usage limit"),
-            "real error kept: {first}"
-        );
-        assert!(
-            fb.stream(request()).is_ok(),
-            "turn 2 re-probes the provider"
-        );
-        assert_eq!(glm.attempts(), 4);
-    }
-
-    #[test]
-    fn quota_exhausted_active_skips_to_fresh_runtime_model() {
-        // Pre-check skip arm: the active model is marked and a fresh model was
-        // added with /model since — the next turn goes straight to it.
-        let glm = ScriptedClient::new("glm", quota_exhausted_429());
-        let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default());
-        assert!(fb.stream(request()).is_err());
-        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        fb.add_model_runtime(Box::new(opus.clone()), "opus".to_string());
-        assert!(fb.stream(request()).is_ok());
-        assert_eq!(glm.attempts(), 3, "marked model skipped");
-        assert_eq!(opus.attempts(), 1);
-        assert_eq!(fb.active_model(), Some("opus"));
-    }
-
-    #[test]
-    fn regular_429_does_not_trigger_quota_fallback() {
-        // A plain 429 without quota phrases stays on the active model.
-        let glm = ScriptedClient::new("glm", ScriptedClient::exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-        let result = fb.stream(request());
-        assert!(result.is_err(), "plain 429 surfaces as error (no fallback)");
-        assert_eq!(sonnet.attempts(), 0, "fallback NOT used");
-    }
-
-    #[test]
-    fn set_active_clears_quota_exhaustion() {
-        let glm = ScriptedClient::new("glm", quota_exhausted_429());
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome()), Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-
-        // Turn 1: glm exhausted → falls back to sonnet.
-        assert!(fb.stream(request()).is_ok());
-
-        // Manual /model switch back to glm re-enables it.
-        fb.set_active(0, 0).unwrap();
-
-        // Turn 2: glm is probed again (not skipped).
-        let _ = fb.stream(request());
-        assert!(glm.attempts() > 3, "glm re-probed after set_active");
-    }
-
-    #[test]
-    fn transient_rate_limit_does_not_trigger_quota_fallback() {
-        // "rate limit exceeded" is a transient spike, not quota exhaustion.
-        let glm = ScriptedClient::new(
-            "glm",
-            vec![Err(err(
-                "openai returned 429 Too Many Requests: rate limit exceeded, retry in 20s",
-            ))],
-        );
-        let sonnet = ScriptedClient::new("sonnet", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(
-            vec![glm.clone(), sonnet.clone()],
-            vec![1, 1],
-            RecordingSleeper::default(),
-        );
-        let result = fb.stream(request());
-        assert!(result.is_err(), "transient 429 surfaces as error");
-        assert_eq!(
-            sonnet.attempts(),
-            0,
-            "fallback NOT used for transient spike"
-        );
     }
 }
