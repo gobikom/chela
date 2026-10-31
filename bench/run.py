@@ -10,7 +10,7 @@ Safety contract (peer-review R2):
 - verify_cmd first token must be in VERIFY_ALLOWLIST.
 - Stall detection: no stdout/stderr from harness for STALL_TIMEOUT s while running.
 """
-import argparse, atexit, difflib, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, difflib, hashlib, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 try:
@@ -20,16 +20,47 @@ except ImportError:
 
 STALL_TIMEOUT = 600
 STREAM_MAX_BYTES = 8 * 1024 * 1024  # cap stream accumulation to prevent OOM on verbose harnesses
+CHELA_AGENT_SDK_BIN = "/home/goko/repos/agents/chela/target/release/chela"
+
+def _cc(model):
+    return lambda p, c: ["claude", "-p", p, "--model", model, "--output-format", "stream-json",
+                         "--verbose", "--permission-mode", "acceptEdits", "--max-turns", str(c["cap"])]
+
+def _chela(model, binary=None):
+    return lambda p, c: [binary or c["chela_bin"], "-p", p, "--output-format", "stream-json",
+                         "--model", model, "--policy", "allow-all"]
+
+# Argv builders: (prompt, ctx) -> argv; ctx carries the turn cap and the pinned chela binary.
+# The four fair arms (chela#766) share prompt, fixture, sandbox, timeout and turn cap; they
+# differ only in binary, model id and the NAMED env vars in ARM_META[arm]["env_pass"].
+# codex CANNOT run Claude models — a different-model REFERENCE arm, documented deviation.
 HARNESSES = {
-    # Model pinning (design §8.1 same-model control): claude-code + thclaws both run
-    # claude-sonnet-5 via claude-sub. codex CANNOT run Claude models — it is a
-    # different-model REFERENCE arm (gpt-5.5), documented deviation.
-    "claude-code": lambda prompt: ["claude", "-p", prompt, "--model", "claude-sonnet-5", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
-    "codex":       lambda prompt: ["codex", "exec", "--full-auto", "--skip-git-repo-check", prompt],
-    "thclaws":     lambda prompt: ["thclaws", "-p", prompt, "-m", "agent/claude-sonnet-5"],
-    "chela":       lambda prompt: ["/home/goko/repos/agents/chela/target/release/chela", "-p", prompt, "--output-format", "stream-json", "--model", "agent/claude-sonnet-5", "--policy", "allow-all"],
-    "dummy":       lambda prompt: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
+    "claude-code":     _cc("claude-sonnet-5-5"),
+    "chela-native":    _chela("claude-sonnet-5-5"),
+    "chela-glm":       _chela("glm-5.3"),
+    "claude-code-glm": _cc("glm-5.3"),
+    # The pre-#766 "chela" arm: chela driving Claude Code through the agent-sdk subprocess
+    # provider. 2026-08-08 measured this, so it is NOT a chela-native baseline.
+    "chela-agent-sdk": _chela("agent/claude-sonnet-5", CHELA_AGENT_SDK_BIN),
+    "codex":   lambda p, c: ["codex", "exec", "--full-auto", "--skip-git-repo-check", p],
+    "thclaws": lambda p, c: ["thclaws", "-p", p, "-m", "agent/claude-sonnet-5"],
+    "dummy":   lambda p, c: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
+# metrics: which stream parser reads the record's tokens/cost ("cc" = Claude Code `result`,
+# "chela" = chela `process_end`). env_pass: env var NAMES copied from the operator's
+# environment; a missing one fails the run closed. Values never enter argv, records or logs.
+ARM_META = {
+    "claude-code":     {"model": "claude-sonnet-5-5", "metrics": "cc", "env_pass": ["ANTHROPIC_API_KEY"]},
+    "chela-native":    {"model": "claude-sonnet-5-5", "metrics": "chela", "env_pass": ["ANTHROPIC_API_KEY"]},
+    "chela-glm":       {"model": "glm-5.3", "metrics": "chela", "env_pass": ["GLM_API_KEY", "GLM_BASE_URL"]},
+    "claude-code-glm": {"model": "glm-5.3", "metrics": "cc",
+                        "env_pass": ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]},
+    "chela-agent-sdk": {"model": "agent/claude-sonnet-5", "metrics": "chela", "env_pass": [],
+                        "baseline": False},
+}
+PINNED_CHELA_ARMS = {"chela-native", "chela-glm"}
+# The arms the fair-arms invariant covers: same prompt, fixture, sandbox, timeout, cap.
+FAIR_ARMS = {"claude-code", "chela-native", "chela-glm", "claude-code-glm"}
 VERIFY_ALLOWLIST = {"cargo", "npm", "pnpm", "npx", "pytest", "python3", "vitest", "grep", "test", "diff"}
 
 SAFE_ENV = {"PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER", "SHELL"}
@@ -69,30 +100,33 @@ def load_task(path: Path) -> dict:
 DIFF_MAX_BYTES = 512 * 1024
 TREE_HASH_MAX = 64 * 1024 * 1024  # files larger: size+head hashed, never fully read
 
-# Per-harness sandbox profiles. claude-code: exact-file binds (PR#7 security posture).
+# Per-harness sandbox profiles. The fair arms authenticate by env_pass only, so they bind no
+# credentials and no ~/.claude.json: HOME is an empty tmpfs, which leaves Claude Code with no
+# MCP servers, user skills or trust state and chela with a clean $CHELA_HOME (chela#766).
 # codex/thclaws: whole auth dir RW — layouts are opaque; acceptable for TRUSTED-SUT
 # baselines only (adversarial scope stays gated on issue #3 follow-ups).
 HARNESS_PROFILES = {
-    "claude-code": {"rw": ["~/.claude/.credentials.json"], "ro": ["~/.npm-global"],
-                    "claude_json_throwaway": True},
+    "claude-code":     {"rw": [], "ro": ["~/.npm-global"]},
+    "claude-code-glm": {"rw": [], "ro": ["~/.npm-global"]},
+    "chela-native":    {"rw": [], "ro": [], "ro_chela_bin": True},
+    "chela-glm":       {"rw": [], "ro": [], "ro_chela_bin": True},
     "codex":       {"rw": ["~/.codex"], "ro": ["~/.npm-global"],
                     "scope_exempt": [".codex/"]},
     "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
                     "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"],
                     "scope_exempt": [".thclaws/"]},
-    "chela":       {"rw": [],
-                    "ro": ["~/.claude/.credentials.json",
-                           "~/repos/agents/chela/target/release/chela"]},
+    "chela-agent-sdk": {"rw": [], "ro": ["~/.claude/.credentials.json", CHELA_AGENT_SDK_BIN]},
 }
 DEFAULT_PROFILE = {"rw": [], "ro": []}
 
-def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None):
+def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None, chela_bin=None):
     """Wrap a command in bwrap: empty tmpfs HOME + minimal binds. Everything
     outside workdir is invisible or read-only. net=False adds --unshare-net
-    (verify commands run offline). auth=True (harness only) binds EXACTLY the
-    CLI token file RW + a THROWAWAY copy of ~/.claude.json — never settings.json,
-    hooks, CLAUDE.md, commands/ or skills/, so a sandboxed agent cannot poison
-    future host sessions (security review PR#7 High #1)."""
+    (verify commands run offline; harness runs keep host net, so the headroom proxy on
+    127.0.0.1 stays reachable). auth=True (harness only) applies the harness profile:
+    its exact files and, for the pinned chela arms, the chela binary read-only — never
+    settings.json, hooks, CLAUDE.md, commands/ or skills/, so a sandboxed agent cannot
+    poison future host sessions (security review PR#7 High #1)."""
     home = os.path.expanduser("~")
     cmd = ["bwrap", "--die-with-parent",
            "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup"]
@@ -114,7 +148,12 @@ def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None):
             cmd += ["--ro-bind", d, d]
     cmd += ["--new-session"]  # close TIOCSTI terminal-injection vector
     profile = HARNESS_PROFILES.get(harness, DEFAULT_PROFILE) if auth else DEFAULT_PROFILE
-    for m in profile["ro"]:
+    ro = list(profile["ro"])
+    if profile.get("ro_chela_bin"):
+        if not chela_bin:
+            raise ValueError(f"{harness} needs --chela-bin")
+        ro.append(chela_bin)
+    for m in ro:
         pth = os.path.expanduser(m)
         if os.path.exists(pth):
             cmd += ["--ro-bind", pth, pth]
@@ -123,14 +162,6 @@ def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None):
             pth = os.path.expanduser(m)
             if os.path.exists(pth):
                 cmd += ["--bind", pth, pth]
-        cj = os.path.expanduser("~/.claude.json")
-        if profile.get("claude_json_throwaway") and os.path.exists(cj):
-            # throwaway copy: CLI reads real config, writes are discarded with
-            # the copy — MCP-list/trust-flag poisoning cannot reach the host
-            tf = tempfile.NamedTemporaryFile("w", suffix=".claude.json", delete=False)
-            shutil.copyfile(cj, tf.name)
-            _THROWAWAYS.append(tf.name)
-            cmd += ["--bind", tf.name, cj]
     for pth in extra_ro:
         cmd += ["--ro-bind", str(pth), str(pth)]
     cmd += ["--bind", str(workdir), str(workdir), "--chdir", str(workdir)]
@@ -140,8 +171,174 @@ def sandbox_available():
     return shutil.which("bwrap") is not None
 
 NO_SANDBOX = False
-_THROWAWAYS = []
-atexit.register(lambda: [os.unlink(f) for f in _THROWAWAYS if os.path.exists(f)])
+METRIC_EVENTS = {"result", "system", "process_start", "process_end", "subagent_end", "error"}
+
+class EnvMissing(Exception):
+    pass
+
+def arm_env(harness, ctx, environ=None):
+    """harness_env() plus the arm's env_pass vars and turn cap. Raises EnvMissing(name)
+    for an unset or empty env_pass var."""
+    environ = os.environ if environ is None else environ
+    meta = ARM_META.get(harness, {})
+    env = harness_env()
+    for name in meta.get("env_pass", []):
+        if not environ.get(name):
+            raise EnvMissing(name)
+        env[name] = environ[name]
+    if meta.get("metrics") == "chela":
+        env["CHELA_MAX_ITERATIONS"] = str(ctx["cap"])  # chela's turn cap; CC gets --max-turns
+    return env
+
+def build_run_cmd(harness, prompt, workdir, ctx, environ=None):
+    """The one place a run's argv and env are made, so the fairness test checks what
+    run_one executes."""
+    env = arm_env(harness, ctx, environ)
+    cmd = HARNESSES[harness](prompt, ctx)
+    if harness != "dummy" and not NO_SANDBOX:
+        if not sandbox_available():
+            raise RuntimeError("bwrap not available — real harnesses require the OS sandbox (issue #3)")
+        cmd = sandbox_cmd(cmd, workdir, net=True, auth=True, harness=harness,
+                          chela_bin=ctx.get("chela_bin"))
+    if ctx.get("nice"):
+        cmd = ["nice", "-n", str(ctx["nice"])] + cmd
+    return cmd, env
+
+def harness_identity(binary):
+    """sha256 + `--version` of the binary an arm runs, recorded in every record."""
+    out = {}
+    path = shutil.which(binary) if os.sep not in binary else binary
+    if not path or not os.path.isfile(path):
+        return {"harness_version_error": f"not found: {binary}"}
+    path = os.path.realpath(path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    out["harness_sha256"] = h.hexdigest()
+    try:
+        v = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30)
+        out["harness_version"] = (v.stdout or v.stderr).strip().splitlines()[0][:200]
+    except (OSError, subprocess.TimeoutExpired, IndexError) as e:
+        out["harness_version_error"] = type(e).__name__
+    return out
+
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
+
+def extract_metrics(kind, events):
+    """Copy tokens/cost from the harness's own final event. A missing source event or
+    field leaves the field ABSENT and sets metrics_missing — never a 0 stand-in."""
+    last = {}
+    sub_costs, sub_missing = [], 0
+    for ev in events:
+        t = ev.get("type")
+        if t == "subagent_end":
+            c = _num(ev.get("cost_usd"))
+            if c is None:
+                sub_missing += 1
+            else:
+                sub_costs.append(c)
+        elif t == "system" and ev.get("subtype") == "init":
+            last["init"] = ev
+        elif t:
+            last[t] = ev
+    m = {}
+    if kind == "cc":
+        init, src, src_name = last.get("init"), last.get("result"), "result"
+        if init:
+            for key, field in (("mcp_servers", "mcp_server_count"), ("skills", "skill_count")):
+                if isinstance(init.get(key), list):
+                    m[field] = len(init[key])
+            if isinstance(init.get("model"), str):
+                m["model_reported"] = init["model"][:80]
+        cost_key, calls_key, calls_kind = "total_cost_usd", "num_turns", "num_turns"
+    else:
+        start = last.get("process_start") or {}
+        for field in ("mcp_server_count", "skill_count"):
+            if _int(start.get(field)) is not None:
+                m[field] = start[field]
+        if isinstance(start.get("model"), str):
+            m["model_reported"] = start["model"][:80]
+        src, src_name = last.get("process_end"), "process_end"
+        cost_key, calls_key, calls_kind = "total_cost_usd", None, "provider_responses"
+        if sub_costs:
+            m["subagent_cost_usd"] = round(sum(sub_costs), 6)
+        if sub_missing:
+            m["subagent_cost_missing"] = sub_missing
+    # Empty config is part of the fair-arms invariant. MCP servers are the config signal;
+    # a skill count > 0 is normal (Claude Code bundles skills).
+    if "mcp_server_count" not in m:
+        m["config_unverified"] = True
+    elif m["mcp_server_count"] > 0:
+        m["config_not_empty"] = True
+    if src is None:
+        m["metrics_missing"] = True
+        return m
+    m["metrics_source"] = src_name
+    usage = src.get("usage") if isinstance(src.get("usage"), dict) else {}
+    tokens = {short: _int(usage.get(long)) for short, long in (
+        ("input", "input_tokens"), ("output", "output_tokens"),
+        ("cache_read", "cache_read_input_tokens"),
+        ("cache_creation", "cache_creation_input_tokens"))}
+    if all(v is not None for v in tokens.values()):
+        m["tokens"] = tokens
+        denom = tokens["input"] + tokens["cache_read"] + tokens["cache_creation"]
+        if denom:
+            m["cache_hit_pct"] = round(100.0 * tokens["cache_read"] / denom, 1)
+    if _num(src.get(cost_key)) is not None:
+        m["cost_usd"] = src[cost_key]
+    calls = _int(src.get(calls_key)) if calls_key else _int(usage.get("calls"))
+    if calls is not None:
+        m["api_calls"], m["api_calls_kind"] = calls, calls_kind
+    if kind == "chela":
+        for field in ("usage_missing_calls", "unpriced_calls"):
+            if _int(usage.get(field)) is not None:
+                m[field] = usage[field]
+        # Calls with no usage block or no price make the totals an undercount.
+        if m.get("usage_missing_calls") or m.get("unpriced_calls"):
+            m["metrics_partial"] = True
+            m["metrics_missing"] = True
+    if "tokens" not in m or "cost_usd" not in m or "api_calls" not in m:
+        m["metrics_missing"] = True
+    return m
+
+def harness_outcome(kind, events):
+    """What the harness itself said about how it ended: a fatal `error` event, Claude
+    Code's result.is_error/subtype, chela's process_end.exit_code."""
+    o = {}
+    last = {}
+    for ev in events:
+        t = ev.get("type")
+        if t == "error" and ev.get("fatal") is True:
+            o["harness_error"] = f"error:{str(ev.get('code') or 'fatal')[:60]}"
+        elif t in ("result", "process_end"):
+            last[t] = ev
+    if kind == "cc" and "result" in last:
+        res = last["result"]
+        subtype = res.get("subtype")
+        if res.get("is_error") is True or (isinstance(subtype, str) and subtype != "success"):
+            o["harness_error"] = f"result:{str(subtype)[:60]}"
+    if kind == "chela" and "process_end" in last:
+        ec = last["process_end"].get("exit_code")
+        if isinstance(ec, int) and not isinstance(ec, bool):
+            o["harness_reported_exit_code"] = ec
+            if ec != 0 and "harness_error" not in o:
+                o["harness_error"] = f"exit_code:{ec}"
+    return o
+
+def fixture_claude_files(workdir: Path):
+    """`.claude/**` and CLAUDE.md paths in the fixture: common to every arm, recorded so a
+    report can say what project-level agent config the task itself ships."""
+    out = []
+    for p in workdir.rglob("*"):
+        rel = p.relative_to(workdir)
+        if p.is_file() and (".claude" in rel.parts or p.name == "CLAUDE.md"):
+            out.append(str(rel))
+    return sorted(out)[:50]
 
 def snap_text(fp: Path) -> str:
     """Bounded, exception-safe, binary-aware read for edit_diff snapshots.
@@ -190,9 +387,21 @@ def tree_hashes(root: Path) -> dict:
         out[rel] = h.hexdigest()
     return out
 
-def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
-    rec = {"run_id": f"{task['id']}-{harness}-{int(time.time())}", "task_id": task["id"],
-           "harness": harness, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
+    rec = {"run_id": f"{task['id']}-{harness}-r{ctx['rep']}-{int(time.time())}", "task_id": task["id"],
+           "harness": harness, "rep": ctx["rep"], "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "turn_cap": ctx["cap"]}
+    meta = ARM_META.get(harness)
+    if meta:
+        rec["model"] = meta["model"]
+        rec["baseline"] = meta.get("baseline", True)
+        rec.update(ctx.get("identity") or {})
+    rec["sandbox"] = harness != "dummy" and not NO_SANDBOX
+    try:  # env check first: a missing var means no workdir and no subprocess at all
+        arm_env(harness, ctx)
+    except EnvMissing as e:
+        rec["error"], rec["passed"] = f"env_missing:{e}", False
+        return rec
     workdir = Path(tempfile.mkdtemp(prefix=f"chela-bench-{task['id']}-"))
     try:
         fixture = task.get("fixture")
@@ -222,17 +431,13 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                 subprocess.run(["git", "-C", str(workdir), "config", "core.hooksPath",
                                 "/dev/null"], capture_output=True)
         pre_hashes = tree_hashes(workdir)
+        rec["fixture_claude_files"] = fixture_claude_files(workdir)
         watched = list(task.get("allowed_edits") or [])
         pre_snap = {}
         for f in watched:
             pre_snap[f] = snap_text(workdir / f)
         timeout = int(task.get("timeout_secs", 1800))
-        cmd = HARNESSES[harness](task["prompt"])
-        env = harness_env()
-        if harness != "dummy" and not NO_SANDBOX:
-            if not sandbox_available():
-                raise RuntimeError("bwrap not available — real harnesses require the OS sandbox (issue #3)")
-            cmd = sandbox_cmd(cmd, workdir, net=True, auth=True, harness=harness)
+        cmd, env = build_run_cmd(harness, task["prompt"], workdir, ctx)
         t0 = time.time()
         stalls, timed_out = 0, False
         proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
@@ -259,6 +464,7 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                 stalls += 1; os.killpg(proc.pid, signal.SIGKILL); break
             time.sleep(1)
         proc.wait()
+        rec["harness_exit_code"] = proc.returncode  # negative = killed by that signal
         # Drain bytes written during the last sleep interval before process exited.
         # Keep non-blocking to avoid hanging if a background child (--no-sandbox) holds
         # the write end open after the main process exits.
@@ -290,6 +496,7 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
         raw_stream = b"".join(stream_chunks)
         event_counts = {}
         heartbeat_ts = []
+        metric_events = []  # only the few event types extract_metrics reads
         stream_parse_errors = 0
         for line in raw_stream.decode("utf-8", errors="replace").splitlines():
             line = line.strip()
@@ -302,6 +509,8 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
                     kind = kind[:64]  # cap key length; prevent SUT-controlled key explosion
                     if kind in event_counts or len(event_counts) < 100:  # allow existing keys past cap
                         event_counts[kind] = event_counts.get(kind, 0) + 1
+                if kind in METRIC_EVENTS:
+                    metric_events.append(ev)
                 if kind == "heartbeat" and "ts" in ev:
                     ts_val = ev["ts"]
                     # bool is a subclass of int; range clamp rejects inf/nan floats and oversized ints
@@ -322,6 +531,9 @@ def run_one(task: dict, harness: str, fixture_root: Path) -> dict:
             rec["heartbeat_max_interval_s"] = 0
         if timed_out or stalls > 0 or stream_truncated:
             rec["stream_data_complete"] = False
+        if meta:
+            rec.update(extract_metrics(meta["metrics"], metric_events))
+            rec.update(harness_outcome(meta["metrics"], metric_events))
         allowed = task.get("allowed_edits")
         if allowed is not None and harness == "dummy":
             # dummy harness writes its own marker file; exempt it (dummy-only)
@@ -396,13 +608,32 @@ def main():
     ap.add_argument("--tasks", required=True, help="task YAML file or directory")
     ap.add_argument("--max-runs", type=int, required=True)
     ap.add_argument("--harness", required=True, choices=sorted(HARNESSES))
+    ap.add_argument("--chela-bin", help="pinned chela build (required for chela-native/chela-glm)")
+    ap.add_argument("--turn-cap", type=int, default=80)
+    ap.add_argument("--nice", type=int, default=10)
     ap.add_argument("--out", default="results.jsonl")
     ap.add_argument("--no-sandbox", action="store_true",
                     help="operator-only escape hatch; NEVER read from task files")
     ap.add_argument("--fixture-root", default="bench/fixtures")
     a = ap.parse_args()
+    if a.no_sandbox and a.harness in FAIR_ARMS:
+        sys.exit(f"--no-sandbox is refused for {a.harness}: the fair arms must share the sandbox")
     global NO_SANDBOX
     NO_SANDBOX = a.no_sandbox
+    if a.turn_cap < 1:
+        sys.exit("--turn-cap must be >= 1")
+    chela_bin = None
+    if a.harness in PINNED_CHELA_ARMS:
+        if not a.chela_bin:
+            sys.exit("--chela-bin is required for chela-native/chela-glm (a pinned build)")
+        chela_bin = os.path.realpath(os.path.expanduser(a.chela_bin))
+        if chela_bin == os.path.realpath(os.path.expanduser("~/ops/bin/chela")):
+            sys.exit("--chela-bin must be a pinned build, not ~/ops/bin/chela (deploys move it)")
+        if not (os.path.isfile(chela_bin) and os.access(chela_bin, os.X_OK)):
+            sys.exit(f"--chela-bin {chela_bin}: not an executable file")
+    ctx = {"cap": a.turn_cap, "chela_bin": chela_bin, "nice": a.nice, "rep": 1}
+    if a.harness in ARM_META:
+        ctx["identity"] = harness_identity(HARNESSES[a.harness]("", ctx)[0])
     tp = Path(a.tasks)
     tasks = [load_task(p) for p in (sorted(tp.rglob("*.yaml")) if tp.is_dir() else [tp])]
     runs = 0
@@ -413,7 +644,7 @@ def main():
                 break
             runs += 1
             try:
-                rec = run_one(task, a.harness, Path(a.fixture_root))
+                rec = run_one(task, a.harness, Path(a.fixture_root), ctx)
             except Exception as e:  # one bad task must not kill the batch
                 rec = {"task_id": task.get("id", "?"), "harness": a.harness,
                        "error": f"{type(e).__name__}: {e}", "passed": False}
@@ -423,8 +654,9 @@ def main():
                 line = json.dumps({"task_id": rec.get("task_id", "?"), "harness": a.harness,
                                    "error": "unserializable_record", "passed": False})
             out.write(line + "\n")
+            out.flush()
             print(f"{rec['task_id']}: passed={rec['passed']} "
-                  f"wall={rec.get('wall_secs', '-')}s stalls={rec.get('stall_events', '-')} "
+                  f"wall={rec.get('wall_secs', '-')}s cost={rec.get('cost_usd', '-')} "
                   f"error={rec.get('error', '')}")
     print(f"total runs attempted: {runs}")
 

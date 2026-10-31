@@ -45,17 +45,28 @@ SCHEMA = {
     "tool_result": ({"id", "output", "is_error"}, set()),
     "message": ({"text"}, set()),
     "heartbeat": ({"ts"}, {"context_pct"}),
-    "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted"}),
+    "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted", "usage"}),
     "error": ({"code", "fatal", "message"}, set()),
     "task_end": (
         {"task_number", "turns", "cost_usd", "duration_secs"},
-        {"exit_reason"},
+        {"exit_reason", "usage"},
     ),
     "process_end": (
         {"tasks_completed", "total_cost_usd", "duration_secs", "exit_code"},
-        set(),
+        {"reason", "usage"},
     ),
+    # chela#758: one per provider response; the four counts are absent when the response
+    # carried no usage block (usage_missing says so).
+    "provider_usage": (
+        set(),
+        {"iteration", "model", "side_call", "input_tokens", "output_tokens",
+         "cache_creation_input_tokens", "cache_read_input_tokens", "usage_missing"},
+    ),
+    "task_start": ({"task_number"}, {"prompt", "prompt_truncated", "model"}),
 }
+
+# Envelope fields every emitted line carries (the events-log writer adds them to each event).
+ENVELOPE = {"seq", "ts", "agent"}
 
 TYPES = {
     "turn_start": {"turn": int},
@@ -63,7 +74,8 @@ TYPES = {
     "tool_result": {"id": str, "output": str, "is_error": bool},
     "message": {"text": str},
     "heartbeat": {"ts": int, "context_pct": int},
-    "turn_end": {"stop_reason": str, "cost_usd": (int, float), "context_exhausted": bool},
+    "turn_end": {"stop_reason": str, "cost_usd": (int, float), "context_exhausted": bool,
+                 "usage": dict},
     "error": {"code": str, "fatal": bool, "message": str},
     "task_end": {
         "task_number": int,
@@ -71,13 +83,27 @@ TYPES = {
         "cost_usd": (int, float),
         "duration_secs": (int, float),
         "exit_reason": str,
+        "usage": dict,
     },
     "process_end": {
         "tasks_completed": int,
         "total_cost_usd": (int, float),
         "duration_secs": (int, float),
         "exit_code": int,
+        "reason": str,
+        "usage": dict,
     },
+    "provider_usage": {
+        "iteration": int,
+        "model": str,
+        "side_call": bool,
+        "input_tokens": int,
+        "output_tokens": int,
+        "cache_creation_input_tokens": int,
+        "cache_read_input_tokens": int,
+        "usage_missing": bool,
+    },
+    "task_start": {"task_number": int, "prompt": str, "prompt_truncated": bool, "model": str},
 }
 
 # Events allowed after turn_end (lifecycle close tail).
@@ -129,13 +155,13 @@ def validate(stream):
         counts[kind] = counts.get(kind, 0) + 1
 
         # `turn_end` CLOSES the turn; lifecycle close events (task_end, process_end)
-        # may follow in the tail. Any other event after turn_end is malformed.
-        if closed_at is not None:
-            if kind not in _CLOSE_EVENTS:
-                errors.append(
-                    f"line {lineno}: {kind} appears after turn_end (line {closed_at}) — "
-                    "only task_end and process_end are allowed after the turn closes"
-                )
+        # may follow in the tail. Any other event after turn_end is malformed. Close events
+        # still go through the schema check below.
+        if closed_at is not None and kind not in _CLOSE_EVENTS:
+            errors.append(
+                f"line {lineno}: {kind} appears after turn_end (line {closed_at}) — "
+                "only task_end and process_end are allowed after the turn closes"
+            )
             continue
         if kind == "turn_end":
             closed_at = lineno
@@ -148,7 +174,7 @@ def validate(stream):
             continue
 
         required, optional = SCHEMA[kind]
-        present = set(event) - {"type"}
+        present = set(event) - {"type"} - ENVELOPE
         for field in sorted(required - present):
             errors.append(f"line {lineno}: {kind} is missing required field {field!r}")
         for field in sorted(present - required - optional):
