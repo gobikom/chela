@@ -204,6 +204,28 @@ def build_run_cmd(harness, prompt, workdir, ctx, environ=None):
         cmd = ["nice", "-n", str(ctx["nice"])] + cmd
     return cmd, env
 
+def read_load1():
+    return os.getloadavg()[0]
+
+def wait_for_load(load_max, wait_max, read=None, sleep=time.sleep):
+    """Wait while the 1-min loadavg is above load_max. Returns (ok, last_load); ok is False
+    once wait_max seconds have been spent waiting and the load is still above the bar."""
+    read = read or read_load1
+    waited = 0.0
+    load = read()
+    while load > load_max:
+        if waited >= wait_max:
+            return False, load
+        step = min(30.0, wait_max - waited)
+        sleep(step)
+        waited += step
+        load = read()
+    return True, load
+
+def plan_runs(tasks, harnesses, reps):
+    """rep -> task -> harness, so host load and API drift hit every arm alike."""
+    return [(rep, t, h) for rep in range(1, reps + 1) for t in tasks for h in harnesses]
+
 def harness_identity(binary):
     """sha256 + `--version` of the binary an arm runs, recorded in every record."""
     out = {}
@@ -397,6 +419,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         rec["baseline"] = meta.get("baseline", True)
         rec.update(ctx.get("identity") or {})
     rec["sandbox"] = harness != "dummy" and not NO_SANDBOX
+    if "load1" in ctx:
+        rec["load1_at_start"] = ctx["load1"]
     try:  # env check first: a missing var means no workdir and no subprocess at all
         arm_env(harness, ctx)
     except EnvMissing as e:
@@ -606,24 +630,34 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", required=True, help="task YAML file or directory")
-    ap.add_argument("--max-runs", type=int, required=True)
-    ap.add_argument("--harness", required=True, choices=sorted(HARNESSES))
+    ap.add_argument("--max-runs", type=int, required=True,
+                    help="hard cap; must cover tasks x harnesses x reps or nothing runs")
+    ap.add_argument("--harness", required=True,
+                    help="comma-separated arms: " + ",".join(sorted(HARNESSES)))
+    ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--chela-bin", help="pinned chela build (required for chela-native/chela-glm)")
     ap.add_argument("--turn-cap", type=int, default=80)
+    ap.add_argument("--load-max", type=float, default=6.0)
+    ap.add_argument("--load-wait-max", type=float, default=1800)
     ap.add_argument("--nice", type=int, default=10)
     ap.add_argument("--out", default="results.jsonl")
     ap.add_argument("--no-sandbox", action="store_true",
                     help="operator-only escape hatch; NEVER read from task files")
     ap.add_argument("--fixture-root", default="bench/fixtures")
     a = ap.parse_args()
-    if a.no_sandbox and a.harness in FAIR_ARMS:
-        sys.exit(f"--no-sandbox is refused for {a.harness}: the fair arms must share the sandbox")
+    harnesses = [h for h in a.harness.split(",") if h]
+    unknown = [h for h in harnesses if h not in HARNESSES]
+    if not harnesses or unknown or len(set(harnesses)) != len(harnesses):
+        sys.exit(f"--harness: unknown or repeated arm in {a.harness!r}")
+    fair = sorted(FAIR_ARMS & set(harnesses))
+    if a.no_sandbox and fair:
+        sys.exit(f"--no-sandbox is refused for {','.join(fair)}: the fair arms must share the sandbox")
     global NO_SANDBOX
     NO_SANDBOX = a.no_sandbox
-    if a.turn_cap < 1:
-        sys.exit("--turn-cap must be >= 1")
+    if a.reps < 1 or a.turn_cap < 1:
+        sys.exit("--reps and --turn-cap must be >= 1")
     chela_bin = None
-    if a.harness in PINNED_CHELA_ARMS:
+    if PINNED_CHELA_ARMS & set(harnesses):
         if not a.chela_bin:
             sys.exit("--chela-bin is required for chela-native/chela-glm (a pinned build)")
         chela_bin = os.path.realpath(os.path.expanduser(a.chela_bin))
@@ -631,33 +665,43 @@ def main():
             sys.exit("--chela-bin must be a pinned build, not ~/ops/bin/chela (deploys move it)")
         if not (os.path.isfile(chela_bin) and os.access(chela_bin, os.X_OK)):
             sys.exit(f"--chela-bin {chela_bin}: not an executable file")
-    ctx = {"cap": a.turn_cap, "chela_bin": chela_bin, "nice": a.nice, "rep": 1}
-    if a.harness in ARM_META:
-        ctx["identity"] = harness_identity(HARNESSES[a.harness]("", ctx)[0])
     tp = Path(a.tasks)
     tasks = [load_task(p) for p in (sorted(tp.rglob("*.yaml")) if tp.is_dir() else [tp])]
+    plan = plan_runs(tasks, harnesses, a.reps)
+    if len(plan) > a.max_runs:
+        sys.exit(f"ABORT: campaign needs {len(plan)} runs ({len(tasks)} tasks x "
+                 f"{len(harnesses)} arms x {a.reps} reps) but --max-runs is {a.max_runs}")
+    identity = {}
+    for h in harnesses:
+        if h in ARM_META:
+            binary = HARNESSES[h]("", {"cap": a.turn_cap, "chela_bin": chela_bin})[0]
+            identity[h] = harness_identity(binary)
     runs = 0
     with open(a.out, "a") as out:
-        for task in tasks:
-            if runs >= a.max_runs:
-                print(f"ABORT: --max-runs {a.max_runs} reached", file=sys.stderr)
-                break
+        for rep, task, harness in plan:
             runs += 1
-            try:
-                rec = run_one(task, a.harness, Path(a.fixture_root), ctx)
-            except Exception as e:  # one bad task must not kill the batch
-                rec = {"task_id": task.get("id", "?"), "harness": a.harness,
-                       "error": f"{type(e).__name__}: {e}", "passed": False}
+            ok, load = wait_for_load(a.load_max, a.load_wait_max)
+            ctx = {"cap": a.turn_cap, "chela_bin": chela_bin, "nice": a.nice, "rep": rep,
+                   "load1": round(load, 2), "identity": identity.get(harness)}
+            if not ok:
+                rec = {"task_id": task["id"], "harness": harness, "rep": rep, "skipped": "load",
+                       "load1_at_start": ctx["load1"], "passed": False}
+            else:
+                try:
+                    rec = run_one(task, harness, Path(a.fixture_root), ctx)
+                except Exception as e:  # one bad task must not kill the batch
+                    rec = {"task_id": task.get("id", "?"), "harness": harness, "rep": rep,
+                           "error": f"{type(e).__name__}: {e}", "passed": False}
             try:
                 line = json.dumps(rec, allow_nan=False)
             except (ValueError, TypeError):
-                line = json.dumps({"task_id": rec.get("task_id", "?"), "harness": a.harness,
-                                   "error": "unserializable_record", "passed": False})
+                line = json.dumps({"task_id": rec.get("task_id", "?"), "harness": harness,
+                                   "rep": rep, "error": "unserializable_record", "passed": False})
             out.write(line + "\n")
             out.flush()
-            print(f"{rec['task_id']}: passed={rec['passed']} "
+            print(f"r{rep} {rec['task_id']} {harness}: passed={rec['passed']} "
                   f"wall={rec.get('wall_secs', '-')}s cost={rec.get('cost_usd', '-')} "
-                  f"error={rec.get('error', '')}")
+                  f"skipped={rec.get('skipped', '')} error={rec.get('error', '')}")
     print(f"total runs attempted: {runs}")
 
 if __name__ == "__main__":

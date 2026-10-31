@@ -1,4 +1,4 @@
-"""Tests for bench/run.py and bench/validate_stream.py (chela#766 PR-2).
+"""Tests for bench/run.py, bench/report.py and bench/validate_stream.py (chela#766 PR-2).
 
 pytest, no network, no real harness: real arms are exercised through their argv/env builders
 and a shell stand-in. Run: python3 -m pytest bench/test_run.py
@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import report  # noqa: E402
 import run  # noqa: E402
 import validate_stream  # noqa: E402
 
@@ -55,18 +56,92 @@ def run_main(monkeypatch, *argv):
     run.main()
 
 
-# --- driver ---------------------------------------------------------------------------
+# --- campaign driver ------------------------------------------------------------------
 
-def test_dummy_run_records_turn_cap_and_rep(tmp_path, monkeypatch):
+def test_plan_runs_interleaves_rep_then_task_then_harness():
+    order = [(r, t, h) for r, t, h in run.plan_runs(["t1", "t2"], ["a", "b"], 2)]
+    assert order == [(1, "t1", "a"), (1, "t1", "b"), (1, "t2", "a"), (1, "t2", "b"),
+                     (2, "t1", "a"), (2, "t1", "b"), (2, "t2", "a"), (2, "t2", "b")]
+
+
+def test_max_runs_below_campaign_size_aborts_before_any_run(tmp_path, monkeypatch):
     write_task(tmp_path, "t1")
     write_task(tmp_path, "t2")
     out = tmp_path / "out.jsonl"
-    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "dummy", "--max-runs", "1",
-             "--out", str(out), "--no-sandbox")
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "dummy", "--reps", "2",
+                 "--max-runs", "3", "--out", str(out))
+    assert e.value.code not in (0, None)
+    assert not out.exists()
+
+
+def test_dummy_campaign_records_in_interleaved_order(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    write_task(tmp_path, "t2")
+    out = tmp_path / "out.jsonl"
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "dummy", "--reps", "2",
+             "--max-runs", "4", "--out", str(out), "--no-sandbox")
     recs = [json.loads(line) for line in out.read_text().splitlines()]
-    assert len(recs) == 1 and recs[0]["passed"]
-    assert recs[0]["turn_cap"] == 80 and recs[0]["rep"] == 1
-    assert recs[0]["sandbox"] is False
+    assert [(r["rep"], r["task_id"]) for r in recs] == [(1, "t1"), (1, "t2"), (2, "t1"), (2, "t2")]
+    assert all(r["passed"] for r in recs)
+    assert all(r["load1_at_start"] == 0.5 and r["turn_cap"] == 80 for r in recs)
+    assert all(r["sandbox"] is False for r in recs)
+
+
+def test_multi_arm_campaign_shares_one_ctx_and_probes_identity_once_per_arm(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    write_task(tmp_path, "t2")
+    probes, calls = [], []
+    monkeypatch.setattr(run, "harness_identity", lambda b: probes.append(b) or {"harness_version": b})
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+
+    def fake_run_one(task, harness, fixture_root, ctx):
+        calls.append((ctx["rep"], task["id"], harness, fixture_root, dict(ctx)))
+        return {"task_id": task["id"], "harness": harness, "rep": ctx["rep"], "passed": True}
+    monkeypatch.setattr(run, "run_one", fake_run_one)
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "dummy,claude-code", "--reps", "2",
+             "--max-runs", "8", "--out", str(tmp_path / "o.jsonl"), "--nice", "7")
+    assert [c[:3] for c in calls] == [(r, t, h) for r in (1, 2) for t in ("t1", "t2")
+                                      for h in ("dummy", "claude-code")]
+    shared = {(c[4]["cap"], c[4]["nice"], c[4]["chela_bin"], c[4]["load1"], str(c[3])) for c in calls}
+    assert shared == {(80, 7, None, 0.5, "bench/fixtures")}
+    assert run.NO_SANDBOX is False
+    assert len(probes) == len(set(probes)) == len([h for h in ("dummy", "claude-code")
+                                                   if h in run.ARM_META])
+    cc = [c[4]["identity"] for c in calls if c[2] == "claude-code"]
+    assert cc and all(i == cc[0] for i in cc) and cc[0] is not None
+
+
+@pytest.mark.parametrize("harness", ["", "dummy,nope", "dummy,dummy"])
+def test_harness_list_rejects_empty_unknown_and_repeated_arms(tmp_path, monkeypatch, harness):
+    write_task(tmp_path, "t1")
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", harness, "--max-runs", "9",
+                 "--out", str(tmp_path / "o.jsonl"))
+    assert "--harness" in str(e.value.code)
+
+
+def test_load_gate_waits_then_runs_or_skips():
+    seq = iter([8.0, 8.0, 3.0])
+    slept = []
+    ok, load = run.wait_for_load(6.0, 1800, read=lambda: next(seq), sleep=slept.append)
+    assert ok and load == 3.0 and len(slept) == 2
+    ok, load = run.wait_for_load(6.0, 0, read=lambda: 9.0, sleep=slept.append)
+    assert not ok and load == 9.0
+
+
+def test_load_gate_skip_is_recorded_and_campaign_continues(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    write_task(tmp_path, "t2")
+    out = tmp_path / "out.jsonl"
+    loads = iter([99.0, 0.5])
+    monkeypatch.setattr(run, "read_load1", lambda: next(loads))
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "dummy", "--max-runs", "2",
+             "--out", str(out), "--no-sandbox", "--load-wait-max", "0")
+    first, second = [json.loads(line) for line in out.read_text().splitlines()]
+    assert first["task_id"] == "t1" and first["skipped"] == "load" and first["load1_at_start"] == 99.0
+    assert second["task_id"] == "t2" and "skipped" not in second and second["passed"] is True
 
 
 @pytest.mark.parametrize("arm", FAIR_ARMS)
@@ -77,6 +152,15 @@ def test_no_sandbox_is_refused_for_fair_arms(tmp_path, monkeypatch, arm):
         run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--max-runs", "1",
                  "--out", str(tmp_path / "o.jsonl"), "--no-sandbox")
     assert "--no-sandbox is refused" in str(e.value.code)
+
+
+def test_no_sandbox_is_refused_when_any_listed_arm_is_fair(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned"))
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "dummy,claude-code",
+                 "--max-runs", "2", "--out", str(tmp_path / "o.jsonl"), "--no-sandbox")
+    assert "--no-sandbox is refused for claude-code" in str(e.value.code)
 
 
 @pytest.mark.parametrize("chela_bin", [None, "~/ops/bin/chela"])
@@ -264,3 +348,106 @@ def test_validator_checks_close_events_after_turn_end():
     errors, _, _ = validate_stream.validate(json.dumps(x) for x in lines)
     assert any("task_end.cost_usd" in e for e in errors), errors
     assert any("bogus" in e for e in errors), errors
+
+
+# --- report ------------------------------------------------------------------------------
+# The fairness gate is chela#777; until then multi-arm reports need --allow-unfair.
+
+ARMS3 = ["claude-code", "chela-native", "chela-glm"]
+TOK = {"input": 1, "output": 1, "cache_read": 2, "cache_creation": 1}
+
+
+def rec(arm, rep, passed, task="t1", **extra):
+    """A counted record, shaped like run_one's output for a real arm."""
+    return {"task_id": task, "harness": arm, "rep": rep, "passed": passed, "wall_secs": 10.0 * rep,
+            "cost_usd": 0.1, "tokens": dict(TOK), **extra}
+
+
+def render_recs(tmp_path, recs, arms=ARMS3, allow_unfair=True):
+    f = tmp_path / "r.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in recs))
+    return report.render(report.load([f]), arms, allow_unfair)
+
+
+def test_multi_arm_report_stops_without_allow_unfair(tmp_path, monkeypatch):
+    recs = [rec(a, 1, True) for a in ARMS3]
+    with pytest.raises(SystemExit) as e:
+        render_recs(tmp_path, recs, allow_unfair=False)
+    assert "chela#777" in str(e.value.code) and "--allow-unfair" in str(e.value.code)
+    f = tmp_path / "r.jsonl"
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f)])  # default --arms is three arms
+    with pytest.raises(SystemExit) as e:
+        report.main()
+    assert e.value.code not in (0, None)
+    for arms in (ARMS3[:2], ["claude-code", "dummy"]):
+        with pytest.raises(SystemExit):
+            render_recs(tmp_path, recs, arms, allow_unfair=False)
+
+
+def test_every_report_starts_with_the_unverified_banner(tmp_path):
+    one = render_recs(tmp_path, [rec("claude-code", 1, True)], ["claude-code"], allow_unfair=False)
+    many = render_recs(tmp_path, [rec(a, 1, True) for a in ARMS3])
+    for md in (one, many):
+        assert md.splitlines()[2] == report.BANNER
+        assert "Do not publish" in report.BANNER and "chela#777" in report.BANNER
+    assert "## Paired deltas per task (unverified, chela#777)" in many
+
+
+def test_report_counts_passes_and_paired_deltas(tmp_path):
+    recs = [rec(a, rep, p) for a, ps in (("claude-code", [1, 1, 1]), ("chela-native", [1, 0, 0]),
+                                         ("chela-glm", [0, 1, 0])) for rep, p in enumerate(ps, 1)]
+    md = render_recs(tmp_path, recs)
+    assert "| t1 | 3/3 | 1/3 | 1/3 |" in md
+    assert "| t1 | +66.7 (n=3) | +0.0 (n=3) |" in md
+    assert "these deltas pair 3 rep(s) per task" in md
+    assert "## Runs excluded from counts: 0" in md
+    assert "| claude-code | 3/3 | 0 | 20.0 | 30.0 | 3 | 3 | 6 | 3 | 50.0 | 0.3000 | 0 |" in md
+    lines = md.splitlines()
+    i = next(n for n, ln in enumerate(lines) if ln.startswith("| arm |"))
+    header, sep = lines[i], lines[i + 1]
+    assert header.count("|") == sep.count("|")
+
+
+def test_report_pairs_deltas_by_rep_and_counts_excluded_per_arm(tmp_path):
+    recs = [rec("claude-code", r, True) for r in (1, 2, 3)]
+    recs += [rec("chela-native", 1, True), rec("chela-native", 2, False),
+             {"task_id": "t1", "harness": "chela-native", "rep": 3, "error": "boom", "passed": False}]
+    recs += [rec("chela-glm", r, False) for r in (1, 2)]
+    recs.append({"task_id": "t1", "harness": "chela-glm", "rep": 3, "skipped": "load", "passed": False})
+    md = render_recs(tmp_path, recs)
+    assert "| t1 | 3/3 | 1/2 (+1 excluded) | 0/2 (+1 excluded) |" in md
+    # reps 1-2 only: claude-code 2/2 vs chela-native 1/2; chela-native 1/2 vs chela-glm 0/2
+    assert "| t1 | +50.0 (n=2) | +50.0 (n=2) |" in md
+    assert "with fewer reps the band is wider" in md
+    assert "| chela-native | 1/2 | 1 |" in md
+    assert "## Runs excluded from counts: 2" in md
+
+
+def test_report_missing_metrics_are_not_summed_as_zero(tmp_path):
+    gone = [{**rec("claude-code", 1, True), "tokens": None, "metrics_missing": True}]
+    del gone[0]["cost_usd"]
+    md = render_recs(tmp_path, gone, ["claude-code"])
+    # no run reported a cost or tokens: "-", never 0
+    assert "| claude-code | 1/1 | 0 | 10.0 | 10.0 | - | - | - | - | - | - | 1 |" in md
+
+
+def test_report_refuses_duplicates_bad_lines_and_unmatched_arms(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as e:
+        render_recs(tmp_path, [rec("claude-code", 1, True), rec("claude-code", 1, False)])
+    assert "duplicate record" in str(e.value.code)
+    errored = {"task_id": "t1", "harness": "claude-code", "rep": 1, "error": "boom", "passed": False}
+    with pytest.raises(SystemExit) as e:  # an errored run and its re-run in one file
+        render_recs(tmp_path, [errored, rec("claude-code", 1, True)], ["claude-code"])
+    assert "duplicate record" in str(e.value.code)
+    f = tmp_path / "bad.jsonl"
+    f.write_text("[1, 2]\n")
+    with pytest.raises(SystemExit) as e:
+        report.load([f])
+    assert "not a JSON object" in str(e.value.code)
+    f.write_text(json.dumps(rec("dummy", 1, True)) + "\n")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code"])
+    with pytest.raises(SystemExit) as e:
+        report.main()
+    assert "no record matches --arms" in str(e.value.code)
+    md = render_recs(tmp_path, [rec("claude-code", 1, True), rec("dummy", 1, True)], ["claude-code"])
+    assert "## Runs of arms not in --arms: 1 (dummy)" in md

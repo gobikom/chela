@@ -37,15 +37,28 @@ tokens (input, output, cache_read, cache_creation), `cache_hit_pct`, `cost_usd`,
 subagents, so their cost is kept apart in `subagent_cost_usd`. A missing source event sets
 `metrics_missing: true` and leaves the fields out; it never writes 0.
 
-## Running
+## Campaign
 
 ```
-python3 bench/run.py --tasks bench/tasks/smoke --harness chela-native --max-runs 2 \
-  --chela-bin /path/to/chela-1.40.1 --out results/<date>/smoke.jsonl
+python3 bench/run.py --tasks bench/tasks/batch1 --harness claude-code,chela-native,chela-glm \
+  --reps 3 --max-runs 200 --chela-bin /path/to/chela-1.40.1 --out results/<date>/campaign.jsonl
+python3 bench/report.py results/<date>/campaign.jsonl --allow-unfair > results/<date>/report.md  # unverified until chela#777
 ```
 
-Harnesses run under `nice` (`--nice`, default 10). The multi-arm campaign driver and report
-come in a follow-up PR (chela#766 PR-2b).
+Runs interleave in rep → task → arm order. Before each run, the load gate waits while the 1-min
+load average is above `--load-max` (default 6.0). If it is still above after `--load-wait-max`
+seconds, the run is recorded as `skipped: load`. Harnesses run under `nice` (`--nice`, default 10).
+`report.py` prints pass counts per task and arm, per-arm wall time, tokens and cost, and the
+paired deltas arm1 − arm2 (harness gap) and arm2 − arm3 (model gap). A delta compares only the
+reps where both arms have a counted run, and prints that n. Skipped and errored runs are left
+out of the counts but shown per arm. Cost shows `-` when no run reported one.
+`--max-runs` must cover tasks × arms × reps, or the campaign aborts before the first run.
+
+**The report does not check fairness yet** (chela#777). It does not check that the arms agree
+on caps, models and binaries, or that no run was weakened (a crash, partial metrics, a stall,
+no sandbox). Until that ships, `report.py` over two or more arms exits non-zero unless
+`--allow-unfair` is given, and every report starts with an UNVERIFIED banner. Do not publish
+its comparisons.
 
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
 
