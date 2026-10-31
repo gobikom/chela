@@ -99,7 +99,7 @@ DELETE (not brought over at all).
 |---|---|---|---|---|
 | rust/crates/runtime/src/json.rs | `d829a1584c19308c2e061c8d9f9b0eb9c2db5c9a` | crates/chela-context/src/json.rs | COPY | byte-identical |
 | rust/crates/runtime/src/session.rs | `beaa435e378227996518280f5b75dee475fb746e` | crates/chela-context/src/session.rs | MODIFIED | stable rowids + plain-text `content` column (FTS5-readiness); `Session::push`/`with_messages` |
-| rust/crates/runtime/src/usage.rs | `04e28dfbb656e7f8e672a55238a66295b193f3e8` | crates/chela-context/src/usage.rs | MODIFIED | code unchanged; one test updated for the new `Session` constructor |
+| rust/crates/runtime/src/usage.rs | `04e28dfbb656e7f8e672a55238a66295b193f3e8` | crates/chela-context/src/usage.rs | MODIFIED | test updated for the new `Session` constructor; production code since changed: Sonnet pricing (`ModelPricing::sonnet`, `fallback_tier`), see PATCHES.md 2026-10-31 |
 | rust/crates/runtime/src/conversation.rs | `f7a774103e9655be02095e2cb926d79e685a2a7a` | crates/chela-kernel/src/conversation.rs | SLIM | hooks deleted; compaction re-pointed at the v0 stub; prompter arg dropped |
 | rust/crates/runtime/src/prompt.rs | `6cfda445e444923988aa785ac12cffe9a354a9ac` | crates/chela-kernel/src/prompt.rs | SLIM | output-style + runtime-config sections dropped (headless) |
 | rust/crates/runtime/src/config.rs | `368e7c5793c8f3ecb76975023a72cd3f373ea3d4` | crates/chela-kernel/src/config.rs | REWRITE | 1058 LOC Claude-Code settings hierarchy NOT copied; ~200 LOC chela config written fresh |

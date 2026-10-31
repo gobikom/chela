@@ -342,7 +342,9 @@ chela-providers = 7400
 # 4300 -> 4310 (chela#651 P1c 3a, PR 704, a loc_bump): hardened_git_unprobed, the probe-free
 # hardened builder of a pinned binary, so every gate git process is time-bounded. Measured
 # 4294 at the base, 4303 at this head. The 48100 total is unchanged.
-chela-context = 4310
+# 4310 -> 4315 (chela#752 PR 755, a loc_bump): ModelPricing::sonnet() and the renamed fallback_tier().
+# Measured 4310 at the base of this PR, 4313 at this head.
+chela-context = 4315
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -595,7 +597,11 @@ chela-rpc = 1540
 # the agent tool names. Measured 7329 at this head.
 # 7335 -> 7345 (chela#750 PR-B, a loc_bump): the TOOLS help section and the background field.
 # Measured 7329 at the base of this PR, 7340 at this head, +11.
-chela = 7345
+# 7345 -> 7360 (chela#752 PR 755, a loc_bump): turn_cost_usd, the one place a turn is priced, which
+# names an unpriced model on stderr once instead of a silent n/a. Measured 7344 at the base of this
+# PR, 7360 at this head, +16 (turn_cost_usd and unpriced_model_warning, the latter split out so
+# the once-per-id warning is testable). The cap is exact, with no headroom.
+chela = 7360
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -791,7 +797,7 @@ chela = 7345
 # 50050 -> 50070 (chela#750 PR-B, review fixes F1 and F2): measured 50055 at this head.
 # 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
 [total]
-max = 50145
+max = 50180
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

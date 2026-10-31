@@ -11,9 +11,9 @@ use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::{
-    context_window_for_model, AcStatus, AcceptanceCriterion, ArchivedTaskRecord, ContentBlock,
-    ConversationMessage, DelegationInfo, Session, SessionStore, TaskPhase, TaskState, TokenBudget,
-    TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
+    context_window_for_model, pricing_for_model, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
+    ContentBlock, ConversationMessage, DelegationInfo, ModelPricing, Session, SessionStore,
+    TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
 
 use chela_hooks::HookEngine;
@@ -3006,10 +3006,17 @@ where
         }
     }
 
+    /// chela#752: priced at the active model's rate (the Opus-tier fallback only when the client
+    /// names no model or the model is unpriced), so a Sonnet session's task cost is not 5x over.
     fn cumulative_cost_usd(&self) -> f64 {
+        let pricing = self
+            .api_client
+            .active_model()
+            .and_then(pricing_for_model)
+            .unwrap_or_else(ModelPricing::fallback_tier);
         self.usage_tracker
             .cumulative_usage()
-            .estimate_cost_usd()
+            .estimate_cost_usd_with_pricing(pricing)
             .total_cost_usd()
     }
 
@@ -7941,6 +7948,46 @@ mod tests {
         );
         runtime = runtime.with_observer(observer);
         (runtime, observer_ptr)
+    }
+
+    // chela#752: a client reporting a Sonnet model prices task cost at Sonnet rates; one with no
+    // active model keeps the Opus-tier fallback.
+    struct ModelClient(Option<&'static str>);
+
+    impl ApiClient for ModelClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Ok(finished(Vec::new()))
+        }
+        fn active_model(&self) -> Option<&str> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn cumulative_cost_follows_the_active_model() {
+        let cost = |model: Option<&'static str>| {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ModelClient(model),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            );
+            runtime.usage_tracker.record(TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+            });
+            runtime.cumulative_cost_usd()
+        };
+        assert!((cost(Some("claude-sonnet-5-5")) - 3.0).abs() < 1e-9);
+        assert!((cost(Some("claude-opus-4-6")) - 15.0).abs() < 1e-9);
+        assert!(
+            (cost(None) - 15.0).abs() < 1e-9,
+            "no model: Opus-tier fallback"
+        );
+        assert!((cost(Some("no-such-model")) - 15.0).abs() < 1e-9);
     }
 
     #[test]

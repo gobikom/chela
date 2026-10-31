@@ -15,12 +15,23 @@ pub struct ModelPricing {
 
 impl ModelPricing {
     #[must_use]
-    pub const fn default_sonnet_tier() -> Self {
+    pub const fn fallback_tier() -> Self {
         Self {
             input_cost_per_million: DEFAULT_INPUT_COST_PER_MILLION,
             output_cost_per_million: DEFAULT_OUTPUT_COST_PER_MILLION,
             cache_creation_cost_per_million: DEFAULT_CACHE_CREATION_COST_PER_MILLION,
             cache_read_cost_per_million: DEFAULT_CACHE_READ_COST_PER_MILLION,
+        }
+    }
+
+    /// Anthropic Sonnet list pricing (one fifth of the Opus tier).
+    #[must_use]
+    pub const fn sonnet() -> Self {
+        Self {
+            input_cost_per_million: 3.0,
+            output_cost_per_million: 15.0,
+            cache_creation_cost_per_million: 3.75,
+            cache_read_cost_per_million: 0.30,
         }
     }
 }
@@ -78,7 +89,7 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
         });
     }
     if normalized.contains("sonnet") {
-        return Some(ModelPricing::default_sonnet_tier());
+        return Some(ModelPricing::sonnet());
     }
     // glm-5.3/5.2/5.1: confirmed z.ai pricing (https://docs.z.ai/guides/overview/pricing, 2026-09-26).
     // Ahead of the glm-5/glm-4 branch: "glm-5.3".contains("glm-5") would match the old tier.
@@ -123,7 +134,7 @@ impl TokenUsage {
 
     #[must_use]
     pub fn estimate_cost_usd(self) -> UsageCostEstimate {
-        self.estimate_cost_usd_with_pricing(ModelPricing::default_sonnet_tier())
+        self.estimate_cost_usd_with_pricing(ModelPricing::fallback_tier())
     }
 
     #[must_use]
@@ -446,8 +457,8 @@ impl TokenBudget for UsageTracker {
 #[cfg(test)]
 mod tests {
     use super::{
-        context_window_for_model, format_usd, pricing_for_model, TokenBudget, TokenUsage,
-        UsageTracker, CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW,
+        context_window_for_model, format_usd, pricing_for_model, ModelPricing, TokenBudget,
+        TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW,
     };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
@@ -540,9 +551,32 @@ mod tests {
         assert_eq!(format_usd(cost.input_cost_usd), "$15.00");
         assert_eq!(format_usd(cost.output_cost_usd), "$37.50");
         let lines = usage.summary_lines_for_model("usage", Some("claude-sonnet-4-20250514"));
-        assert!(lines[0].contains("estimated_cost=$54.67"));
+        // Sonnet rates: 3.00 + 7.50 + 0.375 + 0.06 = 10.935
+        assert!(lines[0].contains("estimated_cost=$10.9"));
         assert!(lines[0].contains("model=claude-sonnet-4-20250514"));
-        assert!(lines[1].contains("cache_read=$0.30"));
+        assert!(lines[1].contains("cache_read=$0.06"));
+    }
+
+    #[test]
+    fn sonnet_prices_at_one_fifth_of_opus() {
+        let sonnet = pricing_for_model("claude-sonnet-5-5").expect("sonnet pricing");
+        let opus = pricing_for_model("claude-opus-4-6").expect("opus pricing");
+        assert_eq!(sonnet, ModelPricing::sonnet());
+        assert_eq!(sonnet.input_cost_per_million, 3.0);
+        assert_eq!(sonnet.output_cost_per_million, 15.0);
+        assert_eq!(sonnet.cache_creation_cost_per_million, 3.75);
+        assert_eq!(sonnet.cache_read_cost_per_million, 0.30);
+        assert_eq!(
+            sonnet.input_cost_per_million * 5.0,
+            opus.input_cost_per_million
+        );
+        assert_eq!(
+            sonnet.output_cost_per_million * 5.0,
+            opus.output_cost_per_million
+        );
+        // Unknown-model fallback keeps the Opus-tier rates, not Sonnet's.
+        assert_eq!(ModelPricing::fallback_tier(), opus);
+        assert_eq!(pricing_for_model("totally-unknown-model"), None);
     }
 
     #[test]

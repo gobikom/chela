@@ -3687,12 +3687,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     match outcome {
         Ok(summary) => {
-            let cost = pricing_for_model(&model_for_pricing).map(|p| {
-                summary
-                    .usage
-                    .estimate_cost_usd_with_pricing(p)
-                    .total_cost_usd()
-            });
+            let cost = turn_cost_usd(summary.usage, &model_for_pricing);
             let stop_reason = stop_reason_for(&summary);
             log_cache_hit_rate(&summary.usage, &model_for_pricing);
 
@@ -4435,12 +4430,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         match outcome {
             Ok(summary) => {
                 auth_unresolved = false;
-                let cost = pricing_for_model(&model_for_pricing).map(|p| {
-                    summary
-                        .usage
-                        .estimate_cost_usd_with_pricing(p)
-                        .total_cost_usd()
-                });
+                let cost = turn_cost_usd(summary.usage, &model_for_pricing);
                 let stop_reason = stop_reason_for(&summary);
                 log_cache_hit_rate(&summary.usage, &model_for_pricing);
                 if let Some(ref renderer) = text_renderer {
@@ -5283,6 +5273,34 @@ fn cache_hit_pct(usage: &chela_context::TokenUsage) -> u32 {
     }
 }
 
+/// chela#752: the warning for a model with no pricing, `Some` the first time `model` is seen in
+/// `seen` and `None` after, so a typo'd or new id is named once rather than silently "n/a".
+fn unpriced_model_warning(seen: &mut HashSet<String>, model: &str) -> Option<String> {
+    seen.insert(model.to_string())
+        .then(|| format!("[cost] no pricing for model={model}; cost is reported as n/a"))
+}
+
+/// chela#752: the turn cost at the model's own rate; `None` (shown as "n/a") for an unpriced
+/// model, which is named on stderr once per model.
+fn turn_cost_usd(usage: chela_context::TokenUsage, model: &str) -> Option<f64> {
+    static WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    let Some(pricing) = pricing_for_model(model) else {
+        let mut seen = WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(warning) = unpriced_model_warning(&mut seen, model) {
+            eprintln!("{warning}");
+        }
+        return None;
+    };
+    Some(
+        usage
+            .estimate_cost_usd_with_pricing(pricing)
+            .total_cost_usd(),
+    )
+}
+
 /// chela#560 (AC4): task-cumulative cache telemetry, one stderr line per
 /// completed turn, separate from the WorkerResult JSON (machine-facing).
 /// Fires whenever the turn billed ANY input, so silence always means "no
@@ -5550,6 +5568,34 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    /// chela#752: an unpriced model id is named in the warning, once per id.
+    #[test]
+    fn unpriced_model_is_named_once_per_id() {
+        let mut seen = std::collections::HashSet::new();
+        let first = super::unpriced_model_warning(&mut seen, "claud-sonet-5").expect("first sight");
+        assert!(first.contains("model=claud-sonet-5"), "{first}");
+        assert!(first.contains("n/a"), "{first}");
+        assert_eq!(
+            super::unpriced_model_warning(&mut seen, "claud-sonet-5"),
+            None
+        );
+        assert!(super::unpriced_model_warning(&mut seen, "other-model").is_some());
+    }
+
+    /// chela#752: a priced model costs at its rate; an unpriced one is `None`, not $0.
+    #[test]
+    fn turn_cost_is_none_only_for_an_unpriced_model() {
+        let usage = chela_context::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        };
+        let sonnet = super::turn_cost_usd(usage, "claude-sonnet-5-5").expect("priced");
+        assert!((sonnet - 3.0).abs() < 1e-9, "{sonnet}");
+        assert_eq!(super::turn_cost_usd(usage, "no-such-model"), None);
+    }
+
     /// chela#473: the subscription flag must not hijack a GLM/OpenAI/Codex primary.
     #[test]
     fn subscription_auth_is_anthropic_only() {
