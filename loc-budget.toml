@@ -255,7 +255,12 @@ chela-kernel = 9018
 # parse check. Measured 12010 at the base, 12081 at this head, +71. Honest-trim attempt: no new
 # module, the scanner reuses find_log_in and the existing terminate path; doc comments kept to one
 # line each. Tests are excluded from the count. Epic: chela#750.
-chela-tools = 12085
+# 12085 -> 12125 (chela#766 PR 785, a loc_bump): edit_file and write_file stop echoing the whole
+# file to the model. make_patch builds one hunk with 3 lines of context (prefix and suffix trim,
+# start and count arithmetic), and originalFile and content become skip_serializing with their
+# doc comments. Measured 12081 at the base (origin/main 08fb3e5), 12125 at this head, +44. Exact,
+# no headroom. The total is unchanged, 50392 of 50469. No code moved between crates.
+chela-tools = 12125
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

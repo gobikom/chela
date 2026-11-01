@@ -63,7 +63,10 @@ pub struct EditFileOutput {
     pub old_string: String,
     #[serde(rename = "newString")]
     pub new_string: String,
-    #[serde(rename = "originalFile")]
+    /// chela#766: kept for in-process callers, never serialized. The tool result
+    /// is what the model reads, and the whole original file there cost ~3.5k
+    /// tokens per edit on a large file (truncated to its tail, written to cache).
+    #[serde(rename = "originalFile", skip_serializing, default)]
     pub original_file: String,
     #[serde(rename = "structuredPatch")]
     pub structured_patch: Vec<StructuredPatchHunk>,
@@ -107,10 +110,13 @@ pub struct WriteFileOutput {
     pub kind: String,
     #[serde(rename = "filePath")]
     pub file_path: String,
+    /// chela#766: not serialized. The model wrote this content itself; echoing
+    /// it (and the old file) back doubled every write in the prompt.
+    #[serde(skip_serializing, default)]
     pub content: String,
     #[serde(rename = "structuredPatch")]
     pub structured_patch: Vec<StructuredPatchHunk>,
-    #[serde(rename = "originalFile")]
+    #[serde(rename = "originalFile", skip_serializing, default)]
     pub original_file: Option<String>,
     #[serde(rename = "gitDiff")]
     pub git_diff: Option<serde_json::Value>,
@@ -616,20 +622,56 @@ fn apply_limit<T>(
     )
 }
 
+/// Lines of unchanged context kept on each side of the change (the `diff -U3` default).
+const PATCH_CONTEXT_LINES: usize = 3;
+
+/// chela#766: one hunk covering only the changed lines plus
+/// [`PATCH_CONTEXT_LINES`] of context on each side. It used to list every
+/// original line as `-` and every updated line as `+`, so a one-line edit to a
+/// 2,000-line file put the whole file into the tool result twice. Identical
+/// input gives no hunk.
 fn make_patch(original: &str, updated: &str) -> Vec<StructuredPatchHunk> {
+    let old: Vec<&str> = original.lines().collect();
+    let new: Vec<&str> = updated.lines().collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && prefix == new.len() {
+        return Vec::new();
+    }
+    // The suffix may not overlap the prefix in either file.
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_change_end = old.len() - suffix;
+    let new_change_end = new.len() - suffix;
+    let start = prefix.saturating_sub(PATCH_CONTEXT_LINES);
+    let trailing = suffix.min(PATCH_CONTEXT_LINES);
+
     let mut lines = Vec::new();
-    for line in original.lines() {
-        lines.push(format!("-{line}"));
-    }
-    for line in updated.lines() {
-        lines.push(format!("+{line}"));
-    }
+    lines.extend(old[start..prefix].iter().map(|line| format!(" {line}")));
+    lines.extend(
+        old[prefix..old_change_end]
+            .iter()
+            .map(|line| format!("-{line}")),
+    );
+    lines.extend(
+        new[prefix..new_change_end]
+            .iter()
+            .map(|line| format!("+{line}")),
+    );
+    lines.extend(
+        old[old_change_end..old_change_end + trailing]
+            .iter()
+            .map(|line| format!(" {line}")),
+    );
 
     vec![StructuredPatchHunk {
-        old_start: 1,
-        old_lines: original.lines().count(),
-        new_start: 1,
-        new_lines: updated.lines().count(),
+        old_start: start + 1,
+        old_lines: old_change_end + trailing - start,
+        new_start: start + 1,
+        new_lines: new_change_end + trailing - start,
         lines,
     }]
 }
@@ -1051,7 +1093,11 @@ pub fn write_file_with_ctx(
         },
         file_path: absolute_path.to_string_lossy().into_owned(),
         content: content.to_owned(),
-        structured_patch: make_patch(original_file.as_deref().unwrap_or(""), content),
+        structured_patch: if is_new {
+            Vec::new()
+        } else {
+            make_patch(original_file.as_deref().unwrap_or(""), content)
+        },
         original_file,
         git_diff: None,
     })
@@ -1189,6 +1235,105 @@ fn confine(canonical: &Path, ctx: &ConfinementContext) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::make_patch;
+    // ---- chela#766: compact edit/write results --------------------------------------------
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    #[test]
+    fn make_patch_keeps_only_the_change_and_three_lines_of_context() {
+        let old = numbered(2000);
+        let new = old.replace("line 1000\n", "line 1000 edited\n");
+        let hunks = make_patch(&old, &new);
+        assert_eq!(hunks.len(), 1);
+        let h = &hunks[0];
+        assert_eq!(
+            (h.old_start, h.old_lines, h.new_start, h.new_lines),
+            (997, 7, 997, 7)
+        );
+        assert_eq!(
+            h.lines,
+            vec![
+                " line 997",
+                " line 998",
+                " line 999",
+                "-line 1000",
+                "+line 1000 edited",
+                " line 1001",
+                " line 1002",
+                " line 1003",
+            ]
+        );
+    }
+
+    #[test]
+    fn make_patch_handles_edges_insertions_and_deletions() {
+        // Change on the first line: no leading context.
+        let h = &make_patch("a\nb\nc\n", "A\nb\nc\n")[0];
+        assert_eq!((h.old_start, h.old_lines, h.new_lines), (1, 3, 3));
+        assert_eq!(h.lines, vec!["-a", "+A", " b", " c"]);
+        // Change on the last line: no trailing context.
+        let h = &make_patch("a\nb\nc\n", "a\nb\nC\n")[0];
+        assert_eq!(h.lines, vec![" a", " b", "-c", "+C"]);
+        // Pure insertion.
+        let h = &make_patch("a\nb\n", "a\nx\nb\n")[0];
+        assert_eq!((h.old_lines, h.new_lines), (2, 3));
+        assert_eq!(h.lines, vec![" a", "+x", " b"]);
+        // Pure deletion; a repeated line must not be counted in both prefix and suffix.
+        let h = &make_patch("a\na\na\n", "a\na\n")[0];
+        assert_eq!((h.old_lines, h.new_lines), (3, 2));
+        assert_eq!(h.lines.iter().filter(|l| l.starts_with('-')).count(), 1);
+        assert_eq!(h.lines.iter().filter(|l| l.starts_with('+')).count(), 0);
+        // From and to empty.
+        assert_eq!(make_patch("", "x\n")[0].lines, vec!["+x"]);
+        assert_eq!(make_patch("x\n", "")[0].lines, vec!["-x"]);
+        // Identical input: no hunk.
+        assert!(make_patch("same\n", "same\n").is_empty());
+    }
+
+    #[test]
+    fn edit_file_result_sent_to_the_model_is_small_on_a_large_file() {
+        in_workspace("compact-edit", |root| {
+            seed(root, "big.txt", &numbered(2000));
+            let output =
+                edit_file("big.txt", "line 1000\n", "line 1000 edited\n", false).expect("edit");
+            // In memory the original stays available.
+            assert!(output.original_file.contains("line 2000"));
+            let json = serde_json::to_string(&output).expect("serialize");
+            assert!(!json.contains("originalFile"), "{json}");
+            assert!(
+                !json.contains("line 2000"),
+                "whole file leaked: {} chars",
+                json.len()
+            );
+            assert!(json.len() < 1_000, "result is {} chars: {json}", json.len());
+        });
+    }
+
+    #[test]
+    fn write_file_result_does_not_echo_the_content() {
+        in_workspace("compact-write", |root| {
+            let body = numbered(500);
+            let created = write_file("new.txt", &body).expect("create");
+            assert_eq!(created.content, body);
+            assert!(created.structured_patch.is_empty());
+            let json = serde_json::to_string(&created).expect("serialize");
+            assert!(!json.contains("line 250"), "create echoed content: {json}");
+
+            let updated =
+                write_file("new.txt", &body.replace("line 250\n", "x\n")).expect("update");
+            let json = serde_json::to_string(&updated).expect("serialize");
+            assert!(
+                !json.contains("originalFile") && !json.contains("\"content\""),
+                "{json}"
+            );
+            assert!(!json.contains("line 100") && json.contains("+x"), "{json}");
+            assert!(root.join("new.txt").exists());
+        });
+    }
+
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
