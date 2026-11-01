@@ -24,7 +24,7 @@ impl ModelPricing {
         }
     }
 
-    /// Anthropic Sonnet list pricing (one fifth of the Opus tier).
+    /// Anthropic Sonnet 4.x list pricing. Sonnet 5 and later: [`Self::sonnet_5`].
     #[must_use]
     pub const fn sonnet() -> Self {
         Self {
@@ -32,6 +32,18 @@ impl ModelPricing {
             output_cost_per_million: 15.0,
             cache_creation_cost_per_million: 3.75,
             cache_read_cost_per_million: 0.30,
+        }
+    }
+
+    /// Anthropic Sonnet 5 / 5.5 list pricing: $2 / $10 per MTok, 5-minute cache
+    /// write 1.25x, cache read $0.20.
+    #[must_use]
+    pub const fn sonnet_5() -> Self {
+        Self {
+            input_cost_per_million: 2.0,
+            output_cost_per_million: 10.0,
+            cache_creation_cost_per_million: 2.5,
+            cache_read_cost_per_million: 0.20,
         }
     }
 }
@@ -72,12 +84,43 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     if normalized.starts_with("chatgpt-codex/") {
         return None;
     }
+    // Claude list prices per generation (chela#766). Cache write is the 5-minute
+    // rate (1.25x input), which is what chela's ephemeral cache_control uses.
+    if normalized.contains("haiku-5") {
+        // Haiku 5.5 rate for prompts of 100K tokens or fewer ($0.50 / $2.50 above).
+        return Some(ModelPricing {
+            input_cost_per_million: 0.1,
+            output_cost_per_million: 0.5,
+            cache_creation_cost_per_million: 0.125,
+            cache_read_cost_per_million: 0.01,
+        });
+    }
     if normalized.contains("haiku") {
         return Some(ModelPricing {
             input_cost_per_million: 1.0,
             output_cost_per_million: 5.0,
             cache_creation_cost_per_million: 1.25,
             cache_read_cost_per_million: 0.1,
+        });
+    }
+    if normalized.contains("opus-5-5") {
+        return Some(ModelPricing {
+            input_cost_per_million: 4.0,
+            output_cost_per_million: 20.0,
+            cache_creation_cost_per_million: 5.0,
+            cache_read_cost_per_million: 0.2,
+        });
+    }
+    // Opus 4.5 through Opus 5: $5 / $25. Older Opus (3, 4, 4.1) falls through to $15 / $75.
+    if ["opus-5", "opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8"]
+        .iter()
+        .any(|tier| normalized.contains(tier))
+    {
+        return Some(ModelPricing {
+            input_cost_per_million: 5.0,
+            output_cost_per_million: 25.0,
+            cache_creation_cost_per_million: 6.25,
+            cache_read_cost_per_million: 0.5,
         });
     }
     if normalized.contains("opus") {
@@ -87,6 +130,9 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
             cache_creation_cost_per_million: 18.75,
             cache_read_cost_per_million: 1.5,
         });
+    }
+    if normalized.contains("sonnet-5") {
+        return Some(ModelPricing::sonnet_5());
     }
     if normalized.contains("sonnet") {
         return Some(ModelPricing::sonnet());
@@ -558,24 +604,49 @@ mod tests {
     }
 
     #[test]
-    fn sonnet_prices_at_one_fifth_of_opus() {
-        let sonnet = pricing_for_model("claude-sonnet-5-5").expect("sonnet pricing");
-        let opus = pricing_for_model("claude-opus-4-6").expect("opus pricing");
-        assert_eq!(sonnet, ModelPricing::sonnet());
-        assert_eq!(sonnet.input_cost_per_million, 3.0);
-        assert_eq!(sonnet.output_cost_per_million, 15.0);
-        assert_eq!(sonnet.cache_creation_cost_per_million, 3.75);
-        assert_eq!(sonnet.cache_read_cost_per_million, 0.30);
+    fn claude_prices_follow_the_model_generation() {
+        // (model, input, output, cache write, cache read) per MTok, Anthropic list prices.
+        let table = [
+            ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 0.20),
+            ("claude-sonnet-5", 2.0, 10.0, 2.5, 0.20),
+            ("claude-sonnet-4-5-20250929", 3.0, 15.0, 3.75, 0.30),
+            ("claude-sonnet-4-20250514", 3.0, 15.0, 3.75, 0.30),
+            ("claude-3-5-sonnet-20241022", 3.0, 15.0, 3.75, 0.30),
+            ("claude-opus-5-5", 4.0, 20.0, 5.0, 0.20),
+            ("claude-opus-5", 5.0, 25.0, 6.25, 0.50),
+            ("claude-opus-4-6", 5.0, 25.0, 6.25, 0.50),
+            ("claude-opus-4-5-20251101", 5.0, 25.0, 6.25, 0.50),
+            ("claude-opus-4-1-20250805", 15.0, 75.0, 18.75, 1.5),
+            ("claude-3-opus-20240229", 15.0, 75.0, 18.75, 1.5),
+            ("claude-haiku-5-5", 0.10, 0.50, 0.125, 0.01),
+            ("claude-haiku-4-5-20251001", 1.0, 5.0, 1.25, 0.1),
+        ];
+        for (model, input, output, write, read) in table {
+            let p = pricing_for_model(model).unwrap_or_else(|| panic!("{model} unpriced"));
+            assert_eq!(
+                (
+                    p.input_cost_per_million,
+                    p.output_cost_per_million,
+                    p.cache_creation_cost_per_million,
+                    p.cache_read_cost_per_million
+                ),
+                (input, output, write, read),
+                "{model}"
+            );
+        }
         assert_eq!(
-            sonnet.input_cost_per_million * 5.0,
-            opus.input_cost_per_million
+            pricing_for_model("claude-sonnet-5-5"),
+            Some(ModelPricing::sonnet_5())
         );
         assert_eq!(
-            sonnet.output_cost_per_million * 5.0,
-            opus.output_cost_per_million
+            pricing_for_model("claude-sonnet-4-6"),
+            Some(ModelPricing::sonnet())
         );
-        // Unknown-model fallback keeps the Opus-tier rates, not Sonnet's.
-        assert_eq!(ModelPricing::fallback_tier(), opus);
+        // Unknown-model fallback keeps the highest (old Opus) rates, so cost is never understated.
+        assert_eq!(
+            Some(ModelPricing::fallback_tier()),
+            pricing_for_model("claude-opus-4-1")
+        );
         assert_eq!(pricing_for_model("totally-unknown-model"), None);
     }
 
@@ -589,7 +660,7 @@ mod tests {
         };
 
         let haiku = pricing_for_model("claude-haiku-4-5-20251001").expect("haiku pricing");
-        let opus = pricing_for_model("claude-opus-4-6").expect("opus pricing");
+        let opus = pricing_for_model("claude-opus-4-1").expect("opus pricing");
         let haiku_cost = usage.estimate_cost_usd_with_pricing(haiku);
         let opus_cost = usage.estimate_cost_usd_with_pricing(opus);
         assert_eq!(format_usd(haiku_cost.total_cost_usd()), "$3.50");

@@ -351,7 +351,11 @@ chela-providers = 7400
 # 4294 at the base, 4303 at this head. The 48100 total is unchanged.
 # 4310 -> 4315 (chela#752 PR 755, a loc_bump): ModelPricing::sonnet() and the renamed fallback_tier().
 # Measured 4310 at the base of this PR, 4313 at this head.
-chela-context = 4315
+# 4315 -> 4358 (chela#766 PR 787, a loc_bump): Claude list prices per model generation, with
+# ModelPricing sonnet_5 plus Haiku 5, Opus 5.5 and Opus 4.5 through 5 tiers in pricing_for_model.
+# Measured 4313 at the base (origin/main 9f82773), 4358 at this head, +45. Exact, no headroom.
+# The total is unchanged. No code moved between crates.
+chela-context = 4358
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),

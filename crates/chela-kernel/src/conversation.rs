@@ -8089,8 +8089,8 @@ mod tests {
             });
             runtime.cumulative_cost_usd()
         };
-        assert!((cost(Some("claude-sonnet-5-5")) - 3.0).abs() < 1e-9);
-        assert!((cost(Some("claude-opus-4-6")) - 15.0).abs() < 1e-9);
+        assert!((cost(Some("claude-sonnet-5-5")) - 2.0).abs() < 1e-9);
+        assert!((cost(Some("claude-opus-4-6")) - 5.0).abs() < 1e-9);
         assert!(
             (cost(None) - 15.0).abs() < 1e-9,
             "no model: Opus-tier fallback"

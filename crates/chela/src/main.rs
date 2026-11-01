@@ -5764,7 +5764,7 @@ mod tests {
             cache_read_input_tokens: 0,
         };
         let sonnet = super::turn_cost_usd(usage, "claude-sonnet-5-5").expect("priced");
-        assert!((sonnet - 3.0).abs() < 1e-9, "{sonnet}");
+        assert!((sonnet - 2.0).abs() < 1e-9, "{sonnet}");
         assert_eq!(super::turn_cost_usd(usage, "no-such-model"), None);
     }
 
@@ -5791,7 +5791,7 @@ mod tests {
         ledger.add(None);
         let (priced, cost) = ledger.end_turn("claude-sonnet-5-5");
         assert_eq!(priced.map(|t| t.unpriced_calls), Some(0));
-        assert!((cost.expect("priced") - 3.0).abs() < 1e-9);
+        assert!((cost.expect("priced") - 2.0).abs() < 1e-9);
         let (task, task_cost) = ledger.end_task();
         let task = task.expect("task sums");
         assert_eq!(
@@ -5799,12 +5799,12 @@ mod tests {
             (4, 2, 1)
         );
         assert!(
-            (task_cost - 3.0).abs() < 1e-9,
+            (task_cost - 2.0).abs() < 1e-9,
             "the sum of its turns' costs"
         );
         let (process, process_cost) = ledger.process();
         assert_eq!(process.map(|t| t.unpriced_calls), Some(1));
-        assert!((process_cost - 3.0).abs() < 1e-9);
+        assert!((process_cost - 2.0).abs() < 1e-9);
     }
 
     /// chela#473: the subscription flag must not hijack a GLM/OpenAI/Codex primary.
