@@ -577,10 +577,17 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             exempt = tuple(HARNESS_PROFILES.get(harness, {}).get("scope_exempt", ()))
             # __pycache__ appears at ANY depth whenever a fixture .py runs —
             # universal component-match exemption (recorded, never silent)
+            # vitest writes node_modules/.vitest-cache/ whenever tests run (#795).
+            # Only that pair is exempt: other node_modules edits (a patched
+            # dependency) still count as scope violations.
             def _is_exempt(f):
                 if exempt and f.startswith(exempt):
                     return True
-                return "__pycache__" in f.split("/")
+                parts = f.split("/")
+                if "__pycache__" in parts:
+                    return True
+                return any(a == "node_modules" and b == ".vitest-cache"
+                           for a, b in zip(parts, parts[1:]))
             exempted = sorted(f for f in changed if _is_exempt(f))
             if exempted:
                 # the list is a 20-entry sample; the count keeps the total visible

@@ -260,6 +260,31 @@ def test_chela_exemption_does_not_cover_other_paths(tmp_path, monkeypatch, ctx, 
     assert ".sandbox-home/ok" not in rec["verify"]
 
 
+@pytest.mark.parametrize("arm", ["chela-native", "claude-code"])
+def test_vitest_cache_is_exempt_but_recorded(tmp_path, monkeypatch, ctx, arm):
+    # #795: s3/b4 chela-native runs failed SCOPE_VIOLATION on this cache alone
+    cache = ["packages/api/node_modules/.vitest-cache/results.json",
+             "node_modules/.vitest-cache/v/x"]
+    rec = _scope_run(tmp_path, monkeypatch, ctx, arm, cache)
+    assert rec["passed"] is True, rec
+    assert rec["scope_exempt_changes"] == sorted(cache)
+    assert rec["scope_exempt_count"] == 2
+
+
+@pytest.mark.parametrize("arm", ["chela-native", "claude-code"])
+def test_vitest_exemption_does_not_cover_other_node_modules(tmp_path, monkeypatch, ctx, arm):
+    rec = _scope_run(tmp_path, monkeypatch, ctx, arm,
+                     ["packages/api/node_modules/.vitest-cache/ok",
+                      "packages/api/node_modules/ioredis/index.js",
+                      ".vitest-cache/x",
+                      "node_modules/x/.vitest-cache/y"])
+    assert rec["passed"] is False
+    for f in ("node_modules/ioredis/index.js", "'.vitest-cache/x'",
+              "node_modules/x/.vitest-cache/y"):
+        assert f in rec["verify"], (f, rec["verify"])
+    assert ".vitest-cache/ok" not in rec["verify"]
+
+
 def test_sandbox_dir_exemption_is_chela_only(tmp_path, monkeypatch, ctx):
     rec = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [".sandbox-home/x"])
     assert rec["passed"] is False and ".sandbox-home/x" in rec["verify"]
