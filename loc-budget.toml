@@ -263,7 +263,10 @@ chela-kernel = 9030
 # start and count arithmetic), and originalFile and content become skip_serializing with their
 # doc comments. Measured 12081 at the base (origin/main 08fb3e5), 12125 at this head, +44. Exact,
 # no headroom. The total is unchanged, 50392 of 50469. No code moved between crates.
-chela-tools = 12125
+# 12125 -> 12141 (chela#766 PR 790, a loc_bump): the static system prompt is cached apart from
+# the per-session sections. Measured 12125 at the base (origin/main 9f82773), 12141 at this
+# head, +16. Exact, no headroom. The total is unchanged. No code moved between crates.
+chela-tools = 12141
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

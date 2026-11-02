@@ -3583,22 +3583,38 @@ fn join_system_sections(sections: &[String]) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.join("\n\n"))
 }
 
-/// chela#560 (AC3): build the wire system prompt as ONE cached block, with
-/// the internal boundary marker stripped — it is a build-time signal, not
-/// model content. `None` when the prompt is empty (unchanged wire shape).
+/// chela#560 (AC3) + chela#766: build the wire system prompt with the
+/// internal boundary marker stripped — it is a build-time signal, not model
+/// content. `None` when the prompt is empty (unchanged wire shape).
+///
+/// The sections before the marker (identity, rules, how to work) are the same
+/// in every session, so they go in their own block carrying the cache
+/// breakpoint. The sections after it (working directory, date, project
+/// context, task state) change per session and follow uncached. Before
+/// chela#766 everything was one cached block, so the cwd inside it made every
+/// new session write the whole prefix to cache again instead of reading it.
+/// Within a session nothing is lost: the message breakpoint still caches
+/// system + history. Without a marker the whole prompt is one cached block.
 fn build_cached_system_prompt(sections: &[String]) -> Option<SystemPrompt> {
-    // Review round 1: delegate the strip to the kernel helper so the marker
-    // semantics live in exactly one place (the inline filter was a drift
-    // hazard on the one wire site where a leak matters most).
-    let filtered = chela_kernel::strip_boundary_marker(sections);
-    if filtered.is_empty() {
-        return None;
+    let (static_part, dynamic_part) = match sections
+        .iter()
+        .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+    {
+        Some(i) => (&sections[..i], &sections[i + 1..]),
+        None => (sections, &[][..]),
+    };
+    // Review round 1 (chela#560): the strip stays in the kernel helper so the
+    // marker semantics live in one place; a second marker is dropped too.
+    let static_text = chela_kernel::strip_boundary_marker(static_part);
+    let dynamic_text = chela_kernel::strip_boundary_marker(dynamic_part);
+    let mut blocks = Vec::new();
+    if !static_text.is_empty() {
+        blocks.push(SystemBlock::text_cached(static_text.join("\n\n")));
     }
-    // Cache breakpoint on the LAST system block — the entire system prompt is
-    // constant across iterations within a turn (recall/retry pushed before the
-    // loop starts). One block with cache_control maximizes the hit rate.
-    let joined = filtered.join("\n\n");
-    Some(SystemPrompt::Blocks(vec![SystemBlock::text_cached(joined)]))
+    if !dynamic_text.is_empty() {
+        blocks.push(SystemBlock::text(dynamic_text.join("\n\n")));
+    }
+    (!blocks.is_empty()).then_some(SystemPrompt::Blocks(blocks))
 }
 
 /// chela#560 (AC3): mark the last content block of the last message with
@@ -4106,13 +4122,61 @@ mod tests {
         let chela_providers::SystemPrompt::Blocks(blocks) = result else {
             panic!("expected Blocks variant");
         };
-        assert_eq!(blocks.len(), 1, "one joined block maximizes hit rate");
-        assert!(blocks[0].text.contains("intro"));
-        assert!(blocks[0].text.contains("env"));
+        assert_eq!(blocks.len(), 2, "static block then dynamic block");
+        assert_eq!(blocks[0].text, "intro");
         assert_eq!(
             blocks[0].cache_control.as_ref().map(|c| c.kind.as_str()),
             Some("ephemeral")
         );
+        assert_eq!(blocks[1].text, "env");
+        assert!(blocks[1].cache_control.is_none());
+    }
+
+    /// chela#766: the cached block must not change when only the per-session
+    /// part changes (another cwd or date), or no new session can read it.
+    #[test]
+    fn cached_block_is_the_same_across_sessions() {
+        let build = |env: &str| {
+            let result = build_cached_system_prompt(&[
+                "intro".to_string(),
+                "rules".to_string(),
+                chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+                env.to_string(),
+            ]);
+            let Some(chela_providers::SystemPrompt::Blocks(blocks)) = result else {
+                panic!("expected Blocks variant");
+            };
+            blocks
+        };
+        let a = build("Working directory: /tmp/a");
+        let b = build("Working directory: /tmp/b");
+        assert_eq!(a[0], b[0], "cached block must be identical across sessions");
+        assert_eq!(a[0].text, "intro\n\nrules");
+        assert!(!a[0].text.contains("Working directory"));
+        assert!(a[1].text.contains("/tmp/a") && b[1].text.contains("/tmp/b"));
+    }
+
+    #[test]
+    fn cached_system_prompt_edge_shapes() {
+        // No marker: one cached block, as before.
+        let Some(chela_providers::SystemPrompt::Blocks(blocks)) =
+            build_cached_system_prompt(&["a".to_string(), "b".to_string()])
+        else {
+            panic!("expected Blocks variant");
+        };
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "a\n\nb");
+        assert!(blocks[0].cache_control.is_some());
+        // Only dynamic sections: one uncached block.
+        let Some(chela_providers::SystemPrompt::Blocks(blocks)) = build_cached_system_prompt(&[
+            chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
+            "env".to_string(),
+        ]) else {
+            panic!("expected Blocks variant");
+        };
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "env");
+        assert!(blocks[0].cache_control.is_none());
     }
 
     #[test]
@@ -4341,13 +4405,17 @@ mod tests {
 
         let json = serde_json::to_value(&request).unwrap();
 
-        // System breakpoint: cache_control on the (single) system block.
+        // System breakpoint: cache_control on the static system block; the
+        // per-session block after it carries none (chela#766).
         let sys_blocks = json["system"].as_array().unwrap();
+        assert_eq!(sys_blocks.len(), 2);
         assert_eq!(
-            sys_blocks.last().unwrap()["cache_control"]["type"],
-            "ephemeral",
-            "system block must carry cache_control on the wire"
+            sys_blocks[0]["cache_control"]["type"], "ephemeral",
+            "static system block must carry cache_control on the wire"
         );
+        assert!(sys_blocks[1]
+            .get("cache_control")
+            .is_none_or(|c| c.is_null()));
 
         // Message breakpoint: cache_control on the last content block of the
         // last message (a ToolResult — the common shape after iteration 1).
