@@ -121,7 +121,10 @@
 # stops the decisions after it, as the sequential path does. Measured 8979 at this head.
 # 8990 -> 9018 (chela#758, a loc_bump): on_provider_usage, reported once per provider response and
 # for each side call. Measured 8986 at the base, 9018 at this head, +32. Exact, no headroom.
-chela-kernel = 9018
+# 9018 -> 9030 (chela#766 PR 789, a loc_bump): the warning about editing without a plan fires once
+# per task, not on every edit. Measured 9018 at the base (origin/main 9f82773), 9030 at this
+# head, +12. Exact, no headroom. The total is unchanged. No code moved between crates.
+chela-kernel = 9030
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom

@@ -3126,6 +3126,7 @@ where
         self.memory_warned_servers.clear();
         // chela#504: reset nudge latch so each task in an interactive session gets its own nudge.
         NUDGE_SENT_THIS_TURN.with(|c| c.set(false));
+        WRITE_WARNED_THIS_TASK.with(|c| c.set(false));
         Ok(())
     }
 
@@ -4577,8 +4578,10 @@ const NUDGE_TURN_THRESHOLD: u32 = 3;
 
 /// chela#347 Tier 2 (AC4/AC5): annotate a tool result when no task state
 /// exists. Two flavours:
-/// - edit-before-plan warning (AC5): write tools get a warning on EVERY call
-///   while unplanned — the edit is the risky act, not the turn count.
+/// - edit-before-plan warning (AC5): the first write tool call of a task
+///   while unplanned gets a warning. Once per task (chela#766): repeating it
+///   on every edit cost tokens in every later request and told the model
+///   nothing new.
 /// - turn-based nudge (AC4): any tool at/after the threshold gets a nudge,
 ///   so the model is told the harness expects a goal for work this long.
 ///
@@ -4588,10 +4591,16 @@ fn annotate_unplanned_tool_result(message: &mut ConversationMessage, tool_name: 
     let is_write_tool = matches!(tool_name, "edit_file" | "write_file");
     // AC4: silent for the first NUDGE_TURN_THRESHOLD turns, nudge from the
     // next one on — and only ONCE per task (latch resets in reset()).
-    // Write tools warn immediately (AC5) on every call, regardless of latch.
-    let nudge_already_sent = NUDGE_SENT_THIS_TURN.with(|cell| cell.get());
-    if !is_write_tool && (turn_number_of(message) <= NUDGE_TURN_THRESHOLD || nudge_already_sent) {
-        return;
+    // Write tools warn immediately (AC5), also once per task (own latch).
+    if is_write_tool {
+        if WRITE_WARNED_THIS_TASK.with(|cell| cell.replace(true)) {
+            return;
+        }
+    } else {
+        let nudge_already_sent = NUDGE_SENT_THIS_TURN.with(|cell| cell.get());
+        if turn_number_of(message) <= NUDGE_TURN_THRESHOLD || nudge_already_sent {
+            return;
+        }
     }
     let note = if is_write_tool {
         "[chela] Warning: implementing without a plan. Call set_task_goal with goal and \
@@ -4617,6 +4626,9 @@ thread_local! {
     /// warning (write tools) is NOT gated by this — AC5's contract is every
     /// call — only the turn-count nudge is once-per-session.
     static NUDGE_SENT_THIS_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set once the edit-before-plan warning has been annotated this task
+    /// (chela#766). Reset with the nudge latch in reset().
+    static WRITE_WARNED_THIS_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a tool-result message carries an error result.
@@ -10363,6 +10375,42 @@ INSTRUCTIONS:
             })
         });
             assert!(has_warning, "edit_file tool result must carry the warning");
+        }
+
+        /// chela#766: the warning is once per task. A second edit while still
+        /// unplanned carries no copy of it.
+        #[test]
+        fn edit_without_plan_warns_only_once_per_task() {
+            let exec =
+                StaticToolExecutor::new().register("edit_file", |_| Ok("edited".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "edit_file".to_string(),
+                },
+                exec,
+            );
+            runtime.run_turn("fix the bug").expect("turn 1 ok");
+            runtime.run_turn("fix the next bug").expect("turn 2 ok");
+            let results: Vec<&String> = runtime
+                .session()
+                .messages
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { output, .. } => Some(output),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                results.len() >= 2,
+                "two edit results expected, got {results:?}"
+            );
+            let warned = results
+                .iter()
+                .filter(|o| o.contains("implementing without a plan"))
+                .count();
+            assert_eq!(warned, 1, "warning must appear once, got {results:?}");
+            assert!(results[0].contains("implementing without a plan"));
         }
 
         /// Review R1: the turn-count nudge is ONCE PER TURN even when the
