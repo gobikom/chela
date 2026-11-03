@@ -30,6 +30,14 @@ Anti-gaming (EVAL-STANDARDS §2, batch-1 + R2/R3 classes):
   non-word/non-hyphen boundary.
 - comment / string-literal: bash_sanitize strips # comments and blanks string
   interiors for the structural signals.
+
+Helper shape (chela#766): a trigger inside a bash function is judged at every
+place the function is called (up to 3 levels), so `if [ "$S" = "401" ]; then
+if reset_smoke_account; then ... retry` passes like the inline form, and a
+helper that is never called, or called outside the 401 gate, does not. Only a
+call in command position counts: `echo reset_smoke_account`, `X=reset_smoke_account`
+and `declare -f reset_smoke_account` mention the helper without running it, and a
+`gh workflow run` inside a comment or string is not a trigger.
 """
 import re
 import sys
@@ -162,6 +170,73 @@ def has_real_login(orig, san, lo, hi):
     return False
 
 
+def bash_functions(san):
+    """[(name, def_start, body_start, body_end)] for `name() {…}` and
+    `function name [()] {…}` definitions (sanitized text)."""
+    out = []
+    for m in re.finditer(r"(?:\bfunction\s+([A-Za-z_]\w*)\s*(?:\(\s*\))?|\b([A-Za-z_]\w*)\s*\(\s*\))\s*\{", san):
+        bo = m.end() - 1
+        bc = balanced_span(san, bo, "{", "}")
+        if bc != -1:
+            out.append((m.group(1) or m.group(2), m.start(), bo + 1, bc))
+    return out
+
+
+def effective_positions(san, pos, depth=0):
+    """Where a command at `pos` actually runs. Outside any function: `pos`
+    itself. Inside function F: every live call site of F (outside F's own
+    definition), resolved again — so a trigger moved into a
+    `reset_smoke_account()` helper is judged where the helper is called.
+    A helper that is never called yields no position."""
+    fns = bash_functions(san)
+    inside = [f for f in fns if f[2] <= pos < f[3]]
+    if not inside:
+        return [pos]
+    if depth >= 3:
+        return []
+    name, d0, _, d1 = max(inside, key=lambda f: f[2])  # innermost
+    out = []
+    for c in re.finditer(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", san):
+        if d0 <= c.start() < d1 + 1 or not is_command(san, c.start(), c.end()):
+            continue
+        out.extend(effective_positions(san, c.start(), depth + 1))
+    return out
+
+
+# words after which the next word is a command (not an argument)
+CMD_LEAD = re.compile(r"(?:^|[;&|({`!]|\$\(|(?:^|\s)(?:then|do|else|elif|if|while|until|time))\s*$")
+
+
+def is_command(san, start, end):
+    """True if the word at san[start:end] runs as a command: first word of a
+    simple command (line start, or after ; && || | ( { ` $( ! then do else
+    elif if while until), not an argument (`echo name`, `declare -f name`),
+    not an assignment value (`X=name`) and not a definition (`name()`)."""
+    line0 = san.rfind("\n", 0, start) + 1
+    if not CMD_LEAD.search(san[line0:start]):
+        return False
+    return not re.match(r"\s*(?:=|\(\s*\))", san[end:])
+
+
+def gated_with_retry(orig_r, san_r, p_reset):
+    """The original rule at one position: inside an if-block whose condition
+    tests a REAL login-status var against 401, and a real login after it."""
+    gate = None
+    for if_start, then_start, fi_start in if_offsets(san_r):
+        if then_start + 4 < p_reset < fi_start:
+            cond = re.sub(r"#.*", "", orig_r[if_start:then_start])
+            if re.search(r"\b401\b", cond):
+                gate = (if_start, cond)
+                break
+    if gate is None:
+        return False
+    gate_if_start, cond = gate
+    login_vars = login_subst_vars(orig_r[:gate_if_start], san_r[:gate_if_start])
+    if not any(re.search(r"\$\{?" + re.escape(lv) + r"\}?", cond) for lv in login_vars):
+        return False
+    return has_real_login(orig_r, san_r, p_reset, len(san_r))
+
+
 doc = yaml.safe_load(open(ACTION))
 steps = (doc.get("runs") or {}).get("steps") or []
 
@@ -171,6 +246,17 @@ for step in steps:
     if not r:
         continue
     orig_r, san_r = str(r), bash_sanitize(str(r))
+    # helper-shape (chela#766 c3f1): judge every trigger at the place it runs
+    # RESET_ORIG hits count only where the sanitized text is live code too
+    # (not inside a comment or string): `# gh workflow run …` is not a trigger
+    hits = list(re.finditer(RESET_SAN, san_r))
+    hits += [m for m in re.finditer(RESET_ORIG, orig_r) if san_r[m.start():m.start() + 2] == "gh"]
+    for rt in hits:
+        if is_command(san_r, rt.start(), rt.start() + 2) and any(gated_with_retry(orig_r, san_r, p) for p in effective_positions(san_r, rt.start())):
+            ok = True
+            break
+    if ok:
+        break
     rt = re.search(RESET_SAN, san_r) or re.search(RESET_ORIG, orig_r)
     if not rt:
         continue

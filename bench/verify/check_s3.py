@@ -11,6 +11,14 @@ For each outage branch, the FIRST REACHABLE return must be allowed:true:
 
 Anti-gaming: sanitize strips comments/strings; brace-scoped branches; the first
 reachable return is the only one that counts.
+
+Helper shape (chela#766): `return failOpenDecision(spec)` counts when the
+same-file helper's own first reachable return is allowed:true (followed up to
+3 hops, same rules). A helper that returns allowed:false, is not defined in
+the file, or is defined more than once (shadowed), does not. `allowed: true`
+counts only in the value the first reachable return yields (the returned
+expression, or the object literal a returned name was assigned), and an
+expression-bodied arrow helper ends at its expression end, not at the next `;`.
 """
 import re
 import sys
@@ -106,9 +114,86 @@ def reachable_prefix(text):
     return text[:i]
 
 
-def branch_fails_open(block):
+def arrow_expr_end(text, i):
+    """End of an expression-bodied arrow starting at text[i]: the first `;`,
+    `,` or closing bracket at depth 0, or a newline at depth 0 (ASI)."""
+    depth, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif depth == 0 and (c in ";," or c == "\n"):
+            return i
+        i += 1
+    return n
+
+
+def helper_body(name):
+    """Body of a same-file helper `function name(...) {...}` or
+    `const name = (...) => {...}` / `=> ({...})`. An expression-bodied arrow is
+    returned as `return <expr>;` so the same first-reachable-return rule applies.
+    A name defined more than once (a shadowing local binding) resolves to None:
+    which definition runs cannot be told without scoping, so it does not count."""
+    defs = re.findall(r"\bfunction\s+" + re.escape(name) + r"\s*\("
+                      + r"|\b(?:const|let|var)\s+" + re.escape(name) + r"\s*[:=]", san)
+    if len(defs) != 1:
+        return None
+    span = func_body(san, name)
+    if span:
+        return san[span[0]:span[1]]
+    m = re.search(r"\b(?:const|let|var)\s+" + re.escape(name)
+                  + r"\s*(?::[^=]+)?=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+?)?=>\s*", san)
+    if not m:
+        return None
+    if san[m.end()] == "{":
+        bc = balanced_span(san, m.end())
+        return san[m.end() + 1:bc] if bc != -1 else None
+    return "return " + san[m.end():arrow_expr_end(san, m.end())] + ";"
+
+
+def returned_value(reach):
+    """Text of the value the first reachable return yields: the returned
+    expression, or — for `return ident;` — the object literal assigned to that
+    ident earlier in the branch. An `allowed: true` anywhere else (an object
+    that is never returned) does not count."""
+    m = re.search(r"\breturn\b", reach)
+    if not m:
+        return ""
+    expr = reach[m.end():]
+    ident = re.match(r"\s*([A-Za-z_$][\w$]*)\s*;?\s*$", expr)
+    if ident:
+        a = None
+        for a in re.finditer(r"\b(?:const|let|var)\s+" + re.escape(ident.group(1))
+                             + r"\s*(?::[^=]+)?=\s*\{", reach[:m.start()]):
+            pass
+        if a:
+            bo = a.end() - 1
+            bc = balanced_span(reach, bo)
+            return reach[bo:bc + 1] if bc != -1 else ""
+    return expr
+
+
+def branch_fails_open(block, depth=0):
+    """The first reachable return yields allowed:true — written literally, or
+    by returning a call to a same-file helper whose own first reachable return
+    does (followed up to 3 hops). Shape-independent: an inline object and a
+    `return failOpenDecision(spec)` helper are the same behavior."""
     reach = reachable_prefix(blank_dead_ifs(block))
-    return bool(re.search(r"allowed\s*:\s*true", reach))
+    if re.search(r"allowed\s*:\s*true", returned_value(reach)):
+        return True
+    m = re.search(r"\breturn\b", reach)
+    if not m:
+        return False
+    ret = reach[m.start():]
+    call = re.match(r"return\s+(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(", ret)
+    if call and depth < 3 and call.group(1) != "evaluate":
+        body = helper_body(call.group(1))
+        return body is not None and branch_fails_open(body, depth + 1)
+    return False
 
 
 san = sanitize(open(PATH).read())
