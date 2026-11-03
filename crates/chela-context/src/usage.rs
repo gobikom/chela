@@ -35,8 +35,8 @@ impl ModelPricing {
         }
     }
 
-    /// Anthropic Sonnet 5 / 5.5 list pricing: $2 / $10 per MTok, 5-minute cache
-    /// write 1.25x, cache read $0.20.
+    /// Anthropic Sonnet 5 list pricing: $2 / $10 per MTok, 5-minute cache
+    /// write 1.25x, cache read 0.1x ($0.20). Sonnet 5.5: [`Self::sonnet_5_5`].
     #[must_use]
     pub const fn sonnet_5() -> Self {
         Self {
@@ -44,6 +44,16 @@ impl ModelPricing {
             output_cost_per_million: 10.0,
             cache_creation_cost_per_million: 2.5,
             cache_read_cost_per_million: 0.20,
+        }
+    }
+
+    /// Anthropic Sonnet 5.5 list pricing: same as Sonnet 5 except cache reads,
+    /// which are 0.05x input ($0.10), per footnote 2 of the pricing page (chela#794).
+    #[must_use]
+    pub const fn sonnet_5_5() -> Self {
+        Self {
+            cache_read_cost_per_million: 0.10,
+            ..Self::sonnet_5()
         }
     }
 }
@@ -130,6 +140,10 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
             cache_creation_cost_per_million: 18.75,
             cache_read_cost_per_million: 1.5,
         });
+    }
+    // Ahead of "sonnet-5": "sonnet-5-5".contains("sonnet-5") would match the 0.1x tier.
+    if normalized.contains("sonnet-5-5") {
+        return Some(ModelPricing::sonnet_5_5());
     }
     if normalized.contains("sonnet-5") {
         return Some(ModelPricing::sonnet_5());
@@ -607,7 +621,7 @@ mod tests {
     fn claude_prices_follow_the_model_generation() {
         // (model, input, output, cache write, cache read) per MTok, Anthropic list prices.
         let table = [
-            ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 0.20),
+            ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 0.10),
             ("claude-sonnet-5", 2.0, 10.0, 2.5, 0.20),
             ("claude-sonnet-4-5-20250929", 3.0, 15.0, 3.75, 0.30),
             ("claude-sonnet-4-20250514", 3.0, 15.0, 3.75, 0.30),
@@ -636,6 +650,14 @@ mod tests {
         }
         assert_eq!(
             pricing_for_model("claude-sonnet-5-5"),
+            Some(ModelPricing::sonnet_5_5())
+        );
+        assert_eq!(
+            pricing_for_model("agent/claude-sonnet-5-5[1m]"),
+            Some(ModelPricing::sonnet_5_5())
+        );
+        assert_eq!(
+            pricing_for_model("claude-sonnet-5"),
             Some(ModelPricing::sonnet_5())
         );
         assert_eq!(

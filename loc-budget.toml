@@ -361,7 +361,10 @@ chela-providers = 7400
 # ModelPricing sonnet_5 plus Haiku 5, Opus 5.5 and Opus 4.5 through 5 tiers in pricing_for_model.
 # Measured 4313 at the base (origin/main 9f82773), 4358 at this head, +45. Exact, no headroom.
 # The total is unchanged. No code moved between crates.
-chela-context = 4358
+# 4358 -> 4371 (chela#794, a loc_bump): ModelPricing::sonnet_5_5() and its "sonnet-5-5" branch,
+# so Sonnet 5.5 cache reads price at 0.05x input. Measured 4358 at the base (origin/main d52a164),
+# 4371 at this head, +13. Exact, no headroom. No code moved between crates.
+chela-context = 4371
 chela-hooks = 300
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
@@ -819,9 +822,10 @@ chela = 7547
 # That overshoot is stated in both PR bodies. No cap lowered.
 # 50050 -> 50070 (chela#750 PR-B, review fixes F1 and F2): measured 50055 at this head.
 # 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
+# 50469 -> 50478 (chela#794): the chela-context raise above. Measured 50465 at the base (d52a164), 50478 at head.
 [total]
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
-max = 50469
+max = 50478
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
