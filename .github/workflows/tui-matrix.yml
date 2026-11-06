@@ -1,0 +1,56 @@
+name: tui-matrix
+# chela#651 R1 (AC-651-A, AC-649-F): the Rich TUI client must build and pass its own tests on
+# the three desktop platforms it ships to. `chela-tui` only: the rest of the workspace is
+# Linux-hosted and stays on the self-hosted `check` job in ci.yml.
+#
+# A separate workflow file, not a job in ci.yml, on purpose: ci.yml sets a workflow-level
+# `env: PATH` that is a self-hosted-runner path (/home/goko/.cargo/bin:...). It applies to
+# every job, so on a GitHub-hosted runner it hides bash, rustc and cargo (measured: all three
+# platforms failed at the first command, PR #811 run 42285841937). A job cannot extend the
+# runner's own PATH once the workflow overrides it, so the hosted jobs live where no such
+# override exists.
+#
+# GitHub-hosted runners: macOS and Windows do not exist on the self-hosted pool, and that
+# pool's job-started hook and persistent cargo target dir (chela#667, chela#708) do not apply.
+# The job runs repository code on a shared hosted runner, so it carries no secrets and no
+# permissions beyond `contents: read`.
+#
+# SECURITY: never interpolate `${{ ... }}` inside a `run:` block (see ci.yml). `${{ matrix.os }}`
+# appears only in `name:` and `runs-on:`. `shell: bash` is explicit because Windows defaults
+# to PowerShell.
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  tui-matrix:
+    name: tui-matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # A cold build of ratatui and its dependencies is a few minutes per platform; Windows is
+    # the slowest. 30m leaves a wide margin and still bounds a hang.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # No later step needs git auth; keep the token out of .git/config while PR code builds.
+          persist-credentials: false
+      # The hosted images ship rustup with a stable toolchain; print it so a red run names
+      # the compiler it used. No third-party setup action: nothing new to pin or trust.
+      - name: toolchain
+        shell: bash
+        run: rustc --version && cargo --version
+      - name: build chela-tui
+        shell: bash
+        run: cargo build -p chela-tui --locked
+      # Known gap: tests/plain_exec.rs (AC-651-E, --plain handoff) is #![cfg(unix)], so on the
+      # Windows leg only unit tests run and the leg still goes green.
+      - name: test chela-tui
+        shell: bash
+        run: cargo test -p chela-tui --locked
