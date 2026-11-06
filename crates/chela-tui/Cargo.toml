@@ -1,0 +1,21 @@
+[package]
+name = "chela-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chela Rich TUI client over stream-json (epic chela#651)"
+publish = false
+
+[[bin]]
+name = "chela-tui"
+path = "src/main.rs"
+
+[dependencies]
+# `scrolling-regions` (spike F1, chela#649): the default insert_before path writes the
+# blank cell that follows every 2-column grapheme, shifting the rest of the row right
+# by one (Thai "น้ำ" in tmux 3.5a). The scrolling-regions path draws via diff_iter.
+ratatui = { version = "0.30", features = ["scrolling-regions"] }
+serde_json = { workspace = true }
+unicode-width = { workspace = true }
+# A Thai consonant + vowel + tone mark is ONE cursor step.
+unicode-segmentation = "1"

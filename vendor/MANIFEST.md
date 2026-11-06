@@ -158,6 +158,12 @@ traceability.
 | crates/chela-context/src/lib.rs | crate root / re-exports |
 | crates/chela-transport/src/lib.rs | stream-json emitter per design §7 — M2 |
 | crates/chela-transport/src/text.rs | human-readable terminal renderer — text output format with braille spinner, ANSI colors, tool call display (#226) |
+| crates/chela-tui/src/main.rs | binary entry: arg parsing, inline viewport event loop, strip/input/status draw (epic chela#651 T1; trimmed from the chela#649 spike). No vendored source |
+| crates/chela-tui/src/plain.rs | `--plain` / no-TTY exec of `chela --interactive` with the same arguments (AC-651-E). No vendored source |
+| crates/chela-tui/src/events.rs | stream-json event to transcript lines and live-strip state (from the chela#649 spike). No vendored source |
+| crates/chela-tui/src/input.rs | grapheme-aware multi-line input editor (from the chela#649 spike). No vendored source |
+| crates/chela-tui/src/thai.rs | render-time U+0E33 decomposition (spike F2). No vendored source |
+| crates/chela-tui/src/wrap.rs | Thai-aware width wrapping (from the chela#649 spike). No vendored source |
 | crates/chela-tools/src/agent_defs.rs | agent definition discovery and frontmatter parsing for the agent tool (chela#750). No claw-code counterpart |
 | crates/chela-tools/src/subagent.rs | blocking subagent runner for the agent tool: child chela process, watchdog, lifecycle notes (chela#750). No claw-code counterpart |
 | crates/chela-policy/src/lib.rs | v1 policy engine — placeholder |

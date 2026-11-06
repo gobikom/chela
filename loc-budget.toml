@@ -28,7 +28,7 @@
 # (soul-orchestra merger-policy by_class.loc_bump). Never move code between crates to fit a cap.
 # A row comment saying per-crate caps may be rebalanced without asking no longer binds either:
 # lowering one cap to raise another is not a loc_bump, so Merger decides it under its other classes.
-# Row comments on the #651 T1 total raise state a structural limit, not an authorization: a PR
+# Row comments on the #651 T1 total raise stated a structural limit, not an authorization: a PR
 # that adds one crate is a loc_bump measured from zero (soul-orchestra#1319).
 [budgets]
 # 6000 -> 6150 (chela#288): Memory as Loop Phase — MemoryConfig (+50),
@@ -440,6 +440,11 @@ chela-transport = 4921
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
 chela-rpc = 1540
+# 0 -> 4500 (epic chela#651 Phase 2 T1, a NEW crate, loc_bump measured from zero): chela-tui, the Rich
+# TUI client. 4500 is the whole-crate cap for T1-T6, fixed in the approved plan (N1/D2 option A, นุด
+# 2026-10-09, chela#649). T1 itself measures far below it; the rest is drawn by T2-T6 under this same
+# cap, none of which may raise it without its own justification. The total table rose by exactly this C.
+chela-tui = 4500
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
 # the emitter tee in chela-transport, both far under budget — this is only the CLI glue that
@@ -782,35 +787,35 @@ chela = 7547
 # chela-tools +150, a NEW chela-tui row capped at 4500, and +20 rounding slack.
 # PR #659 lands the first three plus the slack: 42400 is 41480 + 900 + 20. The +20 is
 # unassigned; whichever crate draws on it must say so in its own row comment.
-# Phase 2 T1 adds the chela-tui row with cap C (at most 4500) and raises this total by
-# exactly C (to 46900 when C is 4500 and nothing else landed between) in the SAME PR that
-# creates crates/chela-tui/src — scripts/loc-gate.sh fails a budget row whose crates/<name>
+# Phase 2 T1 (PR feat/651-t1) added the chela-tui row with cap C of 4500 and raised this total by
+# exactly C (50478 -> 54978; nothing else landed between) in the SAME PR that
+# created crates/chela-tui/src — scripts/loc-gate.sh fails a budget row whose crates/<name>
 # directory is missing (and a crate directory without src/), and an earlier raise would hand
 # 4500 lines of unclaimed headroom to unrelated work. That PR must also rewrite this
 # paragraph, the three Phase 1 row comments above, the chela.yaml approved_bumps notes and
-# the PROJECT.md budget lines in past tense (epic chela#651, T1).
+# the PROJECT.md budget lines in past tense (epic chela#651, T1: done in that PR).
 # 42400 -> 43540 (epic chela#651 Phase 1): N1 43380 plus N3 +160. The total
 # is the tighter ceiling — the per-crate raises sum higher. Approved: นุด
 # 2026-10-10, N1 and N3 — issue 651 comments 6090885258 and the N3+N4
-# decision comment. T1 raises the total by exactly C beyond this per its
+# decision comment. T1 then raised the total by exactly C beyond this, per its
 # invariant.
 # 43540 -> 46500 (epic chela#651 Phase 1, N5): P1a measured 43946-43959,
 # over the N1+N3 total; N5 sets the Phase 1 ceiling from P1a actuals plus
 # per-sub-PR projections. The total is the binding number — exceeding any
 # per-crate cap or this total stops and asks นุด again. Approved: นุด
 # 2026-10-10, N5 option B — issue 651 comment 6096906676, relayed by PSak.
-# T1 raises the total by exactly C beyond 46500 per its invariant.
+# T1 then raised the total by exactly C beyond 46500, per its invariant.
 # 48100 -> 48450 (epic chela#651 P1d, N7): plan mode measured over the 48100 Phase 1
 # total (slice B alone 48175 at 47751 on main; doc comments count as LOC); N7 covers all
 # of P1d; the total row is applied in slice B (sequencing, PSak 2026-10-13), the chela row
 # with the first slice that needs it (merger first-use rule). Approved: นุด
 # 2026-10-13, N7 option A — issue 651 comment 6147788050, verified by PSak in the merger
-# session. No cap lowered; T1 still adds exactly C.
+# session. No cap lowered; T1 then added exactly C.
 # 48450 -> 48800 (epic chela#651 P1d-2, N8 then N9; first use, 1.39.20): step reports,
 # step decisions and plan notes. N8 set 48750 (issue 651 comment 6150259178); P1d-2 then
 # measured 48791 and, after an honest compaction, 48773, so N9 option A raised it to 48800
 # (issue 651 comment 6159141499). Both typed by นุด in the merger session and verified by
-# PSak. No cap lowered; T1 still adds exactly C.
+# PSak. No cap lowered; T1 then added exactly C.
 # 48800 -> 49680 (chela#750 PR-A, a loc_bump; first use): the blocking agent tool. Measured 48790
 # at the base, 49670 at this head, +880, which is over the +770 in the approved plan estimate.
 # The overshoot is stated in the PR body. No cap lowered.
@@ -823,9 +828,10 @@ chela = 7547
 # 50050 -> 50070 (chela#750 PR-B, review fixes F1 and F2): measured 50055 at this head.
 # 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
 # 50469 -> 50478 (chela#794): the chela-context raise above. Measured 50465 at the base (d52a164), 50478 at head.
+# 50478 -> 54978 (epic chela#651 Phase 2 T1): exactly the chela-tui cap C of 4500, see that row.
 [total]
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
-max = 50478
+max = 54978
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
@@ -1164,6 +1170,8 @@ chela-tools = 10154
 # 4690 -> 5013 (chela#651 P1d-2): the enumerated test extended to step reports and step decisions against an oracle (13,700 orderings), cases 1 and 6, invalid step transitions, supersede and plan-cancel note rules.
 # 5013 -> 5024 (chela#651 P1d-2 review r3): B24, approve then T9 before the wake returns approved and queues the plan note.
 chela-transport = 5080
+# 0 -> 96 (epic chela#651 T1): chela-tui plain-args and input tests.
+chela-tui = 96
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id

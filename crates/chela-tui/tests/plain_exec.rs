@@ -1,0 +1,53 @@
+//! AC-651-E: `--plain` and no-TTY hand over to `chela --interactive` with the same
+//! arguments, and the TUI writes nothing before that.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Output};
+
+/// Run chela-tui against a fake `chela` that echoes its argv (and exits with `code`).
+fn run_with_fake_chela(tag: &str, args: &[&str], code: i32) -> Output {
+    let dir = std::env::temp_dir().join(format!("chela-tui-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("chela");
+    std::fs::write(&fake, format!("#!/bin/sh\necho \"ARGV:$*\"\nexit {code}\n")).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chela-tui"))
+        .args(args)
+        .env("CHELA_BIN", &fake)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+#[test]
+fn plain_execs_fake_chela_with_same_args_and_no_tui_bytes() {
+    let out = run_with_fake_chela("plain", &["--plain", "--model", "m"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive --model m\n"
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn separator_is_consumed_and_chelas_exit_code_propagates() {
+    let out = run_with_fake_chela("sep", &["--plain", "--", "--model", "m"], 3);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive --model m\n"
+    );
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn missing_binary_names_it_and_exits_127() {
+    let out = Command::new(env!("CARGO_BIN_EXE_chela-tui"))
+        .arg("--plain")
+        .env("CHELA_BIN", "/nonexistent/chela-651")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/chela-651"));
+}
