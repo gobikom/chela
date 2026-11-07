@@ -8,6 +8,7 @@ license.workspace = true
 base64 = "0.22"
 chela-context = { workspace = true }
 chela-kernel = { workspace = true }
+chela-rpc = { workspace = true }
 futures-util = "0.3"
 libc = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }

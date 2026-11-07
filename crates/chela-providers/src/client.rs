@@ -413,6 +413,13 @@ impl AnthropicClient {
         self
     }
 
+    /// chela#825: exposes the configured redactor — read back by the runtime
+    /// `has_redactor` override and by the carry tests for `build_bare_client`.
+    #[must_use]
+    pub fn redactor(&self) -> Option<&chela_context::redactor::SecretRedactor> {
+        self.redactor.as_ref()
+    }
+
     #[must_use]
     pub fn with_provider_label(mut self, label: impl Into<String>) -> Self {
         self.provider_label = Some(label.into());

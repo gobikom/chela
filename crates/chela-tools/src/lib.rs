@@ -3102,19 +3102,38 @@ fn block_on_interruptible<T>(
 
 impl ApiClient for AnthropicRuntimeClient {
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        // chela#825: /model switches refresh credentials (chela#511), so the
+        // rebuild below must carry the redactor forward or the first switch
+        // silently unredacts the session.
+        let redactor = self.client.redactor().cloned();
         let auth = chela_providers::resolve_startup_auth(&self.model)
             .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?;
         let client = AnthropicClient::from_auth(auth)
             .with_provider_label(chela_providers::provider_name_for_model(&self.model));
-        self.client = if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+        let client = if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             client
         } else {
             client.with_base_url(read_base_url().map_err(|error| {
                 RuntimeError::new(format!("credential reload base url: {error}"))
             })?)
         };
+        self.client = match redactor {
+            Some(redactor) => client.with_redactor(redactor),
+            None => client,
+        };
         self.session = None;
         Ok(())
+    }
+
+    fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+        &self.extra_tools
+    }
+
+    /// chela#825: a candidate must report whether it actually carries the
+    /// secret redactor — the carry tests read it here (all three provider
+    /// arms are pinned by switch-time carry tests in `fallback_client.rs`).
+    fn has_redactor(&self) -> bool {
+        self.client.redactor().is_some()
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -3788,14 +3807,33 @@ impl ApiClient for OpenAIRuntimeClient {
             .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?
         {
             AuthSource::ApiKey(api_key) => {
-                self.client = chela_providers::openai::OpenAIClient::new(api_key)
+                // chela#825: /model switches refresh credentials (chela#511),
+                // so the rebuild must carry the redactor forward or the first
+                // switch silently unredacts the session.
+                let redactor = self.client.redactor().cloned();
+                let client = chela_providers::openai::OpenAIClient::new(api_key)
                     .with_base_url(kind.resolve_base_url());
+                self.client = match redactor {
+                    Some(redactor) => client.with_redactor(redactor),
+                    None => client,
+                };
                 Ok(())
             }
             _ => Err(RuntimeError::auth(format!(
                 "credential reload: {kind:?} requires API key auth"
             ))),
         }
+    }
+
+    fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+        &self.extra_tools
+    }
+
+    /// chela#825: a candidate must report whether it actually carries the
+    /// secret redactor — the carry tests read it here (all three provider
+    /// arms are pinned by switch-time carry tests in `fallback_client.rs`).
+    fn has_redactor(&self) -> bool {
+        self.client.redactor().is_some()
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -3908,12 +3946,31 @@ impl ApiClient for ChatGptCodexRuntimeClient {
                     "credential reload: no ChatGPT/Codex auth found — run `chela login codex`",
                 )
             })?;
-        self.client = chela_providers::responses_api::ResponsesApiClient::new(
+        // chela#825: /model switches refresh credentials (chela#511), so the
+        // rebuild must carry the redactor forward or the first switch silently
+        // unredacts the session.
+        let redactor = self.client.redactor().cloned();
+        let client = chela_providers::responses_api::ResponsesApiClient::new(
             chela_providers::Credential::new(codex_auth.access_token),
             codex_auth.account_id,
         )
         .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url());
+        self.client = match redactor {
+            Some(redactor) => client.with_redactor(redactor),
+            None => client,
+        };
         Ok(())
+    }
+
+    fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+        &self.extra_tools
+    }
+
+    /// chela#825: a candidate must report whether it actually carries the
+    /// secret redactor — the carry tests read it here (all three provider
+    /// arms are pinned by switch-time carry tests in `fallback_client.rs`).
+    fn has_redactor(&self) -> bool {
+        self.client.redactor().is_some()
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -5152,6 +5209,95 @@ mod tests {
         assert!(
             result.is_ok(),
             "valid base URL should succeed for HTTP model"
+        );
+    }
+
+    /// chela#748 round-2 re-plan (silent-failure-hunter's reopened
+    /// `Invariant: carry-same-extra-tools`): `ApiClient::extra_tools()`'s trait
+    /// default silently returns `&[]` for any implementor that omits an
+    /// override, so a future client wired through `build_bare_client` that
+    /// forgets to store/forward `extra_tools` would compile, pass CI, and
+    /// silently reproduce the chela#748 bug for that provider. This enforces
+    /// the invariant for the PRODUCTION allowlist only (the impls that store
+    /// or forward extra_tools) — not the dozens of test-only `ApiClient` mocks
+    /// elsewhere in the workspace, which would turn this into a permanent tax
+    /// on every new mock.
+    #[test]
+    fn production_api_clients_carry_their_configured_extra_tools() {
+        use chela_kernel::ApiClient as _;
+
+        fn sample_tool(name: &str) -> chela_rpc::McpToolDef {
+            chela_rpc::McpToolDef {
+                name: name.to_string(),
+                description: "test tool".to_string(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+
+        let anthropic = AnthropicRuntimeClient::with_auth(
+            AuthSource::None,
+            "agent/claude-sonnet-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("agent/ model construction cannot fail")
+        .with_extra_tools(vec![sample_tool("anthropic-tool")]);
+        assert_eq!(
+            anthropic.extra_tools().len(),
+            1,
+            "AnthropicRuntimeClient must carry its configured extra_tools"
+        );
+
+        let openai = super::OpenAIRuntimeClient::new_from_client(
+            chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new(
+                "test-key",
+            )),
+            "gpt-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail")
+        .with_extra_tools(vec![sample_tool("openai-tool")]);
+        assert_eq!(
+            openai.extra_tools().len(),
+            1,
+            "OpenAIRuntimeClient must carry its configured extra_tools"
+        );
+
+        let codex = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("test-token"),
+                "acct".to_string(),
+            ),
+            "codex-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail")
+        .with_extra_tools(vec![sample_tool("codex-tool")]);
+        assert_eq!(
+            codex.extra_tools().len(),
+            1,
+            "ChatGptCodexRuntimeClient must carry its configured extra_tools"
+        );
+
+        let anthropic_for_fallback = AnthropicRuntimeClient::with_auth(
+            AuthSource::None,
+            "agent/claude-sonnet-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("agent/ model construction cannot fail")
+        .with_extra_tools(vec![sample_tool("fallback-tool")]);
+        let fallback = chela_providers::FallbackApiClient::new(
+            "test-provider".to_string(),
+            Box::new(anthropic_for_fallback),
+            "test-model".to_string(),
+        );
+        assert_eq!(
+            fallback.extra_tools().len(),
+            1,
+            "FallbackApiClient must forward the active client's extra_tools"
         );
     }
 

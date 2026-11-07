@@ -426,6 +426,23 @@ impl ApiClient for FallbackApiClient {
         Some(&self.groups[self.active_group].models[self.active_model].model_name)
     }
 
+    // chela#748: delegate to the active candidate so a `/model` switch (which
+    // builds the new candidate via build_bare_client with these same tools —
+    // see fallback_client.rs) is reflected here too.
+    fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .extra_tools()
+    }
+
+    // chela#825: delegate to the active candidate — the wrapper's answer must
+    // track whichever model is live, not the primary's original build.
+    fn has_redactor(&self) -> bool {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .has_redactor()
+    }
+
     // chela#518: trait-object forwarding — the REPL reaches these through
     // `Box<dyn ApiClient>`, so the defaults in the kernel trait must be
     // overridden here.

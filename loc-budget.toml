@@ -160,7 +160,18 @@
 # note_suffix already rides along) at both consumers, and Failed/Interrupted
 # carry passing_notes under a "caveats from earlier commands" prefix instead of
 # dropping them. Measured 9516 at this head, +50.
-chela-kernel = 9516
+# 9516 -> 9528 (chela#748, a loc_bump): ApiClient::extra_tools() default method plus the
+# mandatory Box<dyn ApiClient> forwarding override, so a /model switch or --fallback hop
+# carries the skill tool and MCP tools instead of silently dropping them. Rebased onto the
+# chela#675 chain above (merged as e0842d2c): measured 9516 at that base, 9528 at this head,
+# +12. Exact, no headroom. No code moved between crates. The total is unchanged.
+# 9528 -> 9540 (chela#825): ApiClient::has_redactor() default method plus the mandatory
+# Box<dyn ApiClient> forwarding override, so the redactor-carry test can read the trait
+# uniformly across primary, bare-candidate and fallback-wrapped clients. Measured 9540
+# at this head, +12. Exact, no headroom. No code moved between crates. The total is unchanged.
+# 9540 -> 9542 (chela#825 round-1 review fixes): the has_redactor doc now states the
+# per-arm test coverage instead of claiming a single guard test. +2, exact.
+chela-kernel = 9542
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -302,7 +313,23 @@ chela-kernel = 9516
 # 12125 -> 12141 (chela#766 PR 790, a loc_bump): the static system prompt is cached apart from
 # the per-session sections. Measured 12125 at the base (origin/main 9f82773), 12141 at this
 # head, +16. Exact, no headroom. The total is unchanged. No code moved between crates.
-chela-tools = 12141
+# 12141 -> 12183 (chela#748, a loc_bump): build_bare_client gains an extra_tools parameter wired
+# into each provider arm's with_extra_tools builder, wrap_with_fallback captures the primary's
+# extra_tools before it moves into FallbackApiClient::new, plus 3 regression tests. Measured
+# 12141 at the base (origin/main ae81960), 12183 at this head, +42. Exact, no headroom. The
+# total is unchanged. No code moved between crates.
+# 12183 -> 12210 (chela#825): build_bare_client and wrap_with_fallback gain a secret-redactor
+# parameter wired into every arm's with_redactor, a new carry regression test, the test_redactor
+# helper and updated call sites. Measured 12210 at this head, +27. Exact, no headroom. The
+# total is unchanged. No code moved between crates.
+# 12210 -> 12239 (chela#825 round-1 review fixes): all three reload_credentials impls
+# preserve the redactor across the rebuild (switch_model refreshes credentials on every
+# /model switch — chela#511 — so a loss there would unredact the session on the first hop),
+# build_bare_client's doc stops contradicting the per-candidate tool wiring, the impl
+# comments state the real per-arm coverage, and the wrap test keeps GLM_API_KEY set until
+# after the switch so the reload path is actually exercised. Measured 12239 at this head,
+# +29. Exact, no headroom. No code moved between crates.
+chela-tools = 12239
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -677,7 +704,30 @@ chela-tui = 4500
 # waits (bounded, 10 s) for that decision instead of denying an acked answer, and denies a
 # decision once the session can no longer record events (review r1). Measured 7547 at the base
 # (origin/main ae81960), 7570 at this head, +23. Exact, no headroom. The total is unchanged.
-chela = 7570
+# 7570 -> 7577 (chela#748 v2, a loc_bump; first use): the /model switch build closure and
+# wrap_with_fallback capture the active client's extra_tools() and pass it into
+# build_bare_client, so a model switch or --fallback hop no longer drops the skill tool
+# (+5), plus a 2-line comment at the bridge arm in main.rs pointing to the tracked
+# pre-existing bridge-mode extra_tools() gap (chela#814, out of scope for this PR per the
+# cap-2 re-route). Measured 7570 at the base (origin/main aa97fdb), 7577 at this head, +7.
+# Exact, no headroom. The total is unchanged. No code moved between crates.
+# 7577 -> 7592 (chela#748 v2, pr-test-analyzer review finding, a loc_bump): the /model
+# build closure handle_model_command passed into apply_model_switch had no test of its
+# own (apply_model_switch's tests only ever drove a scripted closure) — pulled it out as
+# model_switch_build_closure so it is callable directly from a test. Measured 7577 at the
+# base (this PR's round-1 reviewed head), 7592 at this head (post cargo-fmt), +15. Exact,
+# no headroom.
+# 7592 -> 7612 (chela#825, a loc_bump): RuntimeBundle carries the secret_redactor so /model
+# switches and --fallback hops wire it through model_switch_build_closure and
+# wrap_with_fallback (candidates keep redacting outgoing requests), plus a destructure at the
+# one-shot site and the closure test's redactor arg. Measured 7592 at the base (this PR's
+# round-2 reviewed head 01af5fa0), 7612 at this head, +20. Exact, no headroom.
+# 7612 -> 7633 (chela#825 round-1 review fixes): model_switch_inputs extracts the read-and-pair
+# glue /model runs (active client's extra_tools into the build closure) so a test drives the
+# same path instead of hand-replicating it; model_switch_build_closure takes the tools by
+# value so the closure owns them; plus comment-accuracy fixes. Measured 7633 at this head,
+# +21. Exact, no headroom.
+chela = 7633
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -878,6 +928,8 @@ chela = 7570
 # 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
 # 50469 -> 50478 (chela#794): the chela-context raise above. Measured 50465 at the base (d52a164), 50478 at head.
 # 50478 -> 54978 (epic chela#651 Phase 2 T1): exactly the chela-tui cap C of 4500, see that row.
+# chela#825 adds +84 across chela-kernel (+12), chela-tools (+27), chela-providers (+25) and
+# chela (+20) — measured 52069, within the unchanged total. No cap lowered.
 [total]
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 max = 54978

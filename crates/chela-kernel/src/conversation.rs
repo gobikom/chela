@@ -173,6 +173,28 @@ pub trait ApiClient {
     fn available_models(&self) -> Vec<(String, String, bool)> {
         Vec::new()
     }
+
+    /// chela#748: tool definitions layered onto this client's requests beyond
+    /// the shared executor's own tool set (the `skill` tool, MCP server
+    /// tools). `/model` and `--fallback` read them off the active client so a
+    /// new candidate gets the same set — default empty; an implementor that
+    /// stores `extra_tools` on construction MUST override this or it
+    /// silently reproduces chela#748 for that provider.
+    fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+        &[]
+    }
+
+    /// chela#825: whether this client carries the secret redactor. The primary
+    /// is always built with one; `/model` and `--fallback` route candidates
+    /// through `build_bare_client`, which must wire the same one — a candidate
+    /// that skips it sends conversation content to that provider unredacted.
+    /// The carry tests read this accessor per provider arm (OpenAI and
+    /// Anthropic are covered; the Codex arm currently is not); an implementor
+    /// that accepts a redactor MUST override this — defaulting silently
+    /// reproduces chela#825 for that provider.
+    fn has_redactor(&self) -> bool {
+        false
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -241,6 +263,14 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn available_models(&self) -> Vec<(String, String, bool)> {
         (**self).available_models()
+    }
+
+    fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+        (**self).extra_tools()
+    }
+
+    fn has_redactor(&self) -> bool {
+        (**self).has_redactor()
     }
 }
 

@@ -90,6 +90,13 @@ impl ResponsesApiClient {
         self
     }
 
+    /// chela#825: exposes the configured redactor — read back by the runtime
+    /// `has_redactor` override and by the carry tests for `build_bare_client`.
+    #[must_use]
+    pub fn redactor(&self) -> Option<&SecretRedactor> {
+        self.redactor.as_ref()
+    }
+
     /// Stream a Responses API call, collecting all chunks into
     /// [`AssistantEvent`]s. Returns the events and whether the server
     /// signalled completion (`response.completed`).

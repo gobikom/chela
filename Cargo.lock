@@ -273,6 +273,7 @@ dependencies = [
  "base64 0.22.1",
  "chela-context",
  "chela-kernel",
+ "chela-rpc",
  "futures-util",
  "libc",
  "reqwest",

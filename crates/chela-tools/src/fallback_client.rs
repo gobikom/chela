@@ -77,14 +77,17 @@ fn resolve_fallback_auth(
 }
 
 /// Build a bare API client for `model`: auth resolution + client
-/// construction only — NO bridge, extra_tools, or skill_spec wiring
-/// (chela#325). Candidate clients (startup `--fallback` and runtime `/model`)
-/// only ever need bare streaming capability: the bridge and tool surface
-/// live on the primary client and the shared executor, not on each provider
-/// connection — which is also why `agent/` models are refused here. Kept
-/// deliberately separate from `build_runtime`'s primary construction path
-/// (which still needs the full wiring) rather than parameterising one
-/// function for both.
+/// construction, plus `extra_tools` (chela#748 — a `/model` switch or
+/// `--fallback` candidate must carry the same `skill`/MCP tools as the
+/// primary, or they silently vanish on switch) and the session's secret
+/// redactor (chela#825 — a candidate that skips it would send conversation
+/// content to the candidate provider unredacted). The MCP bridge and
+/// skill_spec still live on the primary client and the shared executor
+/// (chela#325) — the tool *definitions* are copied onto each candidate here,
+/// but bridge-backed tools are not — which is also why `agent/` models are
+/// refused here. Kept deliberately separate from `build_runtime`'s primary
+/// construction path (which still needs the full wiring) rather than
+/// parameterising one function for both.
 ///
 /// Errors are returned as a `String` rather than propagated as
 /// `ExitCode`/`ApiError`: a candidate that fails to build (auth missing,
@@ -95,6 +98,8 @@ pub fn build_bare_client(
     config: &ChelaConfig,
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
+    extra_tools: &[chela_rpc::McpToolDef],
+    redactor: &chela_context::redactor::SecretRedactor,
 ) -> Result<Box<dyn ApiClient>, String> {
     // chela#639 review: agent/ (and chela/) models are subprocess clients whose
     // policy lives in their bridge; a bare build has none, so refuse them here —
@@ -131,7 +136,11 @@ pub fn build_bare_client(
                 Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(ProviderKind::ChatGptCodex.resolve_base_url());
+            .with_base_url(ProviderKind::ChatGptCodex.resolve_base_url())
+            // chela#825: the primary always wires the secret redactor — a
+            // candidate that skipped it would send conversation content to the
+            // candidate provider unredacted.
+            .with_redactor(redactor.clone());
             finish(
                 model,
                 ChatGptCodexRuntimeClient::new_from_client(
@@ -139,7 +148,14 @@ pub fn build_bare_client(
                     model,
                     loop_config,
                     allowed.clone(),
-                ),
+                )
+                .map(|c| {
+                    if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools.to_vec())
+                    }
+                }),
             )
         }
         ProviderKind::OpenAI | ProviderKind::GLM => {
@@ -153,17 +169,37 @@ pub fn build_bare_client(
                 }
             };
             let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(kind.resolve_base_url());
+                .with_base_url(kind.resolve_base_url())
+                // chela#825: same redaction guarantee as the primary (see the
+                // Codex arm above).
+                .with_redactor(redactor.clone());
             finish(
                 model,
-                OpenAIRuntimeClient::new_from_client(client, model, loop_config, allowed.clone()),
+                OpenAIRuntimeClient::new_from_client(client, model, loop_config, allowed.clone())
+                    .map(|c| {
+                        if extra_tools.is_empty() {
+                            c
+                        } else {
+                            c.with_extra_tools(extra_tools.to_vec())
+                        }
+                    }),
             )
         }
         ProviderKind::Anthropic => {
             let auth = resolve_fallback_auth(model, use_subscription_auth, config)?;
             finish(
                 model,
-                AnthropicRuntimeClient::with_auth(auth, model, loop_config, allowed.clone()),
+                AnthropicRuntimeClient::with_auth(auth, model, loop_config, allowed.clone()).map(
+                    |c| {
+                        // chela#825: same redaction guarantee as the primary.
+                        let c = c.with_redactor(redactor.clone());
+                        if extra_tools.is_empty() {
+                            c
+                        } else {
+                            c.with_extra_tools(extra_tools.to_vec())
+                        }
+                    },
+                ),
             )
         }
     }
@@ -202,6 +238,7 @@ pub fn wrap_with_fallback(
     config: &ChelaConfig,
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
+    redactor: &chela_context::redactor::SecretRedactor,
 ) -> Box<dyn ApiClient> {
     let primary_model = normalize_model_name(primary_model);
     let specs: Vec<(String, Vec<String>)> = fallback_models
@@ -217,9 +254,20 @@ pub fn wrap_with_fallback(
     let groups = plan_provider_groups(&primary_model, &specs);
     let primary_provider = provider_name_for_model(&primary_model);
 
+    // chela#748: capture before `primary` moves into `FallbackApiClient::new`
+    // below, so every candidate built for this group gets the same tools.
+    let extra_tools = primary.extra_tools().to_vec();
+
     let fb = FallbackApiClient::new(primary_provider.to_string(), primary, primary_model.clone());
     let (fb, added) = fold_fallback_groups(fb, &groups, |fb_model| {
-        build_bare_client(fb_model, config, allowed, use_subscription_auth)
+        build_bare_client(
+            fb_model,
+            config,
+            allowed,
+            use_subscription_auth,
+            &extra_tools,
+            redactor,
+        )
     });
     if added == 0 && !fallback_models.is_empty() {
         eprintln!(
@@ -396,8 +444,15 @@ mod tests {
 
         let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
         let allowed = BTreeSet::new();
-        let mut wrapped =
-            wrap_with_fallback(primary, "claude-opus-4-6", &[], &config, &allowed, false);
+        let mut wrapped = wrap_with_fallback(
+            primary,
+            "claude-opus-4-6",
+            &[],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        );
 
         // chela#627: wrapped even without --fallback, so /model works.
         assert_eq!(
@@ -416,10 +471,414 @@ mod tests {
         let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
         let allowed = BTreeSet::new();
         for model in ["agent/claude-opus-4-6", "chela/agent/claude-opus-4-6"] {
-            let error = build_bare_client(model, &config, &allowed, false)
+            let error = build_bare_client(model, &config, &allowed, false, &[], &test_redactor())
                 .err()
                 .unwrap_or_else(|| panic!("{model} must be refused"));
             assert!(error.contains("agent/ models need their bridge"), "{error}");
         }
+    }
+
+    fn skill_tool_def() -> chela_rpc::McpToolDef {
+        chela_rpc::McpToolDef {
+            name: "skill".to_string(),
+            description: "invoke a skill".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn test_redactor() -> chela_context::redactor::SecretRedactor {
+        let mut secrets = std::collections::HashMap::new();
+        secrets.insert(
+            "CHELA_TEST_SECRET".to_string(),
+            "test-secret-value".to_string(),
+        );
+        chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// chela#748 AC1/AC3: a candidate built by `build_bare_client` must carry
+    /// whatever `extra_tools` the caller passes — this is the one function
+    /// both `/model` and `--fallback` route a candidate through, so fixing it
+    /// here fixes both call sites.
+    #[test]
+    fn build_bare_client_carries_extra_tools_into_the_candidate() {
+        let _guard = crate::test_env_lock();
+        std::env::set_var("GLM_API_KEY", "test-glm-key");
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+        let tools = vec![skill_tool_def()];
+
+        let client = build_bare_client(
+            "glm-5.2",
+            &config,
+            &allowed,
+            false,
+            &tools,
+            &test_redactor(),
+        )
+        .unwrap_or_else(|error| panic!("build_bare_client failed: {error}"));
+        std::env::remove_var("GLM_API_KEY");
+
+        assert_eq!(client.extra_tools().len(), 1);
+        assert_eq!(client.extra_tools()[0].name, "skill");
+    }
+
+    /// chela#748 AC2: a candidate built with no `extra_tools` carries none —
+    /// the common case (most `--fallback` candidates are built before any
+    /// extra_tools exist yet) must not panic or fabricate tools.
+    #[test]
+    fn build_bare_client_with_no_extra_tools_carries_none() {
+        let _guard = crate::test_env_lock();
+        std::env::set_var("GLM_API_KEY", "test-glm-key");
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+
+        let client = build_bare_client("glm-5.2", &config, &allowed, false, &[], &test_redactor())
+            .unwrap_or_else(|error| panic!("build_bare_client failed: {error}"));
+        std::env::remove_var("GLM_API_KEY");
+
+        assert!(client.extra_tools().is_empty());
+    }
+
+    /// chela#825: the primary client is always built with the secret redactor;
+    /// a candidate built by `build_bare_client` that skipped it would send
+    /// conversation content to the candidate provider unredacted after a
+    /// `/model` switch or `--fallback` hop. Every arm must wire the redactor
+    /// the caller passes — asserted here through the trait's `has_redactor`
+    /// (GLM covers the OpenAI arm and the Anthropic test below covers the
+    /// Anthropic arm; the agent/chela refusal test covers the arm ordering
+    /// above; the Codex arm needs file-based auth and is structurally
+    /// identical to the OpenAI arm it sits beside).
+    #[test]
+    fn build_bare_client_carries_the_secret_redactor_into_the_candidate() {
+        let _guard = crate::test_env_lock();
+        std::env::set_var("GLM_API_KEY", "test-glm-key");
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+
+        let client = build_bare_client("glm-5.2", &config, &allowed, false, &[], &test_redactor())
+            .unwrap_or_else(|error| panic!("build_bare_client failed: {error}"));
+        std::env::remove_var("GLM_API_KEY");
+
+        assert!(client.has_redactor(), "candidate lost the secret redactor");
+    }
+
+    /// chela#825 (pr-test-analyzer): the Anthropic arm is the default provider
+    /// family — `/model claude-sonnet-5` is the most common real switch — so
+    /// its redactor + extra_tools wiring gets its own carry test instead of
+    /// riding on the GLM one. Same env-var pattern the GLM tests use
+    /// (`resolve_startup_auth` reads `ANTHROPIC_API_KEY`).
+    #[test]
+    fn build_bare_client_carries_redactor_and_extra_tools_into_an_anthropic_candidate() {
+        let _guard = crate::test_env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-anthropic-key");
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+
+        let client = build_bare_client(
+            "claude-sonnet-5",
+            &config,
+            &allowed,
+            false,
+            &[skill_tool_def()],
+            &test_redactor(),
+        )
+        .unwrap_or_else(|error| panic!("build_bare_client failed: {error}"));
+        std::env::remove_var("ANTHROPIC_API_KEY");
+
+        assert!(
+            client.has_redactor(),
+            "anthropic candidate lost the secret redactor"
+        );
+        assert_eq!(client.extra_tools().len(), 1);
+        assert_eq!(client.extra_tools()[0].name, "skill");
+    }
+
+    /// chela#748 AC1 end-to-end: before the fix, `wrap_with_fallback` built
+    /// every `--fallback` candidate via `build_bare_client` with no
+    /// `extra_tools` at all, so switching to one dropped the `skill` tool
+    /// silently. This reproduces the exact switch (`find_model` +
+    /// `switch_model`, same calls `/model` makes) and asserts the candidate
+    /// now reports the primary's tools once active.
+    #[test]
+    fn wrap_with_fallback_carries_primarys_extra_tools_into_a_fallback_candidate() {
+        struct ToolCarryingClient {
+            tools: Vec<chela_rpc::McpToolDef>,
+        }
+        impl ApiClient for ToolCarryingClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("boom"))
+            }
+            fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+                &self.tools
+            }
+        }
+
+        let _guard = crate::test_env_lock();
+        std::env::set_var("GLM_API_KEY", "test-glm-key");
+
+        let primary = Box::new(ToolCarryingClient {
+            tools: vec![skill_tool_def()],
+        }) as Box<dyn ApiClient>;
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+        let mut wrapped = wrap_with_fallback(
+            primary,
+            "claude-opus-4-6",
+            &["glm-5.2".to_string()],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        );
+
+        let (gi, mi) = wrapped
+            .find_model("glm-5.2")
+            .unwrap_or_else(|| panic!("glm-5.2 candidate was not added"));
+        wrapped
+            .switch_model(gi, mi)
+            .unwrap_or_else(|error| panic!("switch to glm-5.2 failed: {error}"));
+        // GLM_API_KEY stays set until after the switch on purpose:
+        // switch_model refreshes credentials (chela#511), and only a SUCCESSFUL
+        // reload exercises the rebuild this guards — a failed best-effort
+        // reload would leave the original (redactor-carrying) client in place
+        // and prove nothing.
+        std::env::remove_var("GLM_API_KEY");
+
+        assert_eq!(
+            wrapped.extra_tools().len(),
+            1,
+            "the fallback candidate must carry the primary's extra_tools after switching to it"
+        );
+        assert_eq!(wrapped.extra_tools()[0].name, "skill");
+        // chela#825: the switch-time credential refresh (chela#511) rebuilds
+        // the candidate's inner client — it must carry the redactor forward,
+        // or the first /model switch silently unredacts the session.
+        assert!(
+            wrapped.has_redactor(),
+            "the candidate lost the secret redactor across the switch-time credential refresh"
+        );
+    }
+
+    /// chela#825 (round-3 review, silent-failure-hunter High): the GLM wrap
+    /// test above pins the OpenAI arm's switch-time reload carry, but the
+    /// Anthropic and Codex `reload_credentials` impls were unpinned — a
+    /// mutation removing the Anthropic re-`with_redactor` left all 403
+    /// chela-tools tests green. Each arm gets its own switch test: hold the
+    /// arm's auth across the switch so `switch_model`'s credential refresh
+    /// (chela#511) actually rebuilds the client, then assert the redactor and
+    /// the primary's tools survived.
+    #[test]
+    fn wrap_with_fallback_carries_the_redactor_into_an_anthropic_candidate_across_the_switch() {
+        struct ToolCarryingClient {
+            tools: Vec<chela_rpc::McpToolDef>,
+        }
+        impl ApiClient for ToolCarryingClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("boom"))
+            }
+            fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+                &self.tools
+            }
+        }
+
+        let _guard = crate::test_env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-anthropic-key");
+
+        let primary = Box::new(ToolCarryingClient {
+            tools: vec![skill_tool_def()],
+        }) as Box<dyn ApiClient>;
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+        let mut wrapped = wrap_with_fallback(
+            primary,
+            "claude-opus-4-6",
+            &["claude-sonnet-5".to_string()],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        );
+
+        let (gi, mi) = wrapped
+            .find_model("claude-sonnet-5")
+            .unwrap_or_else(|| panic!("claude-sonnet-5 candidate was not added"));
+        wrapped
+            .switch_model(gi, mi)
+            .unwrap_or_else(|error| panic!("switch to claude-sonnet-5 failed: {error}"));
+        // Same reload-or-prove-nothing reasoning as the GLM test: the key
+        // stays set until after the switch so the refresh rebuilds the client.
+        std::env::remove_var("ANTHROPIC_API_KEY");
+
+        assert_eq!(
+            wrapped.extra_tools().len(),
+            1,
+            "the anthropic candidate must carry the primary's extra_tools after switching to it"
+        );
+        assert!(
+            wrapped.has_redactor(),
+            "the anthropic candidate lost the secret redactor across the switch-time credential refresh"
+        );
+    }
+
+    /// The Codex half of the same High: the ChatGptCodex arm needs file-based
+    /// auth, so the test stages a `default` profile in a temp `CHELA_HOME`
+    /// (the same pattern `codex_auth_store`'s own tests use) and switches to
+    /// `chatgpt-codex/…` — pinning both the arm's `build_bare_client` wiring
+    /// and its `reload_credentials` re-`with_redactor`.
+    #[test]
+    fn wrap_with_fallback_carries_the_redactor_into_a_codex_candidate_across_the_switch() {
+        struct ToolCarryingClient {
+            tools: Vec<chela_rpc::McpToolDef>,
+        }
+        impl ApiClient for ToolCarryingClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("boom"))
+            }
+            fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+                &self.tools
+            }
+        }
+
+        let _guard = crate::test_env_lock();
+        let tmp =
+            std::env::temp_dir().join(format!("chela-fallback-codex-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
+        std::env::set_var("CHELA_HOME", &tmp);
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + 3600;
+        chela_providers::save_for_profile(
+            "default",
+            &chela_providers::CodexAuth {
+                access_token: "test-codex-access".to_string(),
+                refresh_token: String::new(),
+                expires_at,
+                account_id: "test-account".to_string(),
+            },
+        )
+        .expect("stage codex auth profile");
+
+        let primary = Box::new(ToolCarryingClient {
+            tools: vec![skill_tool_def()],
+        }) as Box<dyn ApiClient>;
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+        let mut wrapped = wrap_with_fallback(
+            primary,
+            "claude-opus-4-6",
+            &["chatgpt-codex/gpt-5.5".to_string()],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        );
+
+        let (gi, mi) = wrapped
+            .find_model("chatgpt-codex/gpt-5.5")
+            .unwrap_or_else(|| panic!("chatgpt-codex/gpt-5.5 candidate was not added"));
+        wrapped
+            .switch_model(gi, mi)
+            .unwrap_or_else(|error| panic!("switch to chatgpt-codex/gpt-5.5 failed: {error}"));
+        // CHELA_HOME stays set until after the switch: the Codex reload
+        // re-resolves the auth store, and a failed reload would leave the
+        // original client in place and prove nothing.
+        std::env::remove_var("CHELA_HOME");
+
+        assert_eq!(
+            wrapped.extra_tools().len(),
+            1,
+            "the codex candidate must carry the primary's extra_tools after switching to it"
+        );
+        assert!(
+            wrapped.has_redactor(),
+            "the codex candidate lost the secret redactor across the switch-time credential refresh"
+        );
+    }
+
+    /// chela#748 AC1, second hop (pr-test-analyzer): the test above proves
+    /// tools survive the FIRST switch off the primary — it does not prove
+    /// they survive a SECOND switch, which is the repeated-`/model`-use case
+    /// the invariant actually has to hold for. This drives the same two
+    /// calls `apply_model_switch` makes for a model not already in the
+    /// chain (read `extra_tools` off the now-active client, pass them into
+    /// `build_bare_client`, then `add_model_runtime` + `switch_model`) and
+    /// asserts the tool is still there after landing on a THIRD client.
+    #[test]
+    fn extra_tools_survive_a_second_hop_built_on_demand_after_the_first_switch() {
+        struct ToolCarryingClient {
+            tools: Vec<chela_rpc::McpToolDef>,
+        }
+        impl ApiClient for ToolCarryingClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("boom"))
+            }
+            fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+                &self.tools
+            }
+        }
+
+        let _guard = crate::test_env_lock();
+        std::env::set_var("GLM_API_KEY", "test-glm-key");
+
+        let primary = Box::new(ToolCarryingClient {
+            tools: vec![skill_tool_def()],
+        }) as Box<dyn ApiClient>;
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+        let mut wrapped = wrap_with_fallback(
+            primary,
+            "claude-opus-4-6",
+            &["glm-5.2".to_string()],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        );
+
+        // First hop: switch onto the pre-built --fallback candidate, as the
+        // test above does.
+        let (gi, mi) = wrapped
+            .find_model("glm-5.2")
+            .unwrap_or_else(|| panic!("glm-5.2 candidate was not added"));
+        wrapped
+            .switch_model(gi, mi)
+            .unwrap_or_else(|error| panic!("switch to glm-5.2 failed: {error}"));
+        assert_eq!(wrapped.extra_tools()[0].name, "skill");
+
+        // Second hop: build a candidate on demand, exactly as
+        // `apply_model_switch`/`handle_model_command` does for a model NOT
+        // already in the chain — read extra_tools off the now-active
+        // client, pass them into build_bare_client, add_model_runtime, then
+        // switch.
+        let extra_tools = wrapped.extra_tools().to_vec();
+        let second = build_bare_client(
+            "glm-5.3",
+            &config,
+            &allowed,
+            false,
+            &extra_tools,
+            &test_redactor(),
+        )
+        .unwrap_or_else(|error| panic!("build_bare_client for glm-5.3 failed: {error}"));
+        std::env::remove_var("GLM_API_KEY");
+
+        wrapped
+            .add_model_runtime(second, "glm-5.3".to_string())
+            .unwrap_or_else(|error| panic!("add_model_runtime for glm-5.3 failed: {error}"));
+        let (gi2, mi2) = wrapped
+            .find_model("glm-5.3")
+            .unwrap_or_else(|| panic!("glm-5.3 candidate was not added"));
+        wrapped
+            .switch_model(gi2, mi2)
+            .unwrap_or_else(|error| panic!("switch to glm-5.3 failed: {error}"));
+
+        assert_eq!(
+            wrapped.extra_tools().len(),
+            1,
+            "extra_tools must survive a second hop built on demand after the first switch"
+        );
+        assert_eq!(wrapped.extra_tools()[0].name, "skill");
     }
 }

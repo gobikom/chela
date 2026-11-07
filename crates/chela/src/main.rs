@@ -2274,6 +2274,10 @@ struct RuntimeBundle {
     config: ChelaConfig,
     allowed_tools: BTreeSet<String>,
     use_subscription_auth: bool,
+    /// chela#825: the secret redactor the primary was built with — `/model`
+    /// and `--fallback` candidates route through `build_bare_client`, which
+    /// must wire the same one or requests after a switch go out unredacted.
+    secret_redactor: chela_context::redactor::SecretRedactor,
 }
 
 /// chela#750: the parent's `agent` tool_use id, when this process is a subagent.
@@ -3144,6 +3148,8 @@ fn build_runtime_with_emitter(
                 Ok(client) => {
                     let client = client.with_redactor(secret_redactor.clone());
                     let client = if let Some(bridge) = bridge {
+                        // Known gap: extra_tools() stays empty here even though the bridge's
+                        // own tools are live via bridge.list_tools() — tracked in chela#814.
                         client.with_bridge(bridge)
                     } else if extra_tools.is_empty() {
                         client
@@ -3175,6 +3181,7 @@ fn build_runtime_with_emitter(
             &config,
             &allowed,
             use_subscription_auth,
+            &secret_redactor,
         );
 
     let cwd_str = cwd.to_string_lossy();
@@ -3448,6 +3455,7 @@ fn build_runtime_with_emitter(
         config: config.clone(),
         allowed_tools: allowed.clone(),
         use_subscription_auth,
+        secret_redactor,
     })
 }
 
@@ -3650,6 +3658,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         config: _,
         allowed_tools: _,
         use_subscription_auth: _,
+        // chela#825: one-shot mode never switches models — no candidate is
+        // built here, so the redactor's value is unused.
+        secret_redactor: _,
     } = bundle;
     let skill_count = skill_summaries.len();
 
@@ -4208,6 +4219,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         config,
         allowed_tools,
         use_subscription_auth,
+        // chela#825: candidate clients must wire the primary's redactor.
+        secret_redactor,
     } = bundle;
 
     if let Some(ref renderer) = text_renderer {
@@ -4407,6 +4420,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &config,
                     &allowed_tools,
                     use_subscription_auth,
+                    &secret_redactor,
                 );
                 // chela#543: write_line re-arms the prompt flag — no manual
                 // re_arm_prompt() needed after non-task commands.
@@ -5012,6 +5026,53 @@ fn model_summary_lines(
     vec![format!("Current: {current}"), format!("Models:  {chain}")]
 }
 
+/// chela#748: the exact closure `handle_model_command` passes into
+/// `apply_model_switch` — pulled out so it is unit-testable on its own.
+/// `apply_model_switch`'s own tests only ever drive a scripted closure, so
+/// this real `/model` build closure (which delegates to `build_bare_client`,
+/// the builder both `/model` and `--fallback` share) had no coverage at all;
+/// see `model_switch_build_closure_carries_extra_tools` below.
+/// chela#748/#825: the glue `/model` runs before switching — reads the active
+/// client's `extra_tools` and pairs it with the redactor into the build
+/// closure. Extracted from `handle_model_command` (pr-test-analyzer) so a
+/// test can drive the same read-and-pair the switch path executes, instead
+/// of hand-replicating it.
+fn model_switch_inputs<'a>(
+    client: &dyn chela_kernel::ApiClient,
+    config: &'a ChelaConfig,
+    allowed: &'a BTreeSet<String>,
+    use_subscription_auth: bool,
+    secret_redactor: &'a chela_context::redactor::SecretRedactor,
+) -> impl FnMut(&str) -> Result<Box<dyn chela_kernel::ApiClient>, String> + 'a {
+    let extra_tools = client.extra_tools().to_vec();
+    model_switch_build_closure(
+        config,
+        allowed,
+        use_subscription_auth,
+        extra_tools,
+        secret_redactor,
+    )
+}
+
+fn model_switch_build_closure<'a>(
+    config: &'a ChelaConfig,
+    allowed: &'a BTreeSet<String>,
+    use_subscription_auth: bool,
+    extra_tools: Vec<chela_rpc::McpToolDef>,
+    secret_redactor: &'a chela_context::redactor::SecretRedactor,
+) -> impl FnMut(&str) -> Result<Box<dyn chela_kernel::ApiClient>, String> + 'a {
+    move |model: &str| {
+        chela_tools::fallback_client::build_bare_client(
+            model,
+            config,
+            allowed,
+            use_subscription_auth,
+            &extra_tools,
+            secret_redactor,
+        )
+    }
+}
+
 /// chela#518 Phase 1/3: the `/model` REPL command — chela#627: the ONLY way the
 /// active model changes. `None` shows the current model and candidate list;
 /// `Some("--list")` lists every candidate grouped by provider; `Some(name)`
@@ -5032,6 +5093,7 @@ fn handle_model_command(
     config: &ChelaConfig,
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
 ) {
     let out = |msg: &str| {
         if let Some(ref renderer) = text_renderer {
@@ -5147,14 +5209,17 @@ fn handle_model_command(
         return;
     }
     let in_chain = runtime.api_client_mut().find_model(&normalized).is_some();
-    let mut build = |model: &str| {
-        chela_tools::fallback_client::build_bare_client(
-            model,
-            config,
-            allowed,
-            use_subscription_auth,
-        )
-    };
+    // chela#748: a candidate built for /model must carry the active client's
+    // extra_tools (the `skill` tool, MCP server tools) — otherwise they
+    // silently vanish on switch. Read + pairing live in
+    // `model_switch_inputs` so a test can drive the same glue /model runs.
+    let mut build = model_switch_inputs(
+        runtime.api_client_mut().as_mut(),
+        config,
+        allowed,
+        use_subscription_auth,
+        secret_redactor,
+    );
     match apply_model_switch(
         runtime.api_client_mut().as_mut(),
         &from,
@@ -7827,6 +7892,97 @@ truncated-stream gap"
         assert_eq!(err, "add refused");
         assert_eq!(client.adds, 1);
         assert_eq!(client.switches, 0);
+    }
+
+    /// chela#748 (pr-test-analyzer): `apply_model_switch`'s own tests above
+    /// only ever drive a scripted closure — the REAL closure `/model` builds
+    /// (`super::model_switch_build_closure`, extracted from
+    /// `handle_model_command` for exactly this reason) had no test coverage
+    /// at all. Drives it with a real `build_bare_client` call (GLM, same
+    /// pattern `chela-tools::fallback_client`'s own tests use) and asserts
+    /// the candidate it returns carries the caller's `extra_tools`.
+    #[test]
+    fn model_switch_build_closure_carries_extra_tools() {
+        let _lock = test_env_lock();
+        let _guard = EnvVarGuard::set_str("GLM_API_KEY", "test-glm-key");
+
+        let config =
+            chela_kernel::ChelaConfig::defaults_in("/tmp/chela-model-switch-closure-test-home");
+        let allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let extra_tools = vec![chela_rpc::McpToolDef {
+            name: "skill".to_string(),
+            description: "invoke a skill".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+
+        // chela#825: an empty redactor is enough here — this test exercises the
+        // extra_tools carry and ignores redaction entirely, so any redactor
+        // value works (the redactor carry is asserted by the chela-tools
+        // fallback_client tests).
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        let mut build = super::model_switch_build_closure(
+            &config,
+            &allowed,
+            false,
+            extra_tools.clone(),
+            &redactor,
+        );
+        let client = build("glm-5.2").unwrap_or_else(|error| panic!("build failed: {error}"));
+
+        use chela_kernel::ApiClient as _;
+        assert_eq!(client.extra_tools().len(), 1);
+        assert_eq!(client.extra_tools()[0].name, "skill");
+    }
+
+    /// chela#748/#825 (pr-test-analyzer): the glue itself — reading the active
+    /// client's extra_tools and pairing them with the redactor into the build
+    /// closure — used to exist only inline in `handle_model_command`, so tests
+    /// hand-replicated it. Drives `model_switch_inputs` with a mock client and
+    /// asserts it reads the mock's tools and returns a working build closure.
+    #[test]
+    fn model_switch_inputs_reads_the_active_clients_tools() {
+        struct ToolClient {
+            tools: Vec<chela_rpc::McpToolDef>,
+        }
+        impl chela_kernel::ApiClient for ToolClient {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                Err(chela_kernel::RuntimeError::new("boom"))
+            }
+            fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+                &self.tools
+            }
+        }
+
+        let _lock = test_env_lock();
+        let _guard = EnvVarGuard::set_str("GLM_API_KEY", "test-glm-key");
+
+        let config =
+            chela_kernel::ChelaConfig::defaults_in("/tmp/chela-model-switch-inputs-test-home");
+        let allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        let client = ToolClient {
+            tools: vec![chela_rpc::McpToolDef {
+                name: "skill".to_string(),
+                description: "invoke a skill".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+        };
+
+        let mut build = super::model_switch_inputs(&client, &config, &allowed, false, &redactor);
+
+        let built = build("glm-5.2").unwrap_or_else(|error| panic!("build failed: {error}"));
+        use chela_kernel::ApiClient as _;
+        assert_eq!(
+            built.extra_tools().len(),
+            1,
+            "the closure must build candidates carrying the tools it was given"
+        );
+        assert_eq!(built.extra_tools()[0].name, "skill");
     }
 
     #[test]
