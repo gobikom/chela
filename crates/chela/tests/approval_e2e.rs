@@ -250,7 +250,11 @@ fn next_event(
 struct Session {
     child: Child,
     stderr: Stderr,
-    stdin: ChildStdin,
+    /// `None` once [`Session::finish`] has closed it to signal EOF — `Option` so
+    /// that close can happen through `&mut self` (a `Drop` impl forbids moving a
+    /// field out of `self` by value, which `finish`'s consuming signature would
+    /// otherwise require).
+    stdin: Option<ChildStdin>,
     events: Receiver<Value>,
     seen: Vec<Value>,
     inbox: Inbox,
@@ -336,7 +340,7 @@ impl Session {
         let mut session = Self {
             child,
             stderr,
-            stdin,
+            stdin: Some(stdin),
             events,
             seen: Vec::new(),
             inbox: Inbox::default(),
@@ -353,7 +357,12 @@ impl Session {
         self.n += 1;
         frame["epoch"] = json!(0);
         frame["n"] = json!(self.n);
-        writeln!(self.stdin, "{}", sign_frame(&self.key, &frame)).expect("write frame");
+        writeln!(
+            self.stdin.as_mut().expect("stdin not yet closed"),
+            "{}",
+            sign_frame(&self.key, &frame)
+        )
+        .expect("write frame");
     }
 
     fn wait_for(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
@@ -391,7 +400,7 @@ impl Session {
 
     fn finish(mut self) -> (Vec<Value>, String, PathBuf) {
         self.send(json!({"type": "end", "id": "end"}));
-        drop(self.stdin);
+        self.stdin.take();
         wait_exit(&mut self.child, &self.stderr, EVENT_WAIT);
         let stderr = self.stderr.complete();
         // Drain until the reader thread hits EOF and drops its sender, so the absence
@@ -412,8 +421,92 @@ impl Session {
             "the stream was read to its end: {:#?}",
             self.seen
         );
-        (self.seen, stderr, self.root)
+        (
+            std::mem::take(&mut self.seen),
+            stderr,
+            std::mem::take(&mut self.root),
+        )
     }
+}
+
+/// chela#756: a panic (e.g. a failed `assert!`) before `finish` runs must not leave
+/// the kernel child running — it gets reparented to pid 1 and can hold an agent's
+/// respawn lock fd. `kill`/`wait` on an already-reaped child (the normal `finish`
+/// path) is a harmless no-op, so this is safe to run unconditionally on every drop.
+impl Drop for Session {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            if let Err(e) = self.child.kill() {
+                eprintln!("Session::drop: kill(pid {}) failed: {e}", self.child.id());
+            }
+            reap_after_kill(&mut self.child);
+        }
+    }
+}
+
+/// Reaps a child that has just been sent `SIGKILL`, without blocking forever if it
+/// is stuck past the signal (e.g. an uninterruptible D-state I/O wait) — a plain
+/// `Child::wait()` here would hang the whole test process with no diagnostic. Bounds
+/// the wait instead: polls for up to 5s, then gives up and logs rather than block.
+fn reap_after_kill(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                eprintln!(
+                    "reap_after_kill: pid {} still alive 5s after SIGKILL — giving up",
+                    child.id()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("reap_after_kill: wait on pid {} failed: {e}", child.id());
+                return;
+            }
+        }
+    }
+}
+
+/// Whether `pid` still has a `/proc` entry — Linux-only, matching the other
+/// `/proc`-based checks already made against this binary (see the module doc).
+fn pid_is_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// chela#756 regression: a panic before `finish()` (e.g. a failed `assert!`) must
+/// still reap the kernel child via `Drop`, not leave it running and reparented to
+/// pid 1 — that orphan can hold an agent's respawn lock fd, so a later restart
+/// silently reports success with nothing actually restarted.
+#[test]
+fn a_panicked_session_does_not_leave_its_child_running() {
+    let session = Session::start("panic-reap", "sleep 30", false);
+    let pid = session.child.id();
+    assert!(
+        pid_is_alive(pid),
+        "child should be running right after spawn"
+    );
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _session_dropped_by_unwind = session;
+        panic!("simulated assertion failure before finish()");
+    }));
+    assert!(
+        panicked.is_err(),
+        "expected the simulated panic to propagate"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && pid_is_alive(pid) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !pid_is_alive(pid),
+        "pid {pid} is still alive after the panicking Session was dropped"
+    );
 }
 
 /// The `seq` of the first event of `kind` (and, for an `input_ack`, of `input_id`).
@@ -501,7 +594,12 @@ fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let mut forged = answer(&request, "forged", "allow");
     forged["epoch"] = json!(0);
     forged["n"] = json!(99);
-    writeln!(session.stdin, "{}", sign_frame(&other, &forged)).expect("write forged");
+    writeln!(
+        session.stdin.as_mut().expect("stdin not yet closed"),
+        "{}",
+        sign_frame(&other, &forged)
+    )
+    .expect("write forged");
     // Mismatched hash, signed with K: rejected, request stays pending.
     let mut mismatched = answer(&request, "mismatch", "allow");
     mismatched["action_hash"] = json!("0".repeat(64));
@@ -814,8 +912,57 @@ impl SpoolSession {
         wait_exit(&mut self.child, &self.stderr, EVENT_WAIT);
         let stderr = self.stderr.complete();
         let log = std::fs::read_to_string(self.dir.join("kernel.log")).unwrap_or_default();
-        (self.events(), stderr + &log, self.root)
+        (self.events(), stderr + &log, std::mem::take(&mut self.root))
     }
+}
+
+/// chela#756: same kill-on-drop guard as `Session` — a panic before `finish` runs
+/// must not leave the kernel child running under `--session-dir`.
+impl Drop for SpoolSession {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            if let Err(e) = self.child.kill() {
+                eprintln!(
+                    "SpoolSession::drop: kill(pid {}) failed: {e}",
+                    self.child.id()
+                );
+            }
+            reap_after_kill(&mut self.child);
+        }
+    }
+}
+
+/// chela#756 regression, `--session-dir` variant of
+/// [`a_panicked_session_does_not_leave_its_child_running`]: the exact repro shape
+/// (`a_session_dir_nobody_attached_to_denies_without_asking` panics mid-assert,
+/// before its own `finish()`) orphaned a `chela --interactive` child before the
+/// `Drop` guard was added.
+#[test]
+fn a_panicked_spool_session_does_not_leave_its_child_running() {
+    let session = SpoolSession::start("panic-reap", "sleep 30");
+    let pid = session.child.id();
+    assert!(
+        pid_is_alive(pid),
+        "child should be running right after spawn"
+    );
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _session_dropped_by_unwind = session;
+        panic!("simulated assertion failure before finish()");
+    }));
+    assert!(
+        panicked.is_err(),
+        "expected the simulated panic to propagate"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && pid_is_alive(pid) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !pid_is_alive(pid),
+        "pid {pid} is still alive after the panicking SpoolSession was dropped"
+    );
 }
 
 /// Session-dir mode: before any attach there is no human, so the call is denied
