@@ -435,7 +435,12 @@ chela-policy = 2780
 # 4850 -> 4921 (chela#758, a loc_bump): the provider_usage event, UsageTotals (with its
 # unpriced_calls marker) and the usage/model fields on the lifecycle events. Measured 4845 at
 # the base, 4921 at this head, +76. Exact.
-chela-transport = 4921
+# 4921 -> 4964 (chela#726, a loc_bump): Approvals::accept validates and removes a request without
+# sending, and the must_use Accepted carries the decision until deliver, so the reader writes the
+# input_ack before the gate runs anything; review r1 corrected the withdraw/answer/deliver docs
+# (+5). Measured 4921 at the base (origin/main ae81960), 4964 at this head, +43. Exact, no
+# headroom. The total is unchanged. No code moved between crates.
+chela-transport = 4964
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -632,7 +637,11 @@ chela-tui = 4500
 # 7360 -> 7547 (chela#758, a loc_bump): UsageLedger, which prices each turn from its logged sums
 # and marks unpriced calls, and the usage fields at every lifecycle close, error turns and
 # session mode included. Measured 7360 at the base, 7547 at this head, +187. Exact.
-chela = 7547
+# 7547 -> 7570 (chela#726, a loc_bump): a gate that times out after its answer was accepted
+# waits (bounded, 10 s) for that decision instead of denying an acked answer, and denies a
+# decision once the session can no longer record events (review r1). Measured 7547 at the base
+# (origin/main ae81960), 7570 at this head, +23. Exact, no headroom. The total is unchanged.
+chela = 7570
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

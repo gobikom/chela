@@ -440,8 +440,13 @@ impl Reader {
                     let _ = self.sender.send(ReaderMessage::WorkQueued);
                 }
             }
-            FrameKind::ApprovalAnswer => match self.context.approvals.answer(&frame.payload) {
-                Ok(()) => ack(AckStatus::Accepted, None),
+            // chela#726: ack before delivering, so the ack precedes every event the
+            // decision causes (the gate runs the tool as soon as it is delivered).
+            FrameKind::ApprovalAnswer => match self.context.approvals.accept(&frame.payload) {
+                Ok(accepted) => {
+                    ack(AckStatus::Accepted, None);
+                    accepted.deliver();
+                }
                 Err(reason) => ack(AckStatus::Rejected, Some(reason)),
             },
             FrameKind::PlanDecision => match self.context.plans.decide(&frame.payload) {
@@ -1016,5 +1021,26 @@ mod tests {
             receiver.try_recv(),
             Ok(super::super::approvals::Decision::Allow)
         );
+    }
+
+    /// chela#726 invariant: the `input_ack` is written before the decision reaches
+    /// the gate. A gate thread wakes on delivery and counts the acks it can see
+    /// then; the ack must already be there.
+    #[test]
+    fn an_approval_answer_is_acked_before_its_decision_is_delivered() {
+        let mut f = fixture();
+        let receiver = f.reader.context.approvals.register("req-1", "hash-1", true);
+        let sink = f.sink.clone();
+        let gate = std::thread::spawn(move || {
+            let decision = receiver.recv().expect("delivered");
+            (decision, sink.acks.lock().unwrap().len())
+        });
+        f.reader.handle(signed(serde_json::json!({
+            "type": "approval_answer", "id": "a1", "epoch": 0, "n": 1,
+            "request_id": "req-1", "action_hash": "hash-1", "decision": "allow"
+        })));
+        let (decision, acks_seen) = gate.join().unwrap();
+        assert_eq!(decision, super::super::approvals::Decision::Allow);
+        assert_eq!(acks_seen, 1, "the ack must precede delivery");
     }
 }

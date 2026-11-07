@@ -267,8 +267,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     600 s, `CHELA_APPROVAL_TIMEOUT_SECS`; expiry is a deny with reason `timeout`; an interrupt
     or a session dir nobody has attached to is a deny too). The answer is the frame
     `approval_answer {request_id, action_hash, decision: allow|allow_session|edit|deny,
-    edited_command?}`: `action_hash` (sha256 of the canonical `{tool, input}`) must match, the
-    first valid answer wins, a stale or second one is `unknown_request`, `edit` (command tools
+    edited_command?}`: `request_id` AND `action_hash` (sha256 of the canonical `{tool, input}`)
+    must both match, the first valid answer wins, a stale or second one is `unknown_request`,
+    its `input_ack accepted` is written before the decision reaches the gate, so the ack
+    precedes every event the decision causes (chela#726; an answer accepted as the wait times
+    out is still honoured, waiting at most 10 s more for its delivery), `edit` (command tools
     only) is a new action that goes through the whole policy chain again, and `allow_session`
     pre-answers the same (rule, normalised action) for the rest of the session. A deny from any
     other layer (forbidden, git-safety, secret, phase, hook, headless) is never asked, and no

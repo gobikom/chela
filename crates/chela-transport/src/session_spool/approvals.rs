@@ -89,8 +89,9 @@ impl Approvals {
     /// Remove a request that timed out or was interrupted; a later answer is
     /// `unknown_request`.
     /// Returns `false` when the request was no longer pending: an answer was
-    /// accepted (and sent) first, under this same lock, so the gate must act on it
-    /// rather than report a timeout.
+    /// accepted first, under this same lock. Its decision may not be delivered
+    /// yet (the reader acks before [`Accepted::deliver`]), so the gate must wait
+    /// for it on its receiver rather than report a timeout.
     #[must_use]
     pub fn withdraw(&self, request_id: &str) -> bool {
         self.lock().remove(request_id).is_some()
@@ -111,11 +112,27 @@ impl Approvals {
         self.lock().len()
     }
 
-    /// Route one authenticated `approval_answer` frame payload.
+    /// Accept and deliver at once: for callers with no `input_ack` to write. The
+    /// input reader uses [`Self::accept`] so its ack goes out before the decision.
+    ///
+    /// `Ok` means the answer was valid and its request removed, not that a gate
+    /// received it: a gate that already dropped its receiver gets nothing.
     ///
     /// # Errors
     /// The `input_ack` rejection reason.
     pub fn answer(&self, payload: &Map<String, Value>) -> Result<(), RejectReason> {
+        self.accept(payload).map(Accepted::deliver)
+    }
+
+    /// Check one authenticated `approval_answer` frame payload and, when it is
+    /// valid, take its request out of the registry. The decision is NOT delivered
+    /// yet: the caller acks the frame `accepted` first, then calls
+    /// [`Accepted::deliver`], so the ack precedes every event the decision causes
+    /// (chela#726).
+    ///
+    /// # Errors
+    /// The `input_ack` rejection reason.
+    pub fn accept(&self, payload: &Map<String, Value>) -> Result<Accepted, RejectReason> {
         let field = |name: &str| payload.get(name).and_then(Value::as_str);
         let (Some(request_id), Some(hash), Some(decision)) =
             (field("request_id"), field("action_hash"), field("decision"))
@@ -139,11 +156,35 @@ impl Approvals {
             _ => return Err(RejectReason::Malformed),
         };
         let request = pending.remove(request_id).expect("present: checked above");
-        // A gate that already stopped waiting has withdrawn; treat as stale.
-        request
-            .answer
-            .send(decision)
-            .map_err(|_| RejectReason::UnknownRequest)
+        Ok(Accepted {
+            decision,
+            answer: request.answer,
+        })
+    }
+}
+
+/// A valid answer whose request has left the registry but whose decision has not
+/// reached the gate yet (chela#726).
+///
+/// Once accepted, the request is no longer pending, so a gate that stops waiting
+/// finds `withdraw` false and blocks for this decision. Dropping it undelivered
+/// disconnects that gate, which then denies: it never waits forever.
+#[must_use = "an accepted answer must be delivered"]
+pub struct Accepted {
+    decision: Decision,
+    answer: Sender<Decision>,
+}
+
+impl Accepted {
+    /// Hand the decision to the waiting gate.
+    ///
+    /// The send fails only when the gate has already returned. A gate returns
+    /// without reading a raced answer only for an interrupt or a lost human
+    /// channel, or after its bounded wait for a raced answer (see `SessionGate::ask`
+    /// in the `chela` crate), and then it reports that cause itself. So the
+    /// decision causes no event, and the `input_ack` (already written) stays first.
+    pub fn deliver(self) {
+        let _ = self.answer.send(self.decision);
     }
 }
 
@@ -261,14 +302,64 @@ mod tests {
         );
     }
 
+    /// chela#726: accepting takes the request out of the registry but delivers
+    /// nothing, so the caller can write its ack first; `deliver` then hands over
+    /// the decision.
     #[test]
-    fn an_answer_after_the_gate_stopped_waiting_is_unknown() {
+    fn accept_removes_the_request_and_delivers_only_on_deliver() {
         let approvals = Approvals::default();
-        drop(approvals.register("r1", "h1", true));
+        let receiver = approvals.register("r1", "h1", true);
+        let accepted = approvals
+            .accept(&answer("r1", "h1", "allow", None))
+            .unwrap_or_else(|reason| panic!("rejected: {reason:?}"));
+        assert_eq!(approvals.pending(), 0, "no longer pending");
+        assert!(receiver.try_recv().is_err(), "nothing delivered yet");
+        assert!(!approvals.withdraw("r1"), "a gate that stops now must wait");
+        accepted.deliver();
+        assert_eq!(receiver.try_recv(), Ok(Decision::Allow));
+    }
+
+    /// An accepted answer that is never delivered disconnects the gate, so a gate
+    /// blocked on it (after a failed withdraw) wakes up instead of hanging.
+    #[test]
+    fn an_undelivered_accepted_answer_disconnects_the_gate() {
+        let approvals = Approvals::default();
+        let receiver = approvals.register("r1", "h1", true);
+        drop(approvals.accept(&answer("r1", "h1", "allow", None)));
+        assert_eq!(receiver.recv(), Err(std::sync::mpsc::RecvError));
+    }
+
+    /// A gate that already returned leaves nothing to deliver to: the answer was
+    /// accepted (and acked) and the decision is dropped without panicking.
+    #[test]
+    fn delivering_to_a_gate_that_returned_is_harmless() {
+        let approvals = Approvals::default();
+        let receiver = approvals.register("r1", "h1", true);
+        let accepted = approvals.accept(&answer("r1", "h1", "allow", None));
+        drop(receiver);
+        accepted
+            .unwrap_or_else(|reason| panic!("rejected: {reason:?}"))
+            .deliver();
+        assert_eq!(approvals.pending(), 0);
+    }
+
+    /// chela#727: the request_id half of the invariant. Two pending requests share
+    /// one action hash (same tool and input); the hash alone must not pick either.
+    #[test]
+    fn an_answer_must_name_the_request_not_only_its_hash() {
+        let approvals = Approvals::default();
+        let first = approvals.register("r1", "h", true);
+        let second = approvals.register("r2", "h", true);
         assert_eq!(
-            approvals.answer(&answer("r1", "h1", "allow", None)),
+            approvals.answer(&answer("r3", "h", "allow", None)),
             Err(RejectReason::UnknownRequest)
         );
+        assert_eq!(approvals.pending(), 2, "both still pending");
+        assert_eq!(approvals.answer(&answer("r2", "h", "deny", None)), Ok(()));
+        assert_eq!(second.try_recv(), Ok(Decision::Deny));
+        assert!(first.try_recv().is_err(), "r1 got nothing");
+        assert_eq!(approvals.pending(), 1, "r1 still pending");
+        assert!(approvals.withdraw("r1"));
     }
 
     #[test]

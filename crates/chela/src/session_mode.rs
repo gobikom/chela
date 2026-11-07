@@ -55,6 +55,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often the supervisor re-checks its terminal conditions.
 const TICK: Duration = Duration::from_millis(250);
+/// chela#726: how long a timed-out gate waits for an answer the reader has
+/// already accepted (it is writing the ack). Only a stalled ack write takes this
+/// long; the gate then denies instead of hanging with it.
+const RACED_ANSWER_GRACE: Duration = Duration::from_secs(10);
 
 /// The reader's ack/event sink: the session emitter.
 struct EmitterSink {
@@ -185,20 +189,39 @@ impl ApprovalGate for SessionGate {
             rule: request.rule.clone(),
             reason: request.reason.clone(),
         });
-        match self.wait(&answers) {
-            Ok(decision) => answer_for(decision, input),
+        let decision = match self.wait(&answers) {
+            Ok(decision) => decision,
             Err(cause) => {
-                // An answer accepted between the last poll and this withdraw was sent
-                // under the registry lock; on a timeout, honour it rather than report one.
-                if !self.approvals.withdraw(&request.id) {
-                    if let (Ok(decision), DenyCause::Timeout { .. }) = (answers.try_recv(), &cause)
-                    {
-                        return answer_for(decision, input);
+                // An answer accepted between the last poll and this withdraw has left
+                // the registry; the reader delivers it right after its ack (chela#726),
+                // so wait for it. On a timeout, honour it rather than report one.
+                // An undelivered answer disconnects the channel at once; a reader
+                // stuck writing its ack is bounded by RACED_ANSWER_GRACE.
+                if self.approvals.withdraw(&request.id) {
+                    return ApprovalAnswer::Deny(cause);
+                }
+                let DenyCause::Timeout { .. } = cause else {
+                    return ApprovalAnswer::Deny(cause);
+                };
+                match answers.recv_timeout(RACED_ANSWER_GRACE) {
+                    Ok(decision) => decision,
+                    Err(error) => {
+                        elog!(
+                            "chela: approval {}: answer accepted but not delivered ({error:?}); denying",
+                            request.id
+                        );
+                        return ApprovalAnswer::Deny(cause);
                     }
                 }
-                ApprovalAnswer::Deny(cause)
             }
+        };
+        // The ack for this decision may have failed to write (spool or stdout
+        // failure): never run an allowed tool in a session that can no longer
+        // record what it does.
+        if self.session_over() {
+            return ApprovalAnswer::Deny(DenyCause::NoHuman);
         }
+        answer_for(decision, input)
     }
 
     /// chela#651 P1d: refused before registration when no human can answer (no
@@ -2062,6 +2085,73 @@ mod tests {
                 gate.approvals.answer(&late),
                 Err(chela_transport::session_spool::input::RejectReason::UnknownRequest)
             );
+        }
+
+        /// chela#726: the reader takes an answer out of the registry, writes its ack,
+        /// and only then delivers it. A gate that times out in that window must wait
+        /// for the acked decision, not report a timeout over an accepted answer.
+        #[test]
+        fn a_timeout_waits_for_an_answer_accepted_but_not_yet_delivered() {
+            // 1 s, not less: a loaded host must still accept before the timeout.
+            let (mut gate, sink) = gate(Duration::from_secs(1), None);
+            let approvals = gate.approvals.clone();
+            let helper = std::thread::spawn(move || loop {
+                let announced = sink
+                    .events()
+                    .into_iter()
+                    .find(|e| e["type"] == "approval_request");
+                if let Some(event) = announced {
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("request_id".into(), event["id"].clone());
+                    payload.insert("action_hash".into(), event["action_hash"].clone());
+                    payload.insert("decision".into(), "allow".into());
+                    let accepted = approvals.accept(&payload).expect("accepted");
+                    // Well past the timeout and a poll slice: the gate has given up
+                    // waiting and found the request already gone.
+                    std::thread::sleep(Duration::from_millis(1600));
+                    accepted.deliver();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            });
+            assert_eq!(gate.ask(&request("ls")), ApprovalAnswer::Allow);
+            helper.join().unwrap();
+        }
+
+        /// chela#726: an accepted answer dropped undelivered (the reader panicked
+        /// between accept and deliver) disconnects the raced gate, which denies at
+        /// once instead of waiting.
+        #[test]
+        fn a_timeout_with_an_accepted_answer_dropped_undelivered_denies() {
+            let (mut gate, sink) = gate(Duration::from_secs(1), None);
+            let approvals = gate.approvals.clone();
+            let helper = std::thread::spawn(move || loop {
+                let announced = sink
+                    .events()
+                    .into_iter()
+                    .find(|e| e["type"] == "approval_request");
+                if let Some(event) = announced {
+                    let mut payload = serde_json::Map::new();
+                    payload.insert("request_id".into(), event["id"].clone());
+                    payload.insert("action_hash".into(), event["action_hash"].clone());
+                    payload.insert("decision".into(), "allow".into());
+                    let accepted = approvals.accept(&payload).expect("accepted");
+                    std::thread::sleep(Duration::from_millis(1600));
+                    drop(accepted);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            });
+            let started = std::time::Instant::now();
+            assert_eq!(
+                gate.ask(&request("ls")),
+                ApprovalAnswer::Deny(DenyCause::Timeout { secs: 1 })
+            );
+            assert!(
+                started.elapsed() < RACED_ANSWER_GRACE,
+                "a dropped answer must not cost the full grace"
+            );
+            helper.join().unwrap();
         }
 
         #[test]

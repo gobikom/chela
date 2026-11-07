@@ -416,10 +416,47 @@ impl Session {
     }
 }
 
+/// The `seq` of the first event of `kind` (and, for an `input_ack`, of `input_id`).
+fn seq_of(events: &[Value], kind: &str, input_id: Option<&str>) -> u64 {
+    events
+        .iter()
+        .find(|e| e["type"] == kind && input_id.is_none_or(|id| e["input_id"] == id))
+        .and_then(|e| e["seq"].as_u64())
+        .unwrap_or_else(|| panic!("no {kind} {input_id:?} with a seq: {events:#?}"))
+}
+
+/// chela#726 invariant: for an accepted answer, its `input_ack` precedes every
+/// event caused by the decision it delivers (here the call's `tool_result`). The
+/// reader acks before it delivers, so this holds on every run, not by timing.
+fn assert_ack_first(events: &[Value], answer_id: &str) {
+    let ack = seq_of(events, "input_ack", Some(answer_id));
+    let result = seq_of(events, "tool_result", None);
+    assert!(
+        ack < result,
+        "input_ack {answer_id} (seq {ack}) must precede the tool_result (seq {result})"
+    );
+}
+
+/// K never leaves the client, in any encoding (chela#727): the test key is
+/// 32 x 0x07, so besides base64 check hex, a decimal byte list (Rust `Debug`
+/// and JSON) and base64url (the same text as base64 for this key).
+fn assert_no_key(text: &str, what: &str) {
+    let hex = "07".repeat(32);
+    let debug_list = format!("[{}]", vec!["7"; 32].join(", "));
+    let json_list = format!("[{}]", vec!["7"; 32].join(","));
+    for form in [
+        KEY_B64,
+        hex.as_str(),
+        debug_list.as_str(),
+        json_list.as_str(),
+    ] {
+        assert!(!text.contains(form), "K leaked into {what} as {form}");
+    }
+}
+
 /// AC-649-K: an allowed call does not run before its signed answer is accepted.
-/// Checked by state, not by stream order: the reader hands an accepted decision
-/// to the waiting gate before it writes the `input_ack` (reader.rs, approvals.rs),
-/// so the call's `tool_result` may come before the ack (chela#702, #726).
+/// Checked by state: the tests also assert ack-first order ([`assert_ack_first`],
+/// chela#726), but this check holds even if that order regressed.
 /// Called once every earlier answer was handled and before the signed one is sent.
 /// It is deterministic together with the test's other two checks:
 /// - this absence check alone could miss a wrongly accepted earlier answer whose
@@ -472,7 +509,15 @@ fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let ack = session.ack("mismatch");
     assert_eq!(ack["status"], "rejected");
     assert_eq!(ack["reason"], "action_mismatch");
-    // Both earlier answers were handled (the reader takes frames in order).
+    // The real hash under another request id acts on nothing (chela#727): an
+    // answer must name the pending request, not only its action.
+    let mut bogus = answer(&request, "bogus", "allow");
+    bogus["request_id"] = json!("not-a-pending-request");
+    session.send(bogus);
+    let ack = session.ack("bogus");
+    assert_eq!(ack["status"], "rejected");
+    assert_eq!(ack["reason"], "unknown_request");
+    // Every earlier answer was handled (the reader takes frames in order).
     assert_not_run_yet(&session.root, &session.seen);
 
     session.send(answer(&request, "a1", "allow"));
@@ -485,11 +530,13 @@ fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
         !events.iter().any(|e| e["input_id"] == "forged"),
         "a forged answer gets no per-line ack"
     );
+    assert_ack_first(&events, "a1");
     let ran = std::fs::read_to_string(root.join("ran.log")).unwrap_or_default();
     assert_eq!(ran.matches("approved-ran").count(), 1, "ran exactly once");
     // K never leaves the client: not in the event stream, not in stderr.
     let stream = events.iter().map(Value::to_string).collect::<String>();
-    assert!(!stream.contains(KEY_B64) && !stderr.contains(KEY_B64));
+    assert_no_key(&stream, "the event stream");
+    assert_no_key(&stderr, "stderr");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -585,7 +632,8 @@ fn a_denied_call_never_runs() {
             .contains("the user denied"),
         "{result}"
     );
-    let (_, _, root) = session.finish();
+    let (events, _, root) = session.finish();
+    assert_ack_first(&events, "a1");
     assert!(
         !root.join("ran.marker").exists(),
         "a denied call must never run"
@@ -836,11 +884,10 @@ fn a_pending_approval_survives_a_reattach_and_stays_answerable() {
     let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
     assert_eq!(result["is_error"], false, "{result}");
     let (events, logs, root) = session.finish(second, 2);
+    assert_ack_first(&events, "a1");
     let spool = events.iter().map(Value::to_string).collect::<String>();
-    assert!(
-        !spool.contains(KEY_B64) && !logs.contains(KEY_B64),
-        "K never leaves the client"
-    );
+    assert_no_key(&spool, "the spool");
+    assert_no_key(&logs, "the log");
     let ran = std::fs::read_to_string(root.join("ran.log")).unwrap_or_default();
     assert_eq!(ran.matches("approved-ran").count(), 1);
     let _ = std::fs::remove_dir_all(root);
