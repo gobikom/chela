@@ -237,6 +237,7 @@ dependencies = [
  "chela-hooks",
  "chela-policy",
  "chela-rpc",
+ "libc",
  "regex",
  "serde",
  "serde_json",

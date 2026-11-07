@@ -124,7 +124,43 @@
 # 9018 -> 9030 (chela#766 PR 789, a loc_bump): the warning about editing without a plan fires once
 # per task, not on every edit. Measured 9018 at the base (origin/main 9f82773), 9030 at this
 # head, +12. Exact, no headroom. The total is unchanged. No code moved between crates.
-chela-kernel = 9030
+# 9030 -> 9120 (chela#675, a loc_bump): execute_tracked re-checks the token after enter_tool
+# (chela#669 r7: the poll-to-execution race let a non-pre-emptible tool start after an
+# interrupt), start_batch gets the same re-check for batched runs, and run_verify_command
+# gives the kernel verification commands their own process group with a token poll and a
+# SIGTERM -> 5 s -> SIGKILL teardown (their #669 r7 table row). Measured 9030 at the base
+# (origin/main 2368345), 9118 at the implementation head, 9120 after rustfmt, +90.
+# 9120 -> 9262 (chela#675 review fix): the teardown is bounded — a group-alive probe before
+# the final SIGKILL, a 500 ms reap bound, and drain collectors with a 2 s deadline and a
+# lost-output marker (a setsid escapee holding a pipe end can no longer hang the turn); the
+# try_wait-error arm tears its command down too; VerifyResult::Interrupted and pre-spawn
+# token checks stop an interrupted gate from burning verify attempts or spawning again.
+# Measured 9262 at this head, +142. Exact, no headroom. No code moved between crates.
+# The total is unchanged (51581 / 54978).
+# 9262 -> 9374 (chela#675 review fix r2): the drain sends per-chunk deltas instead of
+# re-sending the whole buffer (the round-1 fix was quadratic in memory, 128x RSS on
+# 2 MB of output), gains a 10 MiB capture cap like the bash tool's, a shared stop
+# flag so an abandoned drain thread exits after its in-flight read, distinct
+# lost/truncated/read-error markers, and a `notes` field that PREPENDS those markers
+# (plus "leader survived SIGKILL") to the failure preview so they survive the
+# 500-char cut. Measured 9374 at this head, +112. Exact, no headroom.
+# 9374 -> 9433 (chela#675 review fix r3): the drain wait is poll-driven (poll(2)
+# with a 100 ms tick re-checking the stop flag, so an abandoned thread exits
+# bounded even when blocked on an escapee-held pipe), deltas are raw bytes the
+# collector decodes once (UTF-8 survives chunk seams), and the honesty notes
+# reach the interrupted/timed-out arms at both consumers via note_suffix.
+# Measured 9433 at this head, +59.
+# 9433 -> 9466 (chela#675 review fix r4): a passing gate's honesty notes are no
+# longer dropped — VerifyResult::Passed carries the caveats and the done gate
+# appends a "verify passed with caveats" block to the tool_result (the auto-test
+# PASSED arm gets note_suffix too), so a passing command with an escapee-held
+# pipe or cap-cut output still discloses it. Measured 9466 at this head, +33.
+# 9466 -> 9516 (chela#675 review fix r5): the cancelled/timed-out arms render a
+# bounded output preview (verify_output_body, 500-char, notes-free since
+# note_suffix already rides along) at both consumers, and Failed/Interrupted
+# carry passing_notes under a "caveats from earlier commands" prefix instead of
+# dropping them. Measured 9516 at this head, +50.
+chela-kernel = 9516
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -814,6 +850,10 @@ chela = 7570
 # per-crate cap or this total stops and asks นุด again. Approved: นุด
 # 2026-10-10, N5 option B — issue 651 comment 6096906676, relayed by PSak.
 # T1 then raised the total by exactly C beyond 46500, per its invariant.
+# 46500 -> 48100 (epic chela#651 Phase 1, N6): P1a-int actuals plus the P1b-P1d
+# projections set the Phase 1 ceiling the per-crate rebalancing rule reads
+# ("within the 48100 Phase 1 total"). Approved: นุด 2026-10-11, N6 option B —
+# issue 651 comment 6109350774, relayed by PSak (verified in the merger session).
 # 48100 -> 48450 (epic chela#651 P1d, N7): plan mode measured over the 48100 Phase 1
 # total (slice B alone 48175 at 47751 on main; doc comments count as LOC); N7 covers all
 # of P1d; the total row is applied in slice B (sequencing, PSak 2026-10-13), the chela row
@@ -996,7 +1036,23 @@ chela-store = 414
 # 9915 -> 10040 (chela#651 P1d C): step validation strips the Cc/Cf/Default_Ignorable table, checked against regex at every code point (mutant M-P11); only an approval is a successful tool result; test gates answer propose_plan.
 # 10040 -> 10214 (chela#651 P1d-2): plan_step parsing, note rendering (8-note cap, overflow line, a plan note never counted), notes follow the tool batch as one user message; test gates answer plan_step and take_plan_notes.
 # 10214 -> 10324 (chela#651 P1d-2 review r1): notes lead the prompt; a retried attempt delivers the notes its rollback removed; a failed turn keeps its notes for the next turn.
-chela-kernel = 10699
+# 10699 -> 11275 (chela#675): the test growth IS the issue — the execute_tracked race test
+# (interrupt between the between-tools poll and the tool), the verify-command group-teardown
+# test with its survivor scan, the setsid-escapee drain test, the batch-refusal and
+# retry-hint tests, and the proactive completed-exhausting-compaction precedence test.
+# The pin was already stale on main: the tool measures 10845 at the base
+# (origin/main 2368345), so this PR adds 430 test LOC, not 576.
+# 11275 -> 11326 (chela#675 review fix r2): two new tests pin the round-2 fixes —
+# large output captured complete and in order (the delta drain), and output past
+# the 10 MiB capture cap cut at the cap and marked; the escapee test now asserts
+# the lost-output marker via the notes field.
+# 11326 -> 11426 (chela#675 review fix r3): the gate-level cancelled test asserts
+# the honesty notes reach the gate's failure text (escapee shape through
+# run_verify_checks), and the multibyte-UTF8 test pins chunk-seam-safe decoding.
+# 11426 -> 11496 (chela#675 review fix r4): the passing-gate caveat test pins
+# the full path — escapee-held pipe, gate passes, done tool_result shows
+# "[verify passed with caveats]" with the drain-abandoned marker.
+chela-kernel = 11496
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.

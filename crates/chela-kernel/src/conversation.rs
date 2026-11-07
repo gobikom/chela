@@ -917,16 +917,306 @@ struct VerifyCommandResult {
     stderr: String,
     return_code: Option<i32>,
     timed_out: bool,
-    #[allow(dead_code)]
-    truncated: bool,
+    /// chela#675: the interrupt cancelled the command (its process group was
+    /// torn down) before it could finish — distinct from a timeout or a
+    /// non-zero exit.
+    cancelled: bool,
+    /// chela#675 review r2: honesty markers PREPENDED to the failure preview —
+    /// what the output cannot say about itself (lost tail, cap, read error,
+    /// surviving leader), mirroring the agent path's
+    /// `interrupt-teardown-incomplete` rule.
+    notes: String,
+}
+
+/// chela#675: signal a process group this process created (the leader was
+/// spawned with `process_group(0)`, so pgid == leader pid).
+fn signal_group(pgid: i32, sig: libc::c_int) {
+    // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
+    unsafe {
+        libc::kill(-pgid, sig);
+    }
+}
+
+/// chela#675 review: whether the group still exists (kill(2) with signal 0).
+/// The grace loop may reap the leader before the final SIGKILL; signaling a
+/// recycled pgid would hit an unrelated group, so probe first — the same
+/// order `chela_providers::process_group::terminate` uses.
+fn group_alive(pgid: i32) -> bool {
+    // SAFETY: signal-0 probe on a group this process created; ESRCH means gone.
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+/// chela#675 review: bound on reaping the killed leader (the bash tool's
+/// reap grace). Waiting unbounded on `wait()` here is how the turn hang
+/// comes back — a leader that misses the SIGKILL window would block forever.
+const VERIFY_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// chela#675 review: bound on collecting a drained pipe. A process that
+/// escaped the command's group (`setsid`) keeps the pipe write-end open and
+/// would hold an unbounded `join()` forever — probe-proven in the review.
+const VERIFY_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// chela#675 review r2: capture cap for verify output, matching the bash
+/// tool's `MAX_CAPTURED_OUTPUT_BYTES` (chela#31) — a command that prints
+/// forever must not grow the captured buffer without bound.
+const VERIFY_CAPTURE_CAP_BYTES: usize = 10 * 1024 * 1024;
+
+/// chela#675 review: stated when the drain hit its bound — the output is
+/// partial, and the result says so instead of silently dropping the rest.
+const VERIFY_OUTPUT_LOST: &str =
+    "[verify output lost: drain abandoned — a process outside the command's group still holds the pipe]";
+
+/// chela#675 review r2: stated when the capture cap stopped the drain — the
+/// tail beyond the cap was not collected.
+const VERIFY_OUTPUT_TRUNCATED: &str =
+    "[verify output truncated at the capture cap — the rest was not collected]";
+
+/// chela#675 review r2: stated when the pipe read errored — distinct from EOF,
+/// so errored output is not presented as complete.
+const VERIFY_DRAIN_ERROR: &str = "[verify pipe read error: output may be incomplete]";
+
+/// chela#675 review r2: stated when the leader survived SIGKILL (D-state) and
+/// was not reaped — the user's stop did not take, mirroring the agent path's
+/// `interrupt-teardown-incomplete` honesty rule.
+const VERIFY_TEARDOWN_INCOMPLETE: &str =
+    "[verify teardown incomplete: the command survived SIGKILL and may still be running]";
+
+/// chela#675 review r2: shared drain state — why the collected output may not
+/// be the command's full output.
+struct DrainStatus {
+    truncated: std::sync::atomic::AtomicBool,
+    errored: std::sync::atomic::AtomicBool,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl DrainStatus {
+    fn new() -> Self {
+        Self {
+            truncated: std::sync::atomic::AtomicBool::new(false),
+            errored: std::sync::atomic::AtomicBool::new(false),
+            lost: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// chela#675 review r2: the collector's handle on a drain thread — `stop`
+/// releases an abandoned thread within one poll tick even when it is blocked
+/// waiting on an escapee-held pipe (the wait is poll-driven, so the flag is
+/// re-checked at least every [`VERIFY_POLL_TICK`]).
+#[derive(Clone)]
+struct DrainHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    status: std::sync::Arc<DrainStatus>,
+}
+
+/// chela#675 review r3: how often the drain thread re-checks `stop` while
+/// waiting for a readable pipe — a never-writing escapee (the `setsid` shape
+/// in the tests) blocks a bare `read()` forever, so the wait itself must be
+/// interruptible (probe-verified in the round-3 review: a stop-checked-only-
+/// between-reads thread stayed alive 3 s after abandon).
+const VERIFY_POLL_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// chela#675 review: drain a child pipe on a background thread, sending only
+/// each chunk's delta so the collector accumulates — the round-1 fix sent the
+/// whole accumulated buffer per chunk, which made capture quadratic in output
+/// size (probe-verified at 128× RSS on 2 MB of output). Deltas are raw bytes:
+/// the collector decodes the whole stream once, so a multi-byte UTF-8
+/// sequence straddling a chunk boundary does not become U+FFFD. The collector
+/// keeps the partial output even when the pipe stays open past its bound;
+/// past the capture cap the thread stops (and says so) instead of buffering
+/// forever.
+fn spawn_drain<R: std::io::Read + std::os::unix::io::AsRawFd + Send + 'static>(
+    pipe: Option<R>,
+) -> (std::sync::mpsc::Receiver<Vec<u8>>, DrainHandle) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let handle = DrainHandle {
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        status: std::sync::Arc::new(DrainStatus::new()),
+    };
+    let stop = std::sync::Arc::clone(&handle.stop);
+    let status = std::sync::Arc::clone(&handle.status);
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            let mut captured = 0usize;
+            loop {
+                if stop.load(Relaxed) {
+                    break;
+                }
+                // chela#675 review r3: poll with a tick timeout so `stop` is
+                // honored even when the pipe never becomes readable; a bare
+                // blocking `read()` would ignore the flag forever. A poll
+                // timeout (0) or EINTR (negative) loops back to the stop
+                // check; POLLERR/POLLHUP come back ready and the read below
+                // turns them into the `errored` marker or EOF.
+                let mut pfd = [libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                let ready =
+                    unsafe { libc::poll(pfd.as_mut_ptr(), 1, VERIFY_POLL_TICK.as_millis() as i32) };
+                if stop.load(Relaxed) {
+                    break;
+                }
+                if ready <= 0 {
+                    continue;
+                }
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let keep = n.min(VERIFY_CAPTURE_CAP_BYTES.saturating_sub(captured));
+                        let _ = tx.send(chunk[..keep].to_vec());
+                        captured += keep;
+                        if keep < n {
+                            status.truncated.store(true, Relaxed);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // chela#675 review r2: a read error is not EOF — the
+                        // output is partial, and the result must say so.
+                        status.errored.store(true, Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping tx tells the collector the thread is done; with delta
+        // accumulation, Disconnected means the accumulated output is complete.
+    });
+    (rx, handle)
+}
+
+/// chela#675 review: collect a drained pipe with a deadline. Accumulates the
+/// deltas the thread sent and decodes the whole stream once at the end, so a
+/// multi-byte UTF-8 sequence split across chunk boundaries is not corrupted
+/// into U+FFFD; marks the status when the pipe is still held past the bound.
+/// On abandon it also flips the thread's stop flag — poll-driven, so the
+/// abandoned thread exits within one tick instead of blocking forever on an
+/// escapee-held pipe.
+fn collect_drain(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    bound: std::time::Duration,
+    handle: &DrainHandle,
+) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let deadline = std::time::Instant::now() + bound;
+    let mut last: Vec<u8> = Vec::new();
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            handle.status.lost.store(true, Relaxed);
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(delta) => last.extend_from_slice(&delta),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                handle.status.lost.store(true, Relaxed);
+                break;
+            }
+        }
+    }
+    handle.stop.store(true, Relaxed);
+    String::from_utf8_lossy(&last).into_owned()
+}
+
+/// chela#675 review r2: the honesty markers for a torn-down verify command —
+/// what the collected output cannot say about itself (lost tail, cap, read
+/// error, surviving leader). Empty when the output is complete.
+fn teardown_notes(statuses: [&DrainStatus; 2], reaped: bool) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut notes = String::new();
+    let mut push = |marker: &str| {
+        notes.push_str(marker);
+        notes.push(' ');
+    };
+    if statuses.iter().any(|s| s.lost.load(Relaxed)) {
+        push(VERIFY_OUTPUT_LOST);
+    }
+    if statuses.iter().any(|s| s.truncated.load(Relaxed)) {
+        push(VERIFY_OUTPUT_TRUNCATED);
+    }
+    if statuses.iter().any(|s| s.errored.load(Relaxed)) {
+        push(VERIFY_DRAIN_ERROR);
+    }
+    if !reaped {
+        push(VERIFY_TEARDOWN_INCOMPLETE);
+    }
+    notes
+}
+
+/// chela#675 review r2: the failure preview for a verify command, with the
+/// honesty markers PREPENDED — both call sites show only the first 500 chars,
+/// so a marker appended to a long partial output never reaches the model (the
+/// lost-output signal must survive the truncation, not fight it).
+fn verify_failure_preview(result: &VerifyCommandResult) -> String {
+    format!("{}{}", result.notes, verify_output_body(result))
+}
+
+/// chela#675 review r5: the 500-char output body WITHOUT the honesty-notes
+/// prefix — the interrupted/timed-out arms already carry `note_suffix`, so
+/// they append the captured output alone instead of duplicating the notes.
+fn verify_output_body(result: &VerifyCommandResult) -> String {
+    let body = if result.stderr.is_empty() {
+        &result.stdout
+    } else {
+        &result.stderr
+    };
+    body.chars().take(500).collect()
+}
+
+/// chela#675 review r3: honesty markers appended to an interrupted or timed
+/// out verify result — the cancelled/timed-out arms have no preview to
+/// prepend to, and an empty notes field must add nothing.
+fn note_suffix(notes: &str) -> String {
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n{notes}")
+    }
+}
+
+/// chela#675 review r5: honesty caveats collected from commands that passed
+/// earlier in the same verify batch must not vanish when the batch ends
+/// Failed or Interrupted — append them under their own prefix.
+fn append_passing_caveats(failures: &mut Vec<String>, passing_notes: &[String]) {
+    if !passing_notes.is_empty() {
+        failures.push(format!(
+            "[caveats from earlier commands]\n{}",
+            passing_notes.join("\n")
+        ));
+    }
+}
+
+/// chela#675 review: reap the killed child within a bound; `false` means it
+/// did not die in time — the caller reports that via the result's honesty
+/// markers, never by an unbounded wait.
+fn reap_bounded(child: &mut std::process::Child, grace: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.try_wait().is_ok_and(|status| status.is_some())
 }
 
 /// chela#287: run a verification command directly via `std::process::Command`,
 /// bypassing tool_executor (intentionally no policy gate, no cache interaction).
 /// Operator-configured commands are kernel-internal, not model-initiated.
 /// 120s timeout matching the bash tool's default — a hung command is killed.
-fn run_verify_command(command: &str) -> VerifyCommandResult {
-    use std::io::Read;
+/// chela#675: the command is its own process group and, when `token` is
+/// installed and cancelled, is torn down like the bash tool's tree
+/// (group SIGTERM → [`TERM_GRACE`] → SIGKILL) instead of running on.
+fn run_verify_command(
+    command: &str,
+    token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -935,6 +1225,7 @@ fn run_verify_command(command: &str) -> VerifyCommandResult {
         .arg(command)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
@@ -944,40 +1235,52 @@ fn run_verify_command(command: &str) -> VerifyCommandResult {
                 stderr: e.to_string(),
                 return_code: Some(-1),
                 timed_out: false,
-                truncated: false,
+                cancelled: false,
+                notes: String::new(),
             };
         }
     };
+    let pgid = child.id() as i32;
 
     // Drain stdout/stderr on background threads to prevent pipe-buffer
     // deadlock (Linux default 64KB). Without this, a child writing >64KB
-    // blocks on write() and never exits, causing a spurious timeout.
+    // blocks on write() and never exits, causing a spurious timeout. The
+    // collectors below are bounded (VERIFY_DRAIN_BOUND): a `setsid` escapee
+    // keeps the pipe write-end open after the group dies, and an unbounded
+    // join() on that pipe is how a turn hang comes back (chela#675 review).
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_string(&mut buf);
-        }
-        buf
-    });
+    let (stdout_rx, stdout_drain) = spawn_drain(stdout_pipe);
+    let (stderr_rx, stderr_drain) = spawn_drain(stderr_pipe);
 
     let timeout = Duration::from_secs(120);
     let start = Instant::now();
 
+    // chela#675 review: shared teardown — SIGKILL whatever is left of the
+    // group (only if it still exists: the grace loop may have reaped the
+    // leader, and signaling a recycled pgid would hit an unrelated group),
+    // reap the child within a bound, then collect the pipes with a deadline.
+    // chela#675 review r2: the returned notes carry the honesty markers — a
+    // leader that survived SIGKILL (`reaped == false`) is stated in the
+    // result, the same way the agent path reports teardown incompleteness,
+    // instead of being dropped on the floor.
+    let teardown = |child: &mut std::process::Child| -> (String, String, String) {
+        if group_alive(pgid) {
+            signal_group(pgid, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let reaped = reap_bounded(child, VERIFY_REAP_GRACE);
+        let stdout = collect_drain(&stdout_rx, VERIFY_DRAIN_BOUND, &stdout_drain);
+        let stderr = collect_drain(&stderr_rx, VERIFY_DRAIN_BOUND, &stderr_drain);
+        let notes = teardown_notes([&stdout_drain.status, &stderr_drain.status], reaped);
+        (stdout, stderr, notes)
+    };
+
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = stdout_thread.join().unwrap_or_default();
-                let stderr = stderr_thread.join().unwrap_or_default();
+                let stdout = collect_drain(&stdout_rx, VERIFY_DRAIN_BOUND, &stdout_drain);
+                let stderr = collect_drain(&stderr_rx, VERIFY_DRAIN_BOUND, &stderr_drain);
                 let return_code = if status.success() {
                     None
                 } else {
@@ -988,34 +1291,65 @@ fn run_verify_command(command: &str) -> VerifyCommandResult {
                     stderr,
                     return_code,
                     timed_out: false,
-                    truncated: false,
+                    cancelled: false,
+                    notes: teardown_notes([&stdout_drain.status, &stderr_drain.status], true),
                 };
             }
             Ok(None) => {
+                // chela#675: the interrupt ends the verify command the same
+                // way it ends a bash tool's tree — group SIGTERM, TERM_GRACE
+                // for exit, then SIGKILL whatever is left — instead of letting
+                // it run past the user's stop.
+                if token.is_some_and(crate::interrupt::CancellationToken::is_cancelled) {
+                    signal_group(pgid, libc::SIGTERM);
+                    let grace = Instant::now() + crate::interrupt::TERM_GRACE;
+                    while Instant::now() < grace
+                        && child.try_wait().is_ok_and(|status| status.is_none())
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let (stdout, stderr, notes) = teardown(&mut child);
+                    return VerifyCommandResult {
+                        stdout,
+                        stderr,
+                        return_code: None,
+                        timed_out: false,
+                        cancelled: true,
+                        notes,
+                    };
+                }
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let stdout = stdout_thread.join().unwrap_or_default();
-                    let stderr = stderr_thread.join().unwrap_or_default();
+                    // The child is a group leader now: kill the whole group, not
+                    // only the leader (a background child of the command must
+                    // not outlive the timeout).
+                    let (stdout, stderr, notes) = teardown(&mut child);
                     return VerifyCommandResult {
                         stdout,
                         stderr,
                         return_code: None,
                         timed_out: true,
-                        truncated: false,
+                        cancelled: false,
+                        notes,
                     };
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(crate::interrupt::POLL_INTERVAL);
             }
             Err(e) => {
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                // chela#675 review: a try_wait error used to skip teardown
+                // entirely — the group kept running and the pipes kept the
+                // threads alive. Kill the group and reap the child like the
+                // cancel path does, then report the error.
+                let (stdout, stderr, notes) = teardown(&mut child);
+                let mut stderr = stderr;
+                stderr.push('\n');
+                stderr.push_str(&e.to_string());
                 return VerifyCommandResult {
-                    stdout: String::new(),
-                    stderr: e.to_string(),
+                    stdout,
+                    stderr,
                     return_code: Some(-1),
                     timed_out: false,
-                    truncated: false,
+                    cancelled: false,
+                    notes,
                 };
             }
         }
@@ -1024,8 +1358,16 @@ fn run_verify_command(command: &str) -> VerifyCommandResult {
 
 /// chela#287: outcome of the verify-before-done gate.
 enum VerifyResult {
-    Passed,
+    /// chela#675 review r4: a passing gate still discloses the honesty notes
+    /// its commands computed (drain abandoned on an escapee-held pipe, cap
+    /// cut) — the caveats reach the model-visible tool_result without
+    /// flipping the pass into a failure.
+    Passed(Vec<String>),
     Failed(Vec<String>),
+    /// chela#675 review: the gate stopped because the turn was interrupted —
+    /// not a verification failure, so it must not count against
+    /// max_verify_attempts.
+    Interrupted(Vec<String>),
 }
 
 /// chela#287: append text to a tool result message's output field.
@@ -1041,6 +1383,11 @@ fn append_to_tool_result(msg: &mut ConversationMessage, text: &str) {
 /// `chela-tools` re-exports this one so the name cannot drift between the crate that
 /// declares the tool and the crate that acts on it.
 pub const DONE_TOOL: &str = "done";
+
+/// chela#675: the tool_result text for a tool_use the interrupt answered
+/// without running it — both the between-tools skip and the execute_tracked
+/// race refusal (one wording, so a reader cannot think they differ).
+const INTERRUPT_NOT_STARTED: &str = "interrupted before this tool ran";
 
 /// Whether a [`DONE_TOOL`] call claims the task SUCCEEDED, given the `success` field that
 /// call carried (`None` when the field was absent).
@@ -1954,6 +2301,13 @@ where
             .interrupt_token
             .as_ref()
             .map(|token| token.enter_tool(&allowed[0].1));
+        // chela#675: same window as `execute_tracked` — an interrupt between
+        // the between-tools poll and this batch must not start the run. The
+        // loop's per-call `prefetched.remove().unwrap_or_else(execute_tracked)`
+        // then refuses each call individually.
+        if self.interrupt_ends_turn(false) {
+            return;
+        }
         for ((id, _, _), result) in allowed
             .iter()
             .zip(self.tool_executor.execute_batch(&allowed))
@@ -1972,6 +2326,15 @@ where
             .interrupt_token
             .as_ref()
             .map(|token| token.enter_tool(tool_name));
+        // chela#675: the between-tools poll ran before policy evaluation; an
+        // interrupt that landed inside that window must not START a
+        // non-pre-emptible tool (it would run to completion after the user
+        // asked to stop, and its `interrupt_pending` was already missed).
+        // enter_tool FIRST, then re-check: a cancelled token here means the
+        // interrupt hit inside this window.
+        if self.interrupt_ends_turn(false) {
+            return Err(ToolError::new(INTERRUPT_NOT_STARTED));
+        }
         self.tool_executor.execute_call(call_id, tool_name, input)
     }
 
@@ -2173,30 +2536,88 @@ where
         }
 
         // Check 2: verify_commands via VerifyCommandRunner (bypasses policy)
+        // chela#675 review: an interrupted turn is not a verification
+        // failure. Check before spawning (a cancelled turn must not start
+        // another subprocess) and stop after the first cancelled command.
+        let mut interrupted = false;
+        let mut passing_notes = Vec::new();
         for cmd in &self.verify_config.verify_commands.clone() {
+            if self.interrupt_ends_turn(false) {
+                interrupted = true;
+                failures.push(format!(
+                    "verify command interrupted (turn stopped): `{cmd}`"
+                ));
+                break;
+            }
             self.observer.on_verify_command(cmd);
-            let result = run_verify_command(cmd);
-            if result.timed_out {
-                failures.push(format!("verify command timed out: `{cmd}`"));
+            let result = run_verify_command(cmd, self.interrupt_token.as_ref());
+            if result.cancelled {
+                // chela#675: the interrupt tore the command down; the turn
+                // ends Interrupted at the next poll — record why, not a
+                // plain failure.
+                // chela#675 review r3: the honesty markers travel with the
+                // interrupted result too — a leader that survived SIGKILL or
+                // a drain abandoned on an escapee-held pipe must not look
+                // like a plain "interrupted" that took.
+                interrupted = true;
+                let mut msg = format!(
+                    "verify command interrupted: `{cmd}`{}",
+                    note_suffix(&result.notes)
+                );
+                let preview = verify_output_body(&result);
+                if !preview.is_empty() {
+                    // chela#675 review r5: the drains captured output before
+                    // the teardown ran; a bounded preview explains the hang.
+                    msg.push_str("\npartial output before teardown:\n");
+                    msg.push_str(&preview);
+                }
+                failures.push(msg);
+                break;
+            } else if result.timed_out {
+                let mut msg = format!(
+                    "verify command timed out: `{cmd}`{}",
+                    note_suffix(&result.notes)
+                );
+                let preview = verify_output_body(&result);
+                if !preview.is_empty() {
+                    msg.push_str("\npartial output before timeout:\n");
+                    msg.push_str(&preview);
+                }
+                failures.push(msg);
             } else if let Some(code) = result.return_code {
-                let output_preview = if result.stderr.is_empty() {
-                    result.stdout.chars().take(500).collect::<String>()
-                } else {
-                    result.stderr.chars().take(500).collect::<String>()
-                };
+                // chela#675 review r2: the preview carries the honesty markers
+                // (lost tail, cap, read error, surviving leader) BEFORE the
+                // 500-char cut, so a long partial output still says so.
+                let output_preview = verify_failure_preview(&result);
                 failures.push(format!(
                     "verify command failed (exit {}): `{cmd}`\n{}",
                     code, output_preview
+                ));
+            } else if !result.notes.is_empty() {
+                // chela#675 review r4: a PASSING command whose honesty notes
+                // are non-empty (drain abandoned on an escapee-held pipe,
+                // output cut at the cap) still discloses the caveat — the
+                // gate passes, the note reaches the model-visible result.
+                passing_notes.push(format!(
+                    "verify command passed with caveats: `{cmd}`{}",
+                    note_suffix(&result.notes)
                 ));
             }
         }
 
         self.observer
-            .on_verify_result(failures.is_empty(), &failures);
+            .on_verify_result(!interrupted && failures.is_empty(), &failures);
 
-        if failures.is_empty() {
-            VerifyResult::Passed
+        if interrupted {
+            // chela#675 review r5: Failed/Interrupted carry only failures —
+            // caveats from earlier passing commands travel under their own
+            // prefix so they are not dropped.
+            append_passing_caveats(&mut failures, &passing_notes);
+            VerifyResult::Interrupted(failures)
+        } else if failures.is_empty() {
+            VerifyResult::Passed(passing_notes)
         } else {
+            append_passing_caveats(&mut failures, &passing_notes);
             VerifyResult::Failed(failures)
         }
     }
@@ -4036,10 +4457,11 @@ where
                 if self.interrupt_ends_turn(false) {
                     let skipped = std::iter::once((tool_use_id, tool_name, input)).chain(pending);
                     for (id, name, _) in skipped {
-                        const SKIPPED: &str = "interrupted before this tool ran";
                         // The wire saw this tool_call; close it on the wire too.
-                        self.observer.on_tool_result(&id, SKIPPED, true);
-                        let result = ConversationMessage::tool_result(id, name, SKIPPED, true);
+                        self.observer
+                            .on_tool_result(&id, INTERRUPT_NOT_STARTED, true);
+                        let result =
+                            ConversationMessage::tool_result(id, name, INTERRUPT_NOT_STARTED, true);
                         self.session.push(result.clone());
                         tool_results.push(result);
                     }
@@ -4201,7 +4623,13 @@ where
                                         Err(error) => {
                                             let mut text = error.to_string();
                                             // Review S2: one chela hint per result.
-                                            if !text.contains("[chela]") {
+                                            // chela#675: under an interrupt the turn
+                                            // ends at once — a retry hint would
+                                            // misdirect (the model cannot act on the
+                                            // error; the run is being stopped).
+                                            if !text.contains("[chela]")
+                                                && !self.interrupt_ends_turn(false)
+                                            {
                                                 text.push_str(
                                                 "\n[chela] Tool failed — investigate the error \
                                                  above before retrying with different parameters.",
@@ -4307,18 +4735,59 @@ where
                 {
                     #[allow(clippy::unnecessary_unwrap)]
                     let test_cmd = self.verify_config.test_after_edit.as_ref().unwrap();
-                    let test_result = run_verify_command(test_cmd);
-                    let test_output = if test_result.timed_out {
-                        format!("\n\n[auto-test: `{test_cmd}` TIMED OUT]")
+                    // chela#675 review: a cancelled turn must not spawn another
+                    // subprocess — report the skip without running the command.
+                    let test_result = if self.interrupt_ends_turn(false) {
+                        VerifyCommandResult {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            return_code: None,
+                            timed_out: false,
+                            cancelled: true,
+                            notes: String::new(),
+                        }
+                    } else {
+                        run_verify_command(test_cmd, self.interrupt_token.as_ref())
+                    };
+                    let test_output = if test_result.cancelled {
+                        // chela#675 review r3: the honesty markers travel with
+                        // the interrupted/timed-out auto-test result too.
+                        // chela#675 review r5: captured output is not dropped —
+                        // a bounded preview rides along (empty when the
+                        // interrupt fired before spawn, so nothing is added).
+                        let mut out = format!(
+                            "\n\n[auto-test: `{test_cmd}` INTERRUPTED]{}",
+                            note_suffix(&test_result.notes)
+                        );
+                        let preview = verify_output_body(&test_result);
+                        if !preview.is_empty() {
+                            out.push_str("\npartial output before teardown:\n");
+                            out.push_str(&preview);
+                        }
+                        out
+                    } else if test_result.timed_out {
+                        let mut out = format!(
+                            "\n\n[auto-test: `{test_cmd}` TIMED OUT]{}",
+                            note_suffix(&test_result.notes)
+                        );
+                        let preview = verify_output_body(&test_result);
+                        if !preview.is_empty() {
+                            out.push_str("\npartial output before timeout:\n");
+                            out.push_str(&preview);
+                        }
+                        out
                     } else if let Some(code) = test_result.return_code {
-                        let preview = if test_result.stderr.is_empty() {
-                            test_result.stdout.chars().take(500).collect::<String>()
-                        } else {
-                            test_result.stderr.chars().take(500).collect::<String>()
-                        };
+                        // chela#675 review r2: honesty markers before the cut.
+                        let preview = verify_failure_preview(&test_result);
                         format!("\n\n[auto-test: `{test_cmd}` FAILED (exit {code})]\n{preview}")
                     } else {
-                        format!("\n\n[auto-test: `{test_cmd}` PASSED]")
+                        // chela#675 review r4: a passing auto-test whose drain
+                        // was abandoned or output cut still discloses the
+                        // caveat, like the other four arms.
+                        format!(
+                            "\n\n[auto-test: `{test_cmd}` PASSED]{}",
+                            note_suffix(&test_result.notes)
+                        )
                     };
                     append_to_tool_result(&mut result_message, &test_output);
                 }
@@ -4367,11 +4836,49 @@ where
 
                             if self.should_verify_done(skip_verify) {
                                 match self.run_verify_checks() {
-                                    VerifyResult::Passed => {
+                                    VerifyResult::Passed(passing_notes) => {
+                                        // chela#675 review r4: a passing gate
+                                        // with honesty notes (escapee-held
+                                        // pipe, cap cut) still discloses them
+                                        // — appended to the done tool_result
+                                        // (session + model) without flipping
+                                        // the pass into a failure.
+                                        if !passing_notes.is_empty() {
+                                            let caveat = format!(
+                                                "\n\n[verify passed with caveats]\n{}",
+                                                passing_notes.join("\n")
+                                            );
+                                            append_to_tool_result(&mut result_message, &caveat);
+                                        }
                                         if let Some(ref mut ts) = self.task_state {
                                             ts.phase = TaskPhase::Done;
                                         }
                                         done_outcome = Some(true);
+                                    }
+                                    VerifyResult::Interrupted(failures) => {
+                                        // chela#675 review: an interrupted gate is
+                                        // not a failed attempt — the turn ends
+                                        // Interrupted at the next poll, and burning
+                                        // verify_attempt_count here would let
+                                        // repeated interrupts exhaust the attempts
+                                        // and route a later done into the "gave
+                                        // up" branch (done succeeding unverified).
+                                        if let Some(ref mut ts) = self.task_state {
+                                            ts.phase = TaskPhase::Executing;
+                                        }
+                                        let error_msg = format!(
+                                            "Verification interrupted (turn stopped; not counted against attempts):\n{}",
+                                            failures.join("\n")
+                                        );
+                                        let error_result = ConversationMessage::tool_result(
+                                            tool_use_id.clone(),
+                                            tool_name_for_annotation.clone(),
+                                            error_msg,
+                                            true,
+                                        );
+                                        self.session.push(error_result.clone());
+                                        tool_results.push(error_result);
+                                        continue;
                                     }
                                     VerifyResult::Failed(failures) => {
                                         self.verify_attempt_count += 1;
@@ -5261,7 +5768,7 @@ mod tests {
         apply_task_tool_call, done_reported_success, phase_recall_query, reported_success_field,
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, SkillExecution,
         SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd,
-        TurnObserver, TurnSummary, DONE_TOOL,
+        TurnObserver, TurnSummary, DONE_TOOL, INTERRUPT_NOT_STARTED,
     };
     use crate::compact::CompactionConfig;
     use crate::permissions::PermissionPolicy;
@@ -6616,6 +7123,389 @@ mod tests {
         assert_eq!(token.pending_tool(), None, "cleared once the tool returned");
     }
 
+    /// chela#675: the between-tools poll runs BEFORE policy evaluation, so an
+    /// interrupt that lands inside the window between the poll and the tool
+    /// (simulated here by the policy engine's `check`, which sits exactly
+    /// there) must not START a non-pre-emptible tool: it would run to
+    /// completion after the user asked to stop, and its `interrupt_pending`
+    /// was already missed by `interrupt_now`. `execute_tracked` records the
+    /// pending tool first, then re-checks the token and refuses.
+    #[test]
+    fn an_interrupt_inside_the_window_between_the_poll_and_the_tool_never_starts_it() {
+        struct OneTool {
+            calls: usize,
+        }
+        impl ApiClient for OneTool {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                assert_eq!(
+                    self.calls, 1,
+                    "the interrupted turn makes no second request"
+                );
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "read_file".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        /// The interrupt arrives while the kernel is inside the race window:
+        /// the between-tools poll has already passed, `execute_tracked` has
+        /// not run yet.
+        struct CancelDuringPolicy {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl PolicyEngine for CancelDuringPolicy {
+            fn check(
+                &self,
+                _tool_name: &str,
+                _input: &serde_json::Value,
+                _ctx: Option<&PolicyContext>,
+            ) -> PolicyDecision {
+                self.token.cancel();
+                PolicyDecision::Allow
+            }
+            fn policy_id(&self) -> &'static str {
+                "allow-all"
+            }
+        }
+        struct MustNotRun;
+        impl ToolExecutor for MustNotRun {
+            fn execute(&mut self, tool_name: &str, _input: &str) -> Result<String, ToolError> {
+                Err(ToolError::new(format!(
+                    "{tool_name} must never run under an interrupt"
+                )))
+            }
+        }
+        impl SkillPreparer for MustNotRun {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("unsupported".to_string()))
+            }
+        }
+
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneTool { calls: 0 },
+            MustNotRun,
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_policy_engine(Box::new(CancelDuringPolicy {
+            token: token.clone(),
+        }));
+        runtime.with_interrupt_token(token.clone());
+
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert!(
+            summary
+                .tool_results
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .any(|b| matches!(
+                    b,
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        tool_name: _,
+                        is_error: true,
+                        output,
+                    } if tool_use_id == "tool-1" && output == INTERRUPT_NOT_STARTED
+                )),
+            "the refused tool_use gets the not-started error tool_result"
+        );
+        assert_eq!(
+            token.pending_tool(),
+            None,
+            "the refused tool never stays recorded as pending"
+        );
+    }
+
+    /// chela#675 review: a tool error under an active interrupt carries no
+    /// retry hint — the turn is ending, so "investigate the error" would
+    /// misdirect a model that cannot act on it.
+    #[test]
+    fn a_tool_error_under_an_interrupt_carries_no_retry_hint() {
+        struct OneTool {
+            calls: usize,
+        }
+        impl ApiClient for OneTool {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                assert_eq!(
+                    self.calls, 1,
+                    "the interrupted turn makes no second request"
+                );
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "work".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        struct CancelThenFail {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ToolExecutor for CancelThenFail {
+            fn execute(&mut self, _tool_name: &str, _input: &str) -> Result<String, ToolError> {
+                self.token.cancel();
+                Err(ToolError::new("boom"))
+            }
+        }
+        impl SkillPreparer for CancelThenFail {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("unsupported".to_string()))
+            }
+        }
+
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneTool { calls: 0 },
+            CancelThenFail {
+                token: token.clone(),
+            },
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        let output = summary
+            .tool_results
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    ..
+                } if tool_use_id == "tool-1" => Some(output.clone()),
+                _ => None,
+            })
+            .expect("tool-1 has a result");
+        assert!(
+            output.contains("boom"),
+            "the real error reaches the model: {output:?}"
+        );
+        assert!(
+            !output.contains("investigate the error"),
+            "no retry hint under an interrupt: {output:?}"
+        );
+    }
+
+    /// chela#675: a kernel verification subprocess is bound by the interrupt —
+    /// the token cancels it, its process group is torn down (SIGTERM → grace
+    /// → SIGKILL, so background children of the command die too), the wait
+    /// returns bounded, and the result reports `cancelled`.
+    #[test]
+    fn a_cancelled_verify_command_is_terminated_with_its_group() {
+        use std::time::{Duration, Instant};
+
+        fn marker_alive(marker: &str) -> bool {
+            std::fs::read_dir("/proc")
+                .expect("/proc")
+                .filter_map(Result::ok)
+                .filter_map(|e| std::fs::read_to_string(e.path().join("cmdline")).ok())
+                .any(|cmdline| cmdline.replace('\0', " ").contains(marker))
+        }
+        // `sleep 1987654` stands in for a long verify command. The unlikely
+        // durations double as argv markers for the survivor scan (a `#`
+        // comment would swallow the `&` and make the scan vacuous), and two
+        // distinct commands keep bash from exec-optimizing the last one.
+        let command = "sleep 1987654 & sleep 1987655";
+
+        let token = crate::interrupt::CancellationToken::new();
+        let canceler = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            canceler.cancel();
+        });
+        let start = Instant::now();
+        let result = super::run_verify_command(command, Some(&token));
+        let took = start.elapsed();
+        assert!(
+            result.cancelled,
+            "the cancel is reported, not a plain failure"
+        );
+        assert!(
+            took < Duration::from_secs(6),
+            "the teardown stays within the interrupt bound ({took:?})"
+        );
+        // Settle: SIGKILLed members may take a moment to be reaped by init.
+        let settle = Instant::now();
+        while marker_alive("sleep 198765") && settle.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !marker_alive("sleep 198765"),
+            "a member of the verify command's group survived the interrupt"
+        );
+
+        // Controls: no token, or a token that is never cancelled, runs the
+        // command to completion with `cancelled` false.
+        assert!(!super::run_verify_command("true", None).cancelled);
+        let quiet = crate::interrupt::CancellationToken::new();
+        assert!(!super::run_verify_command("true", Some(&quiet)).cancelled);
+    }
+
+    /// chela#675 review (Critical): a process that escapes the command's
+    /// process group with `setsid -f` keeps the pipe write-ends open after
+    /// the group is killed. The drain must be bounded or the turn hangs
+    /// forever — the collector abandons the pipe at VERIFY_DRAIN_BOUND and
+    /// the partial output says so.
+    #[test]
+    fn a_setsid_escapee_holding_the_pipe_cannot_hang_the_cancel() {
+        use std::time::{Duration, Instant};
+
+        fn survivor_pids(marker: &str) -> Vec<i32> {
+            std::fs::read_dir("/proc")
+                .expect("/proc")
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let path = e.path();
+                    let pid: i32 = e.file_name().to_string_lossy().parse().ok()?;
+                    std::fs::read_to_string(path.join("cmdline"))
+                        .ok()
+                        .map(|c| (pid, c))
+                })
+                .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
+                .map(|(pid, _)| pid)
+                .collect()
+        }
+        fn kill_survivors(marker: &str) {
+            for pid in survivor_pids(marker) {
+                // SAFETY: killing a sleep spawned by this very test.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        // `setsid -f` forks into a new session (outside the command's process
+        // group, so the group SIGKILL misses it) while keeping stdout/stderr
+        // pointing at the pipes. The `exec` marker sleep is the killed leader.
+        let command = "setsid -f sleep 2987651; exec sleep 2987652";
+
+        let token = crate::interrupt::CancellationToken::new();
+        let canceler = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            canceler.cancel();
+        });
+        let start = Instant::now();
+        let result = super::run_verify_command(command, Some(&token));
+        let took = start.elapsed();
+        kill_survivors("sleep 2987651");
+        assert!(
+            result.cancelled,
+            "the cancel is reported even with an escapee holding the pipes"
+        );
+        assert!(
+            took < Duration::from_secs(10),
+            "the bounded drain must end the wait, not hang on the escapee ({took:?})"
+        );
+        assert!(
+            result.notes.contains("drain abandoned"),
+            "the abandoned drain says its output is partial (in the notes, before the preview cut): {:?}",
+            result.notes
+        );
+        let settle = Instant::now();
+        while !survivor_pids("sleep 2987651").is_empty()
+            && settle.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            kill_survivors("sleep 2987651");
+        }
+        assert!(
+            survivor_pids("sleep 2987651").is_empty(),
+            "the escapee must be cleaned up even after the assertion passes"
+        );
+    }
+
+    /// chela#675 review r2 (Important): the drain sends per-chunk deltas and
+    /// the collector accumulates — large output arrives complete and in order
+    /// (the round-1 fix resent the whole buffer per chunk, which was quadratic
+    /// in memory: 2 MB of output peaked at 128× RSS).
+    #[test]
+    fn a_verify_commands_large_output_is_captured_complete_and_in_order() {
+        let result =
+            super::run_verify_command("for i in $(seq 1 20000); do echo \"line-$i\"; done", None);
+        assert!(result.return_code.is_none(), "the command exits cleanly");
+        assert!(result.notes.is_empty(), "complete output carries no notes");
+        assert!(
+            result.stdout.starts_with("line-1\n"),
+            "the first chunk is not lost or reordered: {:?}",
+            result.stdout.chars().take(40).collect::<String>()
+        );
+        assert!(
+            result.stdout.ends_with("line-20000\n"),
+            "the last chunk is not lost or reordered: {:?}",
+            result.stdout.chars().rev().take(40).collect::<String>()
+        );
+        assert_eq!(
+            result.stdout.lines().count(),
+            20000,
+            "every delta is accumulated exactly once"
+        );
+    }
+
+    /// chela#675 review r2: output past the capture cap is cut at the cap and
+    /// the result says so — the sibling bash tool has had this cap since
+    /// chela#31; a command printing forever must not grow memory unbounded.
+    #[test]
+    fn a_verify_commands_output_past_the_capture_cap_is_cut_and_marked() {
+        // 11 MB through `head | tr` — more than VERIFY_CAPTURE_CAP_BYTES
+        // (10 MiB), fast to produce, and all one repeated char so the cut
+        // size is exact. The producer dies of SIGPIPE when the capped drain
+        // stops reading — that is the cap working, not a command failure.
+        let result = super::run_verify_command("head -c 11000000 /dev/zero | tr '\\0' x", None);
+        assert!(
+            !result.cancelled && !result.timed_out,
+            "the cap ends the capture, not a timeout or a cancel"
+        );
+        assert!(
+            result.notes.contains("truncated at the capture cap"),
+            "the notes say the tail was not collected: {:?}",
+            result.notes
+        );
+        assert_eq!(
+            result.stdout.chars().count(),
+            super::VERIFY_CAPTURE_CAP_BYTES,
+            "the capture stops at the cap"
+        );
+    }
+
+    /// chela#675 review r3: multi-byte UTF-8 straddling the 8 KiB chunk seams
+    /// decodes intact — the collector decodes the whole stream once, so Thai
+    /// output does not grow U+FFFD replacement characters at chunk boundaries
+    /// (probe-verified in the round-3 review: per-chunk lossy conversion
+    /// corrupted a clean 18,000-byte Thai string at both seams).
+    #[test]
+    fn a_verify_commands_multibyte_output_survives_chunk_seams() {
+        // 6000 × "ก" = 18000 bytes — both 8192-byte seams land mid-character
+        // (8192 is not a multiple of 3), so per-chunk decoding would corrupt.
+        let result = super::run_verify_command("printf 'ก%.0s' $(seq 1 6000)", None);
+        assert!(result.return_code.is_none(), "the command exits cleanly");
+        assert!(result.notes.is_empty(), "complete output carries no notes");
+        assert_eq!(
+            result.stdout.chars().filter(|c| *c == '\u{FFFD}').count(),
+            0,
+            "no replacement characters at chunk seams"
+        );
+        assert_eq!(
+            result.stdout.chars().count(),
+            6000,
+            "every Thai character survives the chunked capture"
+        );
+    }
+
     /// chela#651 P1a: an interrupt that lands before a turn starts is NOT
     /// erased by `run_turn` (only the supervisor re-arms the token): the turn
     /// ends `Interrupted` at the loop-top poll, before any provider call.
@@ -7248,6 +8138,90 @@ mod tests {
         message_len: usize,
     ) -> ConversationRuntime<CompactingApi, StaticToolExecutor> {
         runtime_at_occupancy(message_count, message_len, 900)
+    }
+
+    /// chela#675 (the #669 r5/r6 review Low): a proactive compaction that
+    /// COMPLETES while an interrupt is pending still applies its exhaustion
+    /// verdict — the terminal exhaustion wins, and the turn ends
+    /// `ContextExhausted`, not `Interrupted`. The overflow path pins the same
+    /// precedence (`precedence_a_completed_exhausting_compaction_wins_over_an_interrupt`);
+    /// this pins the proactive path through `compact_now`'s own
+    /// `interrupt_ends_turn` check. The summariser request is answered
+    /// normally here; the interrupt lands during it.
+    #[test]
+    fn a_completed_exhausting_proactive_compaction_wins_over_an_interrupt() {
+        struct SummaryThenInterrupted {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for SummaryThenInterrupted {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.token.cancel(); // the interrupt lands during the summarisation...
+                    return Ok(finished(vec![
+                        // ...but the summary COMPLETES, so the compaction is applied.
+                        AssistantEvent::TextDelta("they did some work".to_string()),
+                        AssistantEvent::Usage(TokenUsage {
+                            input_tokens: 5,
+                            output_tokens: 3,
+                            ..TokenUsage::default()
+                        }),
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 900,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(40_000)));
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            SummaryThenInterrupted {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000) // 900 reported tokens: compaction runs after turn 1
+        .with_compaction_config(CompactionConfig {
+            preserve_recent_messages: 8, // the preserved window stays over target
+            ..CompactionConfig::default()
+        })
+        .with_max_iterations(4); // a regression fails here instead of spinning
+        runtime.with_interrupt_token(token.clone());
+
+        let summary = runtime
+            .run_turn("go")
+            .expect("terminal exhaustion is Ok, not an error");
+        assert_eq!(
+            summary.ended,
+            TurnEnd::ContextExhausted,
+            "the completed compaction's exhaustion verdict outranks the interrupt"
+        );
+        assert!(summary.context_exhausted);
+        assert!(
+            runtime.session().messages.len() < 22,
+            "the completed compaction was not applied: {} messages",
+            runtime.session().messages.len()
+        );
     }
 
     /// `input_tokens` against a 1000-token window, so the number IS the occupancy percent.
@@ -11493,8 +12467,9 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
     mod verify_before_done_tests {
         use super::super::{
-            ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
-            StaticToolExecutor, StreamOutcome, TurnEnd, DONE_TOOL,
+            append_passing_caveats, verify_failure_preview, verify_output_body, ApiClient,
+            ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, StaticToolExecutor,
+            StreamOutcome, TurnEnd, VerifyCommandResult, DONE_TOOL,
         };
         use crate::config::VerifyConfig;
         use crate::permissions::PermissionPolicy;
@@ -11642,6 +12617,315 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
             assert_eq!(summary.iterations, 1, "done accepted on first try");
             assert_eq!(summary.ended, TurnEnd::Done);
+        }
+
+        /// chela#675 review r3 (Important): the honesty markers on a
+        /// cancelled verify result reach the gate's failure text — the
+        /// round-2 fix computed the notes but the cancelled/timed-out
+        /// consumer arms dropped them, so a stop that abandoned a drain on
+        /// an escapee-held pipe looked like a plain "interrupted" that took.
+        #[test]
+        fn a_cancelled_verify_gate_failure_carries_the_honesty_notes() {
+            use std::time::{Duration, Instant};
+
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                std::fs::read_dir("/proc")
+                    .expect("/proc")
+                    .filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let pid: i32 = e.file_name().to_string_lossy().parse().ok()?;
+                        std::fs::read_to_string(path.join("cmdline"))
+                            .ok()
+                            .map(|c| (pid, c))
+                    })
+                    .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
+                    .map(|(pid, _)| pid)
+                    .collect()
+            }
+            fn kill_survivors(marker: &str) {
+                for pid in survivor_pids(marker) {
+                    // SAFETY: killing a sleep spawned by this very test.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["setsid -f sleep 3187651; exec sleep 3187652".to_string()],
+                verify_require_all_acs: false,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            });
+            let token = crate::interrupt::CancellationToken::new();
+            let canceler = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                canceler.cancel();
+            });
+            runtime.with_interrupt_token(token);
+
+            if let crate::conversation::VerifyResult::Interrupted(failures) =
+                runtime.run_verify_checks()
+            {
+                assert!(
+                    failures.iter().any(|f| f.contains("drain abandoned")),
+                    "the abandoned-drain marker reaches the gate failure text: {failures:?}"
+                );
+            } else {
+                panic!(
+                    "expected VerifyResult::Interrupted with the honesty markers in the failure text"
+                );
+            }
+            kill_survivors("sleep 3187651");
+            let settle = Instant::now();
+            while !survivor_pids("sleep 3187651").is_empty()
+                && settle.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                kill_survivors("sleep 3187651");
+            }
+            assert!(
+                survivor_pids("sleep 3187651").is_empty(),
+                "the escapee must be cleaned up even after the assertion passes"
+            );
+        }
+
+        /// chela#675 review r5: the cancelled arm renders a bounded preview of
+        /// the output the drains captured before the teardown — an interrupt
+        /// must not throw away the only evidence of why the command hung.
+        #[test]
+        fn a_cancelled_verify_gate_failure_carries_the_captured_output() {
+            use std::time::Duration;
+
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                std::fs::read_dir("/proc")
+                    .expect("/proc")
+                    .filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let pid: i32 = e.file_name().to_string_lossy().parse().ok()?;
+                        std::fs::read_to_string(path.join("cmdline"))
+                            .ok()
+                            .map(|c| (pid, c))
+                    })
+                    .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
+                    .map(|(pid, _)| pid)
+                    .collect()
+            }
+            fn kill_survivors(marker: &str) {
+                for pid in survivor_pids(marker) {
+                    // SAFETY: killing a sleep spawned by this very test.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec![
+                    "echo chela675-r5-partial-output; setsid -f sleep 3187655; exec sleep 3187656"
+                        .to_string(),
+                ],
+                verify_require_all_acs: false,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            });
+            let token = crate::interrupt::CancellationToken::new();
+            let canceler = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                canceler.cancel();
+            });
+            runtime.with_interrupt_token(token);
+
+            if let crate::conversation::VerifyResult::Interrupted(failures) =
+                runtime.run_verify_checks()
+            {
+                assert!(
+                    failures
+                        .iter()
+                        .any(|f| f.contains("partial output before teardown")),
+                    "the preview header reaches the interrupted failure text: {failures:?}"
+                );
+                assert!(
+                    failures
+                        .iter()
+                        .any(|f| f.contains("chela675-r5-partial-output")),
+                    "the captured stdout reaches the interrupted failure text: {failures:?}"
+                );
+            } else {
+                panic!("expected VerifyResult::Interrupted with the captured-output preview");
+            }
+            kill_survivors("sleep 3187655");
+            let settle = std::time::Instant::now();
+            while !survivor_pids("sleep 3187655").is_empty()
+                && settle.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                kill_survivors("sleep 3187655");
+            }
+            assert!(
+                survivor_pids("sleep 3187655").is_empty(),
+                "the escapee must be cleaned up even after the assertion passes"
+            );
+        }
+
+        /// chela#675 review r5: the Failed/Interrupted arms carry the caveats
+        /// collected from earlier passing commands under their own prefix —
+        /// VerifyResult::Failed/Interrupted hold only the failure list, so
+        /// without the append the caveats vanished on a later failure.
+        #[test]
+        fn append_passing_caveats_reaches_failed_and_interrupted_lists() {
+            let mut failures = vec!["verify command failed: `false`".to_string()];
+            append_passing_caveats(
+                &mut failures,
+                &["verify command passed with caveats: `true`\n(output cut)".to_string()],
+            );
+            assert_eq!(failures.len(), 2);
+            assert!(
+                failures[1].starts_with("[caveats from earlier commands]"),
+                "the caveat rides under its own prefix: {:?}",
+                failures[1]
+            );
+            assert!(
+                failures[1].contains("verify command passed with caveats: `true`"),
+                "the original caveat text is preserved: {:?}",
+                failures[1]
+            );
+
+            let mut failures = Vec::new();
+            append_passing_caveats(&mut failures, &[]);
+            assert!(
+                failures.is_empty(),
+                "no caveats → nothing appended: {failures:?}"
+            );
+        }
+
+        /// chela#675 review r5: verify_output_body is the notes-free 500-char
+        /// body cut — the interrupted/timed-out arms already carry note_suffix,
+        /// so the preview must not duplicate the honesty notes.
+        #[test]
+        fn verify_output_body_cuts_without_the_notes_prefix() {
+            let mut result = VerifyCommandResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                return_code: None,
+                timed_out: false,
+                cancelled: false,
+                notes: String::new(),
+            };
+            result.stdout = "a".repeat(600);
+            result.notes = "[lost tail]".to_string();
+            let body = verify_output_body(&result);
+            assert_eq!(body.chars().count(), 500);
+            assert!(
+                !body.contains("lost tail"),
+                "the body cut carries no notes prefix: {body:?}"
+            );
+            assert!(
+                verify_failure_preview(&result).starts_with("[lost tail]"),
+                "the failure preview still prepends the notes (r2 behavior kept)"
+            );
+
+            result.stderr = "boom".to_string();
+            assert_eq!(
+                verify_output_body(&result),
+                "boom",
+                "stderr wins when non-empty"
+            );
+        }
+
+        /// chela#675 review r4 (Important): a PASSING verify command whose
+        /// honesty notes are non-empty (drain abandoned on an escapee-held
+        /// pipe) still discloses the caveat — the gate passes, and the done
+        /// tool_result carries "[verify passed with caveats]" instead of a
+        /// bare success that would hide the partial output.
+        #[test]
+        fn a_passing_verify_gate_with_drain_notes_carries_the_caveat() {
+            use std::time::{Duration, Instant};
+
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                std::fs::read_dir("/proc")
+                    .expect("/proc")
+                    .filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let pid: i32 = e.file_name().to_string_lossy().parse().ok()?;
+                        std::fs::read_to_string(path.join("cmdline"))
+                            .ok()
+                            .map(|c| (pid, c))
+                    })
+                    .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
+                    .map(|(pid, _)| pid)
+                    .collect()
+            }
+            fn kill_survivors(marker: &str) {
+                for pid in survivor_pids(marker) {
+                    // SAFETY: killing a sleep spawned by this very test.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["setsid -f sleep 3187653; echo hi".to_string()],
+                verify_require_all_acs: false,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            });
+
+            let summary = runtime.run_turn("finish").expect("turn should succeed");
+
+            assert_eq!(summary.ended, TurnEnd::Done, "a caveated pass still passes");
+            assert!(
+                matches!(
+                    &summary.tool_results[0].blocks[0],
+                    ContentBlock::ToolResult { is_error: false, output, .. }
+                        if output.contains("[verify passed with caveats]")
+                            && output.contains("drain abandoned")
+                ),
+                "the caveat reaches the model-visible done tool_result: {:?}",
+                summary.tool_results[0].blocks[0]
+            );
+            kill_survivors("sleep 3187653");
+            let settle = Instant::now();
+            while !survivor_pids("sleep 3187653").is_empty()
+                && settle.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                kill_survivors("sleep 3187653");
+            }
+            assert!(
+                survivor_pids("sleep 3187653").is_empty(),
+                "the escapee must be cleaned up even after the assertion passes"
+            );
         }
 
         /// AC7: skip_verify flag bypasses the verify gate even with failing commands.
@@ -12743,6 +14027,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 #[cfg(test)]
 mod subagent_batch_tests {
     use super::*;
+    use crate::PermissionPolicy;
     use chela_context::MessageRole;
     use chela_policy::AllowAllPolicy;
     use std::sync::{Arc, Mutex};
@@ -12941,6 +14226,63 @@ mod subagent_batch_tests {
         );
         let summary = runtime.run_turn("go").expect("turn");
         (summary, requests)
+    }
+
+    /// chela#675 review: an interrupt that lands inside the policy window must
+    /// not start a BATCH either — `start_batch` refuses before
+    /// `execute_batch`, so nothing runs, and every call of the batch still
+    /// gets its not-started error tool_result.
+    #[test]
+    fn an_interrupt_inside_the_window_never_starts_a_batch() {
+        struct CancelDuringPolicy {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl PolicyEngine for CancelDuringPolicy {
+            fn check(
+                &self,
+                _tool_name: &str,
+                _input: &serde_json::Value,
+                _ctx: Option<&PolicyContext>,
+            ) -> PolicyDecision {
+                self.token.cancel();
+                PolicyDecision::Allow
+            }
+            fn policy_id(&self) -> &'static str {
+                "allow-all"
+            }
+        }
+
+        let executor = Batcher::default();
+        let log = Arc::clone(&executor.log);
+        let token = crate::interrupt::CancellationToken::new();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Script {
+                calls: vec![call("a1", "agent"), call("a2", "agent")],
+                requests: Arc::clone(&requests),
+            },
+            executor,
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_policy_engine(Box::new(CancelDuringPolicy {
+            token: token.clone(),
+        }));
+        runtime.with_interrupt_token(token.clone());
+
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert!(
+            log.lock().expect("lock").is_empty(),
+            "the refused batch never starts: nothing ran"
+        );
+        let got = outputs(&summary);
+        assert_eq!(got.len(), 2, "both calls of the batch get a tool_result");
+        for (id, output, is_error) in got {
+            assert!(is_error, "{id} is an error result");
+            assert_eq!(output, INTERRUPT_NOT_STARTED, "{id} never started");
+        }
     }
 
     #[test]

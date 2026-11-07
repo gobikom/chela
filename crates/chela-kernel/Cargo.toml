@@ -12,6 +12,7 @@ chela-context = { workspace = true }
 chela-hooks = { workspace = true }
 chela-policy = { workspace = true }
 chela-rpc = { workspace = true }
+libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
