@@ -12,11 +12,12 @@
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::CancellationToken;
-use chela_transport::{EndReason, ExitCode};
+use chela_transport::text::TextRenderer;
+use chela_transport::{EndReason, Event, ExitCode, StreamEmitter};
 
 /// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed
 /// `eprintln!` turn a signal-handling bug into a panic (session mode's
@@ -364,6 +365,92 @@ fn plain_signal_loop(
     }
 }
 
+/// Runs `process_group::kill_all()` on every exit from `run_interactive` —
+/// EOF, `/exit`, a stdin error, or an uncaught panic unwind (chela#832,
+/// AC-B5). Every `break` in the REPL loop falls through to the same return
+/// point, and a panic during a turn is already caught before it unwinds
+/// this far (`run_turn_catching_panic`); this guard is what also covers a
+/// panic from code that catch doesn't wrap.
+pub(crate) struct ExitGuard;
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        chela_providers::process_group::kill_all();
+    }
+}
+
+/// Polls `delivery_failed` on the emitter and the text renderer and cancels
+/// `token` the instant either sees a write fail (chela#832, AC-B3) — a dead
+/// pty (EIO) mid-turn would otherwise go unnoticed until the turn finishes
+/// on its own, however long that takes. `delivery_failed` only ever flips
+/// false -> true, so the thread returns after the first cancel.
+pub(crate) fn spawn_delivery_watchdog(
+    emitter: StreamEmitter,
+    text_renderer: Option<Arc<Mutex<TextRenderer>>>,
+    token: CancellationToken,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name("chela-delivery-watchdog".to_string())
+        .spawn(move || {
+            // chela#832 review (Important, silent-failure-hunter): without this
+            // guard, a panic anywhere in the loop body kills the watchdog
+            // thread silently — no cancel, no log — and a dead pty mid-turn
+            // would then go unnoticed for the rest of the turn, exactly what
+            // this watchdog exists to prevent. Treat a panic the same as a
+            // detected delivery failure: cancel and report it.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                let failed = emitter.delivery_failed()
+                    || text_renderer.as_ref().is_some_and(|renderer| {
+                        renderer.lock().map_or_else(
+                            |poison| poison.into_inner().delivery_failed(),
+                            |guard| guard.delivery_failed(),
+                        )
+                    });
+                if failed {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }));
+            report_watchdog_outcome(outcome, &emitter, &token);
+        })
+        .map_err(|error| format!("spawn delivery watchdog: {error}"))
+}
+
+// chela#832 review round 3 (Important, code-reviewer): extracted so a unit
+// test can drive the panic-recovery arm directly with a real `Err`, instead
+// of needing something inside the polling loop above to panic for real (it
+// never does today — nothing in that loop can fail). Any future change to
+// how a watchdog panic is reported has to go through this function, which
+// `watchdog_panic_recovery_flags_delivery_failed_and_emits_event` below
+// exercises directly.
+fn report_watchdog_outcome(
+    outcome: std::thread::Result<()>,
+    emitter: &StreamEmitter,
+    token: &CancellationToken,
+) {
+    if outcome.is_err() {
+        // chela#832 review round 2 (Critical, silent-failure-hunter):
+        // `token.cancel()` alone carries no "why" — every exit-code
+        // decision in main.rs gates on `emitter.delivery_failed()` /
+        // `text_failed`, not on "was the turn cancelled". Without
+        // flagging the emitter too, a watchdog panic was reported as
+        // an ordinary clean cancel, and this long-lived thread is
+        // gone for the rest of the session with no signal to a
+        // stream-json consumer that dead-pty detection is now lost.
+        let message = "chela: delivery watchdog panicked; cancelling the turn \
+            and disabling delivery-failure detection for the rest of this session"
+            .to_string();
+        elog!("{message}");
+        emitter.note_delivery_failure();
+        emitter.emit_lossy(&Event::Error {
+            code: "delivery_watchdog_panicked".to_string(),
+            fatal: false,
+            message,
+        });
+    }
+    token.cancel();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,6 +735,166 @@ mod tests {
             token.is_cancelled(),
             "PlainSignalGuard::drop cancels unconditionally, idle or not — harmless with no \
              turn in flight, and it keeps one invariant instead of two"
+        );
+    }
+
+    /// chela#832 AC-B5: dropping `ExitGuard` kills every tracked process
+    /// group, independent of which `break` path reached the end of
+    /// `run_interactive`. AC-B5 has no integration test in this PR (see the
+    /// PR body) — this unit test is its only coverage, not half of a pair
+    /// with any numbered boundary test.
+    #[test]
+    fn exit_guard_drop_kills_a_tracked_group() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0) // own process group, so pgid == pid like TrackedGroup assumes
+            .spawn()
+            .expect("spawn sleep");
+        let group = chela_providers::process_group::TrackedGroup::new(child.id());
+        {
+            let _guard = ExitGuard;
+        }
+        drop(group);
+        let status = child.wait().expect("wait on SIGKILLed child");
+        assert!(
+            !status.success(),
+            "ExitGuard::drop must kill_all() the tracked group, got status {status:?}"
+        );
+    }
+
+    /// chela#832 AC-B3: the watchdog cancels the token as soon as
+    /// `delivery_failed` goes true, instead of waiting for the turn to end.
+    #[test]
+    fn delivery_watchdog_cancels_on_write_failure() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test-agent");
+        let token = CancellationToken::new();
+        let handle = spawn_delivery_watchdog(emitter.clone(), None, token.clone())
+            .expect("spawn delivery watchdog");
+        assert!(
+            !token.is_cancelled(),
+            "no failure yet — must not have cancelled"
+        );
+        emitter.note_delivery_failure();
+        handle.join().expect("watchdog thread panicked");
+        assert!(
+            token.is_cancelled(),
+            "the watchdog must cancel the token once delivery_failed() is true"
+        );
+    }
+
+    /// chela#832 AC-B3 review (Important, pr-test-analyzer): the watchdog's
+    /// `text_renderer` branch had zero coverage — every existing test passed
+    /// `None`. Proves the healthy-lock path: the emitter stays clean, only
+    /// the renderer's own `delivery_failed` flips.
+    #[test]
+    fn delivery_watchdog_detects_text_renderer_failure() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test-agent");
+        let renderer = Arc::new(Mutex::new(TextRenderer::new()));
+        let token = CancellationToken::new();
+        let handle = spawn_delivery_watchdog(emitter, Some(renderer.clone()), token.clone())
+            .expect("spawn delivery watchdog");
+        assert!(
+            !token.is_cancelled(),
+            "no failure yet — must not have cancelled"
+        );
+        renderer
+            .lock()
+            .expect("renderer lock")
+            .note_delivery_failure();
+        handle.join().expect("watchdog thread panicked");
+        assert!(
+            token.is_cancelled(),
+            "the watchdog must cancel once the text renderer's delivery_failed() is true"
+        );
+    }
+
+    /// chela#832 AC-B3 review (Important, pr-test-analyzer): the poisoned-mutex
+    /// recovery arm (`poison.into_inner().delivery_failed()`) was also
+    /// unexercised. Poisons the renderer's mutex by panicking while holding
+    /// the lock, with `delivery_failed` already set before the panic — the
+    /// watchdog must still observe it through `into_inner()`, not treat a
+    /// poisoned lock as "no failure".
+    #[test]
+    fn delivery_watchdog_detects_failure_through_a_poisoned_renderer_mutex() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test-agent");
+        let renderer = Arc::new(Mutex::new(TextRenderer::new()));
+        let token = CancellationToken::new();
+        let handle = spawn_delivery_watchdog(emitter, Some(renderer.clone()), token.clone())
+            .expect("spawn delivery watchdog");
+        assert!(
+            !token.is_cancelled(),
+            "no failure yet — must not have cancelled"
+        );
+        let poison_renderer = renderer.clone();
+        let poisoner = std::thread::spawn(move || {
+            let guard = poison_renderer.lock().expect("renderer lock");
+            guard.note_delivery_failure();
+            panic!("deliberately poison the mutex while delivery_failed is already set");
+        });
+        assert!(
+            poisoner.join().is_err(),
+            "the poisoner thread must have panicked"
+        );
+        assert!(
+            renderer.is_poisoned(),
+            "the mutex must be poisoned by the panic above"
+        );
+        handle.join().expect("watchdog thread panicked");
+        assert!(
+            token.is_cancelled(),
+            "the watchdog must detect delivery_failed() through the poisoned mutex's into_inner()"
+        );
+    }
+
+    /// chela#832 review round 3 (Important, code-reviewer): the watchdog's
+    /// panic-recovery arm (round 2's fix for the silent-failure-hunter
+    /// Critical) had no test driving it with a real `Err`, so a regression
+    /// that dropped `note_delivery_failure()`/`emit_lossy()` again — the way
+    /// round 1's `_exit_guard` fix regressed its own invariant — would not
+    /// be caught. Drives `report_watchdog_outcome` directly with a real
+    /// panic outcome, since nothing in the polling loop itself can panic
+    /// today (there is no injection hook, and adding one would be more
+    /// production-code surface than this fix needs).
+    #[test]
+    fn watchdog_panic_recovery_flags_delivery_failed_and_emits_event() {
+        use std::sync::Arc as StdArc;
+
+        #[derive(Clone, Default)]
+        struct SharedSink(StdArc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = SharedSink::default();
+        let emitter = StreamEmitter::new(Box::new(sink.clone()), "test-agent");
+        let token = CancellationToken::new();
+
+        let outcome: std::thread::Result<()> = std::panic::catch_unwind(|| {
+            panic!("deliberately force the watchdog's panic-recovery arm")
+        });
+        assert!(outcome.is_err(), "catch_unwind must have caught the panic");
+
+        report_watchdog_outcome(outcome, &emitter, &token);
+
+        assert!(
+            token.is_cancelled(),
+            "a watchdog panic must still cancel the turn"
+        );
+        assert!(
+            emitter.delivery_failed(),
+            "a watchdog panic must flag delivery_failed(), not report an ordinary clean cancel"
+        );
+        let captured = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8 sink");
+        assert!(
+            captured.contains("delivery_watchdog_panicked"),
+            "expected an emitted Event::Error with code delivery_watchdog_panicked, got: {captured}"
         );
     }
 }

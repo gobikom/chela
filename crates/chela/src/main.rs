@@ -201,7 +201,67 @@ fn select_mcp_servers(
     }
 }
 
+/// Close every fd >= 3 inherited from the parent (chela#832) — the literal
+/// first thing this process does, before tokio, logging or anything else
+/// opens one of its own. As of this PR nothing tells chela to keep a
+/// specific inherited fd by flag or env (grepped `from_raw_fd` and the
+/// env/flag surface first — the only hit was an internal `pipe()` pair chela
+/// creates itself, after this runs); if a future flag or env var needs to
+/// keep one, add that check here instead of widening the close range.
+#[cfg(target_os = "linux")]
+fn close_inherited_fds() {
+    let entries = match std::fs::read_dir("/proc/self/fd") {
+        Ok(entries) => entries,
+        Err(error) => {
+            // chela#832 review (Important, silent-failure-hunter): this is the
+            // ONLY signal an operator gets that AC-B4 did not run — a process
+            // started with every fd it inherited still open.
+            eprintln!("chela: close_inherited_fds: /proc/self/fd unreadable ({error}); inherited fds are NOT closed");
+            return;
+        }
+    };
+    // Collect first, so the directory listing's own fd is dropped (closed)
+    // before this closes anything — closing it mid-iteration would pull the
+    // listing out from under itself.
+    let fds: Vec<i32> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<i32>().ok())
+        .collect();
+    for fd in fds {
+        if fd > 2 {
+            // SAFETY: fd came from this process's own /proc/self/fd listing;
+            // closing an already-closed number here is a harmless no-op.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn close_inherited_fds() {
+    // SAFETY: getdtablesize() is the current fd-table limit; closing an fd
+    // that was never open is a harmless EBADF no-op.
+    let max_fd = unsafe { libc::getdtablesize() };
+    if max_fd < 0 {
+        // chela#832 review (Important, silent-failure-hunter): a negative
+        // return (never documented, but not ruled out) must not become an
+        // empty `3..max_fd` range silently skipping every fd.
+        eprintln!("chela: close_inherited_fds: getdtablesize() returned {max_fd}; inherited fds are NOT closed");
+        return;
+    }
+    for fd in 3..max_fd {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn close_inherited_fds() {}
+
 fn main() -> ProcessExitCode {
+    close_inherited_fds();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match Cli::parse(&args) {
@@ -4270,7 +4330,52 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#825: candidate clients must wire the primary's redactor.
         secret_redactor,
     } = bundle;
+    // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
+    // `/exit`, a stdin error, or an uncaught panic unwind.
+    //
+    // chela#832 review round 2 (Important, security-reviewer): this MUST be
+    // declared AFTER the `RuntimeBundle` destructure above, not before it (a
+    // round-1 fix got this backward and documented the wrong invariant).
+    // Rust drops locals in reverse declaration order, so declaring
+    // `_exit_guard` here — after `runtime` is bound — makes it drop BEFORE
+    // `runtime` does. `runtime` owns the long-lived `AgentSession`
+    // (chela-tools/src/lib.rs), which can hold a `TrackedGroup` for an
+    // `agent_sdk` bridge subprocess (`process_group(0)`) alive for the
+    // whole interactive session, not just one tool call.
+    // `TrackedGroup::drop` only unregisters a pgid from the live set — it
+    // never kills it — so if `runtime` dropped first, that bridge's pgid
+    // would already be gone from the live set by the time `kill_all()`
+    // ran, and `kill_all()` would silently find nothing to kill, orphaning
+    // the bridge subprocess (and anything IT spawned under the same pgid).
+    // Declaring `_exit_guard` after `runtime` instead keeps the group
+    // registered until `kill_all()` has had a chance to signal it; the
+    // `TrackedGroup::drop` that follows afterwards is then a no-op on an
+    // already-dead pgid, which is harmless. `build_runtime` above creates
+    // no `TrackedGroup` itself (verified: no `process_group`/`TrackedGroup`
+    // call in that function), so its own failure path needs no guard.
+    let _exit_guard = interactive_signals::ExitGuard;
     runtime.with_interrupt_token(interrupt_token.clone());
+    // chela#832 (AC-B3): a dead pty (EIO) mid-turn would otherwise go
+    // unnoticed until the turn finishes on its own — this cancels the token
+    // the instant a write fails instead of waiting for that.
+    if let Err(error) = interactive_signals::spawn_delivery_watchdog(
+        emitter.clone(),
+        text_renderer.clone(),
+        interrupt_token.clone(),
+    ) {
+        // chela#832 review (Important, code-reviewer + silent-failure-hunter):
+        // a bare eprintln here is invisible to a stream-json consumer — the
+        // same reason `fail_startup` above routes through `Event::Error`.
+        // Not fatal: AC-B3's coverage degrades (a dead pty mid-turn won't be
+        // noticed until the turn ends on its own), but the REPL still works.
+        let message = format!("delivery watchdog not started: {error}");
+        eprintln!("chela: {message}");
+        emitter.emit_lossy(&Event::Error {
+            code: "delivery_watchdog_spawn_failed".to_string(),
+            fatal: false,
+            message,
+        });
+    }
 
     if let Some(ref renderer) = text_renderer {
         let mut r = lock_renderer(renderer);

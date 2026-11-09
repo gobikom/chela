@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -170,7 +171,7 @@ impl Drop for Sandbox {
 /// A live plain `--interactive` chela, its JSON event stream, and its stderr.
 struct PlainSession {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     events: Receiver<Value>,
     stderr: Arc<Mutex<String>>,
     _sandbox: Sandbox,
@@ -240,7 +241,7 @@ impl PlainSession {
         });
         Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             events,
             stderr,
             _sandbox: sandbox,
@@ -252,7 +253,16 @@ impl PlainSession {
     }
 
     fn send_line(&mut self, text: &str) {
-        writeln!(self.stdin, "{text}").expect("write stdin line");
+        writeln!(self.stdin.as_mut().expect("stdin already closed"), "{text}")
+            .expect("write stdin line");
+    }
+
+    /// Drops the write end of chela's stdin — the moral equivalent of a FIFO
+    /// writer going away (chela#832 AC-B1/AC-B2 — see `b3_idle_stdin_eof_…`
+    /// and `b1_stdin_writer_closing_mid_turn_…` below for which test proves
+    /// which AC): the next `read_line` chela makes sees EOF.
+    fn close_stdin(&mut self) {
+        self.stdin = None;
     }
 
     fn wait_for(&self, limit: Duration, pred: impl Fn(&Value) -> bool) -> Option<Value> {
@@ -954,6 +964,91 @@ fn a8_sigquit_mid_turn_kills_the_subagent_and_exits() {
         assert!(
             Instant::now() < deadline,
             "the subagent survived its parent's SIGQUIT"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// chela#832 PR-B: the lifecycle rest of the Invariant — a plain `--interactive`
+// chela never outlives its terminal or its input by more than 10 s, and leaves
+// no child process group or extra fd behind. AC-B3 (a pty closed mid-turn) is
+// covered at the unit level instead
+// (`delivery_watchdog_cancels_on_write_failure` in `interactive_signals.rs`):
+// `StreamEmitter::emit_lossy` deliberately treats a broken pipe as NOT a
+// delivery failure (a consumer walking away via `| head` is ordinary use), so
+// this piped-stdio harness cannot induce the real EIO this boundary names
+// without allocating an actual pty — out of scope for this PR's budget. The
+// watchdog logic the pty case would exercise is unit-tested directly instead.
+
+/// Test B3 (AC-B1): stdin EOF while idle makes the process exit within the
+/// bound, via `read_line`'s existing `Ok(0)` path plus the new `ExitGuard`.
+#[test]
+fn b3_idle_stdin_eof_exits_within_the_bound() {
+    let (url, _received) = mock(vec![]);
+    let mut session = PlainSession::start("b-idle-eof", &url, false);
+    assert!(session.is_alive(), "must start alive");
+    session.close_stdin();
+    let status = session
+        .wait_exit(EXIT_BOUND)
+        .expect("chela did not exit within the bound after stdin EOF while idle");
+    assert!(
+        status.success(),
+        "a clean EOF exit must not be an error: {status:?}"
+    );
+}
+
+/// Test B1 (AC-B2): a stdin writer closing mid-turn does not itself cancel
+/// the in-flight turn; chela exits within the bound once that turn ends and
+/// `read_line` next sees EOF.
+#[test]
+fn b1_stdin_writer_closing_mid_turn_exits_once_the_turn_ends() {
+    let (url, received) = mock(vec![(Duration::from_secs(2), text_sse("done"))]);
+    let mut session = PlainSession::start("b1", &url, false);
+    session.send_line("go");
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.close_stdin(); // the writer goes away mid-turn
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "closing stdin mid-turn must not itself cancel the turn in flight"
+    );
+    let status = session
+        .wait_exit(EXIT_BOUND)
+        .expect("chela did not exit within the bound once the turn ended after stdin EOF");
+    assert!(status.success(), "{status:?}");
+}
+
+/// Test B4 (AC-B4): an fd >= 3 open at launch (standing in for the
+/// agent-runner lock fd the plan names) is closed before `main` does any
+/// work — the fd number comes from whatever the OS actually assigns, not a
+/// hardcoded slot, so this cannot collide with another concurrently running
+/// test's own fd table.
+#[test]
+fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
+    let (url, _received) = mock(vec![]);
+    let kept = std::fs::File::open("/dev/null").expect("open /dev/null");
+    let raw = kept.as_raw_fd();
+    // SAFETY: clears FD_CLOEXEC on an fd this test process owns, so it
+    // survives the coming fork+exec instead of closing automatically.
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFD);
+        assert!(flags >= 0, "fcntl F_GETFD failed");
+        assert_eq!(
+            libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+            0,
+            "fcntl F_SETFD failed"
+        );
+    }
+    let session = PlainSession::start("b4", &url, false);
+    let pid = session.pid();
+    drop(kept); // close this process's own copy; the child forked its own independent copy
+    let fd_path = format!("/proc/{pid}/fd/{raw}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while std::path::Path::new(&fd_path).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "chela must close an fd >= 3 inherited at launch before main does any work"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

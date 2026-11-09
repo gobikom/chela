@@ -515,7 +515,11 @@ chela-policy = 2780
 # 4964 -> 4965 (chela#827 PR-A review round 4, comment-analyzer): EndReason's doc comment
 # widened from "framed session" to cover plain `--interactive` too, matching the already-correct
 # ProcessEnd.reason field comment. Measured 4964 at the prior head, 4965 at this head, +1.
-chela-transport = 4965
+# 4965 -> 4989 (chela#832 PR-B review round 1, security-reviewer): TextRenderer's 4 write sites
+# now skip `delivery_failed.store` on BrokenPipe, mirroring StreamEmitter::emit_lossy — plus a
+# `note_delivery_failure()` test hook mirroring StreamEmitter's. Measured 4965 at the prior head,
+# 4989 at this head, +24. Exact, no headroom.
+chela-transport = 4989
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -805,7 +809,46 @@ chela-tui = 4500
 # `break` (mirroring the AuthExpired site) and a `send_pending_delegation_callback` call with a
 # synthetic `RuntimeError::of_known_kind(_, "skill_read_failed")` before the archive. Measured
 # 7983 at the prior head, 8009 at this head, +26. Exact, no headroom.
-chela = 8009
+# 8009 -> 8107 (chela#832, PR-B lifecycle): the three tasks the plan's
+# Invariant needs — `close_inherited_fds` at the top of `main` (AC-B4),
+# `interactive_signals::ExitGuard` so `run_interactive` runs
+# `process_group::kill_all()` on every exit path (AC-B5), and
+# `spawn_delivery_watchdog`, which cancels the interrupt token the instant
+# a write fails instead of waiting for the turn to finish on its own
+# (AC-B3). Measured 8009 at the prior head, 8107 at this head, +98. Exact,
+# no headroom.
+# 8107 -> 8153 (chela#832 PR-B review round 1 fixes): spawn_delivery_watchdog's
+# spawn-failure now routes through a structured `Event::Error` (not just
+# `eprintln!`) and its loop body is wrapped in `catch_unwind` so a panic still
+# cancels the turn; `close_inherited_fds` now logs when `/proc/self/fd` is
+# unreadable (Linux) and guards a negative `getdtablesize()` (macOS) instead of
+# silently no-opping. Measured 8107 at the prior head, 8153 at this head, +46.
+# Exact, no headroom.
+# 8153 -> 8163 (chela#832 PR-B review round 2, security-reviewer, Important):
+# round 1's doc-comment-only "fix" for the `_exit_guard`/`runtime` drop-order
+# invariant documented the WRONG order — `_exit_guard` was declared BEFORE the
+# `RuntimeBundle` destructure, so `runtime` (and the long-lived `AgentSession`
+# it owns) dropped first, unregistering any live `TrackedGroup` before
+# `kill_all()` ever ran. Actually fixed by moving `_exit_guard`'s declaration
+# to AFTER the destructure, so it drops before `runtime` does. Measured 8153
+# at the prior head, 8163 at this head, +10. Exact, no headroom.
+# 8163 -> 8180 (chela#832 PR-B review round 2, silent-failure-hunter, Critical):
+# `spawn_delivery_watchdog`'s `catch_unwind` panic-recovery arm cancelled the
+# turn via `token.cancel()` alone, which carries no "why" — every exit-code
+# decision in main.rs gates on `emitter.delivery_failed()`/`text_failed`, not
+# on "was the turn cancelled", so a watchdog panic was silently reported as
+# an ordinary clean cancel. Fixed by also calling
+# `emitter.note_delivery_failure()` and emitting a structured
+# `Event::Error{code: "delivery_watchdog_panicked"}` before cancelling.
+# Measured 8163 at the prior head, 8180 at this head, +17. Exact, no headroom.
+# 8180 -> 8194 (chela#832 PR-B review round 3, code-reviewer, Important):
+# round 2's watchdog-panic-reporting fix above had no test driving
+# `catch_unwind`'s `Err` arm with a real panic, so a future regression of it
+# (e.g. dropping `note_delivery_failure()` again) would not be caught.
+# Extracted the arm into `report_watchdog_outcome` and added a unit test that
+# calls it directly with a real panic outcome. Measured 8180 at the prior
+# head, 8194 at this head, +14. Exact, no headroom.
+chela = 8194
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1443,4 +1486,8 @@ chela-tui = 96
 # 3498 -> 3563 (chela#651 P1b 3/4 review r1): a dead reader or an undeliverable request ends the wait.
 # 3563 -> 3723 (chela#651 P1d C): the gate orders decide/expire through a seam (B21, mutant M-P19), refuses before registration without an attached human (B14), never reports approved once failed closed, and process_end reports the exit status (mutant: the wire keeps the logical code); gate fixtures carry the plan registry.
 # 3810 -> 3827 (chela#750 child policy): child_inherits_the_parents_policy_flags test.
-chela = 3827
+# 3827 -> 4397 (chela#832, PR-B lifecycle): exit_guard_drop_kills_a_tracked_group +
+# delivery_watchdog_cancels_on_write_failure unit tests, plus boundary tests
+# b1 (stdin writer closing mid-turn), b3 (idle stdin EOF) and b4 (inherited
+# fd closed before main runs) in tests/interactive_signals.rs.
+chela = 4397

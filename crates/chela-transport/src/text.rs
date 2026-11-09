@@ -193,6 +193,14 @@ impl TextRenderer {
         self.delivery_failed.load(Ordering::Relaxed)
     }
 
+    /// Record an internal failure that is not itself a write error. Mirrors
+    /// `StreamEmitter::note_delivery_failure()` — chela#832's delivery
+    /// watchdog needs a way to exercise this flag from outside the crate in
+    /// tests, the same way it already does for `StreamEmitter`.
+    pub fn note_delivery_failure(&self) {
+        self.delivery_failed.store(true, Ordering::Relaxed);
+    }
+
     pub fn set_interactive(&mut self, interactive: bool) {
         self.interactive = interactive;
     }
@@ -554,11 +562,17 @@ impl TextRenderer {
         } else {
             "❯ \n\x1b[1A\x1b[2C"
         };
+        // chela#832 review (Important, security-reviewer): a broken pipe is
+        // deliberately NOT a delivery failure here either — same contract as
+        // `StreamEmitter::emit_lossy` (lib.rs). Since chela#832's delivery
+        // watchdog now cancels the turn on `delivery_failed`, flagging an
+        // ordinary `| head` consumer walking away would cancel in-flight work
+        // for no reason.
         if let Err(e) = write!(out, "{seq}").and_then(|()| out.flush()) {
             if e.kind() != io::ErrorKind::BrokenPipe {
                 eprintln!("chela: text render write failed: {e}");
+                self.delivery_failed.store(true, Ordering::Relaxed);
             }
-            self.delivery_failed.store(true, Ordering::Relaxed);
         }
         let _ = out.flush();
         // chela#543: mark rendered only AFTER the writes — write_line now
@@ -1007,8 +1021,11 @@ impl TextRenderer {
     fn write_raw(&self, line: &str) {
         let mut out = io::stdout();
         if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush()) {
-            self.delivery_failed.store(true, Ordering::Relaxed);
+            // chela#832 review (Important, security-reviewer): BrokenPipe is
+            // not a delivery failure — see the comment on `render_prompt_block`'s
+            // write above.
             if e.kind() != io::ErrorKind::BrokenPipe {
+                self.delivery_failed.store(true, Ordering::Relaxed);
                 eprintln!("chela: text render write failed: {e}");
             }
         }
@@ -1051,8 +1068,11 @@ impl TextRenderer {
             }
         }
         if let Some(e) = failed {
-            self.delivery_failed.store(true, Ordering::Relaxed);
+            // chela#832 review (Important, security-reviewer): BrokenPipe is
+            // not a delivery failure — see the comment on `render_prompt_block`'s
+            // write above.
             if e.kind() != io::ErrorKind::BrokenPipe {
+                self.delivery_failed.store(true, Ordering::Relaxed);
                 eprintln!("chela: text render write failed: {e}");
             }
         }
@@ -1123,8 +1143,13 @@ impl TextRenderer {
                 };
 
                 if let Err(e) = write!(out, "{rendered}") {
-                    delivery_failed.store(true, Ordering::Relaxed);
+                    // chela#832 review (Important, security-reviewer): BrokenPipe
+                    // is not a delivery failure — see the comment on
+                    // `render_prompt_block`'s write above. The spinner still
+                    // stops (the consumer is gone either way), just without
+                    // flagging it as a failure the watchdog should cancel on.
                     if e.kind() != io::ErrorKind::BrokenPipe {
+                        delivery_failed.store(true, Ordering::Relaxed);
                         eprintln!("chela: text render write failed: {e}");
                     }
                     break;
