@@ -259,9 +259,11 @@ pub async fn stream(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // chela#651 P1a-int: in session mode only, its own process group, so an
-    // interrupt can tear the whole tree down (plain mode keeps sharing chela's
-    // foreground group, so a terminal Ctrl-C still reaches it).
+    // chela#651 P1a-int: whenever a process-wide token is installed — session
+    // mode, and plain `--interactive` since chela#827 PR-A — its own process
+    // group, so an interrupt can tear the whole tree down (AC-A6 depends on
+    // this for plain mode's subagent teardown). A one-shot `-p` run installs
+    // no token and keeps sharing chela's foreground group.
     let session = chela_kernel::interrupt::session_token();
     if session.is_some() {
         cmd.process_group(0);
@@ -652,7 +654,9 @@ fn interrupted(
 /// `send_turn()` calls write a new user message on the existing stdin.
 pub struct AgentSession {
     child: tokio::process::Child,
-    /// chela#651 P1a-int: the subprocess's own process group (session mode).
+    /// chela#651 P1a-int: the subprocess's own process group, installed
+    /// whenever a process-wide interrupt token is present — session mode or
+    /// plain `--interactive` (chela#827 PR-A).
     group: Option<TrackedGroup>,
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
@@ -719,7 +723,8 @@ impl AgentSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        // chela#651 P1a-int: session mode only — see the one-shot `stream`.
+        // chela#651 P1a-int: session mode and plain `--interactive` alike
+        // (chela#827 PR-A) — see the comment on the other call site above.
         let in_session = chela_kernel::interrupt::session_token().is_some();
         if in_session {
             cmd.process_group(0);

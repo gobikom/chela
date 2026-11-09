@@ -32,8 +32,9 @@ use chela_policy::{
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
-use chela_transport::{Event, ExitCode, StreamEmitter, UsageTotals};
+use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
+mod interactive_signals;
 mod logs;
 mod self_test;
 mod session_mode;
@@ -4189,10 +4190,57 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     if options.input_format.is_some() {
         return session_mode::run_framed_interactive(options);
     }
+    let output_format = options.output_format;
+    // chela#827 PR-A review (round 5, silent-failure-hunter): these
+    // process-startup failures all run before `build_runtime` creates the
+    // real event emitter, so a stream-json consumer previously learned about
+    // them only via the process exit code — unlike every other fatal error
+    // in this binary. Build a disposable emitter straight from the output
+    // format (the same pre-runtime `build_emitter` pattern `run_one_shot`
+    // uses) so these report through `Event::Error` too. No `TurnEnd` is
+    // emitted (same reasoning as `on_signal_thread_dead` below): no task has
+    // started yet, so pairing with one would be premature.
+    let fail_startup = |error_code: &str, message: String| -> ExitCode {
+        eprintln!("chela: {message}");
+        let EmitterConfig { emitter, .. } = build_emitter(output_format);
+        emitter.emit_lossy(&Event::Error {
+            code: error_code.to_string(),
+            fatal: true,
+            message,
+        });
+        ExitCode::Internal
+    };
+    // chela#827 PR-A: SIGINT must reach chela even when a parent (e.g. the
+    // agent-runner) launched it with HUP/INT/TERM/QUIT inherited as SIG_IGN
+    // (AC-A5) — reset to SIG_DFL before blocking the terminal set.
+    if let Err(error) = interactive_signals::reset_terminal_signals_to_default() {
+        return fail_startup("signal_reset_failed", error.to_string());
+    }
+    if let Err(error) = interactive_signals::prepare_process_signals() {
+        return fail_startup("signal_prepare_failed", error.to_string());
+    }
+    let interrupt_token = chela_kernel::interrupt::CancellationToken::new();
+    if !chela_kernel::interrupt::install_session_token(&interrupt_token) {
+        let message = "interrupt pre-emption unavailable (another token is installed)";
+        eprintln!("chela: {message}");
+        let EmitterConfig { emitter, .. } = build_emitter(output_format);
+        emitter.emit_lossy(&Event::Error {
+            code: "interrupt_token_unavailable".to_string(),
+            fatal: false,
+            message: message.to_string(),
+        });
+    }
+    let turn_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_thread = match interactive_signals::spawn_plain_signal_thread(
+        interrupt_token.clone(),
+        turn_running.clone(),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return fail_startup("signal_thread_spawn_failed", error.to_string()),
+    };
     // chela#542: cheap one-shot subprocess probe before the REPL — a stale
     // in-memory binary after a deploy is the #542 confusion source.
     warn_on_binary_version_mismatch();
-    let output_format = options.output_format;
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
@@ -4222,6 +4270,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#825: candidate clients must wire the primary's redactor.
         secret_redactor,
     } = bundle;
+    runtime.with_interrupt_token(interrupt_token.clone());
 
     if let Some(ref renderer) = text_renderer {
         let mut r = lock_renderer(renderer);
@@ -4243,6 +4292,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let stdin = std::io::stdin();
     let mut line = String::new();
     let mut final_code = ExitCode::Clean;
+    // chela#827 PR-A review (round 3): structured counterpart to the
+    // eprintln below, so a stream-json consumer can tell a dead signal
+    // thread apart from any other internal failure (silent-failure-hunter).
+    let mut end_reason: Option<EndReason> = None;
 
     // Process-level lifecycle (chela#280): once per chela process.
     let process_start = std::time::Instant::now();
@@ -4272,8 +4325,47 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             lock_renderer(renderer).render_session_end();
         }
     };
+    // chela#827 PR-A review (round 3): shared by the loop-top check and the
+    // one right after the blocking stdin read below, so both report
+    // identically and can't drift apart.
+    //
+    // chela#827 PR-A review (round 4, silent-failure-hunter): route through
+    // this codebase's structured Event::Error convention (fail_aware's
+    // pattern) instead of a bare eprintln, so a stream-json consumer learns
+    // about the dead collector too — not just via the terminal
+    // ProcessEnd.reason. No TurnEnd here: both call sites fire either idle
+    // (no turn started) or right before one starts, so pairing with
+    // fail_turn's TurnEnd would be unpaired or premature.
+    let on_signal_thread_dead = |text_renderer: &Option<Arc<Mutex<TextRenderer>>>| {
+        let message = "signal thread died; terminal signals can no longer reach chela — exiting";
+        if output_format == OutputFormat::Text {
+            if let Some(renderer) = text_renderer {
+                lock_renderer(renderer).render_error("signal_thread_dead", message, true);
+            } else {
+                eprintln!("chela: {message}");
+            }
+        }
+        emitter.emit_lossy(&Event::Error {
+            code: "signal_thread_dead".to_string(),
+            fatal: true,
+            message: message.to_string(),
+        });
+        render_end(text_renderer);
+    };
 
     loop {
+        // chela#827 PR-A review (round 1): the signal collector dying (sigwait
+        // error or panic) would otherwise go undetected, leaving chela
+        // uninterruptible except by SIGKILL. A death mid-turn is already
+        // cancelled by PlainSignalGuard's drop; this check is the idle-time
+        // half — fail closed between turns too, same as session mode's
+        // terminal_condition.
+        if signal_thread.is_dead() {
+            on_signal_thread_dead(&text_renderer);
+            end_reason = Some(EndReason::SignalThreadDead);
+            final_code = ExitCode::Internal;
+            break;
+        }
         // Input zone: separator + status + blank + ❯ prompt
         if let Some(ref renderer) = text_renderer {
             lock_renderer(renderer).render_prompt_block();
@@ -4463,13 +4555,39 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         let task_number = runtime.current_task_number();
         let task_start = std::time::Instant::now();
         let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt, log_prompts);
+
+        // chela#827 PR-A (AC-A1): re-arm the token before every turn, mirroring
+        // session mode's begin_turn; mark the turn running so a SIGINT cancels
+        // it instead of just hinting (interactive_signals::plain_signal_loop).
+        interrupt_token.reset();
+        let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+        // chela#827 PR-A review (round 4, security-reviewer): a death during
+        // the blocking stdin read, or any point up to here (classify_line,
+        // /status, /skills), would otherwise have its PlainSignalGuard::drop
+        // cancel wiped out by the reset() above, with no live collector left
+        // to catch the next one. Re-check right after re-arming instead of
+        // before it — this is the single point every LineAction::Send
+        // reaches before a turn runs; every other LineAction continues back
+        // to the loop-top check (line ~4324).
+        //
+        // chela#827 PR-A review (round 5, code-reviewer): the Event::TaskStart
+        // emit below moved to AFTER this check (round 4 emitted it
+        // unconditionally before the check, so the dead-collector break
+        // emitted a TaskStart with no matching TaskEnd). TaskStart now fires
+        // only once a turn is actually going to run.
+        if signal_thread.is_dead() {
+            drop(turn_guard);
+            on_signal_thread_dead(&text_renderer);
+            end_reason = Some(EndReason::SignalThreadDead);
+            final_code = ExitCode::Internal;
+            break;
+        }
         emitter.emit_lossy(&Event::TaskStart {
             task_number,
             prompt: task_prompt,
             prompt_truncated: task_prompt_truncated,
             model: Some(model_for_pricing.clone()),
         });
-
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
             let (skill_name, skill_args) = match name.split_once(' ') {
                 Some((n, a)) => (n, a.trim()),
@@ -4531,6 +4649,58 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 false,
                             );
                         }
+                        // chela#827 PR-A review (round 3): `turn_guard`'s
+                        // drop clears `turn_running` here — this early
+                        // `continue` used to skip a manual store(false),
+                        // leaving it stuck true (round-1 review); the RAII
+                        // guard makes that class of bug structural.
+                        //
+                        // chela#827 PR-A review (round 6, code-reviewer):
+                        // no turn ever ran (the failure is before
+                        // run_turn_with_skill), so there's no TurnEnd to
+                        // pair — just close the TaskStart emitted above and
+                        // archive the task so the next prompt's TaskStart
+                        // gets a fresh task_number instead of reusing this
+                        // one (archive_completed_task falls back to the
+                        // same bookmark current_task_number() just read
+                        // when no run_turn* call ever created one).
+                        //
+                        // chela#827 PR-A review (round 4): mirror the
+                        // AuthExpired site (chela#347 AC3) — send any
+                        // pending delegation callback BEFORE
+                        // archive_completed_task takes delegation_info
+                        // (code-reviewer/silent-failure-hunter Important,
+                        // reopens chela#346), and check delivery_failed()
+                        // right after the TaskEnd emit like every other
+                        // TaskEnd site in this loop (code-reviewer
+                        // Important) — a broken stdout pipe is
+                        // infrastructure-fatal and does not heal on a task
+                        // boundary.
+                        let text_failed = text_renderer
+                            .as_ref()
+                            .is_some_and(|r| lock_renderer(r).delivery_failed());
+                        let (task_usage, task_cost) = usage_ledger.end_task();
+                        emitter.emit_lossy(&Event::TaskEnd {
+                            task_number,
+                            turns: 0,
+                            cost_usd: task_cost,
+                            duration_secs: task_start.elapsed().as_secs_f64(),
+                            exit_reason: Some("skill_read_failed".to_string()),
+                            usage: task_usage,
+                        });
+                        tasks_completed += 1;
+                        send_pending_delegation_callback(
+                            &mut runtime,
+                            &Err(chela_kernel::RuntimeError::of_known_kind(
+                                format!("could not read /{skill_name}: {e}"),
+                                "skill_read_failed",
+                            )),
+                        );
+                        runtime.archive_completed_task(TaskOutcome::Failed);
+                        if emitter.delivery_failed() || text_failed {
+                            final_code = ExitCode::Internal;
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -4580,6 +4750,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 },
             )
         };
+        // chela#827 PR-A: the turn is done — drop now, not at loop-body end,
+        // so an idle SIGINT during the bookkeeping below is treated as idle
+        // again, not routed as a turn-cancel.
+        drop(turn_guard);
 
         match outcome {
             Ok(summary) => {
@@ -4908,7 +5082,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         total_cost_usd,
         duration_secs: process_start.elapsed().as_secs_f64(),
         exit_code: final_code.code(),
-        reason: None,
+        reason: end_reason,
         usage: process_usage,
     });
     if emitter.delivery_failed() {

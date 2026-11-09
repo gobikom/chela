@@ -399,7 +399,8 @@ async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<Ca
     })
 }
 
-/// Resolves when the session interrupt fires; never outside session mode.
+/// Resolves when the session interrupt fires — in session mode and in plain
+/// `--interactive` alike (chela#827).
 async fn session_interrupt() {
     match chela_kernel::interrupt::session_token() {
         Some(token) => token.cancelled_wait().await,
@@ -529,7 +530,8 @@ async fn capture_streams(
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
     // chela#651 P1a-int: pinned outside the loop so steady output cannot keep
-    // restarting it; pending forever outside session mode.
+    // restarting it; pending forever only outside both session mode and
+    // plain `--interactive` (chela#827 PR-A).
     let interrupt = session_interrupt();
     tokio::pin!(interrupt);
     let mut user_interrupted = false;

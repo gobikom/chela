@@ -15,8 +15,9 @@
 //!
 //! An uninterruptible blocked syscall (hung NFS, a D-state process) has no
 //! bound: the turn ends only when the syscall returns. A second terminal
-//! signal ends the process (session mode), but a D-state syscall delays even
-//! that until it returns.
+//! signal ends the process (session mode, and — chela#827 PR-A — plain
+//! `--interactive`'s second SIGINT within its window, or its first
+//! SIGHUP/SIGTERM), but a D-state syscall delays even that until it returns.
 //!
 //! ## Error-path precedence (one rule, `ConversationRuntime::interrupt_ends_turn`)
 //!
@@ -44,11 +45,11 @@
 //! The token is an `Arc<AtomicBool>` meaning "cancel was requested for the
 //! CURRENT turn", plus the name of the non-pre-emptible operation running
 //! now (for `interrupt_pending`). The supervisor owns set/clear (it re-arms
-//! the token before each turn); operation sites only ever POLL it. In session
-//! mode the supervisor also installs it as the process-wide
-//! [`session_token`], which is how tools and providers reach it without a new
-//! trait method on every executor and client wrapper. Outside session mode
-//! nothing is installed and no operation site changes behaviour.
+//! the token before each turn); operation sites only ever POLL it. Session
+//! mode and plain `--interactive` (chela#827 PR-A) both install it as the
+//! process-wide [`session_token`] so tools and providers reach it without a
+//! new trait method on every executor and client wrapper. A one-shot run
+//! (`-p`) installs no token, and no operation site changes behaviour there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -159,15 +160,17 @@ pub fn is_preemptible_tool(tool: &str) -> bool {
 
 static SESSION_TOKEN: OnceLock<CancellationToken> = OnceLock::new();
 
-/// Session mode only: make `token` the process-wide turn token that tools
-/// and providers poll. The first install wins; returns false if a different
-/// token was already installed.
+/// Session mode and plain `--interactive` (chela#827 PR-A) both call this:
+/// make `token` the process-wide turn token that tools and providers poll.
+/// The first install wins; returns false if a different token was already
+/// installed.
 pub fn install_session_token(token: &CancellationToken) -> bool {
     let installed = SESSION_TOKEN.get_or_init(|| token.clone());
     Arc::ptr_eq(&installed.cancelled, &token.cancelled)
 }
 
-/// The process-wide turn token, if session mode installed one.
+/// The process-wide turn token, if session mode or plain `--interactive`
+/// installed one.
 #[must_use]
 pub fn session_token() -> Option<&'static CancellationToken> {
     SESSION_TOKEN.get()

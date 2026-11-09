@@ -171,7 +171,13 @@
 # at this head, +12. Exact, no headroom. No code moved between crates. The total is unchanged.
 # 9540 -> 9542 (chela#825 round-1 review fixes): the has_redactor doc now states the
 # per-arm test coverage instead of claiming a single guard test. +2, exact.
-chela-kernel = 9542
+# 9542 -> 9544 (chela#827 PR-A review round 1): install_session_token/session_token doc
+# comments in interrupt.rs widened from "session mode only" to name plain `--interactive`
+# too (comment-analyzer finding). +2, exact.
+# 9544 -> 9545 (chela#827 PR-A review round 2): the stale "(session mode)"
+# second-terminal-signal doc comment in interrupt.rs now also names plain
+# `--interactive`'s identical behaviour (comment-analyzer finding). +1, exact.
+chela-kernel = 9545
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -329,7 +335,10 @@ chela-kernel = 9542
 # comments state the real per-arm coverage, and the wrap test keeps GLM_API_KEY set until
 # after the switch so the reload path is actually exercised. Measured 12239 at this head,
 # +29. Exact, no headroom. No code moved between crates.
-chela-tools = 12239
+# 12239 -> 12242 (chela#827 PR-A review round 1): block_on_interruptible's doc comment in
+# lib.rs, and the two stale session_interrupt/session-only comments in bash.rs, widened to
+# name plain `--interactive` too (comment-analyzer finding). +3, exact.
+chela-tools = 12242
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -503,7 +512,10 @@ chela-policy = 2780
 # input_ack before the gate runs anything; review r1 corrected the withdraw/answer/deliver docs
 # (+5). Measured 4921 at the base (origin/main ae81960), 4964 at this head, +43. Exact, no
 # headroom. The total is unchanged. No code moved between crates.
-chela-transport = 4964
+# 4964 -> 4965 (chela#827 PR-A review round 4, comment-analyzer): EndReason's doc comment
+# widened from "framed session" to cover plain `--interactive` too, matching the already-correct
+# ProcessEnd.reason field comment. Measured 4964 at the prior head, 4965 at this head, +1.
+chela-transport = 4965
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -727,7 +739,73 @@ chela-tui = 4500
 # same path instead of hand-replicating it; model_switch_build_closure takes the tools by
 # value so the closure owns them; plus comment-accuracy fixes. Measured 7633 at this head,
 # +21. Exact, no headroom.
-chela = 7633
+# 7633 -> 7782 (chela#827 + #832 PR-A, a loc_bump): plain `--interactive` now installs the
+# turn-scoped interrupt token and a terminal-signal thread of its own — new
+# crates/chela/src/interactive_signals.rs (reset_terminal_signals_to_default,
+# spawn_plain_signal_thread, plain_signal_loop and the session-mode primitives moved in
+# unchanged from session_mode.rs) plus the run_interactive wiring in main.rs
+# (CancellationToken, install_session_token, turn_running, per-turn reset). Measured 7633 at
+# the base (origin/main ccddd4e), 7782 at this head, +149. Exact, no headroom.
+# 7782 -> 7842 (chela#827 PR-A review round 1 fixes, a loc_bump): PlainSignalThread /
+# PlainSignalGuard fail-closed death detection for the plain-mode signal collector (the
+# Critical/High review finding that a dead collector left chela uninterruptible except by
+# SIGKILL), its poll at the top of run_interactive's loop, and the turn_running reset on the
+# /skill-read-failure early continue (the High finding that left an idle SIGINT misrouted as a
+# turn-cancel). Measured 7782 at the prior head, 7842 at this head, +60. Exact, no headroom.
+# 7842 -> 7862 (chela#827 PR-A review round 2 fixes): PlainSignalGuard now cancels the
+# interrupt token on drop instead of only setting the dead flag (the High finding that a
+# mid-turn collector death left nothing to cancel the turn until the loop's next idle-time
+# is_dead check), SIGQUIT widened into terminal_sigset/reset_terminal_signals_to_default's
+# shared set (the High security-reviewer finding that a plain Ctrl-\ bypassed sigwait and
+# orphaned this PR's process-group-isolated children), and
+# reset_terminal_signals_to_default now returns Result instead of discarding SIG_ERR.
+# Measured 7842 at the prior head, 7862 at this head, +20. Exact, no headroom.
+# 7862 -> 7914 (chela#827 PR-A review round 3 fixes): a second is_dead() check right
+# after the blocking stdin read, closing the window where a collector death during
+# the idle wait went unnoticed until the following turn already ran unprotected (the
+# 3-way-corroborated High finding from code-reviewer, security-reviewer and
+# silent-failure-hunter); install_session_token's bool return now checked and logged
+# instead of discarded (silent-failure-hunter High); ProcessEnd.reason now carries
+# EndReason::SignalThreadDead for the plain-mode death paths instead of a hard-coded
+# None (silent-failure-hunter High); and a TurnGuard RAII type (interactive_signals.rs)
+# replacing turn_running's manual store(true)/store(false) pairing (type-design-analyzer
+# Medium). Measured 7862 at the prior head, 7914 at this head, +52. Exact, no headroom.
+# 7914 -> 7935 (chela#827 PR-A review round 4): `on_signal_thread_dead` now routes through the
+# structured Event::Error convention (fail_aware's pattern) instead of a bare eprintln, so a
+# stream-json consumer learns about a dead signal collector too (silent-failure-hunter Medium);
+# plus the round-3/round-4 review-trail doc comments the fix sits next to. Measured 7914 at the
+# prior head, 7935 at this head, +21. Exact, no headroom.
+# 7935 -> 7962 (chela#827 PR-A review round 5): moved the `Event::TaskStart` emit in
+# `run_interactive`'s turn loop to after the post-reset `is_dead()` recheck instead of before it,
+# so the dead-collector break path no longer emits a `TaskStart` with no matching `TaskEnd` (a
+# round-4 regression, code-reviewer High); and the four process-startup failures that run before
+# `build_runtime` creates the real emitter (`reset_terminal_signals_to_default`,
+# `prepare_process_signals`, `install_session_token`, `spawn_plain_signal_thread`) now also emit a
+# structured `Event::Error` through a disposable pre-runtime emitter (the same `build_emitter`
+# pattern `run_one_shot` already uses), instead of only an `eprintln!` (silent-failure-hunter High;
+# also closes the `install_session_token` latent-risk Suggestion on the same lines). Measured 7935
+# at the prior head, 7962 at this head, +27. Exact, no headroom.
+# 7962 -> 7983 (chela#827 PR-A review round 6, 2026-11-09): the `/<skill>` dispatch's
+# unreadable-skill-file branch emits `Event::TaskStart` then `continue`s with no matching
+# `TaskEnd`, leaving the pair unclosed for a stream-json consumer and reusing the same
+# `task_number` on the next prompt (code-reviewer High; same unpaired-TaskStart bug class as
+# round 5, a sibling site it missed). Fixed by emitting a `TaskEnd` (`exit_reason:
+# "skill_read_failed"`, `turns: 0`) and calling `archive_completed_task(TaskOutcome::Failed)`
+# before the `continue`, mirroring the auth-failure `TaskEnd` site. Measured 7962 at the prior
+# head, 7983 at this head, +21. Exact, no headroom.
+# 7983 -> 8009 (chela#827 PR-A review round 7/L2 round 4, 2026-11-09, full-mode): the same
+# skill-read-failure branch (1) never checked `delivery_failed()`/`text_failed` after its
+# `TaskEnd` emit, unlike every other `TaskEnd` site in `run_interactive` (code-reviewer
+# Important, family `delivery-failure-fail-fast`) — a broken stdout pipe is infrastructure-fatal
+# and does not heal on a task boundary; (2) never called `send_pending_delegation_callback`
+# before `archive_completed_task` (silent-failure-hunter Important, family
+# `skill-read-failure-teardown-gap`, reopens chela#346) — `archive_completed_task` takes
+# `delegation_info`, so a delegated task whose skill file became unreadable mid-session would
+# hang the caller forever with no BLOCKED callback. Fixed by adding the `text_failed` check +
+# `break` (mirroring the AuthExpired site) and a `send_pending_delegation_callback` call with a
+# synthetic `RuntimeError::of_known_kind(_, "skill_read_failed")` before the archive. Measured
+# 7983 at the prior head, 8009 at this head, +26. Exact, no headroom.
+chela = 8009
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

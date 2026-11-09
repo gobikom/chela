@@ -118,7 +118,7 @@ that succeeded).
 | 2 | error | policy_capability_denied |
 | 3 | error | provider_auth / startup |
 | 4 | context_exhausted | context_exhausted |
-| 10 | — | internal error (write failure / validation; framed `--session-dir` session: fail-closed — see `process_end.reason`) |
+| 10 | — | internal error (write failure / validation; framed `--session-dir` session or plain `--interactive`: fail-closed — see `process_end.reason`) |
 | 101 | — | panic (no result file; documented gap) |
 
 A startup failure (for example a missing `--cwd`, exit 10) in text mode prints

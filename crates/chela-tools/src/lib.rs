@@ -3080,8 +3080,9 @@ fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
 
 /// chela#651 P1a-int: drive a provider request, DROPPING it — which closes its
 /// connection or tears its subprocess down — if the session's interrupt fires
-/// first (checked every `interrupt::POLL_INTERVAL`). Outside session mode no
-/// token is installed and this is exactly `runtime.block_on(future)`.
+/// first (checked every `interrupt::POLL_INTERVAL`). Outside both session mode
+/// and plain `--interactive` (chela#827 PR-A) — i.e. only a one-shot `-p` run —
+/// no token is installed and this is exactly `runtime.block_on(future)`.
 fn block_on_interruptible<T>(
     runtime: &tokio::runtime::Runtime,
     future: impl std::future::Future<Output = T>,

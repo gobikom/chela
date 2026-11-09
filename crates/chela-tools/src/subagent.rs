@@ -503,8 +503,8 @@ impl SubagentContext {
                 Ok(None) => {}
                 Err(e) => return Wait::Failed(e.to_string()),
             }
-            // Read per poll, not captured at build: in session mode the process-wide token
-            // is installed after this context is built (chela#750 review F2).
+            // Read per poll, not captured at build: the process-wide token (session
+            // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
             let cancelled = self
                 .cancel
                 .as_ref()

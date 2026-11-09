@@ -37,9 +37,10 @@ pub enum AckStatus {
     Rejected,
 }
 
-/// chela#651 P1a: `process_end.reason` — why a framed session ended other
-/// than by a user `end`. Every non-clean cause exits 10 (fail-closed) except
-/// `idle_timeout` and `signal`, which end cleanly.
+/// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
+/// (framed, or plain `--interactive`) ended other than by a user `end`.
+/// Every non-clean cause exits 10 (fail-closed) except `idle_timeout` and
+/// `signal`, which end cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -365,8 +366,8 @@ pub enum Event {
         total_cost_usd: f64,
         duration_secs: f64,
         exit_code: i32,
-        /// chela#651 P1a (session modes only): why the session ended when it
-        /// was not a user `end`. Absent on ordinary exits.
+        /// chela#651 P1a / chela#827 PR-A: why the session ended when it was
+        /// not a user `end`. Absent on ordinary exits.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<EndReason>,
         /// chela#758: every `provider_usage` of the process (absent with none).

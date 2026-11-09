@@ -1,0 +1,960 @@
+//! chela#827 PR-A: plain `--interactive`'s terminal-signal and interrupt-token
+//! wiring, driven against the real binary with a loopback Anthropic mock
+//! (SSE pattern from `subagent_e2e.rs`). Each test name maps to the frozen
+//! boundary test in the PSak plan comment on chela#827; the AC it proves is
+//! named in its doc comment.
+//!
+//! No `--input-format` flag: this is the plain line REPL (`run_interactive`'s
+//! direct path), not session mode's framed protocol — plain mode needs no
+//! `auth_init` handshake and no signed frames.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// AC-A2/AC-A3: the provider-drop and bash-teardown bound.
+const TURN_BOUND: Duration = Duration::from_secs(6);
+/// AC-A6: the terminal-signal exit bound.
+const EXIT_BOUND: Duration = Duration::from_secs(10);
+
+fn sse(blocks: &str, stop: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n\
+         {blocks}\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn text_sse(text: &str) -> String {
+    sse(
+        &format!(
+            "event: content_block_start\n\
+             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"
+        ),
+        "end_turn",
+    )
+}
+
+fn tool_call_sse(id: &str, tool: &str, input: &Value) -> String {
+    let partial = serde_json::to_string(&input.to_string()).unwrap();
+    sse(
+        &format!(
+            "event: content_block_start\n\
+             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{tool}\",\"input\":{{}}}}}}\n\n\
+             event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"
+        ),
+        "tool_use",
+    )
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
+}
+
+/// A loopback mock: the Nth connection (0-based) gets `scripts[min(n, last)]`,
+/// after sleeping its delay — the delay is what gives a test a window to
+/// signal chela while the request is still in flight (chela#827's provider
+/// path drops the request future on cancel, closing the connection). The
+/// returned counter increments the instant each request is fully read, so a
+/// test can wait on an observed connection instead of guessing a sleep
+/// duration — the guess races the test's own CPU load, which is exactly what
+/// made `a1`/`a4` flaky under a concurrent `cargo test --workspace` run.
+fn mock(scripts: Vec<(Duration, String)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let scripts = Arc::new(scripts);
+    let n = Arc::new(Mutex::new(0usize));
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let received_for_thread = received.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (scripts, n, received) = (scripts.clone(), n.clone(), received_for_thread.clone());
+            std::thread::spawn(move || {
+                if read_request(&mut stream).is_none() {
+                    return;
+                }
+                received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let index = {
+                    let mut guard = n.lock().expect("n");
+                    let i = (*guard).min(scripts.len() - 1);
+                    *guard += 1;
+                    i
+                };
+                let (delay, reply) = &scripts[index];
+                std::thread::sleep(*delay);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+    (url, received)
+}
+
+/// Blocks until `counter` reaches at least `at_least`, or panics after `limit`
+/// — the request-received synchronization point for `mock()`.
+fn wait_for_requests(counter: &std::sync::atomic::AtomicUsize, at_least: usize, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while counter.load(std::sync::atomic::Ordering::SeqCst) < at_least {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {at_least} expected request(s) reached the mock within {limit:?}",
+            counter.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A sandbox root with `home`, `chela-home` and `tmp`, removed on drop.
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("chela-827-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "chela-home", "tmp"] {
+            std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+        }
+        Self(root)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A live plain `--interactive` chela, its JSON event stream, and its stderr.
+struct PlainSession {
+    child: Child,
+    stdin: ChildStdin,
+    events: Receiver<Value>,
+    stderr: Arc<Mutex<String>>,
+    _sandbox: Sandbox,
+}
+
+impl PlainSession {
+    /// `ignore_terminal_signals`: pre_exec sets HUP/INT to `SIG_IGN` before the
+    /// exec, mimicking a parent (e.g. agent-runner) that launched chela that
+    /// way (AC-A5 / test A4).
+    fn start(tag: &str, url: &str, ignore_terminal_signals: bool) -> Self {
+        let sandbox = Sandbox::new(tag);
+        let root = sandbox.0.clone();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args([
+            "--interactive",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CHELA_HOME", root.join("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if ignore_terminal_signals {
+            // SAFETY: only signal dispositions are touched, in the child after
+            // fork and before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().expect("spawn chela");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut stderr_pipe = child.stderr.take().expect("stderr");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let sink = stderr.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = stderr_pipe.read(&mut chunk) {
+                sink.lock()
+                    .expect("stderr")
+                    .push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        });
+        let (sender, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    let _ = sender.send(value);
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            events,
+            stderr,
+            _sandbox: sandbox,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn send_line(&mut self, text: &str) {
+        writeln!(self.stdin, "{text}").expect("write stdin line");
+    }
+
+    fn wait_for(&self, limit: Duration, pred: impl Fn(&Value) -> bool) -> Option<Value> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match self.events.recv_timeout(remaining) {
+                Ok(value) if pred(&value) => return Some(value),
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn turn_end_with(&self, limit: Duration, stop_reason: &str) -> Option<Value> {
+        self.wait_for(limit, |e| {
+            e["type"] == "turn_end" && e["stop_reason"] == stop_reason
+        })
+    }
+
+    fn stderr_contains(&self, needle: &str, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.stderr.lock().expect("stderr").contains(needle) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// `true` once the process has exited (bounded poll — never blocks past `limit`).
+    fn wait_exit(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for PlainSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn send_signal(pid: u32, signal: libc::c_int) {
+    // SAFETY: kill(2) on a pid this process owns (its own child).
+    let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    assert_eq!(result, 0, "kill({pid}, {signal}) failed");
+}
+
+/// A `/proc/<pid>/status` field's raw value (after the first run of whitespace).
+fn status_field(pid: u32, field: &str) -> Option<String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{field}:")))
+        .map(|v| v.trim().to_string())
+}
+
+/// Whether any of `signals` (1-based signal numbers) is set in a `/proc` hex sigmask.
+fn mask_has_any(mask_hex: &str, signals: &[libc::c_int]) -> bool {
+    let value = u64::from_str_radix(mask_hex, 16).unwrap_or(0);
+    signals.iter().any(|&s| value & (1u64 << (s - 1)) != 0)
+}
+
+/// `pgrep -f marker` exit status, as the open-failure-detecting pattern this
+/// codebase already uses for "is anything matching still alive"
+/// (chela-tools bash.rs: `a_timed_out_sandboxed_command_leaves_nothing_running`):
+/// exit 1 means no match (the success case here); anything above 1 means the
+/// probe itself is broken, which must fail loud rather than read as "gone".
+fn marker_alive(marker: &str) -> bool {
+    let probe = Command::new("pgrep")
+        .args(["-f", marker])
+        .output()
+        .expect("pgrep must be available for this test to mean anything");
+    assert!(
+        probe.status.code().is_some_and(|c| c <= 1),
+        "pgrep itself failed ({:?}); cannot tell whether {marker} survived",
+        probe.status
+    );
+    probe.status.success()
+}
+
+fn wait_marker_alive(marker: &str, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if marker_alive(marker) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_marker_gone(marker: &str, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if !marker_alive(marker) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Test A1 / AC-A2: SIGINT during a provider stream ends the turn
+/// `interrupted` within 6 s, and the REPL takes the next line as a new turn.
+#[test]
+fn a1_sigint_during_a_provider_stream_interrupts_then_the_next_line_runs_a_new_turn() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(3), text_sse("first")),
+        (Duration::ZERO, text_sse("second")),
+    ]);
+    let mut session = PlainSession::start("a1", &url, false);
+    session.send_line("first prompt");
+    // Wait for the request to actually reach the mock before signalling, so
+    // this is a genuine mid-stream interrupt rather than a race with connect.
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    let started = Instant::now();
+    send_signal(session.pid(), libc::SIGINT);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "no interrupted turn_end within {TURN_BOUND:?}"
+    );
+    assert!(started.elapsed() < TURN_BOUND, "{:?}", started.elapsed());
+    assert!(session.is_alive(), "the REPL must survive one SIGINT");
+
+    session.send_line("second prompt");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "the next line never ran a normal turn after the interrupt"
+    );
+}
+
+/// Test A2 / AC-A3 (+ AC-A8): SIGINT during a bash call kills the bash
+/// process group within 6 s and the REPL stays alive; the bash child's
+/// blocked-signal mask is empty (it did not inherit chela's block).
+#[test]
+fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
+    let marker = format!("chela-827-a2-{}", std::process::id());
+    let (url, _received) = mock(vec![
+        (
+            Duration::ZERO,
+            tool_call_sse(
+                "t1",
+                "bash",
+                &json!({"command": format!("sleep 300 # {marker}")}),
+            ),
+        ),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("a2", &url, false);
+    session.send_line("run it");
+    assert!(
+        wait_marker_alive(&marker, Duration::from_secs(5)),
+        "the bash child never started"
+    );
+
+    // AC-A8: the child must not have inherited chela's blocked terminal set.
+    let probe = Command::new("pgrep")
+        .args(["-f", &marker])
+        .output()
+        .expect("pgrep");
+    let bash_pid: u32 = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.trim().parse().ok())
+        .expect("bash pid");
+    let sig_blk = status_field(bash_pid, "SigBlk").expect("SigBlk field");
+    assert!(
+        // chela#827 PR-A review (round 3, pr-test-analyzer Medium finding):
+        // SIGQUIT joined the blocked terminal set (interactive_signals.rs
+        // `terminal_sigset()`) — covered here too, not just HUP/INT/TERM.
+        !mask_has_any(
+            &sig_blk,
+            &[libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT]
+        ),
+        "bash child inherited a blocked terminal-signal mask: SigBlk={sig_blk}"
+    );
+
+    let started = Instant::now();
+    send_signal(session.pid(), libc::SIGINT);
+    assert!(
+        wait_marker_gone(&marker, TURN_BOUND),
+        "the bash process group survived its SIGINT teardown"
+    );
+    assert!(started.elapsed() < TURN_BOUND, "{:?}", started.elapsed());
+    assert!(
+        session.is_alive(),
+        "the REPL must survive the bash teardown"
+    );
+    assert!(session.turn_end_with(TURN_BOUND, "interrupted").is_some());
+}
+
+/// Test A3 / AC-A4: two SIGINTs within the 2 s window force exit 130, and no
+/// tracked process group survives.
+#[test]
+fn a3_two_sigints_within_the_window_force_exit_130() {
+    let marker = format!("chela-827-a3-{}", std::process::id());
+    let (url, _received) = mock(vec![(
+        Duration::ZERO,
+        tool_call_sse(
+            "t1",
+            "bash",
+            &json!({"command": format!("sleep 300 # {marker}")}),
+        ),
+    )]);
+    let mut session = PlainSession::start("a3", &url, false);
+    session.send_line("run it");
+    assert!(
+        wait_marker_alive(&marker, Duration::from_secs(5)),
+        "the bash child never started"
+    );
+
+    send_signal(session.pid(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(200)); // well inside the 2 s double-tap window
+    send_signal(session.pid(), libc::SIGINT);
+
+    let status = session
+        .wait_exit(Duration::from_secs(5))
+        .expect("chela did not exit after a double SIGINT");
+    assert_eq!(status.code(), Some(130));
+    assert!(
+        wait_marker_gone(&marker, Duration::from_secs(2)),
+        "a tracked process group survived the forced exit"
+    );
+}
+
+/// Test A4 / AC-A5: launched with HUP and INT inherited as `SIG_IGN`, chela
+/// still resets them to `SIG_DFL` before blocking, so test A1's interrupt
+/// still fires, and `/proc/<pid>/status` SigIgn never carries either bit.
+#[test]
+fn a4_sigint_reaches_chela_even_when_inherited_as_sig_ignore() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(3), text_sse("first")),
+        (Duration::ZERO, text_sse("second")),
+    ]);
+    let mut session = PlainSession::start("a4", &url, true);
+
+    // Poll rather than assert at once: the reset races the test harness
+    // reading /proc right after spawn, before chela's first line of `main`
+    // has necessarily run.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sig_ign = loop {
+        let sig_ign = status_field(session.pid(), "SigIgn").unwrap_or_default();
+        if !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]) || Instant::now() >= deadline {
+            break sig_ign;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]),
+        "HUP/INT still SIG_IGN after startup: SigIgn={sig_ign}"
+    );
+
+    session.send_line("first prompt");
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    send_signal(session.pid(), libc::SIGINT);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "SIGINT did not reach chela despite the inherited SIG_IGN"
+    );
+    assert!(session.is_alive());
+}
+
+/// Test A5 / AC-A6: SIGHUP mid-turn, while a subagent is running, kills
+/// chela and the subagent within 10 s, exit code 128+SIGHUP.
+#[test]
+fn a5_sighup_mid_turn_kills_the_subagent_and_exits() {
+    let sandbox = Sandbox::new("a5");
+    let root = sandbox.0.clone();
+    std::fs::create_dir_all(root.join("home/.claude/agents")).expect("agents dir");
+    std::fs::write(
+        root.join("home/.claude/agents/sub.md"),
+        "---\nname: sub\ndescription: a subagent\ntools: Read\nmodel: sonnet\n---\nYou are a subagent.",
+    )
+    .expect("agent definition");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let Some(body) = read_request(&mut stream) else {
+                    return;
+                };
+                // The parent offers `agent`; the subagent's own request does not.
+                let reply = if body.contains(r#""name":"agent""#) {
+                    tool_call_sse(
+                        "t1",
+                        "agent",
+                        &json!({"subagent_type": "sub", "description": "d", "prompt": "go"}),
+                    )
+                } else {
+                    // The subagent is left hanging — "running" for this test's purposes.
+                    std::thread::sleep(Duration::from_secs(20));
+                    text_sse("too late")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.args([
+        "--interactive",
+        "--output-format",
+        "stream-json",
+        "--policy",
+        "allow-all",
+    ])
+    .current_dir(root.join("home"))
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    .env("HOME", root.join("home"))
+    .env("CHELA_HOME", root.join("chela-home"))
+    .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+    .env("TMPDIR", root.join("tmp"))
+    .env("CHELA_MODEL", "claude-opus-5")
+    .env("CHELA_EVENT_LOG", "1")
+    .env("CHELA_AGENT_ID", "parent")
+    .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+    .env("ANTHROPIC_BASE_URL", &url)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn chela");
+    let pid = child.id();
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"review it\n")
+        .expect("write prompt");
+    drop(child.stdout.take()); // not read in this test; avoid a full pipe stall
+
+    // Wait for the subagent's own log file to appear (named after its pid).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let child_pid: u32 = loop {
+        let found = std::fs::read_dir(root.join("chela-home/logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("events-parent-sub-")?
+                    .strip_suffix(".jsonl")?
+                    .rsplit('-')
+                    .next()?
+                    .parse()
+                    .ok()
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "the subagent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        "the subagent must be alive before the signal proves anything"
+    );
+
+    let started = Instant::now();
+    send_signal(pid, libc::SIGHUP);
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < EXIT_BOUND,
+            "chela did not exit on SIGHUP"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGHUP));
+    let deadline = Instant::now() + EXIT_BOUND;
+    while std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the subagent survived its parent's SIGHUP"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Test A6 / AC-A7: SIGINT while idle prints the exit hint and keeps the
+/// process alive; a second one within the window exits it.
+#[test]
+fn a6_sigint_while_idle_hints_then_a_second_one_exits() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("unused"))]);
+    let mut session = PlainSession::start("a6", &url, false);
+    // Idle means no turn has started yet: ProcessStart precedes the stdin
+    // read loop, so it is a safe "ready and idle" signal.
+    assert!(
+        session
+            .wait_for(Duration::from_secs(5), |e| e["type"] == "process_start")
+            .is_some(),
+        "chela never reached the idle prompt loop"
+    );
+
+    send_signal(session.pid(), libc::SIGINT);
+    assert!(
+        session.stderr_contains("Ctrl-C again to exit", Duration::from_secs(2)),
+        "no idle-SIGINT hint"
+    );
+    assert!(session.is_alive(), "a single idle SIGINT must not exit");
+
+    send_signal(session.pid(), libc::SIGINT);
+    let status = session
+        .wait_exit(Duration::from_secs(3))
+        .expect("the second idle SIGINT never exited the process");
+    assert_eq!(status.code(), Some(130));
+}
+
+/// Test A7 (chela#827 PR-A review, pr-test-analyzer Medium finding): SIGTERM
+/// mid-turn, while a subagent is running, kills chela and the subagent within
+/// 10 s, exit code 128+SIGTERM — the same real-binary, real-subagent-teardown
+/// proof A5 already gives SIGHUP. Both signals share one production match arm
+/// (`Ok(signal) => { force_exit(128 + signal); }`), but nothing before this
+/// test proved SIGTERM takes it; a unit test drove only a mocked `force_exit`.
+#[test]
+fn a7_sigterm_mid_turn_kills_the_subagent_and_exits() {
+    let sandbox = Sandbox::new("a7");
+    let root = sandbox.0.clone();
+    std::fs::create_dir_all(root.join("home/.claude/agents")).expect("agents dir");
+    std::fs::write(
+        root.join("home/.claude/agents/sub.md"),
+        "---\nname: sub\ndescription: a subagent\ntools: Read\nmodel: sonnet\n---\nYou are a subagent.",
+    )
+    .expect("agent definition");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let Some(body) = read_request(&mut stream) else {
+                    return;
+                };
+                // The parent offers `agent`; the subagent's own request does not.
+                let reply = if body.contains(r#""name":"agent""#) {
+                    tool_call_sse(
+                        "t1",
+                        "agent",
+                        &json!({"subagent_type": "sub", "description": "d", "prompt": "go"}),
+                    )
+                } else {
+                    // The subagent is left hanging — "running" for this test's purposes.
+                    std::thread::sleep(Duration::from_secs(20));
+                    text_sse("too late")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.args([
+        "--interactive",
+        "--output-format",
+        "stream-json",
+        "--policy",
+        "allow-all",
+    ])
+    .current_dir(root.join("home"))
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    .env("HOME", root.join("home"))
+    .env("CHELA_HOME", root.join("chela-home"))
+    .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+    .env("TMPDIR", root.join("tmp"))
+    .env("CHELA_MODEL", "claude-opus-5")
+    .env("CHELA_EVENT_LOG", "1")
+    .env("CHELA_AGENT_ID", "parent")
+    .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+    .env("ANTHROPIC_BASE_URL", &url)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn chela");
+    let pid = child.id();
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"review it\n")
+        .expect("write prompt");
+    drop(child.stdout.take()); // not read in this test; avoid a full pipe stall
+
+    // Wait for the subagent's own log file to appear (named after its pid).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let child_pid: u32 = loop {
+        let found = std::fs::read_dir(root.join("chela-home/logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("events-parent-sub-")?
+                    .strip_suffix(".jsonl")?
+                    .rsplit('-')
+                    .next()?
+                    .parse()
+                    .ok()
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "the subagent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        "the subagent must be alive before the signal proves anything"
+    );
+
+    let started = Instant::now();
+    send_signal(pid, libc::SIGTERM);
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < EXIT_BOUND,
+            "chela did not exit on SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+    let deadline = Instant::now() + EXIT_BOUND;
+    while std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the subagent survived its parent's SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Test A8 (chela#827 PR-A review, round 3, pr-test-analyzer High finding,
+/// criticality 8/10 — also closes code-reviewer's related High finding:
+/// SIGQUIT's widening into `terminal_sigset()`, shared with session mode,
+/// was untested for either mode): SIGQUIT mid-turn, while a subagent is
+/// running, kills chela and the subagent within 10 s, exit code
+/// 128+SIGQUIT — the same real-binary, real-subagent-teardown proof A5/A7
+/// already give SIGHUP/SIGTERM. All three signals share one production
+/// match arm (`Ok(signal) => { force_exit(128 + signal); }`), but nothing
+/// before this test proved SIGQUIT takes it.
+#[test]
+fn a8_sigquit_mid_turn_kills_the_subagent_and_exits() {
+    let sandbox = Sandbox::new("a8");
+    let root = sandbox.0.clone();
+    std::fs::create_dir_all(root.join("home/.claude/agents")).expect("agents dir");
+    std::fs::write(
+        root.join("home/.claude/agents/sub.md"),
+        "---\nname: sub\ndescription: a subagent\ntools: Read\nmodel: sonnet\n---\nYou are a subagent.",
+    )
+    .expect("agent definition");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let Some(body) = read_request(&mut stream) else {
+                    return;
+                };
+                // The parent offers `agent`; the subagent's own request does not.
+                let reply = if body.contains(r#""name":"agent""#) {
+                    tool_call_sse(
+                        "t1",
+                        "agent",
+                        &json!({"subagent_type": "sub", "description": "d", "prompt": "go"}),
+                    )
+                } else {
+                    // The subagent is left hanging — "running" for this test's purposes.
+                    std::thread::sleep(Duration::from_secs(20));
+                    text_sse("too late")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.args([
+        "--interactive",
+        "--output-format",
+        "stream-json",
+        "--policy",
+        "allow-all",
+    ])
+    .current_dir(root.join("home"))
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    .env("HOME", root.join("home"))
+    .env("CHELA_HOME", root.join("chela-home"))
+    .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+    .env("TMPDIR", root.join("tmp"))
+    .env("CHELA_MODEL", "claude-opus-5")
+    .env("CHELA_EVENT_LOG", "1")
+    .env("CHELA_AGENT_ID", "parent")
+    .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+    .env("ANTHROPIC_BASE_URL", &url)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn chela");
+    let pid = child.id();
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"review it\n")
+        .expect("write prompt");
+    drop(child.stdout.take()); // not read in this test; avoid a full pipe stall
+
+    // Wait for the subagent's own log file to appear (named after its pid).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let child_pid: u32 = loop {
+        let found = std::fs::read_dir(root.join("chela-home/logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("events-parent-sub-")?
+                    .strip_suffix(".jsonl")?
+                    .rsplit('-')
+                    .next()?
+                    .parse()
+                    .ok()
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "the subagent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        "the subagent must be alive before the signal proves anything"
+    );
+
+    let started = Instant::now();
+    send_signal(pid, libc::SIGQUIT);
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < EXIT_BOUND,
+            "chela did not exit on SIGQUIT"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGQUIT));
+    let deadline = Instant::now() + EXIT_BOUND;
+    while std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the subagent survived its parent's SIGQUIT"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

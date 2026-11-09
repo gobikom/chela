@@ -9,6 +9,7 @@
 use std::io::{BufRead, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -351,153 +352,9 @@ fn approval_channel_ptrace_scope(raw: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// The terminal-signal set (SIGTERM/SIGINT/SIGHUP).
-fn terminal_sigset() -> Result<libc::sigset_t, String> {
-    // SAFETY: sigset_t manipulation only.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut set) != 0 {
-            return Err("sigemptyset failed".to_string());
-        }
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            if libc::sigaddset(&mut set, signal) != 0 {
-                return Err("sigaddset failed".to_string());
-            }
-        }
-        Ok(set)
-    }
-}
-
-/// Session-mode process setup, run in `main`'s thread before any other
-/// thread exists: SIGXFSZ ignored (an over-limit spool write returns EFBIG and
-/// takes the fail-closed path instead of killing the process), and the
-/// terminal signals blocked so every later thread — and a forked child —
-/// inherits the block; a signal sent before the collector starts stays
-/// pending until it does.
-fn prepare_process_signals() -> Result<(), String> {
-    let set = terminal_sigset()?;
-    // SAFETY: called once on the main thread before any thread is spawned.
-    unsafe {
-        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
-            return Err("pthread_sigmask failed".to_string());
-        }
-    }
-    Ok(())
-}
-
-/// The ordering rule for every session-ending cancel (`end`, a terminal
-/// signal, the spool latch): PUBLISH the sticky terminal flag first, THEN
-/// cancel the token. The supervisor re-arms the token with `reset()` and then
-/// re-checks the flags, so a cancel it erased was always preceded by a flag
-/// it will see. (`end` halts the demux before `interrupt_now`; the spool latch
-/// sets `spool_failed` before its hook; this guard does it for the signal
-/// thread, on any exit of that thread.)
-struct TerminalGuard<F: Fn()> {
-    flag: Arc<AtomicBool>,
-    cancel: F,
-}
-
-impl<F: Fn()> Drop for TerminalGuard<F> {
-    fn drop(&mut self) {
-        self.flag.store(true, Ordering::SeqCst);
-        (self.cancel)();
-    }
-}
-
-/// The signal thread's loop, generic over the wait and the exit so a test can
-/// drive it. The FIRST terminal signal ends the session: the guard publishes
-/// `exited` and cancels the turn, and the supervisor winds down. The thread
-/// keeps collecting (chela#651 P1a-int): a SECOND terminal signal exits the
-/// process at once with `128 + signal`, without waiting for the running turn —
-/// the escape from a turn the first signal could not stop. A sigwait error
-/// ends the loop; the guard's drop then reports a dead signal thread.
-fn collect_signals<F: Fn()>(
-    guard: TerminalGuard<F>,
-    seen: &AtomicBool,
-    mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
-    exit: impl Fn(libc::c_int),
-) {
-    let mut guard = Some(guard);
-    loop {
-        match wait() {
-            Ok(signal) if guard.is_some() => {
-                elog!("chela: received signal {signal}; ending the session");
-                seen.store(true, Ordering::SeqCst);
-                drop(guard.take()); // publish + cancel
-            }
-            Ok(signal) => {
-                elog!("chela: second signal {signal}; exiting without waiting for the turn");
-                exit(128 + signal);
-                return;
-            }
-            Err(libc::EINTR) => {}
-            Err(error) => {
-                elog!("chela: sigwait failed ({error}); failing the session closed");
-                return;
-            }
-        }
-    }
-}
-
-/// The sigwait collector. On a terminal signal it cancels the running turn
-/// (which then ends `interrupted`) and records the signal; if the thread ends
-/// any other way (sigwait error, panic) a drop guard still marks it exited,
-/// and the supervisor fails the session closed.
-struct SignalThread {
-    exited: Arc<AtomicBool>,
-    collected: Arc<AtomicBool>,
-}
-
-impl SignalThread {
-    /// Spawn the collector. `prepare_process_signals` must already have run.
-    fn spawn(token: CancellationToken) -> Result<Self, String> {
-        let set = terminal_sigset()?;
-        let exited = Arc::new(AtomicBool::new(false));
-        let collected = Arc::new(AtomicBool::new(false));
-        let guard = TerminalGuard {
-            flag: exited.clone(),
-            cancel: move || token.cancel(),
-        };
-        let seen = collected.clone();
-        std::thread::Builder::new()
-            .name("chela-signal".to_string())
-            .spawn(move || {
-                collect_signals(
-                    guard,
-                    &seen,
-                    || {
-                        let mut signal: libc::c_int = 0;
-                        // SAFETY: waits on the blocked set; writes one c_int.
-                        match unsafe { libc::sigwait(&set, &mut signal) } {
-                            0 => Ok(signal),
-                            error => Err(error),
-                        }
-                    },
-                    |code| {
-                        // chela#651 P1a-int: no bash or agent tree outlives a
-                        // forced exit (they run in their own process groups).
-                        chela_providers::process_group::kill_all();
-                        // SAFETY: immediate process exit; no Rust state is relied on after it.
-                        unsafe { libc::_exit(code) }
-                    },
-                );
-            })
-            .map_err(|error| format!("spawn signal thread: {error}"))?;
-        Ok(Self { exited, collected })
-    }
-
-    /// `Some` once the thread has ended: the clean signal exit, or its death.
-    fn outcome(&self) -> Option<(ExitCode, EndReason)> {
-        if !self.exited.load(Ordering::SeqCst) {
-            None
-        } else if self.collected.load(Ordering::SeqCst) {
-            Some((ExitCode::Clean, EndReason::Signal))
-        } else {
-            Some((FAIL_CLOSED, EndReason::SignalThreadDead))
-        }
-    }
-}
+#[cfg(test)]
+use crate::interactive_signals::{collect_signals, TerminalGuard};
+use crate::interactive_signals::{prepare_process_signals, SignalThread};
 
 /// Entry from `run_interactive` when `--input-format stream-json` is set.
 pub fn run_framed_interactive(options: CommonOptions) -> ExitCode {

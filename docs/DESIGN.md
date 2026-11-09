@@ -407,7 +407,9 @@ resume(session_id) -> session                           # reattach from SQLite s
   3 = credential could not be resolved at startup, 4 = context exhausted after compaction,
   10 = internal error (in a framed session also the fail-closed exit: spool write error,
   reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
-  bootstrap — named by `process_end.reason` when the spool is still writable). One exception to the code list itself: a turn that PANICS emits
+  bootstrap — named by `process_end.reason` when the spool is still writable; plain
+  `--interactive` reports the same fail-closed exit and `process_end.reason` for its own
+  signal-thread death). One exception to the code list itself: a turn that PANICS emits
   `process_end.exit_code: 101` (chela#370) — the Rust panic exit code the process will
   actually report as `$?`, not `10`. This is scoped to the panic path: delivery failures
   can still rewrite the process return after a `ProcessEnd` has already been emitted, so
