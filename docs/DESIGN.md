@@ -378,7 +378,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     torn down as a process group — SIGTERM, 5 s, SIGKILL, reaped (≤ 6 s); every other tool
     (MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control) is NOT pre-empted —
     `interrupt_pending {tool}` is emitted at once and the turn ends when the call returns
-    (MCP stays bounded by chela-rpc's request timeout; a blocked syscall has no bound). A
+    (MCP stays bounded by chela-rpc's request timeout; a blocked syscall has no bound).
+    `await_reply` is the one exception: also not pre-empted (no process group to tear
+    down), but its poll loop checks the same token and returns an `interrupted` result
+    within one ~100 ms poll tick instead of waiting out its timeout (default 300 s,
+    uncapped — chela#827 PR-C). A
     second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
@@ -464,7 +468,9 @@ resume(session_id) -> session                           # reattach from SQLite s
 - **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call and the bash
   tool (process-group SIGTERM, 5 s grace, SIGKILL, reaped), reports a tool it cannot
   pre-empt with `interrupt_pending {tool}` and waits for it, then emits `turn_end
-  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651).
+  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651) —
+  except `await_reply`, which cooperatively cancels via the same token and returns
+  `interrupted` within one poll tick rather than waiting out its timeout (chela#827 PR-C).
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

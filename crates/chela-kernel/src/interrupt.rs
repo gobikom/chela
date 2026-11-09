@@ -112,6 +112,16 @@ impl CancellationToken {
         lock(&self.pending_op).clone()
     }
 
+    /// A live, dependency-free handle onto the same pending-tool slot
+    /// `pending_tool()` reads. chela#827 PR-C: lets chela-transport show the
+    /// pending tool in its spinner via plain data
+    /// (`Arc<Mutex<Option<String>>>`, same pattern as
+    /// `TextRenderer::last_context_pct`) instead of depending on this crate.
+    #[must_use]
+    pub fn pending_op_handle(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.pending_op)
+    }
+
     /// Resolves once the token is cancelled (polled every [`POLL_INTERVAL`]).
     pub async fn cancelled_wait(&self) {
         while !self.is_cancelled() {
@@ -132,9 +142,18 @@ impl Drop for OperationGuard {
 }
 
 fn lock(slot: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
-    // A poisoned slot only ever holds a tool name; the data is still valid.
-    slot.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    // A poisoned slot only ever holds a tool name, so the data is still
+    // valid to recover — but poisoning means a panic happened somewhere,
+    // which is a real bug. Log once rather than recover silently, matching
+    // the established convention for the identical failure mode on the
+    // renderer mutex (crates/chela/src/main.rs's lock_renderer).
+    slot.lock().unwrap_or_else(|e| {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!("chela: pending-op mutex poisoned — recovering (a panic occurred elsewhere)");
+        }
+        e.into_inner()
+    })
 }
 
 /// Sleep up to `duration`, waking within [`POLL_INTERVAL`] once `token` is
@@ -152,6 +171,14 @@ pub fn sleep_unless_cancelled(token: Option<&CancellationToken>, duration: Durat
 
 /// The tools an interrupt pre-empts (process-group teardown). Everything
 /// else runs to completion and gets `interrupt_pending`.
+///
+/// chela#827 PR-C: `await_reply` stays OUT of this list on purpose. It has
+/// no process group to tear down — it cancels cooperatively, polling this
+/// same token inside its own sleep loop and returning an `interrupted`
+/// result within one poll tick. Pre-emptible here would mean "the
+/// supervisor kills it", which is the wrong mechanism for a plain poll loop
+/// and would also stop it being reported `interrupt_pending`/`pending_tool`
+/// while it waits.
 #[must_use]
 pub fn is_preemptible_tool(tool: &str) -> bool {
     // chela#750: `agent` too: its runner kills the child's process group on this token.
@@ -224,6 +251,17 @@ mod tests {
             assert_eq!(token.clone().pending_tool().as_deref(), Some("read_file"));
         }
         assert_eq!(token.pending_tool(), None, "cleared when the tool returns");
+    }
+
+    #[test]
+    fn pending_op_handle_reflects_live_enter_tool_mutations() {
+        let token = CancellationToken::new();
+        let handle = token.pending_op_handle();
+        assert_eq!(*handle.lock().unwrap(), None);
+        let _guard = token.enter_tool("await_reply");
+        assert_eq!(*handle.lock().unwrap(), Some("await_reply".to_string()));
+        drop(_guard);
+        assert_eq!(*handle.lock().unwrap(), None);
     }
 
     #[test]

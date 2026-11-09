@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
@@ -62,6 +62,13 @@ pub struct TextRenderer {
     turn: u32,
     tool_count: u32,
     last_context_pct: Option<u8>,
+    /// chela#827 PR-C: a live handle onto the
+    /// kernel's pending-tool slot, set by the binary via
+    /// `set_pending_tool_handle` — plain data (`Arc<Mutex<Option<String>>>`),
+    /// not a `chela-kernel` dependency. `None` when no session token is
+    /// installed (e.g. one-shot `-p` mode): the spinner then falls back to
+    /// its generic elapsed-time phrase.
+    pending_tool_handle: Option<Arc<Mutex<Option<String>>>>,
     turn_start: Option<Instant>,
     session_start: Instant,
     cumulative_cost: f64,
@@ -121,6 +128,7 @@ impl TextRenderer {
             turn: 0,
             tool_count: 0,
             last_context_pct: None,
+            pending_tool_handle: None,
             turn_start: None,
             session_start: Instant::now(),
             cumulative_cost: 0.0,
@@ -158,6 +166,7 @@ impl TextRenderer {
             turn: 0,
             tool_count: 0,
             last_context_pct: None,
+            pending_tool_handle: None,
             turn_start: None,
             session_start: Instant::now(),
             cumulative_cost: 0.0,
@@ -851,6 +860,16 @@ impl TextRenderer {
         self.last_context_pct = Some(pct);
     }
 
+    /// Install the live pending-tool handle (chela#827 PR-C): the binary
+    /// passes `CancellationToken::pending_op_handle()` here once a session token is
+    /// installed, so the spinner can show a non-preemptible tool's name
+    /// without this crate depending on `chela-kernel`. Never set in one-shot
+    /// (`-p`) mode, where no session token exists — the spinner then uses
+    /// its generic elapsed-time phrase.
+    pub fn set_pending_tool_handle(&mut self, handle: Arc<Mutex<Option<String>>>) {
+        self.pending_tool_handle = Some(handle);
+    }
+
     // --- Task status block (chela#348) ---
 
     /// Store a task-status snapshot and pin it to the bottom of the output.
@@ -1093,24 +1112,36 @@ impl TextRenderer {
         let delivery_failed = self.delivery_failed.clone();
         let started = Instant::now();
         let ctx_snapshot = self.last_context_pct;
+        let pending_handle = self.pending_tool_handle.clone();
         self.spinner_handle = Some(thread::spawn(move || {
             let mut tick: u32 = 0;
             let mut out = io::stdout();
             while !stop.load(Ordering::Relaxed) {
                 let frame = FRAMES[(tick as usize) % FRAMES.len()];
                 let secs = started.elapsed().as_secs();
-                let phrase = if secs < 15 {
-                    &label
-                } else if secs < 45 {
-                    "Working"
-                } else {
-                    "Still working"
-                };
                 let time_str = format_elapsed(started.elapsed());
-                let mut text = format!("{phrase}... ({time_str})");
-                if let Some(pct) = ctx_snapshot {
-                    text.push_str(&format!(" · {pct}% ctx"));
-                }
+                // chela#827 PR-C AC-C3: a tool the interrupt cannot pre-empt
+                // (e.g. `await_reply`) names itself here for as long as it
+                // runs, instead of the generic elapsed-time phrases below.
+                // Read through the plain-data handle — a poisoned lock still
+                // holds a valid tool name, so recover it rather than treat
+                // it as "nothing pending"; log once since poisoning means a
+                // panic happened elsewhere (same convention as
+                // crates/chela/src/main.rs's lock_renderer).
+                let pending = pending_handle.as_ref().and_then(|h| {
+                    h.lock()
+                        .unwrap_or_else(|e| {
+                            static WARNED: AtomicBool = AtomicBool::new(false);
+                            if !WARNED.swap(true, Ordering::Relaxed) {
+                                eprintln!(
+                                    "chela: pending-tool mutex poisoned — recovering (display state may be inconsistent)"
+                                );
+                            }
+                            e.into_inner()
+                        })
+                        .clone()
+                });
+                let text = spinner_label_text(&label, secs, &time_str, pending, ctx_snapshot);
 
                 let rendered = if use_color {
                     let spinner_color = match (tick / 3) % 4 {
@@ -1314,6 +1345,100 @@ fn format_elapsed(d: Duration) -> String {
         format!("{}m {}s", secs / 60, secs % 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+/// chela#827 PR-C (AC-C3): the spinner's displayed phrase. `pending` is
+/// `pending_tool()` of the session's interrupt token — `Some(tool)` while a
+/// non-preemptible tool (e.g. `await_reply`) is running names it instead of
+/// the generic elapsed-time phrase. Pulled out of `start_spinner`'s thread
+/// closure so it is testable without capturing stdout from a background
+/// thread.
+fn spinner_label_text(
+    label: &str,
+    secs: u64,
+    time_str: &str,
+    pending: Option<String>,
+    ctx_pct: Option<u8>,
+) -> String {
+    let mut text = if let Some(tool) = pending {
+        format!("Waiting on {} ({time_str})", sanitize_line(&tool))
+    } else {
+        let phrase = if secs < 15 {
+            label
+        } else if secs < 45 {
+            "Working"
+        } else {
+            "Still working"
+        };
+        format!("{phrase}... ({time_str})")
+    };
+    if let Some(pct) = ctx_pct {
+        text.push_str(&format!(" · {pct}% ctx"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod spinner_label_tests {
+    use super::spinner_label_text;
+
+    /// chela#827 PR-C (AC-C3): a pending non-preemptible tool names itself,
+    /// taking priority over the generic elapsed-time phrase regardless of
+    /// how long the spinner has been running.
+    #[test]
+    fn pending_tool_names_itself_instead_of_generic_phrase() {
+        let text = spinner_label_text(
+            "Running tool",
+            2,
+            "2s",
+            Some("await_reply".to_string()),
+            None,
+        );
+        assert_eq!(text, "Waiting on await_reply (2s)");
+
+        let text = spinner_label_text(
+            "Running tool",
+            90,
+            "1m 30s",
+            Some("await_reply".to_string()),
+            None,
+        );
+        assert_eq!(text, "Waiting on await_reply (1m 30s)");
+    }
+
+    #[test]
+    fn no_pending_tool_falls_back_to_elapsed_time_phrases() {
+        assert_eq!(
+            spinner_label_text("Running tool", 2, "2s", None, None),
+            "Running tool... (2s)"
+        );
+        assert_eq!(
+            spinner_label_text("Running tool", 20, "20s", None, None),
+            "Working... (20s)"
+        );
+        assert_eq!(
+            spinner_label_text("Running tool", 50, "50s", None, None),
+            "Still working... (50s)"
+        );
+    }
+
+    #[test]
+    fn ctx_percentage_appends_regardless_of_pending_state() {
+        assert_eq!(
+            spinner_label_text("Running tool", 2, "2s", None, Some(42)),
+            "Running tool... (2s) · 42% ctx"
+        );
+        assert_eq!(
+            spinner_label_text(
+                "Running tool",
+                2,
+                "2s",
+                Some("await_reply".to_string()),
+                Some(42)
+            ),
+            "Waiting on await_reply (2s) · 42% ctx"
+        );
     }
 }
 

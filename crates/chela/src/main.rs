@@ -4377,6 +4377,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         });
     }
 
+    // chela#827 PR-C (AC-C3): hand the spinner a
+    // live handle onto the kernel's pending-tool slot as plain data, so
+    // chela-transport does not need a chela-kernel dependency just to show
+    // which non-preemptible tool it is waiting on (same pattern as
+    // `render_context_usage` for `last_context_pct`).
+    if let Some(ref renderer) = text_renderer {
+        lock_renderer(renderer).set_pending_tool_handle(interrupt_token.pending_op_handle());
+    }
     if let Some(ref renderer) = text_renderer {
         let mut r = lock_renderer(renderer);
         r.set_interactive(true);

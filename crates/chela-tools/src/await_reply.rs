@@ -15,10 +15,16 @@
 //! pastes the reply into the pane AND writes the file as insurance) is
 //! handled by the kernel's A3 content-hash dedup, which seeds its seen-set
 //! from this tool's result — see `conversation.rs`.
+//!
+//! chela#827 PR-C: the poll sleep is cancellation-aware
+//! ([`chela_kernel::interrupt::sleep_unless_cancelled`]), so a turn interrupt
+//! does not have to wait out the rest of `timeout_secs` (default 300s, and
+//! callers may pass a larger value — pre-PR there was no cap at all) — the
+//! loop wakes within one poll tick of cancellation and returns an
+//! `interrupted` result instead.
 
 use std::fs;
 use std::path::Path;
-use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -82,6 +88,14 @@ pub(crate) fn run_await_reply(
                 .map_err(|e| format!("write consumed marker: {e}"))?;
             return render_envelope("delivered", &content, max_chars);
         }
+        // chela#827 PR-C: this deadline check only
+        // runs at the TOP of the loop, before the poll sleep — cancellation
+        // is checked right after that sleep, every iteration, before the
+        // loop ever gets back here. So once a sleep is underway, a
+        // cancellation observed during it wins and reports "interrupted",
+        // even if the deadline has ALSO already elapsed by the time the
+        // sleep ends. See
+        // chela-tools/tests/interrupt.rs::cancellation_wins_over_an_already_elapsed_timeout.
         if std::time::Instant::now() >= deadline {
             return Err(format!(
                 "timed out after {}s waiting for {}/reply.md — the target has not \
@@ -90,7 +104,19 @@ pub(crate) fn run_await_reply(
                 dir_path.display()
             ));
         }
-        thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+        let token = chela_kernel::interrupt::session_token();
+        chela_kernel::interrupt::sleep_unless_cancelled(
+            token,
+            Duration::from_secs(POLL_INTERVAL_SECS),
+        );
+        if token.is_some_and(chela_kernel::interrupt::CancellationToken::is_cancelled) {
+            return render_envelope(
+                "interrupted",
+                "cancelled before a reply arrived — call await_reply again to keep \
+                 waiting, or continue other work",
+                max_chars,
+            );
+        }
     }
 }
 

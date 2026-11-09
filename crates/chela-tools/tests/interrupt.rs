@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::{install_session_token, CancellationToken};
 use chela_kernel::{
-    ApiClient, ApiRequest, AssistantEvent, ConversationMessage, ConversationRuntime, LoopConfig,
-    PermissionPolicy, RuntimeError, Session, StreamOutcome, TurnEnd,
+    ApiClient, ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, ConversationRuntime,
+    LoopConfig, PermissionPolicy, RuntimeError, Session, StreamOutcome, TurnEnd,
 };
 use chela_providers::{AuthSource, Credential};
 use chela_tools::{chela_tool_specs, AnthropicRuntimeClient, ChelaToolExecutor};
@@ -239,6 +239,296 @@ fn interrupt_drops_a_stalled_provider_stream_at_once() {
     assert!(
         elapsed < Duration::from_secs(2),
         "stream dropped after {elapsed:?}"
+    );
+}
+
+/// Turn 1 asks `await_reply` to wait on a reply dir that never receives a
+/// reply (300s timeout). Turn 2 is a plain reply: the next prompt must run.
+struct AwaitReplyScript {
+    reply_dir: String,
+    timeout_secs: u64,
+    calls: usize,
+}
+
+impl ApiClient for AwaitReplyScript {
+    fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        self.calls += 1;
+        let events = if self.calls == 1 {
+            let input = serde_json::json!({ "reply_dir": self.reply_dir, "timeout_secs": self.timeout_secs });
+            vec![
+                AssistantEvent::ToolUse {
+                    id: "toolu_await".to_string(),
+                    name: "await_reply".to_string(),
+                    input: input.to_string(),
+                },
+                AssistantEvent::MessageStop,
+            ]
+        } else {
+            vec![
+                AssistantEvent::TextDelta("the next prompt ran".to_string()),
+                AssistantEvent::MessageStop,
+            ]
+        };
+        Ok(StreamOutcome {
+            events,
+            provider_finished: true,
+        })
+    }
+}
+
+/// chela#827 PR-C (AC-C1): `await_reply`'s poll sleep is cancellation-aware,
+/// so a turn interrupt does not have to wait out the rest of a 300s
+/// `timeout_secs` — it wakes within one poll tick and returns an
+/// `interrupted` tool result, and the turn ends `Interrupted` within 6s.
+#[test]
+fn interrupt_makes_await_reply_return_interrupted_within_6s() {
+    let (_lock, token) = session_token();
+    let dir = std::env::temp_dir().join(format!("chela-int-await-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("workspace");
+
+    let allowed: BTreeSet<String> = BTreeSet::from(["await_reply".to_string()]);
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        AwaitReplyScript {
+            reply_dir: dir.to_string_lossy().into_owned(),
+            timeout_secs: 300,
+            calls: 0,
+        },
+        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        PermissionPolicy::allow_all(),
+        vec!["interrupt test".to_string()],
+    )
+    .with_max_iterations(4);
+    runtime.with_interrupt_token(token.clone());
+
+    // Cancel shortly after the turn starts — await_reply has not found a
+    // reply file yet, so it is in (or about to enter) its poll sleep.
+    let cancelled_at = Arc::new(Mutex::new(None));
+    let canceller = {
+        let (token, cancelled_at) = (token.clone(), cancelled_at.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            *cancelled_at.lock().unwrap() = Some(Instant::now());
+            token.cancel();
+        })
+    };
+    let first = runtime.run_turn("wait for the reply");
+    let returned_at = Instant::now();
+    canceller.join().expect("canceller");
+    let cancelled_at = cancelled_at.lock().unwrap().expect("cancel recorded");
+
+    token.reset(); // the supervisor re-arms before the next turn
+    let second = runtime.run_turn("and now something else");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let first = first.expect("interrupted turn is Ok");
+    assert_eq!(first.ended, TurnEnd::Interrupted);
+    let waited = returned_at.duration_since(cancelled_at);
+    assert!(
+        waited < Duration::from_secs(6),
+        "turn ended {waited:?} after the interrupt"
+    );
+    // await_reply's poll sleep wakes within one POLL_INTERVAL (100ms,
+    // chela-kernel's sleep_unless_cancelled) of cancellation — bound tightly
+    // so a regression that falls back to waiting out some other timer still
+    // fails this test even though it would stay under the 6s invariant ceiling.
+    assert!(
+        waited < Duration::from_millis(500),
+        "expected a near-immediate wake (one poll tick), got {waited:?}"
+    );
+    let await_result = runtime
+        .session()
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_name, output, ..
+            } if tool_name == "await_reply" => Some(output.clone()),
+            _ => None,
+        })
+        .expect("await_reply tool result present");
+    assert!(
+        await_result.contains("\"interrupted\""),
+        "got: {await_result}"
+    );
+
+    let second = second.expect("next prompt runs");
+    assert_eq!(second.ended, TurnEnd::AssistantStopped);
+}
+
+/// chela#827 PR-C: inside `await_reply`'s
+/// own loop (await_reply.rs), the cancellation check runs right after the
+/// poll sleep, on every iteration, before the loop ever gets back to the
+/// top to re-check the deadline — so a cancellation observed during that
+/// sleep wins and reports `interrupted`, even when the deadline has ALSO
+/// already elapsed by the time the sleep ends. Pinned here with
+/// `timeout_secs: 1` (so the deadline is long past by the time the 1.5s
+/// canceller fires, during the loop's fixed 5s poll tick) to distinguish it
+/// from the realistic AC-C1 case covered above (300s timeout, cancelled
+/// almost immediately, deadline nowhere near elapsed).
+#[test]
+fn cancellation_wins_over_an_already_elapsed_timeout() {
+    let (_lock, token) = session_token();
+    let dir = std::env::temp_dir().join(format!("chela-int-await-elapsed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("workspace");
+
+    let allowed: BTreeSet<String> = BTreeSet::from(["await_reply".to_string()]);
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        AwaitReplyScript {
+            reply_dir: dir.to_string_lossy().into_owned(),
+            timeout_secs: 1,
+            calls: 0,
+        },
+        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        PermissionPolicy::allow_all(),
+        vec!["interrupt test".to_string()],
+    )
+    .with_max_iterations(4);
+    runtime.with_interrupt_token(token.clone());
+
+    // Cancel well after await_reply's own 1s deadline has elapsed, but
+    // still inside its fixed 5s poll-tick sleep (POLL_INTERVAL_SECS) — the
+    // only way to observe the deadline-vs-cancellation race deterministically.
+    let canceller = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            token.cancel();
+        })
+    };
+    let first = runtime.run_turn("wait for the reply");
+    canceller.join().expect("canceller");
+    token.reset();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let first = first.expect("interrupted turn is Ok");
+    assert_eq!(first.ended, TurnEnd::Interrupted);
+    let await_result = runtime
+        .session()
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_name, output, ..
+            } if tool_name == "await_reply" => Some(output.clone()),
+            _ => None,
+        })
+        .expect("await_reply tool result present");
+    assert!(
+        await_result.contains("\"interrupted\""),
+        "cancellation must win over an already-elapsed timeout, got: {await_result}"
+    );
+}
+
+/// chela#827 PR-C (review round 1, pr-test-analyzer): `await_reply`'s loop
+/// checks `reply_file.is_file()` only at the TOP of the loop, so a reply
+/// written mid-sleep and a cancellation observed right after that same
+/// sleep race — cancellation wins even though the very next top-of-loop
+/// check would have seen the reply. This pins that current precedence
+/// (not a decision that it is the right one) and proves it is lossless: a
+/// second, uncancelled call against the same dir still returns the reply.
+#[test]
+fn reply_that_arrives_during_a_cancelled_sleep_is_reported_interrupted_not_delivered() {
+    let (_lock, token) = session_token();
+    let dir = std::env::temp_dir().join(format!("chela-int-await-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("workspace");
+
+    let allowed: BTreeSet<String> = BTreeSet::from(["await_reply".to_string()]);
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        AwaitReplyScript {
+            reply_dir: dir.to_string_lossy().into_owned(),
+            timeout_secs: 300,
+            calls: 0,
+        },
+        ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+        PermissionPolicy::allow_all(),
+        vec!["interrupt test".to_string()],
+    )
+    .with_max_iterations(4);
+    runtime.with_interrupt_token(token.clone());
+
+    // The reply lands at 500ms, well inside the loop's fixed 5s poll
+    // sleep; the cancellation at 1500ms lands in that same sleep, so
+    // neither the top-of-loop reply_file check nor a fresh deadline check
+    // runs between the two — this is the only way to force the race.
+    let writer_dir = dir.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(writer_dir.join("reply.md"), "the actual reply").expect("write reply");
+    });
+    let canceller = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            token.cancel();
+        })
+    };
+    let first = runtime.run_turn("wait for the reply");
+    writer.join().expect("writer");
+    canceller.join().expect("canceller");
+
+    let first = first.expect("interrupted turn is Ok");
+    assert_eq!(first.ended, TurnEnd::Interrupted);
+    let await_result = runtime
+        .session()
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_name, output, ..
+            } if tool_name == "await_reply" => Some(output.clone()),
+            _ => None,
+        })
+        .expect("await_reply tool result present");
+    assert!(
+        await_result.contains("\"interrupted\""),
+        "cancellation wins over an already-arrived reply by design, got: {await_result}"
+    );
+
+    // No data loss: reply.md persists on disk, so a fresh, uncancelled call
+    // against the same dir immediately returns it as "delivered".
+    token.reset();
+    let mut second_runtime = ConversationRuntime::new(
+        Session::new(),
+        AwaitReplyScript {
+            reply_dir: dir.to_string_lossy().into_owned(),
+            timeout_secs: 300,
+            calls: 0,
+        },
+        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        PermissionPolicy::allow_all(),
+        vec!["ask again".to_string()],
+    )
+    .with_max_iterations(4);
+    second_runtime.with_interrupt_token(token.clone());
+    let second = second_runtime.run_turn("wait for the reply again");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let second = second.expect("second turn runs");
+    assert_eq!(second.ended, TurnEnd::AssistantStopped);
+    let second_result = second_runtime
+        .session()
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_name, output, ..
+            } if tool_name == "await_reply" => Some(output.clone()),
+            _ => None,
+        })
+        .expect("second await_reply tool result present");
+    assert!(
+        second_result.contains("\"delivered\"") && second_result.contains("the actual reply"),
+        "the reply must not be lost, got: {second_result}"
     );
 }
 

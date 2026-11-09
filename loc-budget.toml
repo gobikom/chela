@@ -177,7 +177,17 @@
 # 9544 -> 9545 (chela#827 PR-A review round 2): the stale "(session mode)"
 # second-terminal-signal doc comment in interrupt.rs now also names plain
 # `--interactive`'s identical behaviour (comment-analyzer finding). +1, exact.
-chela-kernel = 9545
+# 9545 -> 9553 (chela#827 PR-C): the `is_preemptible_tool` doc comment
+# explaining why `await_reply` stays out of the preemptible list. +8, exact.
+# 9553 -> 9562 (chela#827 PR-C): `CancellationToken::pending_op_handle()` — clones
+# the pending-tool `Arc<Mutex<Option<String>>>` as plain data for chela-transport's
+# spinner (keeps chela-transport dependency-free). +9,
+# measured before/after via loc-gate.sh.
+# 9562 -> 9571 (chela#827 PR-C): `lock()` recovered a poisoned pending-tool mutex with no
+# signal that a panic happened elsewhere. Fixed with a one-shot eprintln on the
+# poison path, matching crates/chela/src/main.rs's `lock_renderer` convention. +9,
+# measured before/after via loc-gate.sh.
+chela-kernel = 9571
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -338,7 +348,16 @@ chela-kernel = 9545
 # 12239 -> 12242 (chela#827 PR-A review round 1): block_on_interruptible's doc comment in
 # lib.rs, and the two stale session_interrupt/session-only comments in bash.rs, widened to
 # name plain `--interactive` too (comment-analyzer finding). +3, exact.
-chela-tools = 12242
+# 12242 -> 12259 (chela#827 PR-C): await_reply.rs's cancellation-aware poll loop (the
+# sleep_unless_cancelled call, the interrupted-result branch) and its module doc addition.
+# +17, exact.
+# 12259 -> 12267 (chela#827 PR-C): the deadline-check doc comment
+# in await_reply.rs documenting the cancellation-vs-timeout precedence and pointing at the
+# new interrupt.rs test. +8, measured before/after via loc-gate.sh.
+# 12267 -> 12268 (chela#827 PR-C): the module doc comment's "up-to-300s" framing was
+# factually wrong (no runtime cap exists pre-PR) — widened by one line to say so
+# accurately. +1, measured before/after.
+chela-tools = 12268
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -519,7 +538,21 @@ chela-policy = 2780
 # now skip `delivery_failed.store` on BrokenPipe, mirroring StreamEmitter::emit_lossy — plus a
 # `note_delivery_failure()` test hook mirroring StreamEmitter's. Measured 4965 at the prior head,
 # 4989 at this head, +24. Exact, no headroom.
-chela-transport = 4989
+# 4989 -> 5014 (chela#827 PR-C): the spinner_label_text helper extracted out of
+# start_spinner's thread closure (AC-C3) so the "Waiting on {tool}" phrase is pure and
+# testable. +25, exact. (The first version of this change wired a direct chela-kernel
+# dependency for pending_tool() — reverted in favor of the plain-data handle below, so
+# the LOC this line originally attributed to that dependency wiring is instead covered
+# by the +25 bump two lines down.)
+# 5014 -> 5039 (chela#827 PR-C): replaced the
+# chela-kernel dependency with a plain `Arc<Mutex<Option<String>>>` handle
+# (pending_tool_handle field, set_pending_tool_handle setter, poison-recovering read in
+# the spinner tick loop) — same "plain data, no dependency" pattern as
+# render_context_usage/last_context_pct. +25, measured before/after via loc-gate.sh.
+# 5039 -> 5048 (chela#827 PR-C, same family as chela-kernel's lock() fix above) — the
+# spinner tick loop recovered a poisoned pending-tool mutex silently. Fixed with a one-shot eprintln
+# on the poison path. +9, measured before/after via loc-gate.sh.
+chela-transport = 5048
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -848,7 +881,10 @@ chela-tui = 4500
 # Extracted the arm into `report_watchdog_outcome` and added a unit test that
 # calls it directly with a real panic outcome. Measured 8180 at the prior
 # head, 8194 at this head, +14. Exact, no headroom.
-chela = 8194
+# 8194 -> 8202 (chela#827 PR-C): run_interactive wires the spinner's new plain-data
+# pending_tool_handle (set_pending_tool_handle call) instead of a chela-kernel dependency
+# in chela-transport. +8, measured before/after via loc-gate.sh.
+chela = 8202
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1051,6 +1087,10 @@ chela = 8194
 # 50478 -> 54978 (epic chela#651 Phase 2 T1): exactly the chela-tui cap C of 4500, see that row.
 # chela#825 adds +84 across chela-kernel (+12), chela-tools (+27), chela-providers (+25) and
 # chela (+20) — measured 52069, within the unchanged total. No cap lowered.
+# chela#827 PR-C adds +119 across chela-kernel (+26), chela-tools (+26), chela-transport
+# (+59) and chela (+8) — measured 52837, within the unchanged total. No cap lowered.
+# [budgets]-only: this PR never touches loc-envelope.toml and never raises [total], so it
+# is a loc_bump decided by Merger, not an envelope_raise.
 [total]
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 max = 54978
