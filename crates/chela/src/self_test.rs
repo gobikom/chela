@@ -197,6 +197,8 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
     }
     let bundle = match build_runtime(CommonOptions {
         model: None,
+        model_registry_path: None,
+        registry: None,
         cwd: Some(scratch.to_string_lossy().into_owned()),
         policy: Some(super::PolicyChoice::AllowAll), // inner engine; SelfTestPolicy gates outside it
         auth: None,

@@ -174,6 +174,18 @@ Prefer `url` when the backend already serves MCP over HTTP (e.g. behind
 nginx): it connects natively instead of spawning a stdio bridge child per
 session, which saves hundreds of MB of RAM across concurrent sessions.
 
+## Model registry (agent-devops#1348)
+
+`--model`, `--fallback`, and interactive `/model <name>` accept registry aliases;
+`--fallback` also accepts named chains. `/model --list` displays loaded aliases and
+marks paid entries `[paid]`. The registry is read once, never written by chela.
+Lookup order: `--model-registry <path>`, then `CHELA_MODEL_REGISTRY`, then
+`~/.config/soul-orchestra/models.lastgood.yaml` (honouring `XDG_CONFIG_HOME`).
+A missing explicit path is an error; an invalid file warns once and all names
+pass through literally. With no file, existing literal model names remain unchanged.
+Copy a validated export to another host using `soul-orchestra models export > models.yaml`
+or `scp`; the YAML contains no secrets, but each `key_ref` must exist on that host.
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

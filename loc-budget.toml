@@ -406,7 +406,14 @@ chela-tools = 12268
 # 7300 -> 7400 (chela#665, PR 714, a loc_bump): quota-exhaustion 429 auto-fallback in
 # fallback.rs (exhaustion mark, next-candidate walk, stderr notices). Measured 7250 on
 # main 14cf77607 -> 7371 at this PR; total 47396 -> 47517, within the 48100 total.
-chela-providers = 7400
+# 7400 -> 7526 (agent-devops#1348 PR-3): registry reader; measured 7400 -> 7526.
+# 7526 -> 7555 (agent-devops#1348 PR-3 review round 1): key_ref denylist + size cap.
+# 7555 -> 7576 (PR-3 review round 2): key_ref unseparated-run-length check (prior check was
+# dead code), nesting-depth pre-scan bound (byte cap alone did not bound parse time).
+# 7576 -> 7585 (PR-3 review round 3): anchor/alias pre-scan rejection — a ~12 KiB
+# anchor-doubling document (billion-laughs) passed both caps with flow depth 1; the
+# validated grammar charsets never contain & or *. Includes the rejection test.
+chela-providers = 7585
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -893,7 +900,16 @@ chela-tui = 4500
 # the STOP/`/stop` line (2), the reader-death comment states the panic-only
 # precondition instead of "fail-closed" (6), the reset/begin race comment
 # states the real window (3). +11, measured via loc-gate.sh. Exact, no headroom.
-chela = 8316
+# 8316 -> 8442 (agent-devops#1348 PR-3, rebased onto chela#836 — plan's
+# "whichever merges second rebases the cap line"): CLI registry wiring,
+# +126 unchanged by the rebase; measured 8316 -> 8442.
+# 8442 -> 8451 (PR-3 review round 1): CHELA_MODEL warning parity.
+# 8451 -> 8462 (PR-3 review round 2): --model-registry/CHELA_MODEL_REGISTRY rejected for
+# --orchestrate/--supervise (was silently dropped; those modes never forward the flag).
+# 8462 -> 8494 (PR-3 review round 3): warn-parity for an unresolved alias in a loaded
+# registry, non_empty_env filtering for XDG_CONFIG_HOME/HOME/CHELA_MODEL_REGISTRY/
+# CHELA_MODEL, and README/doc fixes; measured 8462 -> 8494.
+chela = 8494
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

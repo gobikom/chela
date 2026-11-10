@@ -1,0 +1,10 @@
+version: 1
+aliases:
+  gpt-default: {provider: openai-codex, model: chatgpt-codex/gpt-6-sol, auth: subscription-oauth}
+  claude-default: {provider: anthropic, model: claude-sonnet-5, auth: subscription-oauth}
+  claude-sonnet-5-5-api: {provider: anthropic, model: claude-sonnet-5-5, auth: api-key, billing: paid, key_ref: anthropic-chela-api-key, max_task_usd: null}
+  glm-default: {provider: zai, model: glm-5.3, auth: zai-key}
+fallbacks:
+  glm-chain: [claude-default]
+  empty-chain: []
+platform_defaults: {codex: gpt-default, thclaws: gpt-default, chela: claude-default, claude_code: claude-default}

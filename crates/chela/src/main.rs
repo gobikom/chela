@@ -29,6 +29,7 @@ use chela_policy::{
     AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
     PolicyContext, PolicyEngine, SelfTestPolicy,
 };
+use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
@@ -75,6 +76,8 @@ OPTIONS:
                           (e.g. chatgpt-codex/gpt-5.5) — see AUTH
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
                           chela never switches models automatically (chela#627)
+        --model-registry <path>  Read model aliases and fallback chains from YAML.
+                          Default: ~/.config/soul-orchestra/models.lastgood.yaml
         --cwd <dir>           Run with this working directory
         --policy <p>          Policy engine: allow-all | headless. Default:
                           headless if a known credential store exists, else allow-all
@@ -392,9 +395,119 @@ fn resolve_format(explicit: Option<&str>, is_tty: bool) -> Result<OutputFormat, 
     }
 }
 
+/// An empty env value means unset, matching `default_home` (chela-kernel/src/config.rs:605).
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolve the registry once, before provider construction and fallback validation.
+fn resolve_models(
+    model: &mut Option<String>,
+    fallbacks: &mut Vec<String>,
+    flag: Option<&std::path::Path>,
+) -> Result<Option<Registry>, String> {
+    let config_home = non_empty_env("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| non_empty_env("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/.config"));
+    let lookup = model_registry::locate(flag, non_empty_env("CHELA_MODEL_REGISTRY"), config_home);
+    let missing = matches!(lookup, Lookup::Missing);
+    let registry = match lookup {
+        Lookup::ExplicitMissing(path) => {
+            return Err(format!(
+                "[chela] model registry {} not found",
+                path.display()
+            ))
+        }
+        Lookup::Missing => None,
+        Lookup::Found(path) => match model_registry::load(&path) {
+            Ok(registry) => {
+                for warning in &registry.warnings {
+                    eprintln!("[chela] model registry {}: {warning}", path.display());
+                }
+                Some(registry)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[chela] model registry {} invalid: {error} — ignoring it",
+                    path.display()
+                );
+                None
+            }
+        },
+    };
+    // The same "looks like an alias, isn't resolvable" heuristic drives the warning whether
+    // or not a registry loaded — a loaded registry with an unresolved alias-shaped name used
+    // to resolve silently, leaving a typo indistinguishable from an intentional literal.
+    let looks_unresolvable = |name: &str| {
+        !name.contains('/')
+            && !name.starts_with("claude-")
+            && !name.starts_with("glm-")
+            && !name
+                .strip_prefix("gpt-")
+                .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+            && !["opus", "sonnet", "haiku"].contains(&name)
+    };
+    if missing {
+        // Review round 1: V5's warning must fire for CHELA_MODEL too, not just --model.
+        let env_model = model
+            .is_none()
+            .then(|| non_empty_env("CHELA_MODEL"))
+            .flatten();
+        for name in model
+            .iter()
+            .chain(env_model.iter())
+            .map(String::as_str)
+            .chain(fallbacks.iter().map(String::as_str))
+        {
+            if looks_unresolvable(name) {
+                eprintln!("[chela] model registry not found; using '{name}' as-is");
+            }
+        }
+    }
+    if let Some(registry) = &registry {
+        let warn_if_unresolved = |name: &str| {
+            if looks_unresolvable(name) && registry.resolve(name) == name {
+                eprintln!("[chela] model registry has no alias '{name}'; using it as-is");
+            }
+        };
+        if let Some(name) = model.as_deref() {
+            warn_if_unresolved(name);
+        } else if let Some(name) = non_empty_env("CHELA_MODEL").as_deref() {
+            warn_if_unresolved(name);
+        }
+        for name in fallbacks.iter() {
+            if registry.fallback(name).is_none() {
+                warn_if_unresolved(name);
+            }
+        }
+        if let Some(name) = model.as_mut() {
+            *name = registry.resolve(name);
+        } else if let Some(name) = non_empty_env("CHELA_MODEL") {
+            *model = Some(registry.resolve(&name));
+        }
+        *fallbacks = fallbacks
+            .iter()
+            .flat_map(|name| {
+                registry
+                    .fallback(name)
+                    .unwrap_or_else(|| vec![registry.resolve(name)])
+            })
+            .collect();
+    }
+    Ok(registry)
+}
+
 #[derive(Debug, PartialEq)]
 struct CommonOptions {
     model: Option<String>,
+    /// Write-only after `Cli::parse` resolves the registry from it; kept (not dropped) for
+    /// a future `/model --reload`-style command to re-resolve from without re-parsing argv.
+    model_registry_path: Option<std::path::PathBuf>,
+    registry: Option<Registry>,
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
     auth: Option<AuthChoice>,
@@ -459,6 +572,9 @@ struct AttachOptions {
 struct OneShotOptions {
     prompt: String,
     model: Option<String>,
+    /// See `CommonOptions::model_registry_path` — same write-only-after-parse shape.
+    model_registry_path: Option<std::path::PathBuf>,
+    registry: Option<Registry>,
     cwd: Option<String>,
     policy: Option<PolicyChoice>,
     auth: Option<AuthChoice>,
@@ -600,6 +716,7 @@ impl Cli {
         let mut prompt = None;
         let mut prompt_file: Option<String> = None;
         let mut model = None;
+        let mut model_registry_path = None;
         let mut cwd = None;
         let mut output_format = None;
         let mut policy = None;
@@ -704,6 +821,11 @@ impl Cli {
                 }
                 "--model" => {
                     model = Some(value("--model")?);
+                    index += 2;
+                }
+                "--model-registry" => {
+                    model_registry_path =
+                        Some(std::path::PathBuf::from(value("--model-registry")?));
                     index += 2;
                 }
                 "--cwd" => {
@@ -900,6 +1022,18 @@ impl Cli {
             );
         }
 
+        // --orchestrate/--supervise spawn children via a hand-built passthrough list that
+        // does not carry --model-registry/CHELA_MODEL_REGISTRY (same drop-prone shape the
+        // session_flag guard above exists for): reject rather than silently never resolve it.
+        if (orchestrate || supervise)
+            && (model_registry_path.is_some() || std::env::var_os("CHELA_MODEL_REGISTRY").is_some())
+        {
+            return Err(
+                "--model-registry/CHELA_MODEL_REGISTRY is not forwarded to --orchestrate or --supervise child tasks"
+                    .to_string(),
+            );
+        }
+
         // chela#412 Phase 3: --orchestrate requires --tasks.
         if orchestrate {
             let tasks =
@@ -1025,6 +1159,12 @@ impl Cli {
             }));
         }
 
+        let registry = resolve_models(
+            &mut model,
+            &mut fallback_models,
+            model_registry_path.as_deref(),
+        )?;
+
         // chela#412: --continue <id> with --result routes to one-shot (not interactive).
         if continue_session_id.is_some() && result_path.is_some() {
             // One-shot continuation: the prompt is synthesized from the prior
@@ -1040,6 +1180,8 @@ impl Cli {
             return Ok(Self::OneShot(OneShotOptions {
                 prompt: "[continuation]".to_string(),
                 model,
+                model_registry_path,
+                registry: registry.clone(),
                 cwd,
                 policy,
                 auth,
@@ -1142,6 +1284,8 @@ impl Cli {
         if interactive {
             return Ok(Self::Interactive(CommonOptions {
                 model,
+                model_registry_path,
+                registry: registry.clone(),
                 cwd,
                 policy,
                 auth,
@@ -1174,6 +1318,8 @@ impl Cli {
         Ok(Self::OneShot(OneShotOptions {
             prompt,
             model,
+            model_registry_path,
+            registry,
             cwd,
             policy,
             auth,
@@ -2315,6 +2461,7 @@ fn build_policy_context(
 }
 
 struct RuntimeBundle {
+    registry: Option<Registry>,
     runtime: ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
     emitter: StreamEmitter,
     /// Agent identity is baked into the emitter at construction (envelope
@@ -2552,7 +2699,12 @@ fn build_runtime_with_emitter(
     };
 
     let model = {
-        let raw = options.model.unwrap_or_else(|| config.model().to_string());
+        let raw = options.model.unwrap_or_else(|| {
+            options
+                .registry
+                .as_ref()
+                .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
+        });
         raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
             .map(ToOwned::to_owned)
             .unwrap_or(raw)
@@ -3503,6 +3655,7 @@ fn build_runtime_with_emitter(
     runtime = runtime.with_context_window(model_context_window);
 
     Ok(RuntimeBundle {
+        registry: options.registry,
         runtime,
         emitter,
         agent_id,
@@ -3653,6 +3806,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     let bundle = match build_runtime(CommonOptions {
         model: options.model,
+        model_registry_path: options.model_registry_path,
+        registry: options.registry,
         cwd: options.cwd,
         policy: options.policy,
         auth: options.auth,
@@ -3704,6 +3859,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         }
     };
     let RuntimeBundle {
+        registry: _,
         mut runtime,
         emitter,
         // agent identity is baked into the emitter (envelope injection, chela#280)
@@ -4311,6 +4467,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
     };
     let RuntimeBundle {
+        registry,
         mut runtime,
         emitter,
         // agent identity is baked into the emitter (envelope injection, chela#280)
@@ -4652,6 +4809,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &allowed_tools,
                     use_subscription_auth,
                     &secret_redactor,
+                    registry.as_ref(),
                 );
                 // chela#543: write_line re-arms the prompt flag — no manual
                 // re_arm_prompt() needed after non-task commands.
@@ -5416,6 +5574,7 @@ fn handle_model_command(
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
     secret_redactor: &chela_context::redactor::SecretRedactor,
+    registry: Option<&Registry>,
 ) {
     let out = |msg: &str| {
         if let Some(ref renderer) = text_renderer {
@@ -5492,6 +5651,16 @@ fn handle_model_command(
             lines.push(entry);
         }
         lines.push("Switch with /model <name> — any known model name is accepted.".to_string());
+        if let Some(registry) = registry {
+            lines.push("aliases:".into());
+            for (name, alias) in &registry.aliases {
+                lines.push(format!(
+                    "  {name} → {}{}",
+                    alias.model,
+                    if alias.paid { " [paid]" } else { "" }
+                ));
+            }
+        }
         // Review C2 (round 2): `guard` is a named MutexGuard (Drop at end of
         // block, NLL does not apply) — it MUST be released before info()
         // re-locks the same non-reentrant Mutex.
@@ -5506,7 +5675,9 @@ fn handle_model_command(
         ));
         return;
     }
-    let normalized = chela_providers::fallback::normalize_model_name(&arg);
+    let normalized = chela_providers::fallback::normalize_model_name(
+        &registry.map_or(arg.clone(), |r| r.resolve(&arg)),
+    );
     // The startup parser hard-rejects agent/ models for --fallback (they are
     // subprocess clients outside this switching surface) — the runtime command
     // enforces the same guard so both entry points agree. chela#639 review: this
@@ -6254,7 +6425,23 @@ mod tests {
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
+    /// `Cli::parse` now does the contract §4 default-registry filesystem lookup; on a host
+    /// where that file exists (this feature's own target hosts, §2) tests asserting
+    /// `registry: None` would fail — CI was only green because CI containers lack it. Pin
+    /// `XDG_CONFIG_HOME` to an empty scratch dir once, and clear `CHELA_MODEL_REGISTRY`.
+    fn sandbox_registry_lookup() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let scratch =
+                std::env::temp_dir().join(format!("chela-test-xdg-{}", std::process::id()));
+            std::fs::create_dir_all(&scratch).expect("scratch xdg dir");
+            std::env::set_var("XDG_CONFIG_HOME", &scratch);
+            std::env::remove_var("CHELA_MODEL_REGISTRY");
+        });
+    }
+
     fn args(list: &[&str]) -> Vec<String> {
+        sandbox_registry_lookup();
         list.iter().map(|s| (*s).to_string()).collect()
     }
 
@@ -6326,6 +6513,27 @@ mod tests {
             let parsed = Cli::parse(&args(&argv));
             assert!(
                 matches!(&parsed, Err(m) if m.contains("--approval-channel cannot be combined")),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// Flag form only. The guard rejects `--model-registry` before any lookup and
+    /// the flag is immune to sibling env races (flag beats env in `locate`), so
+    /// this half needs no `test_env_lock`. The env-var half runs as a subprocess
+    /// in `tests/model_registry.rs` — an in-process `CHELA_MODEL_REGISTRY` writer
+    /// races unlocked sibling `Cli::parse` tests (chela#346 class; review round 5).
+    #[test]
+    fn model_registry_rejected_for_orchestrate_and_supervise() {
+        for extra in [
+            &["--orchestrate", "--tasks", "t.json"][..],
+            &["--supervise", "-p", "x"][..],
+        ] {
+            let mut argv = extra.to_vec();
+            argv.extend(["--model-registry", "/tmp/registry.yaml"]);
+            let parsed = Cli::parse(&args(&argv));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains("--model-registry/CHELA_MODEL_REGISTRY is not forwarded")),
                 "{argv:?}"
             );
         }
@@ -7162,6 +7370,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "reply exactly OK".to_string(),
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -7197,6 +7407,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "task".to_string(),
                 model: Some("claude-opus-5".to_string()),
+                model_registry_path: None,
+                registry: None,
                 cwd: Some("/tmp/work".to_string()),
                 policy: None,
                 auth: None,
@@ -7233,6 +7445,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "task".to_string(),
                 model: Some("glm-5.2".to_string()),
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -7249,6 +7463,73 @@ truncated-stream gap"
                 system_prompt_file: None,
             })
         );
+    }
+
+    #[test]
+    fn registry_alias_and_chain_resolve_in_cli_options() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../chela-providers/tests/fixtures/models.v1.yaml"
+        );
+        let parsed = Cli::parse(&args(&[
+            "--model",
+            "gpt-default",
+            "--fallback",
+            "glm-chain",
+            "--model-registry",
+            path,
+            "-p",
+            "task",
+        ]))
+        .unwrap();
+        match parsed {
+            Cli::OneShot(o) => {
+                assert_eq!(o.model.as_deref(), Some("chatgpt-codex/gpt-6-sol"));
+                assert_eq!(o.fallback_models, ["claude-sonnet-5"]);
+                assert!(o.registry.is_some());
+            }
+            _ => panic!("expected one shot"),
+        }
+    }
+    #[test]
+    fn agent_alias_is_refused_after_resolution() {
+        let dir = std::env::temp_dir().join(format!("chela-agent-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models.yaml");
+        let fixture = include_str!("../../chela-providers/tests/fixtures/models.v1.yaml");
+        std::fs::write(
+            &path,
+            fixture.replace("model: glm-5.3", "model: agent/claude-sonnet-5"),
+        )
+        .unwrap();
+        let err = Cli::parse(&args(&[
+            "-p",
+            "task",
+            "--fallback",
+            "glm-default",
+            "--model-registry",
+            path.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.contains("--fallback does not support agent/ models"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn chela_model_env_uses_registry_alias() {
+        let _lock = test_env_lock();
+        let _env = EnvVarGuard::set_str("CHELA_MODEL", "gpt-default");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../chela-providers/tests/fixtures/models.v1.yaml"
+        );
+        let parsed = Cli::parse(&args(&["-p", "task", "--model-registry", path])).unwrap();
+        match parsed {
+            Cli::OneShot(o) => assert_eq!(o.model.as_deref(), Some("chatgpt-codex/gpt-6-sol")),
+            _ => panic!("expected one shot"),
+        }
     }
 
     // chela#325 AC2: comma-separated values in one flag configure multiple
@@ -7269,6 +7550,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "task".to_string(),
                 model: Some("claude-opus-4-6".to_string()),
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -7467,6 +7750,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "x".to_string(),
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: Some(PolicyChoice::AllowAll),
                 auth: None,
@@ -7490,6 +7775,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "x".to_string(),
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: Some(PolicyChoice::Headless),
                 auth: None,
@@ -7790,6 +8077,8 @@ truncated-stream gap"
             parsed,
             Cli::Interactive(CommonOptions {
                 model: Some("claude-sonnet-5".to_string()),
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -7822,6 +8111,8 @@ truncated-stream gap"
             parsed,
             Cli::Interactive(CommonOptions {
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -7867,6 +8158,8 @@ truncated-stream gap"
             parsed,
             Cli::Interactive(CommonOptions {
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: Some("/tmp/work".to_string()),
                 policy: Some(PolicyChoice::Headless),
                 auth: None,
@@ -8381,6 +8674,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "x".to_string(),
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -8411,6 +8706,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "x".to_string(),
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -8439,6 +8736,8 @@ truncated-stream gap"
             Cli::OneShot(OneShotOptions {
                 prompt: "x".to_string(),
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,
@@ -8490,6 +8789,8 @@ truncated-stream gap"
             parsed,
             Cli::Interactive(CommonOptions {
                 model: None,
+                model_registry_path: None,
+                registry: None,
                 cwd: None,
                 policy: None,
                 auth: None,

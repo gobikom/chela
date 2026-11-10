@@ -16,6 +16,7 @@ pub mod error;
 pub mod fallback;
 pub mod login;
 pub mod login_codex;
+pub mod model_registry;
 pub mod oauth;
 pub mod openai;
 pub mod process_group;
