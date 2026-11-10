@@ -101,37 +101,61 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 /// duration — the guess races the test's own CPU load, which is exactly what
 /// made `a1`/`a4` flaky under a concurrent `cargo test --workspace` run.
 fn mock(scripts: Vec<(Duration, String)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let (url, (received, _)) = spawn_mock(scripts, false);
+    (url, received)
+}
+
+/// chela#836: like [`mock`], but records every provider request body in
+/// arrival order, so a test can prove a line (the typed `STOP`) never
+/// reached the model.
+fn mock_recording(scripts: Vec<(Duration, String)>) -> (String, MockHandles) {
+    let (url, handles) = spawn_mock(scripts, true);
+    (url, handles)
+}
+
+/// The received-request counter and the recorded request bodies.
+type MockHandles = (Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<String>>>);
+
+fn spawn_mock(scripts: Vec<(Duration, String)>, record: bool) -> (String, MockHandles) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let scripts = Arc::new(scripts);
     let n = Arc::new(Mutex::new(0usize));
     let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let received_for_thread = received.clone();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let (rx_count, rx_bodies) = (received.clone(), bodies.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let (scripts, n, received) = (scripts.clone(), n.clone(), received_for_thread.clone());
+            let (scripts, n, received, bodies) = (
+                scripts.clone(),
+                n.clone(),
+                rx_count.clone(),
+                rx_bodies.clone(),
+            );
             std::thread::spawn(move || {
-                if read_request(&mut stream).is_none() {
-                    return;
+                if let Some(body) = read_request(&mut stream) {
+                    if record {
+                        bodies.lock().expect("bodies").push(body);
+                    }
+                    received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let index = {
+                        let mut guard = n.lock().expect("n");
+                        let i = (*guard).min(scripts.len() - 1);
+                        *guard += 1;
+                        i
+                    };
+                    let (delay, reply) = &scripts[index];
+                    std::thread::sleep(*delay);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                    );
                 }
-                received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let index = {
-                    let mut guard = n.lock().expect("n");
-                    let i = (*guard).min(scripts.len() - 1);
-                    *guard += 1;
-                    i
-                };
-                let (delay, reply) = &scripts[index];
-                std::thread::sleep(*delay);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
-                );
             });
         }
     });
-    (url, received)
+    (url, (received, bodies))
 }
 
 /// Blocks until `counter` reaches at least `at_least`, or panics after `limit`
@@ -200,6 +224,9 @@ impl PlainSession {
         .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
         .env("TMPDIR", root.join("tmp"))
         .env("CHELA_MODEL", "claude-opus-5")
+        // chela#836: the s* tests match queued lines by their `task_start`
+        // prompt text, which is only emitted when prompt logging is on.
+        .env("CHELA_LOG_PROMPTS", "1")
         .env("ANTHROPIC_API_KEY", "sk-ant-mock")
         .env("ANTHROPIC_BASE_URL", url)
         .stdin(Stdio::piped())
@@ -255,6 +282,16 @@ impl PlainSession {
     fn send_line(&mut self, text: &str) {
         writeln!(self.stdin.as_mut().expect("stdin already closed"), "{text}")
             .expect("write stdin line");
+    }
+
+    /// chela#836 AC-3: several lines in ONE write, like a pasted multi-line
+    /// block — the reader must see them as separate lines in input order.
+    fn write_all(&mut self, text: &str) {
+        self.stdin
+            .as_mut()
+            .expect("stdin already closed")
+            .write_all(text.as_bytes())
+            .expect("write stdin bytes");
     }
 
     /// Drops the write end of chela's stdin — the moral equivalent of a FIFO
@@ -1052,4 +1089,292 @@ fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+// --- chela#836: a typed STOP lands within one agent step --------------------
+//
+// The reader thread (plain_input.rs) owns stdin from launch; `STOP`/`/stop`
+// typed mid-turn reuses the signal thread's first-SIGINT cancel-or-hint path
+// instead of waiting in the tty for the turn to end.
+
+fn request_count(received: &std::sync::atomic::AtomicUsize) -> usize {
+    received.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A test-unique pgrep marker.
+fn m(tag: &str) -> String {
+    format!("c836-{tag}-{}", std::process::id())
+}
+
+/// A ZERO-delay bash tool step: `sleep <secs>` carrying `marker`, so a test
+/// can wait for the step to actually run.
+fn bash_step(marker: &str, secs: &str) -> (Duration, String) {
+    (
+        Duration::ZERO,
+        tool_call_sse(
+            "t",
+            "bash",
+            &json!({"command": format!("sleep {secs} # {marker}")}),
+        ),
+    )
+}
+
+fn wait_task_start(session: &PlainSession, prompt: &str) -> Option<Value> {
+    session.wait_for(TURN_BOUND, |e| {
+        e["type"] == "task_start" && e["prompt"] == prompt
+    })
+}
+
+fn stop_never_reached_the_model(bodies: &Arc<Mutex<Vec<String>>>) {
+    assert!(
+        !bodies
+            .lock()
+            .expect("bodies")
+            .iter()
+            .any(|b| b.contains("STOP")),
+        "STOP leaked into a provider request body"
+    );
+}
+
+/// AC-1: `STOP` during a 3-step turn ends it `interrupted` within one step
+/// (zero further requests), kills the running bash, never reaches the model,
+/// and the REPL takes the next line.
+#[test]
+fn s1_stop_mid_turn_ends_the_turn_within_one_step() {
+    let live = m("s1c");
+    let (url, (received, bodies)) = mock_recording(vec![
+        bash_step(&m("s1a"), "0.3"),
+        bash_step(&m("s1b"), "0.3"),
+        bash_step(&live, "300"),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("s1", &url, false);
+    session.send_line("run it");
+    // 3 requests fully read = 3 steps dispatched; the third's bash is the
+    // step STOP will interrupt.
+    wait_for_requests(&received, 3, Duration::from_secs(10));
+    assert!(
+        wait_marker_alive(&live, Duration::from_secs(5)),
+        "step 3 never started"
+    );
+    session.send_line("STOP");
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "no Interrupted end"
+    );
+    assert!(
+        wait_marker_gone(&live, TURN_BOUND),
+        "bash step survived STOP"
+    );
+    assert_eq!(
+        request_count(&received),
+        3,
+        "STOP must not add a provider request"
+    );
+    stop_never_reached_the_model(&bodies);
+    assert!(session.is_alive(), "STOP killed the REPL");
+    session.send_line("hi");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "next turn lost"
+    );
+}
+
+/// AC-2: a typed `/stop` while idle (the `/stop` spelling of the stop word,
+/// exercised end-to-end so the reader loop cannot drift from is_stop_word)
+/// starts no turn, prints the idle Ctrl-C hint (the shared path) and no
+/// cancel note; the next line works. Mid-turn `STOP` is s1's case.
+#[test]
+fn s2_stop_while_idle_only_hints_and_keeps_the_repl_alive() {
+    let (url, received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start("s2", &url, false);
+    session.send_line("/stop");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        request_count(&received),
+        0,
+        "idle /stop must not start a turn"
+    );
+    assert!(
+        session.stderr_contains("Ctrl-C again to exit", Duration::from_secs(2)),
+        "idle /stop must print the idle hint"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !session
+            .stderr
+            .lock()
+            .expect("stderr")
+            .contains("cancelling turn"),
+        "idle /stop must not print the cancel note"
+    );
+    assert!(session.is_alive(), "idle /stop killed the REPL");
+    session.send_line("hi");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "next turn lost"
+    );
+}
+
+/// AC-3: one pasted write `a\nSTOP\nb\n` cancels the current turn, then runs
+/// `a` then `b` (task_start order); STOP never reaches the model.
+#[test]
+fn s3_multiline_paste_a_stop_b_cancels_then_runs_two_prompts_in_order() {
+    let marker = m("s3");
+    let (url, (received, bodies)) = mock_recording(vec![
+        bash_step(&marker, "300"),
+        (Duration::ZERO, text_sse("turn-a")),
+        (Duration::ZERO, text_sse("turn-b")),
+    ]);
+    let mut session = PlainSession::start("s3", &url, false);
+    session.send_line("run it");
+    assert!(
+        wait_marker_alive(&marker, Duration::from_secs(5)),
+        "bash never started"
+    );
+    session.write_all("a\nSTOP\nb\n");
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "paste never cancelled"
+    );
+    assert!(wait_task_start(&session, "a").is_some(), "prompt a lost");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "turn a never ran"
+    );
+    assert!(wait_task_start(&session, "b").is_some(), "prompt b lost");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "turn b never ran"
+    );
+    assert_eq!(
+        request_count(&received),
+        3,
+        "STOP must not add a provider request"
+    );
+    stop_never_reached_the_model(&bodies);
+    assert!(session.is_alive());
+}
+
+/// AC-4: a line queued mid-turn survives a Ctrl-C — interrupted, then the
+/// queued line runs as its own turn; the REPL stays alive (a3 still covers
+/// the double-SIGINT exit).
+#[test]
+fn s4_sigint_with_a_queued_line_cancels_then_runs_the_queued_line() {
+    let marker = m("s4");
+    let (url, received) = mock(vec![
+        bash_step(&marker, "300"),
+        (Duration::ZERO, text_sse("queued-done")),
+    ]);
+    let mut session = PlainSession::start("s4", &url, false);
+    session.send_line("run it");
+    assert!(
+        wait_marker_alive(&marker, Duration::from_secs(5)),
+        "bash never started"
+    );
+    session.send_line("next");
+    send_signal(session.pid(), libc::SIGINT);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "SIGINT never cancelled"
+    );
+    assert!(
+        wait_task_start(&session, "next").is_some(),
+        "queued line lost"
+    );
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "queued never ran"
+    );
+    assert_eq!(request_count(&received), 2);
+    assert!(session.is_alive(), "REPL died on the interrupt");
+}
+
+/// AC-5: EOF mid-turn neither cancels the in-flight turn nor drops a line
+/// queued before it — the turn completes, q1 runs, then a clean exit.
+#[test]
+fn s5_eof_mid_turn_completes_the_turn_runs_the_queued_line_then_exits() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(3), text_sse("first")),
+        (Duration::ZERO, text_sse("queued")),
+    ]);
+    let mut session = PlainSession::start("s5", &url, false);
+    session.send_line("go");
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.send_line("q1");
+    session.close_stdin(); // EOF arrives behind the queued q1
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "EOF cancelled the turn (b1 regression)"
+    );
+    assert!(
+        wait_task_start(&session, "q1").is_some(),
+        "line queued before EOF lost"
+    );
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "q1 never ran"
+    );
+    let status = session
+        .wait_exit(EXIT_BOUND)
+        .expect("chela did not exit after the queued turn finished");
+    assert!(
+        status.success(),
+        "post-queue EOF exit must be clean: {status:?}"
+    );
+}
+
+/// AC-6: `please stop the server` and lowercase `stop` are NOT STOP — typed
+/// mid-turn they do not cancel it; each becomes its own normal turn.
+#[test]
+fn s6_lowercase_stop_and_sentences_are_ordinary_prompts() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(3), text_sse("first")),
+        (Duration::ZERO, text_sse("second")),
+        (Duration::ZERO, text_sse("third")),
+    ]);
+    let mut session = PlainSession::start("s6", &url, false);
+    session.send_line("go");
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.send_line("please stop the server");
+    session.send_line("stop");
+    // If either line cancelled the turn, the assistant_stopped end below
+    // would never come — the positive proves the negative.
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "a stop-shaped line cancelled the turn"
+    );
+    for prompt in ["please stop the server", "stop"] {
+        assert!(
+            wait_task_start(&session, prompt).is_some(),
+            "{prompt:?} was swallowed"
+        );
+        assert!(
+            session
+                .turn_end_with(TURN_BOUND, "assistant_stopped")
+                .is_some(),
+            "{prompt:?} never ran as a turn"
+        );
+    }
+    assert_eq!(
+        request_count(&received),
+        3,
+        "each queued line must reach the model once"
+    );
+    assert!(session.is_alive());
 }

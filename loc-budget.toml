@@ -884,7 +884,16 @@ chela-tui = 4500
 # 8194 -> 8202 (chela#827 PR-C): run_interactive wires the spinner's new plain-data
 # pending_tool_handle (set_pending_tool_handle call) instead of a chela-kernel dependency
 # in chela-transport. +8, measured before/after via loc-gate.sh.
-chela = 8202
+# 8202 -> 8305 (chela#836): plain `--interactive` stdin reader thread
+# (new crates/chela/src/plain_input.rs: PlainInput channel, exact-STOP/
+# /stop word routed to the shared first-SIGINT cancel-or-hint path) plus
+# run_interactive switching read_line to recv() with the EOF/Err mapping
+# preserved. +103, measured before/after via loc-gate.sh. Exact, no headroom.
+# 8305 -> 8316 (chela#836 review round 1, docs/comment fixes): `--help` gains
+# the STOP/`/stop` line (2), the reader-death comment states the panic-only
+# precondition instead of "fail-closed" (6), the reset/begin race comment
+# states the real window (3). +11, measured via loc-gate.sh. Exact, no headroom.
+chela = 8316
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

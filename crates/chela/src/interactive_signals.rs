@@ -28,6 +28,8 @@ macro_rules! elog {
     }};
 }
 
+pub(crate) use elog;
+
 /// The terminal-signal set (SIGTERM/SIGINT/SIGHUP/SIGQUIT).
 ///
 /// chela#827 PR-A review (High, security-reviewer): SIGQUIT was missing here
@@ -324,6 +326,24 @@ pub(crate) fn spawn_plain_signal_thread(
     Ok(PlainSignalThread { exited })
 }
 
+/// The shared first-Ctrl-C policy (chela#836): cancel the running turn, or
+/// hint when idle. Both the signal thread's first-SIGINT branch and the
+/// stdin reader's typed `STOP`/`/stop` route through this function so the
+/// two paths cannot drift. Returns whether a running turn was cancelled —
+/// the reader uses that to print its own note; the signal path ignores it.
+pub(crate) fn cancel_running_turn_or_hint(
+    token: &CancellationToken,
+    turn_running: &AtomicBool,
+) -> bool {
+    if turn_running.load(Ordering::SeqCst) {
+        token.cancel();
+        true
+    } else {
+        elog!("chela: Ctrl-C again to exit");
+        false
+    }
+}
+
 /// Generic over the wait and the force-exit so a test can drive it without
 /// real signals or ending the test process.
 fn plain_signal_loop(
@@ -345,11 +365,7 @@ fn plain_signal_loop(
                     return; // unreachable in production: force_exit always _exits
                 }
                 last_int = Some(now);
-                if turn_running.load(Ordering::SeqCst) {
-                    token.cancel();
-                } else {
-                    elog!("chela: Ctrl-C again to exit");
-                }
+                cancel_running_turn_or_hint(token, turn_running);
             }
             Ok(signal) => {
                 elog!("chela: received signal {signal}; exiting");

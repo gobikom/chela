@@ -36,6 +36,7 @@ use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 mod interactive_signals;
 mod logs;
+mod plain_input;
 mod self_test;
 mod session_mode;
 
@@ -65,6 +66,8 @@ OPTIONS:
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
                           REPL: /model [--list|<name>] switches models (the only way they change),
                           /retry resumes the last failed task.
+                          A line that is exactly `STOP` or `/stop` cancels the
+                          running turn (same as a first Ctrl-C).
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
@@ -4402,7 +4405,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         );
     }
 
-    let stdin = std::io::stdin();
+    // chela#836: a dedicated reader thread owns stdin from here on (AC-8,
+    // exactly one reader in the plain path) — a STOP typed mid-turn is acted
+    // on at once instead of waiting for the turn to end, and every other
+    // line arrives in input order on this channel.
+    let input_rx = match plain_input::spawn_plain_input_thread(
+        interrupt_token.clone(),
+        turn_running.clone(),
+    ) {
+        Ok(receiver) => receiver,
+        Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
+    };
     let mut line = String::new();
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
@@ -4439,7 +4452,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
     };
     // chela#827 PR-A review (round 3): shared by the loop-top check and the
-    // one right after the blocking stdin read below, so both report
+    // one right after the blocking input read below (the chela#836 reader
+    // thread's channel), so both report
     // identically and can't drift apart.
     //
     // chela#827 PR-A review (round 4, silent-failure-hunter): route through
@@ -4484,8 +4498,21 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             lock_renderer(renderer).render_prompt_block();
         }
         line.clear();
-        match stdin.read_line(&mut line) {
-            Ok(0) => {
+        // chela#836: `recv()` replaces the old blocking `stdin.read_line`. A
+        // closed channel means the reader thread died without sending —
+        // reachable only via a panic between the read and the send. There is
+        // no known panic vector today (`read_line` returns `Err` on invalid
+        // UTF-8; `send` returns `Err`), and the default panic hook still
+        // prints a stderr breadcrumb. Per the plan (Task 4) this is treated
+        // as EOF, the same reading the loop gives `Ok(0)`: the session ends
+        // cleanly instead of hanging on a dead reader. Signal-thread death,
+        // by contrast, is loud (on_signal_thread_dead below) because a
+        // signal collector dying leaves the process deaf to Ctrl-C.
+        match input_rx.recv() {
+            Ok(plain_input::PlainInput::Line(received)) => {
+                line.push_str(&received);
+            }
+            Ok(plain_input::PlainInput::Eof) | Err(_) => {
                 render_end(&text_renderer);
                 if text_renderer
                     .as_ref()
@@ -4495,8 +4522,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
-            Ok(_) => {}
-            Err(e) => {
+            Ok(plain_input::PlainInput::Err(e)) => {
                 final_code = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
@@ -4674,6 +4700,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // it instead of just hinting (interactive_signals::plain_signal_loop).
         interrupt_token.reset();
         let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+        // chela#836: known race, shared with Ctrl-C and deliberately not
+        // "fixed" — any STOP read by the reader thread before
+        // `TurnGuard::begin` below sees `turn_running == false` and prints
+        // the idle hint instead of cancelling. The window is not just the
+        // gap between `reset()` above and `begin`: it covers every moment
+        // the preceding line is still queued in the channel or being
+        // dispatched (classify_line, /status, /skills). That is exactly
+        // today's Ctrl-C behaviour (the plan documents it; do not close the
+        // window).
         // chela#827 PR-A review (round 4, security-reviewer): a death during
         // the blocking stdin read, or any point up to here (classify_line,
         // /status, /skills), would otherwise have its PlainSignalGuard::drop
