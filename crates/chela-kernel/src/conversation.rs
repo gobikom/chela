@@ -1831,6 +1831,11 @@ pub struct ConversationRuntime<C, T> {
     max_iterations: usize,
     usage_tracker: UsageTracker,
     compaction_config: CompactionConfig,
+    /// How far the provider's real token count outran the local `chars/4` estimate on
+    /// the last trustworthy sample. Scales [`Self::compaction_target_tokens`] so the
+    /// `Declined` check means something for dense content (chela#844 W3-1). Reset to
+    /// 1.0 by [`Self::reset`] and whenever the context window changes (model switch).
+    estimate_ratio: f64,
     observer: Box<dyn TurnObserver>,
     turn_number: u32,
     /// Runtime copy of the structured task state. Mirrored to
@@ -2032,6 +2037,7 @@ where
             max_iterations: usize::MAX,
             usage_tracker,
             compaction_config: CompactionConfig::default(),
+            estimate_ratio: 1.0,
             observer: Box::new(NoopObserver),
             turn_number: 0,
             task_state,
@@ -3572,6 +3578,9 @@ where
         self.current_ping = None;
         self.usage_tracker =
             UsageTracker::from_session(&self.session).with_context_window(context_window);
+        // chela#844 W3-1: a new task's content has no bearing on the previous task's
+        // density; re-measure from scratch.
+        self.estimate_ratio = 1.0;
         self.tool_executor.invalidate_tool_cache();
         // chela#288: clear per-session warn tracking; preserve config + connections.
         self.memory_warned_servers.clear();
@@ -3581,10 +3590,16 @@ where
         Ok(())
     }
 
-    /// The estimated-token size a compacted session has to fit under.
+    /// The estimated-token size a compacted session has to fit under, in this
+    /// session's own `chars/4` estimate units — scaled by [`Self::estimate_ratio`] so
+    /// that a provider reading >= 80% of the window on dense content also reads over
+    /// this target, rather than declining every step (chela#844 W3-1).
     fn compaction_target_tokens(&self) -> usize {
-        self.compaction_config
-            .target_tokens(self.usage_tracker.context_window_size())
+        crate::compact::calibrated_target(
+            self.compaction_config
+                .target_tokens(self.usage_tracker.context_window_size()),
+            self.estimate_ratio,
+        )
     }
 
     /// Compact the session in place. Returns whether compaction failed to free
@@ -3630,12 +3645,13 @@ where
         // failing" — opposite diagnoses — and the line built on it announced a mechanical
         // fallback on the one path where nothing fell back at all.
         eprintln!(
-            "[compact] occupancy {:.0}%: {} — {} -> {} est. tokens, exhausted={}",
+            "[compact] occupancy {:.0}%: {} — {} -> {} est. tokens, exhausted={}, ratio={:.2}",
             self.usage_tracker.context_usage_pct(),
             result.outcome.label(),
             result.tokens_before,
             result.tokens_after,
             result.context_exhausted,
+            self.estimate_ratio,
         );
         // NO PROGRESS is terminal only once the window is nearly gone.
         //
@@ -4221,6 +4237,10 @@ where
             };
             self.api_client
                 .set_task_state_context(self.task_state.clone());
+            // chela#844 W3-1: measured from the session the request above was just
+            // built from (`self.session.messages.clone()`), not recomputed after the
+            // response lands — by then the assistant message may already be pushed.
+            let request_estimate = crate::compact::estimate_session_tokens(&self.session);
             let iter_model_t0 = Instant::now();
             let outcome = match self.api_client.stream(request) {
                 Ok(outcome) => outcome,
@@ -4329,12 +4349,29 @@ where
                         let new_window = context_window_for_model(model);
                         if new_window != self.usage_tracker.context_window_size() {
                             self.usage_tracker.set_context_window(new_window);
+                            // chela#844 W3-1 review fix: a ratio measured under the old
+                            // window does not apply to the new one — same reset the
+                            // direct-API path does on a window change (below). Without
+                            // this, a stale ratio from an earlier direct-API call could
+                            // combine with the new window indefinitely, since this
+                            // branch never measures a fresh one of its own.
+                            self.estimate_ratio = 1.0;
                         }
                     }
                     self.usage_tracker.record(usage);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     self.observer
                         .on_context_usage(self.usage_tracker.context_usage_pct() as u8);
+                    // chela#844 W3-1: calibration (measuring a NEW ratio) is intentionally
+                    // SKIPPED on this path. `AgentSession::send_turn`
+                    // (chela-providers/src/agent_sdk.rs) sends only the last message's
+                    // text to the subprocess — the subprocess keeps the real conversation
+                    // history itself — so `request_estimate` (measured over the full
+                    // local `self.session`) does not correspond to what the provider
+                    // actually counted here. Calibrating from it would scale the target
+                    // by a ratio measuring the wrong quantity. `estimate_ratio` otherwise
+                    // keeps whatever the direct-API path last measured (staleness reset
+                    // above still applies on a window change).
                 }
                 if let Some(tail) = cost_tail {
                     self.usage_tracker.record_side_call(tail);
@@ -4365,16 +4402,34 @@ where
             self.report_provider_usage(iterations, usage, cost_tail);
             if let Some(usage) = usage {
                 // chela#472: re-derive context window when `/model` switches models.
+                let mut window_changed = false;
                 if let Some(model) = self.api_client.active_model() {
                     let new_window = context_window_for_model(model);
                     if new_window != self.usage_tracker.context_window_size() {
                         self.usage_tracker.set_context_window(new_window);
+                        window_changed = true;
                     }
                 }
                 self.usage_tracker.record(usage);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 self.observer
                     .on_context_usage(self.usage_tracker.context_usage_pct() as u8);
+                // chela#844 W3-1: calibrate from this exchange — the direct-API path
+                // sends exactly `request.messages` (the session `request_estimate` was
+                // measured over), so the provider's count and the local estimate are
+                // measuring the same request.
+                if window_changed {
+                    // The tokenizer changed with the model; a ratio measured under the
+                    // old window does not apply to the new one.
+                    self.estimate_ratio = 1.0;
+                }
+                if let Some(ratio) = crate::compact::observe_estimate_ratio(
+                    self.usage_tracker.input_tokens_used(),
+                    request_estimate,
+                    self.usage_tracker.context_window_size(),
+                ) {
+                    self.estimate_ratio = ratio;
+                }
             }
             if let Some(tail) = cost_tail {
                 self.usage_tracker.record_side_call(tail);
@@ -8279,6 +8334,244 @@ mod tests {
             vec!["system".to_string()],
         )
         .with_context_window(1_000)
+    }
+
+    // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).
+
+    #[test]
+    fn a_dense_session_compacts_once_the_target_is_calibrated_down() {
+        // B1: the provider reads this turn as 90% of the window (3_600 / 4_000)
+        // while chars/4 reads the same session as only ~1_020 estimate tokens --
+        // comfortably under the raw 60% target (2_400). Calibrated by the ratio
+        // this same turn measures (3_600 / ~1_020 ~= 3.5), the target drops to
+        // ~685, which the session's own estimate DOES exceed -- so compaction
+        // actually runs instead of declining every step.
+        let mut runtime = runtime_at_occupancy(20, 200, 3_600).with_context_window(4_000);
+        let before = crate::compact::estimate_session_tokens(runtime.session());
+        let _ = runtime.run_turn("go").expect("a successful turn is Ok");
+        let after = crate::compact::estimate_session_tokens(runtime.session());
+        assert!(
+            after < before,
+            "calibrated compaction should have shrunk the session: before={before} after={after}"
+        );
+    }
+
+    #[test]
+    fn a_session_below_eighty_percent_occupancy_never_compacts_even_when_dense() {
+        // B5: occupancy alone gates whether compact_now runs at all; calibration
+        // only changes the TARGET once compaction already decided to run. At 79%
+        // occupancy (just under the 80% trigger) compaction must not run, leaving
+        // history intact, however dense chars/4 reads the session.
+        let mut runtime = runtime_at_occupancy(20, 200, 3_160).with_context_window(4_000); // 3_160/4_000 = 79%
+        let before = runtime.session().messages.len();
+        let _ = runtime.run_turn("go").expect("a successful turn is Ok");
+        assert!(
+            runtime.session().messages.len() > before,
+            "no compaction should have happened: history only grew by this turn's \
+             own messages, nothing was summarised away"
+        );
+    }
+
+    #[test]
+    fn a_compaction_that_fits_the_calibrated_target_is_not_reported_exhausted() {
+        // B9: the same dense scenario as above, read from the other side -- once
+        // compact_now has shrunk the session to fit under the CALIBRATED (not raw)
+        // target, the end-of-turn exhaustion check
+        // (`is_context_exhausted(&self.session, self.compaction_target_tokens())`)
+        // must say so, not re-derive a different, stale verdict.
+        let mut runtime = runtime_at_occupancy(20, 200, 3_600).with_context_window(4_000);
+        let summary = runtime.run_turn("go").expect("a successful turn is Ok");
+        assert!(
+            !summary.context_exhausted,
+            "the compacted session fits the calibrated target; it must not be \
+             reported exhausted"
+        );
+        assert!(
+            !matches!(summary.ended, TurnEnd::ContextExhausted),
+            "a non-exhausting compaction must not end the turn as ContextExhausted"
+        );
+    }
+
+    #[test]
+    fn reset_clears_the_calibrated_ratio_before_the_next_compaction() {
+        // B7: `reset()` starts a NEW task; the previous task's density has no
+        // bearing on the next one's chars/4-vs-provider ratio, so reset must zero
+        // it back to 1.0 exactly like a window change does.
+        let mut runtime = runtime_at_occupancy(20, 5_200, 90_000).with_context_window(200_000);
+        let _ = runtime.run_turn("go").expect("a successful turn is Ok");
+        assert!(
+            runtime.estimate_ratio > 1.0,
+            "the dense turn above should have measured a real ratio, not left it at 1.0"
+        );
+        runtime
+            .reset()
+            .expect("reset never fails against a stateless test client");
+        assert_eq!(runtime.estimate_ratio, 1.0);
+    }
+
+    /// chela#844 W3-1 B6: like `CompactingApi` but `active_model()` changes between
+    /// the first and second call, simulating a `/model` switch mid-turn.
+    struct ModelSwitchingApi {
+        calls: usize,
+    }
+
+    impl ApiClient for ModelSwitchingApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 90_000,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            } else {
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("nothing more to do".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 500,
+                        output_tokens: 5,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        fn active_model(&self) -> Option<&str> {
+            if self.calls <= 1 {
+                Some("claude-haiku-4-6")
+            } else {
+                Some("claude-opus-5-5")
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_switch_resets_the_ratio_before_the_next_compaction_target() {
+        // B6: turn 1 measures a real ratio (90_000 provider tokens against ~26_020
+        // chars/4 tokens on claude-haiku-4-6's 200_000 window -- above that
+        // window's overhead floor of 25_000). Turn 2 switches to claude-opus-5-5
+        // (1_000_000 window): a different tokenizer under a different ratio, so
+        // the window change must drop the old ratio back to 1.0 BEFORE turn 2's
+        // own sample is considered -- and turn 2's sample is itself
+        // overhead-dominated under opus's much bigger window (floor 125_000), so
+        // it cannot set a different value either.
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(5_200)));
+        }
+        let mut runtime = ConversationRuntime::new(
+            session,
+            ModelSwitchingApi { calls: 0 },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(200_000) // matches turn 1's active model: not itself a window change
+        .with_max_iterations(4);
+        let _ = runtime.run_turn("go").expect("a successful turn is Ok");
+        assert_eq!(
+            runtime.estimate_ratio, 1.0,
+            "the window change on turn 2 must have reset the ratio"
+        );
+    }
+
+    /// chela#844 W3-1 review fix (PR #846, code-reviewer round 1): the bridge
+    /// path must reset `estimate_ratio` on a window change exactly like the
+    /// direct-API path does, even though it never measures a fresh ratio of
+    /// its own. Without the reset, a ratio measured under an OLD window (from
+    /// an earlier direct-API turn) would keep combining with a NEW window
+    /// indefinitely on every subsequent bridge-only turn after a model switch.
+    struct DirectApiThenBridgeModelSwitch {
+        calls: usize,
+    }
+
+    impl ApiClient for DirectApiThenBridgeModelSwitch {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                // Iteration 1: direct-API path, dense sample under the
+                // initial window -- measures a real ratio > 1.0 (90_000
+                // provider tokens vs. ~26_020 chars/4 tokens on
+                // claude-haiku-4-6's 200_000 window, above its overhead floor
+                // of 25_000). A ToolUse keeps the SAME run_turn call looping
+                // into iteration 2 (mirrors ModelSwitchingApi/B6 above) so
+                // the model switch happens mid-turn, not across a second
+                // `run_turn` call that the duplicate-prompt dedup would skip.
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 90_000,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            } else {
+                // Iteration 2: bridge path, after a model/window switch. No
+                // tool execution happens on this path (chela#844 note in
+                // conversation.rs) -- the Usage event alone is enough to
+                // exercise the window-change check this test targets.
+                Ok(finished(vec![
+                    AssistantEvent::SubprocessToolCall {
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 500,
+                        output_tokens: 5,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        fn active_model(&self) -> Option<&str> {
+            if self.calls <= 1 {
+                Some("claude-haiku-4-6")
+            } else {
+                Some("claude-opus-5-5")
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_change_on_the_bridge_path_resets_the_stale_ratio() {
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(5_200)));
+        }
+        let mut runtime = ConversationRuntime::new(
+            session,
+            DirectApiThenBridgeModelSwitch { calls: 0 },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(200_000) // matches iteration 1's active model: not itself a window change
+        .with_max_iterations(4);
+
+        let _ = runtime.run_turn("go").expect("a successful turn is Ok");
+        assert_eq!(
+            runtime.estimate_ratio, 1.0,
+            "the window change on iteration 2's bridge path must reset the \
+             stale ratio measured by iteration 1's direct-API call, even \
+             though the bridge path itself never measures a fresh one of \
+             its own"
+        );
     }
 
     /// chela#512: every conversation request overflows with 413; the

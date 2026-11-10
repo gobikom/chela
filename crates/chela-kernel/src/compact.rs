@@ -197,6 +197,49 @@ pub fn is_context_exhausted(session: &Session, target_tokens: usize) -> bool {
     target_tokens > 0 && estimate_session_tokens(session) > target_tokens
 }
 
+/// Upper bound for [`observe_estimate_ratio`]'s result. One char per token is the
+/// physical floor of the `chars/4` estimate, so a sample above this is a measurement
+/// mismatch (e.g. a model switch not yet reflected), not real density (chela#844 W3-1).
+pub const MAX_ESTIMATE_RATIO: f64 = 4.0;
+
+/// How far the provider's real token count for a request outran the local `chars/4`
+/// estimate of that same request. `None` when the sample is not trustworthy — either
+/// input is zero, or the estimate is overhead-dominated (see below) — in which case the
+/// caller keeps the previous ratio.
+///
+/// Overhead floor: below `context_window / 8`, `request_estimate` is mostly the system
+/// prompt and tool specs rather than session messages, so the provider count it is
+/// compared against is not measuring message density at all. Below that floor the
+/// existing "overhead is full -> decline" behaviour is correct and must not be disturbed
+/// (chela#844 W3-1 AC-3).
+#[must_use]
+pub fn observe_estimate_ratio(
+    provider_tokens: u32,
+    request_estimate: usize,
+    context_window: u32,
+) -> Option<f64> {
+    if provider_tokens == 0 || request_estimate == 0 || context_window == 0 {
+        return None;
+    }
+    if request_estimate < usize::try_from(context_window).unwrap_or(usize::MAX) / 8 {
+        return None;
+    }
+    let ratio = f64::from(provider_tokens) / request_estimate as f64;
+    Some(ratio.clamp(1.0, MAX_ESTIMATE_RATIO))
+}
+
+/// Scale a raw `chars/4` target into this session's own estimate units: `target /
+/// ratio`, floored. `target_tokens` of 0 means the window is unknown and stays 0 —
+/// never reinterpreted as exhausted (chela#844 W3-1 AC-2).
+#[must_use]
+pub fn calibrated_target(target_tokens: usize, ratio: f64) -> usize {
+    if target_tokens == 0 {
+        return 0;
+    }
+    let clamped = ratio.clamp(1.0, MAX_ESTIMATE_RATIO);
+    (target_tokens as f64 / clamped).floor() as usize
+}
+
 /// System prompt for the summarisation call.
 ///
 /// Short, and written here rather than loaded from a prompt registry: chela has no
@@ -1099,5 +1142,64 @@ mod tests {
     fn estimates_tokens_from_plain_text() {
         let session = session_with(1, 400);
         assert_eq!(estimate_session_tokens(&session), 101);
+    }
+
+    // chela#844 W3-1 — estimate-ratio calibration.
+
+    #[test]
+    fn observe_ratio_ignores_overhead_dominated_samples() {
+        // B2: est ~20 of a 1000 window (< window/8 = 125), provider reads 900. The
+        // provider count is mostly system prompt and tool specs here, not messages.
+        use super::observe_estimate_ratio;
+        assert_eq!(observe_estimate_ratio(900, 20, 1_000), None);
+    }
+
+    #[test]
+    fn observe_ratio_never_goes_below_one() {
+        // B3: chars/4 OVER-reads (plain Latin prose) — provider reads less than the
+        // local estimate. Clamped up to 1.0, never below: behaviour stays as today.
+        use super::observe_estimate_ratio;
+        assert_eq!(observe_estimate_ratio(100, 500, 1_000), Some(1.0));
+    }
+
+    #[test]
+    fn observe_ratio_is_clamped_to_four() {
+        // B4: a raw sample above 4.0 is a measurement mismatch, not real density.
+        // request_estimate=200 clears the overhead floor (1_000 / 8 = 125); the raw
+        // ratio 900/200=4.5 is clamped down to MAX_ESTIMATE_RATIO.
+        use super::{observe_estimate_ratio, MAX_ESTIMATE_RATIO};
+        assert_eq!(
+            observe_estimate_ratio(900, 200, 1_000),
+            Some(MAX_ESTIMATE_RATIO)
+        );
+    }
+
+    #[test]
+    fn observe_ratio_rejects_zero_inputs() {
+        // B8: zero provider tokens, zero estimate, or zero window are each untrustworthy
+        // on their own and must not perturb the calibration.
+        use super::observe_estimate_ratio;
+        assert_eq!(observe_estimate_ratio(0, 500, 1_000), None);
+        assert_eq!(observe_estimate_ratio(900, 0, 1_000), None);
+        assert_eq!(observe_estimate_ratio(900, 500, 0), None);
+    }
+
+    #[test]
+    fn calibrated_target_keeps_zero_as_unknown() {
+        // B8: an unknown window (target 0) must stay 0, not be reinterpreted as a real
+        // target under any ratio.
+        use super::calibrated_target;
+        assert_eq!(calibrated_target(0, 2.0), 0);
+        assert_eq!(calibrated_target(0, 1.0), 0);
+    }
+
+    #[test]
+    fn calibrated_target_scales_down_by_the_ratio() {
+        use super::calibrated_target;
+        assert_eq!(calibrated_target(1_000, 2.0), 500);
+        // Clamped before dividing: a ratio outside [1.0, 4.0] never reaches the division
+        // unclamped.
+        assert_eq!(calibrated_target(1_000, 0.5), 1_000);
+        assert_eq!(calibrated_target(1_000, 10.0), 250);
     }
 }
