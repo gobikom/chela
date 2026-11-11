@@ -322,22 +322,26 @@ pub enum Event {
     /// event — the under-target no-op, a STOP that interrupts the summariser, a
     /// PreCompact hook veto, or the hook infrastructure itself failing open.
     /// `code` is a stable machine string: `"compact_noop"` | `"compact_interrupted"`
-    /// | `"compact_blocked"` | `"compact_hook_failed"`. chela-tui renders it;
-    /// without it those outcomes were invisible there (the child's stderr goes to
-    /// a log file shown only on exit).
+    /// | `"compact_blocked"` | `"compact_hook_failed"` | `"post_compact_hook_failed"`.
+    /// chela-tui renders it; without it those outcomes were invisible there (the
+    /// child's stderr goes to a log file shown only on exit).
     ///
     /// `"compact_noop"`/`"compact_interrupted"` are summariser-level outcomes and
     /// stay manual-trigger-only, byte-identical to base. chela#844 W3-3 re-plan
     /// (Invariant O): `"compact_blocked"`/`"compact_hook_failed"` fire for BOTH
     /// triggers — round 3 found the auto trigger with no wire signal at all for a
     /// hook block, misreported upstream as generic context exhaustion instead.
+    /// `"post_compact_hook_failed"` (chela#844 W3-4 review, Critical) extends the
+    /// same discipline to the symmetric advisory hook: a `PostCompact` failure is
+    /// never undone, but the kernel's one chokepoint still signals it here, not
+    /// only to stderr.
     CompactNotice {
         code: String,
         /// chela#844 W3-3 round 3 (review E): the human-readable cause for
-        /// `"compact_blocked"`/`"compact_hook_failed"` — the same capped,
-        /// sanitized string the kernel prints to stderr — so a non-terminal
-        /// consumer (this stream, chela-tui) sees WHY, not just that it
-        /// happened. `None` for `"compact_noop"`/`"compact_interrupted"`,
+        /// `"compact_blocked"`/`"compact_hook_failed"`/`"post_compact_hook_failed"` —
+        /// the same capped, sanitized string the kernel prints to stderr — so a
+        /// non-terminal consumer (this stream, chela-tui) sees WHY, not just that
+        /// it happened. `None` for `"compact_noop"`/`"compact_interrupted"`,
         /// which have no cause to report.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,

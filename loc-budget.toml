@@ -251,7 +251,20 @@
 # instructions itself — removes the redundant double-sanitization the round-4
 # review flagged as a Suggestion; doc comment reworded to match. +2, measured
 # via loc-gate.sh.
-chela-kernel = 10277
+# 10277 -> 10318 (chela#844 W3-4): the PostCompact injection at the bottom of
+# compact_with — payload build (reusing compact_with's own sanitized_instructions,
+# hoisted once for both the PreCompact and PostCompact payloads), the
+# `freed_room()` gate (B10), and the tail user-message push with its
+# `eprintln!` notice (B8, B9). +41, measured before (10277) and after (10318)
+# via loc-gate.sh.
+# 10318 -> 10335 (chela#844 W3-4, PR #851 review round 1): the PostCompact
+# failure arm now reaches `emit`-style treatment at this crate's one
+# chokepoint — `self.observer.on_compact_notice("post_compact_hook_failed",
+# ...)` alongside the existing `eprintln!` — mirroring
+# `emit_pre_compact_outcome`, per silent-failure-hunter's Critical finding
+# that the PR's "Sibling sweep" only verified the success path. +17, measured
+# before (10318) and after (10335) via loc-gate.sh.
+chela-kernel = 10335
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -539,7 +552,26 @@ chela-context = 4371
 # run_pre_compact so it is control/bidi-stripped and 512-capped before
 # reaching stderr, the observer, the wire event or chela-tui. +31, measured
 # before (464) and after (495) via loc-gate.sh.
-chela-hooks = 495
+# 495 -> 559 (chela#844 W3-4): HooksSection.post_compact + run_post_compact
+# (B8: cap combined stdout across all matching hooks at max_output, not
+# per-hook; B9: nonzero exit/timeout/spawn error warn and return None, never
+# fail the caller). +64, measured before (495) and after (559) via
+# loc-gate.sh.
+# 559 -> 630 (chela#844 W3-4, PR #851 review round 1): run_post_compact
+# returns PostCompactRun (text + failure) instead of a silently-discarded
+# eprintln!-only failure (silent-failure-hunter, Critical — the "Sibling
+# sweep" only checked the success path); its stdout is now run through
+# strip_unsafe_chars before truncation (security-reviewer, High — no
+# control/bidi/zero-width filtering on off-process content, unlike the
+# PreCompact `reason`); validate_post_compact_hooks rejects a `fail_mode` set
+# on a PostCompact entry instead of silently ignoring it (Medium). +71,
+# measured before (559) and after (630) via loc-gate.sh.
+# 630 -> 632 (chela#844 W3-4, PR #851 review round 2, silent-failure-hunter,
+# Important): the nonzero-exit branch of run_post_compact discarded the
+# hook's own stderr, unlike the sibling run_pre_compact veto path — now reads
+# `run.stderr.lines().next()` into the failure message, same as PreCompact's
+# reason. +2, measured before (630) and after (632) via loc-gate.sh.
+chela-hooks = 632
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
 # supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
@@ -647,7 +679,11 @@ chela-policy = 2780
 # gained a mandatory `trigger: String` field (manual|auto) so a hook outcome
 # on the auto path is distinguishable from a manual one at every non-terminal
 # consumer. +10, measured before (5066) and after (5076) via loc-gate.sh.
-chela-transport = 5076
+# 5076 -> 5080 (chela#844 W3-4, PR #851 review round 1): doc-comment-only update
+# on Event::CompactNotice listing the new `post_compact_hook_failed` code and
+# explaining its purpose, mirroring `compact_hook_failed`'s discipline. +4,
+# measured before (5076) and after (5080) via loc-gate.sh.
+chela-transport = 5080
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1020,7 +1056,10 @@ chela-tui = 4500
 # compaction's own report print); interactive_error_advice gained a match arm
 # for the compaction_blocked_by_hook error kind with non-"/clear" advice. +14,
 # measured before (8711) and after (8725) via loc-gate.sh.
-chela = 8725
+# 8725 -> 8733 (chela#844 W3-4): validate_compact_hooks startup call for
+# `post_compact`, mirroring the existing PreCompact call. +8, measured before
+# (8725) and after (8733) via loc-gate.sh.
+chela = 8733
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1274,7 +1313,11 @@ max = 54978
 # 2682 -> 2685 (chela#624, PR #643 review r1): work_acs_passed assertions.
 chela-context = 2685
 # 215 -> 251 (chela#651 P1b): hook layer forwards an approval Ask; a hook deny wins.
-chela-hooks = 251
+# 251 -> 495 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh --apply):
+# strip_unsafe_chars unit tests (control/bidi/zero-width incl. the multi-line \n
+# fix), PostCompactRun text/failure split tests, post_compact_stdout_is_sanitized,
+# validate_post_compact_hooks_rejects_fail_mode. +244, measured via loc-gate.sh.
+chela-hooks = 495
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
@@ -1411,7 +1454,11 @@ chela-store = 414
 # (B1-B10 in compact.rs + conversation.rs, incl. the forged-marker pair and the
 # CompactRecorder no-op-event helper) + strip_terminal_unsafe/neutralise tests.
 # +528, measured before/after via loc-gate.sh.
-chela-kernel = 12456
+# 12456 -> 13473 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh
+# --apply): post_compact_failure_emits_notice, post_compact_stdout_is_sanitized_before_injection,
+# plus the Invariant O (chela#844 W3-3) and Invariant P (W3-4) matrix tests accumulated
+# on this branch since the last baseline sync. +1017, measured via loc-gate.sh.
+chela-kernel = 13473
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -1593,7 +1640,11 @@ chela-tools = 10154
 # 4669 -> 4690 (chela#651 P1d C): row 3 tests plan_hash presence (null/7 -> action_mismatch); expire of an unknown plan fails closed (#733).
 # 4690 -> 5013 (chela#651 P1d-2): the enumerated test extended to step reports and step decisions against an oracle (13,700 orderings), cases 1 and 6, invalid step transitions, supersede and plan-cancel note rules.
 # 5013 -> 5024 (chela#651 P1d-2 review r3): B24, approve then T9 before the wake returns approved and queues the plan note.
-chela-transport = 5080
+# 5080 -> 5328 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh
+# --apply): Event::CompactNotice trigger/reason round-trip tests accumulated since
+# the last sync (Invariant O matrix, W3-3) plus this PR's doc-comment update carries
+# no new transport tests itself. +248, measured via loc-gate.sh.
+chela-transport = 5328
 # 0 -> 96 (epic chela#651 T1): chela-tui plain-args and input tests.
 chela-tui = 96
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).

@@ -76,6 +76,27 @@ pub enum PreCompactOutcome {
     NoHook,
 }
 
+/// What a `PostCompact` run produced — mirrors [`PreCompactOutcome`]'s typed-
+/// return discipline (chela#844 W3-3 Invariant O) for the symmetric advisory
+/// hook: `run_post_compact` returns the full picture instead of collapsing a
+/// failure to an `eprintln!` while returning only the text. The kernel's one
+/// chokepoint in `compact_with` owns stderr, the observer, and the wire event
+/// for both fields — this struct owns neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostCompactRun {
+    /// Combined, sanitized stdout across all matching hooks that produced
+    /// output, capped at the hook engine's `max_output` budget. `None` when
+    /// no hook matched, or every matched hook that ran produced empty
+    /// stdout.
+    pub text: Option<String>,
+    /// Set when at least one matched hook failed (nonzero exit, timeout, or
+    /// spawn failure) during this run — the sanitized, capped reason from
+    /// the LAST such failure. Independent of `text`: an earlier hook can
+    /// still have contributed text before a later hook failed, since a
+    /// failing hook contributes nothing but does not stop the loop (B9).
+    pub failure: Option<String>,
+}
+
 fn default_timeout() -> u64 {
     5
 }
@@ -84,10 +105,39 @@ fn default_timeout() -> u64 {
 pub struct HooksSection {
     #[serde(default, rename = "PreCompact")]
     pub pre_compact: Vec<CompactHookConfig>,
+    #[serde(default, rename = "PostCompact")]
+    pub post_compact: Vec<CompactHookConfig>,
     #[serde(default, rename = "PreToolUse")]
     pub pre_tool_use: Vec<HookConfig>,
     #[serde(default, rename = "PostToolUse")]
     pub post_tool_use: Vec<HookConfig>,
+}
+
+/// Strip control, bidi-override and zero-width characters from off-process
+/// hook content (the hook's own stdout/stderr) before it reaches any
+/// consumer. `\t` and `\n` pass through — unlike the single-line PreCompact
+/// `reason` (already reduced to its first stderr line before this runs),
+/// `PostCompact` stdout is genuinely multi-line and loses its structure
+/// without them. No length cap here — callers that need one (PreCompact's
+/// `reason`) compose it with `.take(n)`; `PostCompact` stdout has its own
+/// byte budget enforced by the truncation logic around it, and applying a
+/// second, smaller cap here would silently shrink that budget.
+fn strip_unsafe_chars(text: &str) -> String {
+    text.chars()
+        .filter(|character| {
+            (*character == '\t' || *character == '\n' || !character.is_control())
+                && !matches!(character,
+                    '\u{061C}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}')
+        })
+        .collect()
 }
 
 /// Strip control and bidi characters, and cap the length at 512, before a
@@ -104,27 +154,13 @@ pub struct HooksSection {
 /// review Important #1: the hook `reason` was length-capped but never
 /// control/bidi-filtered before reaching the terminal.)
 fn sanitise_for_terminal(text: &str) -> String {
-    text.chars()
-        .filter(|character| {
-            (*character == '\t' || !character.is_control())
-                && !matches!(character,
-                    '\u{061C}'
-                        | '\u{180E}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}')
-        })
-        .take(512)
-        .collect()
+    strip_unsafe_chars(text).chars().take(512).collect()
 }
 
 #[derive(Clone)]
 pub struct HookEngine {
     pre_compact: Vec<CompactHookConfig>,
+    post_compact: Vec<CompactHookConfig>,
     pre_hooks: Vec<HookConfig>,
     post_hooks: Vec<HookConfig>,
     max_output: usize,
@@ -135,6 +171,7 @@ impl HookEngine {
     pub fn new(user: HooksSection) -> Self {
         Self {
             pre_compact: user.pre_compact,
+            post_compact: user.post_compact,
             pre_hooks: user.pre_tool_use,
             post_hooks: user.post_tool_use,
             max_output: 4096,
@@ -143,7 +180,7 @@ impl HookEngine {
 
     #[must_use]
     pub fn has_compact_hooks(&self) -> bool {
-        !self.pre_compact.is_empty()
+        !self.pre_compact.is_empty() || !self.post_compact.is_empty()
     }
 
     #[must_use]
@@ -224,6 +261,92 @@ impl HookEngine {
         }
     }
 
+    /// PostCompact is advisory. Capped, sanitized stdout becomes context for
+    /// the next request. Mirrors `run_pre_compact`: never prints, never
+    /// collapses a failure to a side-effecting log line — see
+    /// [`PostCompactRun`].
+    #[must_use]
+    pub fn run_post_compact(
+        &self,
+        p: &CompactHookPayload<'_>,
+        tokens_before: usize,
+        tokens_after: usize,
+        outcome: &str,
+    ) -> PostCompactRun {
+        let input = serde_json::json!({
+            "hook_event_name": "PostCompact",
+            "trigger": p.trigger,
+            "session_id": p.session_id,
+            "cwd": p.cwd,
+            "custom_instructions": p.custom_instructions,
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+            "outcome": outcome,
+        })
+        .to_string();
+        let mut output = String::new();
+        let mut failure: Option<String> = None;
+        for hook in &self.post_compact {
+            if hook.matcher.as_deref().is_some_and(|m| m != p.trigger) {
+                continue;
+            }
+            let remaining = self.max_output.saturating_sub(output.len());
+            if remaining == 0 {
+                break;
+            }
+            match run_hook_command(
+                &hook.command,
+                hook.timeout_secs,
+                "compact",
+                "PostCompact",
+                &input,
+                remaining + 1,
+            ) {
+                Ok(run) if run.code == 0 => {
+                    // chela#844 W3-4 review (security, High): the hook's own
+                    // stdout is off-process content exactly like the
+                    // PreCompact `reason` above — strip it the same way,
+                    // but without `sanitise_for_terminal`'s 512-char cap,
+                    // which would silently shrink this function's own
+                    // 4096-byte budget (B8).
+                    let mut text = strip_unsafe_chars(&run.stdout);
+                    if text.len() > remaining {
+                        let mut end = remaining;
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                        text.push_str("\n[truncated]");
+                    }
+                    if !text.is_empty() {
+                        output.push_str(&text);
+                    }
+                }
+                Ok(run) => {
+                    let stderr = run.stderr.lines().next().unwrap_or("");
+                    failure = Some(sanitise_for_terminal(&if stderr.is_empty() {
+                        format!("PostCompact hook exited {}", run.code)
+                    } else {
+                        format!("PostCompact hook exited {} ({stderr})", run.code)
+                    }));
+                }
+                Err(err) => {
+                    failure = Some(sanitise_for_terminal(&format!(
+                        "PostCompact hook failed: {err}"
+                    )));
+                }
+            }
+        }
+        PostCompactRun {
+            text: if output.is_empty() {
+                None
+            } else {
+                Some(output)
+            },
+            failure,
+        }
+    }
+
     /// Run PreToolUse hooks. Returns Ok(()) if all pass, Err(reason) if any deny.
     pub fn run_pre_tool_use(&self, tool_name: &str, input: &str) -> Result<(), String> {
         for hook in &self.pre_hooks {
@@ -301,6 +424,24 @@ pub fn validate_compact_hooks(hooks: &[CompactHookConfig]) -> Result<(), String>
             .is_some_and(|m| m != "auto" && m != "manual")
         {
             return Err(format!("hook[{i}]: matcher must be manual or auto"));
+        }
+    }
+    Ok(())
+}
+
+/// Extra validation for `PostCompact` hooks, on top of `validate_compact_hooks`.
+/// `fail_mode` is accepted by the shared `CompactHookConfig` struct but has no
+/// effect here — `PostCompact` is advisory on every trigger (`run_post_compact`
+/// never reads it). Reject it at config-validation time instead of leaving an
+/// operator to discover it only by reading `README.md` (chela#844 W3-4 review,
+/// Medium).
+pub fn validate_post_compact_hooks(hooks: &[CompactHookConfig]) -> Result<(), String> {
+    validate_compact_hooks(hooks)?;
+    for (i, hook) in hooks.iter().enumerate() {
+        if hook.fail_mode.is_some() {
+            return Err(format!(
+                "hook[{i}]: fail_mode has no effect on PostCompact (always advisory) — remove it"
+            ));
         }
     }
     Ok(())
@@ -1001,5 +1142,77 @@ mod tests {
                 .unwrap_err()
                 .contains(fragment));
         }
+    }
+    #[test]
+    fn post_compact_stdout_capped_and_injected_once() {
+        let hook = compact_hook("yes x | head -c 10240");
+        let engine = HookEngine::new(HooksSection {
+            post_compact: vec![hook],
+            ..Default::default()
+        });
+        let run = engine.run_post_compact(&payload("auto"), 100, 10, "summarised");
+        let text = run.text.unwrap();
+        assert!(text.starts_with("x\n"));
+        assert!(text.ends_with("\n[truncated]"));
+        assert_eq!(text.len(), 4096 + "\n[truncated]".len());
+        assert_eq!(run.failure, None);
+    }
+
+    #[test]
+    fn post_compact_stdout_is_sanitized() {
+        let hook = compact_hook("printf 'safe\\342\\200\\213\\342\\200\\256text'");
+        let engine = HookEngine::new(HooksSection {
+            post_compact: vec![hook],
+            ..Default::default()
+        });
+        let run = engine.run_post_compact(&payload("auto"), 100, 10, "summarised");
+        assert_eq!(run.text.unwrap(), "safetext");
+    }
+
+    #[test]
+    fn post_compact_failure_keeps_compaction() {
+        let engine = HookEngine::new(HooksSection {
+            post_compact: vec![compact_hook("echo no; exit 2")],
+            ..Default::default()
+        });
+        let run = engine.run_post_compact(&payload("manual"), 100, 10, "summarised");
+        assert_eq!(run.text, None);
+        assert!(run.failure.unwrap().contains("exited 2"));
+
+        let mut timeout = compact_hook("exec sleep 2");
+        timeout.timeout_secs = 1;
+        let engine = HookEngine::new(HooksSection {
+            post_compact: vec![timeout],
+            ..Default::default()
+        });
+        let run = engine.run_post_compact(&payload("auto"), 100, 10, "summarised");
+        assert_eq!(run.text, None);
+        assert!(run.failure.is_some());
+    }
+
+    #[test]
+    fn post_compact_failure_surfaces_stderr() {
+        // chela#844 W3-4 review round 1 (silent-failure-hunter, Important): a
+        // nonzero-exit hook's own stderr was discarded here, unlike the
+        // sibling `run_pre_compact` veto path — the operator saw only the
+        // exit code, not why the hook failed.
+        let engine = HookEngine::new(HooksSection {
+            post_compact: vec![compact_hook("echo 'disk full' >&2; exit 2")],
+            ..Default::default()
+        });
+        let run = engine.run_post_compact(&payload("manual"), 100, 10, "summarised");
+        assert_eq!(run.text, None);
+        let failure = run.failure.unwrap();
+        assert!(failure.contains("exited 2"));
+        assert!(failure.contains("disk full"));
+    }
+
+    #[test]
+    fn validate_post_compact_hooks_rejects_fail_mode() {
+        let mut hook = compact_hook("exit 0");
+        hook.fail_mode = Some(FailMode::Open);
+        assert!(validate_post_compact_hooks(&[hook])
+            .unwrap_err()
+            .contains("fail_mode"));
     }
 }

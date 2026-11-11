@@ -250,3 +250,27 @@ Example operator gate:
   }
 }
 ```
+
+`PostCompact` accepts the same `matcher`, `command` and `timeout_secs` config
+fields as `PreCompact`, but not `fail_mode`: `PostCompact` is advisory on
+every trigger, never blocking, so a config with `fail_mode` set on a
+`PostCompact` entry is rejected at startup rather than silently ignored. Its
+stdin carries the same `hook_event_name: "PostCompact"`, `trigger`,
+`session_id`, `cwd` and `custom_instructions` fields as `PreCompact`, plus
+`tokens_before`, `tokens_after` and `outcome` (the compaction's own outcome
+label). It runs only when compaction actually freed room — not on `Declined`
+or `NothingToSummarise`.
+
+Every matching `PostCompact` hook's stdout is stripped of control, bidi-
+override and zero-width characters (the same filter applied to the
+`PreCompact` hook's `reason`), then concatenated into one combined text,
+capped at 4096 bytes in total (not per hook) with a `\n[truncated]` suffix if
+the combined text is longer; once that budget is used up, later hooks are not
+run. The combined text is inserted exactly once as a tail user message for
+the next model request — it becomes ordinary conversation history, resent to
+the model on every later request and persisted in the session store, so
+treat anything a `PostCompact` hook prints as content, not a one-shot log
+line; do not print secrets to its stdout. Nonzero exit, a timeout or a spawn
+failure warn on stderr, notify the observer (`post_compact_hook_failed`) and
+contribute nothing to the combined text — the compaction that already ran is
+never undone.

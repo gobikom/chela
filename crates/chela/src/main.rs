@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use chela_context::{pricing_for_model, SessionStore};
 use chela_hooks::{
-    validate_compact_hooks, validate_hooks, HookEngine, HookPolicyEngine, HooksSection,
-    PreCompactOutcome,
+    validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
+    HookPolicyEngine, HooksSection, PreCompactOutcome,
 };
 use chela_kernel::{
     load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
@@ -2716,6 +2716,14 @@ fn build_runtime_with_emitter(
             ExitCode::Internal,
             "config",
             &format!("invalid PreCompact hooks: {error}"),
+        )
+    })?;
+    validate_post_compact_hooks(&hooks_section.post_compact).map_err(|error| {
+        fail(
+            &emitter,
+            ExitCode::Internal,
+            "config",
+            &format!("invalid PostCompact hooks: {error}"),
         )
     })?;
     let hook_engine = HookEngine::new(hooks_section);

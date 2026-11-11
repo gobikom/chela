@@ -3792,6 +3792,17 @@ where
             CompactTrigger::Auto => None,
         };
         let effective_trigger = sanitized_trigger.as_ref().unwrap_or(trigger);
+        // chela#844 W3-4: extracted once here, not re-matched per consumer —
+        // the PreCompact payload below and the PostCompact payload further
+        // down (after compaction runs) both read this one value, so the
+        // already-sanitised text is never re-derived from `trigger` a second
+        // time (round 5 of W3-3 found that re-deriving, even redundantly
+        // through the idempotent sanitizer, was a sibling of the same
+        // "chokepoint bypassed by a second code path" defect family).
+        let sanitized_instructions = match effective_trigger {
+            CompactTrigger::Manual { instructions } => instructions.as_deref().unwrap_or(""),
+            CompactTrigger::Auto => "",
+        };
 
         // chela#844 W3-3 re-plan (Invariant O): no hook engine, or no hooks
         // configured for this trigger, is `NoHook` — the gate below
@@ -3813,10 +3824,6 @@ where
             // `MANUAL_COMPACT_INSTRUCTION_MAX_CHARS` must not reach a
             // PreCompact hook unsanitised, any more than it reaches the
             // provider unsanitised.
-            let sanitized_instructions = match effective_trigger {
-                CompactTrigger::Manual { instructions } => instructions.as_deref().unwrap_or(""),
-                CompactTrigger::Auto => "",
-            };
             let payload = CompactHookPayload {
                 trigger: trigger.label(),
                 session_id: self.session_store_id().unwrap_or(""),
@@ -3945,7 +3952,58 @@ where
                  nothing — ending the turn rather than sending a request that cannot fit"
             );
         }
+        let post_compact_run = if result.freed_room() {
+            self.hook_engine
+                .as_ref()
+                .filter(|h| h.has_compact_hooks())
+                .map(|hooks| {
+                    let cwd = std::env::current_dir()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let payload = CompactHookPayload {
+                        trigger: trigger.label(),
+                        session_id: self.session_store_id().unwrap_or(""),
+                        cwd: &cwd,
+                        custom_instructions: sanitized_instructions,
+                    };
+                    hooks.run_post_compact(
+                        &payload,
+                        result.tokens_before,
+                        result.tokens_after,
+                        result.outcome.label(),
+                    )
+                })
+        } else {
+            None
+        };
         self.session = result.compacted_session;
+        // chela#844 W3-4 review (silent-failure-hunter, Critical): the PR's
+        // own "Sibling sweep" only checked the success path — a PostCompact
+        // hook failure (nonzero exit, timeout, spawn failure) reached only
+        // `eprintln!` before this fix, invisible to `chela-tui`, exactly the
+        // defect family the W3-3 re-plan fixed for PreCompact. This is this
+        // outcome's one chokepoint for stderr and the observer, mirroring
+        // `emit_pre_compact_outcome`.
+        if let Some(run) = post_compact_run {
+            if let Some(reason) = &run.failure {
+                eprintln!("[chela] WARNING: PostCompact hook failed (fail-open): {reason}");
+                self.observer.on_compact_notice(
+                    "post_compact_hook_failed",
+                    Some(reason),
+                    trigger.label(),
+                );
+            }
+            if let Some(text) = run.text {
+                eprintln!(
+                    "[chela] PostCompact hook added {} bytes of context",
+                    text.len()
+                );
+                self.session.push(ConversationMessage::user_text(format!(
+                    "[PostCompact hook output]\n{text}"
+                )));
+            }
+        }
         // Belt-and-suspenders with `rebuild_session`'s explicit copy: this is
         // the persistence mirror, so it must match the runtime field after any
         // session rewrite.
@@ -10124,6 +10182,115 @@ mod tests {
             baseline.session().messages,
             with_tool_hooks.session().messages
         );
+    }
+
+    #[test]
+    fn post_compact_stdout_capped_and_injected_once() {
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command":["sh","-c","yes x | head -c 10240"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime.run_turn("go").unwrap();
+        let injected: Vec<_> = runtime
+            .session()
+            .messages
+            .iter()
+            .filter(|m| m.plain_text().starts_with("[PostCompact hook output]"))
+            .collect();
+        assert_eq!(injected.len(), 1);
+        assert!(injected[0].plain_text().ends_with("\n[truncated]"));
+    }
+
+    #[test]
+    fn post_compact_failure_keeps_compaction() {
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command":["sh","-c","echo no; exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let before = runtime.session().messages.len();
+        runtime.run_turn("go").unwrap();
+        assert!(runtime.session().messages.len() < before);
+        assert!(!runtime
+            .session()
+            .messages
+            .iter()
+            .any(|m| m.plain_text().starts_with("[PostCompact hook output]")));
+    }
+
+    /// chela#844 W3-4 review (silent-failure-hunter, Critical): a `PostCompact`
+    /// hook failure must reach the observer — not just `eprintln!` — the same
+    /// defect family `manual_compact_blocked_by_hook_emits_compact_blocked_notice`
+    /// covers for `PreCompact`. The PR's own "Sibling sweep" checked only the
+    /// success path; this is the failure path it missed.
+    #[test]
+    fn post_compact_failure_emits_notice() {
+        type Notices = std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>, String)>>>;
+        struct Recorder(Notices);
+        impl super::TurnObserver for Recorder {
+            fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
+                self.0.borrow_mut().push((
+                    code.to_string(),
+                    reason.map(str::to_string),
+                    trigger.to_string(),
+                ));
+            }
+        }
+
+        let notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(Recorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command":["sh","-c","echo no; exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime.run_turn("go").unwrap();
+        assert_eq!(notices.borrow().len(), 1);
+        let (code, reason, trigger) = notices.borrow()[0].clone();
+        assert_eq!(code, "post_compact_hook_failed");
+        assert_eq!(reason.as_deref(), Some("PostCompact hook exited 2"));
+        assert_eq!(trigger, "auto");
+    }
+
+    /// chela#844 W3-4 review (security-reviewer, High): `PostCompact` stdout
+    /// is off-process content injected into the session, exactly like the
+    /// PreCompact `reason` — it must go through the same control/bidi/
+    /// zero-width filter before it is ever pushed to `self.session`.
+    #[test]
+    fn post_compact_stdout_is_sanitized_before_injection() {
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command":["sh","-c","printf 'safe\\342\\200\\213\\342\\200\\256text'"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime.run_turn("go").unwrap();
+        let injected = runtime
+            .session()
+            .messages
+            .iter()
+            .find(|m| m.plain_text().starts_with("[PostCompact hook output]"))
+            .expect("hook output should have been injected");
+        assert_eq!(injected.plain_text(), "[PostCompact hook output]\nsafetext");
+    }
+
+    #[test]
+    fn post_compact_skipped_when_nothing_freed() {
+        let mut runtime = runtime_at_occupancy(20, 4, 900);
+        let marker = tempfile::tempdir().unwrap();
+        let path = marker.path().join("should-not-run");
+        let command = format!("touch {}", path.display());
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command":["sh","-c",command]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime.run_turn("go").unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
