@@ -1902,6 +1902,15 @@ pub struct ConversationRuntime<C, T> {
     /// (no interrupt surface) for every existing construction site — plain
     /// REPL, one-shot, pool — which is the byte-for-byte-unchanged guarantee.
     interrupt_token: Option<crate::interrupt::CancellationToken>,
+    /// chela#839: the mid-turn steering mailbox (plain `--interactive` only;
+    /// the REPL opens/closes it around each turn). `None` (the default)
+    /// keeps today's behaviour byte-for-byte for one-shot, framed, pool and
+    /// tests — no steering surface at all.
+    steering: Option<std::sync::Arc<crate::steering::SteeringInbox>>,
+    /// chela#839 (review R1): raw steers drained into this attempt's session,
+    /// so the retry loop's rollback can re-offer them — the rollback truncates
+    /// the injected message too.
+    steers_taken_this_turn: Vec<String>,
 }
 
 impl CompletedTask {
@@ -2063,6 +2072,8 @@ where
             recall_section_index: None,
             turn_base_len,
             interrupt_token: None,
+            steering: None,
+            steers_taken_this_turn: Vec::new(),
         }
     }
 
@@ -2104,6 +2115,17 @@ where
         token: crate::interrupt::CancellationToken,
     ) -> &mut Self {
         self.interrupt_token = Some(token);
+        self
+    }
+
+    /// chela#839: install the steering mailbox (the REPL opens/closes it
+    /// around each turn; the loop drains it at the loop top). `None` (the
+    /// default) is zero behaviour change.
+    pub fn with_steering_inbox(
+        &mut self,
+        inbox: std::sync::Arc<crate::steering::SteeringInbox>,
+    ) -> &mut Self {
+        self.steering = Some(inbox);
         self
     }
 
@@ -3775,6 +3797,9 @@ where
             self.system_prompt.push(section.clone());
             self.recall_section_index = Some(self.system_prompt.len() - 1);
         }
+        // chela#839: fresh attempt set — steers drained by a previous turn
+        // were delivered (or re-offered on its rollback), not this turn's.
+        self.steers_taken_this_turn.clear();
         let mut snapshot = TurnSnapshot {
             message_count: self.session.messages.len(),
             turn_number: self.turn_number,
@@ -3827,6 +3852,21 @@ where
 
                     if !retryable || !within_budget || !budget_ok {
                         self.rollback_to_snapshot(&snapshot);
+                        // chela#839 (review R1): the rollback truncated this
+                        // attempt's injected steer message — re-offer so the
+                        // REPL's close leftover still delivers them. R2: the
+                        // Err arm is a cannot-happen guard (the inbox stays
+                        // open across run_turn) — warn instead of vanishing.
+                        if let Some(inbox) = &self.steering {
+                            for text in self.steers_taken_this_turn.drain(..) {
+                                if let Err(text) = inbox.offer(text) {
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "[chela] steering dropped: inbox closed during rollback ({text:?})"
+                                    );
+                                }
+                            }
+                        }
                         self.keep_plan_notes();
                         self.api_client.rollback_failed_turn();
                         cleanup_prompts(self, turn_base_len);
@@ -3860,6 +3900,20 @@ where
 
                     retry_count += 1;
                     self.rollback_to_snapshot(&snapshot);
+                    // chela#839 (review R1): re-offer steers the rollback
+                    // truncated, so the retried attempt injects them again.
+                    // R2: Err cannot happen (inbox open across run_turn) —
+                    // warn instead of vanishing.
+                    if let Some(inbox) = &self.steering {
+                        for text in self.steers_taken_this_turn.drain(..) {
+                            if let Err(text) = inbox.offer(text) {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "[chela] steering dropped: inbox closed during rollback ({text:?})"
+                                );
+                            }
+                        }
+                    }
                     // The retried prompt still carries its notes; later ones go again.
                     let later = self.plan_notes_taken.split_off(prompt_notes.len());
                     self.plan_notes_held.extend(later);
@@ -4211,6 +4265,17 @@ where
             if !notices.is_empty() {
                 self.session
                     .push(ConversationMessage::user_text(notices.join("\n\n")));
+            }
+            // chela#839: steers land at the same injection point — turn start
+            // and every batch boundary, as ONE user message — after the
+            // interrupt check, so STOP in the same step wins and the inbox
+            // keeps the item for the REPL's post-turn close.
+            if let Some(inbox) = &self.steering {
+                let items = inbox.take();
+                self.steers_taken_this_turn.extend(items.iter().cloned());
+                if let Some(text) = crate::steering::render(&items) {
+                    self.session.push(ConversationMessage::user_text(text));
+                }
             }
             iterations += 1;
             // chela#350: SAFETY BACKSTOP only — the operational terminators
@@ -14551,30 +14616,32 @@ mod subagent_batch_tests {
         (summary, requests)
     }
 
+    /// A policy that cancels the interrupt token at the first check — a
+    /// STOP typed during step 1 (shared by the interrupt-window tests).
+    struct CancelDuringPolicy {
+        token: crate::interrupt::CancellationToken,
+    }
+    impl PolicyEngine for CancelDuringPolicy {
+        fn check(
+            &self,
+            _tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            self.token.cancel();
+            PolicyDecision::Allow
+        }
+        fn policy_id(&self) -> &'static str {
+            "allow-all"
+        }
+    }
+
     /// chela#675 review: an interrupt that lands inside the policy window must
     /// not start a BATCH either — `start_batch` refuses before
     /// `execute_batch`, so nothing runs, and every call of the batch still
     /// gets its not-started error tool_result.
     #[test]
     fn an_interrupt_inside_the_window_never_starts_a_batch() {
-        struct CancelDuringPolicy {
-            token: crate::interrupt::CancellationToken,
-        }
-        impl PolicyEngine for CancelDuringPolicy {
-            fn check(
-                &self,
-                _tool_name: &str,
-                _input: &serde_json::Value,
-                _ctx: Option<&PolicyContext>,
-            ) -> PolicyDecision {
-                self.token.cancel();
-                PolicyDecision::Allow
-            }
-            fn policy_id(&self) -> &'static str {
-                "allow-all"
-            }
-        }
-
         let executor = Batcher::default();
         let log = Arc::clone(&executor.log);
         let token = crate::interrupt::CancellationToken::new();
@@ -14727,6 +14794,219 @@ mod subagent_batch_tests {
             .count();
         assert_eq!(injected, 1, "injected once, as a user message");
         assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+    }
+
+    /// The request's user text blocks — what the model actually sees.
+    fn request_user_texts(request: &ApiRequest) -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .flat_map(|m| m.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// chela#839: like [`Script`], but a steer is offered mid-turn (while
+    /// iteration 1's tool call is out) and every request's user texts are
+    /// recorded.
+    struct SteeredScript {
+        inbox: Arc<crate::steering::SteeringInbox>,
+        steer_text: &'static str,
+        requests: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ApiClient for SteeredScript {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let users = request_user_texts(&request);
+            let mut requests = self.requests.lock().expect("lock");
+            requests.push(users);
+            let first = requests.len() == 1;
+            drop(requests);
+            if first {
+                self.inbox
+                    .offer(self.steer_text.to_string())
+                    .expect("inbox is open mid-turn");
+                return Ok(finished(vec![
+                    call("a1", "bash"),
+                    AssistantEvent::MessageStop,
+                ]));
+            }
+            Ok(finished(vec![
+                AssistantEvent::TextDelta("ok".to_string()),
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    /// chela#839 AC-1 (B1): a mid-turn steer reaches the model exactly once,
+    /// as ONE user message at the next loop top; request[0] never carries it.
+    #[test]
+    fn steer_mid_turn_is_injected_once_at_next_step() {
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SteeredScript {
+                inbox: Arc::clone(&inbox),
+                steer_text: "fix X",
+                requests: Arc::clone(&requests),
+            },
+            Batcher::default(),
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        inbox.open();
+        let summary = runtime
+            .run_turn("go")
+            .expect("turn continues past the steer");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = requests.lock().expect("lock");
+        assert_eq!(requests.len(), 2, "the model was asked again");
+        assert!(
+            !requests[0].iter().any(|u| u.contains("fix X")),
+            "the steer leaked into the first request: {:?}",
+            requests[0]
+        );
+        let hits = requests[1].iter().filter(|u| u.contains("fix X")).count();
+        assert_eq!(hits, 1, "the steer reached the model exactly once");
+        assert!(
+            requests[1]
+                .iter()
+                .any(|u| u.contains(&format!("{}\nfix X", crate::steering::STEERING_PREFIX))),
+            "injected once, as one prefixed user message: {:?}",
+            requests[1]
+        );
+    }
+
+    /// chela#839 AC-3 (B4): STOP beats a pending steer — the loop-top
+    /// interrupt check runs first, so the turn ends `Interrupted` and the
+    /// steer is dropped back for the REPL's warning, never reaching the model.
+    #[test]
+    fn stop_beats_pending_steer_and_the_steer_is_dropped_back() {
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SteeredScript {
+                inbox: Arc::clone(&inbox),
+                steer_text: "fix X",
+                requests: Arc::clone(&requests),
+            },
+            Batcher::default(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_policy_engine(Box::new(CancelDuringPolicy {
+            token: token.clone(),
+        }));
+        runtime.with_interrupt_token(token.clone());
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        inbox.open();
+        let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(
+            inbox.close(),
+            vec!["fix X".to_string()],
+            "the steer was never drained: it comes back for the REPL's warning"
+        );
+        assert!(
+            !requests
+                .lock()
+                .expect("lock")
+                .iter()
+                .flatten()
+                .any(|u| u.contains("fix X")),
+            "the dropped steer leaked into a provider request"
+        );
+    }
+
+    /// chela#839 (review R1): like [`SteeredScript`], but request 2 — the one
+    /// after the steer was injected — fails transiently, forcing a rollback
+    /// and a retried attempt.
+    struct SteeredRetryScript {
+        inbox: Arc<crate::steering::SteeringInbox>,
+        requests: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl ApiClient for SteeredRetryScript {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let mut requests = self.requests.lock().expect("lock");
+            requests.push(request_user_texts(&request));
+            let n = requests.len();
+            drop(requests);
+            match n {
+                1 => {
+                    self.inbox
+                        .offer("fix X".to_string())
+                        .expect("inbox is open mid-turn");
+                    Ok(finished(vec![
+                        call("a1", "bash"),
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+                2 => Err(RuntimeError::transient("http error: network blip")),
+                _ => Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ])),
+            }
+        }
+    }
+
+    /// chela#839 (review R1): a steer injected into an attempt that later
+    /// fails transiently is re-offered on rollback — the retried attempt
+    /// injects it again, exactly once, and nothing is left over.
+    #[test]
+    fn steer_injected_before_a_transient_retry_survives_the_rollback() {
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SteeredRetryScript {
+                inbox: Arc::clone(&inbox),
+                requests: Arc::clone(&requests),
+            },
+            Batcher::default(),
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_retry_backoff_base(0.0);
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        inbox.open();
+        let summary = runtime
+            .run_turn("go")
+            .expect("the retried attempt succeeds");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = requests.lock().expect("lock");
+        assert_eq!(
+            requests.len(),
+            3,
+            "attempt 1 failed transiently, attempt 2 ran"
+        );
+        assert!(
+            !requests[0].iter().any(|u| u.contains("fix X")),
+            "steer leaked into the first request: {:?}",
+            requests[0]
+        );
+        assert!(
+            requests[1]
+                .iter()
+                .any(|u| u.contains(&format!("{}\nfix X", crate::steering::STEERING_PREFIX))),
+            "the failed attempt injected the steer: {:?}",
+            requests[1]
+        );
+        let hits = requests[2].iter().filter(|u| u.contains("fix X")).count();
+        assert_eq!(hits, 1, "the retried attempt re-injected the steer once");
+        assert!(
+            inbox.close().is_empty(),
+            "the steer was delivered, not left over for close()"
+        );
     }
 
     #[test]

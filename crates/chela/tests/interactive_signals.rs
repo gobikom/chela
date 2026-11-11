@@ -197,6 +197,8 @@ struct PlainSession {
     child: Child,
     stdin: Option<ChildStdin>,
     events: Receiver<Value>,
+    /// chela#839: every parsed event, retained for whole-stream comparisons.
+    log: Arc<Mutex<Vec<Value>>>,
     stderr: Arc<Mutex<String>>,
     _sandbox: Sandbox,
 }
@@ -258,10 +260,13 @@ impl PlainSession {
             }
         });
         let (sender, events) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink_log = Arc::clone(&log);
         std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    sink_log.lock().expect("log").push(value.clone());
                     let _ = sender.send(value);
                 }
             }
@@ -270,6 +275,7 @@ impl PlainSession {
             child,
             stdin: Some(stdin),
             events,
+            log,
             stderr,
             _sandbox: sandbox,
         }
@@ -1377,4 +1383,256 @@ fn s6_lowercase_stop_and_sentences_are_ordinary_prompts() {
         "each queued line must reach the model once"
     );
     assert!(session.is_alive());
+}
+
+// --- chela#839: /steer injects text into the running turn --------------------
+//
+// The reader thread routes an exact `/steer <text>` into the turn's steering
+// inbox; the kernel drains it at the loop top (after the interrupt check, so
+// STOP wins), and a steer that misses the last step runs as the next prompt.
+
+/// A chela#839 test-unique pgrep marker.
+fn sm(tag: &str) -> String {
+    format!("c839-{tag}-{}", std::process::id())
+}
+
+/// The (event type, stop reason) shape of a stdout event stream (AC-6).
+fn stream_shape(events: &[Value]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap_or("").to_string(),
+                e["stop_reason"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The turn ends `assistant_stopped` within the bound.
+fn turn_end_stopped(session: &PlainSession) -> bool {
+    session
+        .turn_end_with(TURN_BOUND, "assistant_stopped")
+        .is_some()
+}
+
+/// AC-1 (B1): a mid-turn `/steer` reaches the model exactly once — one user
+/// message at the next step boundary — and the turn continues.
+#[test]
+fn s7_steer_mid_turn_is_injected_once_at_the_next_step() {
+    let (url, (received, bodies)) = mock_recording(vec![
+        bash_step(&sm("s7a"), "0.3"),
+        bash_step(&sm("s7b"), "0.3"),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("s7", &url, false);
+    session.send_line("run it");
+    wait_for_requests(&received, 1, Duration::from_secs(10));
+    // Steer while step 1's bash (0.3s) is still running: the offer lands
+    // well before the loop top of iteration 2.
+    session.send_line("/steer fix X");
+    assert!(turn_end_stopped(&session), "the turn never finished");
+    assert_eq!(request_count(&received), 3, "the turn continued");
+    let bodies = bodies.lock().expect("bodies");
+    assert!(
+        !bodies[0].contains("fix X"),
+        "the steer leaked into the first request"
+    );
+    assert_eq!(bodies[1].matches("fix X").count(), 1, "reached once");
+    assert!(
+        bodies[1].contains("[The user is steering this turn]"),
+        "the steer carries the steering prefix: {}",
+        bodies[1]
+    );
+    assert!(session.is_alive());
+}
+
+/// AC-2 (B3): a steer typed too late to be injected runs as the next
+/// prompt, ahead of an already-queued plain line.
+#[test]
+fn s8_steer_after_last_step_runs_as_next_prompt_ahead_of_queued() {
+    let (url, (received, _bodies)) = mock_recording(vec![
+        (Duration::from_secs(2), text_sse("first")),
+        (Duration::ZERO, text_sse("steered")),
+        (Duration::ZERO, text_sse("queued-done")),
+    ]);
+    let mut session = PlainSession::start("s8", &url, false);
+    session.send_line("go");
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.send_line("/steer follow up");
+    session.send_line("queued line");
+    assert!(turn_end_stopped(&session), "turn 1 never ended");
+    assert!(
+        wait_task_start(&session, "follow up").is_some(),
+        "the late steer never ran as the next prompt"
+    );
+    assert!(turn_end_stopped(&session), "the steered prompt never ran");
+    assert!(
+        wait_task_start(&session, "queued line").is_some(),
+        "the queued plain line was jumped or lost"
+    );
+    assert!(turn_end_stopped(&session), "the queued line never ran");
+    assert_eq!(
+        request_count(&received),
+        3,
+        "each prompt reached the model once"
+    );
+    assert!(session.is_alive());
+}
+
+/// AC-3 (B4): STOP beats a same-step steer — interrupted within one step,
+/// zero further requests, the always-on dropped-steer warning, REPL alive.
+#[test]
+fn s9_stop_beats_pending_steer_and_warns() {
+    let live = sm("s9c");
+    let (url, (received, bodies)) = mock_recording(vec![
+        bash_step(&live, "300"),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("s9", &url, false);
+    session.send_line("run it");
+    assert!(
+        wait_marker_alive(&live, Duration::from_secs(5)),
+        "bash never started"
+    );
+    session.send_line("/steer fix X");
+    session.send_line("STOP");
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "STOP never cancelled"
+    );
+    assert!(
+        wait_marker_gone(&live, TURN_BOUND),
+        "bash step survived STOP"
+    );
+    assert_eq!(
+        request_count(&received),
+        1,
+        "the dropped steer must not add a provider request"
+    );
+    assert!(
+        !bodies
+            .lock()
+            .expect("bodies")
+            .iter()
+            .any(|b| b.contains("fix X")),
+        "the dropped steer leaked into a provider request"
+    );
+    assert!(
+        session.stderr_contains("steering dropped", Duration::from_secs(2)),
+        "no always-on dropped-steer warning"
+    );
+    assert!(session.is_alive(), "STOP killed the REPL");
+    session.send_line("hi");
+    assert!(turn_end_stopped(&session), "next turn lost");
+}
+
+/// AC-3 (B5): `/exit` after a mid-turn steer stays queued — the steer
+/// reaches the model first, then the REPL quits.
+#[test]
+fn s10_exit_after_steer_keeps_order() {
+    let (url, (received, bodies)) = mock_recording(vec![
+        bash_step(&sm("s10a"), "0.3"),
+        bash_step(&sm("s10b"), "0.3"),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("s10", &url, false);
+    session.send_line("run it");
+    wait_for_requests(&received, 1, Duration::from_secs(10));
+    session.send_line("/steer fix X");
+    session.send_line("/exit");
+    let status = session
+        .wait_exit(EXIT_BOUND)
+        .expect("chela did not exit after the queued /exit");
+    assert!(status.success(), "/exit must be a clean exit: {status:?}");
+    let bodies = bodies.lock().expect("bodies");
+    assert!(
+        bodies.iter().any(|b| b.contains("fix X")),
+        "the steer never reached the model before /exit"
+    );
+    assert!(
+        !bodies.iter().any(|b| b.contains("/exit")),
+        "/exit leaked into a provider request body"
+    );
+}
+
+/// AC-5 (B8): a plain line mid-turn keeps the chela#836 queue behaviour
+/// and the silent-FIFO contract.
+#[test]
+fn s11_plain_line_mid_turn_still_queues() {
+    let (url, (received, _bodies)) = mock_recording(vec![
+        bash_step(&sm("s11a"), "0.3"),
+        (Duration::ZERO, text_sse("done")),
+        (Duration::ZERO, text_sse("queued-done")),
+    ]);
+    let mut session = PlainSession::start("s11", &url, false);
+    session.send_line("run it");
+    wait_for_requests(&received, 1, Duration::from_secs(10));
+    session.send_line("next");
+    assert!(turn_end_stopped(&session), "turn 1 never ended");
+    assert!(
+        wait_task_start(&session, "next").is_some(),
+        "queued line lost"
+    );
+    assert!(turn_end_stopped(&session), "queued line never ran");
+    assert_eq!(request_count(&received), 3);
+    let (no_queued_ack, no_steering_ack) = {
+        let stderr = session.stderr.lock().expect("stderr");
+        (!stderr.contains("queued"), !stderr.contains("steering"))
+    };
+    assert!(no_queued_ack, "FIFO stderr got a queued ack");
+    assert!(no_steering_ack, "FIFO stderr got a steering ack");
+    assert!(session.is_alive());
+}
+
+/// One s12 run over piped stdin: `go`, a 1s first turn, `mid` mid-flight,
+/// then `/exit`. Returns the stdout event log and the stderr sink.
+fn fifo_run(tag: &str, mid: &str, prompt: &str) -> (Vec<Value>, Arc<Mutex<String>>) {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(1), text_sse("first")),
+        (Duration::ZERO, text_sse("steered")),
+        (Duration::ZERO, text_sse("plain")),
+    ]);
+    let mut session = PlainSession::start(tag, &url, false);
+    session.send_line("go");
+    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.send_line(mid);
+    assert!(turn_end_stopped(&session), "{tag}: turn 1 never ended");
+    assert!(
+        wait_task_start(&session, prompt).is_some(),
+        "{tag}: {prompt:?} never ran as the second prompt"
+    );
+    assert!(turn_end_stopped(&session), "{tag}: {prompt:?} never ran");
+    session.send_line("/exit");
+    session
+        .wait_exit(EXIT_BOUND)
+        .unwrap_or_else(|| panic!("{tag} did not exit"));
+    let log = session.log.lock().expect("log").clone();
+    (log, Arc::clone(&session.stderr))
+}
+
+/// AC-6 (B9): over piped stdin `/steer` is applied exactly like the plain
+/// line it replaces, the stdout stream is the plain run's stream, and
+/// stderr stays free of acks.
+#[test]
+fn s12_steer_over_fifo_is_silent_and_applied() {
+    // Run 1: the mid-turn slot is an ordinary plain line (chela#836 queue).
+    let (plain_log, _plain_stderr) = fifo_run("s12-plain", "plain line", "plain line");
+    // Run 2: the same script, the same slot, but a /steer line instead.
+    let (steer_log, steer_stderr) = fifo_run("s12-steer", "/steer follow up", "follow up");
+
+    assert_eq!(
+        stream_shape(&steer_log),
+        stream_shape(&plain_log),
+        "the steer run's stdout stream differs from the plain run's"
+    );
+    let steer_stderr = steer_stderr.lock().expect("stderr");
+    assert!(
+        !steer_stderr.contains("steering:"),
+        "FIFO stderr got a steering ack: {steer_stderr}"
+    );
+    assert!(
+        !steer_stderr.contains("queued"),
+        "FIFO stderr got a queued ack: {steer_stderr}"
+    );
 }

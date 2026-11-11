@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
+use std::io::Write as _;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,9 @@ OPTIONS:
                           /retry resumes the last failed task.
                           A line that is exactly `STOP` or `/stop` cancels the
                           running turn (same as a first Ctrl-C).
+                          `/steer <text>` mid-turn injects <text> into the
+                          running turn at its next step boundary; while idle
+                          it runs as an ordinary prompt.
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
@@ -4515,6 +4519,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // call in that function), so its own failure path needs no guard.
     let _exit_guard = interactive_signals::ExitGuard;
     runtime.with_interrupt_token(interrupt_token.clone());
+    // chela#839: the steering inbox — reader offers, kernel takes, the REPL
+    // opens/closes it around each turn. The stderr acks are tty-only: a
+    // FIFO-driven session stays silent on stderr (AC-6).
+    let steering_inbox = Arc::new(chela_kernel::steering::SteeringInbox::default());
+    runtime.with_steering_inbox(Arc::clone(&steering_inbox));
+    let steering_ack = std::io::stderr().is_terminal();
     // chela#832 (AC-B3): a dead pty (EIO) mid-turn would otherwise go
     // unnoticed until the turn finishes on its own — this cancels the token
     // the instant a write fails instead of waiting for that.
@@ -4569,11 +4579,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let input_rx = match plain_input::spawn_plain_input_thread(
         interrupt_token.clone(),
         turn_running.clone(),
+        Arc::clone(&steering_inbox),
+        steering_ack,
     ) {
         Ok(receiver) => receiver,
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
     };
     let mut line = String::new();
+    // chela#839 (B3): a pending steer runs ahead of queued plain lines.
+    let mut pending_prompt: Option<String> = None;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
     // eprintln below, so a stream-json consumer can tell a dead signal
@@ -4655,42 +4669,48 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             lock_renderer(renderer).render_prompt_block();
         }
         line.clear();
-        // chela#836: `recv()` replaces the old blocking `stdin.read_line`. A
-        // closed channel means the reader thread died without sending —
-        // reachable only via a panic between the read and the send. There is
-        // no known panic vector today (`read_line` returns `Err` on invalid
-        // UTF-8; `send` returns `Err`), and the default panic hook still
-        // prints a stderr breadcrumb. Per the plan (Task 4) this is treated
-        // as EOF, the same reading the loop gives `Ok(0)`: the session ends
-        // cleanly instead of hanging on a dead reader. Signal-thread death,
-        // by contrast, is loud (on_signal_thread_dead below) because a
-        // signal collector dying leaves the process deaf to Ctrl-C.
-        match input_rx.recv() {
-            Ok(plain_input::PlainInput::Line(received)) => {
-                line.push_str(&received);
-            }
-            Ok(plain_input::PlainInput::Eof) | Err(_) => {
-                render_end(&text_renderer);
-                if text_renderer
-                    .as_ref()
-                    .is_some_and(|r| lock_renderer(r).delivery_failed())
-                {
-                    final_code = ExitCode::Internal;
+        // chela#839 (B3): a pending steer beats the input queue — it runs as
+        // the next prompt before any already-queued plain line.
+        if let Some(text) = pending_prompt.take() {
+            line.push_str(&text);
+        } else {
+            // chela#836: `recv()` replaces the old blocking `stdin.read_line`. A
+            // closed channel means the reader thread died without sending —
+            // reachable only via a panic between the read and the send. There is
+            // no known panic vector today (`read_line` returns `Err` on invalid
+            // UTF-8; `send` returns `Err`), and the default panic hook still
+            // prints a stderr breadcrumb. Per the plan (Task 4) this is treated
+            // as EOF, the same reading the loop gives `Ok(0)`: the session ends
+            // cleanly instead of hanging on a dead reader. Signal-thread death,
+            // by contrast, is loud (on_signal_thread_dead below) because a
+            // signal collector dying leaves the process deaf to Ctrl-C.
+            match input_rx.recv() {
+                Ok(plain_input::PlainInput::Line(received)) => {
+                    line.push_str(&received);
                 }
-                break;
-            }
-            Ok(plain_input::PlainInput::Err(e)) => {
-                final_code = fail_aware(
-                    &emitter,
-                    text_renderer.as_ref(),
-                    output_format,
-                    ExitCode::Internal,
-                    "stdin",
-                    &e.to_string(),
-                    (None, None),
-                );
-                render_end(&text_renderer);
-                break;
+                Ok(plain_input::PlainInput::Eof) | Err(_) => {
+                    render_end(&text_renderer);
+                    if text_renderer
+                        .as_ref()
+                        .is_some_and(|r| lock_renderer(r).delivery_failed())
+                    {
+                        final_code = ExitCode::Internal;
+                    }
+                    break;
+                }
+                Ok(plain_input::PlainInput::Err(e)) => {
+                    final_code = fail_aware(
+                        &emitter,
+                        text_renderer.as_ref(),
+                        output_format,
+                        ExitCode::Internal,
+                        "stdin",
+                        &e.to_string(),
+                        (None, None),
+                    );
+                    render_end(&text_renderer);
+                    break;
+                }
             }
         }
         let prompt = match classify_line(&line) {
@@ -4894,6 +4914,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             prompt_truncated: task_prompt_truncated,
             model: Some(model_for_pricing.clone()),
         });
+        // chela#839: steers are accepted until the post-turn close.
+        steering_inbox.open();
         let outcome = if let Some(name) = trimmed.strip_prefix('/') {
             let (skill_name, skill_args) = match name.split_once(' ') {
                 Some((n, a)) => (n, a.trim()),
@@ -4948,6 +4970,19 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         )
                     }
                     Err(e) => {
+                        // chela#839 (review R1): no turn ran — close the inbox
+                        // before leaving this iteration, or idle /steer would
+                        // be accepted while nothing can deliver it. Leftover
+                        // runs as the next prompt (B3), never lost.
+                        let leftover = steering_inbox.close();
+                        if !leftover.is_empty() {
+                            if steering_ack {
+                                interactive_signals::elog!(
+                                    "chela: steering arrived after the last step; running it as the next prompt"
+                                );
+                            }
+                            pending_prompt = Some(leftover.join("\n\n"));
+                        }
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "skill",
@@ -5060,6 +5095,25 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // so an idle SIGINT during the bookkeeping below is treated as idle
         // again, not routed as a turn-cancel.
         drop(turn_guard);
+        // chela#839: refuse further offers atomically. On Interrupted the
+        // leftover is dropped with an always-on warning (B4); anything else
+        // runs as the next prompt ahead of queued lines (B3) — never lost.
+        let leftover = steering_inbox.close();
+        if !leftover.is_empty() {
+            if matches!(&outcome, Ok(summary) if summary.ended == TurnEnd::Interrupted) {
+                interactive_signals::elog!(
+                    "chela: steering dropped: turn was stopped ({})",
+                    leftover.len()
+                );
+            } else {
+                if steering_ack {
+                    interactive_signals::elog!(
+                        "chela: steering arrived after the last step; running it as the next prompt"
+                    );
+                }
+                pending_prompt = Some(leftover.join("\n\n"));
+            }
+        }
 
         match outcome {
             Ok(summary) => {
@@ -5366,6 +5420,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
             }
         }
+    }
+    // chela#839 (review R1): a steer queued as the next prompt (B3) cannot
+    // run once the loop is exiting — say so instead of vanishing.
+    if pending_prompt.is_some() {
+        interactive_signals::elog!("chela: steering dropped: chela is exiting");
     }
     // chela#347 (AC3): interactive process exit (EOF, /exit, /quit, delivery
     // failure, auth/policy break). A delegation whose task never reached a

@@ -196,7 +196,14 @@
 # in conversation.rs also resets estimate_ratio to 1.0, plus a regression test proving a
 # model switch on the bridge path no longer runs the next compaction target on a stale
 # ratio measured under the old window. +9, measured before/after via loc-gate.sh.
-chela-kernel = 9666
+# 9666 -> 9796 (chela#839 + review R1/R2 fixes, rebased then merged onto
+# chela#844 W3-1): /steer injection — the steering module, the runtime
+# field/builder and the loop-top drain; re-offer on rollback with a
+# cannot-happen drop warning. +130 over 9571 on the pre-merge branch;
+# the merged tree measures 9796 via loc-gate.sh (9701 pre-merge + #844's
+# +95, zero counted-line overlap between the two features).
+# Exact, no headroom.
+chela-kernel = 9796
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -909,16 +916,15 @@ chela-tui = 4500
 # the STOP/`/stop` line (2), the reader-death comment states the panic-only
 # precondition instead of "fail-closed" (6), the reset/begin race comment
 # states the real window (3). +11, measured via loc-gate.sh. Exact, no headroom.
-# 8316 -> 8442 (agent-devops#1348 PR-3, rebased onto chela#836 — plan's
-# "whichever merges second rebases the cap line"): CLI registry wiring,
-# +126 unchanged by the rebase; measured 8316 -> 8442.
-# 8442 -> 8451 (PR-3 review round 1): CHELA_MODEL warning parity.
-# 8451 -> 8462 (PR-3 review round 2): --model-registry/CHELA_MODEL_REGISTRY rejected for
-# --orchestrate/--supervise (was silently dropped; those modes never forward the flag).
-# 8462 -> 8494 (PR-3 review round 3): warn-parity for an unresolved alias in a loaded
-# registry, non_empty_env filtering for XDG_CONFIG_HOME/HOME/CHELA_MODEL_REGISTRY/
-# CHELA_MODEL, and README/doc fixes; measured 8462 -> 8494.
-chela = 8494
+# 8494 -> 8602 (chela#839, rebased onto agent-devops#1348 PR-3 — plan's
+# "whichever merges second rebases the cap line"): /steer wiring — reader steer
+# routing + parse table, REPL inbox open/close, the B3 pending prompt, the B4
+# warning, the USAGE line (+110 at the pre-rebase head) and the review R1/R2
+# fixes (+7/+7 there). The rebase overlaps 9 lines with PR-3's main.rs hunks,
+# so the measured total at this head is 8602, not 8494+117. Measured via
+# loc-gate.sh after the rebase. Exact, no headroom.
+chela = 8602
+
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

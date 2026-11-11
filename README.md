@@ -87,6 +87,16 @@ chela --interactive --model glm-5.3 --fallback claude-sonnet-5   # then: /model 
 chela --interactive --model claude-sonnet-5 --fallback glm-5.3,gpt-5.5
 ```
 
+`/steer <text>` typed while a turn runs is injected into that turn as ONE user
+message at its next step boundary (chela#839) — the model sees a mid-turn
+redirect, not a new task. While idle it runs as an ordinary prompt; a steer
+that arrives after the turn's last step runs as the next prompt, ahead of
+already-queued lines. `STOP`/Ctrl-C still win within one step, and a steer
+dropped that way is warned on stderr. `/steering` and `/steerx` are ordinary
+lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
+REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
+routed as a prompt — while idle, or after the turn's last step.
+
 Cost/context accounting per model family lives in
 `crates/chela-context/src/usage.rs` — `glm-5.3` is priced at the 5.x tier
 ($1.40/$4.40 per M, cache $1.40/$0.26; seeded at glm-5.2 rates pending official
