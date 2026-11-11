@@ -218,7 +218,40 @@
 # 9796 + 9943 stacked (merge of origin/main into the #848 branch after chela#845
 # landed): both feature sets on one tree; measured 10073 via loc-gate.sh
 # (+277 over 9796), exact.
-chela-kernel = 10073
+# 10073 -> 10130 (chela#844 W3-3): PreCompact hook gate at the top of
+# compact_with — payload build, instructions extracted from
+# CompactTrigger::Manual, the blocked early-return — plus the `blocked: bool`
+# field on CompactSummary and ManualCompactReport and its threading through
+# compact_manual. +57, measured before (10073) and after (10130) via
+# loc-gate.sh post-rebase.
+# 10130 -> 10159 (chela#844 W3-3 round 2, review fixes): compact_blocked
+# observer notice on the hook-blocked manual-compact path, mirroring the
+# existing interrupted branch; and extracting the strip_terminal_unsafe +
+# MANUAL_COMPACT_INSTRUCTION_MAX_CHARS cap into one shared
+# sanitize_manual_compact_instructions so the PreCompact hook payload goes
+# through the same chokepoint as the summarisation request. +29, measured
+# before (10130) and after (10159) via loc-gate.sh.
+# 10159 -> 10186 (chela#844 W3-3 round 3, review fixes): compact_with computes
+# the sanitized manual instructions once and threads the same value to both
+# the hook payload and compact_session (the Suggestion — no double-sanitize);
+# on_compact_notice gained a `reason: Option<&str>` parameter so the
+# hook-blocked reason reaches non-terminal observers, not just stderr. +27,
+# measured before (10159) and after (10186) via loc-gate.sh.
+# 10186 -> 10275 (chela#844 W3-3 re-plan, Invariant O): CompactSummary/
+# ManualCompactReport carry a typed PreCompactOutcome (replacing the bool
+# `blocked` field); compact_now returns CompactSummary instead of bool; one
+# emit_pre_compact_outcome function routes stderr + on_compact_notice(code,
+# reason,trigger) + the wire event for BOTH triggers; the auto retry-loop site
+# raises a distinct RuntimeError::compaction_blocked_by_hook before the
+# existing context_exhausted_after_compaction check; plus the 12 canonical
+# test_outcome_<trigger>_<case> matrix tests proving every consumer sees the
+# outcome. +89, measured before (10186) and after (10275) via loc-gate.sh.
+# 10275 -> 10277 (chela#849 round 5): compact_with passes raw `trigger` (not
+# `effective_trigger`) to compact_session, which already re-sanitizes manual
+# instructions itself — removes the redundant double-sanitization the round-4
+# review flagged as a Suggestion; doc comment reworded to match. +2, measured
+# via loc-gate.sh.
+chela-kernel = 10277
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -494,7 +527,19 @@ chela-providers = 7585
 # so Sonnet 5.5 cache reads price at 0.05x input. Measured 4358 at the base (origin/main d52a164),
 # 4371 at this head, +13. Exact, no headroom. No code moved between crates.
 chela-context = 4371
-chela-hooks = 300
+# chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
+# 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
+# PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
+# + eprintln — the kernel decides what to print, this crate never prints. +37,
+# measured before (427) and after (464) via loc-gate.sh.
+# 464 -> 495 (chela#849 round 5, security review Important #1): a private
+# sanitise_for_terminal duplicated from chela-kernel's (this crate cannot
+# import it — chela-kernel depends on chela-hooks, not the reverse), applied
+# to the `reason` at both PreCompactOutcome construction points in
+# run_pre_compact so it is control/bidi-stripped and 512-capped before
+# reaching stderr, the observer, the wire event or chela-tui. +31, measured
+# before (464) and after (495) via loc-gate.sh.
+chela-hooks = 495
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
 # supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
@@ -593,7 +638,16 @@ chela-policy = 2780
 # 5048 -> 5059 (chela#844 W3-2 round 2 review): Event::CompactNotice { code } — the
 # one-field wire event for manual /compact outcomes that emit no compact event
 # (compact_noop | compact_interrupted); shape plain on purpose, W3-3 builds on it.
-chela-transport = 5059
+# 5059 -> 5066 (chela#844 W3-3 round 3, review fix): Event::CompactNotice gained
+# an optional `reason` field — the capped, sanitized `compact_blocked` cause,
+# skipped when absent, so a non-terminal consumer (chela-tui, stream-json) sees
+# why a blocked manual /compact was blocked. +7, measured before (5059) and
+# after (5066) via loc-gate.sh.
+# 5066 -> 5076 (chela#844 W3-3 re-plan, Invariant O): Event::CompactNotice
+# gained a mandatory `trigger: String` field (manual|auto) so a hook outcome
+# on the auto path is distinguishable from a manual one at every non-terminal
+# consumer. +10, measured before (5066) and after (5076) via loc-gate.sh.
+chela-transport = 5076
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -952,8 +1006,21 @@ chela-tui = 4500
 # 8602 + #844 W3-2's main.rs set stacked (merge of origin/main into the #848
 # branch after chela#845 landed): both features on one tree; measured 8694 via
 # loc-gate.sh (+92 over 8602), exact.
-chela = 8694
-
+# 8694 -> 8710 (chela#844 W3-3): validate_compact_hooks startup call + import,
+# and report_manual_compact's blocked early-return guard. +16, measured before
+# (8694) and after (8710) via loc-gate.sh post-rebase.
+# 8710 -> 8711 (chela#844 W3-3 round 3, review fix): TerminalObserver and
+# CompositeObserver's on_compact_notice took the new `reason: Option<&str>`
+# parameter (call_b_safe! is already variadic, so no macro change). +1,
+# measured before (8710) and after (8711) via loc-gate.sh.
+# 8711 -> 8725 (chela#844 W3-3 re-plan, Invariant O): StreamObserver and
+# CompositeObserver's on_compact_notice took the new `trigger: &str` param;
+# report_manual_compact's early-return gate now matches
+# PreCompactOutcome::Blocked only (a fail-open hook failure still lets
+# compaction's own report print); interactive_error_advice gained a match arm
+# for the compaction_blocked_by_hook error kind with non-"/clear" advice. +14,
+# measured before (8711) and after (8725) via loc-gate.sh.
+chela = 8725
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

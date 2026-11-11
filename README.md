@@ -206,3 +206,47 @@ or `scp`; the YAML contains no secrets, but each `key_ref` must exist on that ho
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).
+
+## Hooks
+
+Configure hooks in the `hooks` object of the chela config. `PreToolUse` and
+`PostToolUse` take a `tool` name (or `*`), optional `match` regex, a `command`
+array, optional `timeout_secs` (default 5, bounded to 30) and optional
+`fail_mode` (`closed` or `open`). Tool hooks receive `CHELA_TOOL` and
+`CHELA_EVENT`; `PreToolUse` receives the tool input on stdin and can deny on
+nonzero exit, while `PostToolUse` receives `{input, output, is_error}` and is
+advisory.
+
+`PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;
+omit `matcher` to run for both. The stdin JSON contains exactly
+`hook_event_name: "PreCompact"`, `trigger`, `session_id` (empty without a
+store), `cwd` and `custom_instructions` (empty for auto). The environment sets
+`CHELA_EVENT=PreCompact` and `CHELA_TOOL=compact`. On a nonzero exit, the block
+reason is the hook's first stderr line, or a fixed fallback string
+(`"blocked by PreCompact hook (no reason given)"`) when stderr is empty —
+stdout and the exit code itself are never read. The reason is then stripped of
+control and bidi characters and capped at 512 characters before it reaches
+stderr, the TUI, or any other consumer, the same treatment every other
+off-process string gets before reaching a terminal.
+
+| Trigger | Default on hook failure | Explicit `fail_mode` |
+| --- | --- | --- |
+| Manual | Block compaction | `open` proceeds; `closed` blocks |
+| Auto | Warn and proceed | `closed` blocks; `open` proceeds |
+
+A blocked automatic compaction above 95% occupancy ends the turn rather than
+sending an oversized request. A blocked manual `/compact` prints only the
+hook's own block reason — there is no separate completion line, since the
+hook has already said why it did not run.
+
+Example operator gate:
+
+```json
+{
+  "hooks": {
+    "PreCompact": [
+      {"matcher":"manual", "command":["/usr/local/bin/precompact-gate"], "timeout_secs":5, "fail_mode":"closed"}
+    ]
+  }
+}
+```

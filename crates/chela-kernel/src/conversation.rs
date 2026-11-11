@@ -16,7 +16,7 @@ use chela_context::{
     TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
 
-use chela_hooks::HookEngine;
+use chela_hooks::{CompactHookPayload, HookEngine, PreCompactOutcome};
 use chela_policy::{
     PolicyContext, PolicyDecision, PolicyEngine, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL,
     UPDATE_TASK_AC_TOOL,
@@ -846,6 +846,24 @@ impl RuntimeError {
         }
     }
 
+    /// chela#844 W3-3 re-plan (Invariant O, round-3 Critical): an AUTO
+    /// compaction never ran because a PreCompact hook blocked it — a
+    /// distinct cause from [`Self::context_exhausted_after_compaction`]
+    /// (compaction ran and still wasn't enough). Round 3 found the auto
+    /// path collapsing both into the same `/clear`-advising error; this
+    /// `known_kind` keeps them apart so `interactive_error_advice` can give
+    /// the right fix (satisfy or remove the hook, not destroy the session).
+    #[must_use]
+    pub fn compaction_blocked_by_hook(reason: impl Into<String>) -> Self {
+        Self {
+            message: format!("a PreCompact hook blocked compaction: {}", reason.into()),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: Some("compaction_blocked_by_hook"),
+            transient: false,
+        }
+    }
+
     /// A terminal L1 policy-capability denial (chela#103 M1b), distinct from every other
     /// `RuntimeError`: a caller uses [`Self::policy_id`] to map this specifically onto
     /// `ExitCode::PolicyBlock` rather than the generic failure code every other variant of
@@ -1523,7 +1541,7 @@ pub enum TurnEnd {
 /// chela#844 W3-2: what one manual `/compact` did, for the REPL's stderr
 /// line. A between-turns compaction has no [`TurnSummary`] — there is no turn
 /// to summarise — so this report IS the result surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualCompactReport {
     /// The outcome whose label the REPL prints ([`CompactionOutcome::label`]).
     pub outcome: CompactionOutcome,
@@ -1540,12 +1558,18 @@ pub struct ManualCompactReport {
     /// The REPL's report branches on this, never on the token delta — the
     /// fallback head can leave the estimate unmoved or higher on a real rewrite.
     pub rewrote_session: bool,
+    /// chela#844 W3-3 re-plan (Invariant O): what the PreCompact gate decided
+    /// for this attempt. `Blocked` means the other fields above are inert
+    /// placeholders — the compaction never touched history. Never collapsed
+    /// to a `bool`: that collapse is exactly what lost the auto-trigger block
+    /// signal in round 3 (chela#849).
+    pub pre_compact_outcome: PreCompactOutcome,
 }
 
 /// Everything one compaction pass observed, auto or manual
 /// (chela#844 W3-2). `stop` is the loop's terminal condition; the rest
 /// feeds [`ManualCompactReport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CompactSummary {
     stop: bool,
     outcome: CompactionOutcome,
@@ -1554,6 +1578,10 @@ struct CompactSummary {
     exhausted: bool,
     interrupted: bool,
     rewrote_session: bool,
+    /// chela#844 W3-3 re-plan (Invariant O): see
+    /// [`ManualCompactReport::pre_compact_outcome`] — never collapsed to a
+    /// `bool`.
+    pre_compact_outcome: PreCompactOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1768,12 +1796,27 @@ pub trait TurnObserver {
     ) {
     }
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
-    /// chela#844 W3-2 round 2 (I2): a manual `/compact` outcome that emits no
-    /// [`Self::on_compact`] — the B3 no-op and a STOP that interrupts the
-    /// summariser. `code` is a stable machine string: `"compact_noop"` |
-    /// `"compact_interrupted"`. Fired for the manual trigger only; the auto
-    /// path's observer calls are byte-identical to base.
-    fn on_compact_notice(&mut self, _code: &str) {}
+    /// chela#844 W3-2 round 2 (I2): a compaction outcome that emits no
+    /// [`Self::on_compact`]. `code` is a stable machine string:
+    /// `"compact_noop"` | `"compact_interrupted"` | `"compact_blocked"` |
+    /// `"compact_hook_failed"`.
+    ///
+    /// `"compact_noop"`/`"compact_interrupted"` are summariser-level outcomes
+    /// and stay manual-trigger-only, byte-identical to base.
+    ///
+    /// chela#844 W3-3 re-plan (Invariant O): `"compact_blocked"` (the hook
+    /// vetoed) and `"compact_hook_failed"` (the hook infrastructure itself
+    /// failed open) now fire for BOTH triggers — rounds 1-3 each found a
+    /// different place where one of these was silently manual-only, most
+    /// recently (round 3, Critical) the auto trigger having no signal at all
+    /// for a block. `trigger` disambiguates: `"manual"` | `"auto"`.
+    ///
+    /// chela#844 W3-3 round 3 (review E): `reason` carries the human-readable
+    /// cause for `"compact_blocked"`/`"compact_hook_failed"` — the same
+    /// capped, sanitized string the kernel prints to stderr — so a consumer
+    /// with no stderr (chela-tui, stream-json) sees WHY. `None` for
+    /// `"compact_noop"`/`"compact_interrupted"`.
+    fn on_compact_notice(&mut self, _code: &str, _reason: Option<&str>, _trigger: &str) {}
     fn on_phase_change(
         &mut self,
         _from: Option<&str>,
@@ -3678,8 +3721,42 @@ where
     /// observer callback, so without this line a run whose summariser fails on every
     /// call — losing all summarised context, every time — is indistinguishable from a
     /// healthy one on stdout, on the stream, and in the exit code.
-    fn compact_now(&mut self, trigger: &CompactTrigger) -> bool {
-        self.compact_with(trigger).stop
+    fn compact_now(&mut self, trigger: &CompactTrigger) -> CompactSummary {
+        self.compact_with(trigger)
+    }
+
+    /// chela#844 W3-3 re-plan (Invariant O): the ONE place a
+    /// [`PreCompactOutcome`] reaches stderr, the observer, and (through
+    /// [`TurnObserver::on_compact_notice`]) the wire event — for BOTH
+    /// triggers. `run_pre_compact` itself never prints; this is where the
+    /// kernel decides what the outcome means to every consumer. Returns the
+    /// `(code, reason)` it emitted, or `None` for `Allow`/`NoHook` (nothing
+    /// to signal beyond today's silence) — tests assert on this return value
+    /// as a stand-in for the stderr line, since capturing real process
+    /// stderr from a unit test is not practical.
+    fn emit_pre_compact_outcome(
+        &mut self,
+        trigger: &CompactTrigger,
+        outcome: &PreCompactOutcome,
+    ) -> Option<(&'static str, String)> {
+        match outcome {
+            PreCompactOutcome::Allow | PreCompactOutcome::NoHook => None,
+            PreCompactOutcome::Blocked { reason } => {
+                eprintln!("[chela] PreCompact blocked: {reason}");
+                self.observer
+                    .on_compact_notice("compact_blocked", Some(reason), trigger.label());
+                Some(("compact_blocked", reason.clone()))
+            }
+            PreCompactOutcome::HookFailedOpen { reason } => {
+                eprintln!("[chela] WARNING: PreCompact hook failed (fail-open): {reason}");
+                self.observer.on_compact_notice(
+                    "compact_hook_failed",
+                    Some(reason),
+                    trigger.label(),
+                );
+                Some(("compact_hook_failed", reason.clone()))
+            }
+        }
     }
 
     /// chela#844 W3-2: the single compaction body, shared by the auto triggers
@@ -3689,6 +3766,97 @@ where
     /// from — `trigger.label()` and the instructions are in scope here and
     /// nowhere else.
     fn compact_with(&mut self, trigger: &CompactTrigger) -> CompactSummary {
+        // chela#844 W3-3 round 3 (review, Suggestion): sanitize manual
+        // instructions ONCE per compaction attempt, here, for the PreCompact
+        // hook payload below — the only consumer with no sanitization of its
+        // own. `compact_session` below sanitizes the raw `trigger` itself
+        // (`compact.rs`'s own chokepoint), so it is passed `trigger`, not
+        // `effective_trigger` — round 5 found the earlier version passed
+        // `effective_trigger` there too, sanitizing the same text twice
+        // (harmless only because the sanitizer is idempotent past its cap;
+        // see `sanitize_manual_compact_instructions_is_idempotent_past_the_cap`).
+        // `sanitized_trigger` is `Some` only for a manual trigger carrying the
+        // already-sanitized text; `effective_trigger` exists solely to feed
+        // the hook payload below. `trigger.is_manual()` and `trigger.label()`
+        // are unaffected by instruction content, so they keep reading the
+        // original `trigger`.
+        let sanitized_trigger = match trigger {
+            CompactTrigger::Manual { instructions } => Some(CompactTrigger::Manual {
+                instructions: Some(
+                    instructions
+                        .as_deref()
+                        .map(crate::compact::sanitize_manual_compact_instructions)
+                        .unwrap_or_default(),
+                ),
+            }),
+            CompactTrigger::Auto => None,
+        };
+        let effective_trigger = sanitized_trigger.as_ref().unwrap_or(trigger);
+
+        // chela#844 W3-3 re-plan (Invariant O): no hook engine, or no hooks
+        // configured for this trigger, is `NoHook` — the gate below
+        // overwrites this when a hook actually ran.
+        let mut pre_compact_outcome = PreCompactOutcome::NoHook;
+
+        // chela#844 W3-3: gate compaction on a PreCompact hook before touching
+        // history. Both auto call sites and the manual REPL command reach this
+        // through the one shared body above, so the gate runs exactly once per
+        // compaction attempt regardless of trigger.
+        if let Some(hooks) = self.hook_engine.as_ref().filter(|h| h.has_compact_hooks()) {
+            let cwd = std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            // chela#844 W3-3 round 2 (security review): the hook payload must
+            // go through the same chokepoint as the summarisation request —
+            // a pasted blob with terminal-unsafe characters or past
+            // `MANUAL_COMPACT_INSTRUCTION_MAX_CHARS` must not reach a
+            // PreCompact hook unsanitised, any more than it reaches the
+            // provider unsanitised.
+            let sanitized_instructions = match effective_trigger {
+                CompactTrigger::Manual { instructions } => instructions.as_deref().unwrap_or(""),
+                CompactTrigger::Auto => "",
+            };
+            let payload = CompactHookPayload {
+                trigger: trigger.label(),
+                session_id: self.session_store_id().unwrap_or(""),
+                cwd: &cwd,
+                custom_instructions: sanitized_instructions,
+            };
+            let outcome = hooks.run_pre_compact(&payload);
+            self.emit_pre_compact_outcome(trigger, &outcome);
+            if let PreCompactOutcome::Blocked { .. } = &outcome {
+                // Manual has no turn to end (between turns); auto mirrors the
+                // existing "freed nothing" critical-occupancy rule below.
+                let stop = !trigger.is_manual()
+                    && self.usage_tracker.context_usage_pct() > CRITICAL_OCCUPANCY_PCT;
+                if stop {
+                    eprintln!(
+                        "[compact] occupancy is past {CRITICAL_OCCUPANCY_PCT:.0}% and compaction freed \
+                         nothing — ending the turn rather than sending a request that cannot fit"
+                    );
+                }
+                let tokens = crate::compact::estimate_session_tokens(&self.session);
+                return CompactSummary {
+                    stop,
+                    // Never read when `pre_compact_outcome` is `Blocked` (see
+                    // its doc) — Declined is the nearest existing meaning
+                    // (nothing ran).
+                    outcome: CompactionOutcome::Declined,
+                    tokens_before: tokens,
+                    tokens_after: tokens,
+                    exhausted: is_context_exhausted(&self.session, self.compaction_target_tokens()),
+                    interrupted: false,
+                    rewrote_session: false,
+                    pre_compact_outcome: outcome,
+                };
+            }
+            // `HookFailedOpen` (already emitted above) and `Allow`/`NoHook`
+            // all fall through: compaction proceeds normally. The final
+            // `CompactSummary` built at the end of this function carries
+            // `outcome` forward as its `pre_compact_outcome`.
+            pre_compact_outcome = outcome;
+        }
         let target = self.compaction_target_tokens();
         let result = compact_session(
             &self.session,
@@ -3722,7 +3890,8 @@ where
             // on exit). Auto keeps its base behaviour: the turn then ends
             // `interrupted` and the existing `turn_end` event carries it.
             if trigger.is_manual() {
-                self.observer.on_compact_notice("compact_interrupted");
+                self.observer
+                    .on_compact_notice("compact_interrupted", None, trigger.label());
             }
             return CompactSummary {
                 stop: false,
@@ -3732,6 +3901,7 @@ where
                 exhausted: false,
                 interrupted: true,
                 rewrote_session: false,
+                pre_compact_outcome,
             };
         }
         // Reports the OUTCOME, not a guess derived from an empty summary string. The
@@ -3813,7 +3983,8 @@ where
             self.observer
                 .on_compact(result.tokens_before, result.tokens_after);
         } else {
-            self.observer.on_compact_notice("compact_noop");
+            self.observer
+                .on_compact_notice("compact_noop", None, trigger.label());
         }
         self.tool_executor.invalidate_tool_cache();
         CompactSummary {
@@ -3824,6 +3995,7 @@ where
             exhausted: result.context_exhausted,
             interrupted: false,
             rewrote_session: result.rewrote_session,
+            pre_compact_outcome,
         }
     }
 
@@ -3843,6 +4015,7 @@ where
             exhausted: summary.exhausted,
             interrupted: summary.interrupted,
             rewrote_session: summary.rewrote_session,
+            pre_compact_outcome: summary.pre_compact_outcome,
         }
     }
 
@@ -4053,8 +4226,20 @@ where
                             max_retries,
                             compact_decline_streak,
                         );
-                        let exhausted = self.compact_now(&CompactTrigger::Auto);
-                        if exhausted {
+                        let summary = self.compact_now(&CompactTrigger::Auto);
+                        // chela#844 W3-3 re-plan (Invariant O, round-3 Critical):
+                        // a hook block is a DISTINCT cause from genuine context
+                        // exhaustion — compaction never ran at all, so the
+                        // "run /clear" advice below would be the wrong fix.
+                        // Checked before `summary.stop`, which a block can also
+                        // happen to set (auto's critical-occupancy mirror).
+                        if let PreCompactOutcome::Blocked { reason } = &summary.pre_compact_outcome
+                        {
+                            self.keep_plan_notes();
+                            cleanup_prompts(self, turn_base_len);
+                            return Err(RuntimeError::compaction_blocked_by_hook(reason.clone()));
+                        }
+                        if summary.stop {
                             self.keep_plan_notes();
                             cleanup_prompts(self, turn_base_len);
                             return Err(RuntimeError::context_exhausted_after_compaction(error));
@@ -5256,9 +5441,21 @@ where
             // this session, and the trigger reads the usage the call above just
             // reported. Before the first provider call nothing has been measured, so
             // the trigger would be answering from a zeroed tracker.
-            if self.should_compact_by_budget() && self.compact_now(&CompactTrigger::Auto) {
-                exhausted_ending = true;
-                break;
+            if self.should_compact_by_budget() {
+                // chela#844 W3-3 re-plan: `compact_now` now returns the full
+                // `CompactSummary` (Invariant O — no bool collapse), so the
+                // `&&` short-circuit that kept `compact_now`'s side effects
+                // gated on `should_compact_by_budget()` is restructured as a
+                // nested `if` instead. No RuntimeError is constructed on this
+                // path either way (it is an `Ok`-ending budget check, not the
+                // overflow retry), so a hook block needs no distinct branch
+                // here — the emission inside `compact_with` already signalled
+                // it to stderr/observer/wire for both outcomes.
+                let summary = self.compact_now(&CompactTrigger::Auto);
+                if summary.stop {
+                    exhausted_ending = true;
+                    break;
+                }
             }
         }
 
@@ -6040,11 +6237,11 @@ impl SkillPreparer for StaticToolExecutor {
 mod tests {
     use super::{
         apply_task_tool_call, done_reported_success, phase_recall_query, reported_success_field,
-        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, SkillExecution,
-        SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd,
-        TurnObserver, TurnSummary, DONE_TOOL, INTERRUPT_NOT_STARTED,
+        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, PreCompactOutcome,
+        RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError,
+        ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL, INTERRUPT_NOT_STARTED,
     };
-    use crate::compact::{CompactionConfig, CompactionOutcome};
+    use crate::compact::{CompactTrigger, CompactionConfig, CompactionOutcome};
     use crate::permissions::PermissionPolicy;
     use crate::prompt::{ProjectContext, SystemPromptBuilder};
     use chela_context::{
@@ -9193,7 +9390,7 @@ mod tests {
                     .compacts
                     .push((before_tokens, after_tokens));
             }
-            fn on_compact_notice(&mut self, code: &str) {
+            fn on_compact_notice(&mut self, code: &str, _reason: Option<&str>, _trigger: &str) {
                 self.0.borrow_mut().notices.push(code.to_string());
             }
         }
@@ -9405,6 +9602,528 @@ mod tests {
         // provider-side retry classification keeps seeing an overflow.
         assert!(wrapped.is_context_overflow());
         assert!(wrapped.to_string().contains("context_length_exceeded"));
+    }
+
+    #[test]
+    fn manual_compact_blocked_by_hook_leaves_session() {
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let before = runtime.session().messages.clone();
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command":["sh","-c","echo 'not ready: handoff stale' >&2; exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let report = runtime.compact_manual(None);
+        assert!(matches!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::Blocked { .. }
+        ));
+        assert_eq!(runtime.session().messages, before);
+    }
+
+    /// chela#844 W3-3 round 2 (code review): the `interrupted` branch notifies
+    /// the observer so chela-tui's stderr-less wire stream sees the outcome —
+    /// the blocked branch must too, or a JSON-mode/chela-tui consumer sees
+    /// nothing at all when a hook blocks a manual `/compact`.
+    #[test]
+    fn manual_compact_blocked_by_hook_emits_compact_blocked_notice() {
+        type Notices = std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>, String)>>>;
+        struct Recorder(Notices);
+        impl super::TurnObserver for Recorder {
+            fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
+                self.0.borrow_mut().push((
+                    code.to_string(),
+                    reason.map(str::to_string),
+                    trigger.to_string(),
+                ));
+            }
+        }
+
+        let notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(Recorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command":["sh","-c","echo 'not ready: handoff stale' >&2; exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let report = runtime.compact_manual(None);
+        assert!(matches!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::Blocked { .. }
+        ));
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_blocked".to_string(),
+                Some("not ready: handoff stale".to_string()),
+                "manual".to_string(),
+            )],
+            "a blocked manual compaction must emit exactly one compact_blocked notice, \
+             carrying the hook's own stderr reason and the manual trigger label"
+        );
+    }
+
+    /// chela#844 W3-3 round 3 (review E, boundary case); updated by the W3-3
+    /// re-plan (Invariant O): a blocking hook that writes NOTHING to stderr
+    /// must still produce a defined, non-empty reason on the observer notice
+    /// — never a silent `None`. This is the plan's fixed fallback text
+    /// (`"blocked by PreCompact hook (no reason given)"`), not a
+    /// command-name-derived one — the notice must carry it, not drop it.
+    #[test]
+    fn manual_compact_blocked_with_empty_stderr_still_carries_a_defined_reason() {
+        struct Recorder(std::rc::Rc<std::cell::RefCell<Option<String>>>);
+        impl super::TurnObserver for Recorder {
+            fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, _trigger: &str) {
+                assert_eq!(code, "compact_blocked");
+                *self.0.borrow_mut() = reason.map(str::to_string);
+            }
+        }
+
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(Recorder(seen.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command":["sh","-c","exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let report = runtime.compact_manual(None);
+        assert!(matches!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::Blocked { .. }
+        ));
+        let reason = seen.borrow().clone();
+        assert_eq!(
+            reason.as_deref(),
+            Some("blocked by PreCompact hook (no reason given)"),
+            "an empty-stderr block must carry the plan's fixed fallback reason, got {reason:?}"
+        );
+    }
+
+    /// chela#844 W3-3 round 2 (security review): `custom_instructions` must
+    /// reach the PreCompact hook payload through the SAME chokepoint as the
+    /// summarisation request — `sanitize_manual_compact_instructions` — not a
+    /// raw copy of the user's `/compact <text>` argument. Round 1 built the
+    /// payload straight from `trigger`'s raw instructions, so an OSC 52
+    /// clipboard-write sequence or an oversized paste reached every
+    /// configured hook's stdin unsanitised and uncapped.
+    #[test]
+    fn manual_compact_sanitizes_and_caps_hook_payload_instructions() {
+        let dir =
+            std::env::temp_dir().join(format!("chela-844-w33-hookpayload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let capture = dir.join("payload.json");
+
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", format!("cat > {}; exit 2", capture.display())]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let osc52 = "\u{1b}]52;c;aGVsbG8=\u{07}";
+        let oversized = format!(
+            "{osc52}{}",
+            "x".repeat(crate::compact::MANUAL_COMPACT_INSTRUCTION_MAX_CHARS + 500)
+        );
+        let report = runtime.compact_manual(Some(oversized));
+        assert!(
+            matches!(
+                report.pre_compact_outcome,
+                PreCompactOutcome::Blocked { .. }
+            ),
+            "the hook must still see the payload before blocking"
+        );
+
+        let received =
+            std::fs::read_to_string(&capture).expect("hook did not receive a payload on stdin");
+        let json: serde_json::Value =
+            serde_json::from_str(&received).expect("hook payload was not valid JSON");
+        let instructions = json["custom_instructions"]
+            .as_str()
+            .expect("custom_instructions was not a string");
+        assert!(
+            !instructions.contains('\u{1b}'),
+            "ESC byte reached the hook payload: terminal-unsafe characters were not stripped: {instructions:?}"
+        );
+        assert_eq!(
+            instructions.chars().count(),
+            crate::compact::MANUAL_COMPACT_INSTRUCTION_MAX_CHARS,
+            "the hook payload was not capped at MANUAL_COMPACT_INSTRUCTION_MAX_CHARS"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // chela#844 W3-3 re-plan (Invariant O): the plan's 12-cell boundary
+    // matrix — trigger x {allow, block, block/empty-stderr, spawn-error,
+    // timeout, no-hook} — one test per cell, named `test_outcome_<trigger>_
+    // <case>`. Each cell asserts the `PreCompactOutcome` AND the single
+    // notice `emit_pre_compact_outcome` produced for it. The notice is the
+    // stand-in for stderr (see that function's doc: capturing real process
+    // stderr in a unit test is not practical) and is structurally identical
+    // to the wire event — chela-transport's `compact_notice_serialises_*`
+    // tests and main.rs's `StreamObserver`/`CompositeObserver` forward these
+    // same three fields verbatim, with no branching in between. A lossy hop
+    // between stderr/observer/wire would show up here as a mismatch between
+    // the outcome and the recorded notice, which is exactly the family
+    // rounds 1-3 each found a new instance of.
+    type Notices = std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>, String)>>>;
+    struct NoticeRecorder(Notices);
+    impl super::TurnObserver for NoticeRecorder {
+        fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
+            self.0.borrow_mut().push((
+                code.to_string(),
+                reason.map(str::to_string),
+                trigger.to_string(),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_outcome_manual_allow() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "exit 0"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let report = runtime.compact_manual(None);
+
+        assert_eq!(report.pre_compact_outcome, PreCompactOutcome::Allow);
+        assert!(
+            notices.borrow().is_empty(),
+            "an allowed compaction must emit no compact_blocked/compact_hook_failed notice"
+        );
+    }
+
+    #[test]
+    fn test_outcome_manual_block() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let before = runtime.session().messages.clone();
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "echo 'not ready' >&2; exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let report = runtime.compact_manual(None);
+
+        assert_eq!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::Blocked {
+                reason: "not ready".to_string()
+            }
+        );
+        assert_eq!(
+            runtime.session().messages,
+            before,
+            "a blocked manual compaction must leave history untouched"
+        );
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_blocked".to_string(),
+                Some("not ready".to_string()),
+                "manual".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn test_outcome_manual_block_empty_stderr() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "exit 2"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let report = runtime.compact_manual(None);
+
+        let fallback = "blocked by PreCompact hook (no reason given)".to_string();
+        assert_eq!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::Blocked {
+                reason: fallback.clone()
+            }
+        );
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_blocked".to_string(),
+                Some(fallback),
+                "manual".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn test_outcome_manual_spawn_error() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["/definitely/missing/chela-hook"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let report = runtime.compact_manual(None);
+
+        match &report.pre_compact_outcome {
+            PreCompactOutcome::HookFailedOpen { reason } => {
+                assert!(
+                    reason.contains("spawn failed"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected HookFailedOpen, got {other:?}"),
+        }
+        let recorded = notices.borrow();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected exactly one notice, got {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "compact_hook_failed");
+        assert_eq!(recorded[0].2, "manual");
+    }
+
+    #[test]
+    fn test_outcome_manual_timeout() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "exec sleep 2"], "timeout_secs": 1}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let report = runtime.compact_manual(None);
+
+        match &report.pre_compact_outcome {
+            PreCompactOutcome::HookFailedOpen { reason } => assert_eq!(reason, "hook timed out"),
+            other => panic!("expected HookFailedOpen, got {other:?}"),
+        }
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_hook_failed".to_string(),
+                Some("hook timed out".to_string()),
+                "manual".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn test_outcome_manual_no_hook() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        // No hook engine configured at all — `self.hook_engine` stays `None`.
+
+        let report = runtime.compact_manual(None);
+
+        assert_eq!(report.pre_compact_outcome, PreCompactOutcome::NoHook);
+        assert!(notices.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_outcome_auto_allow() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "exit 0"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let summary = runtime.compact_now(&CompactTrigger::Auto);
+
+        assert_eq!(summary.pre_compact_outcome, PreCompactOutcome::Allow);
+        assert!(notices.borrow().is_empty());
+    }
+
+    /// Boundary-matrix cell auto x block: design point 4 — a hook-blocked
+    /// auto compaction (the context-overflow retry's call site) must raise
+    /// the distinct `compaction_blocked_by_hook` error, never the
+    /// `context_exhausted_after_compaction`/"run /clear" error this same
+    /// retry loop raises when compaction genuinely ran and still could not
+    /// fit (round-3 Critical finding on PR #849).
+    #[test]
+    fn test_outcome_auto_block() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = runtime_overflowing_after_compaction()
+            .with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{
+                "command": ["sh", "-c", "echo 'handoff stale' >&2; exit 2"],
+                "fail_mode": "closed"
+            }]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("a hook-blocked auto compaction must fail the turn");
+
+        assert_eq!(error.kind(), "compaction_blocked_by_hook");
+        assert!(error.to_string().contains("handoff stale"));
+        assert!(
+            !error.to_string().to_lowercase().contains("clear"),
+            "a hook block must never carry the context-exhausted '/clear' phrasing: {error}"
+        );
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_blocked".to_string(),
+                Some("handoff stale".to_string()),
+                "auto".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn test_outcome_auto_block_empty_stderr() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = runtime_overflowing_after_compaction()
+            .with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "exit 2"], "fail_mode": "closed"}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let error = runtime
+            .run_turn("go")
+            .expect_err("a hook-blocked auto compaction must fail the turn");
+
+        let fallback = "blocked by PreCompact hook (no reason given)";
+        assert_eq!(error.kind(), "compaction_blocked_by_hook");
+        assert!(error.to_string().contains(fallback));
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_blocked".to_string(),
+                Some(fallback.to_string()),
+                "auto".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn test_outcome_auto_spawn_error() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["/definitely/missing/chela-hook"]}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let summary = runtime.compact_now(&CompactTrigger::Auto);
+
+        match &summary.pre_compact_outcome {
+            PreCompactOutcome::HookFailedOpen { reason } => {
+                assert!(
+                    reason.contains("spawn failed"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected HookFailedOpen, got {other:?}"),
+        }
+        let recorded = notices.borrow();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected exactly one notice, got {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "compact_hook_failed");
+        assert_eq!(recorded[0].2, "auto");
+    }
+
+    #[test]
+    fn test_outcome_auto_timeout() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "exec sleep 2"], "timeout_secs": 1}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+
+        let summary = runtime.compact_now(&CompactTrigger::Auto);
+
+        match &summary.pre_compact_outcome {
+            PreCompactOutcome::HookFailedOpen { reason } => assert_eq!(reason, "hook timed out"),
+            other => panic!("expected HookFailedOpen, got {other:?}"),
+        }
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_hook_failed".to_string(),
+                Some("hook timed out".to_string()),
+                "auto".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn test_outcome_auto_no_hook() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+
+        let summary = runtime.compact_now(&CompactTrigger::Auto);
+
+        assert_eq!(summary.pre_compact_outcome, PreCompactOutcome::NoHook);
+        assert!(notices.borrow().is_empty());
+    }
+
+    #[test]
+    fn blocked_auto_compact_past_critical_ends_turn() {
+        let mut runtime = runtime_at_occupancy(20, 4_000, 970);
+        let before = runtime.session().messages.clone();
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command":["sh","-c","exit 2"],"fail_mode":"closed"}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let summary = runtime.run_turn("go").unwrap();
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert_eq!(runtime.session().messages[0..before.len()], before);
+    }
+
+    #[test]
+    fn no_compact_hooks_is_unchanged() {
+        let mut baseline = runtime_over_budget(20, 4_000);
+        let mut with_tool_hooks = runtime_over_budget(20, 4_000);
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreToolUse": [{"tool":"bash", "command":["sh","-c","exit 2"]}]
+        }))
+        .unwrap();
+        with_tool_hooks = with_tool_hooks.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let first = baseline.run_turn("go").unwrap();
+        let second = with_tool_hooks.run_turn("go").unwrap();
+        assert_eq!(first.ended, second.ended);
+        assert_eq!(
+            baseline.session().messages,
+            with_tool_hooks.session().messages
+        );
     }
 
     #[test]

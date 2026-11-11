@@ -58,9 +58,12 @@ pub enum CompactTrigger {
     /// The kernel's own triggers: the context-overflow retry and the budget
     /// check at the loop end. Unchanged behaviour is the invariant.
     Auto,
-    /// The REPL's `/compact [instructions]`. `instructions` is the raw text
-    /// after the command word; sanitising and capping it happens once, here in
-    /// `compact_session`, so every caller shares one rule.
+    /// The REPL's `/compact [instructions]`. `instructions` is the RAW text
+    /// after the command word, unsanitised and uncapped — every consumer
+    /// (the summarisation request below, and the PreCompact hook payload in
+    /// `conversation::compact_with`) must call
+    /// [`sanitize_manual_compact_instructions`] on it before use; that is the
+    /// one chokepoint, not this field.
     Manual { instructions: Option<String> },
 }
 
@@ -86,7 +89,31 @@ impl CompactTrigger {
 /// Cap on `/compact <instructions>` text appended to the summarisation
 /// request (chela#844 W3-2 threat model: a pasted blob must not bloat the
 /// request or the terminal).
-const MANUAL_COMPACT_INSTRUCTION_MAX_CHARS: usize = 2_000;
+pub(crate) const MANUAL_COMPACT_INSTRUCTION_MAX_CHARS: usize = 2_000;
+
+/// Strip terminal-unsafe characters from manual `/compact <instructions>` text
+/// and cap it at [`MANUAL_COMPACT_INSTRUCTION_MAX_CHARS`]. The one chokepoint
+/// raw instruction text passes through before reaching either consumer: the
+/// summarisation request built below, and the PreCompact hook payload
+/// (chela#844 W3-3, `conversation::compact_with`) — round-2 review found the
+/// hook payload built straight from the unsanitised, uncapped text, bypassing
+/// this cap entirely.
+pub(crate) fn sanitize_manual_compact_instructions(raw: &str) -> String {
+    let stripped: String = strip_terminal_unsafe(raw).collect();
+    let char_count = stripped.chars().count();
+    if char_count > MANUAL_COMPACT_INSTRUCTION_MAX_CHARS {
+        eprintln!(
+            "[compact] manual instructions capped at \
+             {MANUAL_COMPACT_INSTRUCTION_MAX_CHARS} characters ({char_count} given)"
+        );
+        stripped
+            .chars()
+            .take(MANUAL_COMPACT_INSTRUCTION_MAX_CHARS)
+            .collect()
+    } else {
+        stripped
+    }
+}
 
 /// What a compaction actually did.
 ///
@@ -384,24 +411,9 @@ pub fn compact_session<C: ApiClient>(
     let instructions: Option<String> = match trigger {
         CompactTrigger::Manual { instructions } => instructions
             .as_deref()
-            .map(|raw| strip_terminal_unsafe(raw).collect::<String>()),
+            .map(sanitize_manual_compact_instructions),
         CompactTrigger::Auto => None,
     };
-    let instructions = instructions.map(|stripped| {
-        let char_count = stripped.chars().count();
-        if char_count > MANUAL_COMPACT_INSTRUCTION_MAX_CHARS {
-            eprintln!(
-                "[compact] manual instructions capped at \
-                 {MANUAL_COMPACT_INSTRUCTION_MAX_CHARS} characters ({char_count} given)"
-            );
-            stripped
-                .chars()
-                .take(MANUAL_COMPACT_INSTRUCTION_MAX_CHARS)
-                .collect::<String>()
-        } else {
-            stripped
-        }
-    });
 
     // Nothing older than the preserved window means there is nothing to summarise;
     // going to the provider would spend a round-trip to be told the same.
@@ -1724,6 +1736,31 @@ mod tests {
             block.chars().count(),
             super::MANUAL_COMPACT_INSTRUCTION_MAX_CHARS,
             "the operative cap is not the documented one"
+        );
+    }
+
+    /// Round 2 review (Suggestion): `compact_with` now sanitizes manual
+    /// instructions once and threads the sanitized result to both consumers
+    /// (the PreCompact hook payload, and this module's summarisation
+    /// request) instead of each re-deriving its own copy from the raw
+    /// trigger. That only stops the oversize-cap warning from printing
+    /// twice if re-applying the sanitizer to its own already-capped output
+    /// is a no-op — this proves it is.
+    #[test]
+    fn sanitize_manual_compact_instructions_is_idempotent_past_the_cap() {
+        let oversized = "x".repeat(super::MANUAL_COMPACT_INSTRUCTION_MAX_CHARS + 500);
+        let once = super::sanitize_manual_compact_instructions(&oversized);
+        assert_eq!(
+            once.chars().count(),
+            super::MANUAL_COMPACT_INSTRUCTION_MAX_CHARS,
+            "first application must cap to the documented length"
+        );
+        let twice = super::sanitize_manual_compact_instructions(&once);
+        assert_eq!(
+            twice, once,
+            "re-sanitizing already-capped text must be a no-op -- this is what \
+             stops a second oversize-cap warning from printing when the same \
+             sanitized text reaches a second consumer"
         );
     }
 

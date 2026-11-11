@@ -28,20 +28,103 @@ pub struct HookConfig {
     pub fail_mode: Option<FailMode>,
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CompactHookConfig {
+    #[serde(default)]
+    pub matcher: Option<String>,
+    pub command: Vec<String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub fail_mode: Option<FailMode>,
+}
+
+pub struct CompactHookPayload<'a> {
+    pub trigger: &'a str,
+    pub session_id: &'a str,
+    pub cwd: &'a str,
+    pub custom_instructions: &'a str,
+}
+
+/// chela#844 W3-3 re-plan (Invariant O): what a PreCompact gate decided, as a
+/// value `run_pre_compact` RETURNS rather than a `Result` it also prints
+/// through — the kernel owns every consumer (stderr, observer, wire event);
+/// this function owns none of them. Rounds 1-3 each found a different place
+/// where a block or a fail-open failure was lost between here and a
+/// consumer; a typed, never-collapsed return is the fix for the family, not
+/// another site patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreCompactOutcome {
+    /// Every matched hook exited 0 (or no hook matched and ran at all —
+    /// distinguished from [`Self::NoHook`] only by `matched_any`, which
+    /// callers don't need: both mean "compaction proceeds, nothing to say").
+    Allow,
+    /// A hook exited nonzero under fail-closed: a deliberate veto.
+    /// `reason` is the sanitized, capped first stderr line, or the fixed
+    /// fallback when stderr was empty.
+    Blocked { reason: String },
+    /// The hook infrastructure itself failed — spawn error or timeout — or a
+    /// nonzero exit under fail-open: compaction proceeds, but the failure is
+    /// still worth signalling (it is not the same as a clean pass). Spawn
+    /// error and timeout take this path UNCONDITIONALLY, regardless of the
+    /// configured `fail_mode`: `fail_mode` expresses how to treat the HOOK's
+    /// OWN verdict (its exit code), not whether the harness trusts its own
+    /// ability to run the hook at all.
+    HookFailedOpen { reason: String },
+    /// No PreCompact hook matched this trigger (none configured, or all
+    /// filtered out by `matcher`). No signal beyond today's.
+    NoHook,
+}
+
 fn default_timeout() -> u64 {
     5
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct HooksSection {
+    #[serde(default, rename = "PreCompact")]
+    pub pre_compact: Vec<CompactHookConfig>,
     #[serde(default, rename = "PreToolUse")]
     pub pre_tool_use: Vec<HookConfig>,
     #[serde(default, rename = "PostToolUse")]
     pub post_tool_use: Vec<HookConfig>,
 }
 
+/// Strip control and bidi characters, and cap the length at 512, before a
+/// PreCompact hook's `reason` (the hook's own first stderr line, entirely
+/// off-process content) reaches stderr, the observer, the wire event, or
+/// chela-tui.
+///
+/// Duplicated from `chela_kernel::compact::sanitise_for_terminal` rather than
+/// imported: `chela-kernel` depends on `chela-hooks`, not the other way
+/// around, so importing it here would be a dependency cycle. `chela-kernel`'s
+/// own copy carries the identical doc note about duplicating
+/// `chela-providers`' `sanitize_diag` for the same layering reason — this is
+/// that precedent applied one layer further down. (chela#849 round 5, security
+/// review Important #1: the hook `reason` was length-capped but never
+/// control/bidi-filtered before reaching the terminal.)
+fn sanitise_for_terminal(text: &str) -> String {
+    text.chars()
+        .filter(|character| {
+            (*character == '\t' || !character.is_control())
+                && !matches!(character,
+                    '\u{061C}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}')
+        })
+        .take(512)
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct HookEngine {
+    pre_compact: Vec<CompactHookConfig>,
     pre_hooks: Vec<HookConfig>,
     post_hooks: Vec<HookConfig>,
     max_output: usize,
@@ -51,6 +134,7 @@ impl HookEngine {
     #[must_use]
     pub fn new(user: HooksSection) -> Self {
         Self {
+            pre_compact: user.pre_compact,
             pre_hooks: user.pre_tool_use,
             post_hooks: user.post_tool_use,
             max_output: 4096,
@@ -58,8 +142,86 @@ impl HookEngine {
     }
 
     #[must_use]
+    pub fn has_compact_hooks(&self) -> bool {
+        !self.pre_compact.is_empty()
+    }
+
+    #[must_use]
     pub fn has_hooks(&self) -> bool {
         !self.pre_hooks.is_empty() || !self.post_hooks.is_empty()
+    }
+
+    /// Gate compaction before it rewrites history. Manual defaults closed; auto defaults open.
+    ///
+    /// chela#844 W3-3 re-plan (Invariant O): returns the decision as a value —
+    /// never prints, never collapses it to `Result<(), String>`. The caller
+    /// (the kernel's one emit function) owns stderr, the observer, and the
+    /// wire event; this function owns only the decision itself.
+    #[must_use]
+    pub fn run_pre_compact(&self, p: &CompactHookPayload<'_>) -> PreCompactOutcome {
+        let input = serde_json::json!({
+            "hook_event_name": "PreCompact",
+            "trigger": p.trigger,
+            "session_id": p.session_id,
+            "cwd": p.cwd,
+            "custom_instructions": p.custom_instructions,
+        })
+        .to_string();
+        let mut matched_any = false;
+        let mut fail_open_reason: Option<String> = None;
+        for hook in &self.pre_compact {
+            if hook.matcher.as_deref().is_some_and(|m| m != p.trigger) {
+                continue;
+            }
+            matched_any = true;
+            let mode = hook.fail_mode.unwrap_or(if p.trigger == "auto" {
+                FailMode::Open
+            } else {
+                FailMode::Closed
+            });
+            match run_hook_command(
+                &hook.command,
+                hook.timeout_secs,
+                "compact",
+                "PreCompact",
+                &input,
+                self.max_output,
+            ) {
+                Ok(run) if run.code == 0 => continue,
+                Ok(run) => {
+                    // A deliberate veto (the hook ran and said no) — `fail_mode`
+                    // decides whether that veto is honored.
+                    let stderr = run.stderr.lines().next().unwrap_or("");
+                    let reason = if stderr.is_empty() {
+                        "blocked by PreCompact hook (no reason given)".to_string()
+                    } else {
+                        stderr.to_string()
+                    };
+                    if mode == FailMode::Closed {
+                        return PreCompactOutcome::Blocked {
+                            reason: sanitise_for_terminal(&reason),
+                        };
+                    }
+                    fail_open_reason.get_or_insert(reason);
+                }
+                // The hook infrastructure itself failed (couldn't spawn, ran
+                // too long) — not a verdict from the hook, so `fail_mode`
+                // does not apply: this always proceeds, signalled.
+                Err(err) => {
+                    fail_open_reason.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(reason) = fail_open_reason {
+            return PreCompactOutcome::HookFailedOpen {
+                reason: sanitise_for_terminal(&reason),
+            };
+        }
+        if matched_any {
+            PreCompactOutcome::Allow
+        } else {
+            PreCompactOutcome::NoHook
+        }
     }
 
     /// Run PreToolUse hooks. Returns Ok(()) if all pass, Err(reason) if any deny.
@@ -124,6 +286,26 @@ impl HookEngine {
     }
 }
 
+/// Validate trigger-specific hooks before starting the runtime.
+pub fn validate_compact_hooks(hooks: &[CompactHookConfig]) -> Result<(), String> {
+    for (i, hook) in hooks.iter().enumerate() {
+        if hook.command.is_empty() {
+            return Err(format!("hook[{i}]: command is empty"));
+        }
+        if hook.timeout_secs == 0 {
+            return Err(format!("hook[{i}]: timeout_secs must be > 0"));
+        }
+        if hook
+            .matcher
+            .as_deref()
+            .is_some_and(|m| m != "auto" && m != "manual")
+        {
+            return Err(format!("hook[{i}]: matcher must be manual or auto"));
+        }
+    }
+    Ok(())
+}
+
 /// Validate hooks at load time — reject invalid configs early, not at runtime.
 pub fn validate_hooks(hooks: &[HookConfig]) -> Result<(), String> {
     for (i, hook) in hooks.iter().enumerate() {
@@ -166,6 +348,13 @@ fn run_hook_process(
     max_output: usize,
 ) -> Result<(i32, String), String> {
     run_hook_process_for_event(hook, tool_name, "PreToolUse", input, max_output)
+        .map(|run| (run.code, run.stdout))
+}
+
+struct HookRun {
+    code: i32,
+    stdout: String,
+    stderr: String,
 }
 
 fn run_hook_process_for_event(
@@ -174,12 +363,30 @@ fn run_hook_process_for_event(
     event: &str,
     input: &str,
     max_output: usize,
-) -> Result<(i32, String), String> {
-    if hook.command.is_empty() {
+) -> Result<HookRun, String> {
+    run_hook_command(
+        &hook.command,
+        hook.timeout_secs,
+        tool_name,
+        event,
+        input,
+        max_output,
+    )
+}
+
+fn run_hook_command(
+    command: &[String],
+    timeout_secs: u64,
+    tool_name: &str,
+    event: &str,
+    input: &str,
+    max_output: usize,
+) -> Result<HookRun, String> {
+    if command.is_empty() {
         return Err("hook command is empty".into());
     }
-    let mut cmd = Command::new(&hook.command[0]);
-    cmd.args(&hook.command[1..]);
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
     cmd.env("CHELA_TOOL", tool_name);
     cmd.env("CHELA_EVENT", event);
     cmd.stdin(Stdio::piped());
@@ -222,20 +429,24 @@ fn run_hook_process_for_event(
 
     let stdout_handle = drain_capped(child.stdout.take(), max_output);
     let stderr_handle = drain_capped(child.stderr.take(), max_output);
-    let timeout_secs = hook.timeout_secs.clamp(1, 30);
+    let timeout_secs = timeout_secs.clamp(1, 30);
     let timeout = Duration::from_secs(timeout_secs);
     match child.wait_timeout(timeout) {
         Ok(Some(status)) => {
             let _ = stdin_handle.join();
             let output = stdout_handle.join().unwrap_or_default();
-            let _ = stderr_handle.join();
-            Ok((status.code().unwrap_or(1), output))
+            let stderr = stderr_handle.join().unwrap_or_default();
+            Ok(HookRun {
+                code: status.code().unwrap_or(1),
+                stdout: output,
+                stderr,
+            })
         }
         Ok(None) => {
             eprintln!(
                 "[chela] HOOK-TIMEOUT: tool={} hook={} timeout={}s",
                 tool_name,
-                hook.command.first().map_or("?", String::as_str),
+                command.first().map_or("?", String::as_str),
                 timeout_secs
             );
             let _ = child.kill();
@@ -390,6 +601,7 @@ mod tests {
                 vec!["sh".into(), "-c".into(), "echo nope; exit 1".into()],
             )],
             post_tool_use: vec![],
+            ..Default::default()
         });
         assert_eq!(engine.run_pre_tool_use("bash", "{}").unwrap_err(), "nope");
     }
@@ -402,6 +614,7 @@ mod tests {
                 vec!["sh".into(), "-c".into(), "exit 0".into()],
             )],
             post_tool_use: vec![],
+            ..Default::default()
         });
         assert!(engine.run_pre_tool_use("bash", "{}").is_ok());
     }
@@ -411,6 +624,7 @@ mod tests {
         let engine = HookEngine::new(HooksSection {
             pre_tool_use: vec![hook("bash", vec!["/definitely/missing/chela-hook".into()])],
             post_tool_use: vec![],
+            ..Default::default()
         });
         assert!(engine
             .run_pre_tool_use("bash", "{}")
@@ -425,6 +639,7 @@ mod tests {
         let engine = HookEngine::new(HooksSection {
             pre_tool_use: vec![h],
             post_tool_use: vec![],
+            ..Default::default()
         });
         assert!(engine.run_pre_tool_use("bash", "{}").is_ok());
     }
@@ -457,6 +672,7 @@ mod tests {
                 vec!["sh".into(), "-c".into(), "echo hook; exit 1".into()],
             )],
             post_tool_use: vec![],
+            ..Default::default()
         });
         let engine = HookPolicyEngine::new(Box::new(CountingDenyPolicy(count.clone())), hooks);
         assert!(matches!(
@@ -484,6 +700,7 @@ mod tests {
                 vec!["sh".into(), "-c".into(), "exit 0".into()],
             )],
             post_tool_use: vec![],
+            ..Default::default()
         });
         let engine = HookPolicyEngine::new(require_approval_for_bash(), passing);
         assert!(matches!(
@@ -496,6 +713,7 @@ mod tests {
                 vec!["sh".into(), "-c".into(), "exit 1".into()],
             )],
             post_tool_use: vec![],
+            ..Default::default()
         });
         let engine = HookPolicyEngine::new(require_approval_for_bash(), denying);
         assert!(matches!(
@@ -512,6 +730,7 @@ mod tests {
                 vec!["sh".into(), "-c".into(), "echo hook-deny; exit 1".into()],
             )],
             post_tool_use: vec![],
+            ..Default::default()
         });
         let engine = HookPolicyEngine::new(Box::new(AllowAllPolicy), hooks);
         assert_eq!(
@@ -531,6 +750,7 @@ mod tests {
                 hook("bash", vec!["second".into()]),
             ],
             post_tool_use: vec![],
+            ..Default::default()
         });
         assert_eq!(engine.pre_hooks[0].command[0], "first");
         assert_eq!(engine.pre_hooks[1].command[0], "second");
@@ -583,7 +803,203 @@ mod tests {
         let engine = HookEngine::new(HooksSection {
             pre_tool_use: vec![],
             post_tool_use: vec![hook("*", vec!["/definitely/missing/chela-hook".into()])],
+            ..Default::default()
         });
         engine.run_post_tool_use("bash", "{}", "out", false);
+    }
+    fn compact_hook(script: &str) -> CompactHookConfig {
+        CompactHookConfig {
+            matcher: None,
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            timeout_secs: 5,
+            fail_mode: None,
+        }
+    }
+
+    fn payload(trigger: &str) -> CompactHookPayload<'_> {
+        CompactHookPayload {
+            trigger,
+            session_id: "session-1",
+            cwd: "/tmp",
+            custom_instructions: "remember this",
+        }
+    }
+
+    fn compact_engine(hook: CompactHookConfig) -> HookEngine {
+        HookEngine::new(HooksSection {
+            pre_compact: vec![hook],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn pre_compact_manual_nonzero_blocks_with_stderr() {
+        let engine = compact_engine(compact_hook(
+            "echo ignored; echo 'not ready: handoff stale' >&2; exit 2",
+        ));
+        assert!(engine.has_compact_hooks());
+        assert!(!engine.has_hooks());
+        assert_eq!(
+            engine.run_pre_compact(&payload("manual")),
+            PreCompactOutcome::Blocked {
+                reason: "not ready: handoff stale".into()
+            }
+        );
+    }
+
+    #[test]
+    fn pre_compact_manual_nonzero_empty_stderr_uses_fallback() {
+        let engine = compact_engine(compact_hook("exit 2"));
+        assert_eq!(
+            engine.run_pre_compact(&payload("manual")),
+            PreCompactOutcome::Blocked {
+                reason: "blocked by PreCompact hook (no reason given)".into()
+            }
+        );
+    }
+
+    #[test]
+    fn pre_compact_auto_nonzero_is_advisory() {
+        assert_eq!(
+            compact_engine(compact_hook("echo no >&2; exit 2")).run_pre_compact(&payload("auto")),
+            PreCompactOutcome::HookFailedOpen {
+                reason: "no".into()
+            }
+        );
+    }
+
+    #[test]
+    fn pre_compact_auto_fail_closed_blocks() {
+        let mut hook = compact_hook("echo stop >&2; exit 2");
+        hook.fail_mode = Some(FailMode::Closed);
+        assert_eq!(
+            compact_engine(hook).run_pre_compact(&payload("auto")),
+            PreCompactOutcome::Blocked {
+                reason: "stop".into()
+            }
+        );
+    }
+
+    // chela#849 round 5, security review Important #1: a hook's stderr line
+    // is off-process, attacker-controlled content. An OSC 52 escape (ESC ] 52
+    // ; c ; <base64> BEL) and a bidi override character (U+202E) must both be
+    // stripped before the reason reaches any consumer.
+    #[test]
+    fn pre_compact_sanitizes_an_osc52_and_bidi_reason() {
+        let engine = compact_engine(compact_hook(
+            "printf 'danger\\033]52;c;SGVsbG8=\\007\\342\\200\\256 end' >&2; exit 2",
+        ));
+        assert_eq!(
+            engine.run_pre_compact(&payload("manual")),
+            PreCompactOutcome::Blocked {
+                reason: "danger]52;c;SGVsbG8= end".into()
+            }
+        );
+    }
+
+    // chela#844 W3-3 re-plan: spawn error / timeout are harness-side failures,
+    // not a hook's own deliberate verdict — they always fail open, regardless
+    // of trigger or configured fail_mode (unlike a nonzero exit, which does
+    // respect fail_mode).
+    #[test]
+    fn pre_compact_timeout_always_fails_open() {
+        let mut hook = compact_hook("exec sleep 2");
+        hook.timeout_secs = 1;
+        let engine = compact_engine(hook.clone());
+        assert_eq!(
+            engine.run_pre_compact(&payload("manual")),
+            PreCompactOutcome::HookFailedOpen {
+                reason: "hook timed out".into()
+            }
+        );
+        hook.fail_mode = Some(FailMode::Closed);
+        assert_eq!(
+            compact_engine(hook).run_pre_compact(&payload("auto")),
+            PreCompactOutcome::HookFailedOpen {
+                reason: "hook timed out".into()
+            }
+        );
+    }
+
+    #[test]
+    fn pre_compact_spawn_error_always_fails_open() {
+        let mut hook = compact_hook("");
+        hook.command = vec!["/definitely/missing/chela-hook".into()];
+        let manual = compact_engine(hook.clone()).run_pre_compact(&payload("manual"));
+        match manual {
+            PreCompactOutcome::HookFailedOpen { reason } => {
+                assert!(reason.contains("spawn failed"))
+            }
+            other => panic!("expected HookFailedOpen, got {other:?}"),
+        }
+        hook.fail_mode = Some(FailMode::Closed);
+        let auto = compact_engine(hook).run_pre_compact(&payload("auto"));
+        assert!(matches!(auto, PreCompactOutcome::HookFailedOpen { .. }));
+    }
+
+    #[test]
+    fn pre_compact_matcher_filters_trigger() {
+        let mut hook = compact_hook("exit 2");
+        hook.matcher = Some("manual".into());
+        assert_eq!(
+            compact_engine(hook).run_pre_compact(&payload("auto")),
+            PreCompactOutcome::NoHook
+        );
+    }
+
+    #[test]
+    fn pre_compact_payload_shape() {
+        let engine = compact_engine(compact_hook(
+            "test \"$CHELA_EVENT\" = PreCompact && test \"$CHELA_TOOL\" = compact && cat",
+        ));
+        // stdout is captured and available to compact hooks; inspect the exact JSON via a rejecting hook.
+        let mut hook = compact_hook(
+            "test \"$CHELA_EVENT\" = PreCompact && test \"$CHELA_TOOL\" = compact && cat 1>&2; exit 2",
+        );
+        hook.fail_mode = Some(FailMode::Closed);
+        let actual = match compact_engine(hook).run_pre_compact(&payload("manual")) {
+            PreCompactOutcome::Blocked { reason } => reason,
+            other => panic!("expected Blocked, got {other:?}"),
+        };
+        let json: serde_json::Value = serde_json::from_str(&actual).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"hook_event_name":"PreCompact", "trigger":"manual", "session_id":"session-1", "cwd":"/tmp", "custom_instructions":"remember this"})
+        );
+        assert_eq!(
+            engine.run_pre_compact(&payload("manual")),
+            PreCompactOutcome::Allow
+        );
+    }
+
+    #[test]
+    fn validate_compact_hooks_rejects_bad_config() {
+        for (hook, fragment) in [
+            (
+                CompactHookConfig {
+                    command: vec![],
+                    ..compact_hook("")
+                },
+                "command is empty",
+            ),
+            (
+                CompactHookConfig {
+                    timeout_secs: 0,
+                    ..compact_hook("")
+                },
+                "timeout_secs",
+            ),
+            (
+                CompactHookConfig {
+                    matcher: Some("sometimes".into()),
+                    ..compact_hook("")
+                },
+                "matcher",
+            ),
+        ] {
+            assert!(validate_compact_hooks(&[hook])
+                .unwrap_err()
+                .contains(fragment));
+        }
     }
 }

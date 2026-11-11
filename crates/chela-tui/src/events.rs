@@ -159,10 +159,25 @@ pub fn apply(line: &str, live: &mut Live) -> Vec<Logical> {
         // to tui-stderr-<pid>.log and shown only when the child exits.
         "compact_notice" => {
             let code = str_of(&v, "code");
-            let label = match code.as_str() {
-                "compact_noop" => "nothing to compact yet",
-                "compact_interrupted" => "interrupted — history untouched",
-                other => other,
+            let reason = str_of(&v, "reason");
+            // chela#849 round 5 (C1): a per-code match arm for the `reason`
+            // field is exactly how `compact_hook_failed` lost it — this arm
+            // was added for `compact_blocked` only, and any later code
+            // without its own arm fell through to the bare code string with
+            // no indication of why. Rendering generically — ANY code whose
+            // event carries a non-empty `reason` shows it — makes that class
+            // of drop impossible: a future code needs no new arm here.
+            let base = match code.as_str() {
+                "compact_noop" => "nothing to compact yet".to_string(),
+                "compact_interrupted" => "interrupted — history untouched".to_string(),
+                "compact_blocked" => "blocked".to_string(),
+                "compact_hook_failed" => "hook failed (fail-open)".to_string(),
+                other => other.to_string(),
+            };
+            let label = if reason.is_empty() {
+                base
+            } else {
+                format!("{base} — {reason}")
             };
             vec![vec![s(
                 format!("──── ⟲ /compact: {label} ────"),
@@ -270,6 +285,148 @@ mod tests {
         assert!(
             text.contains("interrupted"),
             "interrupted wording missing: {text}"
+        );
+    }
+
+    /// chela#844 W3-3 round 3 (review E): a `"compact_blocked"` notice must
+    /// render its `reason` — chela-tui has no stderr fallback, so without
+    /// this arm the viewer saw only the bare code with no indication of why
+    /// the compaction was blocked.
+    #[test]
+    fn compact_blocked_notice_renders_its_reason() {
+        let mut live = Live {
+            model: String::new(),
+            busy: false,
+            tool: None,
+            turn: 0,
+            cost: 0.0,
+            events: 0,
+            last_event: None,
+        };
+        let lines = apply(
+            r#"{"type":"compact_notice","code":"compact_blocked","reason":"not ready: handoff stale"}"#,
+            &mut live,
+        );
+        assert_eq!(lines.len(), 1, "the notice must be exactly one row");
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(
+            text.contains("not ready: handoff stale"),
+            "blocked reason missing: {text}"
+        );
+
+        // Boundary: no `reason` field at all must still render, not panic or
+        // show an empty gap.
+        let lines = apply(
+            r#"{"type":"compact_notice","code":"compact_blocked"}"#,
+            &mut live,
+        );
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(text.contains("blocked"), "fallback wording missing: {text}");
+    }
+
+    /// chela#849 round 5 (C1): `"compact_hook_failed"` had no arm of its own,
+    /// so it fell through to the bare code string and silently dropped
+    /// `reason` — the exact defect family (a hook outcome lost on its way to
+    /// a consumer) the Invariant O re-plan exists to make impossible. The fix
+    /// renders `reason` generically for any code, so this is covered without
+    /// a dedicated per-code branch.
+    #[test]
+    fn compact_hook_failed_notice_renders_its_reason() {
+        let mut live = Live {
+            model: String::new(),
+            busy: false,
+            tool: None,
+            turn: 0,
+            cost: 0.0,
+            events: 0,
+            last_event: None,
+        };
+        let lines = apply(
+            r#"{"type":"compact_notice","code":"compact_hook_failed","reason":"hook timed out"}"#,
+            &mut live,
+        );
+        assert_eq!(lines.len(), 1, "the notice must be exactly one row");
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(
+            text.contains("hook timed out"),
+            "hook-failed reason missing: {text}"
+        );
+
+        // Boundary: no `reason` field at all must still render, not panic or
+        // show an empty gap.
+        let lines = apply(
+            r#"{"type":"compact_notice","code":"compact_hook_failed"}"#,
+            &mut live,
+        );
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(
+            text.contains("hook failed"),
+            "fallback wording missing: {text}"
+        );
+    }
+
+    /// chela#849 round 5 (I3): every `test_outcome_*` matrix cell in
+    /// chela-kernel asserts only the observer callback, not the actual bytes
+    /// that reach chela-tui — the matrix cannot literally extend into this
+    /// crate (`chela-kernel` has no dependency path to `chela-tui`, nor the
+    /// reverse, by design: see `events.rs`'s header). This is the crate-legal
+    /// substitute: a real `Event::CompactNotice` through the real
+    /// `StreamEmitter`, decoded by this crate's real `apply()` — proving the
+    /// serialize-to-render path end-to-end instead of asserting on hand-built
+    /// JSON, which is what let C1 (the dropped `compact_hook_failed` reason)
+    /// go unnoticed through three prior review rounds.
+    ///
+    /// unix-only: `chela-transport` (this test's dev-dependency) calls `libc`
+    /// unconditionally in `session_spool` and does not compile on Windows —
+    /// matches the `[target.'cfg(unix)'.dev-dependencies]` split in this
+    /// crate's `Cargo.toml`, so the windows-latest `tui-matrix` job never
+    /// tries to build it.
+    #[test]
+    #[cfg(unix)]
+    fn compact_hook_failed_round_trips_through_the_real_wire_format() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Recorder(Arc<Mutex<Vec<u8>>>);
+        impl Write for Recorder {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let recorder = Recorder::default();
+        let emitter = chela_transport::StreamEmitter::new(Box::new(recorder.clone()), "test-agent");
+        emitter
+            .emit(&chela_transport::Event::CompactNotice {
+                code: "compact_hook_failed".to_string(),
+                reason: Some("hook timed out".to_string()),
+                trigger: "auto".to_string(),
+            })
+            .expect("emit");
+
+        let wire = String::from_utf8(recorder.0.lock().expect("lock").clone()).expect("utf8");
+        let line = wire.lines().next().expect("a line");
+
+        let mut live = Live {
+            model: String::new(),
+            busy: false,
+            tool: None,
+            turn: 0,
+            cost: 0.0,
+            events: 0,
+            last_event: None,
+        };
+        let lines = apply(line, &mut live);
+        assert_eq!(lines.len(), 1, "the notice must be exactly one row");
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(
+            text.contains("hook timed out"),
+            "reason lost across the real wire format: {text}"
         );
     }
 }

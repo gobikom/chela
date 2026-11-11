@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chela_context::{pricing_for_model, SessionStore};
-use chela_hooks::{validate_hooks, HookEngine, HookPolicyEngine, HooksSection};
+use chela_hooks::{
+    validate_compact_hooks, validate_hooks, HookEngine, HookPolicyEngine, HooksSection,
+    PreCompactOutcome,
+};
 use chela_kernel::{
     load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
     Session, SkillRegistry, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
@@ -1811,9 +1814,11 @@ impl TurnObserver for StreamObserver {
             after_tokens: after,
         });
     }
-    fn on_compact_notice(&mut self, code: &str) {
+    fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
         self.emitter.emit_lossy(&Event::CompactNotice {
             code: code.to_string(),
+            reason: reason.map(str::to_string),
+            trigger: trigger.to_string(),
         });
     }
     fn on_phase_change(
@@ -1971,9 +1976,9 @@ impl TurnObserver for CompositeObserver {
         self.a.on_compact(before, after);
         call_b_safe!(self, on_compact, before, after);
     }
-    fn on_compact_notice(&mut self, code: &str) {
-        self.a.on_compact_notice(code);
-        call_b_safe!(self, on_compact_notice, code);
+    fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
+        self.a.on_compact_notice(code, reason, trigger);
+        call_b_safe!(self, on_compact_notice, code, reason, trigger);
     }
     fn on_phase_change(
         &mut self,
@@ -2703,6 +2708,14 @@ fn build_runtime_with_emitter(
             ExitCode::Internal,
             "config",
             &format!("invalid PostToolUse hooks: {error}"),
+        )
+    })?;
+    validate_compact_hooks(&hooks_section.pre_compact).map_err(|error| {
+        fail(
+            &emitter,
+            ExitCode::Internal,
+            "config",
+            &format!("invalid PreCompact hooks: {error}"),
         )
     })?;
     let hook_engine = HookEngine::new(hooks_section);
@@ -5536,6 +5549,17 @@ fn select_retry_task(
 /// B10's exact phrasings live here.
 fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactReport) {
     use chela_kernel::compact::CompactionOutcome;
+    // chela#844 W3-3: a PreCompact hook already printed its own reason
+    // (`[chela] PreCompact blocked: {reason}`) at the point of decision —
+    // nothing else in this report is meaningful to print. A fail-open hook
+    // failure is NOT this case: compaction still ran, so the report below
+    // still applies.
+    if matches!(
+        report.pre_compact_outcome,
+        PreCompactOutcome::Blocked { .. }
+    ) {
+        return;
+    }
     if report.interrupted {
         eprintln!("[chela] /compact: interrupted — history untouched, back at the prompt");
         return;
@@ -6057,6 +6081,13 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
         // "re-send" advice would dead-loop (same payload, same 413). The
         // honest recovery is a fresh context.
         ExitCode::ContextExhausted => format!("{error} — run `/clear` or start a new session"),
+        // chela#844 W3-3 re-plan (Invariant O): a PreCompact hook blocked the
+        // auto-compaction this retry needed — this is a policy decision, not
+        // an overflow `/clear` can fix; re-sending or clearing cannot change
+        // the hook's verdict.
+        _ if error.kind() == "compaction_blocked_by_hook" => format!(
+            "{error}; fix the hook's condition (for example run /pre-compact) or remove the hook"
+        ),
         // chela#639 review r2: an overflow whose retry budget ran out is wrapped
         // as retries_exhausted too — re-sending the same payload cannot fit.
         _ if error.is_context_overflow() => format!(
@@ -6450,6 +6481,20 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_only_hooks_do_not_wrap_policy() {
+        let section: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command":["sh","-c","exit 2"]}]
+        }))
+        .unwrap();
+        let engine = chela_hooks::HookEngine::new(section);
+        assert!(engine.has_compact_hooks());
+        assert!(
+            !engine.has_hooks(),
+            "policy wrapper is selected only by has_hooks"
+        );
+    }
+
     /// chela#752: an unpriced model id is named in the warning, once per id.
     #[test]
     fn unpriced_model_is_named_once_per_id() {

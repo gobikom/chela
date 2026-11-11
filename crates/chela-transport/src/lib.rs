@@ -318,15 +318,32 @@ pub enum Event {
         before_tokens: usize,
         after_tokens: usize,
     },
-    /// chela#844 W3-2 (round 2 I2): a manual `/compact` outcome that emits no `compact`
-    /// event — the under-target no-op, and a STOP that interrupts the summariser.
-    /// Emitted for the manual trigger only, so the auto path's wire stream stays
-    /// byte-identical to base. `code` is a stable machine string:
-    /// `"compact_noop"` | `"compact_interrupted"`. chela-tui renders it; without it
-    /// those outcomes were invisible there (the child's stderr goes to a log file
-    /// shown only on exit).
+    /// chela#844 W3-2 (round 2 I2): a compaction outcome that emits no `compact`
+    /// event — the under-target no-op, a STOP that interrupts the summariser, a
+    /// PreCompact hook veto, or the hook infrastructure itself failing open.
+    /// `code` is a stable machine string: `"compact_noop"` | `"compact_interrupted"`
+    /// | `"compact_blocked"` | `"compact_hook_failed"`. chela-tui renders it;
+    /// without it those outcomes were invisible there (the child's stderr goes to
+    /// a log file shown only on exit).
+    ///
+    /// `"compact_noop"`/`"compact_interrupted"` are summariser-level outcomes and
+    /// stay manual-trigger-only, byte-identical to base. chela#844 W3-3 re-plan
+    /// (Invariant O): `"compact_blocked"`/`"compact_hook_failed"` fire for BOTH
+    /// triggers — round 3 found the auto trigger with no wire signal at all for a
+    /// hook block, misreported upstream as generic context exhaustion instead.
     CompactNotice {
         code: String,
+        /// chela#844 W3-3 round 3 (review E): the human-readable cause for
+        /// `"compact_blocked"`/`"compact_hook_failed"` — the same capped,
+        /// sanitized string the kernel prints to stderr — so a non-terminal
+        /// consumer (this stream, chela-tui) sees WHY, not just that it
+        /// happened. `None` for `"compact_noop"`/`"compact_interrupted"`,
+        /// which have no cause to report.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// chela#844 W3-3 re-plan (Invariant O, design point 3): which trigger
+        /// produced this notice — `"manual"` | `"auto"`.
+        trigger: String,
     },
     /// Agent reported a phase transition (chela#311). Emitted by the `report_phase`
     /// tool or automatically when a PRP skill is invoked.
@@ -2475,6 +2492,8 @@ mod tests {
         emitter
             .emit(&Event::CompactNotice {
                 code: "compact_noop".to_string(),
+                reason: None,
+                trigger: "manual".to_string(),
             })
             .expect("emit");
 
@@ -2482,6 +2501,61 @@ mod tests {
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
         assert_eq!(value["type"], "compact_notice");
         assert_eq!(value["code"], "compact_noop");
+        assert_eq!(value["trigger"], "manual");
+        assert!(
+            value.get("reason").is_none(),
+            "reason must be omitted entirely (skip_serializing_if), not null, when None"
+        );
+    }
+
+    /// chela#844 W3-3 round 3 (review E): a `"compact_blocked"` notice carries
+    /// its `reason` on the wire — the field a stream-json/chela-tui consumer
+    /// (no stderr) needs to show WHY the compaction was blocked.
+    ///
+    /// chela#844 W3-3 re-plan (Invariant O): also carries `trigger` — this
+    /// code now fires for `"auto"` too, so a consumer needs to tell which.
+    #[test]
+    fn compact_notice_serialises_the_blocked_reason() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::CompactNotice {
+                code: "compact_blocked".to_string(),
+                reason: Some("not ready: handoff stale".to_string()),
+                trigger: "auto".to_string(),
+            })
+            .expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "compact_notice");
+        assert_eq!(value["code"], "compact_blocked");
+        assert_eq!(value["reason"], "not ready: handoff stale");
+        assert_eq!(value["trigger"], "auto");
+    }
+
+    /// chela#849 round 5 sibling sweep (I3): `"compact_hook_failed"` was the
+    /// one `CompactNotice` code with no serialization test of its own —
+    /// `compact_notice_serialises_the_blocked_reason` above only covers
+    /// `"compact_blocked"`. The shape is identical (this variant carries
+    /// `reason` for any code), but an untested code path is how C1 (chela-tui
+    /// dropping this exact code's reason) went unnoticed for this long.
+    #[test]
+    fn compact_notice_serialises_the_hook_failed_reason() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::CompactNotice {
+                code: "compact_hook_failed".to_string(),
+                reason: Some("hook timed out".to_string()),
+                trigger: "auto".to_string(),
+            })
+            .expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "compact_notice");
+        assert_eq!(value["code"], "compact_hook_failed");
+        assert_eq!(value["reason"], "hook timed out");
+        assert_eq!(value["trigger"], "auto");
     }
 
     #[test]

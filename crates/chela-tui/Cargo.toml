@@ -19,3 +19,17 @@ serde_json = { workspace = true }
 unicode-width = { workspace = true }
 # A Thai consonant + vowel + tone mark is ONE cursor step.
 unicode-segmentation = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+# chela#849 round 5 (I3): chela-tui has no dependency on chela-transport at
+# runtime (it parses raw NDJSON `serde_json::Value`s directly) — this is
+# test-only, so a real `Event::CompactNotice` can be serialised through the
+# real `StreamEmitter` and fed into chela-tui's real `apply()`, proving the
+# wire-to-render path end-to-end rather than asserting on hand-built JSON.
+# unix-only (not `cfg(not(windows))`, matching chela-transport's own
+# `[target.'cfg(unix)'.dependencies] libc` split): chela-transport's
+# `session_spool` module calls `libc` unconditionally, so chela-transport
+# itself does not compile on Windows — tui-matrix's windows-latest job
+# caught this immediately (E0433 "cannot find `libc`") when this was an
+# unconditional dev-dependency. The gated test below is `#[cfg(unix)]`.
+chela-transport = { workspace = true }

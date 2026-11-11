@@ -346,6 +346,7 @@ dependencies = [
 name = "chela-tui"
 version = "1.41.0"
 dependencies = [
+ "chela-transport",
  "ratatui",
  "serde_json",
  "unicode-segmentation",
