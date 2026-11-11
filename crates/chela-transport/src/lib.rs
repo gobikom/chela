@@ -318,6 +318,16 @@ pub enum Event {
         before_tokens: usize,
         after_tokens: usize,
     },
+    /// chela#844 W3-2 (round 2 I2): a manual `/compact` outcome that emits no `compact`
+    /// event — the under-target no-op, and a STOP that interrupts the summariser.
+    /// Emitted for the manual trigger only, so the auto path's wire stream stays
+    /// byte-identical to base. `code` is a stable machine string:
+    /// `"compact_noop"` | `"compact_interrupted"`. chela-tui renders it; without it
+    /// those outcomes were invisible there (the child's stderr goes to a log file
+    /// shown only on exit).
+    CompactNotice {
+        code: String,
+    },
     /// Agent reported a phase transition (chela#311). Emitted by the `report_phase`
     /// tool or automatically when a PRP skill is invoked.
     PhaseChange {
@@ -463,6 +473,7 @@ impl Event {
             Self::ProviderUsage { .. } => "provider_usage",
             Self::Error { .. } => "error",
             Self::Compact { .. } => "compact",
+            Self::CompactNotice { .. } => "compact_notice",
             Self::ProcessStart { .. } => "process_start",
             Self::SubagentStart { .. } => "subagent_start",
             Self::SubagentEnd { .. } => "subagent_end",
@@ -2453,6 +2464,24 @@ mod tests {
         assert_eq!(value["type"], "compact");
         assert_eq!(value["before_tokens"], 100);
         assert_eq!(value["after_tokens"], 50);
+    }
+
+    /// chela#844 W3-2 round 2 (I2): the manual no-op/interrupted notice — the
+    /// wire signal for outcomes that emit no `compact` event. Shape is plain
+    /// on purpose: chela-tui renders it and W3-3 builds on it.
+    #[test]
+    fn compact_notice_serialises_with_the_expected_shape() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::CompactNotice {
+                code: "compact_noop".to_string(),
+            })
+            .expect("emit");
+
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "compact_notice");
+        assert_eq!(value["code"], "compact_noop");
     }
 
     #[test]

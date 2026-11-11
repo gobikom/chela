@@ -196,6 +196,18 @@
 # in conversation.rs also resets estimate_ratio to 1.0, plus a regression test proving a
 # model switch on the bridge path no longer runs the next compaction target on a stale
 # ratio measured under the old window. +9, measured before/after via loc-gate.sh.
+# 9666 -> 9828 (chela#844 W3-2): CompactTrigger enum + manual-instruction threading in
+# compact_session, compact_with/compact_manual + ManualCompactReport in conversation.rs.
+# Rebased onto W3-1 — 9733 minus 9571 is +162, stacked on 9666.
+# 9828 -> 9890 (chela#844 W3-2 round 1 review): split strip_terminal_unsafe out of
+# sanitise_for_terminal (the instructions path was silently taking the 512-char terminal
+# cap — the documented 2,000-char cap was dead code), neutralise_forged_instruction_markers
+# (authority-marker sweep of the transcript), and the B3 no-op's on_compact gate.
+# (On pre-W3-1 numbering this was 9733 -> 9797; measured 9890 via loc-gate.sh
+# after the W3-1 rebase.)
+# 9890 -> 9943 (chela#844 W3-2 round 2 review): CompactionResult::rewrote_session
+# (the structural fact the token delta could not carry) + TurnObserver::on_compact_notice
+# and its two manual-only emission sites (compact_noop, compact_interrupted).
 # 9666 -> 9796 (chela#839 + review R1/R2 fixes, rebased then merged onto
 # chela#844 W3-1): /steer injection — the steering module, the runtime
 # field/builder and the loop-top drain; re-offer on rollback with a
@@ -203,7 +215,10 @@
 # the merged tree measures 9796 via loc-gate.sh (9701 pre-merge + #844's
 # +95, zero counted-line overlap between the two features).
 # Exact, no headroom.
-chela-kernel = 9796
+# 9796 + 9943 stacked (merge of origin/main into the #848 branch after chela#845
+# landed): both feature sets on one tree; measured 10073 via loc-gate.sh
+# (+277 over 9796), exact.
+chela-kernel = 10073
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -575,7 +590,10 @@ chela-policy = 2780
 # 5039 -> 5048 (chela#827 PR-C, same family as chela-kernel's lock() fix above) — the
 # spinner tick loop recovered a poisoned pending-tool mutex silently. Fixed with a one-shot eprintln
 # on the poison path. +9, measured before/after via loc-gate.sh.
-chela-transport = 5048
+# 5048 -> 5059 (chela#844 W3-2 round 2 review): Event::CompactNotice { code } — the
+# one-field wire event for manual /compact outcomes that emit no compact event
+# (compact_noop | compact_interrupted); shape plain on purpose, W3-3 builds on it.
+chela-transport = 5059
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -916,6 +934,14 @@ chela-tui = 4500
 # the STOP/`/stop` line (2), the reader-death comment states the panic-only
 # precondition instead of "fail-closed" (6), the reset/begin race comment
 # states the real window (3). +11, measured via loc-gate.sh. Exact, no headroom.
+# 8494 -> 8541 (chela#844 W3-2): LineAction::Compact + classifier arm, the Compact dispatch
+# arm with interrupt re-arm, report_manual_compact, USAGE line.
+# 8541 -> 8566 (chela#844 W3-2 round 1 review): signal_thread.is_dead() re-check in the
+# Compact arm (the chela#827 round-4 Send-arm shape) + the NothingToSummarise report split
+# (the over-target fallback rewrote history while the line said "nothing to compact yet").
+# 8566 -> 8577 (chela#844 W3-2 round 2 review): report_manual_compact branches on
+# rewrote_session instead of the token delta; stream-json observer + Fanout forward
+# on_compact_notice.
 # 8494 -> 8602 (chela#839, rebased onto agent-devops#1348 PR-3 — plan's
 # "whichever merges second rebases the cap line"): /steer wiring — reader steer
 # routing + parse table, REPL inbox open/close, the B3 pending prompt, the B4
@@ -923,7 +949,10 @@ chela-tui = 4500
 # fixes (+7/+7 there). The rebase overlaps 9 lines with PR-3's main.rs hunks,
 # so the measured total at this head is 8602, not 8494+117. Measured via
 # loc-gate.sh after the rebase. Exact, no headroom.
-chela = 8602
+# 8602 + #844 W3-2's main.rs set stacked (merge of origin/main into the #848
+# branch after chela#845 landed): both features on one tree; measured 8694 via
+# loc-gate.sh (+92 over 8602), exact.
+chela = 8694
 
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
@@ -1311,7 +1340,11 @@ chela-store = 414
 # 11843 -> 11928 (chela#844 W3-1 review round 1 fix): a_window_change_on_the_bridge_path_resets_the_stale_ratio
 # regression test plus its DirectApiThenBridgeModelSwitch test helper. +85, measured
 # before/after via loc-gate.sh.
-chela-kernel = 11928
+# 11928 -> 12456 (chela#844 W3-2): 13 new kernel boundary tests for manual /compact
+# (B1-B10 in compact.rs + conversation.rs, incl. the forged-marker pair and the
+# CompactRecorder no-op-event helper) + strip_terminal_unsafe/neutralise tests.
+# +528, measured before/after via loc-gate.sh.
+chela-kernel = 12456
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.

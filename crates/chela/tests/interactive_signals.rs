@@ -1385,6 +1385,301 @@ fn s6_lowercase_stop_and_sentences_are_ordinary_prompts() {
     assert!(session.is_alive());
 }
 
+// ── chela#844 W3-2: manual /compact in the plain REPL (B2 + event/summary) ──
+
+/// B2: a /compact typed while a turn runs is queued by the reader thread; it
+/// runs only after that turn's turn_end, the turn itself is not cut short,
+/// and the REPL keeps going.
+#[test]
+fn compact_typed_mid_turn_runs_after_turn_end() {
+    let live = m("c844a");
+    let (url, (received, bodies)) = mock_recording(vec![
+        // Two seed turns first: a manual compaction needs history longer than
+        // the preserved window (4 messages) to have anything to summarise.
+        (Duration::ZERO, text_sse("seed one")),
+        (Duration::ZERO, text_sse("seed two")),
+        // Round 1 review: 0.8 s left only ~0.4 s of slack for the 400 ms
+        // marker-alive window under host load — the decisive asserts below
+        // already wait far longer, so the extra margin is free.
+        bash_step(&live, "2.0"),
+        (Duration::ZERO, text_sse("done")),
+        (Duration::ZERO, text_sse("the talk, summarised")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("c844b", &url, false);
+    for seed in ["seed 1", "seed 2"] {
+        session.send_line(seed);
+        assert!(
+            session
+                .turn_end_with(TURN_BOUND, "assistant_stopped")
+                .is_some(),
+            "seed turn {seed:?} failed"
+        );
+    }
+    session.send_line("run it");
+    wait_for_requests(&received, 3, Duration::from_secs(10));
+    assert!(
+        wait_marker_alive(&live, Duration::from_secs(5)),
+        "the turn never started"
+    );
+    // Mid-turn /compact: queued, must NOT end or shorten the running turn.
+    session.send_line("/compact");
+    assert!(
+        wait_marker_alive(&live, Duration::from_millis(400)),
+        "/compact cut the running turn short"
+    );
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "the turn must end on its own, not by /compact"
+    );
+    // NOW the queued /compact runs: exactly one summariser request (request 5),
+    // after the turn_end above was already observed.
+    wait_for_requests(&received, 5, Duration::from_secs(10));
+    {
+        let bodies = bodies.lock().expect("bodies");
+        assert!(
+            bodies[4].contains("Summarise this conversation:"),
+            "request 5 was not the summariser"
+        );
+    }
+    assert!(
+        session.stderr_contains("[chela] /compact:", Duration::from_secs(5)),
+        "no /compact report line on stderr"
+    );
+    // The REPL is alive and takes the next line normally.
+    session.send_line("hi");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "REPL lost after /compact"
+    );
+}
+
+/// Round 1 review (B6 REPL wiring): STOP typed while the manual summariser
+/// is in flight cancels it — the interrupted report line on stderr, history
+/// untouched (the next request carries the original transcript, never the
+/// abandoned summary), and the REPL keeps going.
+#[test]
+fn stop_during_manual_compact_interrupts_and_leaves_history_untouched() {
+    let (url, (received, bodies)) = mock_recording(vec![
+        (Duration::ZERO, text_sse("seed one")),
+        (Duration::ZERO, text_sse("seed two")),
+        (Duration::ZERO, text_sse("seed three")),
+        // The summariser reply is delayed: this is the in-flight window the
+        // STOP below lands in.
+        (Duration::from_millis(2_500), text_sse("SUM: never applied")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("c844stop", &url, false);
+    for seed in ["hello one", "hello two", "hello three"] {
+        session.send_line(seed);
+        assert!(
+            session
+                .turn_end_with(TURN_BOUND, "assistant_stopped")
+                .is_some(),
+            "seed turn {seed:?} failed"
+        );
+    }
+    session.send_line("/compact keep the notes");
+    // Request 4 is the summariser — in flight once observed.
+    wait_for_requests(&received, 4, Duration::from_secs(10));
+    session.send_line("STOP");
+    assert!(
+        session.stderr_contains(
+            "[chela] /compact: interrupted — history untouched",
+            Duration::from_secs(6)
+        ),
+        "no interrupted report line on stderr"
+    );
+    // Round 2 (I2): the interrupted outcome also lands on the wire — this is
+    // chela-tui's only channel for it (the stderr line above goes to the
+    // child's redirected log there, shown only on exit).
+    assert!(
+        session
+            .wait_for(TURN_BOUND, |e| {
+                e["type"] == "compact_notice" && e["code"] == "compact_interrupted"
+            })
+            .is_some(),
+        "no compact_notice event for the interrupted manual compaction"
+    );
+    session.send_line("hi");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "REPL lost after interrupted /compact"
+    );
+    {
+        let bodies = bodies.lock().expect("bodies");
+        let request = &bodies[4];
+        assert!(
+            !request.contains("SUM: never applied"),
+            "the interrupted summary was applied"
+        );
+        assert!(
+            request.contains("hello one"),
+            "the original history is gone from the next request"
+        );
+    }
+}
+
+/// Round 1 review (B3 at the REPL): a /compact on a session with nothing to
+/// compact yet prints the no-op line, spends no provider call, emits NO
+/// compact event (chela-tui must not render "compacted 900 → 900"), and the
+/// REPL stays up.
+#[test]
+fn compact_on_a_short_session_is_a_reported_noop_with_no_event() {
+    let (url, (received, _bodies)) = mock_recording(vec![
+        (Duration::ZERO, text_sse("reply one")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("c844noop", &url, false);
+    // One turn: 2 messages, shorter than the preserved window (4).
+    session.send_line("hello");
+    assert!(session
+        .turn_end_with(TURN_BOUND, "assistant_stopped")
+        .is_some());
+    session.send_line("/compact");
+    assert!(
+        session.stderr_contains(
+            "[chela] /compact: nothing to compact yet",
+            Duration::from_secs(5)
+        ),
+        "no no-op report line on stderr"
+    );
+    // No provider call was spent: the request count is still the seed's 1.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        received.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the no-op spent a provider call"
+    );
+    // And no compact event may fire for the no-op — instead the round 2 (I2)
+    // notice, so chela-tui (which never sees the stderr line above) still
+    // shows that /compact did something other than compact.
+    let mut noticed = false;
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match session.events.recv_timeout(remaining) {
+            Ok(event) if event["type"] == "compact_notice" => {
+                assert_eq!(
+                    event["code"], "compact_noop",
+                    "wrong notice for the no-op: {event}"
+                );
+                noticed = true;
+            }
+            Ok(event) => assert_ne!(
+                event["type"], "compact",
+                "the no-op emitted a compact event: {event}"
+            ),
+            Err(_) => break,
+        }
+    }
+    assert!(noticed, "the no-op emitted no compact_notice event");
+    session.send_line("hi");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "REPL lost after the no-op /compact"
+    );
+}
+
+/// The idle case (epic AC-2's wire-visible half): /compact on a session the
+/// auto path would decline — exactly one `compact` stream event with real
+/// numbers, the instructions reach the summariser request, and the next
+/// conversation request carries the summary head before the new prompt.
+#[test]
+fn compact_idle_emits_one_event_and_the_next_request_carries_the_summary() {
+    let (url, (received, bodies)) = mock_recording(vec![
+        (Duration::ZERO, text_sse("reply one")),
+        (Duration::ZERO, text_sse("reply two")),
+        (Duration::ZERO, text_sse("reply three")),
+        (Duration::ZERO, text_sse("SUM: the discussion")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start("c844c", &url, false);
+    // Three seed turns: 6 messages, so a manual compaction has a pre-window
+    // (the preserved 4) to summarise — the auto path would decline this
+    // session as under target, which is exactly the epic AC-2 case.
+    for seed in ["hello one", "hello two", "hello three"] {
+        session.send_line(seed);
+        assert!(
+            session
+                .turn_end_with(TURN_BOUND, "assistant_stopped")
+                .is_some(),
+            "seed turn {seed:?} failed"
+        );
+    }
+
+    session.send_line("/compact keep the API decisions");
+    // Exactly one compact event, with real numbers on the wire.
+    let mut compact_events = 0usize;
+    let deadline = Instant::now() + TURN_BOUND;
+    while compact_events == 0 {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default();
+        let event = session
+            .events
+            .recv_timeout(remaining)
+            .expect("no compact event within the bound");
+        if event["type"] == "compact" {
+            compact_events += 1;
+            assert!(
+                event["before_tokens"].as_u64().unwrap_or(0) > 0,
+                "before_tokens missing: {event}"
+            );
+            assert!(
+                event["after_tokens"].as_u64().unwrap_or(0) > 0,
+                "after_tokens missing: {event}"
+            );
+        }
+    }
+    assert_eq!(compact_events, 1, "more than one compact event");
+
+    wait_for_requests(&received, 4, Duration::from_secs(10));
+    {
+        let bodies = bodies.lock().expect("bodies");
+        let summariser = &bodies[3];
+        assert!(
+            summariser.contains("Additional instructions from the user:")
+                && summariser.contains("keep the API decisions"),
+            "instructions did not reach the summariser request"
+        );
+    }
+    assert!(
+        session.stderr_contains("[chela] /compact:", Duration::from_secs(5)),
+        "no /compact report line on stderr"
+    );
+
+    session.send_line("hi");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "REPL lost after idle /compact"
+    );
+    {
+        let bodies = bodies.lock().expect("bodies");
+        let request = &bodies[4];
+        let summary_at = request
+            .find("SUM: the discussion")
+            .expect("summary head missing from the next request");
+        let prompt_at = request
+            .find("\"hi\"")
+            .or_else(|| request.find("hi"))
+            .expect("new prompt missing from the next request");
+        assert!(
+            summary_at < prompt_at,
+            "the summary head must precede the new prompt"
+        );
+    }
+}
+
 // --- chela#839: /steer injects text into the running turn --------------------
 //
 // The reader thread routes an exact `/steer <text>` into the turn's steering

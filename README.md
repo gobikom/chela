@@ -87,6 +87,13 @@ chela --interactive --model glm-5.3 --fallback claude-sonnet-5   # then: /model 
 chela --interactive --model claude-sonnet-5 --fallback glm-5.3,gpt-5.5
 ```
 
+`/compact [instructions]` (chela#844) summarises the conversation on demand. It runs
+between turns — a line typed mid-turn is queued until the turn ends — and it ignores the
+auto-compaction estimate, so it fires even when the automatic path would decline the
+session as under target. Optional instructions (capped at 2,000 characters) are appended
+to the summarisation request. `STOP`/Ctrl-C during the summariser cancels it and leaves
+the history untouched. `chela-tui` forwards the line unchanged.
+
 `/steer <text>` typed while a turn runs is injected into that turn as ONE user
 message at its next step boundary (chela#839) — the model sees a mid-turn
 redirect, not a new task. While idle it runs as an ordinary prompt; a steer

@@ -23,7 +23,9 @@ use chela_policy::{
 };
 
 use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
-use crate::compact::{compact_session, is_context_exhausted, CompactionConfig};
+use crate::compact::{
+    compact_session, is_context_exhausted, CompactTrigger, CompactionConfig, CompactionOutcome,
+};
 use crate::prompt::render_task_state;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1518,6 +1520,42 @@ pub enum TurnEnd {
     Interrupted,
 }
 
+/// chela#844 W3-2: what one manual `/compact` did, for the REPL's stderr
+/// line. A between-turns compaction has no [`TurnSummary`] — there is no turn
+/// to summarise — so this report IS the result surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManualCompactReport {
+    /// The outcome whose label the REPL prints ([`CompactionOutcome::label`]).
+    pub outcome: CompactionOutcome,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// Still over target after the compaction — reported, never acted on:
+    /// there is no turn between turns to end.
+    pub exhausted: bool,
+    /// STOP/Ctrl-C landed during the summariser: history untouched.
+    pub interrupted: bool,
+    /// Carried from [`chela_kernel::compact::CompactionResult::rewrote_session`]:
+    /// the session was rebuilt (summary or fallback head, drops, rescue), as
+    /// opposed to the `Declined`/B3 no-op early returns that clone the input.
+    /// The REPL's report branches on this, never on the token delta — the
+    /// fallback head can leave the estimate unmoved or higher on a real rewrite.
+    pub rewrote_session: bool,
+}
+
+/// Everything one compaction pass observed, auto or manual
+/// (chela#844 W3-2). `stop` is the loop's terminal condition; the rest
+/// feeds [`ManualCompactReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactSummary {
+    stop: bool,
+    outcome: CompactionOutcome,
+    tokens_before: usize,
+    tokens_after: usize,
+    exhausted: bool,
+    interrupted: bool,
+    rewrote_session: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnSummary {
     pub assistant_messages: Vec<ConversationMessage>,
@@ -1730,6 +1768,12 @@ pub trait TurnObserver {
     ) {
     }
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
+    /// chela#844 W3-2 round 2 (I2): a manual `/compact` outcome that emits no
+    /// [`Self::on_compact`] — the B3 no-op and a STOP that interrupts the
+    /// summariser. `code` is a stable machine string: `"compact_noop"` |
+    /// `"compact_interrupted"`. Fired for the manual trigger only; the auto
+    /// path's observer calls are byte-identical to base.
+    fn on_compact_notice(&mut self, _code: &str) {}
     fn on_phase_change(
         &mut self,
         _from: Option<&str>,
@@ -3624,20 +3668,34 @@ where
         )
     }
 
-    /// Compact the session in place. Returns whether compaction failed to free
-    /// enough room, which is the loop's terminal exhaustion condition.
+    /// Compact the session in place for the AUTO triggers (chela#844 W3-2:
+    /// both call sites pass [`CompactTrigger::Auto`]). Returns whether
+    /// compaction failed to free enough room, which is the loop's terminal
+    /// exhaustion condition. The manual `/compact` goes through
+    /// [`Self::compact_manual`] instead, on the same body.
     ///
     /// Logs what it did on the way through. Compaction has no wire event and no
     /// observer callback, so without this line a run whose summariser fails on every
     /// call — losing all summarised context, every time — is indistinguishable from a
     /// healthy one on stdout, on the stream, and in the exit code.
-    fn compact_now(&mut self) -> bool {
+    fn compact_now(&mut self, trigger: &CompactTrigger) -> bool {
+        self.compact_with(trigger).stop
+    }
+
+    /// chela#844 W3-2: the single compaction body, shared by the auto triggers
+    /// and the REPL's manual `/compact`. One body, not two: a second
+    /// compaction function is exactly the drift chela#570/#108 spent their
+    /// fixes closing. This is also the seam W3-3's PreCompact hook hangs
+    /// from — `trigger.label()` and the instructions are in scope here and
+    /// nowhere else.
+    fn compact_with(&mut self, trigger: &CompactTrigger) -> CompactSummary {
         let target = self.compaction_target_tokens();
         let result = compact_session(
             &self.session,
             self.compaction_config,
             target,
             &mut self.api_client,
+            trigger,
         );
         if let Some(usage) = result.summariser_usage {
             // `record_side_call`, NOT `record`: see that method for why routing a
@@ -3653,21 +3711,36 @@ where
         // the turn ends `interrupted` at the next poll. A compaction that
         // completed (summary, decline, nothing to summarise) is applied as
         // usual, including its exhaustion verdict.
-        if self.interrupt_ends_turn(
-            result.outcome != crate::compact::CompactionOutcome::SummariserFailed,
-        ) {
+        if self.interrupt_ends_turn(result.outcome != CompactionOutcome::SummariserFailed) {
             eprintln!(
                 "[compact] interrupted: the summariser outcome is discarded (no \
                  drop-oldest fallback); history is untouched"
             );
-            return false;
+            // chela#844 W3-2 round 2 (I2): this return used to leave the manual
+            // trigger with NO observer call at all — in chela-tui the outcome
+            // was invisible (the child's stderr goes to a log file shown only
+            // on exit). Auto keeps its base behaviour: the turn then ends
+            // `interrupted` and the existing `turn_end` event carries it.
+            if trigger.is_manual() {
+                self.observer.on_compact_notice("compact_interrupted");
+            }
+            return CompactSummary {
+                stop: false,
+                outcome: result.outcome,
+                tokens_before: result.tokens_before,
+                tokens_after: result.tokens_after,
+                exhausted: false,
+                interrupted: true,
+                rewrote_session: false,
+            };
         }
         // Reports the OUTCOME, not a guess derived from an empty summary string. The
         // string could not tell "declined, nothing was attempted" from "the provider is
         // failing" — opposite diagnoses — and the line built on it announced a mechanical
         // fallback on the one path where nothing fell back at all.
         eprintln!(
-            "[compact] occupancy {:.0}%: {} — {} -> {} est. tokens, exhausted={}, ratio={:.2}",
+            "[compact] trigger={} occupancy {:.0}%: {} — {} -> {} est. tokens, exhausted={}, ratio={:.2}",
+            trigger.label(),
             self.usage_tracker.context_usage_pct(),
             result.outcome.label(),
             result.tokens_before,
@@ -3716,10 +3789,61 @@ where
         //
         // The asymmetry decides it: a needless flush costs one repeated read, a
         // missed flush costs correctness.
-        self.observer
-            .on_compact(result.tokens_before, result.tokens_after);
+        //
+        // chela#844 W3-2 round 1 review: exactly ONE shape is exempt — the
+        // manual B3 no-op (under target, nothing older than the window), which
+        // leaves the session byte-identical. A `compact` event there rendered
+        // "compacted 900 → 900" in chela-tui for a compaction that did
+        // nothing.
+        //
+        // chela#844 W3-2 round 2 review (I1): the round-1 gate re-derived "did
+        // nothing" from `NothingToSummarise && tokens_before == tokens_after`.
+        // That signature is wrong in both directions: the over-target
+        // `split_at == 0` fallback REWRITES the session (a `FALLBACK_NOTICE`
+        // head) yet can leave the estimate unmoved or higher, and on exact
+        // equality the gate could silence an AUTO `on_compact` that base fired
+        // unconditionally. The gate is now the structural fact from
+        // `compact_session` itself: `rewrote_session`. Every rewritten outcome
+        // — summary, fallback, rescue — emits `on_compact`, manual or auto; the
+        // auto path's `Declined` (never rewritten, never manual) keeps emitting
+        // exactly as on base; the one shape left over is the manual no-op, which
+        // instead gets the I2 notice below so chela-tui sees that `/compact`
+        // did something other than compact.
+        if result.rewrote_session || !trigger.is_manual() {
+            self.observer
+                .on_compact(result.tokens_before, result.tokens_after);
+        } else {
+            self.observer.on_compact_notice("compact_noop");
+        }
         self.tool_executor.invalidate_tool_cache();
-        stop
+        CompactSummary {
+            stop,
+            outcome: result.outcome,
+            tokens_before: result.tokens_before,
+            tokens_after: result.tokens_after,
+            exhausted: result.context_exhausted,
+            interrupted: false,
+            rewrote_session: result.rewrote_session,
+        }
+    }
+
+    /// chela#844 W3-2: the REPL's `/compact [instructions]` — the same single
+    /// compaction path with a [`CompactTrigger::Manual`], which bypasses the
+    /// auto path's `Declined` estimate (see `compact_session`). Runs between
+    /// turns: no task boundary, no turn to end, so `stop` is not the caller's
+    /// business — `exhausted` is reported (B10), never acted on. Interrupt
+    /// and outcome reporting is the caller's (main.rs prints one stderr line
+    /// per outcome).
+    pub fn compact_manual(&mut self, instructions: Option<String>) -> ManualCompactReport {
+        let summary = self.compact_with(&CompactTrigger::Manual { instructions });
+        ManualCompactReport {
+            outcome: summary.outcome,
+            tokens_before: summary.tokens_before,
+            tokens_after: summary.tokens_after,
+            exhausted: summary.exhausted,
+            interrupted: summary.interrupted,
+            rewrote_session: summary.rewrote_session,
+        }
     }
 
     pub fn run_turn_with_skill(
@@ -3929,7 +4053,7 @@ where
                             max_retries,
                             compact_decline_streak,
                         );
-                        let exhausted = self.compact_now();
+                        let exhausted = self.compact_now(&CompactTrigger::Auto);
                         if exhausted {
                             self.keep_plan_notes();
                             cleanup_prompts(self, turn_base_len);
@@ -5132,7 +5256,7 @@ where
             // this session, and the trigger reads the usage the call above just
             // reported. Before the first provider call nothing has been measured, so
             // the trigger would be answering from a zeroed tracker.
-            if self.should_compact_by_budget() && self.compact_now() {
+            if self.should_compact_by_budget() && self.compact_now(&CompactTrigger::Auto) {
                 exhausted_ending = true;
                 break;
             }
@@ -5920,7 +6044,7 @@ mod tests {
         SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError, ToolExecutor, TurnEnd,
         TurnObserver, TurnSummary, DONE_TOOL, INTERRUPT_NOT_STARTED,
     };
-    use crate::compact::CompactionConfig;
+    use crate::compact::{CompactionConfig, CompactionOutcome};
     use crate::permissions::PermissionPolicy;
     use crate::prompt::{ProjectContext, SystemPromptBuilder};
     use chela_context::{
@@ -8984,6 +9108,220 @@ mod tests {
             1,
             "the second tool ran after the interrupt"
         );
+    }
+
+    // ── chela#844 W3-2: manual /compact at the runtime seam (B1, B6, B10) ──
+
+    /// B1 (runtime half): `compact_manual` runs on a session the budget and
+    /// the estimate both read as fine — the exact case the auto path declines.
+    #[test]
+    fn manual_compact_runs_when_auto_would_decline() {
+        // 10 x ~25 estimated tokens against a 600-token target: under target.
+        let mut runtime = runtime_at_occupancy(10, 100, 10);
+        let report = runtime.compact_manual(None);
+
+        assert_eq!(report.outcome, CompactionOutcome::Summarised);
+        assert!(report.tokens_after < report.tokens_before);
+        assert!(!report.exhausted);
+        assert!(!report.interrupted);
+        // The session really was rewritten: the summary head is in place.
+        let head = runtime.session().messages[0].plain_text();
+        assert!(
+            head.contains("they did some work"),
+            "no summary head: {head}"
+        );
+    }
+
+    /// Round 1 review: the B3 no-op (under target, nothing older than the
+    /// window) must not emit a `compact` event — chela-tui rendered
+    /// "compacted 900 → 900" for a compaction that did nothing. A real
+    /// compaction still emits exactly one.
+    #[test]
+    fn manual_compact_noop_emits_no_compact_event_and_a_real_one_does() {
+        let compacts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        struct CompactRecorder(std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>);
+        impl super::TurnObserver for CompactRecorder {
+            fn on_compact(&mut self, before_tokens: usize, after_tokens: usize) {
+                self.0.borrow_mut().push((before_tokens, after_tokens));
+            }
+        }
+
+        // 2 short messages: under target and shorter than the preserved
+        // window — the B3 no-op shape.
+        let mut noop = runtime_at_occupancy(2, 100, 10)
+            .with_observer(Box::new(CompactRecorder(compacts.clone())));
+        let report = noop.compact_manual(None);
+        assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
+        assert_eq!(
+            report.tokens_before, report.tokens_after,
+            "the B3 shape must leave the estimate unmoved"
+        );
+        assert!(
+            compacts.borrow().is_empty(),
+            "the no-op emitted a compact event"
+        );
+
+        // The emitting half: a real manual compaction fires exactly one.
+        let mut real = runtime_at_occupancy(10, 100, 10)
+            .with_observer(Box::new(CompactRecorder(compacts.clone())));
+        let report = real.compact_manual(None);
+        assert_eq!(report.outcome, CompactionOutcome::Summarised);
+        assert_eq!(
+            compacts.borrow().len(),
+            1,
+            "a real compaction must still emit exactly one compact event"
+        );
+    }
+
+    /// Round 2 (I1 + I2): the observer calls follow `rewrote_session`, not the
+    /// token delta — and the manual no-op now carries a `compact_noop` notice
+    /// so chela-tui sees an outcome it previously had no wire signal for at
+    /// all. One block per boundary arm, mirroring the compact.rs unit tests
+    /// the PR body names under "Verified by:".
+    #[test]
+    fn manual_compact_observer_calls_follow_rewrote_session() {
+        #[derive(Default)]
+        struct Observed {
+            compacts: Vec<(usize, usize)>,
+            notices: Vec<String>,
+        }
+        struct Recorder(std::rc::Rc<std::cell::RefCell<Observed>>);
+        impl super::TurnObserver for Recorder {
+            fn on_compact(&mut self, before_tokens: usize, after_tokens: usize) {
+                self.0
+                    .borrow_mut()
+                    .compacts
+                    .push((before_tokens, after_tokens));
+            }
+            fn on_compact_notice(&mut self, code: &str) {
+                self.0.borrow_mut().notices.push(code.to_string());
+            }
+        }
+
+        // Arm 1 — rewritten by summary: exactly one on_compact, no notice.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Observed::default()));
+        let mut summary_arm =
+            runtime_at_occupancy(10, 100, 10).with_observer(Box::new(Recorder(seen.clone())));
+        let report = summary_arm.compact_manual(None);
+        assert_eq!(report.outcome, CompactionOutcome::Summarised);
+        assert!(report.rewrote_session);
+        assert_eq!(seen.borrow().compacts.len(), 1);
+        assert!(seen.borrow().notices.is_empty());
+
+        // Arm 2 — the fallback rewrite that grew the estimate (the round-2
+        // finding): on_compact STILL fires. The round-1 delta gate keyed on
+        // `tokens_before == tokens_after` and this shape violates it while
+        // being a real rewrite — head injected, nothing dropped.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Observed::default()));
+        let mut grew_arm = runtime_at_occupancy(4, 70_000, 10)
+            .with_context_window(100_000)
+            .with_observer(Box::new(Recorder(seen.clone())));
+        let report = grew_arm.compact_manual(None);
+        assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
+        assert!(report.rewrote_session);
+        assert!(
+            report.tokens_after >= report.tokens_before,
+            "this arm's premise is the estimate growing: {} -> {}",
+            report.tokens_before,
+            report.tokens_after
+        );
+        assert_eq!(
+            seen.borrow().compacts.len(),
+            1,
+            "a rewrite emits on_compact even when the estimate grew"
+        );
+        assert!(seen.borrow().notices.is_empty());
+
+        // Arm 3 — the B3 no-op: NO compact event, the notice instead.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Observed::default()));
+        let mut noop_arm =
+            runtime_at_occupancy(2, 100, 10).with_observer(Box::new(Recorder(seen.clone())));
+        let report = noop_arm.compact_manual(None);
+        assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
+        assert!(!report.rewrote_session);
+        assert!(seen.borrow().compacts.is_empty());
+        assert_eq!(
+            seen.borrow().notices,
+            vec!["compact_noop".to_string()],
+            "the no-op must be wire-visible (I2)"
+        );
+    }
+
+    /// B6: STOP/Ctrl-C during the manual summariser leaves history untouched
+    /// and reports interrupted — the REPL returns to its prompt, no fallback.
+    #[test]
+    fn manual_compact_interrupted_leaves_history_untouched() {
+        struct InterruptedSummariser {
+            token: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for InterruptedSummariser {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.token.cancel();
+                    return Err(RuntimeError::new(
+                        "provider request interrupted by the user",
+                    ));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let mut session = Session::new();
+        for _ in 0..10 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        let original = session.messages.clone();
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            InterruptedSummariser {
+                token: token.clone(),
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000);
+        runtime.with_interrupt_token(token);
+
+        let report = runtime.compact_manual(None);
+
+        assert!(report.interrupted);
+        assert_eq!(report.outcome, CompactionOutcome::SummariserFailed);
+        assert_eq!(
+            runtime.session().messages,
+            original,
+            "history was rewritten despite the interrupt"
+        );
+    }
+
+    /// B10: still over target after a manual compact is REPORTED, not acted
+    /// on — there is no turn between turns to end. `compact_manual` returning
+    /// a report instead of an error IS the "nothing was ended" contract.
+    #[test]
+    fn manual_compact_reports_exhaustion_without_ending_anything() {
+        // 20 x ~1000 estimated tokens against a 600-token target: the
+        // preserved window alone stays over.
+        let mut runtime = runtime_over_budget(20, 4_000);
+        let report = runtime.compact_manual(None);
+
+        // Either summarised variant: the preserved window alone keeps the
+        // session over target, which is the exhaustion this test is about.
+        assert!(matches!(
+            report.outcome,
+            CompactionOutcome::Summarised | CompactionOutcome::SummarisedPartially
+        ));
+        assert!(
+            report.exhausted,
+            "a preserved window over target must report exhaustion"
+        );
+        assert!(!report.interrupted);
+        assert!(report.tokens_after < report.tokens_before);
     }
 
     fn runtime_overflowing_after_compaction(

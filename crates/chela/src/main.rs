@@ -67,7 +67,8 @@ OPTIONS:
         --interactive         Multi-turn mode: read prompts from stdin, one per line.
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
                           REPL: /model [--list|<name>] switches models (the only way they change),
-                          /retry resumes the last failed task.
+                          /retry resumes the last failed task,
+                          /compact [instructions] summarises the conversation now (between turns).
                           A line that is exactly `STOP` or `/stop` cancels the
                           running turn (same as a first Ctrl-C).
                           `/steer <text>` mid-turn injects <text> into the
@@ -1810,6 +1811,11 @@ impl TurnObserver for StreamObserver {
             after_tokens: after,
         });
     }
+    fn on_compact_notice(&mut self, code: &str) {
+        self.emitter.emit_lossy(&Event::CompactNotice {
+            code: code.to_string(),
+        });
+    }
     fn on_phase_change(
         &mut self,
         from: Option<&str>,
@@ -1964,6 +1970,10 @@ impl TurnObserver for CompositeObserver {
     fn on_compact(&mut self, before: usize, after: usize) {
         self.a.on_compact(before, after);
         call_b_safe!(self, on_compact, before, after);
+    }
+    fn on_compact_notice(&mut self, code: &str) {
+        self.a.on_compact_notice(code);
+        call_b_safe!(self, on_compact_notice, code);
     }
     fn on_phase_change(
         &mut self,
@@ -4838,6 +4848,36 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 continue;
             }
+            LineAction::Compact(arg) => {
+                // chela#844 W3-2: manual compaction, between turns — no task
+                // boundary, no turn_start/turn_end. The token re-arm +
+                // TurnGuard mirror a turn's so STOP/Ctrl-C cancels the
+                // summariser (B6) instead of printing the idle hint; the
+                // guard drops before the prompt returns.
+                interrupt_token.reset();
+                let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+                // Round 1 review (the chela#827 round-4 Send-arm shape): the
+                // reset above wipes PlainSignalGuard::drop-cancel, so a signal
+                // thread that died during the blocking stdin read must be
+                // caught here too — else this one summariser round-trip runs
+                // uninterruptible before the loop-top check sees it.
+                if signal_thread.is_dead() {
+                    drop(turn_guard);
+                    on_signal_thread_dead(&text_renderer);
+                    end_reason = Some(EndReason::SignalThreadDead);
+                    final_code = ExitCode::Internal;
+                    break;
+                }
+                let report = runtime.compact_manual(arg);
+                drop(turn_guard);
+                report_manual_compact(&report);
+                // Same as /model: redraw the prompt block after a non-task
+                // command.
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).render_prompt_block();
+                }
+                continue;
+            }
             LineAction::Send(s) => s,
         };
 
@@ -5464,6 +5504,8 @@ enum LineAction {
     Retry,
     /// chela#518: `/model` (None → show chain) or `/model <name>|--list`.
     Model(Option<String>),
+    /// chela#844 W3-2: `/compact` (None → bare) or `/compact <instructions>`.
+    Compact(Option<String>),
     Send(String),
 }
 
@@ -5488,6 +5530,49 @@ fn select_retry_task(
         .map(|t| (t.outcome, t.task_state.clone()))
 }
 
+/// chela#844 W3-2: one always-on stderr line per `/compact` outcome — the
+/// stream-json `compact` event already carries the numbers; this is the
+/// operator's terminal line, and in text mode the only surface. B3, B6 and
+/// B10's exact phrasings live here.
+fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactReport) {
+    use chela_kernel::compact::CompactionOutcome;
+    if report.interrupted {
+        eprintln!("[chela] /compact: interrupted — history untouched, back at the prompt");
+        return;
+    }
+    match report.outcome {
+        CompactionOutcome::NothingToSummarise => {
+            // Round 1 branched on the token delta; round 2 review (I1) replaced
+            // it with the structural fact from `compact_session`: the fallback
+            // adds a `FALLBACK_NOTICE` head while possibly dropping and
+            // truncating nothing, so a REWRITE can leave the estimate unmoved or
+            // HIGHER — the delta test reported "nothing to compact yet" for a
+            // session that was rewritten. `rewrote_session` is the arm; the
+            // true no-op (B3) keeps the old line.
+            if report.rewrote_session {
+                eprintln!(
+                    "[chela] /compact: nothing summarisable — compacted {} -> {} est. \
+                     tokens by fallback",
+                    report.tokens_before, report.tokens_after
+                );
+            } else {
+                eprintln!("[chela] /compact: nothing to compact yet");
+            }
+        }
+        _ => {
+            eprintln!(
+                "[chela] /compact: {} — {} -> {} est. tokens",
+                report.outcome.label(),
+                report.tokens_before,
+                report.tokens_after
+            );
+        }
+    }
+    if report.exhausted {
+        eprintln!("[chela] /compact: still over target after compaction");
+    }
+}
+
 fn classify_line(raw: &str) -> LineAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -5500,6 +5585,14 @@ fn classify_line(raw: &str) -> LineAction {
         LineAction::Model(None)
     } else if let Some(arg) = trimmed.strip_prefix("/model ") {
         LineAction::Model(Some(arg.trim().to_string()))
+    } else if trimmed == "/compact" {
+        // chela#844 W3-2: the bare command carries no instructions.
+        LineAction::Compact(None)
+    } else if let Some(arg) = trimmed.strip_prefix("/compact ") {
+        // B8: a whitespace-only suffix is a bare /compact; B7: every near-miss
+        // (`/compacting`, `/compactx`, mid-sentence) falls through to Send.
+        let arg = arg.trim();
+        LineAction::Compact((!arg.is_empty()).then(|| arg.to_string()))
     } else {
         LineAction::Send(trimmed.to_string())
     }
@@ -8479,6 +8572,40 @@ truncated-stream gap"
         assert_eq!(
             classify_line("/modelfoo"),
             LineAction::Send("/modelfoo".to_string())
+        );
+    }
+
+    // chela#844 W3-2 (B7, B8)
+    #[test]
+    fn classify_line_compact() {
+        assert_eq!(classify_line("/compact"), LineAction::Compact(None));
+        assert_eq!(classify_line("/compact\n"), LineAction::Compact(None));
+        // B8: whitespace-only suffix is a bare /compact.
+        assert_eq!(
+            classify_line("/compact   \t "),
+            LineAction::Compact(None),
+            "trailing whitespace must not become instructions"
+        );
+        assert_eq!(
+            classify_line("/compact keep the API decisions"),
+            LineAction::Compact(Some("keep the API decisions".to_string()))
+        );
+        assert_eq!(
+            classify_line("/compact  two  spaces "),
+            LineAction::Compact(Some("two  spaces".to_string()))
+        );
+        // B7: near-misses are ordinary prompts.
+        assert_eq!(
+            classify_line("/compacting"),
+            LineAction::Send("/compacting".to_string())
+        );
+        assert_eq!(
+            classify_line("/compactx"),
+            LineAction::Send("/compactx".to_string())
+        );
+        assert_eq!(
+            classify_line("please /compact now"),
+            LineAction::Send("please /compact now".to_string())
         );
     }
 

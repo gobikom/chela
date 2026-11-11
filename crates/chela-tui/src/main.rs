@@ -413,12 +413,21 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut ChildStdin>) -> std::io
     Ok(())
 }
 
+/// chela#844 W3-2 (B9): the ONLY lines chela-tui intercepts for itself are
+/// /exit and /quit — every other line, `/compact …` included, is forwarded to
+/// the child `chela --interactive` verbatim, where the REPL's own classifier
+/// decides. Pure so the contract has a test that needs no live child.
+fn intercepted_by_tui(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == "/exit" || trimmed == "/quit"
+}
+
 fn submit(app: &mut App, stdin: Option<&mut ChildStdin>) -> std::io::Result<()> {
     if app.input.is_empty() {
         return Ok(());
     }
     let text = app.input.take();
-    if text.trim() == "/exit" || text.trim() == "/quit" {
+    if intercepted_by_tui(&text) {
         app.quit = true;
         return Ok(());
     }
@@ -526,4 +535,28 @@ fn draw(f: &mut Frame, app: &mut App) {
         ),
     ]);
     f.render_widget(Paragraph::new(status_line), status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::intercepted_by_tui;
+
+    /// chela#844 W3-2 (B9): `/compact …` must NOT be intercepted — it is
+    /// forwarded to the child chela's stdin verbatim, where the REPL's own
+    /// classifier runs it. /exit and /quit stay the only local commands.
+    #[test]
+    fn tui_forwards_compact_line_verbatim() {
+        for line in [
+            "/compact",
+            "/compact keep the API decisions",
+            "/compactx",
+            "hello /compact world",
+            "/model opus",
+        ] {
+            assert!(!intercepted_by_tui(line), "the TUI must forward {line:?}");
+        }
+        for line in ["/exit", "/quit", "  /exit  "] {
+            assert!(intercepted_by_tui(line), "the TUI must intercept {line:?}");
+        }
+    }
 }

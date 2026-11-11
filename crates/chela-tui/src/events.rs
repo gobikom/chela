@@ -142,14 +142,33 @@ pub fn apply(line: &str, live: &mut Live) -> Vec<Logical> {
             ),
             s("  (chela is waiting; this TUI cannot answer yet — ctrl+c, then run chela-tui --plain)", dim()),
         ]],
+        // chela#844 W3-2: reads the wire's before_tokens/after_tokens — this
+        // arm previously read `before`/`after`, keys the wire never sends, so
+        // both numbers rendered empty on every compaction.
         "compact" => vec![vec![s(
             format!(
                 "──── ⟲ compacted {} → {} ────",
-                str_of(&v, "before"),
-                str_of(&v, "after")
+                str_of(&v, "before_tokens"),
+                str_of(&v, "after_tokens")
             ),
             fg(Color::Cyan),
         )]],
+        // chela#844 W3-2 round 2 (I2): the manual /compact outcomes that emit no
+        // `compact` event. Without this arm they were invisible here — the
+        // child's stderr (where the text-mode report line goes) is redirected
+        // to tui-stderr-<pid>.log and shown only when the child exits.
+        "compact_notice" => {
+            let code = str_of(&v, "code");
+            let label = match code.as_str() {
+                "compact_noop" => "nothing to compact yet",
+                "compact_interrupted" => "interrupted — history untouched",
+                other => other,
+            };
+            vec![vec![s(
+                format!("──── ⟲ /compact: {label} ────"),
+                fg(Color::Cyan),
+            )]]
+        }
         "turn_end" => {
             live.busy = false;
             live.tool = None;
@@ -182,5 +201,75 @@ pub fn apply(line: &str, live: &mut Live) -> Vec<Logical> {
             dim(),
         )]],
         other => vec![vec![s(format!("[{other}]"), dim())]],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply, Live};
+
+    /// chela#844 W3-2 (B9): the `compact` event renders the rule line with
+    /// the wire's `before_tokens`/`after_tokens` — the arm previously read
+    /// `before`/`after`, keys the wire never sends, so both numbers rendered
+    /// empty on every compaction.
+    #[test]
+    fn compact_event_renders_the_rule_line() {
+        let mut live = Live {
+            model: String::new(),
+            busy: false,
+            tool: None,
+            turn: 0,
+            cost: 0.0,
+            events: 0,
+            last_event: None,
+        };
+        let lines = apply(
+            r#"{"type":"compact","before_tokens":900,"after_tokens":300}"#,
+            &mut live,
+        );
+        assert_eq!(lines.len(), 1, "the rule line must be exactly one row");
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(text.contains("compacted"), "rule line missing: {text}");
+        assert!(
+            text.contains("900") && text.contains("300"),
+            "token numbers missing: {text}"
+        );
+    }
+
+    /// chela#844 W3-2 round 2 (I2): the manual /compact outcomes that emit no
+    /// `compact` event must render — before this arm they were invisible in
+    /// the TUI (the child's stderr goes to a log file shown only on exit).
+    #[test]
+    fn compact_notice_renders_a_rule_line() {
+        let mut live = Live {
+            model: String::new(),
+            busy: false,
+            tool: None,
+            turn: 0,
+            cost: 0.0,
+            events: 0,
+            last_event: None,
+        };
+        let lines = apply(
+            r#"{"type":"compact_notice","code":"compact_noop"}"#,
+            &mut live,
+        );
+        assert_eq!(lines.len(), 1, "the notice must be exactly one row");
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(text.contains("/compact"), "notice line missing: {text}");
+        assert!(
+            text.contains("nothing to compact yet"),
+            "noop wording missing: {text}"
+        );
+
+        let lines = apply(
+            r#"{"type":"compact_notice","code":"compact_interrupted"}"#,
+            &mut live,
+        );
+        let text: String = lines[0].iter().map(|span| span.content.clone()).collect();
+        assert!(
+            text.contains("interrupted"),
+            "interrupted wording missing: {text}"
+        );
     }
 }
