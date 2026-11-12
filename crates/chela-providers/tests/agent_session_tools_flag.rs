@@ -1,0 +1,82 @@
+//! chela#720 review (security-reviewer, Important #1): `--safe-mode` and `--allowedTools`
+//! don't remove Claude Code's built-in tools (Bash/Edit/Write/WebFetch) — under
+//! `bypassPermissions` they're still callable and never reach chela's PolicyAwareBridge /
+//! HookPolicyEngine. `AgentSession::spawn` must pass `--tools ""` so only the bridge's own
+//! `mcp__chela__*` tools remain reachable.
+
+use std::os::unix::fs::PermissionsExt;
+use tokio::sync::Mutex;
+
+// `CLAUDE_BIN` is a process-global env var; serialize against any other test that sets it.
+// A `tokio::sync::Mutex` (not `std::sync::Mutex`) because the guard is held across the
+// `AgentSession::spawn(...).await` below — holding a std mutex guard across an await point
+// is `clippy::await_holding_lock`, a hard CI error under `-D warnings`.
+static CLAUDE_BIN_LOCK: Mutex<()> = Mutex::const_new(());
+
+#[tokio::test]
+async fn bridge_spawn_passes_empty_tools_flag() {
+    let _guard = CLAUDE_BIN_LOCK.lock().await;
+
+    let dir = std::env::temp_dir().join(format!("chela-720-spawn-tools-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let log = dir.join("argv.log");
+    let fake = dir.join("claude");
+    // Logs each argv entry on its own line (unlike `$*`, `"$@"` keeps an empty
+    // positional argument as its own field instead of dropping it), then idles so
+    // `AgentSession::spawn` (which only wires up pipes, never waits) returns promptly.
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\n: > {log}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log}; done\nwhile :; do sleep 1; done\n",
+            log = log.display()
+        ),
+    )
+    .expect("write fake claude");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let previous_bin = std::env::var_os("CLAUDE_BIN");
+    unsafe { std::env::set_var("CLAUDE_BIN", &fake) };
+
+    let session =
+        chela_providers::agent_sdk::AgentSession::spawn("agent/claude-sonnet-5", None, &[]).await;
+
+    match previous_bin {
+        Some(value) => unsafe { std::env::set_var("CLAUDE_BIN", value) },
+        None => unsafe { std::env::remove_var("CLAUDE_BIN") },
+    }
+
+    let session = session.expect("bridge spawn succeeds against a fake claude binary");
+
+    // Poll for the log WHILE the session (and its kill_on_drop child) is still alive, and
+    // wait for it to go quiet (unchanged across two consecutive reads) rather than merely
+    // non-empty: the fake script appends one argv entry per `printf` call, so a lone
+    // non-empty check can catch it mid-write and read a truncated prefix. Dropping the
+    // session before polling has the same truncation risk from the other direction —
+    // kill_on_drop's SIGKILL can land before the forked shell is even scheduled — so the
+    // drop happens only after the content is seen stable.
+    let mut lines = Vec::new();
+    let mut previous = String::new();
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let Ok(contents) = std::fs::read_to_string(&log) else {
+            continue;
+        };
+        if !contents.is_empty() && contents == previous {
+            lines = contents.lines().map(str::to_string).collect();
+            break;
+        }
+        previous = contents;
+    }
+    drop(session); // kill_on_drop(true) tears the fake down now that the log is captured
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let tools_idx = lines
+        .iter()
+        .position(|a| a == "--tools")
+        .unwrap_or_else(|| panic!("--tools not found in spawn argv: {lines:?}"));
+    assert_eq!(
+        lines.get(tools_idx + 1).map(String::as_str),
+        Some(""),
+        "--tools must be followed by an empty string (disables all built-in tools): {lines:?}"
+    );
+}

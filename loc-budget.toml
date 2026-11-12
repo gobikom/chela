@@ -434,7 +434,12 @@ chela-kernel = 10335
 # 12267 -> 12268 (chela#827 PR-C): the module doc comment's "up-to-300s" framing was
 # factually wrong (no runtime cap exists pre-PR) — widened by one line to say so
 # accurately. +1, measured before/after.
-chela-tools = 12268
+# 12268 -> 12277 (chela#720, review round 1 fix): PolicyAwareBridge::call_tool's
+# task-state dispatch (`is_task_tool`) moved to run AFTER the policy/hook decision
+# instead of before it — the old order let set_task_goal/update_task_ac/task_phase
+# bypass a configured PreToolUse hook silently on the bridge path (silent-failure-
+# hunter Important). +9, measured before (12268) and after (12277) via loc-gate.sh.
+chela-tools = 12277
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -490,7 +495,12 @@ chela-tools = 12268
 # 7576 -> 7585 (PR-3 review round 3): anchor/alias pre-scan rejection — a ~12 KiB
 # anchor-doubling document (billion-laughs) passed both caps with flow depth 1; the
 # validated grammar charsets never contain & or *. Includes the rejection test.
-chela-providers = 7585
+# 7585 -> 7592 (chela#720, review round 1 fix): AgentSession::spawn's Claude Code
+# invocation now passes `--tools ""` so the built-in Bash/Edit/Write/WebFetch tools
+# are disabled under bypassPermissions — without it they bypassed PolicyAwareBridge/
+# HookPolicyEngine entirely (security-reviewer Important #1). +7, measured before
+# (7585) and after (7592) via loc-gate.sh.
+chela-providers = 7592
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1059,7 +1069,12 @@ chela-tui = 4500
 # 8725 -> 8733 (chela#844 W3-4): validate_compact_hooks startup call for
 # `post_compact`, mirroring the existing PreCompact call. +8, measured before
 # (8725) and after (8733) via loc-gate.sh.
-chela = 8733
+# 8733 -> 8743 (chela#720, base fix — not a round-1 review finding): build_runtime_with_emitter now wraps
+# bridge_policy in HookPolicyEngine when hooks are configured, mirroring the direct
+# path's existing wrap — without it a configured PreToolUse hook never fired for any
+# tool call an agent/ model made through the agent/+MCP bridge. +10, measured before
+# (8733) and after (8743) via loc-gate.sh.
+chela = 8743
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

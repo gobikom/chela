@@ -2720,20 +2720,15 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
         // chela#285 review (H1/H2): task-state tools are control-plane calls
         // the runtime handles on the direct path; here the bridge applies them
         // to the same task state via the kernel's shared parser — no silent ack.
-        if is_task_state_tool(&internal_name) {
-            let mut state = self
-                .task_state_update
-                .take()
-                .or_else(|| self.task_state_context.clone());
-            let (output, is_error, _mutated) =
-                apply_task_tool_call(&mut state, &internal_name, input);
-            self.task_state_update = state;
-            return if is_error {
-                chela_kernel::BridgeCallResult::ToolError(output)
-            } else {
-                chela_kernel::BridgeCallResult::Ok(output)
-            };
-        }
+        //
+        // chela#720 review (silent-failure-hunter, Important): `is_task_tool` is only
+        // a dispatch flag now, checked AFTER the policy/hook decision below — mirrors
+        // conversation.rs's `PolicyDecision::Allow if is_task_tool` ordering. The old
+        // code dispatched set_task_goal/update_task_ac/task_phase before `self.policy_engine`
+        // (wrapped in `HookPolicyEngine` when hooks are configured) ever ran, so a
+        // broadly-matching PreToolUse hook silently never fired for these three tools on
+        // the bridge path even though it fires for them on the direct path.
+        let is_task_tool = is_task_state_tool(&internal_name);
         let ctx = self.policy_context_for_call();
         let original = input;
         let (decision, input) = match &self.approvals {
@@ -2765,6 +2760,20 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
             );
         }
         match decision {
+            chela_policy::PolicyDecision::Allow if is_task_tool => {
+                let mut state = self
+                    .task_state_update
+                    .take()
+                    .or_else(|| self.task_state_context.clone());
+                let (output, is_error, _mutated) =
+                    apply_task_tool_call(&mut state, &internal_name, input);
+                self.task_state_update = state;
+                if is_error {
+                    chela_kernel::BridgeCallResult::ToolError(output)
+                } else {
+                    chela_kernel::BridgeCallResult::Ok(output)
+                }
+            }
             chela_policy::PolicyDecision::Allow => {
                 // chela#651 P1a-int: in bridge mode too, a tool the interrupt
                 // cannot pre-empt is reported `interrupt_pending` while it runs.
@@ -5918,6 +5927,63 @@ mod tests {
             assert!(
                 matches!(&result, BridgeCallResult::ToolError(msg) if msg.contains("set_task_goal")),
                 "task tool with no state must error loudly, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn task_tool_call_is_denied_by_policy_in_bridge_mode() {
+            // chela#720 review (silent-failure-hunter, Important): task-state tools used
+            // to dispatch to apply_task_tool_call() BEFORE the policy/hook decision ever
+            // ran, so no policy -- PreToolUse hooks included -- could ever block them
+            // through the bridge. A policy that denies set_task_goal must now be
+            // consulted, the same as for any other bridge tool call.
+            use std::path::PathBuf;
+
+            use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+            use serde_json::Value;
+
+            struct DenyTaskTools;
+            impl PolicyEngine for DenyTaskTools {
+                fn check(
+                    &self,
+                    tool_name: &str,
+                    _input: &Value,
+                    _ctx: Option<&PolicyContext>,
+                ) -> PolicyDecision {
+                    if tool_name == "set_task_goal" {
+                        PolicyDecision::Deny {
+                            policy_id: "deny-task-tools".to_string(),
+                            reason: "blocked for test".to_string(),
+                        }
+                    } else {
+                        PolicyDecision::Allow
+                    }
+                }
+                fn policy_id(&self) -> &'static str {
+                    "deny-task-tools"
+                }
+            }
+
+            let executor = ChelaToolExecutor::new();
+            let ctx = chela_policy::PolicyContext {
+                cwd: PathBuf::from("/tmp"),
+                ..chela_policy::PolicyContext::default()
+            };
+            let mut bridge = PolicyAwareBridge::new(executor, Box::new(DenyTaskTools), Some(ctx));
+            bridge.set_task_state_context(Some(TaskState::new("test goal")));
+
+            let result = bridge.call_tool(
+                "set_task_goal",
+                r#"{"goal":"ship it","acceptance_criteria":[{"id":"ac1","description":"works"}]}"#,
+            );
+            assert!(
+                matches!(&result, BridgeCallResult::PolicyDenied { policy_id, .. }
+                    if policy_id == "deny-task-tools"),
+                "a policy denial on a task-state tool must be honored, got {result:?}"
+            );
+            assert!(
+                bridge.take_task_state_update().is_none(),
+                "a denied task-state tool call must not mutate task state"
             );
         }
     }

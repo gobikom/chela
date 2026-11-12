@@ -697,7 +697,14 @@ impl AgentSession {
             .arg("bypassPermissions")
             .arg("--strict-mcp-config")
             .arg("--mcp-config")
-            .arg(json!({"mcpServers": {"chela": {"type": "sdk", "name": "chela"}}}).to_string());
+            .arg(json!({"mcpServers": {"chela": {"type": "sdk", "name": "chela"}}}).to_string())
+            // chela#720 review (security-reviewer, Important #1): `--safe-mode` and
+            // `--allowedTools` don't remove Claude Code's built-in tools (Bash/Edit/Write/
+            // WebFetch) — under bypassPermissions they're all still callable and never reach
+            // chela's PolicyAwareBridge/HookPolicyEngine. `--tools ""` disables the built-in
+            // set entirely; the bridge's own tools are re-added below via `mcp__chela__*`.
+            .arg("--tools")
+            .arg("");
 
         if !allowed_tools.is_empty() {
             cmd.arg("--allowedTools").arg(allowed_tools.join(","));

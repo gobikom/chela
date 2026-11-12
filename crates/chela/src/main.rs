@@ -3160,6 +3160,16 @@ fn build_runtime_with_emitter(
                 };
             let bridge_policy: Box<dyn PolicyEngine> =
                 Box::new(PhasePolicyLayer::new(bridge_with_overrides));
+            // chela#720: the bridge path built a policy chain structurally parallel to the
+            // direct path's but never wrapped it in HookPolicyEngine, so a configured
+            // PreToolUse hook silently never fired for any tool call an agent/ model made
+            // through the agent/+MCP bridge. Mirror the direct path's wrap (above, where
+            // `policy_engine` is wrapped when `hook_engine.has_hooks()`).
+            let bridge_policy: Box<dyn PolicyEngine> = if hook_engine.has_hooks() {
+                Box::new(HookPolicyEngine::new(bridge_policy, hook_engine.clone()))
+            } else {
+                bridge_policy
+            };
             let bridge = chela_tools::PolicyAwareBridge::new(
                 bridge_executor,
                 bridge_policy,
