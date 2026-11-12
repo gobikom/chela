@@ -92,8 +92,10 @@ fn wait_exit(child: &mut Child, stderr: &Stderr, limit: Duration) {
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let report = timeout_report(child, stderr);
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Err(e) = child.kill() {
+                    eprintln!("wait_exit: kill(pid {}) failed: {e}", child.id());
+                }
+                reap_after_kill(child);
                 panic!("the kernel did not exit within {limit:?} after `end`; {report}");
             }
             Err(error) => panic!("cannot wait for the kernel: {error}"),
@@ -654,7 +656,6 @@ fn a_missing_event_still_fails_the_test() {
 /// A process that never exits is killed and fails the test within the limit —
 /// `finish` can no longer hang until a CI job timeout cancels the run.
 #[test]
-#[should_panic(expected = "did not exit within")]
 fn a_kernel_that_never_exits_fails_the_test() {
     let mut child = Command::new("sleep")
         .arg("60")
@@ -662,7 +663,22 @@ fn a_kernel_that_never_exits_fails_the_test() {
         .spawn()
         .expect("spawn sleep");
     let stderr = Stderr::drain(&mut child);
-    wait_exit(&mut child, &stderr, Duration::from_secs(1));
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_exit(&mut child, &stderr, Duration::from_secs(1));
+    }));
+    let reaped = child.try_wait().expect("child status").is_some();
+    if !reaped {
+        child.kill().expect("kill unreaped test child");
+        reap_after_kill(&mut child);
+    }
+    assert!(reaped, "wait_exit must kill and reap its timed-out child");
+    let error = failure.expect_err("wait_exit must fail after its deadline");
+    let message = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&str>().copied())
+        .expect("panic message");
+    assert!(message.contains("did not exit within"), "{message}");
 }
 
 /// chela#702 class, forced: the kernel writes a denied call's `tool_result` before

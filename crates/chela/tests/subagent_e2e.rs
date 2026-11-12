@@ -120,13 +120,24 @@ enum Parent {
 
 /// Parent (offers `agent`) per `Parent`. Child (does not): `write_file` first, then its
 /// report, after `child_delay`.
-fn mock(parent_mode: Parent, agent_input: Value, child_delay: Duration) -> String {
+fn mock(
+    parent_mode: Parent,
+    agent_input: Value,
+    child_delay: Duration,
+    child_observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    mock_failed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let child_started =
+        std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let agent_input = agent_input.clone();
+            let child_started = child_started.clone();
+            let child_observed = child_observed.clone();
+            let mock_failed = mock_failed.clone();
             std::thread::spawn(move || {
                 let Some(body) = read_request(&mut stream) else {
                     return;
@@ -134,7 +145,39 @@ fn mock(parent_mode: Parent, agent_input: Value, child_delay: Duration) -> Strin
                 let results = body.matches(r#""type":"tool_result""#).count();
                 let parent = body.contains(r#""name":"agent""#);
                 if !parent {
+                    // Notify the parent response only after the child's first model
+                    // request arrived; no scheduling-dependent sleep is needed to
+                    // establish that the child actually started before `done`.
+                    let (started, ready) = &*child_started;
+                    *started.lock().unwrap() = true;
+                    ready.notify_all();
                     std::thread::sleep(child_delay);
+                }
+                if parent && matches!(parent_mode, Parent::BackgroundThenDone) && results > 0 {
+                    let (started, ready) = &*child_started;
+                    let (started, _) = ready
+                        .wait_timeout_while(started.lock().unwrap(), LIMIT, |started| !*started)
+                        .unwrap();
+                    if !*started {
+                        if let Some(failed) = &mock_failed {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        return;
+                    }
+                    if let Some(observed) = child_observed {
+                        // The test checks /proc after obtaining the PID, before the
+                        // parent receives done; a failed precondition cannot pass vacuously.
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !observed.load(std::sync::atomic::Ordering::Acquire) {
+                            if Instant::now() >= deadline {
+                                if let Some(failed) = &mock_failed {
+                                    failed.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                 }
                 let reply = match (parent, parent_mode, results) {
                     (true, Parent::One, 0) => tool_call_sse("agent", &agent_input),
@@ -206,7 +249,7 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
         "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
     )
     .expect("definition");
-    let url = mock(mode, agent_input, child_delay);
+    let url = mock(mode, agent_input, child_delay, None, None);
     let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([
             "-p",
@@ -412,6 +455,8 @@ fn killing_the_parent_takes_the_subagent_with_it() {
         Parent::One,
         json!({"subagent_type": "rev", "description": "d", "prompt": "p"}),
         Duration::from_secs(60),
+        None,
+        None,
     );
     let mut parent = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([
@@ -567,10 +612,14 @@ fn a_background_agent_still_running_at_done_does_not_outlive_the_parent() {
     )
     .expect("definition");
     // The child's first model call hangs for 120 s: it only ends if it is killed.
+    let child_observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mock_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let url = mock(
         Parent::BackgroundThenDone,
         json!({"subagent_type": "rev", "description": "d", "prompt": "p", "run_in_background": true}),
         Duration::from_secs(120),
+        Some(child_observed.clone()),
+        Some(mock_failed.clone()),
     );
     let mut parent = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([
@@ -599,10 +648,9 @@ fn a_background_agent_still_running_at_done_does_not_outlive_the_parent() {
         .spawn()
         .expect("spawn chela");
     let child_pid = wait_for_child_pid(&root);
-    assert!(
-        alive(child_pid),
-        "the subagent runs while the parent decides"
-    );
+    assert!(alive(child_pid), "the child exited before done was sent");
+    child_observed.store(true, std::sync::atomic::Ordering::Release);
+    // The mock sends `done` only after this liveness precondition is observed.
     // The parent finishes on its own, through `done`, without waiting for the child.
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -625,6 +673,10 @@ fn a_background_agent_still_running_at_done_does_not_outlive_the_parent() {
         unsafe { libc::kill(child_pid as i32, libc::SIGKILL) };
     }
     cleanup(&root);
+    assert!(
+        !mock_failed.load(std::sync::atomic::Ordering::Acquire),
+        "mock never observed the child request and liveness before done"
+    );
     assert!(status.success(), "the parent ended through done: {status}");
     assert!(!survived, "the background subagent outlived its parent");
 }

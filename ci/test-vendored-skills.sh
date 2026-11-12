@@ -69,7 +69,10 @@ command -v bun >/dev/null 2>&1 || fail "bun not on PATH — the vendored gate te
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 for tree in "$CLAUDE" "$CODEX"; do
-  out=$(TMPDIR="$scratch" bun test "./$tree/gate/scripts/__tests__/" 2>&1) || { echo "$out" | tail -20; fail "gate tests failed under $tree"; }
+  # Bun's default 5000 ms is a per-test wall-clock budget, not a CPU budget;
+  # plan-walk --verify spawns a second Bun process. Allow 30 s under CI contention
+  # while still failing a hung gate test rather than silently skipping it.
+  out=$(TMPDIR="$scratch" bun test --timeout 30000 "./$tree/gate/scripts/__tests__/" 2>&1) || { echo "$out" | tail -20; fail "gate tests failed under $tree"; }
   grep -qE '^ *[1-9][0-9]* pass' <<<"$out" || { echo "$out" | tail -5; fail "no tests collected under $tree/gate/scripts/__tests__"; }
   grep -qE '^ *0 fail' <<<"$out" || { echo "$out" | tail -20; fail "gate tests reported failures under $tree"; }
 done

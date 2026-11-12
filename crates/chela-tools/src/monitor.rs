@@ -1688,21 +1688,29 @@ mod tests {
     fn ac2_check_reports_pending_has_more_dropped_remaining() {
         let mut sup = MonitorSupervisor::new();
         let id = sup
-            .start(&start_input("echo out; echo err >&2; sleep 5", 30), None)
+            .start(&start_input("echo out; echo err >&2; sleep 300", 300), None)
             .expect("start");
-        let mut result = None;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while result.is_none() && Instant::now() < deadline {
+        // No output notification is exposed to callers: the reader polls a nonblocking
+        // pipe and check consumes pages. Back off while waiting for both streams,
+        // with a generous failure backstop for a heavily contended CI runner.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut pause = Duration::from_millis(10);
+        let mut output = String::new();
+        let r = loop {
             let r = sup.check(&id).expect("check");
-            if r.output.contains("out") && r.output.contains("err") {
-                result = Some(r);
-            } else {
-                std::thread::sleep(Duration::from_millis(100));
+            output.push_str(&r.output);
+            if output.contains("out") && output.contains("err") {
+                break r;
             }
-        }
-        let r = result.expect("output never appeared");
+            assert!(
+                Instant::now() < deadline,
+                "output never appeared: {output:?}"
+            );
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(250));
+        };
         assert!(
-            r.remaining_secs.is_some_and(|s| s <= 30),
+            r.remaining_secs.is_some_and(|s| s <= 300),
             "{:?}",
             r.remaining_secs
         );
