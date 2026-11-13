@@ -1074,7 +1074,21 @@ chela-tui = 4500
 # path's existing wrap — without it a configured PreToolUse hook never fired for any
 # tool call an agent/ model made through the agent/+MCP bridge. +10, measured before
 # (8733) and after (8743) via loc-gate.sh.
-chela = 8743
+# 8743 -> 8770 (chela#814/#834, a loc_bump): bridge-mode primary dropping extra_tools
+# (#814) required its own if/else branching, ~7 lines, present even before the fix-loop
+# (CI was already red, chela at 8740 over by 7, at this PR's prior commit c6ca93e, so
+# this is a pre-existing structural need, not new bloat). Round-1 review then raised an
+# Important finding requiring that branching be extracted into its own testable function
+# (apply_bridge_and_extra_tools), adding ~10-13 lines of function-wrapper boilerplate
+# which cannot be trimmed below the gate (floor measured at 8744 against the pre-bump
+# 8733 baseline; comment trimming alone was tried and confirmed insufficient). Measured
+# before (8743, this PR's base) and after merging this bump into chela#857's head
+# (8763) via loc-gate.sh: 8770 is a plus-27 bump from 8743, a margin of 7 over the
+# measured need. Budgets table only, this PR never touches loc-envelope.toml and
+# never raises the total cap (54867 of 54978 after this bump, unchanged max), so
+# it is a loc_bump decided by Merger, not an envelope_raise.
+# No other crate's cap is lowered.
+chela = 8770
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
