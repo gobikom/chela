@@ -2575,6 +2575,35 @@ fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     build_runtime_with_emitter(options, None)
 }
 
+/// chela#814 (review R1 on PR #857, Important finding): extracted from the Anthropic
+/// arm's bridge/extra_tools branching in `build_runtime_with_emitter` so the real
+/// call-site logic is unit-testable without the full runtime-build plumbing — the
+/// original bug was this exact branching forgetting to chain `with_extra_tools()`
+/// after `with_bridge()`, so reverting this function to plain `client.with_bridge(bridge)`
+/// must fail `anthropic_bridge_arm_carries_extra_tools` below.
+fn apply_bridge_and_extra_tools(
+    client: AnthropicRuntimeClient,
+    bridge: Option<chela_tools::PolicyAwareBridge>,
+    extra_tools: Vec<chela_rpc::McpToolDef>,
+) -> AnthropicRuntimeClient {
+    if let Some(bridge) = bridge {
+        // chela#814: the bridge arm must also carry extra_tools (the
+        // `skill` tool, MCP server tools) — with_bridge alone leaves
+        // extra_tools() empty even though bridge.list_tools() is live,
+        // so the model never sees those tool names/schemas.
+        let client = client.with_bridge(bridge);
+        if extra_tools.is_empty() {
+            client
+        } else {
+            client.with_extra_tools(extra_tools)
+        }
+    } else if extra_tools.is_empty() {
+        client
+    } else {
+        client.with_extra_tools(extra_tools)
+    }
+}
+
 /// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
 /// THAT emitter (the session spool), so every kernel event shares its seq
 /// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
@@ -3408,15 +3437,7 @@ fn build_runtime_with_emitter(
             ) {
                 Ok(client) => {
                     let client = client.with_redactor(secret_redactor.clone());
-                    let client = if let Some(bridge) = bridge {
-                        // Known gap: extra_tools() stays empty here even though the bridge's
-                        // own tools are live via bridge.list_tools() — tracked in chela#814.
-                        client.with_bridge(bridge)
-                    } else if extra_tools.is_empty() {
-                        client
-                    } else {
-                        client.with_extra_tools(extra_tools)
-                    };
+                    let client = apply_bridge_and_extra_tools(client, bridge, extra_tools);
                     Box::new(client)
                 }
                 Err(error) => {
@@ -6510,6 +6531,42 @@ mod tests {
         assert!(
             !engine.has_hooks(),
             "policy wrapper is selected only by has_hooks"
+        );
+    }
+
+    /// chela#814 (review R1 on PR #857, Important finding): calls the REAL call-site
+    /// function (`super::apply_bridge_and_extra_tools`, extracted verbatim from the
+    /// Anthropic arm of `build_runtime_with_emitter`), not a hand-rolled duplicate of
+    /// its branching — reverting that function to plain `client.with_bridge(bridge)`
+    /// (the original chela#814 bug) makes this test fail.
+    #[test]
+    fn anthropic_bridge_arm_carries_extra_tools() {
+        use chela_kernel::ApiClient as _;
+
+        let bridge = chela_tools::PolicyAwareBridge::new(
+            chela_tools::ChelaToolExecutor::new(),
+            Box::new(chela_policy::AllowAllPolicy),
+            None,
+        );
+        let client = chela_tools::AnthropicRuntimeClient::with_auth(
+            chela_providers::AuthSource::None,
+            "agent/claude-sonnet-5",
+            chela_kernel::LoopConfig::default(),
+            std::collections::BTreeSet::new(),
+        )
+        .expect("agent/ model construction cannot fail");
+        let extra_tools = vec![chela_rpc::McpToolDef {
+            name: "bridge-tool".to_string(),
+            description: "test tool".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+
+        let client = super::apply_bridge_and_extra_tools(client, Some(bridge), extra_tools);
+
+        assert_eq!(
+            client.extra_tools().len(),
+            1,
+            "the bridge arm must carry extra_tools even when a bridge is also configured (chela#814)"
         );
     }
 

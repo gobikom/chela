@@ -5309,6 +5309,28 @@ mod tests {
             1,
             "FallbackApiClient must forward the active client's extra_tools"
         );
+
+        // chela#814: with_bridge() alone used to leave extra_tools() empty even
+        // though the bridge's own tools are live via bridge.list_tools() — the
+        // bridge arm must also chain with_extra_tools() like every other provider.
+        use crate::PolicyAwareBridge;
+        use chela_policy::AllowAllPolicy;
+        let bridge =
+            PolicyAwareBridge::new(ChelaToolExecutor::new(), Box::new(AllowAllPolicy), None);
+        let anthropic_with_bridge = AnthropicRuntimeClient::with_auth(
+            AuthSource::None,
+            "agent/claude-sonnet-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("agent/ model construction cannot fail")
+        .with_bridge(bridge)
+        .with_extra_tools(vec![sample_tool("bridge-tool")]);
+        assert_eq!(
+            anthropic_with_bridge.extra_tools().len(),
+            1,
+            "AnthropicRuntimeClient must carry extra_tools even when a bridge is also configured (chela#814)"
+        );
     }
 
     #[test]
