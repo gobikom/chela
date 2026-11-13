@@ -31,6 +31,8 @@ use crate::prompt::render_task_state;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
     pub system_prompt: Vec<String>,
+    /// chela#862: per-iteration state travels after cached history, not in system_prompt.
+    pub task_state: Option<String>,
     pub messages: Vec<ConversationMessage>,
 }
 
@@ -4659,12 +4661,10 @@ where
 
             self.observer.on_turn_start(self.turn_number);
 
-            let mut effective_prompt = self.system_prompt.clone();
-            if let Some(state) = &self.task_state {
-                effective_prompt.push(render_task_state(state));
-            }
+            // chela#862: AC updates never invalidate the cached system+history prefix.
             let request = ApiRequest {
-                system_prompt: effective_prompt,
+                system_prompt: self.system_prompt.clone(),
+                task_state: self.task_state.as_ref().map(render_task_state),
                 messages: self.session.messages.clone(),
             };
             self.api_client
@@ -12423,14 +12423,14 @@ for line in sys.stdin:
         name: &'static str,
         input: String,
         calls: usize,
-        observed_prompt: Rc<RefCell<Vec<String>>>,
+        observed_prompt: Rc<RefCell<Vec<ApiRequest>>>,
     }
 
     impl ApiClient for OneToolThenStop {
         fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.calls += 1;
             if self.calls == 1 {
-                *self.observed_prompt.borrow_mut() = request.system_prompt;
+                self.observed_prompt.borrow_mut().push(request);
                 Ok(finished(vec![
                     AssistantEvent::ToolUse {
                         id: "tool-1".to_string(),
@@ -12464,7 +12464,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn runtime_restores_task_state_and_injects_it_into_system_prompt() {
+    fn runtime_restores_task_state_and_sends_it_separately() {
         let observed = Rc::new(RefCell::new(Vec::new()));
         let mut session = Session::new();
         session.task_state = Some(sample_task_state(TaskPhase::Executing));
@@ -12486,11 +12486,62 @@ for line in sys.stdin:
         );
 
         let _summary = runtime.run_turn("go").expect("turn succeeds");
-        let prompt = observed.borrow().join("\n");
-        assert!(prompt.contains("# Current Task State"), "{prompt}");
-        assert!(prompt.contains("Phase: executing"), "{prompt}");
-        assert!(prompt.contains("Goal: ship task state"), "{prompt}");
-        assert!(prompt.contains("[ ] AC1: state visible"), "{prompt}");
+        let requests = observed.borrow();
+        let request = &requests[0];
+        assert_eq!(request.system_prompt, ["base"]);
+        let state = request
+            .task_state
+            .as_deref()
+            .expect("task state travels separately");
+        assert!(state.contains("# Current Task State"), "{state}");
+        assert!(state.contains("Phase: executing"), "{state}");
+        assert!(state.contains("Goal: ship task state"), "{state}");
+        assert!(state.contains("[ ] AC1: state visible"), "{state}");
+    }
+
+    #[test]
+    fn task_state_change_keeps_system_prompt_identical() {
+        struct Observe(Rc<RefCell<Vec<ApiRequest>>>);
+        impl ApiClient for Observe {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0.borrow_mut().push(request);
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut session = Session::new();
+        session.task_state = Some(sample_task_state(TaskPhase::Executing));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            Observe(observed.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        );
+        runtime.run_turn("first").expect("first turn");
+        let update = crate::apply_task_tool_call(
+            &mut runtime.task_state,
+            chela_policy::UPDATE_TASK_AC_TOOL,
+            r#"{"id":"AC1","status":"passed"}"#,
+        );
+        assert_eq!(
+            runtime.task_state.as_ref().unwrap().acceptance_criteria[0].status,
+            AcStatus::Passed,
+            "{update:?}"
+        );
+        runtime.session.task_state = runtime.task_state.clone();
+        runtime.run_turn("second").expect("second turn");
+        let requests = observed.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].system_prompt, requests[1].system_prompt);
+        assert_eq!(requests[0].system_prompt, ["base"]);
+        let before = requests[0].task_state.as_deref().expect("first state");
+        let after = requests[1].task_state.as_deref().expect("second state");
+        assert!(before.contains("[ ] AC1"), "{before}");
+        assert!(after.contains("[x] AC1"), "{after}");
     }
 
     /// chela#285 review: agent/subprocess bridge-mode regression. The client
@@ -12501,15 +12552,13 @@ for line in sys.stdin:
     struct BridgeSimulatingClient {
         calls: usize,
         pushed_context: Vec<Option<TaskState>>,
-        observed_prompt: Rc<RefCell<Vec<String>>>,
+        observed_prompt: Rc<RefCell<Vec<ApiRequest>>>,
     }
 
     impl ApiClient for BridgeSimulatingClient {
         fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             self.calls += 1;
-            self.observed_prompt
-                .borrow_mut()
-                .push(request.system_prompt.join("\n"));
+            self.observed_prompt.borrow_mut().push(request);
             if self.calls == 1 {
                 // Model (subprocess) calls set_task_goal through the bridge.
                 Ok(finished(vec![
@@ -12583,21 +12632,15 @@ for line in sys.stdin:
         assert_eq!(runtime.session.task_state, runtime.task_state);
         assert_eq!(state.acceptance_criteria[0].id, "AC1");
 
-        // The reviewer's assertion 2: the NEXT request's prompt carries it.
+        // chela#862: the next request carries the bridge state outside system prompt.
         runtime.run_turn("continue").expect("turn 2 succeeds");
-        let prompts = observed.borrow();
-        assert_eq!(prompts.len(), 2, "two turns observed");
-        assert!(
-            !prompts[0].contains("Current Task State"),
-            "turn-1 prompt must not yet carry state: {:?}",
-            prompts[0]
-        );
-        assert!(
-            prompts[1].contains("Current Task State"),
-            "{:?}",
-            prompts[1]
-        );
-        assert!(prompts[1].contains("Goal: bridge-set goal"));
+        let requests = observed.borrow();
+        assert_eq!(requests.len(), 2, "two turns observed");
+        assert_eq!(requests[0].system_prompt, requests[1].system_prompt);
+        assert!(requests[0].task_state.is_none());
+        let state = requests[1].task_state.as_deref().expect("bridge-set state");
+        assert!(state.contains("Current Task State"), "{state}");
+        assert!(state.contains("Goal: bridge-set goal"), "{state}");
     }
 
     #[test]

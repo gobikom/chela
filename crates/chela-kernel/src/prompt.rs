@@ -304,6 +304,13 @@ impl SystemPromptBuilder {
     }
 }
 
+/// chela#862: the task state changes per iteration, so it must be framed at
+/// the request tail rather than interpreted as a new operator instruction.
+#[must_use]
+pub fn wrap_task_state(state: &str) -> String {
+    format!("[chela control plane: current task state, not a new user message — do not reply to it]\n{state}")
+}
+
 /// Render the structured task state into a compact model-facing prompt section.
 ///
 /// This is appended every turn when a task exists (chela#285 AC3). It is

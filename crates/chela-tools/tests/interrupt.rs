@@ -228,6 +228,7 @@ fn interrupt_drops_a_stalled_provider_stream_at_once() {
     let start = Instant::now();
     let result = client.stream(ApiRequest {
         system_prompt: vec!["interrupt test".to_string()],
+        task_state: None,
         messages: vec![ConversationMessage::user_text("hello")],
     });
     let elapsed = start.elapsed();

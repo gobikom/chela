@@ -50,8 +50,8 @@ pub use conversation::{
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
-    load_system_prompt, prepend_bullets, render_task_state, strip_boundary_marker, ContextFile,
-    ProjectContext, PromptBuildError, SystemPromptBuilder, PLANNING_GUIDANCE,
+    load_system_prompt, prepend_bullets, render_task_state, strip_boundary_marker, wrap_task_state,
+    ContextFile, ProjectContext, PromptBuildError, SystemPromptBuilder, PLANNING_GUIDANCE,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};

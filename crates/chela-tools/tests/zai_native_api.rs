@@ -88,6 +88,7 @@ fn a_live_zai_turn_streams_text_and_reports_usage() {
     let events = client
         .stream(ApiRequest {
             system_prompt: vec!["Answer in as few words as possible.".to_string()],
+            task_state: None,
             messages: vec![ConversationMessage::user_text("reply with exactly: OK")],
         })
         .expect("a live turn against z.ai must succeed");

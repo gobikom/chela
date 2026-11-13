@@ -353,6 +353,7 @@ mod tests {
     fn request() -> ApiRequest {
         ApiRequest {
             system_prompt: Vec::new(),
+            task_state: None,
             messages: Vec::new(),
         }
     }

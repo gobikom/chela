@@ -609,6 +609,7 @@ fn summarise<C: ApiClient>(
     }
     let request = ApiRequest {
         system_prompt: vec![SUMMARY_SYSTEM.to_string()],
+        task_state: None,
         messages: vec![ConversationMessage::user_text(user_message)],
     };
     let (events, provider_finished) = match client.stream(request) {

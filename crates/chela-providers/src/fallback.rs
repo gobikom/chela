@@ -872,6 +872,7 @@ mod tests {
     fn request() -> ApiRequest {
         ApiRequest {
             system_prompt: Vec::new(),
+            task_state: None,
             messages: Vec::new(),
         }
     }
@@ -1700,6 +1701,7 @@ mod tests {
         // The active client fails at once (non-retryable: no in-loop rollback).
         let result = fb.stream(ApiRequest {
             system_prompt: Vec::new(),
+            task_state: None,
             messages: Vec::new(),
         });
         assert!(result.is_err(), "fixture: the active client must fail");

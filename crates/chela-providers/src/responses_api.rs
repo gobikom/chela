@@ -282,6 +282,7 @@ pub fn tools_to_responses(tools: &[ToolDefinition]) -> Vec<Value> {
 pub fn messages_to_responses_input(
     system: Option<&str>,
     messages: &[chela_context::ConversationMessage],
+    task_state: Option<&str>,
 ) -> Vec<Value> {
     use chela_context::{ContentBlock, MessageRole};
 
@@ -329,6 +330,10 @@ pub fn messages_to_responses_input(
                 }
             }
         }
+    }
+    // chela#862: the control plane follows all cached session items, including tool output.
+    if let Some(state) = task_state {
+        input.push(json!({ "role": "user", "content": chela_kernel::wrap_task_state(state) }));
     }
     input
 }
@@ -536,7 +541,7 @@ mod tests {
                 "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
             ),
         ];
-        let input = messages_to_responses_input(None, &messages);
+        let input = messages_to_responses_input(None, &messages, None);
         assert_eq!(input.len(), 3, "{input:?}");
         assert_eq!(input[1]["type"], "function_call_output");
         assert_eq!(
@@ -608,6 +613,37 @@ mod tests {
     }
 
     #[test]
+    fn responses_input_task_state_last_and_prefix_stable() {
+        let user = [ConversationMessage::user_text("go")];
+        let plain = messages_to_responses_input(Some("sys"), &user, None);
+        let first = messages_to_responses_input(Some("sys"), &user, Some("[ ] AC1"));
+        let second = messages_to_responses_input(Some("sys"), &user, Some("[x] AC1"));
+        assert_eq!(first[..plain.len()], plain);
+        assert_eq!(first[..first.len() - 1], second[..second.len() - 1]);
+        assert_eq!(first.last().unwrap()["role"], "user");
+        assert!(first.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[chela control plane:"));
+        assert_eq!(
+            first.last().unwrap()["content"],
+            chela_kernel::wrap_task_state("[ ] AC1")
+        );
+        assert_eq!(
+            second.last().unwrap()["content"],
+            chela_kernel::wrap_task_state("[x] AC1")
+        );
+        let tool = [ConversationMessage::tool_result("t1", "bash", "ok", false)];
+        let with_tool = messages_to_responses_input(None, &tool, Some("state"));
+        assert_eq!(with_tool[0]["type"], "function_call_output");
+        assert_eq!(with_tool[1]["role"], "user");
+        assert_eq!(
+            messages_to_responses_input(None, &[], Some("state")).len(),
+            1
+        );
+    }
+
+    #[test]
     fn messages_text_only() {
         let messages = vec![message(
             MessageRole::User,
@@ -615,7 +651,7 @@ mod tests {
                 text: "hello".into(),
             }],
         )];
-        let input = messages_to_responses_input(None, &messages);
+        let input = messages_to_responses_input(None, &messages, None);
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], "user");
         assert_eq!(input[0]["content"], "hello");
@@ -627,7 +663,7 @@ mod tests {
             MessageRole::User,
             vec![ContentBlock::Text { text: "hi".into() }],
         )];
-        let input = messages_to_responses_input(Some("be terse"), &messages);
+        let input = messages_to_responses_input(Some("be terse"), &messages, None);
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["role"], "system");
         assert_eq!(input[0]["content"], "be terse");
@@ -662,7 +698,7 @@ mod tests {
                 }],
             ),
         ];
-        let input = messages_to_responses_input(None, &messages);
+        let input = messages_to_responses_input(None, &messages, None);
         assert_eq!(input.len(), 3);
 
         assert_eq!(input[0]["role"], "user");

@@ -264,7 +264,9 @@
 # `emit_pre_compact_outcome`, per silent-failure-hunter's Critical finding
 # that the PR's "Sibling sweep" only verified the success path. +17, measured
 # before (10318) and after (10335) via loc-gate.sh.
-chela-kernel = 10335
+# chela#862: 10335 -> 10342, measured before/after via scripts/loc-gate.sh.
+# ApiRequest carries per-iteration task state outside the cached system prefix.
+chela-kernel = 10342
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -439,7 +441,9 @@ chela-kernel = 10335
 # instead of before it — the old order let set_task_goal/update_task_ac/task_phase
 # bypass a configured PreToolUse hook silently on the bridge path (silent-failure-
 # hunter Important). +9, measured before (12268) and after (12277) via loc-gate.sh.
-chela-tools = 12277
+# chela#862: 12277 -> 12308, measured before/after via scripts/loc-gate.sh.
+# Agent spawn and Anthropic/Codex/OpenAI request builders put task state after cached history.
+chela-tools = 12308
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -500,7 +504,9 @@ chela-tools = 12277
 # are disabled under bypassPermissions — without it they bypassed PolicyAwareBridge/
 # HookPolicyEngine entirely (security-reviewer Important #1). +7, measured before
 # (7585) and after (7592) via loc-gate.sh.
-chela-providers = 7592
+# chela#862: 7592 -> 7607, measured before/after via scripts/loc-gate.sh.
+# Codex and OpenAI-compatible builders append framed task state after session items.
+chela-providers = 7607
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).

@@ -336,6 +336,7 @@ fn runtime_client(server: &CannedServer) -> AnthropicRuntimeClient {
 fn one_turn_request() -> ApiRequest {
     ApiRequest {
         system_prompt: vec!["integration".to_string()],
+        task_state: None,
         messages: vec![ConversationMessage::user_text("read the greeting")],
     }
 }

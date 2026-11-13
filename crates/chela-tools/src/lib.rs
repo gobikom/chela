@@ -3150,7 +3150,8 @@ impl ApiClient for AnthropicRuntimeClient {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             // chela#560 (C2): strip the internal boundary marker — it is a
             // cache-split signal, not model content.
-            let system = join_system_sections(&request.system_prompt);
+            // chela#862: agent/ consumes system at subprocess spawn or one-shot.
+            let system = agent_system_prompt(&request);
 
             let mut bridge = match self.bridge.take() {
                 Some(b) => b,
@@ -3612,6 +3613,19 @@ fn join_system_sections(sections: &[String]) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.join("\n\n"))
 }
 
+/// chela#862: agent/ consumes system at spawn (or one-shot), rather than
+/// a per-iteration tail; keep its task-state context in that system string.
+fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
+    let system = join_system_sections(&request.system_prompt);
+    request
+        .task_state
+        .as_deref()
+        .map_or(system.clone(), |state| {
+            let framed = chela_kernel::wrap_task_state(state);
+            Some(format!("{}\n\n{framed}", system.as_deref().unwrap_or("")))
+        })
+}
+
 /// chela#560 (AC3) + chela#766: build the wire system prompt with the
 /// internal boundary marker stripped — it is a build-time signal, not model
 /// content. `None` when the prompt is empty (unchanged wire shape).
@@ -3689,6 +3703,20 @@ fn build_anthropic_request(
         stream: true,
     };
     apply_message_cache_breakpoint(&mut msg_request);
+    // chela#862: append only after marking the last session block as cached.
+    if let Some(state) = request.task_state.as_deref() {
+        let block = InputContentBlock::Text {
+            text: chela_kernel::wrap_task_state(state),
+            cache_control: None,
+        };
+        match msg_request.messages.last_mut() {
+            Some(last) if last.role == "user" => last.content.push(block),
+            _ => msg_request.messages.push(InputMessage {
+                role: "user".to_string(),
+                content: vec![block],
+            }),
+        }
+    }
     msg_request
 }
 
@@ -3859,8 +3887,11 @@ impl ApiClient for OpenAIRuntimeClient {
         }
 
         let openai_tools = chela_providers::openai::tools_to_openai(&tools);
-        let openai_messages =
-            chela_providers::openai::messages_to_openai(system.as_deref(), &request.messages);
+        let openai_messages = chela_providers::openai::messages_to_openai(
+            system.as_deref(),
+            &request.messages,
+            request.task_state.as_deref(),
+        );
 
         // chela#571: [1m] suffix is not valid on Zhipu API — strip before sending.
         let wire_model = self.model.replace("[1m]", "");
@@ -4009,6 +4040,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             input: chela_providers::responses_api::messages_to_responses_input(
                 system.as_deref(),
                 &request.messages,
+                request.task_state.as_deref(),
             ),
             // `loop_config.max_output_tokens` is deliberately NOT mapped:
             // the subscription endpoint rejects `max_output_tokens` with
@@ -4328,6 +4360,33 @@ mod tests {
     }
 
     #[test]
+    fn agent_oneshot_system_includes_task_state() {
+        let mut request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec![
+                "base".into(),
+                chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.into(),
+                "env".into(),
+            ],
+            task_state: Some("[ ] AC1".into()),
+            messages: vec![],
+        };
+        let system =
+            super::agent_system_prompt(&request).expect("one-shot and spawn use this system");
+        assert!(
+            system.starts_with("base\n\nenv\n\n[chela control plane:"),
+            "{system}"
+        );
+        assert!(system.ends_with("[ ] AC1"));
+        request.task_state = None;
+        assert_eq!(
+            super::agent_system_prompt(&request).as_deref(),
+            Some("base\n\nenv")
+        );
+        request.system_prompt.clear();
+        assert!(super::agent_system_prompt(&request).is_none());
+    }
+
+    #[test]
     fn join_system_sections_strips_and_joins() {
         // Review round 1 (Important): the C2 guarantee for the non-Anthropic
         // join sites is structural through this helper — stripping is tested
@@ -4356,6 +4415,7 @@ mod tests {
         // ONLY-LAST invariant through serialization.
         let api_request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec!["sys".to_string()],
+            task_state: None,
             messages: vec![
                 ConversationMessage::user_text("first"),
                 ConversationMessage::user_text("second"),
@@ -4427,6 +4487,7 @@ mod tests {
         // tool-using turn.
         let api_request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec!["sys".to_string()],
+            task_state: None,
             messages: vec![ConversationMessage::user_text("hi")],
         };
         let tools = vec![chela_providers::ToolDefinition {
@@ -4442,6 +4503,78 @@ mod tests {
         assert_eq!(json["tool_choice"]["type"], "auto");
     }
 
+    #[test]
+    fn anthropic_task_state_is_last_and_uncached_with_stable_prefix() {
+        let history = vec![
+            ConversationMessage::user_text("hello"),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "hi".into() }]),
+            ConversationMessage::tool_result("t1", "bash", "ok", false),
+        ];
+        let mut request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["sys".into()],
+            task_state: Some("[ ] AC1".into()),
+            messages: history,
+        };
+        let wire = |r: &chela_kernel::conversation::ApiRequest| {
+            serde_json::to_value(build_anthropic_request(
+                r,
+                "claude",
+                64,
+                vec![],
+                &BTreeSet::new(),
+            ))
+            .unwrap()
+        };
+        let first = wire(&request);
+        request.task_state = Some("[x] AC1".into());
+        let second = wire(&request);
+        let last = first["messages"].as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(
+            blocks[blocks.len() - 2]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(blocks.last().unwrap()["type"], "text");
+        assert!(blocks.last().unwrap()["cache_control"].is_null());
+        assert!(blocks.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[chela control plane:"));
+        assert_eq!(first["system"], second["system"]);
+        assert_eq!(
+            first["messages"].as_array().unwrap()[..2],
+            second["messages"].as_array().unwrap()[..2]
+        );
+        assert_eq!(
+            blocks[..blocks.len() - 1],
+            second["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_array()
+                .unwrap()[..blocks.len() - 1]
+        );
+        assert_ne!(
+            blocks.last(),
+            second["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .last()
+        );
+        request.messages = vec![ConversationMessage::user_text("hello")];
+        let initial = wire(&request);
+        let initial_blocks = initial["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(initial_blocks[0]["cache_control"]["type"], "ephemeral");
+        assert!(initial_blocks[1]["cache_control"].is_null());
+        request.messages.clear();
+        let empty = wire(&request);
+        assert_eq!(empty["messages"][0]["role"], "user");
+        request.messages = vec![ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "hi".into(),
+        }])];
+        let assistant = wire(&request);
+        assert_eq!(assistant["messages"][0]["role"], "assistant");
+        assert_eq!(assistant["messages"][1]["role"], "user");
+    }
+
     /// CX5: calls `build_anthropic_request` — the SAME production function
     /// `stream()` delegates to. Removing a breakpoint from it breaks this
     /// test; deleting the extraction and inlining the construction would too.
@@ -4453,6 +4586,7 @@ mod tests {
                 chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string(),
                 "env".to_string(),
             ],
+            task_state: None,
             messages: vec![
                 ConversationMessage::user_text("hello"),
                 ConversationMessage::assistant(vec![ContentBlock::Text {

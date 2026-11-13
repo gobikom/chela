@@ -309,6 +309,7 @@ pub fn tools_to_openai(tools: &[ToolDefinition]) -> Vec<OpenAITool> {
 pub fn messages_to_openai(
     system: Option<&str>,
     messages: &[chela_context::ConversationMessage],
+    task_state: Option<&str>,
 ) -> Vec<OpenAIMessage> {
     let mut result = Vec::new();
 
@@ -399,6 +400,15 @@ pub fn messages_to_openai(
         }
     }
 
+    // chela#862: send state after the full conversation, not inside the cached prefix.
+    if let Some(state) = task_state {
+        result.push(OpenAIMessage {
+            role: "user".to_string(),
+            content: Some(Value::String(chela_kernel::wrap_task_state(state))),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
     result
 }
 
@@ -525,6 +535,37 @@ mod plan_note_tests {
     use super::*;
     use chela_context::{ContentBlock, ConversationMessage};
 
+    #[test]
+    fn openai_messages_task_state_last_and_prefix_stable() {
+        let user = [ConversationMessage::user_text("go")];
+        let plain = messages_to_openai(Some("sys"), &user, None);
+        let first = messages_to_openai(Some("sys"), &user, Some("[ ] AC1"));
+        let second = messages_to_openai(Some("sys"), &user, Some("[x] AC1"));
+        assert_eq!(
+            serde_json::to_value(&first[..plain.len()]).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&first[..first.len() - 1]).unwrap(),
+            serde_json::to_value(&second[..second.len() - 1]).unwrap()
+        );
+        assert_eq!(first.last().unwrap().role, "user");
+        assert!(first
+            .last()
+            .unwrap()
+            .content
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("[chela control plane:"));
+        let tool = [ConversationMessage::tool_result("t1", "bash", "ok", false)];
+        let with_tool = messages_to_openai(None, &tool, Some("state"));
+        assert_eq!(with_tool[0].role, "tool");
+        assert_eq!(with_tool[1].role, "user");
+        assert_eq!(messages_to_openai(None, &[], Some("state")).len(), 1);
+    }
+
     /// chela#651 P1d-2 B18 (OpenAI): a plan note after a tool batch reaches the
     /// request as its own `user` message after the `tool` message (a block inside
     /// the tool message would be dropped).
@@ -541,7 +582,7 @@ mod plan_note_tests {
                 "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
             ),
         ];
-        let out = messages_to_openai(None, &messages);
+        let out = messages_to_openai(None, &messages, None);
         let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["assistant", "tool", "user"]);
         assert_eq!(
