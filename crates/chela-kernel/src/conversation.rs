@@ -3585,14 +3585,14 @@ where
         }
     }
 
-    /// chela#752: priced at the active model's rate (the Opus-tier fallback only when the client
-    /// names no model or the model is unpriced), so a Sonnet session's task cost is not 5x over.
+    /// chela#752/#863: priced at the active model's rate; the Opus-tier fallback applies only
+    /// when no model is named — a named-but-unpriced model returns 0.0, not an invented cost.
     fn cumulative_cost_usd(&self) -> f64 {
-        let pricing = self
-            .api_client
-            .active_model()
-            .and_then(pricing_for_model)
-            .unwrap_or_else(ModelPricing::fallback_tier);
+        let model = self.api_client.active_model();
+        let Some(pricing) = model.map_or(Some(ModelPricing::fallback_tier()), pricing_for_model)
+        else {
+            return 0.0;
+        };
         self.usage_tracker
             .cumulative_usage()
             .estimate_cost_usd_with_pricing(pricing)
@@ -10657,7 +10657,8 @@ mod tests {
     }
 
     // chela#752: a client reporting a Sonnet model prices task cost at Sonnet rates; one with no
-    // active model keeps the Opus-tier fallback.
+    // active model keeps the Opus-tier fallback. chela#863: a client reporting a named but
+    // unpriced model returns 0.0 — the fallback tier must not invent an Opus-rate cost for it.
     struct ModelClient(Option<&'static str>);
 
     impl ApiClient for ModelClient {
@@ -10691,9 +10692,14 @@ mod tests {
         assert!((cost(Some("claude-opus-4-6")) - 5.0).abs() < 1e-9);
         assert!(
             (cost(None) - 15.0).abs() < 1e-9,
-            "no model: Opus-tier fallback"
+            "no model named: Opus-tier fallback"
         );
-        assert!((cost(Some("no-such-model")) - 15.0).abs() < 1e-9);
+        assert_eq!(
+            cost(Some("chatgpt-codex/gpt-6-sol")),
+            0.0,
+            "named but unpriced model: no invented Opus-rate cost (chela#863)"
+        );
+        assert_eq!(cost(Some("no-such-model")), 0.0, "named but unpriced model");
     }
 
     #[test]

@@ -5296,7 +5296,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         lock_renderer(renderer).render_task_separator(
                             completed.task_number,
                             completed.turns,
-                            completed.cost_usd,
+                            &task_cost_label(task_cost, task_usage.as_ref()),
                             completed.outcome.as_str(),
                         );
                     }
@@ -5426,7 +5426,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         lock_renderer(renderer).render_task_separator(
                             completed.task_number,
                             completed.turns,
-                            completed.cost_usd,
+                            &task_cost_label(task_cost, task_usage.as_ref()),
                             completed.outcome.as_str(),
                         );
                     }
@@ -5493,7 +5493,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     lock_renderer(renderer).render_task_separator(
                         completed.task_number,
                         completed.turns,
-                        completed.cost_usd,
+                        &task_cost_label(task_cost, task_usage.as_ref()),
                         completed.outcome.as_str(),
                     );
                 }
@@ -6237,6 +6237,14 @@ fn turn_cost_usd(usage: chela_context::TokenUsage, model: &str) -> Option<f64> {
     )
 }
 
+fn task_cost_label(cost: f64, usage: Option<&UsageTotals>) -> String {
+    match usage.map_or((0, 0), |u| (u.unpriced_calls, u.calls)) {
+        (0, _) => format!("${cost:.2}"),
+        (n, calls) if n == calls - usage.map_or(0, |u| u.usage_missing_calls) => "n/a".to_string(),
+        _ => format!("${cost:.2} + n/a"),
+    }
+}
+
 /// chela#560 (AC4): task-cumulative cache telemetry, one stderr line per
 /// completed turn, separate from the WorkerResult JSON (machine-facing).
 /// Fires whenever the turn billed ANY input, so silence always means "no
@@ -6635,6 +6643,68 @@ mod tests {
         let (process, process_cost) = ledger.process();
         assert_eq!(process.map(|t| t.unpriced_calls), Some(1));
         assert!((process_cost - 2.0).abs() < 1e-9);
+    }
+
+    /// chela#863: the task separator's cost label — never an invented Opus-rate price for
+    /// calls whose model has no known pricing.
+    #[test]
+    fn task_cost_label_covers_boundary_cases() {
+        // All calls unpriced -> "n/a", even though `cost` carries a stale/zero value.
+        let all_unpriced = chela_transport::UsageTotals {
+            calls: 3,
+            unpriced_calls: 3,
+            ..Default::default()
+        };
+        assert_eq!(super::task_cost_label(0.0, Some(&all_unpriced)), "n/a");
+        // Some calls unpriced (unpriced_calls == calls - 1 boundary) -> priced-only total
+        // plus "n/a".
+        let mixed = chela_transport::UsageTotals {
+            calls: 3,
+            unpriced_calls: 2,
+            ..Default::default()
+        };
+        assert_eq!(super::task_cost_label(1.23, Some(&mixed)), "$1.23 + n/a");
+        // All calls priced -> plain dollar amount.
+        let all_priced = chela_transport::UsageTotals {
+            calls: 2,
+            unpriced_calls: 0,
+            ..Default::default()
+        };
+        assert_eq!(super::task_cost_label(1.23, Some(&all_priced)), "$1.23");
+        // No usage at all (e.g. a delivery-failure boundary before any call) -> "$0.00".
+        assert_eq!(super::task_cost_label(0.0, None), "$0.00");
+        // calls == 0 but unpriced_calls == 0 too (0 == 0 matches the "all priced" arm, not
+        // the "all unpriced" arm) -> a real "$0.00", not "n/a".
+        let zero_calls = chela_transport::UsageTotals {
+            calls: 0,
+            unpriced_calls: 0,
+            ..Default::default()
+        };
+        assert_eq!(super::task_cost_label(0.0, Some(&zero_calls)), "$0.00");
+        // A usage-missing call must not be mistaken for a priced one: comparing
+        // `unpriced_calls` against raw `calls` (instead of counted calls = calls -
+        // usage_missing_calls) would give "$0.00 + n/a" here instead of "n/a".
+        let codex_only_with_missing = chela_transport::UsageTotals {
+            calls: 3,
+            usage_missing_calls: 1,
+            unpriced_calls: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::task_cost_label(0.0, Some(&codex_only_with_missing)),
+            "n/a"
+        );
+        // Same shape, but one counted call is priced -> dollar total plus "n/a".
+        let mixed_with_missing = chela_transport::UsageTotals {
+            calls: 3,
+            usage_missing_calls: 1,
+            unpriced_calls: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::task_cost_label(1.23, Some(&mixed_with_missing)),
+            "$1.23 + n/a"
+        );
     }
 
     /// chela#473: the subscription flag must not hijack a GLM/OpenAI/Codex primary.

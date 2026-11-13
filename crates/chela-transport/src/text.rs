@@ -727,20 +727,13 @@ impl TextRenderer {
         &mut self,
         task_number: u32,
         turns: u32,
-        cost_usd: f64,
+        cost: &str,
         outcome: &str,
     ) {
-        let cost = if cost_usd > 0.0 {
-            format!("${cost_usd:.2}")
-        } else {
-            "$0.00".to_string()
-        };
         // chela#348 review M3: the separator IS the interactive task boundary —
         // drop the completed task's block so it cannot pin into the next task.
         self.clear_task_status();
-        self.write_line(&format!(
-            "── Task {task_number} complete ── {turns} turns · {cost} · {outcome} ──"
-        ));
+        self.write_line(&fmt_task_separator_line(task_number, turns, cost, outcome));
     }
 
     pub fn reset_session(&mut self) {
@@ -1279,6 +1272,13 @@ fn extract_cat_grep_filename(command: &str) -> Option<String> {
     } else {
         Some(name.to_string())
     }
+}
+
+/// chela#863 review: pulled out of `render_task_separator` so the exact text of
+/// the task-boundary line (including an "n/a"/mixed `cost` label) is unit-testable
+/// without capturing stdout.
+fn fmt_task_separator_line(task_number: u32, turns: u32, cost: &str, outcome: &str) -> String {
+    format!("── Task {task_number} complete ── {turns} turns · {cost} · {outcome} ──")
 }
 
 /// chela#517 B8: compact elapsed for the status header — `45s`, `3m`, `2h 05m`.
@@ -2080,9 +2080,25 @@ mod status_line_tests {
         assert!(r.status_height > 0);
         // The separator is the real interactive task boundary (review M3):
         // the completed task's checklist must not leak into the next task.
-        r.render_task_separator(1, 3, 0.5, "done");
+        r.render_task_separator(1, 3, "$0.50", "done");
         assert!(r.task_status.is_none(), "boundary clears block");
         assert_eq!(r.status_height, 0);
+    }
+
+    /// chela#863 review: the separator line must carry the cost label
+    /// (as produced by `task_cost_label` in the binary) verbatim, "n/a"
+    /// included — `write_line` goes straight to the real stdout fd, so this
+    /// exercises the extracted pure formatter instead of capturing output.
+    #[test]
+    fn task_separator_line_carries_cost_label_verbatim() {
+        assert_eq!(
+            super::fmt_task_separator_line(1, 3, "$0.50", "done"),
+            "── Task 1 complete ── 3 turns · $0.50 · done ──"
+        );
+        assert_eq!(
+            super::fmt_task_separator_line(2, 1, "n/a", "done_failure"),
+            "── Task 2 complete ── 1 turns · n/a · done_failure ──"
+        );
     }
 
     #[test]
