@@ -1094,7 +1094,30 @@ chela-tui = 4500
 # never raises the total cap (54867 of 54978 after this bump, unchanged max), so
 # it is a loc_bump decided by Merger, not an envelope_raise.
 # No other crate's cap is lowered.
-chela = 8770
+# 8770 -> 9130 (chela#876 PR-A, a loc_bump; first use): plain --interactive busy-turn
+# input — bracketed-paste assembly (PasteAssembler state machine: one paste is ONE
+# prompt, newlines kept; EOF/1 MiB flush with warning), tty control (mode 2004
+# enable/restore, ECHOCTL at session start, BusyEcho ECHO guard on the two turn
+# paths), and the stdin loop's stop/steer/queue handling extracted into route_line
+# so an assembled paste routes through it unchanged (route_line is the loop body
+# plus the new ack preview and marker scanning — review R1 — not byte-identical
+# to the old inline loop). Measured 8763 at the base (origin/main a3e8064);
+# measured at the review-fix head via loc-gate.sh (see the new figure below).
+# Budgets table only, no loc-envelope.toml touch: a loc_bump decided by Merger.
+# 9130 -> 9180 (chela#876 PR-A review-fix round 1, a loc_bump; second use): the
+# review's Important/Suggestion fixes — start-marker scanning anywhere in a
+# kernel line plus tail re-scan (scan_outside, review R1), BusyEcho/restore
+# failure warnings, ECHO-bit-only restore with the owned check. Measured 9150 at
+# this review-fix head (post cargo fmt), via loc-gate.sh. No other cap moved.
+# 9180 -> 9230 (chela#876 PR-A review-fix round 2, a loc_bump; third use): the
+# round-2 fixes — stdin-Err arm flushes a held paste (mirrors the EOF arm),
+# BusyEcho::drop failure warnings + ECHOCTL moved to busy-only (cleared with
+# ECHO in begin, both bits restored in drop), 2004 enable/restore write-result
+# warnings, and the multi-line-paste-is-never-a-slash-command guards
+# (classify_line, /skills prefix, skill dispatch, /steer prefix) plus their
+# tests. Measured 9217 at this review-fix head (post cargo fmt), via
+# loc-gate.sh. No other cap moved.
+chela = 9230
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1295,6 +1318,13 @@ chela = 8770
 # 50070 -> 50145 (chela#750 stall timeout, a loc_bump): chela-tools 12010 -> 12085, see that row. Measured 50141.
 # 50469 -> 50478 (chela#794): the chela-context raise above. Measured 50465 at the base (d52a164), 50478 at head.
 # 50478 -> 54978 (epic chela#651 Phase 2 T1): exactly the chela-tui cap C of 4500, see that row.
+# 54978 -> 55310 (chela#876 PR-A, a loc_bump): the chela crate raise above
+# (8770 -> 9130: cap +360, measured +345 at the first head 434773b, total max +332
+# with the difference as headroom). Measured at the review-fix head via loc-gate.sh
+# (see the new figure below). No cap lowered.
+# 55310 -> 55360 (chela#876 PR-A review-fix round 1, a loc_bump): exactly the chela
+# crate raise in the review-fix round (+50). Measured 55327 at this review-fix head,
+# via loc-gate.sh. No other cap moved.
 # chela#825 adds +84 across chela-kernel (+12), chela-tools (+27), chela-providers (+25) and
 # chela (+20) — measured 52069, within the unchanged total. No cap lowered.
 # chela#827 PR-C adds +119 across chela-kernel (+26), chela-tools (+26), chela-transport
@@ -1302,8 +1332,14 @@ chela = 8770
 # [budgets]-only: this PR never touches loc-envelope.toml and never raises [total], so it
 # is a loc_bump decided by Merger, not an envelope_raise.
 [total]
+max = 55410
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
-max = 54978
+# 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
+# review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),
+# via loc-gate.sh. No cap lowered.
+# 55360 -> 55410 (chela#876 PR-A review-fix round 2): exactly the chela crate raise in
+# review-fix round 2 (9180 -> 9230). Measured 55394 at this review-fix head (post cargo
+# fmt), via loc-gate.sh. No cap lowered.
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

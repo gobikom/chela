@@ -128,7 +128,12 @@ ci/test-session-dir.sh
 scripts/ci-target-dir.sh
 ci/test-ci-target-dir.sh
 ci/test-plan-mode.sh
+scripts/repro-busy-paste.sh
 "
+# chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
+# design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is
+# missing, which covers the CI case AND any host that has not opted into a live
+# model run. Pure bash, no third-party module.
 
 # Gates that cannot be dependency-tested by invocation because they REQUIRE arguments, so
 # they exit non-zero for that reason alone. Counting those as "hard-fails on a missing

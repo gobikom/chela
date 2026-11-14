@@ -138,6 +138,12 @@ jobs:
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
         run: ci/test-loc-gate.sh
+      # chela#876 PR-A: the busy-paste repro needs a built binary and provider
+      # credentials, neither of which CI has — it self-skips (exit 0) when
+      # CHELA_BIN is missing, so this step only proves the script stays
+      # runnable and exits cleanly on a host without its prerequisites.
+      - name: busy-paste repro script (chela#876, self-skipping)
+        run: scripts/repro-busy-paste.sh
       # Advisory: drift (exit 3) never fails the job, but it is NAMED as drift in a notice
       # annotation, which tools/local-gates.sh also lists in its summary (chela#635). Any
       # other non-zero exit is a real failure of the step.

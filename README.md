@@ -104,6 +104,51 @@ lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
 routed as a prompt — while idle, or after the turn's last step.
 
+Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
+is queued — stderr acks it as `chela: queued (N): <first 80 chars>` — and runs as
+the next turn in arrival order. A terminal bracketed paste (mode 2004) is ONE
+prompt with its newlines kept, not one prompt per line; a `STOP` line *inside* a
+paste is prompt text, not a cancel — only a typed `STOP` line, or a paste whose
+entire content is `STOP`, cancels; typed text before a pasted block on one line
+is its own prompt, and the paste stays one clean prompt. A paste containing
+newlines is never interpreted as a slash command — no matter what its first
+line starts with, it reaches the model as the one prompt it is. While the turn
+runs the kernel echo is off (ECHO and ECHOCTL both), so the ack line is the
+only confirmation and pasted bytes never interleave with the turn's output;
+while idle ECHOCTL stays on, so a paste's control bytes echo as inert caret
+text rather than raw terminal escapes. A paste whose end has not
+arrived yet (no Enter pasted) stays pending in the tty line discipline until the
+next Enter — chela never sees or submits it half-done. A paste that ends
+mid-stream (EOF or past the 1 MiB buffer cap) is flushed with a stderr warning,
+never dropped silently. Known limit (kernel, not chela): a single line longer
+than 4095 bytes is truncated by the tty line discipline before chela sees it —
+fixed only by raw mode (future PR-B). `scripts/repro-busy-paste.sh` reproduces
+the busy-paste path live (opt in with `CHELA_REPRO=1`; needs tmux, a built
+binary and provider credentials — chela ships no stub provider).
+FIFO/pipe sessions (`--interactive` with redirected stdin) are unchanged: no
+tty, no paste assembly, no echo control.
+
+ภาษาไทย — การป้อนข้อมูลระหว่าง turn ใน plain `--interactive` (chela#876): บรรทัดที่
+พิมพ์ระหว่าง turn จะถูกจับคิว (stderr แจ้ง `chela: queued (N): <80 ตัวอักษรแรก>`)
+แล้วรันเป็น turn ถัดไปตามลำดับที่พิมพ์ การ paste แบบ bracketed paste (mode 2004)
+นับเป็น ONE prompt เดียว คง newline ทั้งหมดไว้ ไม่แตกเป็นหลาย prompt; บรรทัด
+`STOP` ที่อยู่*ใน* paste เป็นข้อความ prompt ไม่ใช่คำสั่งยกเลิก — เฉพาะ `STOP` ที่
+พิมพ์เดี่ยว ๆ หรือ paste ที่เนื้อหาทั้งหมดเป็น `STOP` เท่านั้นที่ยกเลิก turn;
+ข้อความที่พิมพ์นำหน้า paste ในบรรทัดเดียวเป็น prompt ของตัวเอง ส่วน paste ยังเป็น
+prompt เดียวสะอาด ๆ; paste ที่มี newline จะไม่ถูกตีความเป็น slash command เด็ดขาด —
+ไม่ว่าบรรทัดแรกจะขึ้นต้นด้วยอะไร มันจะถึง model เป็น prompt เดียวเสมอ; ระหว่าง turn เคอร์เนลจะปิด
+echo (ทั้ง ECHO และ ECHOCTL) จึงเห็นแค่บรรทัด ack ไม่ใช่
+ตัวอักษรดิบซ้อนไปกับ output ของ turn; ตอน idle ECHOCTL ยังเปิดอยู่ จึง echo control byte
+เป็น caret text ที่ไม่อันตราย ไม่ใช่ escape ดิบของเทอร์มินัล; paste ที่ยังไม่มี Enter ตามมาจะค้างใน tty
+line discipline จนกด Enter ถัดไป chela ไม่เห็นและไม่ส่งครึ่ง ๆ กลาง ๆ; paste ที่ถูกตัดกลาง
+คัน (EOF หรือเกินลิมิต 1 MiB) จะถูกส่งต่อพร้อม warning บน stderr ไม่หายเงียบ ๆ;
+ข้อจำกัดของเคอร์เนล: บรรทัดเดียวยาวเกิน 4095 ไบต์จะถูก tty ตัดก่อนถึง chela —
+แก้ได้ด้วย raw mode (PR-B ในอนาคต) เท่านั้น; `scripts/repro-busy-paste.sh`
+ทดสอบเส้นทางนี้แบบสด (ต้องเปิดด้วย `CHELA_REPRO=1`; ต้องมี tmux, binary ที่ build
+แล้ว และ provider credentials — chela ไม่มี stub provider); เซสชัน FIFO/pipe
+(`--interactive` ที่ stdin ถูก redirect) ไม่เปลี่ยนแปลง: ไม่มี tty จึงไม่มี paste
+assembly และไม่มีการควบคุม echo
+
 Cost/context accounting per model family lives in
 `crates/chela-context/src/usage.rs` — `glm-5.3` is priced at the 5.x tier
 ($1.40/$4.40 per M, cache $1.40/$0.26; seeded at glm-5.2 rates pending official

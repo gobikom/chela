@@ -4634,6 +4634,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         );
     }
 
+    // chela#876 PR-A: enable bracketed paste (mode 2004) and clear ECHOCTL
+    // for the session. The restore guard covers every exit through this REPL
+    // loop; the signal force-exit closures restore directly, before `_exit`.
+    if let Err(error) = plain_input::enable_paste_mode() {
+        return fail_startup("tty_paste_mode_failed", error);
+    }
+    let _tty_restore = plain_input::TtyRestoreOnDrop;
     // chela#836: a dedicated reader thread owns stdin from here on (AC-8,
     // exactly one reader in the plain path) — a STOP typed mid-turn is acted
     // on at once instead of waiting for the turn to end, and every other
@@ -4908,12 +4915,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // guard drops before the prompt returns.
                 interrupt_token.reset();
                 let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+                // chela#876 PR-A: no kernel echo while the summariser runs —
+                // typed lines surface as `chela: queued` acks instead.
+                let busy_echo = plain_input::BusyEcho::begin();
                 // Round 1 review (the chela#827 round-4 Send-arm shape): the
                 // reset above wipes PlainSignalGuard::drop-cancel, so a signal
                 // thread that died during the blocking stdin read must be
                 // caught here too — else this one summariser round-trip runs
                 // uninterruptible before the loop-top check sees it.
                 if signal_thread.is_dead() {
+                    drop(busy_echo);
                     drop(turn_guard);
                     on_signal_thread_dead(&text_renderer);
                     end_reason = Some(EndReason::SignalThreadDead);
@@ -4921,6 +4932,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     break;
                 }
                 let report = runtime.compact_manual(arg);
+                drop(busy_echo);
                 drop(turn_guard);
                 report_manual_compact(&report);
                 // Same as /model: redraw the prompt block after a non-task
@@ -4948,7 +4960,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             continue;
         }
-        if let Some(prefix) = trimmed.strip_prefix("/skills ") {
+        if let Some(prefix) = trimmed
+            .strip_prefix("/skills ")
+            .filter(|_| !trimmed.contains('\n'))
+        {
             let prefix = prefix.trim();
             if !prefix.is_empty() {
                 if let Some(ref renderer) = text_renderer {
@@ -4970,9 +4985,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // it instead of just hinting (interactive_signals::plain_signal_loop).
         interrupt_token.reset();
         let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+        // chela#876 PR-A: no kernel echo while the turn runs — typed or
+        // pasted lines surface as `chela: queued` acks instead of raw bytes
+        // interleaved with the turn's output.
+        let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
-        // `TurnGuard::begin` below sees `turn_running == false` and prints
+        // `TurnGuard::begin` above sees `turn_running == false` and prints
         // the idle hint instead of cancelling. The window is not just the
         // gap between `reset()` above and `begin`: it covers every moment
         // the preceding line is still queued in the channel or being
@@ -4994,6 +5013,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // emitted a TaskStart with no matching TaskEnd). TaskStart now fires
         // only once a turn is actually going to run.
         if signal_thread.is_dead() {
+            drop(busy_echo);
             drop(turn_guard);
             on_signal_thread_dead(&text_renderer);
             end_reason = Some(EndReason::SignalThreadDead);
@@ -5008,7 +5028,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         });
         // chela#839: steers are accepted until the post-turn close.
         steering_inbox.open();
-        let outcome = if let Some(name) = trimmed.strip_prefix('/') {
+        // chela#876 review R2: a multi-line paste is a prompt — never a
+        // skill invocation (a pasted doc starting with "/" must reach the
+        // model, not be loaded as skill instructions).
+        let outcome = if let Some(name) = trimmed
+            .strip_prefix('/')
+            .filter(|_| !trimmed.contains('\n'))
+        {
             let (skill_name, skill_args) = match name.split_once(' ') {
                 Some((n, a)) => (n, a.trim()),
                 None => (name, ""),
@@ -5186,6 +5212,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#827 PR-A: the turn is done — drop now, not at loop-body end,
         // so an idle SIGINT during the bookkeeping below is treated as idle
         // again, not routed as a turn-cancel.
+        drop(busy_echo);
         drop(turn_guard);
         // chela#839: refuse further offers atomically. On Interrupted the
         // leftover is dropped with an always-on warning (B4); anything else
@@ -5640,6 +5667,12 @@ fn classify_line(raw: &str) -> LineAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         LineAction::Skip
+    } else if trimmed.contains('\n') {
+        // chela#876 review R2: a multi-line paste is ALWAYS a prompt —
+        // never a slash command (a pasted doc starting `/model `/`/compact `
+        // must reach the model as the one prompt it is, not be consumed as
+        // command arguments).
+        LineAction::Send(trimmed.to_string())
     } else if trimmed == "/exit" || trimmed == "/quit" {
         LineAction::Quit
     } else if trimmed == "/retry" {
@@ -8697,6 +8730,24 @@ truncated-stream gap"
         assert_eq!(classify_line("   "), LineAction::Skip);
         assert_eq!(classify_line("\n"), LineAction::Skip);
         assert_eq!(classify_line("  \t\n  "), LineAction::Skip);
+    }
+
+    #[test]
+    fn classify_line_multi_line_paste_is_always_a_prompt() {
+        // chela#876 review R2: a paste containing newlines is never a slash
+        // command — the whole trimmed block reaches the model as one prompt.
+        assert_eq!(
+            classify_line("/model gpt-5\nnotes"),
+            LineAction::Send("/model gpt-5\nnotes".to_string())
+        );
+        assert_eq!(
+            classify_line("/compact please\nsummarise this"),
+            LineAction::Send("/compact please\nsummarise this".to_string())
+        );
+        assert_eq!(
+            classify_line("/exit\nand also this"),
+            LineAction::Send("/exit\nand also this".to_string())
+        );
     }
 
     #[test]

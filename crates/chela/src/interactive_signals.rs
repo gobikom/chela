@@ -165,6 +165,9 @@ impl SignalThread {
                         // chela#651 P1a-int: no bash or agent tree outlives a
                         // forced exit (they run in their own process groups).
                         chela_providers::process_group::kill_all();
+                        // chela#876 PR-A: put the tty back before `_exit` —
+                        // destructors never run on this path.
+                        crate::plain_input::restore_tty_best_effort();
                         // SAFETY: immediate process exit; no Rust state is relied on after it.
                         unsafe { libc::_exit(code) }
                     },
@@ -317,6 +320,9 @@ pub(crate) fn spawn_plain_signal_thread(
                 },
                 |code| {
                     chela_providers::process_group::kill_all();
+                    // chela#876 PR-A: put the tty back before `_exit` —
+                    // destructors never run on this path.
+                    crate::plain_input::restore_tty_best_effort();
                     // SAFETY: immediate process exit; no Rust state relied on after it.
                     unsafe { libc::_exit(code) }
                 },
