@@ -16,22 +16,30 @@ use std::collections::BTreeMap;
 /// One parsed step of a skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillStep {
-    /// A ```bash fenced block — executable by the runtime through the normal
+    /// A ```bash run fenced block — executable by the runtime through the normal
     /// bash tool path (policy, timeout, budgets, observer). `line` is the
     /// 1-based line of the OPENING fence, the anchor the runtime's step ids
     /// and error messages cite.
     Bash { code: String, line: usize },
-    /// Any other content — prose between blocks, or a NON-bash fenced block
-    /// (```rust, ```json, …), which is data for the model, never executed.
+    /// Any other content — prose between blocks, or any fenced block without
+    /// the `run` marker (```rust, ```json, a plain ```bash, …), which is data
+    /// for the model, never executed.
     Instruction { text: String, line: usize },
 }
 
 /// Parse skill markdown into an ordered step sequence.
 ///
-/// ```bash blocks become [`SkillStep::Bash`]; everything else — including
-/// other fenced code blocks — becomes [`SkillStep::Instruction`], because
-/// only bash is executable ground and treating a rust doc-example as bash is
-/// how a parser becomes an arbitrary-code-execution bug.
+/// Only a fence whose info string is `bash` followed by the token `run`
+/// (```` ```bash run ````) becomes a [`SkillStep::Bash`]; everything else —
+/// including a plain ```` ```bash ```` block — becomes
+/// [`SkillStep::Instruction`].
+///
+/// Running is opt-in (SO#1603): skills written for Claude Code use ```bash
+/// blocks as TEMPLATES the agent fills in (`<skill dir>`, `{NUMBER}`) and
+/// picks from by judgment. Measured on 2026-11-14, 275 of 539 installed bash
+/// blocks carried unfilled placeholders; running them eagerly stopped every
+/// such skill at its first guard. Treating a block the author did not mark as
+/// executable is how a parser becomes an arbitrary-code-execution bug.
 #[must_use]
 pub fn parse_skill(content: &str) -> Vec<SkillStep> {
     let mut steps = Vec::new();
@@ -51,7 +59,7 @@ pub fn parse_skill(content: &str) -> Vec<SkillStep> {
 
     while let Some((line_no, line)) = lines.next() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```bash") {
+        if is_runnable_bash_fence(trimmed) {
             flush_prose(&mut steps, &mut prose, prose_start);
             let bash_line = line_no;
             let mut code = String::new();
@@ -97,6 +105,54 @@ pub fn parse_skill(content: &str) -> Vec<SkillStep> {
     }
     flush_prose(&mut steps, &mut prose, prose_start);
     steps
+}
+
+/// Whether an opening fence line (already left-trimmed) marks a bash block the
+/// author asked chela to run: info string first token `bash`, and a later
+/// whitespace-separated token exactly `run`.
+fn is_runnable_bash_fence(trimmed: &str) -> bool {
+    let Some(info) = trimmed.strip_prefix("```") else {
+        return false;
+    };
+    let mut tokens = info.split_whitespace();
+    tokens.next() == Some("bash") && tokens.any(|token| token == "run")
+}
+
+/// SO#1603 review R1: how many fenced blocks look like bash (first info token
+/// starts with `bash`, any case) but are not marked `run`, so were not run.
+/// Same two-state fence scan as [`parse_skill`]: a fence line that closes a
+/// block is never counted as an opening one.
+#[must_use]
+pub fn count_unrun_bash_blocks(content: &str) -> usize {
+    let (mut count, mut in_fence) = (0, false);
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let Some(info) = trimmed.strip_prefix("```") else {
+            continue;
+        };
+        in_fence = !in_fence;
+        let first = info.split_whitespace().next().unwrap_or("");
+        if in_fence
+            && first.to_ascii_lowercase().starts_with("bash")
+            && !is_runnable_bash_fence(trimmed)
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The note a skill result carries when [`count_unrun_bash_blocks`] is
+/// non-zero, so the model can tell "not run" from "ran and printed nothing".
+#[must_use]
+pub fn unrun_bash_note(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "[chela] {count} bash block(s) in this skill were not run: only a block fenced as \
+             ```bash run executes. The others are templates; fill them in and run them with \
+             the bash tool if the task needs them."
+        )
+    })
 }
 
 /// Substitute `${VAR}` (and `$VAR`) patterns from `args` in a bash block.
@@ -225,7 +281,10 @@ pub fn args_map_from(args: &str) -> BTreeMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{args_map_from, parse_skill, substitute_args, SkillStep};
+    use super::{
+        args_map_from, count_unrun_bash_blocks, parse_skill, substitute_args, unrun_bash_note,
+        SkillStep,
+    };
 
     #[test]
     fn prose_only_skill_is_one_instruction() {
@@ -244,7 +303,7 @@ mod tests {
         // `line` is the 1-based line of the OPENING fence (line 3 in this
         // fixture): the stable anchor for the block, since the first code line
         // shifts whenever the fence gains a language suffix.
-        let steps = parse_skill("# Preamble\n\n```bash\necho hi\n```\n\nAfter.\n");
+        let steps = parse_skill("# Preamble\n\n```bash run\necho hi\n```\n\nAfter.\n");
         assert_eq!(steps.len(), 3, "{steps:?}");
         assert!(
             matches!(&steps[1], SkillStep::Bash { code, line } if code == "echo hi" && *line == 3)
@@ -263,7 +322,7 @@ mod tests {
 
     #[test]
     fn mixed_content_preserves_order() {
-        let markdown = "Intro\n\n```bash\na\n```\nMiddle\n\n```bash\nb\n```\nEnd\n";
+        let markdown = "Intro\n\n```bash run\na\n```\nMiddle\n\n```bash run\nb\n```\nEnd\n";
         let steps = parse_skill(markdown);
         let kinds: Vec<&str> = steps
             .iter()
@@ -327,10 +386,107 @@ mod tests {
 
     #[test]
     fn empty_bash_block_is_dropped() {
-        let steps = parse_skill("Before\n\n```bash\n\n```\nAfter\n");
+        let steps = parse_skill("Before\n\n```bash run\n\n```\nAfter\n");
         assert_eq!(steps.len(), 2);
         assert!(steps
             .iter()
             .all(|s| matches!(s, SkillStep::Instruction { .. })));
+    }
+
+    fn bash_codes(markdown: &str) -> Vec<String> {
+        parse_skill(markdown)
+            .into_iter()
+            .filter_map(|s| match s {
+                SkillStep::Bash { code, .. } => Some(code),
+                SkillStep::Instruction { .. } => None,
+            })
+            .collect()
+    }
+
+    // SO#1603 B1: a plain ```bash block is a template for the model — kept
+    // whole, in order, never run. Perturbation: restore the old
+    // `starts_with("```bash")` test and this goes red.
+    #[test]
+    fn plain_bash_block_is_an_instruction_not_a_step() {
+        let md =
+            "Fill in:\n\n```bash\nSKILL_DIR='<skill dir>'\n[[ -d \"$SKILL_DIR\" ]]\n```\nDone.\n";
+        let steps = parse_skill(md);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(matches!(&steps[0], SkillStep::Instruction { text, .. }
+            if text.contains("```bash\nSKILL_DIR='<skill dir>'") && text.ends_with("Done.")));
+    }
+
+    // B2 + B3: the marker may carry extra whitespace and other tokens.
+    #[test]
+    fn run_marker_variants_are_steps() {
+        assert_eq!(bash_codes("```bash run\na\n```\n"), vec!["a"]);
+        assert_eq!(bash_codes("```bash   run\nb\n```\n"), vec!["b"]);
+        assert_eq!(bash_codes("```bash title=x run\nc\n```\n"), vec!["c"]);
+        assert_eq!(bash_codes("  ```bash run\t\nd\n  ```\n"), vec!["d"]);
+    }
+
+    // B4: near-misses never run.
+    #[test]
+    fn near_miss_markers_are_not_steps() {
+        for fence in [
+            "```bashrun",
+            "```bash-run",
+            "```shell run",
+            "```sh run",
+            "```bash running",
+            "```bash norun",
+            "```run bash",
+        ] {
+            let md = format!("{fence}\necho no\n```\n");
+            assert!(bash_codes(&md).is_empty(), "{fence} must not run");
+        }
+    }
+
+    // B5: no marked block anywhere → no Bash step, so the runtime takes the
+    // raw-markdown pass-through path (has_bash_steps = false).
+    #[test]
+    fn skill_without_run_blocks_has_no_bash_steps() {
+        let md = "# s\n\n```bash\na\n```\n\n```bash\nb\n```\n";
+        assert!(parse_skill(md)
+            .iter()
+            .all(|s| matches!(s, SkillStep::Instruction { .. })));
+    }
+
+    // B6: mixed — only the marked block runs; the template stays in the
+    // prose, in order, and a template's closing fence does not swallow the
+    // marked block after it.
+    #[test]
+    fn mixed_plain_and_run_blocks_run_only_the_marked_one() {
+        let md = "A\n\n```bash\ntemplate <x>\n```\nB\n\n```bash run\nreal\n```\nC\n";
+        let steps = parse_skill(md);
+        let kinds: Vec<&str> = steps
+            .iter()
+            .map(|s| match s {
+                SkillStep::Bash { .. } => "bash",
+                SkillStep::Instruction { .. } => "prose",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["prose", "bash", "prose"], "{steps:?}");
+        assert!(
+            matches!(&steps[0], SkillStep::Instruction { text, .. } if text.contains("template <x>"))
+        );
+        assert_eq!(bash_codes(md), vec!["real"]);
+    }
+
+    // R1 silent demotion: unrun bash-looking blocks are counted (near-misses
+    // included); marked blocks, other languages and closing fences are not.
+    #[test]
+    fn unrun_bash_blocks_are_counted() {
+        assert_eq!(
+            count_unrun_bash_blocks("```bash\na\n```\n```bash run\nb\n```\n"),
+            1
+        );
+        assert_eq!(
+            count_unrun_bash_blocks("```BASH run\na\n```\n```bash,run\nb\n```\n```rust\nc\n```\n"),
+            2
+        );
+        assert_eq!(count_unrun_bash_blocks("```text\nx\n```bash\n"), 0);
+        assert!(unrun_bash_note(0).is_none());
+        assert!(unrun_bash_note(2).is_some_and(|n| n.contains("2 bash block(s)")));
     }
 }

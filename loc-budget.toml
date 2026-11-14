@@ -266,7 +266,11 @@
 # before (10318) and after (10335) via loc-gate.sh.
 # chela#862: 10335 -> 10342, measured before/after via scripts/loc-gate.sh.
 # ApiRequest carries per-iteration task state outside the cached system prefix.
-chela-kernel = 10342
+# SO#1603 (chela#885): 10342 -> 10360, measured before/after via scripts/loc-gate.sh.
+# parse_skill runs only ```bash run fences (is_runnable_bash_fence).
+# SO#1603 (chela#885 review R1): 10360 -> 10395, measured via scripts/loc-gate.sh.
+# count_unrun_bash_blocks + unrun_bash_note: unrun bash blocks are reported, not silent.
+chela-kernel = 10395
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -443,7 +447,9 @@ chela-kernel = 10342
 # hunter Important). +9, measured before (12268) and after (12277) via loc-gate.sh.
 # chela#862: 12277 -> 12308, measured before/after via scripts/loc-gate.sh.
 # Agent spawn and Anthropic/Codex/OpenAI request builders put task state after cached history.
-chela-tools = 12308
+# SO#1603 (chela#885 review R1): 12308 -> 12315, measured via scripts/loc-gate.sh.
+# skill_execution: one builder for both skill lookups, carrying the unrun-bash note.
+chela-tools = 12315
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1331,8 +1337,10 @@ chela = 9230
 # (+59) and chela (+8) — measured 52837, within the unchanged total. No cap lowered.
 # [budgets]-only: this PR never touches loc-envelope.toml and never raises [total], so it
 # is a loc_bump decided by Merger, not an envelope_raise.
+# 55410 -> 55460 (SO#1603, chela#885 + review R1): chela-kernel and chela-tools raises above.
+# Measured 55460 at this head (merged with main 8044f99) via scripts/loc-gate.sh.
 [total]
-max = 55410
+max = 55460
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

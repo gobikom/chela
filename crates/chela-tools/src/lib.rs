@@ -1796,22 +1796,41 @@ impl SkillPreparer for ChelaToolExecutor {
             ))
         })?;
         let args = value.get("args").and_then(Value::as_str).unwrap_or("");
+        Ok(skill_execution(&content, args))
+    }
+}
 
-        let steps = skill_engine::parse_skill(&content);
-        let has_bash_steps = steps
-            .iter()
-            .any(|s| matches!(s, skill_engine::SkillStep::Bash { .. }));
-
-        Ok(SkillExecution {
-            steps,
-            args: skill_engine::args_map_from(args),
-            raw_content: if args.is_empty() {
-                content
-            } else {
-                format!("ARGUMENTS: {args}\n\n{content}")
+/// Parse skill `content` into the [`SkillExecution`] both lookup paths return.
+/// SO#1603 review R1: when bash blocks were left unrun, a note says so at the
+/// front of the raw content (text-only path) and as the first instruction step
+/// (step-driven path), ahead of any truncation.
+fn skill_execution(content: &str, args: &str) -> SkillExecution {
+    let mut steps = skill_engine::parse_skill(content);
+    let has_bash_steps = steps
+        .iter()
+        .any(|s| matches!(s, skill_engine::SkillStep::Bash { .. }));
+    let mut raw_content = if args.is_empty() {
+        content.to_string()
+    } else {
+        format!("ARGUMENTS: {args}\n\n{content}")
+    };
+    if let Some(note) =
+        skill_engine::unrun_bash_note(skill_engine::count_unrun_bash_blocks(content))
+    {
+        raw_content = format!("{note}\n\n{raw_content}");
+        steps.insert(
+            0,
+            skill_engine::SkillStep::Instruction {
+                text: note,
+                line: 1,
             },
-            has_bash_steps,
-        })
+        );
+    }
+    SkillExecution {
+        steps,
+        args: skill_engine::args_map_from(args),
+        raw_content,
+        has_bash_steps,
     }
 }
 
@@ -1840,20 +1859,7 @@ impl ChelaToolExecutor {
                 ))
             })?;
         let args = value.get("args").and_then(Value::as_str).unwrap_or("");
-        let steps = skill_engine::parse_skill(content);
-        let has_bash_steps = steps
-            .iter()
-            .any(|s| matches!(s, skill_engine::SkillStep::Bash { .. }));
-        Ok(SkillExecution {
-            steps,
-            args: skill_engine::args_map_from(args),
-            raw_content: if args.is_empty() {
-                content.to_string()
-            } else {
-                format!("ARGUMENTS: {args}\n\n{content}")
-            },
-            has_bash_steps,
-        })
+        Ok(skill_execution(content, args))
     }
 
     /// Text-only path: a skill with no bash steps is returned as its raw
@@ -4079,6 +4085,27 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    /// SO#1603 review R1: an unrun bash block is reported on both skill paths
+    /// (raw pass-through and step-driven), and a skill with none carries no note.
+    #[test]
+    fn unrun_bash_blocks_are_reported_on_both_skill_paths() {
+        use chela_kernel::skill_engine::SkillStep;
+        let text_only = super::skill_execution("# s\n\n```bash\ntemplate <x>\n```\n", "");
+        assert!(!text_only.has_bash_steps);
+        assert!(
+            text_only.raw_content.starts_with("[chela] 1 bash block(s)"),
+            "{}",
+            text_only.raw_content
+        );
+        let mixed = super::skill_execution("```bash\nt\n```\n```bash run\nreal\n```\n", "a");
+        assert!(mixed.has_bash_steps);
+        assert!(matches!(&mixed.steps[0],
+            SkillStep::Instruction { text, .. } if text.contains("1 bash block(s)")));
+        let clean = super::skill_execution("```bash run\nreal\n```\n", "");
+        assert!(!clean.raw_content.contains("[chela]"));
+        assert!(matches!(&clean.steps[0], SkillStep::Bash { .. }));
+    }
+
     /// chela#651 P1c (K3): a user_shell result is stdout+stderr, redacted BEFORE
     /// the 64 KiB cut (a secret across the cut is masked whole), with the exit
     /// code read from the shell's own report; any cut sets `truncated`.

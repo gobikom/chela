@@ -11924,7 +11924,7 @@ for line in sys.stdin:
 
         impl SkillExecutor {
             fn skill_content(&self) -> &'static str {
-                "Do the thing.\n\n```bash\necho step-one ${TARGET_AGENT}\n```\n\nThen:\n\n```bash\necho step-two\n```\n"
+                "Do the thing.\n\n```bash run\necho step-one ${TARGET_AGENT}\n```\n\nThen:\n\n```bash run\necho step-two\n```\n"
             }
 
             fn prepared(&self, args: &str) -> SkillExecution {
@@ -12170,7 +12170,8 @@ for line in sys.stdin:
             }
             impl SkillPreparer for DeniedSkillExecutor {
                 fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
-                    let content = "```bash\necho STOP-MARKER\n```\n\n```bash\necho after\n```\n";
+                    let content =
+                        "```bash run\necho STOP-MARKER\n```\n\n```bash run\necho after\n```\n";
                     let steps = parse_skill(content);
                     Ok(SkillExecution {
                         has_bash_steps: true,
