@@ -449,7 +449,11 @@ chela-kernel = 10395
 # Agent spawn and Anthropic/Codex/OpenAI request builders put task state after cached history.
 # SO#1603 (chela#885 review R1): 12308 -> 12315, measured via scripts/loc-gate.sh.
 # skill_execution: one builder for both skill lookups, carrying the unrun-bash note.
-chela-tools = 12315
+# SO#1603 (chela#886): 12315 -> 12374, measured via scripts/loc-gate.sh after merging main 7246599:
+# sandbox::user_shell() picks bash when installed for bash.rs and both sandbox launchers,
+# clear_signal_mask() starts each tool child with an empty signal mask, exec-bit check in
+# user_shell_from, errno-correct clear_signal_mask, prelude sh note.
+chela-tools = 12374
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1339,8 +1343,10 @@ chela = 9230
 # is a loc_bump decided by Merger, not an envelope_raise.
 # 55410 -> 55460 (SO#1603, chela#885 + review R1): chela-kernel and chela-tools raises above.
 # Measured 55460 at this head (merged with main 8044f99) via scripts/loc-gate.sh.
+# SO#1603 (chela#886) total: 55460 -> 55519. main 7246599 measured 55460; this PR's
+# own use measured 55519 at its head via scripts/loc-gate.sh. Nothing pre-granted.
 [total]
-max = 55460
+max = 55519
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

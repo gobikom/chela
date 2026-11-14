@@ -475,7 +475,7 @@ fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
             tool_call_sse(
                 "t1",
                 "bash",
-                &json!({"command": format!("sleep 300 # {marker}")}),
+                &json!({"command": format!("sleep 300; : {marker}")}),
             ),
         ),
         (Duration::ZERO, text_sse("done")),
@@ -533,7 +533,7 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
         tool_call_sse(
             "t1",
             "bash",
-            &json!({"command": format!("sleep 300 # {marker}")}),
+            &json!({"command": format!("sleep 300; : {marker}")}),
         ),
     )]);
     let mut session = PlainSession::start("a3", &url, false);
@@ -1112,14 +1112,16 @@ fn m(tag: &str) -> String {
 }
 
 /// A ZERO-delay bash tool step: `sleep <secs>` carrying `marker`, so a test
-/// can wait for the step to actually run.
+/// can wait for the step to actually run. The marker is a trailing `:`
+/// command, not a `#` comment: bash execs a lone `sleep` in place of the
+/// shell, which would drop a comment marker from every cmdline (SO#1603).
 fn bash_step(marker: &str, secs: &str) -> (Duration, String) {
     (
         Duration::ZERO,
         tool_call_sse(
             "t",
             "bash",
-            &json!({"command": format!("sleep {secs} # {marker}")}),
+            &json!({"command": format!("sleep {secs}; : {marker}")}),
         ),
     )
 }

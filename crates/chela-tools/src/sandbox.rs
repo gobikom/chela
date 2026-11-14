@@ -403,6 +403,11 @@ cd "$workspace"
 # above — `mount -o remount,bind,rw /etc/hosts` succeeded in review and wrote through to
 # the host file. Entering a nested namespace marks the inherited mounts MNT_LOCKED, after
 # which the same remount returns EPERM.
+# SO#1603: the model's command runs under bash when the new root has it, else sh.
+if command -v bash >/dev/null 2>&1; then
+  exec unshare --user --map-root-user --mount bash -lc "$program"
+fi
+echo "chela: bash is not in the sandbox root; this command runs under sh" >&2
 exec unshare --user --map-root-user --mount sh -lc "$program"
 "#;
 
@@ -885,7 +890,7 @@ pub fn build_linux_sandbox_command(
             command,
         ));
     } else {
-        args.push("sh".to_string());
+        args.push(user_shell().to_string());
         args.push("-lc".to_string());
         args.push(command.to_string());
     }
@@ -942,10 +947,101 @@ fn command_exists(command: &str) -> bool {
         .is_some_and(|paths| env::split_paths(&paths).any(|path| path.join(command).exists()))
 }
 
+/// The shell that runs a model's `bash` command: `bash` when an executable `bash`
+/// file is on `PATH`, else `sh` (SO#1603).
+///
+/// The tool is named `bash` and the skills it runs are written for bash (`[[ =~ ]]`,
+/// arrays). Under `sh` (dash on Debian/Ubuntu) those fail with `[[: not found`. `sh` stays
+/// the fallback for hosts without bash. chela's own probe and prelude scripts are not
+/// affected: they are POSIX sh by design and keep running under `sh`.
+#[must_use]
+pub(crate) fn user_shell() -> &'static str {
+    user_shell_from(env::var_os("PATH").as_deref())
+}
+
+/// [`user_shell`] for an explicit `PATH` value, so the choice is testable without
+/// mutating the process environment.
+fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    // An executable regular file only: a 0644 `bash` would fail the spawn with EACCES
+    // instead of falling back to sh (review R1).
+    let is_exec = |file: PathBuf| {
+        std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let has_bash =
+        path.is_some_and(|paths| env::split_paths(paths).any(|dir| is_exec(dir.join("bash"))));
+    if has_bash {
+        "bash"
+    } else {
+        "sh"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{build_linux_sandbox_command, FilesystemIsolationMode, SandboxConfig};
     use std::path::Path;
+
+    /// SO#1603 B7/B8: bash when an executable `bash` FILE is on PATH, else sh; a
+    /// directory named `bash`, a non-executable (0644) `bash`, or an unset PATH falls
+    /// back to sh.
+    #[test]
+    fn user_shell_prefers_bash_and_falls_back_to_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("chela-user-shell-{}", std::process::id()));
+        let with_bash = root.join("with");
+        let dir_named_bash = root.join("dirnamed");
+        let not_exec = root.join("noexec");
+        for dir in [&with_bash, &not_exec, &dir_named_bash.join("bash")] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        std::fs::write(with_bash.join("bash"), "").expect("file");
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(with_bash.join("bash"), exec).expect("chmod");
+        std::fs::write(not_exec.join("bash"), "").expect("file");
+        let plain = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(not_exec.join("bash"), plain).expect("chmod");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).expect("dir");
+        assert_eq!(
+            super::user_shell_from(Some(&std::env::join_paths([&not_exec]).expect("join"))),
+            "sh"
+        );
+
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).expect("join");
+        assert_eq!(
+            super::user_shell_from(Some(&path(&[&empty, &with_bash]))),
+            "bash"
+        );
+        assert_eq!(super::user_shell_from(Some(&path(&[&empty]))), "sh");
+        assert_eq!(
+            super::user_shell_from(Some(&path(&[&dir_named_bash]))),
+            "sh"
+        );
+        assert_eq!(super::user_shell_from(None), "sh");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// SO#1603 B9: the confinement prelude runs the command under bash when the new root
+    /// has it, keeps the nested-namespace `exec`, and still ends with the sh fallback.
+    #[test]
+    fn confinement_prelude_execs_bash_with_sh_fallback() {
+        let body = super::confinement_prelude();
+        let bash_exec = "exec unshare --user --map-root-user --mount bash -lc \"$program\"";
+        let sh_exec = "exec unshare --user --map-root-user --mount sh -lc \"$program\"";
+        let bash_at = body.find(bash_exec).expect("bash exec present");
+        let sh_at = body.find(sh_exec).expect("sh fallback present");
+        assert!(
+            bash_at < sh_at,
+            "bash branch must come before the sh fallback"
+        );
+        assert!(body.contains("if command -v bash >/dev/null 2>&1; then"));
+        // Review R1: the fallback is announced on stderr, between the two execs.
+        let note_at = body
+            .find("echo \"chela: bash is not in the sandbox root; this command runs under sh\" >&2")
+            .expect("sh fallback note present");
+        assert!(bash_at < note_at && note_at < sh_at);
+    }
 
     /// `true` when the caller should skip: this host cannot confine.
     ///

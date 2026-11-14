@@ -857,7 +857,7 @@ pub(crate) fn sandbox_status_for_test(
 }
 
 /// chela#610: shared with `monitor_start` — same sandbox construction, cwd, env
-/// hardening, and `sh -lc` fallback as `bash`.
+/// hardening, and unsandboxed `bash -lc` (or `sh -lc` without bash) as `bash`.
 pub(crate) fn prepare_command(
     command: &str,
     cwd: &std::path::Path,
@@ -874,13 +874,36 @@ pub(crate) fn prepare_command(
         prepared.current_dir(cwd);
         prepared.envs(launcher.env);
         harden_env!(prepared, cwd);
+        // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
         return prepared;
     }
 
-    let mut prepared = Command::new("sh");
+    let mut prepared = Command::new(crate::sandbox::user_shell());
     prepared.arg("-lc").arg(command).current_dir(cwd);
     harden_env!(prepared, cwd);
+    // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
     prepared
+}
+
+/// SO#1603: chela blocks the terminal signals process-wide (`prepare_process_signals`), and a
+/// spawned child inherits the mask. dash cleared it at startup; bash keeps it, which would
+/// leave the model's command deaf to SIGINT/SIGTERM. Start every tool child with an empty mask.
+fn clear_signal_mask() -> io::Result<()> {
+    // SAFETY: sigemptyset/pthread_sigmask on a local set, between fork and exec.
+    unsafe {
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut empty) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // pthread_sigmask returns its error number and does not set errno (review R1).
+        let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+    }
+    Ok(())
 }
 
 fn prepare_tokio_command(
@@ -899,12 +922,16 @@ fn prepare_tokio_command(
         prepared.current_dir(cwd);
         prepared.envs(launcher.env);
         harden_env!(prepared, cwd);
+        // SAFETY: as in `prepare_command`.
+        unsafe { prepared.pre_exec(clear_signal_mask) };
         return prepared;
     }
 
-    let mut prepared = TokioCommand::new("sh");
+    let mut prepared = TokioCommand::new(crate::sandbox::user_shell());
     prepared.arg("-lc").arg(command).current_dir(cwd);
     harden_env!(prepared, cwd);
+    // SAFETY: as in `prepare_command`.
+    unsafe { prepared.pre_exec(clear_signal_mask) };
     prepared
 }
 
@@ -969,6 +996,35 @@ mod tests {
         let output = execute_bash(request).expect("bash command should execute");
 
         assert!(!output.sandbox_status.expect("sandbox status").enabled);
+    }
+
+    /// SO#1603 B7: a model's command runs under bash when bash is installed, so bash
+    /// syntax that dash rejects (`[[ =~ ]]`, arrays) works, sandboxed or not.
+    /// Perturbation: point `prepare_command` back at `sh` and this goes red on any host
+    /// whose `sh` is dash.
+    #[test]
+    fn bash_syntax_runs_when_bash_is_installed() {
+        if crate::sandbox::user_shell() != "bash" {
+            eprintln!("skipped: no bash on PATH");
+            return;
+        }
+        let script = "a=(x y); [[ \"${a[1]}\" =~ ^y$ ]] && printf 'bash-ok'";
+        let mut unsandboxed = input(script);
+        unsandboxed.dangerously_disable_sandbox = Some(true);
+        unsandboxed.namespace_restrictions = None;
+        unsandboxed.isolate_network = None;
+        unsandboxed.filesystem_mode = None;
+        let confinable = crate::sandbox::confinement_unsupported_reason().is_none();
+        for (sandboxed, request) in [(true, input(script)), (false, unsandboxed)] {
+            let output = execute_bash(request).expect("bash command should execute");
+            assert_eq!(output.stdout, "bash-ok", "stderr: {}", output.stderr);
+            // Review R1: the sandboxed leg must really have run inside the prelude.
+            let confined = output
+                .sandbox_status
+                .as_ref()
+                .is_some_and(|s| s.filesystem_active);
+            assert_eq!(confined, sandboxed && confinable, "sandboxed={sandboxed}");
+        }
     }
 
     // ---------------------------------------------------------- env hardening (F5)
@@ -1679,7 +1735,9 @@ mod tests {
         }
 
         let marker = format!("chela-orphan-probe-{}", std::process::id());
-        let mut request = input(&format!("sleep 900 # {marker}"));
+        // `; :` keeps a shell carrying the marker: bash execs a lone command in place,
+        // dropping a `# comment` from the cmdline (SO#1603 review R1).
+        let mut request = input(&format!("sleep 900; : {marker}"));
         request.timeout = Some(500);
         request.dangerously_disable_sandbox = Some(false);
         request.namespace_restrictions = Some(true);
