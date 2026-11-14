@@ -91,8 +91,36 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     // per-token billing. Return None so the UI shows "n/a" instead of a
     // misleading "$0.00" — the user IS paying via their subscription, just
     // not per-token.
-    if normalized.starts_with("chatgpt-codex/") {
+    // contains, not starts_with: the exact match below strips every path prefix.
+    if normalized.contains("chatgpt-codex/") {
         return None;
+    }
+    // agent-devops#1382: exact ids, so a variant ("-pro", "-legal") never gets these rates by substring.
+    // Ahead of the glm-5.3 branch, whose contains("glm-5.3") billed glm-5.3-flash at ~9x.
+    // (input, output, cache write, cache read) per 1M, from the vendor pages read 2026-11-15:
+    // docs.z.ai/guides/overview/pricing (cache write = cached input, as for glm-5.3) and
+    // developers.openai.com/api/docs/models/gpt-6.1-terra (standard tier, prompts up to 272K input).
+    let id = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches("[1m]");
+    if id.is_empty() {
+        return None;
+    }
+    let exact = match id {
+        "glm-5.3-flash" => Some((0.15, 0.50, 0.03, 0.03)),
+        "glm-5.3-flashx" => Some((0.37, 1.25, 0.075, 0.075)),
+        "gpt-6.1-terra" => Some((1.0, 5.0, 1.25, 0.05)),
+        _ => None,
+    };
+    if let Some((input, output, write, read)) = exact {
+        return Some(ModelPricing {
+            input_cost_per_million: input,
+            output_cost_per_million: output,
+            cache_creation_cost_per_million: write,
+            cache_read_cost_per_million: read,
+        });
     }
     // Claude list prices per generation (chela#766). Cache write is the 5-minute
     // rate (1.25x input), which is what chela's ephemeral cache_control uses.
@@ -153,10 +181,15 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     }
     // glm-5.3/5.2/5.1: confirmed z.ai pricing (https://docs.z.ai/guides/overview/pricing, 2026-09-26).
     // Ahead of the glm-5/glm-4 branch: "glm-5.3".contains("glm-5") would match the old tier.
-    if normalized.contains("glm-5.3")
-        || normalized.contains("glm-5.2")
-        || normalized.contains("glm-5.1")
+    // Exact family id only: an unlisted variant (glm-5.3-flash-preview) is unpriced, so the
+    // "[cost] no pricing" warning fires instead of a sibling's rate (agent-devops#1382).
+    if ["glm-5.3", "glm-5.2", "glm-5.1"]
+        .iter()
+        .any(|f| id.starts_with(f))
     {
+        if !matches!(id, "glm-5.3" | "glm-5.2" | "glm-5.1") {
+            return None;
+        }
         return Some(ModelPricing {
             input_cost_per_million: 1.40,
             output_cost_per_million: 4.40,
@@ -716,6 +749,46 @@ mod tests {
         let p_old = pricing_for_model("glm-4.6").expect("glm-4.6 pricing");
         assert_eq!(p_old.input_cost_per_million, 1.00);
         assert_eq!(p_old.output_cost_per_million, 3.20);
+    }
+
+    #[test]
+    fn glm_flash_and_gpt_6_1_terra_exact_pricing() {
+        // agent-devops#1382, vendor pages read 2026-11-15 (see pricing_for_model).
+        let price = |m: &str| {
+            let p = pricing_for_model(m).unwrap_or_else(|| panic!("{m} must be priced"));
+            (
+                p.input_cost_per_million,
+                p.output_cost_per_million,
+                p.cache_creation_cost_per_million,
+                p.cache_read_cost_per_million,
+            )
+        };
+        assert_eq!(price("glm-5.3-flash"), (0.15, 0.50, 0.03, 0.03));
+        assert_eq!(price("glm-5.3-flashx"), (0.37, 1.25, 0.075, 0.075));
+        assert_eq!(price("gpt-6.1-terra"), (1.0, 5.0, 1.25, 0.05));
+        // Prefix and [1m] suffix forms resolve to the same id.
+        assert_eq!(price("agent/glm-5.3-flash[1m]"), price("glm-5.3-flash"));
+        assert_eq!(price("GLM-5.3-FlashX"), price("glm-5.3-flashx"));
+        // Substring trap closed: bare glm-5.3 keeps its own tier, flash no longer inherits it.
+        assert_eq!(price("glm-5.3"), (1.40, 4.40, 0.26, 0.26));
+        // Exact ids only: an unlisted variant is never billed at terra's rate; the
+        // subscription route stays unpriced.
+        assert!(pricing_for_model("gpt-6.1-terra-pro").is_none());
+        assert!(pricing_for_model("chatgpt-codex/gpt-6.1-terra").is_none());
+        assert!(pricing_for_model("openai/chatgpt-codex/gpt-6.1-terra").is_none());
+        assert_eq!(price("ZAI/GLM-5.3-FlashX[1M]"), price("glm-5.3-flashx"));
+        for m in ["glm-5.3[1m]", "zai/glm-5.3", "glm-5.2", "glm-5.1"] {
+            assert_eq!(price(m), (1.40, 4.40, 0.26, 0.26), "{m}");
+        }
+        // Unlisted glm-5.x variants and empty ids are unpriced, not billed a sibling's rate.
+        for m in [
+            "glm-5.3-flash-preview",
+            "glm-5.3-air",
+            "glm-5.2-flash",
+            "glm-5.3-flash/",
+        ] {
+            assert!(pricing_for_model(m).is_none(), "{m}");
+        }
     }
 
     #[test]

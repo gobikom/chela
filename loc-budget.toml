@@ -565,7 +565,14 @@ chela-providers = 7607
 # 4358 -> 4371 (chela#794, a loc_bump): ModelPricing::sonnet_5_5() and its "sonnet-5-5" branch,
 # so Sonnet 5.5 cache reads price at 0.05x input. Measured 4358 at the base (origin/main d52a164),
 # 4371 at this head, +13. Exact, no headroom. No code moved between crates.
-chela-context = 4371
+# 4371 -> 4391 (agent-devops#1382, a loc_bump): exact-id prices for glm-5.3-flash,
+# glm-5.3-flashx and gpt-6.1-terra in pricing_for_model (flash was billed at the glm-5.3
+# rate by substring). Measured 4371 at the base (origin/main 2250f44), 4391 at this head,
+# +20. Exact, no headroom. No code moved between crates.
+# 4391 -> 4404 (agent-devops#1382 review round 1, a loc_bump): unlisted glm-5.x variants and
+# empty ids return None, chatgpt-codex guard by contains. Measured 4391 at 10275ee, 4404 at
+# this head, +13. Exact, no headroom. No code moved between crates.
+chela-context = 4404
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1345,8 +1352,12 @@ chela = 9230
 # Measured 55460 at this head (merged with main 8044f99) via scripts/loc-gate.sh.
 # SO#1603 (chela#886) total: 55460 -> 55519. main 7246599 measured 55460; this PR's
 # own use measured 55519 at its head via scripts/loc-gate.sh. Nothing pre-granted.
+# 55519 -> 55539 (agent-devops#1382, a loc_bump): the chela-context raise above, +20.
+# Measured 55519 at the base (origin/main 2250f44), 55539 at this head via scripts/loc-gate.sh.
+# 55539 -> 55552 (agent-devops#1382 review round 1): the chela-context raise above, +13.
+# Measured 55539 at 10275ee, 55552 at this head via scripts/loc-gate.sh.
 [total]
-max = 55519
+max = 55552
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),
@@ -1396,7 +1407,9 @@ max = 55519
 # compaction test constructors + Some-values round-trip test (review round 1).
 # 2664 -> 2682 (chela#624): TaskState::callback_passed unit test.
 # 2682 -> 2685 (chela#624, PR #643 review r1): work_acs_passed assertions.
-chela-context = 2685
+# 2685 -> 2765 (agent-devops#1382): glm_flash_and_gpt_6_1_terra_exact_pricing, +80, measured via loc-gate.sh.
+# 2765 -> 2779 (agent-devops#1382 review round 1): unpriced-variant assertions, +14, via loc-gate.sh.
+chela-context = 2779
 # 215 -> 251 (chela#651 P1b): hook layer forwards an approval Ask; a hook deny wins.
 # 251 -> 495 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh --apply):
 # strip_unsafe_chars unit tests (control/bidi/zero-width incl. the multi-line \n
