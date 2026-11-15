@@ -11,7 +11,7 @@ use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::{
-    context_window_for_model, pricing_for_model, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
+    context_window_for, pricing_for, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
     ContentBlock, ConversationMessage, DelegationInfo, ModelPricing, Session, SessionStore,
     TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
@@ -1947,6 +1947,8 @@ pub struct ConversationRuntime<C, T> {
     session_store: Option<SessionStore>,
     /// chela#287: operator-configured verify-before-done settings.
     verify_config: crate::config::VerifyConfig,
+    /// agent-devops#1382: registry prices and windows; `None` keeps the builtin table.
+    model_table: Option<std::sync::Arc<chela_context::ModelTable>>,
     /// chela#287: how many times verify failed in the current turn.
     verify_attempt_count: u32,
     /// chela#288: memory recall/learn configuration.
@@ -2003,7 +2005,12 @@ pub struct ConversationRuntime<C, T> {
 }
 
 impl CompletedTask {
-    fn to_archived_record(&self, start_cost_usd: f64, end_cost_usd: f64) -> ArchivedTaskRecord {
+    fn to_archived_record(
+        &self,
+        start_cost_usd: f64,
+        end_cost_usd: f64,
+        pricing_source: &str,
+    ) -> ArchivedTaskRecord {
         ArchivedTaskRecord {
             task_number: self.task_number,
             started_at_unix_secs: unix_secs(self.started_at),
@@ -2014,6 +2021,7 @@ impl CompletedTask {
             end_cost_usd,
             turns: self.turns,
             cost_usd: self.cost_usd,
+            pricing_source: pricing_source.to_string(),
             outcome: self.outcome.as_str().to_string(),
             task_state_json: self.task_state.as_ref().map(task_state_json),
             delegation_json: self.delegation_info.as_ref().map(delegation_json),
@@ -2146,6 +2154,7 @@ where
             completed_tasks: Vec::new(),
             session_store: None,
             verify_config: crate::config::VerifyConfig::default(),
+            model_table: None,
             verify_attempt_count: 0,
             memory_config: crate::config::MemoryConfig::default(),
             memory_mcp: None,
@@ -2588,6 +2597,16 @@ where
     #[must_use]
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.max_iterations = max_iterations;
+        self
+    }
+
+    /// agent-devops#1382: registry prices and windows.
+    #[must_use]
+    pub fn with_model_table(
+        mut self,
+        table: Option<std::sync::Arc<chela_context::ModelTable>>,
+    ) -> Self {
+        self.model_table = table;
         self
     }
 
@@ -3589,8 +3608,10 @@ where
     /// when no model is named — a named-but-unpriced model returns 0.0, not an invented cost.
     fn cumulative_cost_usd(&self) -> f64 {
         let model = self.api_client.active_model();
-        let Some(pricing) = model.map_or(Some(ModelPricing::fallback_tier()), pricing_for_model)
-        else {
+        let table = self.model_table.as_deref();
+        let Some(pricing) = model.map_or(Some(ModelPricing::fallback_tier()), |m| {
+            pricing_for(m, table).map(|(p, _)| p)
+        }) else {
             return 0.0;
         };
         self.usage_tracker
@@ -3638,7 +3659,11 @@ where
         self.api_client.clear_ping_context();
 
         if let Some(store) = &mut self.session_store {
-            let record = completed.to_archived_record(bookmark.start_cost_usd, end_cost);
+            let source = self.api_client.active_model().map_or("builtin", |m| {
+                pricing_for(m, self.model_table.as_deref())
+                    .map_or("unpriced", |(_, source)| source.as_str())
+            });
+            let record = completed.to_archived_record(bookmark.start_cost_usd, end_cost, source);
             if let Err(error) = store.archive_and_save(&record, &self.session, self.turn_number) {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -4778,7 +4803,7 @@ where
 
                 if let Some(usage) = usage {
                     if let Some(model) = self.api_client.active_model() {
-                        let new_window = context_window_for_model(model);
+                        let new_window = context_window_for(model, self.model_table.as_deref()).0;
                         if new_window != self.usage_tracker.context_window_size() {
                             self.usage_tracker.set_context_window(new_window);
                             // chela#844 W3-1 review fix: a ratio measured under the old
@@ -4836,7 +4861,7 @@ where
                 // chela#472: re-derive context window when `/model` switches models.
                 let mut window_changed = false;
                 if let Some(model) = self.api_client.active_model() {
-                    let new_window = context_window_for_model(model);
+                    let new_window = context_window_for(model, self.model_table.as_deref()).0;
                     if new_window != self.usage_tracker.context_window_size() {
                         self.usage_tracker.set_context_window(new_window);
                         window_changed = true;

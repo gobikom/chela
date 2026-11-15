@@ -1,4 +1,5 @@
 //! Read-only, all-or-nothing model registry (agent-devops#1348 contract v1).
+use chela_context::{ModelEntry, ModelPricing, ModelTable};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,8 @@ pub struct Registry {
     pub aliases: BTreeMap<String, Alias>,
     pub fallbacks: BTreeMap<String, Vec<String>>,
     pub platform_defaults: BTreeMap<String, String>,
+    /// agent-devops#1382: price and window per exact model id; empty when `models:` is absent.
+    pub models: ModelTable,
     pub warnings: Vec<String>,
 }
 
@@ -172,11 +175,18 @@ pub fn parse(content: &str) -> Result<Registry, String> {
         aliases: BTreeMap::new(),
         fallbacks: BTreeMap::new(),
         platform_defaults: BTreeMap::new(),
+        models: ModelTable::default(),
         warnings: Vec::new(),
     };
     unknown(
         root,
-        &["version", "aliases", "fallbacks", "platform_defaults"],
+        &[
+            "version",
+            "aliases",
+            "fallbacks",
+            "platform_defaults",
+            "models",
+        ],
         "top-level",
         &mut registry.warnings,
     )?;
@@ -288,7 +298,81 @@ pub fn parse(content: &str) -> Result<Registry, String> {
             .platform_defaults
             .insert(platform.into(), alias.into());
     }
+    if let Some(models) = root.get(Value::String("models".into())) {
+        registry.models = parse_models(models)?;
+    }
     Ok(registry)
+}
+
+/// A number that is finite and not negative; a bool, string or NaN is not one.
+fn price(entry: &Mapping, key: &str, id: &str) -> Result<Option<f64>, String> {
+    let Some(value) = entry.get(Value::String(key.into())) else {
+        return Ok(None);
+    };
+    match value.as_f64() {
+        Some(n) if n.is_finite() && n >= 0.0 => Ok(Some(n)),
+        _ => Err(format!(
+            "model {id}: pricing.{key} must be a finite number >= 0"
+        )),
+    }
+}
+
+/// Strict, unlike aliases: an unknown key here would silently mis-price, so it is an error and
+/// the whole registry is refused. A cache rate that is absent is billed at the input rate
+/// (never 0, never below the true price).
+fn parse_models(value: &Value) -> Result<ModelTable, String> {
+    let mut table = ModelTable::default();
+    for (key, value) in map(value).map_err(|e| format!("models: {e}"))? {
+        let id = key.as_str().ok_or("model id must be a string")?;
+        if !model(id) || id != id.to_ascii_lowercase() {
+            return Err(format!("models: invalid model id {id}"));
+        }
+        let entry = map(value).map_err(|e| format!("model {id}: {e}"))?;
+        for k in entry.keys() {
+            if !matches!(k.as_str(), Some("pricing" | "context_window")) {
+                return Err(format!("model {id}: unknown key {k:?}"));
+            }
+        }
+        let pricing = match entry.get(Value::String("pricing".into())) {
+            None => None,
+            Some(p) => {
+                let p = map(p).map_err(|e| format!("model {id}: pricing: {e}"))?;
+                for k in p.keys() {
+                    if !matches!(
+                        k.as_str(),
+                        Some("input" | "cached_input" | "cache_write" | "output")
+                    ) {
+                        return Err(format!("model {id}: unknown pricing key {k:?}"));
+                    }
+                }
+                let need = |k| price(p, k, id)?.ok_or(format!("model {id}: pricing.{k} required"));
+                let (input, output) = (need("input")?, need("output")?);
+                Some(ModelPricing {
+                    input_cost_per_million: input,
+                    output_cost_per_million: output,
+                    cache_creation_cost_per_million: price(p, "cache_write", id)?.unwrap_or(input),
+                    cache_read_cost_per_million: price(p, "cached_input", id)?.unwrap_or(input),
+                })
+            }
+        };
+        let context_window = match entry.get(Value::String("context_window".into())) {
+            None => None,
+            Some(w) => Some(
+                w.as_u64()
+                    .filter(|n| *n > 0)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| format!("model {id}: context_window must be an int > 0"))?,
+            ),
+        };
+        table.insert(
+            id,
+            ModelEntry {
+                pricing,
+                context_window,
+            },
+        );
+    }
+    Ok(table)
 }
 impl Registry {
     pub fn resolve(&self, name: &str) -> String {
@@ -318,6 +402,52 @@ mod tests {
         );
         assert_eq!(r.fallback("empty-chain"), Some(vec![]));
     }
+    #[test]
+    fn models_section_parses_and_is_optional() {
+        use chela_context::{pricing_for, PricingSource};
+        assert!(parse(FIXTURE).unwrap().models.is_empty());
+        let yaml = format!(
+            "{FIXTURE}models:\n  glm-5.3-flash: {{pricing: {{input: 0.2, output: 0.6}}, context_window: 1000000}}\n"
+        );
+        let r = parse(&yaml).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let (p, source) = pricing_for("glm-5.3-flash", Some(&r.models)).unwrap();
+        assert_eq!(source, PricingSource::Registry);
+        // An absent cache rate is billed at the input rate, never 0.
+        assert_eq!(
+            (
+                p.input_cost_per_million,
+                p.cache_read_cost_per_million,
+                p.cache_creation_cost_per_million
+            ),
+            (0.2, 0.2, 0.2)
+        );
+    }
+
+    #[test]
+    fn invalid_models_entry_is_a_load_error() {
+        for bad in [
+            "{pricing: {input: -1, output: 1}}",
+            "{pricing: {input: .nan, output: 1}}",
+            "{pricing: {input: true, output: 1}}",
+            "{pricing: {input: '1', output: 1}}",
+            "{pricing: {input: 1}}",
+            "{pricing: {input: 1, output: 1, tier: 2}}",
+            "{context_window: 0}",
+            "{context_window: true}",
+            "{context_window: 5000000000}",
+            "{price: 1}",
+            "7",
+        ] {
+            let yaml = format!("{FIXTURE}models:\n  glm-5.3-flash: {bad}\n");
+            assert!(parse(&yaml).is_err(), "{bad}");
+        }
+        for key in ["GLM-5.3", "a..b", "'glm 5'"] {
+            let yaml = format!("{FIXTURE}models:\n  {key}: {{context_window: 1}}\n");
+            assert!(parse(&yaml).is_err(), "{key}");
+        }
+    }
+
     #[test]
     fn shared_vectors_v6_to_v11() {
         for (from, to) in [

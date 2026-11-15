@@ -270,7 +270,8 @@
 # parse_skill runs only ```bash run fences (is_runnable_bash_fence).
 # SO#1603 (chela#885 review R1): 10360 -> 10395, measured via scripts/loc-gate.sh.
 # count_unrun_bash_blocks + unrun_bash_note: unrun bash blocks are reported, not silent.
-chela-kernel = 10395
+# 10395 -> 10420 (agent-devops#1382 PR-B, a loc_bump): ConversationRuntime holds the registry ModelTable (field, builder), prices and sizes through pricing_for/context_window_for, and records pricing_source on the archived task. Measured 10395 at the base (c5cca15), 10420 at this head via scripts/loc-gate.sh, +25. No code moved between crates.
+chela-kernel = 10420
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -516,7 +517,8 @@ chela-tools = 12374
 # (7585) and after (7592) via loc-gate.sh.
 # chela#862: 7592 -> 7607, measured before/after via scripts/loc-gate.sh.
 # Codex and OpenAI-compatible builders append framed task state after session items.
-chela-providers = 7607
+# 7607 -> 7689 (agent-devops#1382 PR-B, a loc_bump): Registry gains the strict `models:` parser (pricing/context_window validation, load error on any invalid entry). Measured 7607 at the base (c5cca15), 7689 at this head via scripts/loc-gate.sh, +82. No code moved between crates.
+chela-providers = 7689
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -572,7 +574,8 @@ chela-providers = 7607
 # 4391 -> 4404 (agent-devops#1382 review round 1, a loc_bump): unlisted glm-5.x variants and
 # empty ids return None, chatgpt-codex guard by contains. Measured 4391 at 10275ee, 4404 at
 # this head, +13. Exact, no headroom. No code moved between crates.
-chela-context = 4404
+# 4404 -> 4490 (agent-devops#1382 PR-B, a loc_bump): ModelTable, ModelEntry, PricingSource, pricing_for/context_window_for (exact-id lookup) and the tasks.pricing_source column. Measured 4404 at the base (c5cca15), 4490 at this head via scripts/loc-gate.sh, +86. No code moved between crates.
+chela-context = 4490
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1134,7 +1137,8 @@ chela-tui = 4500
 # (classify_line, /skills prefix, skill dispatch, /steer prefix) plus their
 # tests. Measured 9217 at this review-fix head (post cargo fmt), via
 # loc-gate.sh. No other cap moved.
-chela = 9230
+# 9230 -> 9255 (agent-devops#1382 PR-B, a loc_bump): Passes the registry table to the runtime and usage ledger; the cost line names the source once per registry-priced model. Measured 9230 at the base (c5cca15), 9255 at this head via scripts/loc-gate.sh, +25. No code moved between crates.
+chela = 9255
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1356,8 +1360,10 @@ chela = 9230
 # Measured 55519 at the base (origin/main 2250f44), 55539 at this head via scripts/loc-gate.sh.
 # 55539 -> 55552 (agent-devops#1382 review round 1): the chela-context raise above, +13.
 # Measured 55539 at 10275ee, 55552 at this head via scripts/loc-gate.sh.
+# 55552 -> 55776 (agent-devops#1382 PR-B): the four raises above, +224 (epic agent-devops#1382, AC1/AC3). Honest-trim attempt: the parser reuses the existing
+# map/model helpers and the plumbing is one Option<Arc<ModelTable>>; no further trim found.
 [total]
-max = 55552
+max = 55776
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

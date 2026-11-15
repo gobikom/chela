@@ -24,6 +24,8 @@ pub struct ArchivedTaskRecord {
     pub end_cost_usd: f64,
     pub turns: u32,
     pub cost_usd: f64,
+    /// `registry` or `builtin`: where the task's price came from; pre-column rows read `builtin`.
+    pub pricing_source: String,
     pub outcome: String,
     pub task_state_json: Option<String>,
     pub delegation_json: Option<String>,
@@ -226,7 +228,7 @@ impl SessionStore {
         let tx = self.db.transaction()?;
         sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
         tx.execute(
-            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json, pricing_source) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 self.session_id,
                 task.task_number,
@@ -241,6 +243,7 @@ impl SessionStore {
                 task.outcome,
                 task.task_state_json,
                 task.delegation_json,
+                task.pricing_source,
             ],
         )?;
         tx.execute(
@@ -719,6 +722,12 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT I
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), task_number INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, start_turn INTEGER, end_turn INTEGER, start_cost_usd REAL, end_cost_usd REAL, turns INTEGER, cost_usd REAL, outcome TEXT, task_state_json TEXT, delegation_json TEXT);
 "#)?;
     ensure_column(db, "tasks", "result_json", "TEXT")?;
+    ensure_column(
+        db,
+        "tasks",
+        "pricing_source",
+        "TEXT NOT NULL DEFAULT 'builtin'",
+    )?;
     // chela#412 Phase 2b: run-level budget tracking
     db.execute_batch(
         r#"
@@ -861,6 +870,7 @@ mod tests {
             end_cost_usd: 0.25,
             turns: 2,
             cost_usd: 0.25,
+            pricing_source: "registry".to_string(),
             outcome: "done".to_string(),
             task_state_json: Some(r#"{"goal":"g"}"#.to_string()),
             delegation_json: Some(r#"{"caller":"psak"}"#.to_string()),
@@ -921,6 +931,31 @@ mod tests {
             .unwrap()
             .any(|name| name.as_deref() == Ok("result_json"));
         assert!(has_col, "result_json column should exist");
+    }
+
+    #[test]
+    fn task_rows_written_before_pricing_source_read_as_builtin() {
+        let path = temp_db("pricing-source");
+        let cwd = "/tmp/chela-store-pricing-source";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO tasks (session_id, task_number, started_at) VALUES (?1, 1, '2026-09-04T00:00:00Z')",
+                params![store.session_id()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute_batch("ALTER TABLE tasks DROP COLUMN pricing_source")
+            .unwrap();
+        drop(store);
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let source: String = store
+            .db
+            .query_row("SELECT pricing_source FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(source, "builtin");
     }
 
     #[test]

@@ -357,6 +357,91 @@ pub fn context_window_for_model(model: &str) -> u32 {
     }
 }
 
+/// Where a price or window came from (agent-devops#1382).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PricingSource {
+    Registry,
+    Builtin,
+}
+
+impl PricingSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registry => "registry",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
+/// One registry `models:` entry; each field falls back to the builtin table on its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ModelEntry {
+    pub pricing: Option<ModelPricing>,
+    pub context_window: Option<u32>,
+}
+
+/// Registry-declared pricing and windows, keyed by lowercase model id (not alias).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelTable(std::collections::BTreeMap<String, ModelEntry>);
+
+impl ModelTable {
+    pub fn insert(&mut self, id: &str, entry: ModelEntry) {
+        self.0.insert(id.to_ascii_lowercase(), entry);
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// First entry holding `field` among the exact id and, for a `[1m]` id, the bare id.
+    /// Exactly one provider prefix is stripped and nothing else: no substring or prefix match.
+    fn lookup<T>(&self, model: &str, field: impl Fn(&ModelEntry) -> Option<T>) -> Option<T> {
+        let lower = model.to_ascii_lowercase();
+        let id = ["agent/", "zai/", "chela/", "chatgpt-codex/"]
+            .iter()
+            .find_map(|p| lower.strip_prefix(p))
+            .unwrap_or(&lower);
+        let bare = id.strip_suffix("[1m]");
+        let found = [Some(id), bare]
+            .into_iter()
+            .flatten()
+            .find_map(|key| self.0.get(key).and_then(&field));
+        found
+    }
+}
+
+/// The registry's price for exactly `model`, else the builtin's, else `None` (never 0).
+/// Subscription routes stay unpriced, as in [`pricing_for_model`].
+#[must_use]
+pub fn pricing_for(
+    model: &str,
+    table: Option<&ModelTable>,
+) -> Option<(ModelPricing, PricingSource)> {
+    if model.to_ascii_lowercase().contains("chatgpt-codex/") {
+        return None;
+    }
+    table
+        .and_then(|t| t.lookup(model, |e| e.pricing))
+        .map(|p| (p, PricingSource::Registry))
+        .or_else(|| pricing_for_model(model).map(|p| (p, PricingSource::Builtin)))
+}
+
+/// The registry's window for exactly `model`, else the builtin's.
+#[must_use]
+pub fn context_window_for(model: &str, table: Option<&ModelTable>) -> (u32, PricingSource) {
+    // Under test-hooks the env override wins over the registry, as it does over the builtin.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CHELA_TEST_CONTEXT_WINDOW").is_some() {
+        return (context_window_for_model(model), PricingSource::Builtin);
+    }
+    table
+        .and_then(|t| t.lookup(model, |e| e.context_window))
+        .map(|w| (w, PricingSource::Registry))
+        .unwrap_or_else(|| (context_window_for_model(model), PricingSource::Builtin))
+}
+
 /// Reports how full the model's context window currently is, and whether that
 /// occupancy warrants compaction.
 ///
@@ -550,9 +635,195 @@ impl TokenBudget for UsageTracker {
 #[cfg(test)]
 mod tests {
     use super::{
-        context_window_for_model, format_usd, pricing_for_model, ModelPricing, TokenBudget,
-        TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW,
+        context_window_for, context_window_for_model, pricing_for, pricing_for_model, ModelEntry,
+        ModelPricing, ModelTable, PricingSource,
     };
+
+    fn rate(n: f64) -> ModelPricing {
+        ModelPricing {
+            input_cost_per_million: n,
+            output_cost_per_million: n,
+            cache_creation_cost_per_million: n,
+            cache_read_cost_per_million: n,
+        }
+    }
+
+    fn table(rows: &[(&str, Option<f64>, Option<u32>)]) -> ModelTable {
+        let mut t = ModelTable::default();
+        for (id, price, window) in rows {
+            let entry = ModelEntry {
+                pricing: price.map(rate),
+                context_window: *window,
+            };
+            t.insert(id, entry);
+        }
+        t
+    }
+
+    fn price_of(model: &str, t: &ModelTable) -> Option<(f64, PricingSource)> {
+        pricing_for(model, Some(t)).map(|(p, s)| (p.input_cost_per_million, s))
+    }
+
+    #[test]
+    fn registry_lookup_is_exact_never_prefix_or_substring() {
+        // B1, B2: a declared id never prices another id that merely starts with it.
+        let t = table(&[
+            ("glm-5.3", Some(9.0), Some(7)),
+            ("opus-5", Some(9.0), Some(7)),
+        ]);
+        let flash = pricing_for_model("glm-5.3-flash");
+        assert_eq!(
+            pricing_for("glm-5.3-flash", Some(&t)),
+            flash.map(|p| (p, PricingSource::Builtin))
+        );
+        assert_eq!(
+            context_window_for("glm-5.3-flash", Some(&t)),
+            (
+                context_window_for_model("glm-5.3-flash"),
+                PricingSource::Builtin
+            )
+        );
+        assert_eq!(
+            pricing_for("claude-opus-5-5", Some(&t)).map(|(_, s)| s),
+            Some(PricingSource::Builtin)
+        );
+        assert_eq!(
+            price_of("opus-5.5", &t).map(|(_, s)| s),
+            Some(PricingSource::Builtin)
+        );
+    }
+
+    #[test]
+    fn registry_lookup_strips_only_1m_and_one_known_prefix() {
+        let t = table(&[
+            ("glm-5.3", Some(2.0), Some(500)),
+            ("glm-5.3[1m]", None, Some(900)),
+        ]);
+        // B3: pricing from the bare id, window from the [1m] entry when it declares one.
+        assert_eq!(
+            price_of("glm-5.3[1m]", &t),
+            Some((2.0, PricingSource::Registry))
+        );
+        assert_eq!(context_window_for("glm-5.3[1m]", Some(&t)).0, 900);
+        let bare = table(&[("glm-5.3", Some(2.0), Some(500))]);
+        assert_eq!(context_window_for("glm-5.3[1m]", Some(&bare)).0, 500);
+        // B4: one provider prefix, then exact; an unknown prefix is not stripped.
+        assert_eq!(
+            price_of("zai/glm-5.3", &t),
+            Some((2.0, PricingSource::Registry))
+        );
+        assert_eq!(
+            price_of("agent/GLM-5.3", &t),
+            Some((2.0, PricingSource::Registry))
+        );
+        assert_eq!(
+            price_of("other/glm-5.3", &t).map(|(_, s)| s),
+            Some(PricingSource::Builtin)
+        );
+        // B9: lookup is case-insensitive.
+        assert_eq!(
+            price_of("GLM-5.3", &t),
+            Some((2.0, PricingSource::Registry))
+        );
+    }
+
+    #[test]
+    fn registry_subscription_route_stays_unpriced_but_is_sized() {
+        // B5
+        let t = table(&[("gpt-6-sol", Some(3.0), Some(123_000))]);
+        assert_eq!(pricing_for("chatgpt-codex/gpt-6-sol", Some(&t)), None);
+        assert_eq!(
+            context_window_for("chatgpt-codex/gpt-6-sol", Some(&t)),
+            (123_000, PricingSource::Registry)
+        );
+    }
+
+    #[test]
+    fn registry_fields_fall_back_independently_and_never_to_zero() {
+        // B8
+        let price_only = table(&[("glm-5.3", Some(2.0), None)]);
+        assert_eq!(
+            context_window_for("glm-5.3", Some(&price_only)),
+            (context_window_for_model("glm-5.3"), PricingSource::Builtin)
+        );
+        let window_only = table(&[("glm-5.3", None, Some(5))]);
+        assert_eq!(
+            pricing_for("glm-5.3", Some(&window_only)),
+            pricing_for_model("glm-5.3").map(|p| (p, PricingSource::Builtin))
+        );
+        assert_eq!(pricing_for("brand-new-model", Some(&window_only)), None);
+    }
+
+    #[test]
+    fn registry_and_literal_names_share_one_entry() {
+        // B6: the table is keyed by model id, so alias and literal resolve to the same row.
+        let t = table(&[("glm-5.3-flash", Some(0.5), Some(1_000_000))]);
+        assert_eq!(
+            price_of("glm-5.3-flash", &t),
+            price_of("zai/glm-5.3-flash", &t)
+        );
+        assert_eq!(
+            price_of("glm-5.3-flash", &t),
+            Some((0.5, PricingSource::Registry))
+        );
+    }
+
+    #[test]
+    fn no_registry_is_byte_identical_to_the_builtin_table() {
+        // B7 / AC3: ids frozen from every arm of the builtin tables on origin/main.
+        const IDS: &[&str] = &[
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-6",
+            "claude-opus-4-1",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-5",
+            "claude-fable-5-1",
+            "glm-5.3",
+            "glm-5.3[1m]",
+            "glm-5.2",
+            "glm-5.1",
+            "glm-5",
+            "glm-4.6",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "glm-5.3-flash-preview",
+            "gpt-5",
+            "gpt-5.5",
+            "gpt-4o",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "agent/claude-opus-4-6",
+            "zai/glm-5.3",
+            "chatgpt-codex/gpt-6-sol",
+            "unknown-model",
+            "claude-sonnet-5[1m]",
+            "",
+        ];
+        let empty = ModelTable::default();
+        for id in IDS {
+            for t in [None, Some(&empty)] {
+                assert_eq!(
+                    pricing_for(id, t),
+                    pricing_for_model(id).map(|p| (p, PricingSource::Builtin)),
+                    "{id}"
+                );
+                assert_eq!(
+                    context_window_for(id, t),
+                    (context_window_for_model(id), PricingSource::Builtin),
+                    "{id}"
+                );
+            }
+        }
+        let terra = pricing_for_model("gpt-6.1-terra").expect("priced");
+        assert_eq!(terra.input_cost_per_million.to_bits(), 1.0_f64.to_bits());
+    }
+
+    use super::{format_usd, TokenBudget, TokenUsage, UsageTracker};
+    use super::{CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW};
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
     #[test]

@@ -20,7 +20,7 @@ use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chela_context::{pricing_for_model, SessionStore};
+use chela_context::{pricing_for, ModelTable, SessionStore};
 use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
@@ -1640,6 +1640,7 @@ type TurnSpend = (Option<UsageTotals>, Option<f64>);
 
 #[derive(Default)]
 struct LedgerState {
+    table: Option<Arc<ModelTable>>,
     turn: UsageTotals,
     task: UsageTotals,
     process: UsageTotals,
@@ -1648,6 +1649,13 @@ struct LedgerState {
 }
 
 impl UsageLedger {
+    fn with_table(table: Option<Arc<ModelTable>>) -> Self {
+        Self(Arc::new(Mutex::new(LedgerState {
+            table,
+            ..LedgerState::default()
+        })))
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
         self.0
             .lock()
@@ -1671,6 +1679,7 @@ impl UsageLedger {
     /// process sums, so a total cost that leaves them out says so.
     fn end_turn(&self, model: &str) -> TurnSpend {
         let mut state = self.state();
+        let table = state.table.clone();
         let mut usage = std::mem::take(&mut state.turn).nonempty();
         let counted = usage.map_or(0, |t| t.calls - t.usage_missing_calls);
         let cost = usage.filter(|_| counted > 0).and_then(|t| {
@@ -1681,7 +1690,7 @@ impl UsageLedger {
                 cache_creation_input_tokens: n(t.cache_creation_input_tokens),
                 cache_read_input_tokens: n(t.cache_read_input_tokens),
             };
-            turn_cost_usd(tokens, model)
+            turn_cost_usd(tokens, model, table.as_deref())
         });
         match cost {
             Some(c) => {
@@ -2773,7 +2782,12 @@ fn build_runtime_with_emitter(
             .map(ToOwned::to_owned)
             .unwrap_or(raw)
     };
-    let model_context_window = chela_context::context_window_for_model(&model);
+    let model_table: Option<Arc<ModelTable>> = options
+        .registry
+        .as_ref()
+        .filter(|r| !r.models.is_empty())
+        .map(|r| Arc::new(r.models.clone()));
+    let model_context_window = chela_context::context_window_for(&model, model_table.as_deref()).0;
 
     // Resolved separately from every other startup step so an auth failure is exit 3, not a
     // generic internal error. Model-aware: an `agent/` run authenticates via the subprocess.
@@ -3546,7 +3560,8 @@ fn build_runtime_with_emitter(
     .with_hook_engine(hook_engine)
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
-    .with_verify_config(config.verify_config().clone());
+    .with_verify_config(config.verify_config().clone())
+    .with_model_table(model_table.clone());
 
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
     let effective_memory = if let Some(ref recall_name) = options.recall_server {
@@ -3675,7 +3690,7 @@ fn build_runtime_with_emitter(
         runtime = runtime.with_session_store(store);
     }
     let context_gauge = Arc::new(AtomicU8::new(0));
-    let usage_ledger = UsageLedger::default();
+    let usage_ledger = UsageLedger::with_table(model_table);
 
     // Observer wiring: text mode uses TextObserver (renders to stdout),
     // stream-json mode uses StreamObserver (emits NDJSON to stdout).
@@ -4104,7 +4119,11 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     match outcome {
         Ok(summary) => {
             // `cost` (session usage) stays the worker result's figure; the log prices its own sums.
-            let cost = turn_cost_usd(summary.usage, &model_for_pricing);
+            let cost = turn_cost_usd(
+                summary.usage,
+                &model_for_pricing,
+                usage_ledger.state().table.as_deref(),
+            );
             let (turn_usage, turn_cost) = usage_ledger.end_turn(&model_for_pricing);
             let stop_reason = stop_reason_for(&summary);
             log_cache_hit_rate(&summary.usage, &model_for_pricing);
@@ -6251,9 +6270,13 @@ fn unpriced_model_warning(seen: &mut HashSet<String>, model: &str) -> Option<Str
 
 /// chela#752: the turn cost at the model's own rate; `None` (shown as "n/a") for an unpriced
 /// model, which is named on stderr once per model.
-fn turn_cost_usd(usage: chela_context::TokenUsage, model: &str) -> Option<f64> {
+fn turn_cost_usd(
+    usage: chela_context::TokenUsage,
+    model: &str,
+    table: Option<&ModelTable>,
+) -> Option<f64> {
     static WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    let Some(pricing) = pricing_for_model(model) else {
+    let Some((pricing, source)) = pricing_for(model, table) else {
         let mut seen = WARNED
             .get_or_init(Default::default)
             .lock()
@@ -6263,6 +6286,15 @@ fn turn_cost_usd(usage: chela_context::TokenUsage, model: &str) -> Option<f64> {
         }
         return None;
     };
+    if source == chela_context::PricingSource::Registry {
+        let mut seen = WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.insert(format!("registry:{model}")) {
+            eprintln!("[cost] model={model} pricing_source={}", source.as_str());
+        }
+    }
     Some(
         usage
             .estimate_cost_usd_with_pricing(pricing)
@@ -6634,9 +6666,9 @@ mod tests {
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
         };
-        let sonnet = super::turn_cost_usd(usage, "claude-sonnet-5-5").expect("priced");
+        let sonnet = super::turn_cost_usd(usage, "claude-sonnet-5-5", None).expect("priced");
         assert!((sonnet - 2.0).abs() < 1e-9, "{sonnet}");
-        assert_eq!(super::turn_cost_usd(usage, "no-such-model"), None);
+        assert_eq!(super::turn_cost_usd(usage, "no-such-model", None), None);
     }
 
     /// chela#758: a cost is `None`, never 0, when nothing was counted or the model is unpriced,
@@ -6983,7 +7015,7 @@ mod tests {
         ledger.add(Some(&call));
         let (_, prior_cost) = ledger.end_turn(model);
         let _ = ledger.end_task();
-        let turn_cost = turn_cost_usd(call, model).expect("priced model");
+        let turn_cost = turn_cost_usd(call, model, None).expect("priced model");
 
         // Silence the default hook for the intentional panic (it fires inside
         // catch_unwind, before any assert could), then restore it.
