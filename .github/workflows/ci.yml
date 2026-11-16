@@ -6,6 +6,15 @@ on:
 permissions:
   contents: read
 
+# agent-devops#1109: both expressions below are evaluated by GitHub, not bash, so they are
+# safe under the SECURITY rule a few lines down. Invariant: every commit pushed to `main`
+# gets a complete run that nothing cancels — so `push` groups per-SHA, never per-ref, and
+# never cancels. A PR run is cancelled only when a newer push to the SAME PR ref supersedes
+# it, so the head SHA of every PR still gets its own complete run.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # SECURITY: never interpolate `${{ ... }}` inside a `run:` block. GitHub substitutes the
 # expression textually before bash sees it, so attacker-controlled values (branch names,
 # PR titles, author names) become CODE. A branch named `$(<x)` was able to bypass the
@@ -282,7 +291,11 @@ jobs:
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
   bench-separation:
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, goko]
+    # agent-devops#1109: GitHub-hosted, not self-hosted. This job never compiles — a git
+    # diff and a bash self-test, 0.4 min end to end — and it was queuing behind `check` on
+    # the two shared self-hosted runners (p90 36.6 min, max 55.9 min measured 2026-11-16).
+    # A fresh hosted VM has git and bash on PATH and needs nothing else these steps use.
+    runs-on: ubuntu-latest
     # No compilation in this job — a git diff and a bash self-test, both a few seconds. Five
     # minutes is already an order of magnitude of headroom.
     timeout-minutes: 5
