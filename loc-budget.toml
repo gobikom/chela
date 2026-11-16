@@ -500,7 +500,20 @@ chela-kernel = 10544
 # mechanical `rate_limit:` field added to existing ApiError::Api test literals
 # (error classification, part 1 of 3 stacked PRs). Measured 12374 at base (29509da),
 # 12380 at this head via scripts/loc-gate.sh, +6. No cap lowered.
-chela-tools = 12380
+# 12380 -> 12633 (chela#887 PR-3a re-route, a loc_bump): the confined launcher's trusted
+# binaries, refusal reason and environment allowlist (chela#900, chela#902). Measured 12633
+# at this head via scripts/loc-gate.sh, +253. No cap lowered.
+# 12633 -> 12770 (chela#887 PR-3a Revision 2, a loc_bump): one host-spawn helper, the inner PATH
+# carrier, prelude renames and refusal surfacing. Measured 12770 via scripts/loc-gate.sh.
+# 12770 -> 12801 (chela#903 re-plan R2, a loc_bump): the inner script run after the nested
+# namespace, one launcher constructor for every mode, probe retry. Measured 12801 via
+# scripts/loc-gate.sh. No cap lowered.
+# 12801 -> 12867 (chela#903 R3 fix, a loc_bump): a typed probe result (Definite / Inconclusive)
+# replaces message matching, so only a definite refusal is cached. Measured 12867. No cap lowered.
+# 12867 -> 12949 (chela#903 R4 re-plan, a loc_bump): the probe script tags its stages, the probe
+# runs in its own process group with a bounded drain, and the cache decision is a testable fn
+# with a 30s throttle. Measured 12949. No cap lowered.
+chela-tools = 12949
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1477,6 +1490,14 @@ chela = 9255
 # single-line patch — the 3rd round in the "doc text claims PR-B behaviour is
 # active" family). Measured 56150 at this PR's prior head, 56158 at this head
 # via scripts/loc-gate.sh. No cap lowered.
+# 56158 -> 56411 (chela#887 PR-3a re-route, a loc_bump): the chela-tools +253 above. Measured
+# 56411 at this head via scripts/loc-gate.sh. No cap lowered.
+# 56411 -> 56548 (chela#887 PR-3a Revision 2, a loc_bump): the chela-tools +137 above. Measured
+# 56548 via scripts/loc-gate.sh. No cap lowered.
+# 56548 -> 56579 (chela#903 re-plan R2, a loc_bump): the chela-tools +31 above. Measured 56579
+# via scripts/loc-gate.sh. No cap lowered.
+# 56579 -> 56645 (chela#903 R3 fix, a loc_bump): the chela-tools +66 above. Measured 56645.
+# 56645 -> 56727 (chela#903 R4 re-plan, a loc_bump): the chela-tools +82 above. Measured 56727.
 # 56158 -> 56486 (chela#882 PR-B core, a loc_bump): the chela-kernel (+9) and
 # chela-providers (+319) raises above. Measured 56158 at this PR's base
 # (origin/main post PR-A merge), 56486 at this head via scripts/loc-gate.sh.
@@ -1486,7 +1507,8 @@ chela = 9255
 # this PR's prior head, 56497 at this head via scripts/loc-gate.sh.
 # No cap lowered.
 [total]
-max = 56497
+# 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised [total] to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
+max = 57066
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

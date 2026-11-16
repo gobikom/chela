@@ -691,8 +691,19 @@ impl MonitorSupervisor {
         let deadline = Instant::now() + Duration::from_secs(timeout);
 
         // Same spawn path as `bash`: sandbox launcher (or `sh -lc`) + env hardening.
-        let mut command: Command =
-            prepare_command(&input.command, &cwd, &default_sandbox_status(&cwd), true);
+        let mut launch_notes = Vec::new();
+        let mut command: Command = prepare_command(
+            &input.command,
+            &cwd,
+            &default_sandbox_status(&cwd),
+            true,
+            None,
+            &mut launch_notes,
+        );
+        // A refused launcher runs `/bin/false`: say why in the tool result, never start it.
+        if let Some(refusal) = crate::sandbox::launcher_refusal(&launch_notes) {
+            return Err(format!("monitor_start refused: {refusal}"));
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -708,6 +719,14 @@ impl MonitorSupervisor {
         let stderr_pipe = child.stderr.take();
         let stdout_buf = Arc::new(Mutex::new(BoundedBuffer::new()));
         let stderr_buf = Arc::new(Mutex::new(BoundedBuffer::new()));
+        // Launcher notes (an ignored variable, a dropped exported function) go to the monitor's
+        // own stderr, where `monitor_check` shows them, not to the harness's terminal.
+        for note in &launch_notes {
+            stderr_buf
+                .lock()
+                .unwrap_or_else(poisoned)
+                .push(format!("{note}\n").as_bytes());
+        }
 
         // Spawn readers. On failure, roll back: kill child, join readers, release slot.
         let mut stdout_reader = None;

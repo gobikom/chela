@@ -62,8 +62,8 @@ const CAPTURE_CHUNK_BYTES: usize = 64 * 1024;
 const REAP_GRACE_MS: u64 = 2_000;
 
 use crate::sandbox::{
-    build_linux_sandbox_command, resolve_sandbox_status_for_request, FilesystemIsolationMode,
-    SandboxConfig, SandboxStatus,
+    base_command, build_linux_sandbox_command, isolate_launcher_env,
+    resolve_sandbox_status_for_request, FilesystemIsolationMode, SandboxConfig, SandboxStatus,
 };
 
 /// Env vars scrubbed from every `bash` child, by exact name.
@@ -668,14 +668,30 @@ async fn execute_bash_async(
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
 ) -> io::Result<BashCommandOutput> {
-    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
-    // Inject secret env vars into child AFTER harden_env scrubbed the dangerous ones.
-    // The child sees the vars; harden_env! already ran inside prepare_tokio_command.
-    if let Some(ref extra) = input.extra_env {
-        command.envs(extra);
-    }
+    // Secret env vars (`extra_env`) are injected AFTER harden_env scrubbed the dangerous
+    // ones, inside `prepare_tokio_command`, so launcher isolation sees the final environment.
+    let mut launch_notes = Vec::new();
+    let command = prepare_tokio_command(
+        &input.command,
+        &cwd,
+        &sandbox_status,
+        true,
+        input.extra_env.as_ref(),
+        &mut launch_notes,
+    );
     let timeout_ms = effective_timeout_ms(input.timeout);
-    let mut run = run_capped(command, timeout_ms).await?;
+    // A spawn error must not lose what the launcher had to say (a refusal runs `/bin/false`).
+    let mut run = run_capped(command, timeout_ms).await.map_err(|error| {
+        if launch_notes.is_empty() {
+            error
+        } else {
+            io::Error::new(
+                error.kind(),
+                format!("{error}; {}", launch_notes.join("; ")),
+            )
+        }
+    })?;
+    run.notes.extend(launch_notes);
     // Model-visible, not just harness-visible. `prepare_sandbox_dirs` prints its own
     // failures to the harness's stderr, which the agent driving the tool never sees; it
     // would only meet a confusing downstream "no such file or directory" from a tool that
@@ -858,22 +874,43 @@ pub(crate) fn sandbox_status_for_test(
 
 /// chela#610: shared with `monitor_start` — same sandbox construction, cwd, env
 /// hardening, and unsandboxed `bash -lc` (or `sh -lc` without bash) as `bash`.
+///
+/// `extra_env` (operator secrets) is applied here, after `harden_env!`, so the launcher
+/// isolation sees the final environment. `notes` collects what the caller must show the
+/// user: a refused launcher, an ignored launcher-reserved variable (chela#902).
 pub(crate) fn prepare_command(
     command: &str,
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
+    extra_env: Option<&HashMap<String, String>>,
+    notes: &mut Vec<String>,
 ) -> Command {
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
     if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
-        let mut prepared = Command::new(launcher.program);
+        notes.extend(launcher.refusal.clone());
+        let trusted = launcher.env.clone();
+        // The one host-side constructor (chela#903): every launcher mode is cleared and rebuilt
+        // by `isolate_launcher_env`, which also sets cwd `/`.
+        let mut prepared = base_command(launcher.program);
         prepared.args(launcher.args);
-        prepared.current_dir(cwd);
-        prepared.envs(launcher.env);
+        // The fixed PATH is for host-side code only: the command keeps its own, which
+        // `isolate_launcher_env` carries (chela#902).
+        prepared.envs(
+            launcher
+                .env
+                .iter()
+                .filter(|(key, _)| key != "PATH")
+                .map(|(key, value)| (key, value)),
+        );
         harden_env!(prepared, cwd);
+        if let Some(extra) = extra_env {
+            prepared.envs(extra);
+        }
+        notes.extend(isolate_launcher_env(&mut prepared, &trusted, extra_env));
         // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
         unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
         return prepared;
@@ -882,6 +919,9 @@ pub(crate) fn prepare_command(
     let mut prepared = Command::new(crate::sandbox::user_shell());
     prepared.arg("-lc").arg(command).current_dir(cwd);
     harden_env!(prepared, cwd);
+    if let Some(extra) = extra_env {
+        prepared.envs(extra);
+    }
     // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
     unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
     prepared
@@ -911,28 +951,22 @@ fn prepare_tokio_command(
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
+    extra_env: Option<&HashMap<String, String>>,
+    notes: &mut Vec<String>,
 ) -> TokioCommand {
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
-    if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
-        let mut prepared = TokioCommand::new(launcher.program);
-        prepared.args(launcher.args);
-        prepared.current_dir(cwd);
-        prepared.envs(launcher.env);
-        harden_env!(prepared, cwd);
-        // SAFETY: as in `prepare_command`.
-        unsafe { prepared.pre_exec(clear_signal_mask) };
-        return prepared;
-    }
-
-    let mut prepared = TokioCommand::new(crate::sandbox::user_shell());
-    prepared.arg("-lc").arg(command).current_dir(cwd);
-    harden_env!(prepared, cwd);
-    // SAFETY: as in `prepare_command`.
-    unsafe { prepared.pre_exec(clear_signal_mask) };
-    prepared
+    // One construction path for the launcher: the std command, converted (pre_exec carries).
+    TokioCommand::from(prepare_command(
+        command,
+        cwd,
+        sandbox_status,
+        false,
+        extra_env,
+        notes,
+    ))
 }
 
 /// Create the three workspace-local sandbox directories.

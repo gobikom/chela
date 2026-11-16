@@ -71,7 +71,7 @@ use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,9 @@ pub struct LinuxSandboxCommand {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Set when the launcher could not be trusted: `program` is then `/bin/false` and the
+    /// caller must show this to the user (chela#902).
+    pub refusal: Option<String>,
 }
 
 impl LinuxSandboxCommand {
@@ -160,6 +163,8 @@ impl LinuxSandboxCommand {
 
 /// `$0` for the confinement prelude. Also the marker `restricts_filesystem` looks for.
 const CONFINEMENT_ARGV0: &str = "chela-sandbox-confine";
+/// `$0` for [`INNER_SCRIPT`] when the launcher runs it directly (no filesystem confinement).
+const INNER_ARGV0: &str = "chela-sandbox-inner";
 
 /// Marks a mount and **everything under it** read-only, deepest first.
 ///
@@ -397,18 +402,65 @@ umount -l /.oldroot
 # or does not; either way nothing outside this tree is reachable to create or bind onto.
 relocate_staged_mounts "/.allow-stage/.manifest"
 rm -rf /.allow-stage
-cd "$workspace"
+# chela#903: everything up to here, and the nested `unshare` below, runs with cwd `/` and the
+# launcher's fixed environment. The carried variables (the model's LD_PRELOAD, GCONV_PATH, ...)
+# and the workspace cwd are applied only by INNER_SCRIPT, inside the nested namespace, once the
+# mounts are locked, immediately before the command's shell.
+cd /
+__chela_unshare=$(command -v unshare) || {
+    echo "chela: unshare is not in the sandbox root" >&2
+    exit 1
+}
+__chela_sh=$(command -v sh) || {
+    echo "chela: sh is not in the sandbox root" >&2
+    exit 1
+}
 # Re-exec through a NESTED user+mount namespace. The child runs as mapped root with
 # CAP_SYS_ADMIN over its own mount namespace, so without this it can simply undo the work
 # above — `mount -o remount,bind,rw /etc/hosts` succeeded in review and wrote through to
 # the host file. Entering a nested namespace marks the inherited mounts MNT_LOCKED, after
 # which the same remount returns EPERM.
-# SO#1603: the model's command runs under bash when the new root has it, else sh.
-if command -v bash >/dev/null 2>&1; then
-  exec unshare --user --map-root-user --mount bash -lc "$program"
+exec "$__chela_unshare" --user --map-root-user --mount "$__chela_sh" -c "$__chela_inner" \
+    chela-sandbox-inner "$workspace" "$__chela_program"
+"#;
+
+/// chela#902/#903: the last stage, run by `sh` as the first process INSIDE the innermost
+/// namespace (after the mounts are locked) and, for the namespace- and network-only launchers,
+/// right after `unshare`. `$1` is the workspace, `$2` the model's command.
+///
+/// Everything before it runs on a cleared environment and cwd `/`. Here the carried variables
+/// are exported again (the model's command sees the environment it had), the shell is resolved
+/// with the FIXED `PATH` before the command's own is restored, and `cd` into the workspace
+/// happens last. Every step is a builtin, so no other program starts with the model's
+/// `LD_*` set. A bad name or a failed export fails closed. SO#1603: `bash` when the root has
+/// it, else `sh`. No single quote in here: the confinement prelude embeds it as one.
+const INNER_SCRIPT: &str = r#"set -euf
+__chela_ws="$1"
+__chela_program="$2"
+__chela_shell=$(command -v bash 2>/dev/null) || __chela_shell=""
+if [ -z "$__chela_shell" ]; then
+    echo "chela: bash is not in the sandbox root; this command runs under sh" >&2
+    __chela_shell=$(command -v sh) || { echo "chela: sh is not in the sandbox root" >&2; exit 1; }
 fi
-echo "chela: bash is not in the sandbox root; this command runs under sh" >&2
-exec unshare --user --map-root-user --mount sh -lc "$program"
+for __chela_n in ${CHELA_SANDBOX_INNER_NAMES-}; do
+    case "$__chela_n" in
+        ""|[0-9]*|*[!A-Za-z0-9_]*|__chela_*) echo "chela: bad carried variable name" >&2; exit 1 ;;
+    esac
+    eval "__chela_v=\${CHELA_INNER_$__chela_n}"
+    eval "unset CHELA_INNER_$__chela_n"
+    export "$__chela_n=$__chela_v" || {
+        echo "chela: could not restore variable $__chela_n" >&2
+        exit 1
+    }
+done
+unset CHELA_SANDBOX_INNER_NAMES __chela_v __chela_n
+if [ "${CHELA_INNER_PATH+set}" = set ]; then
+    PATH="$CHELA_INNER_PATH"
+    export PATH
+fi
+unset CHELA_INNER_PATH
+cd "$__chela_ws"
+exec "$__chela_shell" -lc "$__chela_program"
 "#;
 
 /// The script `sh -c` runs: the helper, then the body.
@@ -467,8 +519,8 @@ exec unshare --user --map-root-user --mount sh -lc "$program"
 ///   harness user has open.
 fn confinement_prelude() -> String {
     format!(
-        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\nprogram=\"$3\"\nshift 3\n\
-         {RECURSIVE_RO_HELPER}\n{MINIMAL_DEV_HELPER}\n{ALLOWLIST_RELOCATE_HELPER}\n\
+        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nshift 3\n\
+         __chela_inner='{INNER_SCRIPT}'\n{RECURSIVE_RO_HELPER}\n{MINIMAL_DEV_HELPER}\n{ALLOWLIST_RELOCATE_HELPER}\n\
          {CONFINEMENT_PRELUDE_BODY}"
     )
 }
@@ -489,20 +541,29 @@ fn confinement_prelude() -> String {
 /// while reporting `ok`.
 const CONFINEMENT_PROBE_SCRIPT: &str = r#"set -eu
 root="$1"
+# chela#903 R4: each step announces its STAGE on stdout (a channel the steps' own stderr never
+# shares). Only a refusal in the `userns` or `mount` stage is a verdict on the host; a failing
+# `setup` step (mkdir) says nothing about it, whatever its error text.
+echo STAGE=mount
 mount --make-rprivate /
+echo STAGE=setup
 mkdir -p "$root"
+echo STAGE=mount
 mount -t tmpfs tmpfs "$root"
 # The prelude's last act is a NESTED user+mount namespace (it locks the mounts so the child
 # cannot undo them), so the probe has to try that too. A host permitting one level but not
-# two would otherwise report confinement available and then fail every single command —
+# two would otherwise report confinement available and then fail every single command --
 # `filesystem_active: true` with nothing behind it, which is item 2 one level down.
 #
 # Attempted BEFORE pivot_root, for the same reason this script does not run `umount`
 # afterwards: the probe's new root is a bare tmpfs with no /usr, so nothing is executable
 # there. Nesting is a property of the namespace, not of which root is mounted.
+echo STAGE=userns
 unshare --user --map-root-user --mount true
+echo STAGE=setup
 mkdir -p "$root/.oldroot"
 cd "$root"
+echo STAGE=mount
 pivot_root . .oldroot
 "#;
 
@@ -510,49 +571,164 @@ pivot_root . .oldroot
 ///
 /// Decided by **attempting it**, not by sniffing the OS or reading
 /// `kernel.apparmor_restrict_unprivileged_userns`: an environment check goes stale silently
-/// the day the host image changes, a capability probe cannot. Cached for the process, and
-/// only ever reached when confinement is actually requested — the `enabled: false` default
-/// spawns nothing.
-pub(crate) fn confinement_unsupported_reason() -> Option<&'static str> {
-    static REASON: OnceLock<Option<String>> = OnceLock::new();
-    REASON.get_or_init(probe_confinement).as_deref()
+/// the day the host image changes, a capability probe cannot. A success or a definite refusal
+/// is cached for the process, anything else is retried at most once per
+/// [`PROBE_RETHROTTLE`]. Only ever reached when confinement is actually requested: the
+/// `enabled: false` default spawns nothing.
+pub(crate) fn confinement_unsupported_reason() -> Option<String> {
+    static STATE: Mutex<ProbeState> = Mutex::new(ProbeState {
+        settled: None,
+        last_inconclusive: None,
+    });
+    cached_probe(&STATE, probe_confinement, PROBE_RETHROTTLE)
 }
 
-fn probe_confinement() -> Option<String> {
+/// Re-probe an inconclusive result at most this often.
+const PROBE_RETHROTTLE: Duration = Duration::from_secs(30);
+
+struct ProbeState {
+    /// A success or a definite refusal: kept for the process.
+    settled: Option<Option<String>>,
+    /// The last inconclusive reason and when it was seen: reported, never settled.
+    last_inconclusive: Option<(Instant, String)>,
+}
+
+/// chela#903: the cache decision, apart from the probe so it can be tested. The lock is never
+/// held across the probe (a wedged probe must not stall every other caller): look, release,
+/// probe, then store. An inconclusive result is still `Some(reason)` to the caller, so a run
+/// that requires confinement fails closed on it.
+fn cached_probe(
+    state: &Mutex<ProbeState>,
+    probe: impl FnOnce() -> ProbeResult,
+    throttle: Duration,
+) -> Option<String> {
+    {
+        let seen = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(settled) = &seen.settled {
+            return settled.clone();
+        }
+        if let Some((at, reason)) = &seen.last_inconclusive {
+            if at.elapsed() < throttle {
+                return Some(reason.clone());
+            }
+        }
+    }
+    let result = probe();
+    let reason = result.reason();
+    let mut seen = state.lock().unwrap_or_else(|e| e.into_inner());
+    if result.is_cacheable() {
+        seen.settled = Some(reason.clone());
+        seen.last_inconclusive = None;
+    } else {
+        seen.last_inconclusive = reason.clone().map(|r| (Instant::now(), r));
+    }
+    reason
+}
+
+/// What the capability probe found.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeResult {
+    Supported,
+    /// The host refused (not Linux, or the kernel/LSM said no): will not change.
+    Definite(String),
+    /// The probe could not settle it: not cached, retried on the next call.
+    Inconclusive(String),
+}
+
+impl ProbeResult {
+    /// `Some(reason)` for anything but `Supported`: an inconclusive probe is still "not
+    /// confined" to the caller, so a run that requires confinement fails on it.
+    fn reason(&self) -> Option<String> {
+        match self {
+            Self::Supported => None,
+            Self::Definite(r) | Self::Inconclusive(r) => Some(r.clone()),
+        }
+    }
+
+    fn is_cacheable(&self) -> bool {
+        !matches!(self, Self::Inconclusive(_))
+    }
+}
+
+/// A non-zero probe exit, judged by WHICH STAGE failed (the script's own `STAGE=` tag on
+/// stdout), never by error text alone. `Definite` only when the stage was `userns` or `mount`
+/// and that stage's stderr shows EPERM/EACCES/AppArmor. A `setup` stage (mkdir), a missing or
+/// unknown tag (including the outer `unshare` refusing to start the script: re-probed at most
+/// every [`PROBE_RETHROTTLE`]), a signal (no exit code) or any other text is `Inconclusive`.
+fn classify_probe_exit(code: Option<i32>, stdout: &str, stderr: &str) -> ProbeResult {
+    let verdict = format!(
+        "filesystem confinement unavailable on this host: {}",
+        last_line(stderr)
+    );
+    let undecided = format!(
+        "filesystem confinement could not be determined (will retry): {}",
+        last_line(stderr)
+    );
+    if code.is_none() {
+        return ProbeResult::Inconclusive(undecided);
+    }
+    let stage = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("STAGE="));
+    let kernel_stage = matches!(stage, Some("userns") | Some("mount"));
+    let lower = stderr.to_ascii_lowercase();
+    let denied = ["operation not permitted", "permission denied", "apparmor"]
+        .iter()
+        .any(|m| lower.contains(m));
+    if kernel_stage && denied {
+        ProbeResult::Definite(verdict)
+    } else {
+        ProbeResult::Inconclusive(undecided)
+    }
+}
+
+/// The probe's `Command`, built on [`host_command`] like every host-side spawn.
+fn probe_command(unshare: &Path, sh: &Path, probe_root: &Path) -> Command {
+    let mut command = host_command(unshare);
+    command.args(namespace_flags(false)).args([
+        &sh.display().to_string(),
+        "-c",
+        CONFINEMENT_PROBE_SCRIPT,
+        "chela-sandbox-probe",
+        &probe_root.display().to_string(),
+    ]);
+    command
+}
+
+fn probe_confinement() -> ProbeResult {
     if !cfg!(target_os = "linux") {
-        return Some("filesystem confinement requires Linux".to_string());
+        return ProbeResult::Definite("filesystem confinement requires Linux".to_string());
     }
-    if !command_exists("unshare") {
-        return Some("filesystem confinement requires `unshare` on PATH".to_string());
-    }
+    let (unshare, sh) = match (
+        trust_check_owned_by("unshare", &TRUSTED_BIN_DIRS, None, 0),
+        trust_check_owned_by("sh", &TRUSTED_BIN_DIRS, None, 0),
+    ) {
+        (Ok(unshare), Ok(sh)) => (unshare, sh),
+        (Err(e), _) | (_, Err(e)) => {
+            let message = format!(
+                "filesystem confinement requires a trusted launcher: {}",
+                e.message
+            );
+            return if e.unchecked {
+                ProbeResult::Inconclusive(message)
+            } else {
+                ProbeResult::Definite(message)
+            };
+        }
+    };
 
     // Outside any workspace: the probe mounts things, so it gets a scratch dir of its own.
     let probe_root = env::temp_dir().join(format!("chela-confine-probe-{}", std::process::id()));
     if let Err(error) = std::fs::create_dir_all(&probe_root) {
-        return Some(format!(
+        return ProbeResult::Inconclusive(format!(
             "filesystem confinement probe could not start: {error}"
         ));
     }
 
-    let spawned = Command::new("unshare")
-        .args(namespace_flags(false))
-        .args([
-            "sh",
-            "-c",
-            CONFINEMENT_PROBE_SCRIPT,
-            "chela-sandbox-probe",
-            &probe_root.display().to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn();
-    let outcome = match spawned {
-        Ok(child) => wait_bounded(child, PROBE_TIMEOUT),
-        Err(error) => Err(format!("filesystem confinement probe failed: {error}")),
-    };
+    let outcome = run_probe(probe_command(&unshare, &sh, &probe_root), PROBE_TIMEOUT);
     let _ = std::fs::remove_dir_all(&probe_root);
-    outcome.err()
+    outcome
 }
 
 /// Wall-clock bound on the capability probe.
@@ -562,42 +738,53 @@ fn probe_confinement() -> Option<String> {
 /// make confinement report unavailable, not hang the harness on its first tool call.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `Ok(())` if the child exited 0 within `limit`; `Err(reason)` otherwise. Always reaped.
-fn wait_bounded(mut child: std::process::Child, limit: Duration) -> Result<(), String> {
+/// Run the probe in its OWN process group and bound it by `limit`.
+fn run_probe(mut command: Command, limit: Duration) -> ProbeResult {
+    use std::os::unix::process::CommandExt;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    match command.spawn() {
+        Ok(child) => wait_bounded(child, limit),
+        Err(error) => {
+            ProbeResult::Inconclusive(format!("filesystem confinement probe failed: {error}"))
+        }
+    }
+}
+
+/// `Supported` if the child exited 0 within `limit`; otherwise why not. Always reaped. On a
+/// timeout the WHOLE group is killed (the nested `unshare` holds the pipes too), then the
+/// pipes are read with a byte cap and a deadline, so a wedged mount syscall can neither hang
+/// the first tool call nor leave a process behind.
+fn wait_bounded(mut child: std::process::Child, limit: Duration) -> ProbeResult {
     let deadline = Instant::now() + limit;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
-                    return Ok(());
+                    return ProbeResult::Supported;
                 }
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                return Err(format!(
-                    "filesystem confinement unavailable on this host: {}",
-                    last_line(&stderr)
-                ));
+                let (stdout, stderr) = drain_output(&mut child);
+                return classify_probe_exit(status.code(), &stdout, &stderr);
             }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                // Drained after the kill: a probe that wrote a real diagnostic and then
-                // hung would otherwise be reported as a bare timeout, losing the reason.
-                return Err(format!(
+                kill_probe_group(&mut child);
+                let (_, stderr) = drain_output(&mut child);
+                return ProbeResult::Inconclusive(format!(
                     "filesystem confinement probe timed out after {}s{}",
-                    limit.as_secs(),
-                    drained_stderr(&mut child)
+                    limit.as_secs_f32().round(),
+                    diagnostic(&stderr)
                 ));
             }
             Ok(None) => std::thread::sleep(PROBE_POLL_INTERVAL),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
+                kill_probe_group(&mut child);
+                let (_, stderr) = drain_output(&mut child);
+                return ProbeResult::Inconclusive(format!(
                     "filesystem confinement probe failed: {error}{}",
-                    drained_stderr(&mut child)
+                    diagnostic(&stderr)
                 ));
             }
         }
@@ -605,19 +792,47 @@ fn wait_bounded(mut child: std::process::Child, limit: Duration) -> Result<(), S
 }
 
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// The most the probe's output is read for, and how long the read may take once the group is
+/// dead (a pipe still held by something outside the group must not block the caller).
+const PROBE_OUTPUT_CAP: u64 = 8 * 1024;
+const PROBE_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 
-/// Whatever the probe managed to write, formatted for appending to an error. Empty when
-/// there is nothing to say, so the message does not grow a dangling separator.
-fn drained_stderr(child: &mut std::process::Child) -> String {
-    let mut buffer = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut buffer);
+fn kill_probe_group(child: &mut std::process::Child) {
+    // SAFETY: `kill(2)` with the child's own group (`process_group(0)` made it equal to the
+    // pid) and SIGKILL; failure is expected when the group is already gone.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let last = last_line(&buffer);
-    if buffer.trim().is_empty() {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// stdout and stderr, each capped and read on a thread that is given a deadline.
+fn drain_output(child: &mut std::process::Child) -> (String, String) {
+    fn read_capped(pipe: Option<impl Read + Send + 'static>) -> String {
+        let Some(pipe) = pipe else {
+            return String::new();
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.take(PROBE_OUTPUT_CAP).read_to_end(&mut bytes);
+            let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+        rx.recv_timeout(PROBE_DRAIN_DEADLINE).unwrap_or_default()
+    }
+    (
+        read_capped(child.stdout.take()),
+        read_capped(child.stderr.take()),
+    )
+}
+
+/// What the probe wrote, for appending to an error; empty when there is nothing to say.
+fn diagnostic(stderr: &str) -> String {
+    if stderr.trim().is_empty() {
         String::new()
     } else {
-        format!(" ({last})")
+        format!(" ({})", last_line(stderr))
     }
 }
 
@@ -671,13 +886,14 @@ fn validate_allowed_mount(mount: &str) -> Result<(), String> {
 }
 
 fn confinement_argv(
+    sh: &Path,
     newroot: &Path,
     workspace: &Path,
     mounts: &[String],
     command: &str,
 ) -> Vec<String> {
     let mut argv = vec![
-        "sh".to_string(),
+        sh.display().to_string(),
         "-c".to_string(),
         confinement_prelude(),
         CONFINEMENT_ARGV0.to_string(),
@@ -777,9 +993,21 @@ fn resolve_filesystem_confinement(
 
 #[must_use]
 pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) -> SandboxStatus {
-    let namespace_supported = cfg!(target_os = "linux") && command_exists("unshare");
+    // chela#902: the trust error is reported, not flattened into "requires unshare". `sh`
+    // is checked here too, so the status and `build_launcher` cannot disagree about it.
+    let launcher_trust = if cfg!(target_os = "linux") {
+        trusted_binary("unshare", &TRUSTED_BIN_DIRS, Some(cwd))
+            .and_then(|_| trusted_binary("sh", &TRUSTED_BIN_DIRS, Some(cwd)))
+            .map(|_| ())
+    } else {
+        Err("not Linux".to_string())
+    };
+    let namespace_supported = launcher_trust.is_ok();
     let network_supported = namespace_supported;
     let mut fallback_reasons = Vec::new();
+    if let (true, Err(why)) = (cfg!(target_os = "linux"), &launcher_trust) {
+        fallback_reasons.push(format!("confinement launcher not trusted: {why}"));
+    }
 
     // chela#31 item 2: `filesystem_active` may only be true when the command that gets built
     // actually restricts the filesystem. Requesting it is not enough — the host has to be
@@ -788,8 +1016,14 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     // `couples_filesystem_active_to_the_built_command` pins the two together.
     let (filesystem_active, confinement_reason) =
         resolve_filesystem_confinement(request, namespace_supported);
+    // The trust error above already says why; the generic "requires unshare" line after it
+    // contradicted it (a trusted-launcher failure is not a missing `unshare`).
     if let Some(reason) = confinement_reason {
-        fallback_reasons.push(reason);
+        // Pushed unless the trust error above already explains it (that error exists only on
+        // Linux, so elsewhere the reason is the only explanation and must not be dropped).
+        if !(cfg!(target_os = "linux") && launcher_trust.is_err()) {
+            fallback_reasons.push(reason);
+        }
     }
     // An allow-list that is silently ignored is the same defect as item 2, one level down.
     if filesystem_active
@@ -805,11 +1039,13 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     // entry is bad without having to read the child's stderr. The command still refuses to
     // run — this is a report, not a downgrade.
 
-    if request.enabled && request.namespace_restrictions && !namespace_supported {
+    let trust_reported = cfg!(target_os = "linux") && launcher_trust.is_err();
+    if request.enabled && request.namespace_restrictions && !namespace_supported && !trust_reported
+    {
         fallback_reasons
             .push("namespace isolation unavailable (requires Linux with `unshare`)".to_string());
     }
-    if request.enabled && request.network_isolation && !network_supported {
+    if request.enabled && request.network_isolation && !network_supported && !trust_reported {
         fallback_reasons
             .push("network isolation unavailable (requires Linux with `unshare`)".to_string());
     }
@@ -858,6 +1094,302 @@ pub fn build_linux_sandbox_command(
     cwd: &Path,
     status: &SandboxStatus,
 ) -> Option<LinuxSandboxCommand> {
+    build_launcher(command, cwd, status, &TRUSTED_BIN_DIRS)
+}
+
+/// Directories the launcher's binaries come from, never `$PATH` (chela#900): a confined
+/// command can write a workspace `PATH` entry, and the next call would run it on the host.
+const TRUSTED_BIN_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const TRUSTED_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// `name` from the first of `dirs` holding a root-owned, non-group/other-writable regular
+/// executable that does not resolve into `workspace`. `Err` is fail-closed: no `$PATH` fallback.
+fn trusted_binary(name: &str, dirs: &[&str], workspace: Option<&Path>) -> Result<PathBuf, String> {
+    trusted_binary_owned_by(name, dirs, workspace, 0)
+}
+
+/// [`trusted_binary`] with the trusted owner as a parameter, so a test running as a normal
+/// user can reach the workspace check instead of stopping at the ownership check.
+fn trusted_binary_owned_by(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+    owner: u32,
+) -> Result<PathBuf, String> {
+    trust_check_owned_by(name, dirs, workspace, owner).map_err(|e| e.message)
+}
+
+/// Why a launcher binary was refused. `unchecked` means the check itself could not be made
+/// (EACCES, a loop, a dangling link): the binary was not judged, so a probe built on it is
+/// inconclusive rather than a refusal (chela#903).
+#[derive(Debug)]
+struct TrustError {
+    unchecked: bool,
+    message: String,
+}
+
+fn trust_check_owned_by(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+    owner: u32,
+) -> Result<PathBuf, TrustError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let refused = |message: String| TrustError {
+        unchecked: false,
+        message,
+    };
+    let workspace = workspace.map(|w| w.canonicalize().unwrap_or_else(|_| w.to_path_buf()));
+    // "Not there" moves on to the next directory; any other error (EACCES, ELOOP, a dangling
+    // link) is kept and named in the refusal instead of reading as "missing".
+    let mut first_error: Option<String> = None;
+    for dir in dirs {
+        let path = Path::new(dir).join(name);
+        let real = match path.canonicalize() {
+            Ok(real) => real,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                    first_error = Some(format!("{}: {e}", path.display()));
+                }
+                continue;
+            }
+        };
+        let meta = match real.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                first_error.get_or_insert(format!("{}: {e}", real.display()));
+                continue;
+            }
+        };
+        let mode = meta.permissions().mode();
+        if !meta.is_file() || mode & 0o111 == 0 {
+            continue;
+        }
+        if meta.uid() != owner || mode & 0o022 != 0 {
+            return Err(refused(format!(
+                "{} is not root-owned and unwritable by others",
+                real.display()
+            )));
+        }
+        if workspace.as_ref().is_some_and(|w| real.starts_with(w)) {
+            return Err(refused(format!(
+                "{} is inside the workspace",
+                real.display()
+            )));
+        }
+        return Ok(path);
+    }
+    match first_error {
+        Some(error) => Err(TrustError {
+            unchecked: true,
+            message: format!("`{name}` could not be checked in {dirs:?}: {error}"),
+        }),
+        None => Err(refused(format!("`{name}` is not in {dirs:?}"))),
+    }
+}
+
+/// Refuses the run: `/bin/false` stands in for a launcher that could not be trusted, and the
+/// reason travels in `refusal` so the tool result can say why (chela#902).
+pub const LAUNCHER_REFUSAL_PREFIX: &str = "chela: confinement launcher refused";
+
+/// The launcher refusal among `notes`, if any: callers that cannot show notes next to a
+/// result (`monitor_start`) refuse with it instead of starting `/bin/false` (chela#902).
+#[must_use]
+pub fn launcher_refusal(notes: &[String]) -> Option<&str> {
+    notes
+        .iter()
+        .map(String::as_str)
+        .find(|n| n.starts_with(LAUNCHER_REFUSAL_PREFIX))
+}
+
+fn refused_launcher(reason: &str) -> LinuxSandboxCommand {
+    LinuxSandboxCommand {
+        program: "/bin/false".to_string(),
+        args: Vec::new(),
+        env: Vec::new(),
+        refusal: Some(format!(
+            "{LAUNCHER_REFUSAL_PREFIX}, command not run: {reason}"
+        )),
+    }
+}
+
+/// chela#900/#902. The process that runs on the host before the namespace exists (the
+/// launcher `unshare` and its `sh` prelude) gets an environment built ONLY from this
+/// allowlist plus the launcher's own fixed values (`HOME`, `TMPDIR`, `PATH`,
+/// `CHELA_SANDBOX_*`). Every other variable (the model's command still sees it) travels
+/// under [`CARRIER_PREFIX`], a name no host-side program reads, and the prelude exports it
+/// again after `pivot_root`. A denylist (`LD_*`, `GCONV_PATH`, ...) was tried one variable
+/// at a time and lost: the workspace is the loader's cwd.
+pub(crate) const LAUNCHER_ENV_PASSTHROUGH: [&str; 2] = ["TERM", "LANG"];
+pub(crate) const LAUNCHER_ENV_PASSTHROUGH_PREFIXES: [&str; 1] = ["LC_"];
+const CARRIER_PREFIX: &str = "CHELA_INNER_";
+const CARRIED_NAMES_VAR: &str = "CHELA_SANDBOX_INNER_NAMES";
+
+/// Names the prelude uses for its own shell variables; a carried variable never takes one.
+const PRELUDE_RESERVED_PREFIX: &str = "__chela_";
+
+/// `TERM`, `LANG` and `LC_*` from the environment: the only inherited variables a host-side
+/// process gets (a locale name with a `/` is rejected by glibc, so none can name a path).
+fn host_passthrough_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|name| {
+                LAUNCHER_ENV_PASSTHROUGH.contains(&name)
+                    || LAUNCHER_ENV_PASSTHROUGH_PREFIXES
+                        .iter()
+                        .any(|p| name.starts_with(p))
+            })
+        })
+        .collect()
+}
+
+/// chela#902, the ONE way chela spawns a process on the host to set up or probe
+/// confinement (the launcher is rebuilt through [`isolate_launcher_env`], the same rules).
+/// Cleared environment, then the allowlist and the fixed `PATH`, and `/` as cwd: the
+/// workspace is attacker-writable and the loader searches the cwd.
+fn host_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = base_command(program);
+    command
+        .env_clear()
+        .envs(host_passthrough_env())
+        .env("PATH", TRUSTED_PATH)
+        .current_dir("/");
+    command
+}
+
+/// The ONLY `Command::new` for a host-side confinement process (chela#903): cwd `/`, nothing
+/// else decided. [`host_command`] adds the cleared environment; the launcher in `bash.rs` takes
+/// this one, applies its operator environment, and [`isolate_launcher_env`] then clears and
+/// rebuilds it, so no mode (full, network-only, namespace-only, refused) has its own path.
+pub(crate) fn base_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir("/");
+    command
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The launcher's environment from the effective one. Returns it with the problems to show.
+pub(crate) fn launcher_env(
+    effective: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    trusted: &[(String, String)],
+) -> (Vec<(std::ffi::OsString, std::ffi::OsString)>, Vec<String>) {
+    use std::ffi::OsString;
+    let mut host: Vec<(OsString, OsString)> = trusted
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    let mut carried: Vec<(OsString, OsString)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut notes = Vec::new();
+    let mut inner_path = None;
+    let mut functions = 0usize;
+    for (key, value) in effective {
+        let Some(name) = key.to_str() else {
+            notes.push(format!(
+                "environment variable {:?} has a non-UTF-8 name; not passed on",
+                key.to_string_lossy()
+            ));
+            continue;
+        };
+        // The command's own PATH reaches it unchanged, but only after the prelude has used
+        // the fixed one (a workspace entry in it must not pick the nested `unshare`).
+        if name == "PATH" {
+            inner_path = Some(value);
+            continue;
+        }
+        // The launcher's own fixed values win; the inherited HOME/TMPDIR differing is normal.
+        if trusted.iter().any(|(k, _)| k == name) {
+            continue;
+        }
+        if name.starts_with("BASH_FUNC_") {
+            functions += 1;
+            continue;
+        }
+        if name.starts_with(CARRIER_PREFIX)
+            || name.starts_with(PRELUDE_RESERVED_PREFIX)
+            || name == CARRIED_NAMES_VAR
+        {
+            notes.push(format!(
+                "{name} is reserved by the sandbox launcher; not passed on"
+            ));
+            continue;
+        }
+        if LAUNCHER_ENV_PASSTHROUGH.contains(&name)
+            || LAUNCHER_ENV_PASSTHROUGH_PREFIXES
+                .iter()
+                .any(|p| name.starts_with(p))
+        {
+            host.push((key, value));
+        } else if valid_env_name(name) {
+            names.push(name.to_string());
+            carried.push((OsString::from(format!("{CARRIER_PREFIX}{name}")), value));
+        } else {
+            notes.push(format!(
+                "{name} is not a valid shell variable name; not passed on"
+            ));
+        }
+    }
+    if functions > 0 {
+        notes.push(format!(
+            "{functions} exported shell function(s) (BASH_FUNC_*) were not passed on"
+        ));
+    }
+    if let Some(path) = inner_path {
+        carried.push((OsString::from(format!("{CARRIER_PREFIX}PATH")), path));
+    }
+    names.sort();
+    carried.sort();
+    host.extend(carried);
+    host.push((CARRIED_NAMES_VAR.into(), names.join(" ").into()));
+    (host, notes)
+}
+
+/// Rebuilds `command`'s environment for a filesystem-confined launcher: [`launcher_env`] over
+/// the environment it would otherwise have inherited. Returns notes for the tool result.
+pub(crate) fn isolate_launcher_env(
+    command: &mut std::process::Command,
+    trusted: &[(String, String)],
+    operator_env: Option<&std::collections::HashMap<String, String>>,
+) -> Vec<String> {
+    let mut effective: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => effective.insert(key.to_owned(), value.to_owned()),
+            None => effective.remove(key),
+        };
+    }
+    let (host, mut notes) = launcher_env(effective.into_iter().collect(), trusted);
+    // Operator `extra_env` cannot steer the launcher: say so when it tried (chela#902).
+    let mut tried: Vec<&String> = operator_env
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|k| k.as_str() != "PATH" && trusted.iter().any(|(t, _)| t == *k))
+        .collect();
+    tried.sort();
+    for key in tried {
+        notes.push(format!(
+            "chela: {key} is fixed by the sandbox launcher; the value given for it was ignored"
+        ));
+    }
+    command.env_clear();
+    command.envs(host);
+    command.current_dir("/");
+    notes
+}
+
+fn build_launcher(
+    command: &str,
+    cwd: &Path,
+    status: &SandboxStatus,
+    dirs: &[&str],
+) -> Option<LinuxSandboxCommand> {
     if !cfg!(target_os = "linux")
         || !status.enabled
         || (!status.namespace_active && !status.network_active && !status.filesystem_active)
@@ -881,18 +1413,33 @@ pub fn build_linux_sandbox_command(
         Vec::new()
     };
 
+    let (unshare, sh) = match (
+        trusted_binary("unshare", dirs, Some(cwd)),
+        trusted_binary("sh", dirs, Some(cwd)),
+    ) {
+        (Ok(unshare), Ok(sh)) => (unshare, sh),
+        (Err(e), _) | (_, Err(e)) => return Some(refused_launcher(&e)),
+    };
     let mut args = namespace_flags(status.network_active);
     if status.filesystem_active {
         args.extend(confinement_argv(
+            &sh,
             &cwd.join(".sandbox-root"),
             cwd,
             &bound_mounts,
             command,
         ));
     } else {
-        args.push(user_shell().to_string());
-        args.push("-lc".to_string());
-        args.push(command.to_string());
+        // chela#903: not the command's shell straight from `unshare` (the model's LD_* would
+        // load into `unshare`/`bash` on the host): a fixed-env `sh` runs INNER_SCRIPT.
+        args.extend([
+            sh.display().to_string(),
+            "-c".to_string(),
+            INNER_SCRIPT.to_string(),
+            INNER_ARGV0.to_string(),
+            cwd.display().to_string(),
+            command.to_string(),
+        ]);
     }
 
     let sandbox_home = cwd.join(".sandbox-home");
@@ -915,14 +1462,15 @@ pub fn build_linux_sandbox_command(
             bound_mounts.join(":"),
         ),
     ];
-    if let Ok(path) = env::var("PATH") {
-        env.push(("PATH".to_string(), path));
-    }
+    // Every launcher runs host-side code that needs the fixed PATH; the command's own PATH is
+    // carried and restored by INNER_SCRIPT (chela#902/#903).
+    env.push(("PATH".to_string(), TRUSTED_PATH.to_string()));
 
     Some(LinuxSandboxCommand {
-        program: "unshare".to_string(),
+        program: unshare.display().to_string(),
         args,
         env,
+        refusal: None,
     })
 }
 
@@ -940,11 +1488,6 @@ fn normalize_mounts(mounts: &[String], cwd: &Path) -> Vec<String> {
         })
         .map(|path| path.display().to_string())
         .collect()
-}
-
-fn command_exists(command: &str) -> bool {
-    env::var_os("PATH")
-        .is_some_and(|paths| env::split_paths(&paths).any(|path| path.join(command).exists()))
 }
 
 /// The shell that runs a model's `bash` command: `bash` when an executable `bash`
@@ -979,8 +1522,242 @@ fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_linux_sandbox_command, FilesystemIsolationMode, SandboxConfig};
+    use super::{
+        build_linux_sandbox_command, cached_probe, classify_probe_exit, run_probe,
+        FilesystemIsolationMode, ProbeResult, ProbeState, SandboxConfig,
+    };
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const EPERM_LINE: &str = "unshare: unshare failed: Operation not permitted";
+
+    fn fresh() -> Mutex<ProbeState> {
+        Mutex::new(ProbeState {
+            settled: None,
+            last_inconclusive: None,
+        })
+    }
+
+    /// chela#903 R4 Invariant: `Definite` only when the probe script reports that the failing
+    /// stage was `userns` or `mount` AND that stage's stderr shows a refusal. Boundary 1
+    /// (RED at f0c8929, which matched the text from any stage): a `mkdir` EACCES.
+    #[test]
+    fn a_setup_stage_failure_is_inconclusive_whatever_it_says() {
+        for line in [
+            "mkdir: cannot create directory '/tmp/x': Permission denied",
+            EPERM_LINE,
+        ] {
+            let r = classify_probe_exit(Some(1), "STAGE=setup\n", line);
+            assert!(matches!(r, ProbeResult::Inconclusive(_)), "{line}: {r:?}");
+            assert!(!r.is_cacheable());
+        }
+    }
+
+    #[test]
+    fn a_userns_stage_refusal_is_definite() {
+        let r = classify_probe_exit(
+            Some(1),
+            "STAGE=mount\nSTAGE=setup\nSTAGE=userns\n",
+            EPERM_LINE,
+        );
+        assert!(matches!(r, ProbeResult::Definite(_)), "{r:?}");
+        assert!(r.is_cacheable());
+        assert!(ProbeResult::Supported.is_cacheable());
+    }
+
+    #[test]
+    fn a_mount_stage_eacces_or_apparmor_refusal_is_definite() {
+        for line in [
+            "mount: /tmp/x: permission denied.",
+            "apparmor=\"DENIED\" operation=\"mount\"",
+        ] {
+            let r = classify_probe_exit(Some(1), "STAGE=mount\n", line);
+            assert!(matches!(r, ProbeResult::Definite(_)), "{line}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn an_exec_stage_or_unknown_tag_is_inconclusive() {
+        for out in ["STAGE=exec\n", "STAGE=bogus\n"] {
+            let r = classify_probe_exit(Some(1), out, EPERM_LINE);
+            assert!(matches!(r, ProbeResult::Inconclusive(_)), "{out}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_tag_or_an_apparmor_path_is_inconclusive() {
+        // No tag: nothing says which stage failed. A temp path that merely contains the word.
+        for (out, line) in [
+            ("", EPERM_LINE),
+            (
+                "STAGE=setup\n",
+                "mkdir: cannot create /tmp/apparmor-x: File exists",
+            ),
+            ("", "sh: /tmp/apparmor/probe: No such file"),
+        ] {
+            let r = classify_probe_exit(Some(1), out, line);
+            assert!(
+                matches!(r, ProbeResult::Inconclusive(_)),
+                "{out}{line}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signal_killed_probe_is_not_cached() {
+        let r = classify_probe_exit(None, "STAGE=userns\n", EPERM_LINE);
+        assert!(matches!(r, ProbeResult::Inconclusive(_)), "{r:?}");
+        assert!(!r.is_cacheable());
+    }
+
+    #[test]
+    fn eagain_and_enomem_style_exits_are_not_cached() {
+        for line in [
+            "unshare: unshare failed: Resource temporarily unavailable",
+            "unshare: unshare failed: Cannot allocate memory",
+            "",
+        ] {
+            let r = classify_probe_exit(Some(1), "STAGE=userns\n", line);
+            assert!(matches!(r, ProbeResult::Inconclusive(_)), "{line}: {r:?}");
+        }
+    }
+
+    /// A wedged probe (holds the pipes, sleeps forever, has a background child): inconclusive
+    /// within the limit plus the drain deadline, the whole group is gone, and the cache lock is
+    /// not held while a probe runs.
+    #[test]
+    fn a_wedged_probe_returns_inconclusive_and_leaves_nothing_behind() {
+        let pidfile =
+            std::env::temp_dir().join(format!("chela903-wedge-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pidfile);
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            &format!("sleep 300 & echo $! > {}; wait", pidfile.display()),
+        ]);
+        let started = Instant::now();
+        let r = run_probe(command, Duration::from_millis(500));
+        assert!(matches!(r, ProbeResult::Inconclusive(_)), "{r:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("pid")
+            .trim()
+            .parse()
+            .expect("number");
+        let _ = std::fs::remove_file(&pidfile);
+        let gone = (0..50).any(|_| {
+            let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| !s.contains(") Z "))
+                .unwrap_or(false);
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        assert!(gone, "the probe's background child outlived the probe");
+    }
+
+    #[test]
+    fn the_cache_lock_is_not_held_while_the_probe_runs() {
+        let state = fresh();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                cached_probe(
+                    &state,
+                    || {
+                        std::thread::sleep(Duration::from_millis(600));
+                        ProbeResult::Supported
+                    },
+                    Duration::from_secs(30),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(state.try_lock().is_ok(), "a running probe held the lock");
+        });
+    }
+
+    #[test]
+    fn inconclusive_is_throttled_and_never_settled_while_definite_is_cached() {
+        let probes = AtomicUsize::new(0);
+        let state = fresh();
+        for _ in 0..10 {
+            let reason = cached_probe(
+                &state,
+                || {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    ProbeResult::Inconclusive("hung".into())
+                },
+                Duration::from_secs(30),
+            );
+            assert_eq!(
+                reason.as_deref(),
+                Some("hung"),
+                "stays a reason, fails closed"
+            );
+        }
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "10 calls inside 30s, one probe"
+        );
+        assert!(
+            state.lock().unwrap().settled.is_none(),
+            "never cached as a verdict"
+        );
+        // Past the throttle it probes again, and a definite refusal then sticks.
+        let reason = cached_probe(
+            &state,
+            || ProbeResult::Definite("no".into()),
+            Duration::ZERO,
+        );
+        assert_eq!(reason.as_deref(), Some("no"));
+        let again = cached_probe(&state, || unreachable!("settled"), Duration::ZERO);
+        assert_eq!(again.as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn a_supported_probe_is_cached_as_none() {
+        let state = fresh();
+        assert_eq!(
+            cached_probe(&state, || ProbeResult::Supported, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            cached_probe(&state, || unreachable!("settled"), Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn a_launcher_that_could_not_be_checked_is_inconclusive() {
+        let root = std::env::temp_dir().join(format!("chela903-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        std::os::unix::fs::symlink(root.join("unshare"), root.join("unshare")).expect("loop");
+        let dir = root.display().to_string();
+        let unchecked =
+            super::trust_check_owned_by("unshare", &[dir.as_str()], None, 0).expect_err("loop");
+        let missing = super::trust_check_owned_by("unshare", &["/nonexistent-chela903"], None, 0)
+            .expect_err("missing");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(unchecked.unchecked, "{}", unchecked.message);
+        assert!(!missing.unchecked, "{}", missing.message);
+    }
+
+    /// `CHELA_REQUIRE_CONFINEMENT` guards fail on `Some(reason)`; an inconclusive probe still
+    /// reports a reason, so a run that requires confinement fails closed on it.
+    #[test]
+    fn an_inconclusive_probe_still_reports_a_reason() {
+        let r = ProbeResult::Inconclusive("probe timed out".to_string());
+        assert_eq!(r.reason().as_deref(), Some("probe timed out"));
+        assert_eq!(ProbeResult::Supported.reason(), None);
+    }
 
     /// SO#1603 B7/B8: bash when an executable `bash` FILE is on PATH, else sh; a
     /// directory named `bash`, a non-executable (0644) `bash`, or an unset PATH falls
@@ -1026,21 +1803,84 @@ mod tests {
     /// has it, keeps the nested-namespace `exec`, and still ends with the sh fallback.
     #[test]
     fn confinement_prelude_execs_bash_with_sh_fallback() {
-        let body = super::confinement_prelude();
-        let bash_exec = "exec unshare --user --map-root-user --mount bash -lc \"$program\"";
-        let sh_exec = "exec unshare --user --map-root-user --mount sh -lc \"$program\"";
-        let bash_at = body.find(bash_exec).expect("bash exec present");
-        let sh_at = body.find(sh_exec).expect("sh fallback present");
+        // The shell choice (bash, else sh) lives in INNER_SCRIPT, run inside the nested
+        // namespace; the prelude's last act is the nested unshare from `/` (chela#903).
+        let inner = super::INNER_SCRIPT;
         assert!(
-            bash_at < sh_at,
-            "bash branch must come before the sh fallback"
+            inner.contains("__chela_shell=$(command -v bash 2>/dev/null) || __chela_shell=\"\"")
         );
-        assert!(body.contains("if command -v bash >/dev/null 2>&1; then"));
-        // Review R1: the fallback is announced on stderr, between the two execs.
-        let note_at = body
+        let note_at = inner
             .find("echo \"chela: bash is not in the sandbox root; this command runs under sh\" >&2")
             .expect("sh fallback note present");
-        assert!(bash_at < note_at && note_at < sh_at);
+        let exec_at = inner
+            .find("exec \"$__chela_shell\" -lc \"$__chela_program\"")
+            .expect("shell exec present");
+        assert!(note_at < exec_at);
+        let body = super::confinement_prelude();
+        let nested = "exec \"$__chela_unshare\" --user --map-root-user --mount \"$__chela_sh\" -c \"$__chela_inner\"";
+        assert!(body.contains(nested), "nested unshare exec present");
+        assert!(
+            !inner.contains('\''),
+            "INNER_SCRIPT is embedded in single quotes"
+        );
+    }
+
+    /// chela#903 Invariant: before the nested namespace nothing restores the carried
+    /// variables or enters the workspace; INNER_SCRIPT does, with `cd` after the restore and
+    /// the shell resolved before either.
+    #[test]
+    fn prelude_leaves_carried_env_and_workspace_to_the_inner_script() {
+        let body = super::confinement_prelude();
+        let exec_at = body.find("exec \"$__chela_unshare\"").expect("exec");
+        let body_start = body.find("mount --make-rprivate /\nmkdir").expect("body");
+        let before_inner = &body[body_start..exec_at];
+        assert!(
+            !before_inner.contains("export \"$__chela_n="),
+            "restore must not run host-side"
+        );
+        assert!(
+            !before_inner.contains("cd \"$workspace\""),
+            "no workspace cwd host-side"
+        );
+        let cd_root = before_inner
+            .rfind("\ncd /\n")
+            .expect("cd / before the nested exec");
+        let pivot = before_inner.find("pivot_root").expect("pivot");
+        assert!(pivot < cd_root);
+        let inner = super::INNER_SCRIPT;
+        let resolve = inner.find("command -v bash").expect("resolve");
+        let restore = inner.find("export \"$__chela_n=").expect("restore");
+        let cd = inner.find("cd \"$__chela_ws\"").expect("cd workspace");
+        let exec = inner.find("exec \"$__chela_shell\"").expect("exec");
+        assert!(resolve < restore && restore < cd && cd < exec);
+    }
+
+    /// chela#903 Invariant: the network-only and namespace-only launchers run the same inner
+    /// script under a fixed `sh`, never the command's shell straight from `unshare`.
+    #[test]
+    fn non_filesystem_launchers_run_the_inner_script() {
+        for (net, ns) in [(true, false), (false, true)] {
+            let mut status = confined_status();
+            status.filesystem_active = false;
+            status.network_active = net;
+            status.namespace_active = ns;
+            let launcher = build_linux_sandbox_command("echo hi", Path::new("/workspace"), &status)
+                .expect("launcher");
+            let at = launcher.args.iter().position(|a| a == "-c").expect("-c");
+            assert_eq!(launcher.args[at + 1], super::INNER_SCRIPT);
+            assert_eq!(launcher.args[at + 2], super::INNER_ARGV0);
+            assert_eq!(launcher.args[at + 3], "/workspace");
+            assert_eq!(launcher.args[at + 4], "echo hi");
+            assert!(
+                !launcher.args.iter().any(|a| a == "-lc"),
+                "{:?}",
+                launcher.args
+            );
+            assert!(launcher
+                .env
+                .iter()
+                .any(|(k, v)| k == "PATH" && v == super::TRUSTED_PATH));
+        }
     }
 
     /// `true` when the caller should skip: this host cannot confine.
@@ -1098,7 +1938,7 @@ mod tests {
             ),
             None => println!(
                 "confinement capability on this host: {}",
-                reason.unwrap_or("available")
+                reason.unwrap_or_else(|| "available".to_string())
             ),
         }
     }
@@ -2258,9 +3098,475 @@ mod tests {
         if let Some(launcher) =
             build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status)
         {
-            assert_eq!(launcher.program, "unshare");
+            assert!(
+                launcher.program.ends_with("/unshare")
+                    && Path::new(&launcher.program).is_absolute()
+            );
             assert!(launcher.args.iter().any(|arg| arg == "--mount"));
             assert!(launcher.args.iter().any(|arg| arg == "--net") == status.network_active);
         }
+    }
+
+    /// chela#900: the launcher's binaries come from a fixed root-owned list, never `$PATH`.
+    /// Perturbation that must turn these red: look `unshare`/`sh` up through `$PATH` again.
+    fn confined_status() -> super::SandboxStatus {
+        let mut status = crate::bash::sandbox_status_for_test(
+            Some(FilesystemIsolationMode::WorkspaceOnly),
+            None,
+        );
+        status.enabled = true;
+        status.namespace_active = true;
+        status.filesystem_active = true;
+        status
+    }
+
+    #[test]
+    fn launcher_binaries_are_absolute_and_path_is_fixed() {
+        let launcher =
+            build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status())
+                .expect("launcher");
+        assert!(
+            Path::new(&launcher.program).is_absolute(),
+            "{}",
+            launcher.program
+        );
+        assert!(launcher
+            .args
+            .iter()
+            .any(|a| a.starts_with('/') && a.ends_with("/sh")));
+        assert_eq!(
+            launcher
+                .env
+                .iter()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.as_str()),
+            Some(super::TRUSTED_PATH)
+        );
+    }
+
+    #[test]
+    fn a_launcher_binary_missing_from_the_trusted_list_fails_closed() {
+        let launcher =
+            super::build_launcher("echo ran", Path::new("/workspace"), &confined_status(), &[])
+                .expect("a refusing launcher, never None (None runs unconfined)");
+        assert_eq!(launcher.program, "/bin/false");
+        assert!(!launcher.args.iter().any(|a| a.contains("echo ran")));
+        // chela#902: the reason reaches the caller, it is not only printed to stderr.
+        let why = launcher.refusal.expect("refusal reason");
+        assert!(
+            why.contains("not in") && why.contains("command not run"),
+            "{why}"
+        );
+    }
+
+    /// The ownership check comes first for a normal user, so the workspace check is reached
+    /// by trusting the test's own uid: the same file is accepted outside the workspace and
+    /// refused inside it, so the location alone decides.
+    #[test]
+    fn a_workspace_binary_is_never_trusted() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("chela900-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ws, elsewhere) = (root.join("ws"), root.join("elsewhere"));
+        for dir in [ws.join("bin"), elsewhere.clone()] {
+            std::fs::create_dir_all(&dir).expect("dir");
+        }
+        for planted in [ws.join("bin/unshare"), elsewhere.join("unshare")] {
+            std::fs::write(&planted, "#!/bin/sh\n").expect("write");
+            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let me = std::fs::metadata(&root).expect("meta").uid();
+        let ws_canon = ws.canonicalize().expect("canon");
+        let in_ws = ws.join("bin").display().to_string();
+        let out = elsewhere.display().to_string();
+        let refused = super::trusted_binary_owned_by("unshare", &[in_ws.as_str()], Some(&ws), me);
+        let accepted = super::trusted_binary_owned_by("unshare", &[out.as_str()], Some(&ws), me);
+        let _ = (&ws_canon, std::fs::remove_dir_all(&root));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("inside the workspace")),
+            "{refused:?}"
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    fn os(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect()
+    }
+
+    fn launcher_trusted() -> Vec<(String, String)> {
+        build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status())
+            .expect("launcher")
+            .env
+    }
+
+    fn host_keys(host: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<String> {
+        host.iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// chela#902 cases 1 and 4: no loader/shell search-path variable is in the host-side
+    /// environment, whether it was inherited or came from operator `extra_env`.
+    #[test]
+    fn launcher_env_never_carries_search_path_variables_under_their_own_name() {
+        let danger = [
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "GCONV_PATH",
+            "LOCPATH",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "PYTHONPATH",
+            "PATH",
+        ];
+        let effective: Vec<(String, String)> = danger
+            .iter()
+            .map(|k| ((*k).to_string(), ":/x".to_string()))
+            .collect();
+        let pairs: Vec<(&str, &str)> = effective
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (host, _) = super::launcher_env(os(&pairs), &launcher_trusted());
+        let keys = host_keys(&host);
+        for name in danger.iter().filter(|n| **n != "PATH") {
+            assert!(
+                !keys.iter().any(|k| k == name),
+                "{name} reached the host env: {keys:?}"
+            );
+        }
+        // PATH is the fixed one (case 3), whatever it was.
+        let path = host.iter().find(|(k, _)| k == "PATH").expect("PATH");
+        assert_eq!(path.1, super::TRUSTED_PATH);
+        // The model's command still gets them, under carrier names.
+        let names = host
+            .iter()
+            .find(|(k, _)| k == super::CARRIED_NAMES_VAR)
+            .expect("names")
+            .1
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            names.contains("LD_PRELOAD") && names.contains("BASH_ENV"),
+            "{names}"
+        );
+        assert!(!names.split(' ').any(|n| n == "PATH"), "{names}");
+    }
+
+    /// chela#902 case 5: the host-side allowlist is pinned, so adding a key is a reviewed diff.
+    #[test]
+    fn launcher_env_allowlist_is_pinned() {
+        let (host, _) = super::launcher_env(
+            os(&[
+                ("TERM", "xterm"),
+                ("LANG", "C"),
+                ("LC_ALL", "C"),
+                ("SECRET_THING", "s"),
+                ("HOME", "/real/home"),
+            ]),
+            &launcher_trusted(),
+        );
+        let allowed_exact = [
+            "HOME",
+            "TMPDIR",
+            "PATH",
+            "TERM",
+            "LANG",
+            "CHELA_SANDBOX_FILESYSTEM_MODE",
+            "CHELA_SANDBOX_ALLOWED_MOUNTS",
+            super::CARRIED_NAMES_VAR,
+        ];
+        for key in host_keys(&host) {
+            assert!(
+                allowed_exact.contains(&key.as_str())
+                    || key.starts_with("LC_")
+                    || key.starts_with(super::CARRIER_PREFIX),
+                "{key} is not on the launcher allowlist"
+            );
+        }
+        // The launcher's HOME wins over the inherited one.
+        let home = host.iter().find(|(k, _)| k == "HOME").expect("HOME");
+        assert_eq!(home.1, "/workspace/.sandbox-home");
+        assert!(host_keys(&host).contains(&"CHELA_INNER_SECRET_THING".to_string()));
+    }
+
+    #[test]
+    fn launcher_env_drops_names_the_prelude_cannot_export() {
+        let (host, notes) = super::launcher_env(
+            os(&[("BASH_FUNC_x%%", "() { :; }"), ("A.B", "1")]),
+            &launcher_trusted(),
+        );
+        assert!(!host_keys(&host).iter().any(|k| k.contains("BASH_FUNC")));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    /// The Command a confined run is spawned with holds exactly the rebuilt environment.
+    #[test]
+    fn isolate_launcher_env_clears_the_inherited_environment() {
+        let mut command = std::process::Command::new("/bin/true");
+        command.env("LD_PRELOAD", "./evil.so").env("KEEP_ME", "1");
+        let notes = super::isolate_launcher_env(&mut command, &launcher_trusted(), None);
+        let keys: Vec<String> = command
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(!keys.iter().any(|k| k == "LD_PRELOAD"), "{keys:?}");
+        assert!(
+            keys.contains(&"CHELA_INNER_LD_PRELOAD".to_string()),
+            "{keys:?}"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        // Whatever the process inherited is not in the list either: it was cleared.
+        assert!(
+            keys.iter().all(|k| {
+                ["HOME", "TMPDIR", "PATH", "TERM", "LANG"].contains(&k.as_str())
+                    || k.starts_with("LC_")
+                    || k.starts_with("CHELA_")
+            }),
+            "{keys:?}"
+        );
+    }
+
+    /// chela#902 case 7: every host-side spawn is built by `host_command`: cleared env (the
+    /// allowlist and the fixed PATH only), cwd `/`. The scan makes a second constructor in this
+    /// file a reviewed diff; the run proves the helper really clears.
+    #[test]
+    fn host_side_spawns_go_through_one_helper() {
+        let source = include_str!("sandbox.rs");
+        let production = &source[..source.find("#[cfg(test)]").expect("test module")];
+        assert_eq!(
+            production.matches("Command::new(").count(),
+            1,
+            "a host-side process must be built by host_command, the only Command::new here"
+        );
+        // chela#903: `bash.rs` builds the launcher through `base_command`; its only own
+        // constructor is the unsandboxed `-lc` fallback.
+        let bash = include_str!("bash.rs");
+        let bash_production = &bash[..bash.find("#[cfg(test)]\nmod ").expect("test module")];
+        assert_eq!(
+            bash_production.matches("Command::new(").count(),
+            1,
+            "bash.rs: a launcher must come from base_command, not a new Command::new"
+        );
+        assert!(bash_production.contains("base_command(launcher.program)"));
+        std::env::set_var("CHELA_TEST_POISON_902", "1");
+        let mut command = super::host_command("/usr/bin/env");
+        assert_eq!(command.get_current_dir(), Some(Path::new("/")));
+        let out = command.output().expect("env");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(!text.contains("CHELA_TEST_POISON_902"), "{text}");
+        assert!(!text.contains("HOME="), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l == format!("PATH={}", super::TRUSTED_PATH)),
+            "{text}"
+        );
+    }
+
+    /// chela#903 Invariant, every mode: the launcher `prepare_command` returns runs from `/`
+    /// with only the allowlisted/fixed environment; the model's loader variables travel only
+    /// under `CHELA_INNER_*`.
+    #[test]
+    fn every_launcher_mode_is_spawned_from_root_with_a_fixed_environment() {
+        let extra: std::collections::HashMap<String, String> = [
+            ("LD_PRELOAD", "/w/l.so"),
+            ("GCONV_PATH", "/w"),
+            ("LD_AUDIT", "/w/a.so"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        for (fs, net) in [(true, false), (false, true), (false, false)] {
+            let mut status = confined_status();
+            status.filesystem_active = fs;
+            status.network_active = net;
+            status.namespace_active = !net;
+            let mut notes = Vec::new();
+            let command = crate::bash::prepare_command(
+                "true",
+                Path::new("/workspace"),
+                &status,
+                false,
+                Some(&extra),
+                &mut notes,
+            );
+            assert_eq!(
+                command.get_current_dir(),
+                Some(Path::new("/")),
+                "fs={fs} net={net}"
+            );
+            let envs: std::collections::BTreeMap<String, String> = command
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+                .collect();
+            for key in envs.keys() {
+                assert!(
+                    ["TERM", "LANG", "PATH", "HOME", "TMPDIR"].contains(&key.as_str())
+                        || key.starts_with("LC_")
+                        || key.starts_with("CHELA_"),
+                    "{key} reached a host-side process (fs={fs} net={net})"
+                );
+            }
+            assert_eq!(
+                envs.get("PATH").map(String::as_str),
+                Some(super::TRUSTED_PATH)
+            );
+            assert_eq!(
+                envs.get("CHELA_INNER_LD_PRELOAD").map(String::as_str),
+                Some("/w/l.so")
+            );
+            assert!(envs[super::CARRIED_NAMES_VAR].contains("GCONV_PATH"));
+        }
+    }
+
+    /// chela#902 case 7: the probe's Command has the helper's environment and cwd.
+    #[test]
+    fn probe_command_is_built_like_the_launcher() {
+        let probe = super::probe_command(
+            Path::new("/usr/bin/unshare"),
+            Path::new("/bin/sh"),
+            Path::new("/tmp/probe"),
+        );
+        let reference = super::host_command("/usr/bin/unshare");
+        assert_eq!(probe.get_current_dir(), Some(Path::new("/")));
+        assert_eq!(
+            probe.get_envs().collect::<Vec<_>>(),
+            reference.get_envs().collect::<Vec<_>>()
+        );
+        let mut launcher = std::process::Command::new("/usr/bin/unshare");
+        super::isolate_launcher_env(&mut launcher, &launcher_trusted(), None);
+        assert_eq!(launcher.get_current_dir(), Some(Path::new("/")));
+    }
+
+    /// chela#902 case 9: the command's own PATH reaches it (as the carrier the prelude
+    /// restores), the host side keeps the fixed one; a network-only launcher keeps PATH alone.
+    #[test]
+    fn the_inner_path_is_carried_not_dropped() {
+        let (host, notes) = super::launcher_env(
+            os(&[("PATH", "/opt/tool/bin:/usr/bin")]),
+            &launcher_trusted(),
+        );
+        let get = |k: &str| host.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("PATH").expect("PATH"), super::TRUSTED_PATH);
+        assert_eq!(
+            get("CHELA_INNER_PATH").expect("carrier"),
+            "/opt/tool/bin:/usr/bin"
+        );
+        let names = get(super::CARRIED_NAMES_VAR).expect("names");
+        assert!(!names.to_string_lossy().contains("PATH"), "{names:?}");
+        assert!(notes.is_empty(), "{notes:?}");
+
+        let mut network_only = confined_status();
+        network_only.filesystem_active = false;
+        network_only.network_active = true;
+        let launcher = build_linux_sandbox_command("true", Path::new("/workspace"), &network_only)
+            .expect("launcher");
+        assert!(!launcher.restricts_filesystem());
+        // The launcher's own PATH is the fixed one; the command's travels as CHELA_INNER_PATH.
+        assert!(launcher
+            .env
+            .iter()
+            .any(|(k, v)| k == "PATH" && v == super::TRUSTED_PATH));
+    }
+
+    /// chela#902 case 10: no carried name may collide with the prelude's own variables.
+    #[test]
+    fn carried_names_cannot_take_prelude_variable_names() {
+        let (host, notes) = super::launcher_env(
+            os(&[
+                ("__chela_program", "evil"),
+                ("program", "p"),
+                ("v", "1"),
+                ("n", "2"),
+            ]),
+            &launcher_trusted(),
+        );
+        let names = host
+            .iter()
+            .find(|(k, _)| k == super::CARRIED_NAMES_VAR)
+            .expect("names")
+            .1
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(names, "n program v", "{names}");
+        assert!(!host_keys(&host).iter().any(|k| k.contains("__chela_")));
+        assert!(
+            notes.iter().any(|n| n.contains("__chela_program")),
+            "{notes:?}"
+        );
+        let prelude = super::confinement_prelude();
+        assert!(prelude.contains("__chela_program=\"$3\""));
+        assert!(
+            !prelude.contains("\nprogram="),
+            "the prelude still uses `program`"
+        );
+    }
+
+    /// chela#902: the reserved-name, operator-ignored, non-UTF-8 and function notes exist.
+    #[test]
+    fn launcher_notes_name_what_was_not_passed_on() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut effective = os(&[
+            ("CHELA_INNER_X", "1"),
+            ("BASH_FUNC_a%%", "() { :; }"),
+            ("BASH_FUNC_b%%", "() { :; }"),
+        ]);
+        effective.push((
+            std::ffi::OsString::from_vec(b"BAD\xff".to_vec()),
+            "v".into(),
+        ));
+        let (_, notes) = super::launcher_env(effective, &launcher_trusted());
+        let all = notes.join("\n");
+        assert!(all.contains("CHELA_INNER_X is reserved"), "{all}");
+        assert!(all.contains("non-UTF-8") && all.contains("BAD"), "{all}");
+        assert!(all.contains("2 exported shell function"), "{all}");
+
+        let mut command = std::process::Command::new("/bin/true");
+        let operator: std::collections::HashMap<String, String> = [
+            ("HOME".to_string(), "/elsewhere".to_string()),
+            ("PATH".to_string(), "/opt/bin".to_string()),
+        ]
+        .into();
+        command.envs(&operator);
+        let notes = super::isolate_launcher_env(&mut command, &launcher_trusted(), Some(&operator));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("HOME is fixed by the sandbox launcher")),
+            "{notes:?}"
+        );
+        assert!(!notes.iter().any(|n| n.contains("PATH")), "{notes:?}");
+    }
+
+    /// chela#902: the refusal reaches the model; `monitor_start` finds it among the notes.
+    #[test]
+    fn a_launcher_refusal_is_found_among_the_notes() {
+        let launcher = super::refused_launcher("nothing trusted");
+        let refusal = launcher.refusal.expect("refusal");
+        let notes = vec!["other".to_string(), refusal.clone()];
+        assert_eq!(super::launcher_refusal(&notes), Some(refusal.as_str()));
+        assert!(refusal.contains("nothing trusted"));
+        assert_eq!(super::launcher_refusal(&["other".to_string()]), None);
+    }
+
+    /// chela#902: an unreadable directory entry is named, not reported as "not in".
+    #[test]
+    fn trusted_binary_names_an_io_error_instead_of_missing() {
+        let root = std::env::temp_dir().join(format!("chela902-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        std::os::unix::fs::symlink(root.join("unshare"), root.join("unshare")).expect("loop");
+        let dir = root.display().to_string();
+        let error = super::trusted_binary("unshare", &[dir.as_str()], None).expect_err("loop");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(error.contains("could not be checked"), "{error}");
     }
 }

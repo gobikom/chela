@@ -1,0 +1,96 @@
+#![allow(dead_code)]
+//! Shared helpers for the confined-bash integration tests (chela#887).
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use chela_tools::bash::{execute_bash, BashCommandInput};
+use chela_tools::sandbox::SandboxStatus;
+
+/// bash reads the process cwd, so the tests share one lock.
+pub fn lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("chela887-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir.canonicalize().expect("canonical scratch")
+}
+
+/// Run `command` confined and return the sandbox status; `None` when this host cannot confine
+/// (skipped, or a failure under `CHELA_REQUIRE_CONFINEMENT`, which also fails on a run error).
+pub fn confined(command: &str, extra: serde_json::Value) -> Option<(SandboxStatus, String)> {
+    let mut value = serde_json::json!({
+        "command": command,
+        "dangerouslyDisableSandbox": false,
+        "namespaceRestrictions": true,
+    });
+    value
+        .as_object_mut()
+        .expect("object")
+        .extend(extra.as_object().expect("object").clone());
+    let input: BashCommandInput = serde_json::from_value(value).expect("bash input");
+    let required = std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some();
+    let status = match execute_bash(input) {
+        Ok(out) => (out.sandbox_status, out.stdout),
+        Err(error) => {
+            assert!(!required, "confined bash run failed: {error}");
+            println!("SKIPPED: confined run failed: {error}");
+            return None;
+        }
+    };
+    match status {
+        (Some(s), stdout) if s.filesystem_active => Some((s, stdout)),
+        _ => {
+            assert!(
+                !required,
+                "CHELA_REQUIRE_CONFINEMENT set but the host cannot confine"
+            );
+            println!("SKIPPED: host cannot confine");
+            None
+        }
+    }
+}
+
+/// Removes the listed paths on drop, so a failed assert or panic leaves nothing behind.
+pub struct Cleanup(pub Vec<PathBuf>);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_dir_all(p).or_else(|_| std::fs::remove_file(p));
+        }
+    }
+}
+
+/// Restores an environment variable on drop, so a failed assert leaves the process as found.
+pub struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+impl EnvGuard {
+    pub fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self(name, old)
+    }
+}
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match self.1.take() {
+            Some(old) => std::env::set_var(self.0, old),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
+/// Call 1 plants something in the workspace, call 2 must stay confined: a confined call 2
+/// that comes back unconfined is a failure here, never a skip (call 1 proved this host
+/// confines).
+pub fn confined_twice(first: &str, second: &str) -> Option<String> {
+    confined(first, serde_json::json!({}))?;
+    let (_, stdout) = confined(second, serde_json::json!({})).expect(
+        "call 2 must still be confined: the host confined call 1, so an unconfined call 2 \
+         means call 1 changed how the launcher runs",
+    );
+    Some(stdout)
+}
