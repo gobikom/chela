@@ -15,6 +15,12 @@ trap 'rm -rf "$SCRATCH"' EXIT
 echo "WORKER-RESULT: building default chela (debug)"
 cargo build --quiet -p chela
 BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
+# The test-hooks build goes in a persistent subdir of the same target dir, not in $SCRATCH:
+# a fresh dir meant a cold full build of chela on every call (~250-400 s under CI load), and
+# CI calls this script twice per run (its own step + the gate-dependency self-test). Its own
+# dir keeps the feature build from invalidating the default one; per-runner ownership follows
+# CARGO_TARGET_DIR (chela#708). Local runs: ./target/test-hooks.
+HOOKS_TARGET="${CARGO_TARGET_DIR:-$(pwd)/target}/test-hooks"
 [ -x "$BIN" ] || {
   echo "WORKER-RESULT FAILED: $BIN not built or not executable"
   exit 2
@@ -100,8 +106,8 @@ case2_parse_errors() {
 
 case3_panic_arm() {
   echo "WORKER-RESULT: building test-hooks chela (debug)"
-  cargo build --quiet -p chela --features test-hooks --target-dir "$SCRATCH/target-hooks"
-  local BIN_HOOKS="$SCRATCH/target-hooks/debug/chela"
+  cargo build --quiet -p chela --features test-hooks --target-dir "$HOOKS_TARGET"
+  local BIN_HOOKS="$HOOKS_TARGET/debug/chela"
   [ -x "$BIN_HOOKS" ] || {
     echo "FAIL: feature binary not built"
     return 1
@@ -133,7 +139,7 @@ case3_panic_arm() {
 
 case4_default_no_hook() {
   local hook_literal="chela test-hooks: CHELA_TEST_PANIC_TURN"
-  local BIN_HOOKS="$SCRATCH/target-hooks/debug/chela"
+  local BIN_HOOKS="$HOOKS_TARGET/debug/chela"
   if grep -q "$hook_literal" "$BIN" 2>/dev/null; then
     echo "default binary contains hook literal"
     return 1
