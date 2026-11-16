@@ -96,6 +96,21 @@ session as under target. Optional instructions (capped at 2,000 characters) are 
 to the summarisation request. `STOP`/Ctrl-C during the summariser cancels it and leaves
 the history untouched. `chela-tui` forwards the line unchanged.
 
+Auto-compaction triggers on the provider's real occupancy (above 80% of the window). It then
+sizes the summary with a local `chars/4` estimate, and that estimate under-reads dense
+content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a
+per-task ratio: the provider's token count for a request divided by the local
+estimate of the same request. Before it decides whether the session is under the 60%
+target, it divides the target by that ratio. A dense session therefore usually
+compacts instead of declining on every step.
+- The ratio is clamped to 1.0–4.0, and a skipped sample keeps the previous ratio (1.0
+  right after a reset, so no scaling until a sample lands).
+- A sample is ignored when the estimate is below 1/8 of the window, because there
+  the system prompt and tool specs dominate.
+- The ratio resets to 1.0 at each new task and when the context window changes.
+- Only direct-API providers measure a ratio. The agent-SDK subprocess path does not (the
+  provider counts a different request there); it keeps whatever was last measured.
+
 `/steer <text>` typed while a turn runs is injected into that turn as ONE user
 message at its next step boundary (chela#839) — the model sees a mid-turn
 redirect, not a new task. While idle it runs as an ordinary prompt; a steer
@@ -351,3 +366,33 @@ line; do not print secrets to its stdout. Nonzero exit, a timeout or a spawn
 failure warn on stderr, notify the observer (`post_compact_hook_failed`) and
 contribute nothing to the combined text — the compaction that already ran is
 never undone.
+
+On goko, these hooks are not written by hand. `soul-orchestra deploy` (W3-5,
+soul-orchestra#1589) installs one shared `PreCompact` and one shared `PostCompact`
+entry into `${CHELA_HOME:-~/.chela}/config.json` for chela-preferred agents. Both
+entries call a single dispatcher, which finds the agent's gate at
+`$PWD/.claude/hooks/precompact.sh`, so the pane's working directory must be the agent's
+home.
+
+- Before a manual `/compact`, it runs the agent's SO#1338 freshness gate and, with the
+  shipped registration (no `fail_mode`), refuses the compaction when the gate blocks,
+  crashes or exceeds its own 10 s limit. An auto-compaction always proceeds.
+- The gate is best-effort, not a guarantee. Whenever the dispatcher itself cannot
+  complete (it cannot find or trust the gate, a needed tool is missing, the gate's
+  output is unusable, the working directory is not an agent home), the compaction
+  proceeds and chela shows nothing, because it reads a hook's stderr only on a nonzero
+  exit. If chela kills the dispatcher at its registered 15 s limit or cannot spawn it, the
+  compaction also proceeds, but chela warns (`compact_hook_failed` for PreCompact,
+  `post_compact_hook_failed` for PostCompact).
+- After a compaction that freed room, the dispatcher's output is added to the model's
+  next request as post-compact orient text (chela prints only a byte count, not the
+  text), and it tries to type SO#1355's resume line. Both are best-effort: the orient
+  text is absent when the dispatcher cannot complete or is killed. The resume line is
+  typed only when `/pre-compact` queued the compact, and it can be dropped without
+  notice (stale marker, pane mismatch, a failed or timed-out gate, a pane in copy-mode
+  or gone).
+
+The failure cases are listed in soul-orchestra `docs/precompact-hooks.md`. The
+dispatcher's own warnings go to a stderr that chela does not show, so most of them leave
+no record; only the gate's resume branch logs, to `precompact.log`. The `/pre-compact`
+skill can type `/compact` into a chela pane the same way it does for a Claude Code pane.
