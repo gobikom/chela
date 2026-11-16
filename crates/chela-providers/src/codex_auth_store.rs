@@ -8,6 +8,7 @@
 //! Storage: `$CHELA_HOME/codex-auth/<profile>.json` (0600 on Unix, written
 //! atomically via tmp + rename).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::codex_auth::{CodexAuth, CODEX_CLIENT_ID, CODEX_ISSUER};
@@ -300,7 +301,16 @@ pub async fn refresh_access_token(profile: &str, auth: &CodexAuth) -> Result<Cod
         return Err(ApiError::MissingCodexAuth);
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        // chela#901: a decode failure silently became an empty body — log it
+        // so the failure is visible instead of masquerading as an empty
+        // error response.
+        let body = response.text().await.unwrap_or_else(|decode_error| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: failed to decode {status} response body: {decode_error}"
+            );
+            String::new()
+        });
         return Err(ApiError::Api {
             status,
             error_type: None,

@@ -296,7 +296,23 @@
 # message that made the same "try_active already retried it" claim. Measured
 # 10517 at this PR's prior head, 10524 at this head via scripts/loc-gate.sh,
 # +7. No cap lowered.
-chela-kernel = 10524
+# 10524 -> 10533 (chela#882 PR-B core, a loc_bump): added
+# `ApiClient::concurrency_key()` to conversation.rs — a default-`None` trait
+# method giving each client a stable per-credential identity, used ONLY by
+# `FallbackApiClient`'s in-process concurrency cap (fallback.rs) to key its
+# registry; bridge/subprocess/test clients stay uncapped by the default.
+# Measured 10524 at this PR's base (origin/main post PR-A merge), 10533 at
+# this head via scripts/loc-gate.sh, +9. No cap lowered.
+# 10533 -> 10544 (chela#904 review fix): added the missing `concurrency_key`
+# forwarding arm to `impl ApiClient for Box<dyn ApiClient>` in
+# conversation.rs, closing the bug merger-bot found at head 23860c97 — the
+# Box impl forwarded 17 methods but not this one, so `fallback.rs`'s
+# `client.concurrency_key()` call (typed `Box<dyn ApiClient>`) always
+# resolved to the trait default instead of the real client's answer, and
+# the per-key concurrency cap never activated in production. Measured
+# 10533 at this PR's prior head, 10544 at this head via scripts/loc-gate.sh,
+# +11. No cap lowered.
+chela-kernel = 10544
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -580,7 +596,19 @@ chela-tools = 12380
 # the chela-kernel R4 fix above) — it claimed `fallback.rs::try_active` already
 # owns rate-limit waits; PR-A does no waiting anywhere. Measured 7960 at this
 # PR's prior head, 7961 at this head via scripts/loc-gate.sh, +1. No cap lowered.
-chela-providers = 7961
+# 7961 -> 8280 (chela#882 PR-B core, a loc_bump): fallback.rs — the L2
+# rate-limit retry sub-loop (hardcoded default constants only; PR-C wires
+# config), `Jitter`/`SystemJitter`, `ConcurrencyRegistry`/`ConcurrencyPermit`,
+# and builder methods (`with_jitter`, `with_rate_limit_config`,
+# `with_provider_concurrency`, `with_concurrency_registry`); secret.rs —
+# `Credential::concurrency_fingerprint` (sha256(key) truncated to 16 chars); client.rs,
+# login_codex.rs, codex_auth_store.rs, responses_api.rs, openai.rs — a
+# chela#901 logging fix at all 7 sites where a decode failure on an HTTP
+# error body silently became an empty string instead of being surfaced.
+# Measured
+# 7961 at this PR's base (origin/main post PR-A merge), 8280 at this head
+# via scripts/loc-gate.sh, +319. No cap lowered.
+chela-providers = 8280
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1449,8 +1477,16 @@ chela = 9255
 # single-line patch — the 3rd round in the "doc text claims PR-B behaviour is
 # active" family). Measured 56150 at this PR's prior head, 56158 at this head
 # via scripts/loc-gate.sh. No cap lowered.
+# 56158 -> 56486 (chela#882 PR-B core, a loc_bump): the chela-kernel (+9) and
+# chela-providers (+319) raises above. Measured 56158 at this PR's base
+# (origin/main post PR-A merge), 56486 at this head via scripts/loc-gate.sh.
+# No cap lowered.
+# 56486 -> 56497 (chela#904 review fix): exactly the chela-kernel raise
+# above (+11), the concurrency_key Box-forwarding fix. Measured 56486 at
+# this PR's prior head, 56497 at this head via scripts/loc-gate.sh.
+# No cap lowered.
 [total]
-max = 56158
+max = 56497
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),
@@ -1649,7 +1685,7 @@ chela-store = 414
 # --apply): post_compact_failure_emits_notice, post_compact_stdout_is_sanitized_before_injection,
 # plus the Invariant O (chela#844 W3-3) and Invariant P (W3-4) matrix tests accumulated
 # on this branch since the last baseline sync. +1017, measured via loc-gate.sh.
-chela-kernel = 13473
+chela-kernel = 13715
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -1700,7 +1736,10 @@ chela-policy = 1810
 # 6364 -> 6409 (chela#665, PR #714 review r1): quota marks never lock a session out — re-probe and runtime-skip tests.
 # 6409 -> 6463 (chela#651 P1d-2): a plan note after tool results stays its own user message in the OpenAI and Responses requests.
 # 6463 -> 6466 (chela#750 child policy): alias pin test (opus resolves to the current id).
-chela-providers = 6466
+# 7176 -> 7180 (chela#904 review B10 fix): named StreamProbe type alias for the
+# ScriptedClient.stream_probe tuple to satisfy clippy::type_complexity (-D warnings),
+# caught by CI with --locked after a stale local clippy cache missed it.
+chela-providers = 7180
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.

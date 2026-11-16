@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chela_kernel::OAuthConfig;
@@ -932,7 +933,16 @@ async fn expect_success(
 
     // chela#882: headers must be read before `.text()` consumes `response`.
     let retry_after = crate::error::retry_after_from_headers(response.headers());
-    let body = response.text().await.unwrap_or_else(|_| String::new());
+    // chela#901: a decode failure silently became an empty body, starving
+    // `parse_error_code`/`parsed_error` of the real error text — log it so
+    // the failure is visible instead of masquerading as an empty response.
+    let body = response.text().await.unwrap_or_else(|decode_error| {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[chela] WARNING: failed to decode {status} response body: {decode_error}"
+        );
+        String::new()
+    });
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
     let code = crate::error::parse_error_code(&body);
@@ -2104,6 +2114,55 @@ mod tests {
             tool_choice: None,
             stream: false,
         }
+    }
+
+    /// chela#901 regression: `send_with_retry` must short-circuit a rate-limited
+    /// response immediately — `fallback.rs::try_active` is the ONE layer that owns
+    /// rate-limit retries (chela#882's Invariant). Before PR-A this loop retried
+    /// a 429 at L1 like any other transient error; pin exactly one request.
+    #[test]
+    fn rate_limited_response_is_not_retried_at_l1() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let address = listener.local_addr().expect("local addr");
+        let requests_seen = std::sync::Arc::new(AtomicU32::new(0));
+        let requests_seen_in_thread = std::sync::Arc::clone(&requests_seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(stream) => stream,
+                    Err(_) => break,
+                };
+                requests_seen_in_thread.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let body = r#"{"error":{"type":"rate_limit_error","message":"rate limited"}}"#;
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let client = AnthropicClient::new("test-key").with_base_url(format!("http://{address}"));
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let result = runtime.block_on(client.send_message(&minimal_request()));
+
+        let error = result.expect_err("a 429 must surface as an error, not succeed");
+        assert!(
+            error.is_rate_limited(),
+            "expected a rate-limited error, got: {error}"
+        );
+        assert_eq!(
+            requests_seen.load(Ordering::SeqCst),
+            1,
+            "a rate-limited response must not be retried at L1 — exactly one \
+             request should reach the server"
+        );
     }
 
     /// A credential that cannot be a header value is REJECTED, not substituted.

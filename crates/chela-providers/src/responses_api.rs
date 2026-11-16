@@ -16,6 +16,7 @@
 //! (400 otherwise), and `max_output_tokens` / `previous_response_id` are
 //! REJECTED (400 "Unsupported parameter") — neither is ever sent.
 
+use std::io::Write;
 use std::time::Duration;
 
 use chela_kernel::{AssistantEvent, TokenUsage};
@@ -168,7 +169,15 @@ impl ResponsesApiClient {
         let status = response.status();
         if !status.is_success() {
             let retry_after = crate::error::retry_after_from_headers(response.headers());
-            let body_text = response.text().await.unwrap_or_default();
+            // chela#901: a decode failure silently became an empty body,
+            // starving `parse_error_code` of the real error text.
+            let body_text = response.text().await.unwrap_or_else(|decode_error| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: failed to decode {status} response body: {decode_error}"
+                );
+                String::new()
+            });
             let code = crate::error::parse_error_code(&body_text);
             return Err(ApiError::Api {
                 status,

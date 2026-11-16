@@ -10,12 +10,16 @@
 //! injectable [`Sleeper`]); provider-down and non-retryable errors surface at
 //! once, flags intact (the kernel retries transient ones); auth failures get
 //! [`AUTH_BACKOFF_SECS`] waits with a credential reload before each retry.
-//! chela#882 PR-A: a `RuntimeError::rate_limited()` 429/1302 is the one
-//! exception to the "429 is model-level" rule above — `classify()` checks
-//! [`RuntimeError::is_rate_limited`] before the status-string match and
-//! treats it as provider-class (surfaced at once, no retry here), since this
-//! PR's own invariant is that nothing retries a rate-limited response until
-//! PR-B's dedicated, `retry_after`-aware policy lands.
+//! chela#882 PR-A/PR-B: a `RuntimeError::rate_limited()` 429/1302 is the one
+//! exception to the "429 is model-level" rule above. `try_active` checks
+//! [`RuntimeError::is_rate_limited`] BEFORE the generic retryable-error gate
+//! below (which still routes it to `Class::Provider` in `classify()` — dead
+//! for this path, but correct if ever reached another way) and runs its own
+//! bounded, `retry_after`-aware retry loop against the SAME model, up to
+//! `rate_limit_max_retries` times — the Invariant: exactly one layer retries
+//! a rate-limited response, never switching model. A per-provider-key
+//! in-process concurrency cap ([`ConcurrencyRegistry`]) bounds how many
+//! requests sharing one [`ApiClient::concurrency_key`] are in flight at once.
 //!
 //! ## Error strings
 //!
@@ -28,7 +32,10 @@
 //! status). `STATUS_CONTEXTS` lists one `"<label> returned "` context per known
 //! provider label (a label-agnostic `" returned "` matched body text — chela#486).
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use chela_kernel::{ApiClient, ApiRequest, PingContext, RuntimeError, StreamOutcome, TaskState};
 
@@ -40,6 +47,98 @@ const DEFAULT_MAX_ATTEMPTS: usize = 3;
 const BASE_BACKOFF_MILLIS: u64 = 200;
 /// chela#627: auth retries on the SAME model; credentials reloaded before each.
 pub const AUTH_BACKOFF_SECS: [u64; 3] = [30, 60, 120];
+
+/// chela#882 Design item 5 — defaults for the rate-limit retry policy. PR-B
+/// hardcodes these; PR-C promotes them to config keys of the same name via
+/// [`FallbackApiClient::with_rate_limit_config`].
+pub const DEFAULT_RATE_LIMIT_MAX_RETRIES: u32 = 6;
+pub const DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS: u64 = 15;
+pub const DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS: u64 = 60;
+pub const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 120;
+/// chela#882 Design item 4 — default in-process cap on requests in flight at
+/// once per [`ApiClient::concurrency_key`]. PR-C promotes this to the
+/// `provider_concurrency` config key via
+/// [`FallbackApiClient::with_provider_concurrency`]. A HOST-WIDE cap (across
+/// processes) is explicitly out of scope — see the plan's follow-up issue.
+pub const DEFAULT_PROVIDER_CONCURRENCY: u32 = 3;
+
+/// One key's counting-semaphore state: how many permits are currently held,
+/// and the condvar waiters block on until one frees up.
+type ConcurrencySlot = Arc<(Mutex<u32>, Condvar)>;
+
+/// chela#882 Design item 4: in-process, per-provider-key concurrency cap.
+/// NOT a host-wide limiter — it bounds how many requests sharing one
+/// [`ApiClient::concurrency_key`] are in flight at once WITHIN this process.
+/// Shared across [`FallbackApiClient`] instances via
+/// [`FallbackApiClient::with_concurrency_registry`] so the cap holds even if
+/// more than one wrapper is ever built against the same credential in one
+/// process; each `FallbackApiClient::new()` otherwise gets its own, unshared
+/// registry, which is equivalent in today's one-wrapper-per-process
+/// architecture (chela#882 Step 0 trace: a subagent is a separate process).
+#[derive(Default)]
+pub struct ConcurrencyRegistry {
+    slots: Mutex<HashMap<String, ConcurrencySlot>>,
+}
+
+impl ConcurrencyRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Block until fewer than `max` permits for `key` are held, then hold
+    /// one until the returned guard drops. `max == 0` is treated as 1 — a
+    /// cap of zero would deadlock every caller forever, which a concurrency
+    /// LIMIT should never do.
+    fn acquire(&self, key: &str, max: u32) -> ConcurrencyPermit {
+        let max = max.max(1);
+        let pair = {
+            let mut slots = self.slots.lock().expect("concurrency registry lock");
+            Arc::clone(
+                slots
+                    .entry(key.to_string())
+                    .or_insert_with(|| Arc::new((Mutex::new(0u32), Condvar::new()))),
+            )
+        };
+        {
+            let (lock, cvar) = &*pair;
+            let mut count = lock.lock().expect("concurrency slot lock");
+            while *count >= max {
+                count = cvar.wait(count).expect("concurrency slot wait");
+            }
+            *count += 1;
+        }
+        ConcurrencyPermit { pair }
+    }
+
+    /// Permits currently held for `key` (0 if never acquired). Lets a test
+    /// (B10) probe that a permit was released before a later wait begins.
+    #[must_use]
+    pub fn in_flight(&self, key: &str) -> u32 {
+        let slots = self.slots.lock().expect("concurrency registry lock");
+        slots
+            .get(key)
+            .map_or(0, |pair| *pair.0.lock().expect("concurrency slot lock"))
+    }
+}
+
+/// RAII permit: dropping it frees the slot and wakes one waiter. Acquired
+/// immediately before a client's `stream()` call and dropped immediately
+/// after it returns — released before any backoff sleep (B10), so a waiting
+/// caller is never blocked behind a sleeping one.
+struct ConcurrencyPermit {
+    pair: ConcurrencySlot,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.pair;
+        let mut count = lock.lock().expect("concurrency slot lock");
+        *count = count.saturating_sub(1);
+        drop(count);
+        cvar.notify_one();
+    }
+}
 
 /// chela#639 review: parse a `CHELA_AUTH_BACKOFF_SECS` override — 1 to 5
 /// comma-separated whole seconds, each ≤ 600 (empty or blank segments are
@@ -73,6 +172,48 @@ impl Sleeper for RealSleeper {
             std::time::Duration::from_millis(millis),
         );
     }
+}
+
+/// chela#882 Design item 3: injectable jitter source for rate-limit backoff
+/// spacing (`delay = base * factor()`, factor in `[0.8, 1.2]`). Tests inject a
+/// fixed value; production spreads concurrent retries using the system clock.
+pub trait Jitter: Send {
+    /// A factor in `[0.8, 1.2]`.
+    fn factor(&self) -> f64;
+}
+
+/// The production [`Jitter`] — no new dependency: seeds a one-shot xorshift32
+/// from the system clock's subsecond nanoseconds. Good enough to spread
+/// retries apart; never used for anything security-sensitive.
+pub struct SystemJitter;
+
+impl Jitter for SystemJitter {
+    fn factor(&self) -> f64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(1);
+        let mut x = nanos.wrapping_add(0x9E37_79B9);
+        if x == 0 {
+            x = 0x9E37_79B9;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        0.8 + (f64::from(x) / f64::from(u32::MAX)) * 0.4
+    }
+}
+
+/// chela#882 Design item 3: `delay = min(max, min * 2^(attempt-1)) * jitter`,
+/// clamped to `[min, max]`. `attempt` is 1-based (the first retry is `1`).
+fn rate_limit_backoff_delay(attempt: u32, min_secs: u64, max_secs: u64, jitter: f64) -> Duration {
+    let min_secs = min_secs.max(1);
+    let max_secs = max_secs.max(min_secs);
+    let shift = attempt.saturating_sub(1).min(63);
+    let scaled = min_secs.saturating_mul(1u64 << shift);
+    let base = scaled.min(max_secs);
+    let delayed = (base as f64 * jitter).round() as u64;
+    Duration::from_secs(delayed.clamp(min_secs, max_secs))
 }
 
 /// One provider: a name plus the models reachable through its endpoint/auth.
@@ -112,6 +253,17 @@ pub struct FallbackApiClient {
     /// chela#397: mirrors the kernel's budget snapshot so BudgetPolicy fires
     /// in bridge mode even when wrapped by FallbackApiClient.
     current_budget_spent: u64,
+    /// chela#882: bounded same-model retry policy for rate-limited errors —
+    /// owned ONLY here (Invariant: exactly one retry layer touches a
+    /// rate-limited error).
+    rate_limit_max_retries: u32,
+    rate_limit_backoff_min_secs: u64,
+    rate_limit_backoff_max_secs: u64,
+    retry_after_max_secs: u64,
+    jitter: Box<dyn Jitter>,
+    /// chela#882 Design item 4: in-process per-provider-key concurrency cap.
+    concurrency: Arc<ConcurrencyRegistry>,
+    provider_concurrency: u32,
 }
 
 impl FallbackApiClient {
@@ -131,6 +283,13 @@ impl FallbackApiClient {
             current_task_state: None,
             current_delegation: None,
             current_budget_spent: 0,
+            rate_limit_max_retries: DEFAULT_RATE_LIMIT_MAX_RETRIES,
+            rate_limit_backoff_min_secs: DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS,
+            rate_limit_backoff_max_secs: DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS,
+            retry_after_max_secs: DEFAULT_RETRY_AFTER_MAX_SECS,
+            jitter: Box::new(SystemJitter),
+            concurrency: Arc::new(ConcurrencyRegistry::new()),
+            provider_concurrency: DEFAULT_PROVIDER_CONCURRENCY,
         }
     }
 
@@ -192,6 +351,52 @@ impl FallbackApiClient {
                 self
             }
         }
+    }
+
+    /// Replace the jitter source (tests inject a fixed factor).
+    #[must_use]
+    pub fn with_jitter(mut self, jitter: Box<dyn Jitter>) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// chela#882 Design item 5: override the rate-limit retry policy. PR-B
+    /// uses this only from tests; PR-C wires it from the
+    /// `rate_limit_max_retries`/`rate_limit_backoff_min_secs`/
+    /// `rate_limit_backoff_max_secs`/`retry_after_max_secs` config keys.
+    #[must_use]
+    pub fn with_rate_limit_config(
+        mut self,
+        max_retries: u32,
+        backoff_min_secs: u64,
+        backoff_max_secs: u64,
+        retry_after_max_secs: u64,
+    ) -> Self {
+        self.rate_limit_max_retries = max_retries;
+        self.rate_limit_backoff_min_secs = backoff_min_secs;
+        self.rate_limit_backoff_max_secs = backoff_max_secs;
+        self.retry_after_max_secs = retry_after_max_secs;
+        self
+    }
+
+    /// chela#882 Design item 4: override the in-process per-provider-key
+    /// concurrency cap (default [`DEFAULT_PROVIDER_CONCURRENCY`]). PR-B uses
+    /// this only from tests; PR-C wires it from the `provider_concurrency`
+    /// config key.
+    #[must_use]
+    pub fn with_provider_concurrency(mut self, max: u32) -> Self {
+        self.provider_concurrency = max;
+        self
+    }
+
+    /// chela#882 Design item 4: share a [`ConcurrencyRegistry`] across
+    /// multiple `FallbackApiClient` instances, so a key's cap holds across
+    /// them rather than per-instance. Tests use this to prove the cap is
+    /// enforced across instances, not just within one.
+    #[must_use]
+    pub fn with_concurrency_registry(mut self, registry: Arc<ConcurrencyRegistry>) -> Self {
+        self.concurrency = registry;
+        self
     }
 
     // ── chela#518: runtime model switching (`/model`) ──
@@ -279,9 +484,18 @@ impl FallbackApiClient {
         client.set_task_state_context(state);
         client.set_delegation_context(delegation);
         client.set_budget_spent(spent);
-        let (mut attempt, mut auth_retry) = (0, 0);
+        let (mut attempt, mut auth_retry, mut rate_limit_retries) = (0, 0, 0u32);
         loop {
-            let error = match client.stream(request.clone()) {
+            // chela#882 Design item 4: hold a permit only for the HTTP call
+            // itself — acquired here, dropped right after `stream()`
+            // returns, BEFORE any of this loop's backoff sleeps below (B10).
+            let key = client.concurrency_key();
+            let permit = key
+                .as_deref()
+                .map(|k| self.concurrency.acquire(k, self.provider_concurrency));
+            let result = client.stream(request.clone());
+            drop(permit);
+            let error = match result {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => error,
             };
@@ -304,6 +518,47 @@ impl FallbackApiClient {
                         "[chela] WARNING: credential reload failed for {name}: {reload}"
                     );
                 }
+                continue;
+            }
+            // chela#882: the ONE layer that owns rate-limit waits (Invariant).
+            // Checked before the generic retryable-error gate below so a
+            // 429/z.ai-1302 error never consumes the 3-attempt model budget
+            // AND never falls through to `is_provider_error` (which would
+            // surface it at once instead of retrying the SAME model).
+            if error.is_rate_limited() {
+                if rate_limit_retries >= self.rate_limit_max_retries {
+                    return Err(RuntimeError::rate_limit_retries_exhausted(
+                        provider_name_for_model(&name),
+                        &name,
+                        rate_limit_retries + 1,
+                    ));
+                }
+                rate_limit_retries += 1;
+                let (wait, source) = match error.retry_after() {
+                    Some(retry_after) => (
+                        retry_after.min(Duration::from_secs(self.retry_after_max_secs)),
+                        "Retry-After",
+                    ),
+                    None => (
+                        rate_limit_backoff_delay(
+                            rate_limit_retries,
+                            self.rate_limit_backoff_min_secs,
+                            self.rate_limit_backoff_max_secs,
+                            self.jitter.factor(),
+                        ),
+                        "backoff",
+                    ),
+                };
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] rate limited on {provider}/{name} ({error}) — retry \
+                     {rate_limit_retries}/{max} in {secs}s ({source})",
+                    provider = provider_name_for_model(&name),
+                    max = self.rate_limit_max_retries,
+                    secs = wait.as_secs(),
+                );
+                client.rollback_failed_turn();
+                self.sleeper.sleep(wait.as_millis() as u64);
                 continue;
             }
             attempt += 1;
@@ -685,7 +940,9 @@ pub fn plan_provider_groups(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread;
 
     fn ok_outcome() -> StreamOutcome {
         StreamOutcome {
@@ -697,6 +954,17 @@ mod tests {
     fn err(message: &str) -> RuntimeError {
         RuntimeError::new(message)
     }
+
+    /// chela#882: a single rate-limited response, optionally with a
+    /// `Retry-After` hint.
+    fn rate_limited_err(message: &str, retry_after: Option<Duration>) -> RuntimeError {
+        RuntimeError::rate_limited(message, retry_after)
+    }
+
+    /// chela#904 review B10: `(registry, key, probe-output)` for
+    /// `ScriptedClient::stream_probe` — named to satisfy
+    /// `clippy::type_complexity` on the tuple.
+    type StreamProbe = (Arc<ConcurrencyRegistry>, String, Arc<Mutex<Vec<u32>>>);
 
     /// Scripted stand-in: pops one outcome per attempt, repeating the last
     /// when the script runs dry. Records attempts, ping contexts, resets.
@@ -722,6 +990,17 @@ mod tests {
         /// Shared event log (stream/reload/rollback); share with a
         /// `RecordingSleeper::log` to assert cross-object ordering.
         log: Arc<Mutex<Vec<String>>>,
+        /// chela#882: this client's `concurrency_key()` answer. `None` by
+        /// default (matches the kernel trait default) so most tests are
+        /// unaffected; B9/B10 set it to exercise the cap.
+        concurrency_key: Option<String>,
+        /// chela#904 review B10: when set, `stream()` records the
+        /// registry's `in_flight` count for this key at the moment it is
+        /// called — proof that a permit is actually held during the HTTP
+        /// call, not just that none is held during the later sleep (which
+        /// is trivially true if `concurrency_key()` never resolves to a
+        /// real key at all).
+        stream_probe: Option<StreamProbe>,
     }
 
     impl ScriptedClient {
@@ -740,6 +1019,8 @@ mod tests {
                 delegations: Arc::new(Mutex::new(Vec::new())),
                 budgets: Arc::new(Mutex::new(Vec::new())),
                 log: Arc::new(Mutex::new(Vec::new())),
+                concurrency_key: None,
+                stream_probe: None,
             }
         }
 
@@ -749,6 +1030,26 @@ mod tests {
 
         fn provider_down_502() -> Vec<Result<StreamOutcome, RuntimeError>> {
             vec![Err(err("anthropic api returned 502 Bad Gateway: upstream"))]
+        }
+
+        /// chela#882 B9/B10: make this client share a concurrency-cap key.
+        #[must_use]
+        fn with_concurrency_key(mut self, key: &str) -> Self {
+            self.concurrency_key = Some(key.to_string());
+            self
+        }
+
+        /// chela#904 review B10: record `registry.in_flight(key)` at the
+        /// start of every `stream()` call into `out`.
+        #[must_use]
+        fn with_stream_probe(
+            mut self,
+            registry: Arc<ConcurrencyRegistry>,
+            key: &str,
+            out: Arc<Mutex<Vec<u32>>>,
+        ) -> Self {
+            self.stream_probe = Some((registry, key.to_string(), out));
+            self
         }
 
         fn attempts(&self) -> usize {
@@ -780,6 +1081,9 @@ mod tests {
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             *self.attempts.lock().unwrap() += 1;
             self.log.lock().unwrap().push("stream".to_string());
+            if let Some((registry, key, out)) = &self.stream_probe {
+                out.lock().unwrap().push(registry.in_flight(key));
+            }
             let mut script = self.outcomes.lock().unwrap();
             if script.len() > 1 {
                 script.pop_front().unwrap()
@@ -833,6 +1137,19 @@ mod tests {
 
         fn set_budget_spent(&mut self, spent: u64) {
             self.budgets.lock().unwrap().push(spent);
+        }
+
+        fn concurrency_key(&self) -> Option<String> {
+            self.concurrency_key.clone()
+        }
+    }
+
+    /// chela#882 B10: a fixed jitter factor — deterministic backoff durations.
+    struct FixedJitter(f64);
+
+    impl Jitter for FixedJitter {
+        fn factor(&self) -> f64 {
+            self.0
         }
     }
 
@@ -932,6 +1249,276 @@ mod tests {
         assert_eq!(primary.attempts(), 3);
         assert!(fb.stream(request()).is_ok(), "counts are per-turn");
         assert_eq!(primary.attempts(), 4);
+    }
+
+    /// chela#882 B1: 5 rate-limited responses then success — all 5 retried
+    /// on the SAME model with the backoff schedule (jitter fixed to 1.0 for
+    /// a deterministic assertion): 15s, 30s, 60s, 60s (capped), 60s (capped).
+    #[test]
+    fn rate_limit_b1_retries_until_success_with_backoff_schedule() {
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![primary.clone()], vec![1], sleeper.clone())
+            .with_jitter(Box::new(FixedJitter(1.0)));
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(primary.attempts(), 6);
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![15_000, 30_000, 60_000, 60_000, 60_000]
+        );
+    }
+
+    /// chela#882 B4 (the Invariant): rate-limit retries are a SEPARATE
+    /// budget from the model-level `max_attempts` (default 3) — 4
+    /// rate-limited responses (more than `max_attempts`) still succeed on
+    /// attempt 5, proving the generic model-retry gate never sees them.
+    #[test]
+    fn rate_limit_b4_retry_budget_is_not_shared_with_model_level_attempts() {
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Err(rate_limited_err("429", None)),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![primary.clone()], vec![1], RecordingSleeper::default())
+            .with_jitter(Box::new(FixedJitter(1.0)));
+        assert!(
+            fb.stream(request()).is_ok(),
+            "4 rate-limited attempts exceed max_attempts=3 but must still succeed — \
+             the model-level budget never applies to a rate-limited error"
+        );
+        assert_eq!(primary.attempts(), 5);
+    }
+
+    /// chela#882 B5: a `Retry-After` hint under the cap is honored exactly,
+    /// not replaced by the backoff schedule.
+    #[test]
+    fn rate_limit_b5_retry_after_is_honored_under_the_cap() {
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err("429", Some(Duration::from_secs(10)))),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![primary], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![10_000]);
+    }
+
+    /// chela#882 B6: a `Retry-After` hint ABOVE `retry_after_max_secs` is
+    /// capped, never waited on in full — an attacker- or bug-controlled
+    /// header must not stall the process indefinitely.
+    #[test]
+    fn rate_limit_b6_retry_after_is_capped_at_configured_max() {
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err("429", Some(Duration::from_secs(99_999)))),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb =
+            wrapper(vec![primary], vec![1], sleeper.clone()).with_rate_limit_config(6, 15, 60, 30);
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![30_000],
+            "must cap at retry_after_max_secs (30s), not wait the full 99999s header"
+        );
+    }
+
+    /// chela#882 B8 regression: a model-level error that is NOT flagged
+    /// rate-limited (plain 429 string, `RuntimeError::is_rate_limited() ==
+    /// false`) must keep the pre-chela#882 behavior exactly — 3 attempts,
+    /// 200ms/400ms backoff, no jitter, no concurrency permit involved. Also
+    /// proves the two retry paths are mutually exclusive on one error.
+    #[test]
+    fn rate_limit_b8_regression_non_rate_limited_error_keeps_old_behavior() {
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new("opus", ScriptedClient::exhausted_429());
+        let mut fb = wrapper(vec![primary.clone()], vec![1], sleeper.clone())
+            .with_jitter(Box::new(FixedJitter(1.0)));
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(primary.attempts(), 3);
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![200, 400],
+            "an error without is_rate_limited() must use the OLD model-level \
+             backoff, never the new rate-limit schedule"
+        );
+    }
+
+    /// chela#882: once the configured retry budget is exhausted, the error
+    /// returned is `rate_limit_retries_exhausted` (terminal, L3 never
+    /// retries it again — see conversation.rs's B11 test).
+    #[test]
+    fn rate_limit_retries_exhausted_returns_terminal_error() {
+        let primary = ScriptedClient::new("glm-5.3", vec![Err(rate_limited_err("429", None))]);
+        let mut fb = wrapper(vec![primary.clone()], vec![1], RecordingSleeper::default())
+            .with_jitter(Box::new(FixedJitter(1.0)))
+            .with_rate_limit_config(2, 1, 2, 10);
+        let error = fb.stream(request()).expect_err("budget must exhaust");
+        assert!(error.is_rate_limit_retries_exhausted());
+        assert!(
+            !error.is_rate_limited(),
+            "exhaustion is terminal, not retryable"
+        );
+        // 1 initial attempt + 2 retries = 3 calls before giving up.
+        assert_eq!(primary.attempts(), 3);
+    }
+
+    /// chela#882 B9: the per-provider-key `ConcurrencyRegistry` never lets
+    /// more than `max` permits for one key be held at once, even with many
+    /// threads racing to acquire it concurrently.
+    #[test]
+    fn rate_limit_b9_concurrency_registry_caps_contention() {
+        let registry = Arc::new(ConcurrencyRegistry::new());
+        let max = 2u32;
+        let current = Arc::new(AtomicU32::new(0));
+        let peak = Arc::new(AtomicU32::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = Arc::clone(&registry);
+                let current = Arc::clone(&current);
+                let peak = Arc::clone(&peak);
+                thread::spawn(move || {
+                    let _permit = registry.acquire("shared-key", max);
+                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(20));
+                    current.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= max,
+            "observed {} permits held at once, cap is {max}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(registry.in_flight("shared-key"), 0, "all permits released");
+    }
+
+    /// chela#882 B10: the concurrency permit is released BEFORE the
+    /// rate-limit backoff sleep begins — a waiting caller for the same key
+    /// must never be blocked behind a sleeping one.
+    ///
+    /// chela#904 review: the original version of this test only probed
+    /// `in_flight` during the sleep and asserted `0` — which holds
+    /// trivially whenever `concurrency_key()` resolves to `None` (no
+    /// permit is ever acquired, so nothing is ever "in flight" to begin
+    /// with). That made the test pass even while `impl ApiClient for
+    /// Box<dyn ApiClient>` (chela-kernel conversation.rs) silently dropped
+    /// `concurrency_key` and always returned the trait default instead of
+    /// forwarding to the real client — the exact bug `try_active` hits,
+    /// since its `client` field is typed `Box<dyn ApiClient>`. This
+    /// version drives the keyed client through an explicit
+    /// `Box<dyn ApiClient>` (matching `try_active`'s call site) and also
+    /// probes `in_flight` from *inside* `stream()`, so it fails unless a
+    /// permit was actually held during the call — not just absent during
+    /// the sleep.
+    #[test]
+    fn rate_limit_b10_permit_released_before_backoff_sleep() {
+        /// Probes the registry's `in_flight` count at the moment of sleep.
+        #[derive(Clone)]
+        struct ProbeSleeper {
+            registry: Arc<ConcurrencyRegistry>,
+            key: String,
+            probed: Arc<Mutex<Vec<u32>>>,
+        }
+        impl Sleeper for ProbeSleeper {
+            fn sleep(&self, _millis: u64) {
+                self.probed
+                    .lock()
+                    .unwrap()
+                    .push(self.registry.in_flight(&self.key));
+            }
+        }
+
+        let registry = Arc::new(ConcurrencyRegistry::new());
+        let probed_at_sleep = Arc::new(Mutex::new(Vec::new()));
+        let probed_at_stream = Arc::new(Mutex::new(Vec::new()));
+        let probe_sleeper = ProbeSleeper {
+            registry: Arc::clone(&registry),
+            key: "probe-key".to_string(),
+            probed: Arc::clone(&probed_at_sleep),
+        };
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![Err(rate_limited_err("429", None)), Ok(ok_outcome())],
+        )
+        .with_concurrency_key("probe-key")
+        .with_stream_probe(
+            Arc::clone(&registry),
+            "probe-key",
+            Arc::clone(&probed_at_stream),
+        );
+        // chela#904 review (round 2): the `stream_probe` assertion below is
+        // what proves the fix — it reads `in_flight` from inside `stream()`
+        // through this exact `Box<dyn ApiClient>`, the same static type
+        // `try_active` holds via `ModelEntry.client`. `boxed`'s explicit type
+        // annotation itself changes nothing: `FallbackApiClient::new`'s
+        // `client` parameter was already typed `Box<dyn ApiClient>` even in
+        // round 1, before this bug was found.
+        let boxed: Box<dyn ApiClient> = Box::new(primary);
+        let mut fb = FallbackApiClient::new("provider-0".to_string(), boxed, "glm-5.3".to_string())
+            .with_sleeper(Box::new(probe_sleeper))
+            .with_concurrency_registry(registry)
+            .with_provider_concurrency(1);
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *probed_at_stream.lock().unwrap(),
+            vec![1, 1],
+            "a permit for the key must be held during BOTH stream() calls — \
+             proves concurrency_key() reaches the real client through \
+             Box<dyn ApiClient>, not just the ApiClient trait default"
+        );
+        assert_eq!(
+            *probed_at_sleep.lock().unwrap(),
+            vec![0],
+            "the permit held during the failed stream() call must already be \
+             released by the time the backoff sleep starts"
+        );
+    }
+
+    /// chela#882 B12: a rate-limited retry never switches model — even with
+    /// a second candidate available, only the active model is ever called.
+    #[test]
+    fn rate_limit_b12_never_switches_model() {
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![Err(rate_limited_err("429", None)), Ok(ok_outcome())],
+        );
+        let secondary = ScriptedClient::new("glm-5.3-backup", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![primary.clone(), secondary.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+        )
+        .with_jitter(Box::new(FixedJitter(1.0)));
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(primary.attempts(), 2, "retried on the primary");
+        assert_eq!(secondary.attempts(), 0, "the backup must never be called");
+        assert_eq!(fb.active_model_name(), "glm-5.3", "active model unchanged");
     }
 
     #[test]

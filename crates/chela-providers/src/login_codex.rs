@@ -11,6 +11,7 @@
 //!    `https://api.openai.com/auth.chatgpt_account_id`
 
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 
 use crate::codex_auth::{CodexAuth, CODEX_CLIENT_ID, CODEX_ISSUER};
@@ -55,7 +56,16 @@ pub async fn start_device_flow() -> Result<
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        // chela#901: a decode failure silently became an empty body — log it
+        // so the failure is visible instead of masquerading as an empty
+        // error response.
+        let body = response.text().await.unwrap_or_else(|decode_error| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: failed to decode {status} response body: {decode_error}"
+            );
+            String::new()
+        });
         return Err(ApiError::Api {
             status,
             error_type: None,
@@ -151,7 +161,16 @@ async fn poll_for_auth(
             continue;
         }
 
-        let body = response.text().await.unwrap_or_default();
+        // chela#901: a decode failure silently became an empty body — log it
+        // so the failure is visible instead of masquerading as an empty
+        // error response.
+        let body = response.text().await.unwrap_or_else(|decode_error| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: failed to decode {status} response body: {decode_error}"
+            );
+            String::new()
+        });
         return Err(ApiError::Api {
             status,
             error_type: None,
@@ -188,7 +207,16 @@ async fn exchange_code(
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        // chela#901: a decode failure silently became an empty body — log it
+        // so the failure is visible instead of masquerading as an empty
+        // error response.
+        let body = response.text().await.unwrap_or_else(|decode_error| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: failed to decode {status} response body: {decode_error}"
+            );
+            String::new()
+        });
         return Err(ApiError::Api {
             status,
             error_type: None,

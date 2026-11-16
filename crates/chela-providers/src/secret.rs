@@ -180,6 +180,21 @@ impl Credential {
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
+
+    /// chela#882: a non-reversible fingerprint of this credential, used ONLY
+    /// to key the in-process per-provider-key concurrency cap — never
+    /// printed, logged, or sent anywhere. `sha256(value)`, truncated to the
+    /// first 8 bytes (16 hex characters, the plan's `sha256(key)[..16]`):
+    /// enough to distinguish keys in practice, cheap as a map key. Lives
+    /// here, inside the credential's own module — the one place already
+    /// trusted to see the raw bytes — so no new call site is added to
+    /// `expose_secret`'s short, grep-able list.
+    #[must_use]
+    pub fn concurrency_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.0.as_bytes());
+        digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 /// Hand-written, never derived. Matches the existing style of `AuthSource` / `OAuthTokenSet`:

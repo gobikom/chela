@@ -138,6 +138,16 @@ pub trait ApiClient {
     /// BudgetPolicy can enforce the cap in agent/subprocess mode.
     fn set_budget_spent(&mut self, _spent: u64) {}
 
+    /// chela#882 Design item 4: a stable, non-reversible identity for this
+    /// client's credential (e.g. `base_url + sha256(key)[..16]`), used ONLY
+    /// to key `FallbackApiClient`'s in-process per-provider-key concurrency
+    /// cap. Default `None`: this client is never capped — correct for
+    /// bridge/subprocess clients (which own their own concurrency), scripted
+    /// test clients, and any client with no credential of its own.
+    fn concurrency_key(&self) -> Option<String> {
+        None
+    }
+
     /// chela#472: the model name that actually serviced the last `stream()`
     /// call. The candidate wrapper overrides this — it differs from the
     /// primary `--model` after a `/model` switch. The conversation loop uses it to
@@ -246,6 +256,18 @@ impl ApiClient for Box<dyn ApiClient> {
         (**self).active_model()
     }
 
+    // chela#904 review: forwarding is mandatory here too — a call through
+    // `Box<dyn ApiClient>` resolves to THIS impl before it ever reaches the
+    // inner client's vtable, so a missing arm silently falls back to the
+    // trait default (`None`) instead of the boxed client's override. This
+    // is what made the per-key concurrency cap (chela#882 Design item 4)
+    // a no-op: `fallback.rs`'s `try_active` calls `concurrency_key()` on a
+    // `&mut Box<dyn ApiClient>`, always got `None` here, and never acquired
+    // a permit for any client.
+    fn concurrency_key(&self) -> Option<String> {
+        (**self).concurrency_key()
+    }
+
     // chela#518: forwarding is mandatory — without these arms a call through
     // `Box<dyn ApiClient>` would hit the no-op defaults above instead of the
     // FallbackApiClient implementation.
@@ -275,6 +297,279 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn has_redactor(&self) -> bool {
         (**self).has_redactor()
+    }
+}
+
+#[cfg(test)]
+mod box_dyn_api_client_forwarding_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// Shared flags for the 6 default-bearing methods that return `()` — a
+    /// `Box<dyn ApiClient>` call can't be observed by its return value, so
+    /// each setter instead flips its own flag. Held as `Rc<Cell<bool>>` so
+    /// the test keeps a readable handle after `SentinelClient` is moved
+    /// into the `Box`.
+    #[derive(Clone)]
+    struct CallFlags {
+        set_task_state_context: Rc<Cell<bool>>,
+        set_ping_context: Rc<Cell<bool>>,
+        set_delegation_context: Rc<Cell<bool>>,
+        clear_ping_context: Rc<Cell<bool>>,
+        rollback_failed_turn: Rc<Cell<bool>>,
+        set_budget_spent: Rc<Cell<bool>>,
+    }
+
+    impl CallFlags {
+        fn new() -> Self {
+            Self {
+                set_task_state_context: Rc::new(Cell::new(false)),
+                set_ping_context: Rc::new(Cell::new(false)),
+                set_delegation_context: Rc::new(Cell::new(false)),
+                clear_ping_context: Rc::new(Cell::new(false)),
+                rollback_failed_turn: Rc::new(Cell::new(false)),
+                set_budget_spent: Rc::new(Cell::new(false)),
+            }
+        }
+    }
+
+    /// A bare `ApiClient` whose default-method overrides are each a
+    /// sentinel distinguishable from the trait's own default, so a missing
+    /// forwarding arm in `impl ApiClient for Box<dyn ApiClient>` shows up
+    /// as a wrong value rather than a coincidentally-matching one.
+    struct SentinelClient {
+        flags: CallFlags,
+        extra_tools: Vec<chela_rpc::McpToolDef>,
+    }
+
+    impl ApiClient for SentinelClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            unimplemented!("not exercised by this forwarding guard")
+        }
+
+        fn set_task_state_context(&mut self, _task_state: Option<TaskState>) {
+            self.flags.set_task_state_context.set(true);
+        }
+
+        fn take_task_state_update(&mut self) -> Option<TaskState> {
+            Some(TaskState::new("sentinel-goal"))
+        }
+
+        fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+            Err(RuntimeError::new("sentinel-reset-conversation"))
+        }
+
+        fn set_ping_context(&mut self, _ping: PingContext) {
+            self.flags.set_ping_context.set(true);
+        }
+
+        fn set_delegation_context(&mut self, _delegation: Option<DelegationInfo>) {
+            self.flags.set_delegation_context.set(true);
+        }
+
+        fn clear_ping_context(&mut self) {
+            self.flags.clear_ping_context.set(true);
+        }
+
+        fn rollback_failed_turn(&mut self) {
+            self.flags.rollback_failed_turn.set(true);
+        }
+
+        fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+            Err(RuntimeError::new("sentinel-reload-credentials"))
+        }
+
+        fn set_budget_spent(&mut self, _spent: u64) {
+            self.flags.set_budget_spent.set(true);
+        }
+
+        fn concurrency_key(&self) -> Option<String> {
+            Some("sentinel-key".to_string())
+        }
+
+        fn active_model(&self) -> Option<&str> {
+            Some("sentinel-model")
+        }
+
+        fn find_model(&self, _name: &str) -> Option<(usize, usize)> {
+            Some((7, 9))
+        }
+
+        fn switch_model(&mut self, _group: usize, _model: usize) -> Result<String, String> {
+            Ok("sentinel-switch".to_string())
+        }
+
+        fn add_model_runtime(
+            &mut self,
+            _client: Box<dyn ApiClient>,
+            _model: String,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn available_models(&self) -> Vec<(String, String, bool)> {
+            vec![(
+                "sentinel-provider".to_string(),
+                "sentinel-model".to_string(),
+                true,
+            )]
+        }
+
+        fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
+            &self.extra_tools
+        }
+
+        fn has_redactor(&self) -> bool {
+            true
+        }
+    }
+
+    /// chela#904 review (round 2): generalizes the guard beyond the two
+    /// methods already known to have been missed from `impl ApiClient for
+    /// Box<dyn ApiClient>` — `concurrency_key` (chela#882/#904, this PR)
+    /// and `has_redactor` (chela#825, an earlier wrapper) — to cover all 17
+    /// default-bearing methods on the trait. A call through
+    /// `Box<dyn ApiClient>` resolves to this impl before the inner
+    /// client's own vtable entry, so any method this impl does not
+    /// explicitly forward silently reverts to the `ApiClient` trait's
+    /// default instead of the boxed client's override. A new
+    /// default-bearing method on the trait MUST get a forwarding arm in
+    /// `impl ApiClient for Box<dyn ApiClient>` AND a sentinel override +
+    /// assertion here — a method missing either one would silently fall
+    /// back to the trait default the next time it is called through a
+    /// `Box<dyn ApiClient>`, exactly as happened twice already (chela#825,
+    /// chela#904).
+    #[test]
+    fn box_dyn_api_client_forwards_all_default_bearing_methods() {
+        let flags = CallFlags::new();
+        let sentinel = SentinelClient {
+            flags: flags.clone(),
+            extra_tools: vec![chela_rpc::McpToolDef {
+                name: "sentinel-tool".to_string(),
+                description: "sentinel".to_string(),
+                input_schema: serde_json::Value::Null,
+            }],
+        };
+        let mut boxed: Box<dyn ApiClient> = Box::new(sentinel);
+
+        // Void-return setters: the only observable proof of forwarding is
+        // the flag SentinelClient's own override flips.
+        boxed.set_task_state_context(None);
+        assert!(
+            flags.set_task_state_context.get(),
+            "set_task_state_context must forward to the boxed client"
+        );
+
+        boxed.set_ping_context(PingContext {
+            caller: "sentinel".to_string(),
+            tmux_target: None,
+            reply_path: "sentinel".to_string(),
+        });
+        assert!(
+            flags.set_ping_context.get(),
+            "set_ping_context must forward to the boxed client"
+        );
+
+        boxed.set_delegation_context(None);
+        assert!(
+            flags.set_delegation_context.get(),
+            "set_delegation_context must forward to the boxed client"
+        );
+
+        boxed.clear_ping_context();
+        assert!(
+            flags.clear_ping_context.get(),
+            "clear_ping_context must forward to the boxed client"
+        );
+
+        boxed.rollback_failed_turn();
+        assert!(
+            flags.rollback_failed_turn.get(),
+            "rollback_failed_turn must forward to the boxed client"
+        );
+
+        boxed.set_budget_spent(42);
+        assert!(
+            flags.set_budget_spent.get(),
+            "set_budget_spent must forward to the boxed client"
+        );
+
+        // Return-value methods: assert the sentinel value, not the trait default.
+        assert_eq!(
+            boxed.take_task_state_update(),
+            Some(TaskState::new("sentinel-goal")),
+            "take_task_state_update must forward to the boxed client, not fall \
+             back to the ApiClient trait default of None"
+        );
+        assert_eq!(
+            boxed.reset_conversation(),
+            Err(RuntimeError::new("sentinel-reset-conversation")),
+            "reset_conversation must forward to the boxed client, not fall back \
+             to the ApiClient trait default of Ok(())"
+        );
+        assert_eq!(
+            boxed.reload_credentials(),
+            Err(RuntimeError::new("sentinel-reload-credentials")),
+            "reload_credentials must forward to the boxed client, not fall back \
+             to the ApiClient trait default of Ok(())"
+        );
+        assert_eq!(
+            boxed.concurrency_key(),
+            Some("sentinel-key".to_string()),
+            "concurrency_key must forward to the boxed client, not fall back to \
+             the ApiClient trait default of None"
+        );
+        assert_eq!(
+            boxed.active_model(),
+            Some("sentinel-model"),
+            "active_model must forward to the boxed client, not fall back to the \
+             ApiClient trait default of None"
+        );
+        assert_eq!(
+            boxed.find_model("anything"),
+            Some((7, 9)),
+            "find_model must forward to the boxed client, not fall back to the \
+             ApiClient trait default of None"
+        );
+        assert_eq!(
+            boxed.switch_model(0, 0),
+            Ok("sentinel-switch".to_string()),
+            "switch_model must forward to the boxed client, not fall back to the \
+             ApiClient trait default Err"
+        );
+        let nested_sentinel: Box<dyn ApiClient> = Box::new(SentinelClient {
+            flags: CallFlags::new(),
+            extra_tools: Vec::new(),
+        });
+        assert_eq!(
+            boxed.add_model_runtime(nested_sentinel, "sentinel-model".to_string()),
+            Ok(()),
+            "add_model_runtime must forward to the boxed client, not fall back to \
+             the ApiClient trait default Err"
+        );
+        assert_eq!(
+            boxed.available_models(),
+            vec![(
+                "sentinel-provider".to_string(),
+                "sentinel-model".to_string(),
+                true
+            )],
+            "available_models must forward to the boxed client, not fall back to \
+             the ApiClient trait default of an empty Vec"
+        );
+        assert_eq!(
+            boxed.extra_tools().len(),
+            1,
+            "extra_tools must forward to the boxed client, not fall back to the \
+             ApiClient trait default of an empty slice"
+        );
+        assert!(
+            boxed.has_redactor(),
+            "has_redactor must forward to the boxed client, not fall back to the \
+             ApiClient trait default of false"
+        );
     }
 }
 
