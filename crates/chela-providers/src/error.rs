@@ -932,6 +932,20 @@ mod tests {
         assert!(delta <= 1, "expected ~900s, got {}s", parsed.as_secs());
     }
 
+    /// chela#907: a past HTTP-date `Retry-After` header must parse to
+    /// `Duration::ZERO` ("due now"), not `None` — the L2 floor
+    /// (`RATE_LIMIT_MIN_WAIT` in `fallback.rs`) only ever sees the
+    /// already-parsed `Duration::ZERO`, so proving a genuine past date
+    /// actually collapses to zero (rather than being rejected as
+    /// unparseable) belongs here, not at the floor layer.
+    #[test]
+    fn retry_after_past_http_date_returns_zero() {
+        let now = SystemTime::now();
+        let past = now - Duration::from_secs(3600);
+        let header = format_imf_fixdate_for_test(past);
+        assert_eq!(parse_retry_after(&header, now), Some(Duration::ZERO));
+    }
+
     /// B7: an unparseable value returns `None` so the caller falls back to
     /// its own backoff schedule.
     #[test]
@@ -1026,8 +1040,9 @@ mod tests {
     }
 
     /// Hand-formats an IMF-fixdate string for a `SystemTime`, for the
-    /// `retry_after_http_date_and_cap` test only — the production code has
-    /// no formatter (it only ever parses a header another server sent).
+    /// `retry_after_http_date_and_cap` and `retry_after_past_http_date_returns_zero`
+    /// tests only — the production code has no formatter (it only ever
+    /// parses a header another server sent).
     fn format_imf_fixdate_for_test(when: SystemTime) -> String {
         let secs = when
             .duration_since(SystemTime::UNIX_EPOCH)

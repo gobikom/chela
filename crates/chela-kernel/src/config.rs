@@ -103,7 +103,32 @@ pub struct LoopConfig {
     pub max_retries: u32,
     /// chela#489: base delay for exponential backoff between retries (seconds).
     pub retry_backoff_base_secs: f64,
+    /// chela#882 PR-C: cap on L2 rate-limit retries (429 / z.ai 1302), owned
+    /// solely by `FallbackApiClient` — distinct from `max_retries` above,
+    /// which is the kernel-level retry for transient/context-overflow errors.
+    pub rate_limit_max_retries: u32,
+    /// chela#882 PR-C: floor of the backoff schedule used when a rate-limited
+    /// error carries no `Retry-After` hint.
+    pub rate_limit_backoff_min_secs: u64,
+    /// chela#882 PR-C: ceiling of that same backoff schedule.
+    pub rate_limit_backoff_max_secs: u64,
+    /// chela#882 PR-C: ceiling on the wait honoured from a `Retry-After` hint.
+    pub retry_after_max_secs: u64,
+    /// chela#882 PR-C: in-process cap on requests in flight at once per
+    /// provider key (`FallbackApiClient`'s `ConcurrencyRegistry`).
+    pub provider_concurrency: u32,
 }
+
+/// chela#882 PR-C: these five defaults must stay equal to chela-providers'
+/// `fallback::DEFAULT_*` constants — `chela-kernel` cannot import
+/// `chela-providers` (the dependency runs the other way), so the two are
+/// kept in sync by a cross-crate equality test in chela-providers instead of
+/// a shared reference (`rate_limit_defaults_match_fallback_constants`).
+const DEFAULT_RATE_LIMIT_MAX_RETRIES: u32 = 6;
+const DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS: u64 = 15;
+const DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS: u64 = 60;
+const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 120;
+const DEFAULT_PROVIDER_CONCURRENCY: u32 = 3;
 
 impl Default for LoopConfig {
     fn default() -> Self {
@@ -112,6 +137,11 @@ impl Default for LoopConfig {
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             max_retries: 2,
             retry_backoff_base_secs: 2.0,
+            rate_limit_max_retries: DEFAULT_RATE_LIMIT_MAX_RETRIES,
+            rate_limit_backoff_min_secs: DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS,
+            rate_limit_backoff_max_secs: DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS,
+            retry_after_max_secs: DEFAULT_RETRY_AFTER_MAX_SECS,
+            provider_concurrency: DEFAULT_PROVIDER_CONCURRENCY,
         }
     }
 }
@@ -276,7 +306,15 @@ impl ChelaConfig {
         Ok(config)
     }
 
-    fn apply_file(&mut self, value: &Value, path: &Path) -> Result<(), ConfigError> {
+    /// Apply one parsed `config.json`-shaped value on top of `self`. Public
+    /// so other crates can build a [`ChelaConfig`] with specific overrides
+    /// in tests (chela#882 PR-C C4/C5), the same way a real `config.json`
+    /// would set them — rather than adding a second, parallel setter API.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Field`] if `value` is not a JSON object, or if
+    /// any field fails its own validation.
+    pub fn apply_file(&mut self, value: &Value, path: &Path) -> Result<(), ConfigError> {
         let object = value.as_object().ok_or_else(|| ConfigError::Parse {
             path: path.to_path_buf(),
             message: "config root must be a JSON object".to_string(),
@@ -328,6 +366,40 @@ impl ChelaConfig {
                 });
             }
             self.loop_config.retry_backoff_base_secs = v;
+        }
+        if let Some(v) = object.get("rate_limit_max_retries") {
+            self.loop_config.rate_limit_max_retries =
+                ranged_u64(v, "rate_limit_max_retries", 0, 20)? as u32;
+        }
+        if let Some(v) = object.get("rate_limit_backoff_min_secs") {
+            self.loop_config.rate_limit_backoff_min_secs =
+                ranged_u64(v, "rate_limit_backoff_min_secs", 1, 600)?;
+        }
+        if let Some(v) = object.get("rate_limit_backoff_max_secs") {
+            self.loop_config.rate_limit_backoff_max_secs =
+                ranged_u64(v, "rate_limit_backoff_max_secs", 1, 600)?;
+        }
+        // chela#882 PR-C: runs after both keys above parse, so key order in
+        // the JSON object never matters — it checks the effective values,
+        // whichever of the two (or neither) this file actually set.
+        if self.loop_config.rate_limit_backoff_max_secs
+            < self.loop_config.rate_limit_backoff_min_secs
+        {
+            return Err(ConfigError::Field {
+                key: "rate_limit_backoff_max_secs",
+                message: format!(
+                    "rate_limit_backoff_max_secs ({max}) must be >= rate_limit_backoff_min_secs ({min})",
+                    max = self.loop_config.rate_limit_backoff_max_secs,
+                    min = self.loop_config.rate_limit_backoff_min_secs,
+                ),
+            });
+        }
+        if let Some(v) = object.get("retry_after_max_secs") {
+            self.loop_config.retry_after_max_secs = ranged_u64(v, "retry_after_max_secs", 1, 600)?;
+        }
+        if let Some(v) = object.get("provider_concurrency") {
+            self.loop_config.provider_concurrency =
+                ranged_u64(v, "provider_concurrency", 1, 64)? as u32;
         }
         if let Some(oauth) = object.get("oauth") {
             self.oauth = Some(parse_oauth(oauth)?);
@@ -950,6 +1022,20 @@ fn json_u64(value: &Value, key: &'static str) -> Result<u64, ConfigError> {
     })
 }
 
+/// chela#882 PR-C: the same `json_u64` + bounds-check pattern `max_retries`
+/// already used, generalized to an inclusive `[min, max]` range so the five
+/// rate-limit/concurrency keys don't each hand-roll it.
+fn ranged_u64(value: &Value, key: &'static str, min: u64, max: u64) -> Result<u64, ConfigError> {
+    let v = json_u64(value, key)?;
+    if v < min || v > max {
+        return Err(ConfigError::Field {
+            key,
+            message: format!("must be between {min} and {max} (got {v})"),
+        });
+    }
+    Ok(v)
+}
+
 fn env_u64(raw: &str, key: &'static str) -> Result<u64, ConfigError> {
     raw.parse::<u64>().map_err(|_| ConfigError::Field {
         key,
@@ -1271,6 +1357,90 @@ mod tests {
             )
             .expect_err("zero output tokens must be rejected");
         assert!(error.to_string().contains("greater than zero"));
+    }
+
+    /// chela#882 PR-C C1: an empty config produces the five rate-limit
+    /// defaults, equal to chela-providers' `fallback::DEFAULT_*` constants
+    /// (equality itself is asserted cross-crate — see
+    /// `rate_limit_defaults_match_fallback_constants` in chela-providers,
+    /// since this crate cannot import that one).
+    #[test]
+    fn config_rate_limit_keys_defaults() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        let loop_config = config.loop_config();
+        assert_eq!(loop_config.rate_limit_max_retries, 6);
+        assert_eq!(loop_config.rate_limit_backoff_min_secs, 15);
+        assert_eq!(loop_config.rate_limit_backoff_max_secs, 60);
+        assert_eq!(loop_config.retry_after_max_secs, 120);
+        assert_eq!(loop_config.provider_concurrency, 3);
+    }
+
+    /// chela#882 PR-C C2: below-min, above-max and wrong-type are each
+    /// rejected, with the offending key named in the error.
+    #[test]
+    fn config_rate_limit_keys_reject_out_of_range() {
+        let cases: &[(&str, serde_json::Value)] = &[
+            ("rate_limit_max_retries", json!(21)),
+            ("rate_limit_max_retries", json!(-1)),
+            ("rate_limit_max_retries", json!("6")),
+            ("rate_limit_max_retries", json!(6.5)),
+            ("rate_limit_backoff_min_secs", json!(0)),
+            ("rate_limit_backoff_min_secs", json!(601)),
+            ("rate_limit_backoff_min_secs", json!(-1)),
+            ("rate_limit_backoff_min_secs", json!("15")),
+            ("rate_limit_backoff_max_secs", json!(0)),
+            ("rate_limit_backoff_max_secs", json!(601)),
+            ("rate_limit_backoff_max_secs", json!(-1)),
+            ("rate_limit_backoff_max_secs", json!("60")),
+            ("retry_after_max_secs", json!(0)),
+            ("retry_after_max_secs", json!(601)),
+            ("retry_after_max_secs", json!(-1)),
+            ("retry_after_max_secs", json!("120")),
+            ("provider_concurrency", json!(0)),
+            ("provider_concurrency", json!(65)),
+            ("provider_concurrency", json!(-1)),
+            ("provider_concurrency", json!("3")),
+        ];
+        for (key, value) in cases {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let error = config
+                .apply_file(
+                    &json!({ *key: value.clone() }),
+                    &PathBuf::from("config.json"),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{key}={value:?} must be rejected"));
+            let message = error.to_string();
+            assert!(
+                message.contains(key),
+                "error for {key}={value:?} must name the key: {message}"
+            );
+        }
+    }
+
+    /// chela#882 PR-C C3: `rate_limit_backoff_max_secs` below
+    /// `rate_limit_backoff_min_secs` is rejected regardless of which key
+    /// appears first in the JSON object, and the error names both keys.
+    #[test]
+    fn config_backoff_max_below_min_rejected() {
+        for value in [
+            json!({ "rate_limit_backoff_min_secs": 30, "rate_limit_backoff_max_secs": 20 }),
+            json!({ "rate_limit_backoff_max_secs": 20, "rate_limit_backoff_min_secs": 30 }),
+        ] {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let error = config
+                .apply_file(&value, &PathBuf::from("config.json"))
+                .expect_err("backoff max below min must be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains("rate_limit_backoff_max_secs"),
+                "error must name rate_limit_backoff_max_secs: {message}"
+            );
+            assert!(
+                message.contains("rate_limit_backoff_min_secs"),
+                "error must name rate_limit_backoff_min_secs: {message}"
+            );
+        }
     }
 
     #[test]

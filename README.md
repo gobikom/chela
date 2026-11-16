@@ -74,13 +74,15 @@ chela never switches models automatically (chela#627) — only the interactive
 `/model` command changes the model, so a `-p` run always stays on `--model`.
 `--fallback` (repeatable, comma-separated; no `agent/` models) pre-builds extra
 `/model` candidates; `/model <name>` also builds any non-`agent/` model on demand,
-with or without `--fallback`. Errors are retried on the same model: 429 up to 3
-times, a provider outage by the turn-level retry, and an auth failure (401/403)
-after 30s, 60s and 120s with a credential reload before each retry. When retries
-run out the REPL keeps your context and suggests `/model <name>` then `/retry`;
-`-p` exits 3 on auth (1 otherwise). `CHELA_AUTH_BACKOFF_SECS` (1–5 comma-separated
-seconds, each ≤ 600, e.g. `0,0,0` in tests) overrides the 30/60/120 schedule and is
-announced on stderr; an invalid value is warned and ignored.
+with or without `--fallback`. Errors are retried on the same model: a rate-limited
+response (429, or z.ai's internal error 1302) is retried by its own bounded
+rate-limit layer — see "Rate-limit retries and concurrency" below — a provider
+outage by the turn-level retry, and an auth failure (401/403) after 30s, 60s and
+120s with a credential reload before each retry. When retries run out the REPL
+keeps your context and suggests `/model <name>` then `/retry`; `-p` exits 3 on
+auth (1 otherwise). `CHELA_AUTH_BACKOFF_SECS` (1–5 comma-separated seconds, each
+≤ 600, e.g. `0,0,0` in tests) overrides the 30/60/120 schedule and is announced
+on stderr; an invalid value is warned and ignored.
 
 ```bash
 chela --interactive --model glm-5.3 --fallback claude-sonnet-5   # then: /model claude-sonnet-5
@@ -153,6 +155,36 @@ Cost/context accounting per model family lives in
 `crates/chela-context/src/usage.rs` — `glm-5.3` is priced at the 5.x tier
 ($1.40/$4.40 per M, cache $1.40/$0.26; seeded at glm-5.2 rates pending official
 z.ai pricing) and all `glm-*` models report the 1M context window.
+
+## Rate-limit retries and concurrency (chela#882, chela#907)
+
+A rate-limited response (HTTP 429, or z.ai's internal error 1302) is retried on
+the SAME provider and model, by exactly one layer — `FallbackApiClient` in
+`crates/chela-providers/src/fallback.rs` — never by the turn-level
+provider-outage retry and never by a model switch. Five `~/.chela/config.json`
+keys control it; a value outside its range, or of the wrong JSON type, is
+rejected at config load, never silently clamped:
+
+| Key | Default | Range |
+|---|---|---|
+| `rate_limit_max_retries` | 6 | 0–20 |
+| `rate_limit_backoff_min_secs` | 15 | 1–600 |
+| `rate_limit_backoff_max_secs` | 60 | 1–600, and ≥ `rate_limit_backoff_min_secs` |
+| `retry_after_max_secs` | 120 | 1–600 |
+| `provider_concurrency` | 3 | 1–64 |
+
+When the response carries a `Retry-After` header, the wait is that value,
+capped at `retry_after_max_secs` and floored at 1 second (chela#907 — a
+`Retry-After: 0`, or a past HTTP-date, would otherwise retry in a tight loop).
+Without a `Retry-After` header, the wait follows an exponential backoff
+between `rate_limit_backoff_min_secs` and `rate_limit_backoff_max_secs`. Either
+way the wait is bounded on both sides: at least 1s, at most the configured
+ceiling.
+
+`provider_concurrency` caps how many requests for the same provider credential
+are in flight at once, inside one chela process. A subagent (the `agent` tool)
+runs as its own OS process, so this cap applies per chela process, not across
+the whole host — a host-wide cap is tracked separately (chela#911).
 
 ## Worker result (`--result`)
 

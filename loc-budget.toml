@@ -312,7 +312,15 @@
 # the per-key concurrency cap never activated in production. Measured
 # 10533 at this PR's prior head, 10544 at this head via scripts/loc-gate.sh,
 # +11. No cap lowered.
-chela-kernel = 10544
+# 10544 -> 10628 (chela#882 PR-C, a loc_bump): five new `LoopConfig` keys
+# (`rate_limit_max_retries`, `rate_limit_backoff_min_secs`,
+# `rate_limit_backoff_max_secs`, `retry_after_max_secs`,
+# `provider_concurrency`) — struct fields, `DEFAULT_*` consts, defaults,
+# `apply_file` parsing/range-validation per key, and the cross-key check
+# that max is not below min. Measured 10544 at this PR's base (origin/main post
+# PR-B merge), 10628 at this head via scripts/loc-gate.sh, +84. No cap
+# lowered.
+chela-kernel = 10628
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -500,6 +508,13 @@ chela-kernel = 10544
 # mechanical `rate_limit:` field added to existing ApiError::Api test literals
 # (error classification, part 1 of 3 stacked PRs). Measured 12374 at base (29509da),
 # 12380 at this head via scripts/loc-gate.sh, +6. No cap lowered.
+# 12380 -> 12416 (chela#882 PR-C, a loc_bump): `wrap_with_fallback` reads the
+# five new `rate_limit_*`/`retry_after_max_secs`/`provider_concurrency`
+# config keys and chains `.with_rate_limit_config(...)` and
+# `.with_provider_concurrency(...)` onto the built `FallbackApiClient`
+# (part 3 of 3 stacked PRs). Measured 12380 at this PR's base (origin/main
+# post PR-B merge), 12416 at this head via scripts/loc-gate.sh, +36. No cap
+# lowered.
 # 12380 -> 12633 (chela#887 PR-3a re-route, a loc_bump): the confined launcher's trusted
 # binaries, refusal reason and environment allowlist (chela#900, chela#902). Measured 12633
 # at this head via scripts/loc-gate.sh, +253. No cap lowered.
@@ -513,7 +528,12 @@ chela-kernel = 10544
 # 12867 -> 12949 (chela#903 R4 re-plan, a loc_bump): the probe script tags its stages, the probe
 # runs in its own process group with a bounded drain, and the cache decision is a testable fn
 # with a 30s throttle. Measured 12949. No cap lowered.
-chela-tools = 12949
+# 12949 -> 12985 (chela#913 merge of origin/main, a loc_bump): PR-C's
+# +36 (chela#882 rate-limit config wiring) stacked onto main's independently-merged +569
+# (chela#903 sandbox launcher chain), both on the same 12380 base. Measured via
+# scripts/loc-gate.sh on the merged tree. No cap lowered. No product change — mechanical
+# ceiling sync only.
+chela-tools = 12985
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -621,7 +641,15 @@ chela-tools = 12949
 # Measured
 # 7961 at this PR's base (origin/main post PR-A merge), 8280 at this head
 # via scripts/loc-gate.sh, +319. No cap lowered.
-chela-providers = 8280
+# 8280 -> 8300 (chela#882 PR-C, a loc_bump): chela#907's `RATE_LIMIT_MIN_WAIT`
+# const + the `.max(RATE_LIMIT_MIN_WAIT)` floor on the Retry-After wait, plus
+# `FallbackApiClient::provider_concurrency()` — a public getter so
+# chela-tools' C5 test can assert the configured cap reached the built
+# client without moving a `FallbackApiClient` across a thread boundary
+# (`Box<dyn ApiClient>` is not `Send`). Measured 8280 at this PR's base
+# (origin/main post PR-B merge), 8300 at this head via scripts/loc-gate.sh,
+# +20. No cap lowered.
+chela-providers = 8300
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1506,9 +1534,19 @@ chela = 9255
 # above (+11), the concurrency_key Box-forwarding fix. Measured 56486 at
 # this PR's prior head, 56497 at this head via scripts/loc-gate.sh.
 # No cap lowered.
+# 56497 -> 56637 (chela#882 PR-C, a loc_bump): the chela-kernel (+84),
+# chela-providers (+20) and chela-tools (+36) raises above, +140 (config
+# keys, wiring, the #907 Retry-After floor, and the provider_concurrency()
+# test seam — the last 2 of 3 stacked PRs plus #907). Measured 56497 at
+# this PR's base (origin/main post PR-B merge), 56637 at this head via
+# scripts/loc-gate.sh. No cap lowered.
 [total]
+max = 57206
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised [total] to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 57066
+# 56637 -> 57206 (chela#913 merge of origin/main, a loc_bump): this PR's
+# own 56637 (chela#882 PR-C) and main's independently-merged 57066 (chela#903) both trace back
+# to the shared 56497 base; the merged tree stacks both deltas. Measured via scripts/loc-gate.sh
+# on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

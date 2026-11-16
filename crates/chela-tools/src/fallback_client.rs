@@ -240,6 +240,36 @@ pub fn wrap_with_fallback(
     use_subscription_auth: bool,
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> Box<dyn ApiClient> {
+    let fb = build_fallback_client(
+        primary,
+        primary_model,
+        fallback_models,
+        config,
+        allowed,
+        use_subscription_auth,
+        redactor,
+    );
+    // chela#639 review: CHELA_AUTH_BACKOFF_SECS overrides the 30/60/120 s auth
+    // backoff; a non-UTF-8 value is passed on (lossy) so it is warned, not dropped.
+    let raw = std::env::var_os("CHELA_AUTH_BACKOFF_SECS").map(|v| v.to_string_lossy().into_owned());
+    Box::new(fb.with_auth_backoff_override(raw))
+}
+
+/// Builds the (unboxed) `FallbackApiClient` behind [`wrap_with_fallback`],
+/// with chela#882 PR-C's five rate-limit/concurrency config keys wired in.
+/// Split out so tests can attach a test `Sleeper` before the final box
+/// (`with_auth_backoff_override` + `Box::new` above hide the concrete type)
+/// — see `wrap_with_fallback_applies_config_rate_limit_retries` and
+/// `wrap_with_fallback_applies_config_provider_concurrency`.
+fn build_fallback_client(
+    primary: Box<dyn ApiClient>,
+    primary_model: &str,
+    fallback_models: &[String],
+    config: &ChelaConfig,
+    allowed: &BTreeSet<String>,
+    use_subscription_auth: bool,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> FallbackApiClient {
     let primary_model = normalize_model_name(primary_model);
     let specs: Vec<(String, Vec<String>)> = fallback_models
         .iter()
@@ -276,10 +306,17 @@ pub fn wrap_with_fallback(
             fallback_models.len()
         );
     }
-    // chela#639 review: CHELA_AUTH_BACKOFF_SECS overrides the 30/60/120 s auth
-    // backoff; a non-UTF-8 value is passed on (lossy) so it is warned, not dropped.
-    let raw = std::env::var_os("CHELA_AUTH_BACKOFF_SECS").map(|v| v.to_string_lossy().into_owned());
-    Box::new(fb.with_auth_backoff_override(raw))
+    // chela#882 PR-C: covers the primary, --fallback and /model candidates in
+    // one call, since they all live inside this one wrapper. `build_bare_client`
+    // (L1 clients) is untouched — L1 never retries rate limits (chela#882 PR-A).
+    let loop_config = config.loop_config();
+    fb.with_rate_limit_config(
+        loop_config.rate_limit_max_retries,
+        loop_config.rate_limit_backoff_min_secs,
+        loop_config.rate_limit_backoff_max_secs,
+        loop_config.retry_after_max_secs,
+    )
+    .with_provider_concurrency(loop_config.provider_concurrency)
 }
 
 /// Fold `groups` into `fb` via `build`, one model at a time. Split out of
@@ -881,5 +918,102 @@ mod tests {
             "extra_tools must survive a second hop built on demand after the first switch"
         );
         assert_eq!(wrapped.extra_tools()[0].name, "skill");
+    }
+
+    /// chela#882 PR-C: a `Sleeper` that never actually sleeps, so a rate-limit
+    /// retry test runs in milliseconds instead of real backoff seconds.
+    struct NoopSleeper;
+    impl chela_providers::fallback::Sleeper for NoopSleeper {
+        fn sleep(&self, _millis: u64) {}
+    }
+
+    /// chela#882 PR-C C4: `rate_limit_max_retries = 2` from config reaches the
+    /// live `FallbackApiClient` built by `wrap_with_fallback`'s inner builder.
+    /// Mutation check (per the plan): drop the `.with_rate_limit_config(...)`
+    /// chain in `build_fallback_client` and this fails — the client falls
+    /// back to the `DEFAULT_RATE_LIMIT_MAX_RETRIES` (6) and the mock is hit
+    /// 7 times instead of 3.
+    #[test]
+    fn wrap_with_fallback_applies_config_rate_limit_retries() {
+        struct CountingRateLimitedClient(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl ApiClient for CountingRateLimitedClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(RuntimeError::rate_limited("429", None))
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let primary = Box::new(CountingRateLimitedClient(calls.clone())) as Box<dyn ApiClient>;
+
+        let mut config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home-c4");
+        config
+            .apply_file(
+                &serde_json::json!({ "rate_limit_max_retries": 2 }),
+                &std::path::PathBuf::from("config.json"),
+            )
+            .unwrap_or_else(|error| panic!("config must accept rate_limit_max_retries: {error}"));
+        let allowed = BTreeSet::new();
+
+        let mut fb = build_fallback_client(
+            primary,
+            "claude-opus-4-6",
+            &[],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        )
+        .with_sleeper(Box::new(NoopSleeper));
+        let _ = fb.stream(request());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "1 initial call + rate_limit_max_retries(2) retries"
+        );
+    }
+
+    /// chela#882 PR-C C5: `provider_concurrency` from config reaches the
+    /// live `FallbackApiClient` built by `build_fallback_client`. A real
+    /// two-thread contention test isn't possible here: `FallbackApiClient`
+    /// holds a `Box<dyn ApiClient>`, which is not `Send`, so an instance can
+    /// never cross a thread boundary — and `ConcurrencyRegistry::acquire`
+    /// (the only way to actually hold a permit) is private to
+    /// `chela-providers`. `FallbackApiClient::provider_concurrency()` is the
+    /// seam this needs instead: it reads back the cap that was actually set
+    /// on the built instance. `ConcurrencyRegistry`'s own cap enforcement
+    /// under real contention is already covered by `chela-providers`'
+    /// B9 (`rate_limit_b9_concurrency_registry_caps_contention`); this test's
+    /// job is only to prove the config value reaches that mechanism.
+    /// Mutation check: drop the `.with_provider_concurrency(...)` chain in
+    /// `build_fallback_client` and this fails — the built client keeps the
+    /// default cap (3), not the configured 1.
+    #[test]
+    fn wrap_with_fallback_applies_config_provider_concurrency() {
+        let primary = Box::new(ScriptedClient(Ok(ok_outcome()))) as Box<dyn ApiClient>;
+
+        let mut config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home-c5");
+        config
+            .apply_file(
+                &serde_json::json!({ "provider_concurrency": 1 }),
+                &std::path::PathBuf::from("config.json"),
+            )
+            .unwrap_or_else(|error| panic!("config must accept provider_concurrency: {error}"));
+        let allowed = BTreeSet::new();
+
+        let fb = build_fallback_client(
+            primary,
+            "claude-opus-4-6",
+            &[],
+            &config,
+            &allowed,
+            false,
+            &test_redactor(),
+        );
+
+        assert_eq!(
+            fb.provider_concurrency(),
+            1,
+            "provider_concurrency = 1 from config must reach the built client"
+        );
     }
 }

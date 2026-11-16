@@ -61,6 +61,14 @@ pub const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 120;
 /// [`FallbackApiClient::with_provider_concurrency`]. A HOST-WIDE cap (across
 /// processes) is explicitly out of scope — see the plan's follow-up issue.
 pub const DEFAULT_PROVIDER_CONCURRENCY: u32 = 3;
+/// chela#907: floor for every rate-limit wait, Retry-After included. A
+/// `Retry-After: 0` or a past HTTP-date parses to `Duration::ZERO`
+/// ([`chela_providers::error::parse_retry_after`]), which would otherwise
+/// retry in a tight loop. 1s, not `rate_limit_backoff_min_secs` — AC2 of
+/// chela#882 requires `Retry-After: 7` to still wait about 7s, and a 15s
+/// floor would break that. The backoff path never needs this: its computed
+/// delay is already >= `rate_limit_backoff_min_secs` >= 1s.
+const RATE_LIMIT_MIN_WAIT: Duration = Duration::from_secs(1);
 
 /// One key's counting-semaphore state: how many permits are currently held,
 /// and the condvar waiters block on until one frees up.
@@ -389,6 +397,17 @@ impl FallbackApiClient {
         self
     }
 
+    /// chela#882 PR-C C5: the currently configured cap, so a caller in
+    /// another crate (`chela-tools`'s `build_fallback_client`) can assert
+    /// that `provider_concurrency` from config actually reached the built
+    /// client, without needing to drive real concurrent `stream()` calls —
+    /// `Box<dyn ApiClient>` is not `Send`, so a `FallbackApiClient` can
+    /// never cross a thread boundary to begin with.
+    #[must_use]
+    pub fn provider_concurrency(&self) -> u32 {
+        self.provider_concurrency
+    }
+
     /// chela#882 Design item 4: share a [`ConcurrencyRegistry`] across
     /// multiple `FallbackApiClient` instances, so a key's cap holds across
     /// them rather than per-instance. Tests use this to prove the cap is
@@ -536,7 +555,9 @@ impl FallbackApiClient {
                 rate_limit_retries += 1;
                 let (wait, source) = match error.retry_after() {
                     Some(retry_after) => (
-                        retry_after.min(Duration::from_secs(self.retry_after_max_secs)),
+                        retry_after
+                            .min(Duration::from_secs(self.retry_after_max_secs))
+                            .max(RATE_LIMIT_MIN_WAIT),
                         "Retry-After",
                     ),
                     None => (
@@ -1251,6 +1272,41 @@ mod tests {
         assert_eq!(primary.attempts(), 4);
     }
 
+    /// chela#882 PR-C: `chela-kernel`'s five rate-limit config defaults
+    /// (asserted against their literal values by
+    /// `config_rate_limit_keys_defaults` in chela-kernel, which cannot
+    /// import this crate's `DEFAULT_*` constants — chela-providers depends
+    /// on chela-kernel, not the reverse) must equal the constants this
+    /// module actually uses when no config value is supplied. This is the
+    /// other half of that equality, checked from the crate that CAN see
+    /// both sides.
+    #[test]
+    fn rate_limit_defaults_match_fallback_constants() {
+        let config =
+            chela_kernel::ChelaConfig::defaults_in("/tmp/chela-providers-test-home-defaults-eq");
+        let loop_config = config.loop_config();
+        assert_eq!(
+            loop_config.rate_limit_max_retries,
+            DEFAULT_RATE_LIMIT_MAX_RETRIES
+        );
+        assert_eq!(
+            loop_config.rate_limit_backoff_min_secs,
+            DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS
+        );
+        assert_eq!(
+            loop_config.rate_limit_backoff_max_secs,
+            DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS
+        );
+        assert_eq!(
+            loop_config.retry_after_max_secs,
+            DEFAULT_RETRY_AFTER_MAX_SECS
+        );
+        assert_eq!(
+            loop_config.provider_concurrency,
+            DEFAULT_PROVIDER_CONCURRENCY
+        );
+    }
+
     /// chela#882 B1: 5 rate-limited responses then success — all 5 retried
     /// on the SAME model with the backoff schedule (jitter fixed to 1.0 for
     /// a deterministic assertion): 15s, 30s, 60s, 60s (capped), 60s (capped).
@@ -1341,6 +1397,50 @@ mod tests {
             *sleeper.slept.lock().unwrap(),
             vec![30_000],
             "must cap at retry_after_max_secs (30s), not wait the full 99999s header"
+        );
+    }
+
+    /// chela#907 C6: `Retry-After: 0` — [`crate::error::parse_retry_after`]
+    /// returns `Duration::ZERO` for the literal `"0"` — must be floored to
+    /// `RATE_LIMIT_MIN_WAIT` (1s), not retried in a tight zero-wait loop.
+    #[test]
+    fn retry_after_zero_is_floored_to_one_second() {
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err("429", Some(Duration::ZERO))),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![primary], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![1_000],
+            "Retry-After: 0 must be floored to 1s, not waited on as 0"
+        );
+    }
+
+    /// chela#882 AC2 regression (C7): the 1s floor from chela#907 must NOT
+    /// raise a real wait — `Retry-After: 7` still waits ~7s, not bumped up
+    /// to `rate_limit_backoff_min_secs` (15s) or anything else above 7.
+    #[test]
+    fn retry_after_seven_still_waits_seven() {
+        let sleeper = RecordingSleeper::default();
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err("429", Some(Duration::from_secs(7)))),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![primary], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![7_000],
+            "AC2: Retry-After: 7 must still wait ~7s after the 1s-floor fix"
         );
     }
 
