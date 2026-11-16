@@ -308,6 +308,7 @@ pub async fn refresh_access_token(profile: &str, auth: &CodexAuth) -> Result<Cod
             body,
             retryable: status.is_server_error(),
             provider: Some("codex".to_string()),
+            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
         });
     }
 

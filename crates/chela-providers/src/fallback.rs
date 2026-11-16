@@ -10,6 +10,12 @@
 //! injectable [`Sleeper`]); provider-down and non-retryable errors surface at
 //! once, flags intact (the kernel retries transient ones); auth failures get
 //! [`AUTH_BACKOFF_SECS`] waits with a credential reload before each retry.
+//! chela#882 PR-A: a `RuntimeError::rate_limited()` 429/1302 is the one
+//! exception to the "429 is model-level" rule above — `classify()` checks
+//! [`RuntimeError::is_rate_limited`] before the status-string match and
+//! treats it as provider-class (surfaced at once, no retry here), since this
+//! PR's own invariant is that nothing retries a rate-limited response until
+//! PR-B's dedicated, `retry_after`-aware policy lands.
 //!
 //! ## Error strings
 //!
@@ -582,6 +588,19 @@ fn classify(error: &RuntimeError) -> Class {
     // without this check the wrapper would treat a retryable body-decode fault
     // as terminal because the words are unrecognised.
     if error.is_transient() {
+        return Class::Provider;
+    }
+    // chela#882 PR-A fix (silent-failure-hunter round 1): `rate_limited()`
+    // deliberately sets `transient: false` (its own doc comment), so without
+    // this check a 429/1302 falls through to the MODEL_STATUSES "429" string
+    // match below and gets a model-level retry here — exactly the retry this
+    // PR's invariant says must not happen yet (no layer retries a rate-limited
+    // response until PR-B adds one, deliberately, with `retry_after` and a
+    // concurrency cap). `Class::Provider` matches the pre-PR-A behavior (was
+    // `transient: true` → this same branch) so `try_active` returns at once,
+    // flags intact — must be checked before PROVIDER_STATUSES/MODEL_STATUSES
+    // so the "429"/"408" string match never sees it.
+    if error.is_rate_limited() {
         return Class::Provider;
     }
     if PROVIDER_STATUSES
@@ -1667,6 +1686,33 @@ mod tests {
         let error = RuntimeError::transient("http error: error decoding response body");
         assert!(matches!(classify(&error), Class::Provider));
         assert!(is_retryable_error(&error));
+    }
+
+    /// chela#882 PR-A review R1 regression: `RuntimeError::rate_limited()`
+    /// sets `transient: false` (deliberately — see its doc comment), so
+    /// without the `is_rate_limited()` check in `classify()` this message
+    /// (which matches `STATUS_CONTEXTS`/`MODEL_STATUSES`'s "429") fell
+    /// through to `Class::Model` and got a model-level retry here — the
+    /// opposite of this PR's invariant that no layer retries a rate-limited
+    /// response until PR-B lands. Must classify as `Class::Provider`
+    /// (returned at once, no retry here) exactly like a `transient()` error.
+    #[test]
+    fn rate_limited_flag_classifies_as_provider_not_model() {
+        let error = RuntimeError::rate_limited("zai returned 429", None);
+        assert!(error.is_rate_limited());
+        assert!(matches!(classify(&error), Class::Provider));
+        assert!(is_provider_error(&error));
+        assert!(is_retryable_error(&error));
+    }
+
+    /// A plain, untyped 429 (no `rate_limited()` flag) keeps the pre-PR-A
+    /// model-level retry behaviour — the flag is additive, not a change to
+    /// how an ordinary 429 classifies.
+    #[test]
+    fn unflagged_429_still_classifies_as_model() {
+        let error = RuntimeError::new("zai returned 429");
+        assert!(!error.is_rate_limited());
+        assert!(matches!(classify(&error), Class::Model));
     }
 
     /// Legacy errors WITHOUT the flag keep their old classification — the

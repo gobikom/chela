@@ -63,6 +63,7 @@ pub async fn start_device_flow() -> Result<
             body,
             retryable: status.is_server_error(),
             provider: Some("codex".to_string()),
+            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
         });
     }
 
@@ -158,6 +159,7 @@ async fn poll_for_auth(
             body,
             retryable: status.is_server_error(),
             provider: Some("codex".to_string()),
+            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
         });
     }
 }
@@ -194,6 +196,7 @@ async fn exchange_code(
             body,
             retryable: status.is_server_error(),
             provider: Some("codex".to_string()),
+            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
         });
     }
 

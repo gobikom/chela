@@ -1,6 +1,6 @@
 use std::env::VarError;
 use std::fmt::{Display, Formatter};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Why an auth env var could not be read.
 ///
@@ -59,6 +59,25 @@ impl Display for BaseUrlProblem {
     }
 }
 
+/// Rate-limit signal captured from a provider error response (chela#882).
+///
+/// Bundled into one field so every `ApiError::Api` construction site that
+/// doesn't parse these (OAuth login, codex auth-store refresh — never on
+/// a live turn path) needs exactly one new line (`RateLimitInfo::default()`)
+/// instead of two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RateLimitInfo {
+    /// The provider's machine-readable error code (e.g. z.ai `"1302"`), if
+    /// the body carried one — regardless of class (rate limit, quota,
+    /// balance). `None` when the body had no such field or failed to parse.
+    pub code: Option<String>,
+    /// The provider's `Retry-After` hint, captured from the response
+    /// headers before the body is consumed. `None` means no header was
+    /// present, or it could not be parsed as integer-seconds or an
+    /// IMF-fixdate value.
+    pub retry_after: Option<Duration>,
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     MissingApiKey,
@@ -89,6 +108,11 @@ pub enum ApiError {
         /// Which provider returned this error (e.g. "zai", "openai", "codex").
         /// `None` displays as "api" (chela#486).
         provider: Option<String>,
+        /// Rate-limit signal (chela#882). Zero-value (`RateLimitInfo::default()`)
+        /// at every construction site that doesn't parse it. Boxed: clippy's
+        /// `result_large_err` flags `ApiError` otherwise (this variant is
+        /// already the largest; one more inline field crosses the threshold).
+        rate_limit: Box<RateLimitInfo>,
     },
     RetriesExhausted {
         attempts: u32,
@@ -171,6 +195,223 @@ impl ApiError {
             | Self::Json(_)
             | Self::BackoffOverflow { .. } => false,
         }
+    }
+
+    /// Whether this error should be retried under the rate-limit policy
+    /// (chela#882, Invariant): HTTP 429, OR a z.ai `1302` body on another
+    /// status — EXCLUDING a quota/balance code or message (z.ai `1113`,
+    /// `1301`, or any body saying "quota", "balance" or "usage limit"),
+    /// which keeps today's handling unchanged. Checked once, here, so every
+    /// `ApiError → RuntimeError` mapping site agrees — the same
+    /// single-source-of-truth shape as [`Self::is_retryable`] (chela#378).
+    #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Self::Api {
+                status,
+                message,
+                body,
+                rate_limit,
+                ..
+            } => {
+                if is_quota_or_balance(rate_limit.code.as_deref(), message.as_deref(), body) {
+                    return false;
+                }
+                *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || rate_limit.code.as_deref() == Some("1302")
+            }
+            Self::RetriesExhausted { last_error, .. } => last_error.is_rate_limited(),
+            _ => false,
+        }
+    }
+
+    /// The provider's `Retry-After` hint, if [`Self::is_rate_limited`]
+    /// captured one. `None` for every other error, and for a rate-limited
+    /// one with no usable header.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Api { rate_limit, .. } => rate_limit.retry_after,
+            Self::RetriesExhausted { last_error, .. } => last_error.retry_after(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a provider error's code/message/body identifies a quota or
+/// balance exhaustion rather than a transient rate limit (chela#882 plan,
+/// measured against z.ai's `1113`/`1301` codes). `message` falls back to
+/// `body` when absent. The "usage limit" phrase is a deliberate extension
+/// beyond the plan's literal code list, for real future traffic carrying a
+/// code this classifier has not seen yet (chela#767 established "usage
+/// limit reached" as z.ai's quota-exhaustion wording) — documented in the
+/// PR, not a test-preservation hack: every existing regression test for
+/// this case constructs its error below the `ApiError` boundary entirely.
+#[must_use]
+fn is_quota_or_balance(code: Option<&str>, message: Option<&str>, body: &str) -> bool {
+    if matches!(code, Some("1113") | Some("1301")) {
+        return true;
+    }
+    let text = message.unwrap_or(body).to_lowercase();
+    text.contains("quota") || text.contains("balance") || text.contains("usage limit")
+}
+
+/// Parse a `Retry-After` header value (chela#882): integer seconds, or an
+/// HTTP-date in the RFC 7231 §7.1.3 preferred IMF-fixdate form (the
+/// obsolete RFC 850 and asctime forms are not supported — a deliberate
+/// narrowing, since no provider this client talks to emits them, and
+/// `Cargo.lock` has no `httpdate`-equivalent crate to lean on instead).
+/// An unparseable value returns `None` so the caller falls back to its own
+/// backoff schedule; a date already in the past returns `Some(Duration::ZERO)`
+/// (due now) rather than `None` (no information at all).
+#[must_use]
+pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = value.trim();
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let when = parse_imf_fixdate(trimmed)?;
+    Some(when.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// Parse an IMF-fixdate (e.g. `"Sun, 06 Nov 1994 08:49:37 GMT"`). See
+/// [`parse_retry_after`] for why only this one HTTP-date form is supported.
+fn parse_imf_fixdate(value: &str) -> Option<SystemTime> {
+    let (_weekday, rest) = value.split_once(", ")?;
+    let mut parts = rest.split(' ');
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = month_number(parts.next()?)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let zone = parts.next()?;
+    if parts.next().is_some() || zone != "GMT" {
+        return None;
+    }
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() {
+        return None;
+    }
+    // chela#882 PR-A fix (security-reviewer + silent-failure-hunter round 1):
+    // this header is attacker-controlled (any provider-configured endpoint),
+    // and each field above parses as a plain i64 with no range check. An
+    // out-of-range day (e.g. 99) is not "unparseable" by the code above, so
+    // it silently reached `days_from_civil` and produced a plausible-looking
+    // but WRONG `Duration` instead of the documented `None`; a huge year
+    // could overflow the multiplication below outright. Reject every
+    // out-of-range field before any date arithmetic runs.
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+        || !(0..=9999).contains(&year)
+    {
+        return None;
+    }
+    // chela#882 PR-A review R2 fix (silent-failure-hunter): `1..=31` alone
+    // accepts a day that is impossible for its own month (e.g. "30 Feb",
+    // "31 Apr") — `days_from_civil` has no further validation and silently
+    // rolls such a date over into the next month, the exact "wrong Duration
+    // instead of None" failure the round 1 fix above was meant to close, now
+    // recurring on the day-vs-month slice that range check doesn't cover.
+    if day > days_in_month(year, month) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let time_of_day = hour
+        .checked_mul(3600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    let seconds = days.checked_mul(86_400)?.checked_add(time_of_day)?;
+    if seconds < 0 {
+        return None;
+    }
+    Some(UNIX_EPOCH + Duration::from_secs(seconds as u64))
+}
+
+/// Days in `month` (1-12) of the proleptic-Gregorian `year`, for rejecting a
+/// calendar-impossible day (e.g. "30 Feb") before [`days_from_civil`] runs.
+/// Callers already bound `month` to `1..=12` via [`month_number`]; an
+/// out-of-range `month` here would be a caller bug, not attacker input.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn month_number(name: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS
+        .iter()
+        .position(|candidate| *candidate == name)
+        .map(|index| index as i64 + 1)
+}
+
+/// Days since the Unix epoch for a proleptic-Gregorian (year, month, day),
+/// via Howard Hinnant's `days_from_civil` algorithm — hand-rolled rather
+/// than adding a date-handling crate, since this is the only date math
+/// [`parse_imf_fixdate`] needs. `None` on overflow; callers already bound
+/// `year`/`month`/`day` before calling this, so overflow should not occur in
+/// practice — checked arithmetic throughout is defense in depth for an
+/// attacker-controlled input, per the rest of this module (chela#882 round 1).
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (month + 9) % 12; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + day - 1; // [0, 365]
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?; // [0, 146096]
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
+}
+
+/// Extract and parse a `Retry-After` header (chela#882) from response
+/// headers. Call this BEFORE consuming the response body (`.text()` /
+/// `.bytes_stream()` takes `self` and the headers are gone after).
+#[must_use]
+pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(value, SystemTime::now())
+}
+
+/// Parse a provider error body's `error.code` field (chela#882), accepting
+/// either a JSON string or number — z.ai and OpenAI-compatible providers
+/// are not consistent about which. `None` on any shape mismatch or parse
+/// failure; this is a best-effort signal, not a required one.
+#[must_use]
+pub fn parse_error_code(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        error: Option<ErrorBody>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ErrorBody {
+        code: Option<serde_json::Value>,
+    }
+    let envelope: Envelope = serde_json::from_str(body).ok()?;
+    match envelope.error?.code? {
+        serde_json::Value::String(code) => Some(code),
+        serde_json::Value::Number(code) => Some(code.to_string()),
+        _ => None,
     }
 }
 
@@ -410,9 +651,10 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, EnvVarProblem};
+    use super::{parse_error_code, parse_retry_after, ApiError, EnvVarProblem, RateLimitInfo};
     use std::env::VarError;
     use std::ffi::OsString;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn non_unicode_env_value_is_never_echoed() {
@@ -532,6 +774,7 @@ mod tests {
             body: String::new(),
             retryable: true,
             provider: None,
+            rate_limit: Box::new(RateLimitInfo::default()),
         };
         assert!(error.is_retryable());
     }
@@ -545,6 +788,7 @@ mod tests {
             body: String::new(),
             retryable: true,
             provider: Some("zai".to_string()),
+            rate_limit: Box::new(RateLimitInfo::default()),
         };
         let displayed = error.to_string();
         assert!(
@@ -563,6 +807,7 @@ mod tests {
             body: "upstream error".to_string(),
             retryable: true,
             provider: None,
+            rate_limit: Box::new(RateLimitInfo::default()),
         };
         let displayed = error.to_string();
         assert!(
@@ -580,6 +825,7 @@ mod tests {
             body: String::new(),
             retryable: true,
             provider: Some("codex".to_string()),
+            rate_limit: Box::new(RateLimitInfo::default()),
         };
         let error = ApiError::RetriesExhausted {
             attempts: 3,
@@ -595,5 +841,227 @@ mod tests {
             displayed.contains("codex returned"),
             "inner error should also show provider: {displayed}"
         );
+    }
+
+    // ---- chela#882: rate-limit classification + Retry-After parsing ----
+
+    fn api_error(
+        status: reqwest::StatusCode,
+        message: Option<&str>,
+        body: &str,
+        code: Option<&str>,
+    ) -> ApiError {
+        ApiError::Api {
+            status,
+            error_type: None,
+            message: message.map(str::to_string),
+            body: body.to_string(),
+            retryable: false,
+            provider: Some("zai".to_string()),
+            rate_limit: Box::new(RateLimitInfo {
+                code: code.map(str::to_string),
+                retry_after: None,
+            }),
+        }
+    }
+
+    /// B2: a `1302` body code is rate-limited even on a non-429 status —
+    /// z.ai sometimes reports it on a 400.
+    #[test]
+    fn code_1302_on_non_429_status_is_rate_limited() {
+        let error = api_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            Some("rate limited"),
+            "{}",
+            Some("1302"),
+        );
+        assert!(error.is_rate_limited(), "{error:?}");
+    }
+
+    /// B3: a `1113` quota/balance code keeps the OLD (non-rate-limit)
+    /// handling, even on a 429 status.
+    #[test]
+    fn quota_code_1113_is_not_rate_limited() {
+        let error = api_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some("insufficient balance"),
+            "{}",
+            Some("1113"),
+        );
+        assert!(!error.is_rate_limited(), "{error:?}");
+    }
+
+    /// Plain 429 with no body code is still rate-limited — the common case.
+    #[test]
+    fn plain_429_with_no_code_is_rate_limited() {
+        let error = api_error(reqwest::StatusCode::TOO_MANY_REQUESTS, None, "", None);
+        assert!(error.is_rate_limited(), "{error:?}");
+    }
+
+    /// A message saying "usage limit" is excluded even on 429 — chela#767's
+    /// z.ai quota-exhaustion wording, extended beyond the plan's literal
+    /// code list for real future traffic (documented in the PR).
+    #[test]
+    fn usage_limit_message_is_not_rate_limited() {
+        let error = api_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            Some("Usage limit reached for 5 hour"),
+            "",
+            Some("1308"),
+        );
+        assert!(!error.is_rate_limited(), "{error:?}");
+    }
+
+    /// B5: a `Retry-After: 7` header parses to 7 seconds exactly.
+    #[test]
+    fn retry_after_seconds_overrides_backoff() {
+        let now = SystemTime::now();
+        assert_eq!(parse_retry_after("7", now), Some(Duration::from_secs(7)));
+    }
+
+    /// B6: an HTTP-date `Retry-After` parses relative to `now`; capping to
+    /// `retry_after_max_secs` happens at the L2 policy layer, not here, so
+    /// an uncapped far-future date comes back uncapped.
+    #[test]
+    fn retry_after_http_date_and_cap() {
+        let now = SystemTime::now();
+        let future = now + Duration::from_secs(900);
+        let header = format_imf_fixdate_for_test(future);
+        let parsed = parse_retry_after(&header, now).expect("date should parse");
+        let delta = parsed.as_secs().abs_diff(900);
+        assert!(delta <= 1, "expected ~900s, got {}s", parsed.as_secs());
+    }
+
+    /// B7: an unparseable value returns `None` so the caller falls back to
+    /// its own backoff schedule.
+    #[test]
+    fn retry_after_garbage_falls_back_to_backoff() {
+        let now = SystemTime::now();
+        assert_eq!(parse_retry_after("not-a-duration", now), None);
+        assert_eq!(parse_retry_after("", now), None);
+    }
+
+    /// chela#882 PR-A review R1 regression (security-reviewer + silent-
+    /// failure-hunter): an out-of-range field is not "unparseable" by
+    /// `parse_imf_fixdate`'s own field-count/month-name checks, so it used
+    /// to reach `days_from_civil` and silently compute a wrong `Duration`
+    /// instead of the documented `None`. Each field must now be bounds-
+    /// checked before any date arithmetic runs.
+    #[test]
+    fn retry_after_date_rejects_out_of_range_fields() {
+        let now = SystemTime::now();
+        // day=99 is not a valid day of any month.
+        assert_eq!(
+            parse_retry_after("Sun, 99 Nov 1994 08:49:37 GMT", now),
+            None
+        );
+        // hour=25, minute=61, second=99 are all out of range.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 25:49:37 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:61:37 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:99 GMT", now),
+            None
+        );
+        // A year far outside any plausible HTTP date must not reach the
+        // multiplication in `days_from_civil` at all.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 99999999999999 08:49:37 GMT", now),
+            None
+        );
+        // year=12000 is in range for i64 and would not overflow
+        // `days_from_civil` on its own — this exercises the `0..=9999` bound
+        // itself, not just the overflow guard the extreme case above hits.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 12000 08:49:37 GMT", now),
+            None
+        );
+    }
+
+    /// chela#882 PR-A review R2 regression (silent-failure-hunter): `day in
+    /// 1..=31` alone doesn't reject a day that's impossible for its month —
+    /// "30 Feb" and "31 Apr" passed the R1 bounds check and reached
+    /// `days_from_civil`, which silently rolled them into the next month
+    /// instead of returning `None`. `days_in_month` must reject these before
+    /// any date arithmetic runs, including Feb 29 on a non-leap year.
+    #[test]
+    fn retry_after_date_rejects_impossible_day_for_month() {
+        let now = SystemTime::now();
+        assert_eq!(
+            parse_retry_after("Sun, 30 Feb 1994 08:49:37 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 31 Apr 1994 08:49:37 GMT", now),
+            None
+        );
+        // 1994 is not a leap year.
+        assert_eq!(
+            parse_retry_after("Sun, 29 Feb 1994 08:49:37 GMT", now),
+            None
+        );
+        // 1996 is a leap year — Feb 29 is valid.
+        assert!(parse_retry_after("Sun, 29 Feb 1996 08:49:37 GMT", now).is_some());
+    }
+
+    /// `parse_error_code` accepts both a JSON string and a JSON number —
+    /// z.ai and OpenAI-compatible providers are inconsistent about which.
+    #[test]
+    fn parse_error_code_accepts_string_or_number() {
+        assert_eq!(
+            parse_error_code(r#"{"error":{"code":"1302"}}"#),
+            Some("1302".to_string())
+        );
+        assert_eq!(
+            parse_error_code(r#"{"error":{"code":1302}}"#),
+            Some("1302".to_string())
+        );
+        assert_eq!(parse_error_code("not json"), None);
+        assert_eq!(parse_error_code(r#"{"error":{}}"#), None);
+    }
+
+    /// Hand-formats an IMF-fixdate string for a `SystemTime`, for the
+    /// `retry_after_http_date_and_cap` test only — the production code has
+    /// no formatter (it only ever parses a header another server sent).
+    fn format_imf_fixdate_for_test(when: SystemTime) -> String {
+        let secs = when
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs();
+        let days = secs / 86_400;
+        let time_of_day = secs % 86_400;
+        let (year, month, day) = civil_from_days_for_test(days as i64);
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let weekday =
+            ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days.rem_euclid(7)) as usize];
+        format!(
+            "{weekday}, {day:02} {month} {year} {hour:02}:{minute:02}:{second:02} GMT",
+            month = MONTHS[(month - 1) as usize],
+            hour = time_of_day / 3600,
+            minute = (time_of_day % 3600) / 60,
+            second = time_of_day % 60,
+        )
+    }
+
+    /// Inverse of `days_from_civil`, for the test formatter only (Howard
+    /// Hinnant's `civil_from_days`).
+    fn civil_from_days_for_test(z: i64) -> (i64, i64, i64) {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        (if month <= 2 { y + 1 } else { y }, month, day)
     }
 }

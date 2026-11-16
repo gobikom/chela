@@ -167,7 +167,9 @@ impl ResponsesApiClient {
 
         let status = response.status();
         if !status.is_success() {
+            let retry_after = crate::error::retry_after_from_headers(response.headers());
             let body_text = response.text().await.unwrap_or_default();
+            let code = crate::error::parse_error_code(&body_text);
             return Err(ApiError::Api {
                 status,
                 error_type: None,
@@ -175,6 +177,7 @@ impl ResponsesApiClient {
                 body: body_text,
                 retryable: status.is_server_error(),
                 provider: Some("codex".to_string()),
+                rate_limit: Box::new(crate::error::RateLimitInfo { code, retry_after }),
             });
         }
 
@@ -227,6 +230,7 @@ impl ResponsesApiClient {
                 body: reason,
                 retryable: false,
                 provider: Some("codex".to_string()),
+                rate_limit: Box::new(crate::error::RateLimitInfo::default()),
             });
         }
 

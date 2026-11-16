@@ -3049,6 +3049,12 @@ impl AnthropicRuntimeClient {
 fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
     if error.is_auth_failure() {
         RuntimeError::auth(error.to_string())
+    } else if error.is_rate_limited() {
+        // chela#882: checked before `is_retryable()` — a rate-limited error
+        // is handled by exactly ONE layer (`fallback.rs::try_active`), not
+        // the model-level transient-retry path.
+        let retry_after = error.retry_after();
+        RuntimeError::rate_limited(error.to_string(), retry_after)
     } else if error.is_retryable() {
         RuntimeError::transient(error.to_string())
     } else {
@@ -7044,6 +7050,7 @@ mod tests {
             body: String::new(),
             retryable: true,
             provider: None,
+            rate_limit: Box::new(chela_providers::RateLimitInfo::default()),
         };
         assert!(retryable_api.is_retryable());
         assert!(map_provider_error(retryable_api).is_transient());
@@ -7075,6 +7082,7 @@ mod tests {
             body: String::new(),
             retryable: true,
             provider: None,
+            rate_limit: Box::new(chela_providers::RateLimitInfo::default()),
         };
         assert!(auth_api.is_auth_failure());
         let mapped = map_provider_error(auth_api);
@@ -7097,10 +7105,63 @@ mod tests {
             body: String::new(),
             retryable: false,
             provider: None,
+            rate_limit: Box::new(chela_providers::RateLimitInfo::default()),
         };
         let mapped = map_provider_error(bad_request);
         assert!(!mapped.is_transient());
         assert!(!mapped.is_auth_failure());
+    }
+
+    /// chela#882: a rate-limited `ApiError` (429, or z.ai `1302`) maps to a
+    /// `RuntimeError` that is rate-limited, NOT transient — `try_active` is
+    /// the only caller that acts on it, so the ordinary transient-retry
+    /// path at L3 must never see it as retryable through that flag.
+    #[test]
+    fn map_provider_error_rate_limited_is_not_transient() {
+        use chela_providers::ApiError;
+        let rate_limited_api = ApiError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: false,
+            provider: Some("zai".to_string()),
+            rate_limit: Box::new(chela_providers::RateLimitInfo {
+                code: None,
+                retry_after: Some(std::time::Duration::from_secs(7)),
+            }),
+        };
+        let mapped = map_provider_error(rate_limited_api);
+        assert!(mapped.is_rate_limited());
+        assert!(!mapped.is_transient());
+        assert!(!mapped.is_auth_failure());
+        assert_eq!(
+            mapped.retry_after(),
+            Some(std::time::Duration::from_secs(7))
+        );
+    }
+
+    /// Auth outranks rate-limited, same as it outranks transient: a 401
+    /// must never come back rate-limited even if the body also carries a
+    /// `1302` code.
+    #[test]
+    fn map_provider_error_auth_outranks_rate_limited() {
+        use chela_providers::ApiError;
+        let auth_and_rate_limited = ApiError::Api {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: true,
+            provider: None,
+            rate_limit: Box::new(chela_providers::RateLimitInfo {
+                code: Some("1302".to_string()),
+                retry_after: None,
+            }),
+        };
+        let mapped = map_provider_error(auth_and_rate_limited);
+        assert!(mapped.is_auth_failure());
+        assert!(!mapped.is_rate_limited());
     }
 
     // ---- chela#378 review R2: classify_subprocess_error coverage ----

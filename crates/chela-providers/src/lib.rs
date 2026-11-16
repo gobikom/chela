@@ -37,8 +37,8 @@ pub use client::{
 pub use codex_auth::CodexAuth;
 pub use codex_auth_store::{resolve_for_profile, save_for_profile};
 pub use error::{
-    classify_auth_failure, ApiError, BaseUrlProblem, EnvVarProblem, CODE_CREDENTIAL_UNREADABLE,
-    CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
+    classify_auth_failure, ApiError, BaseUrlProblem, EnvVarProblem, RateLimitInfo,
+    CODE_CREDENTIAL_UNREADABLE, CODE_PROVIDER_AUTH, CODE_PROVIDER_UNREACHABLE,
 };
 pub use fallback::{
     is_provider_error, is_retryable_error, normalize_model_name, plan_provider_groups,

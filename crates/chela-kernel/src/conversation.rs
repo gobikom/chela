@@ -755,6 +755,21 @@ pub struct RuntimeError {
     /// sites from `ApiError::is_retryable()`, so there is exactly one source
     /// of truth for the classification.
     transient: bool,
+    /// chela#882: set when the underlying provider error was rate-limited
+    /// (HTTP 429, or a z.ai `1302` body on another status). Set only at the
+    /// `ApiError → RuntimeError` mapping sites from `ApiError::is_rate_limited`,
+    /// mirroring `transient`'s "exactly one source of truth" precedent.
+    /// `fallback.rs::classify()` checks this before the `transient`/status
+    /// match and classifies `Class::Provider`, so `try_active` surfaces the
+    /// error at once instead of retrying it there; PR-B adds the bounded
+    /// retry loop (against the same model, never advancing to the next one)
+    /// that consumes this flag and `retry_after`.
+    rate_limited: bool,
+    /// The provider's `Retry-After` hint, carried alongside `rate_limited`.
+    /// `None` means no header was present or it could not be parsed. Not yet
+    /// consumed by any retry loop in this PR — PR-B is what will fall back to
+    /// its own backoff-with-jitter schedule when this is `None`.
+    retry_after: Option<Duration>,
 }
 
 impl RuntimeError {
@@ -766,6 +781,8 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: None,
             transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -780,6 +797,8 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: Some(kind),
             transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -792,6 +811,8 @@ impl RuntimeError {
             auth_failure: true,
             known_kind: None,
             transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -810,6 +831,8 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: None,
             transient: true,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -823,6 +846,56 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: Some("retries_exhausted"),
             transient: false,
+            rate_limited: false,
+            retry_after: None,
+        }
+    }
+
+    /// chela#882: a single rate-limited response (HTTP 429, or a z.ai `1302`
+    /// body) that has not yet exhausted the model-level retry budget.
+    /// Constructed only at the `ApiError → RuntimeError` mapping sites, from
+    /// [`chela_providers::ApiError::is_rate_limited`]; `auth()` outranks it
+    /// because a 401 never becomes retryable by repetition.
+    /// `fallback.rs::classify()` is the only caller that acts on
+    /// [`Self::is_rate_limited`] (checked before its status-string match, so
+    /// a 429 built this way is surfaced at once rather than retried there —
+    /// `try_active` never sees the retry-triggering `Class::Model`); every
+    /// other layer treats this exactly like any other terminal `RuntimeError`
+    /// (`is_transient()` is false, so `run_turn` does not retry it itself).
+    #[must_use]
+    pub fn rate_limited(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            message: message.into(),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: None,
+            transient: false,
+            rate_limited: true,
+            retry_after,
+        }
+    }
+
+    /// Reserved for PR-B: once the retry loop lands, this will mean its own
+    /// rate-limit retry budget ran out against the SAME model — distinct
+    /// from [`Self::exhausted_retries`] (the L3 transient-retry budget) so
+    /// the two give-up reasons are never confused in logs or `kind()`.
+    /// `is_transient()` is false: the turn loop will not retry this itself
+    /// (AC5) and rolls the turn back exactly as it does for any other
+    /// non-retryable error — the conversation is kept, not reset. PR-A ships
+    /// no production caller; this constructor exists only for the
+    /// forward-looking unit test below.
+    #[must_use]
+    pub fn rate_limit_retries_exhausted(provider: &str, model: &str, attempts: u32) -> Self {
+        Self {
+            message: format!(
+                "rate-limit retries exhausted after {attempts} attempt(s) on {provider}/{model}"
+            ),
+            policy_id: None,
+            auth_failure: false,
+            known_kind: Some("rate_limit_retries_exhausted"),
+            transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -845,6 +918,8 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: Some("context_exhausted_after_compaction"),
             transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -863,6 +938,8 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: Some("compaction_blocked_by_hook"),
             transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -882,6 +959,8 @@ impl RuntimeError {
             auth_failure: false,
             known_kind: None,
             transient: false,
+            rate_limited: false,
+            retry_after: None,
         }
     }
 
@@ -921,6 +1000,35 @@ impl RuntimeError {
         self.known_kind == Some("context_exhausted_after_compaction")
     }
 
+    /// chela#882: whether this is a single rate-limited response (429, or
+    /// z.ai `1302`) surfaced from the provider, not yet retried by any
+    /// layer — PR-A classifies and surfaces it at once; PR-B's retry policy
+    /// will decide whether and how it gets retried. See
+    /// [`Self::rate_limited`].
+    #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        self.rate_limited
+    }
+
+    /// chela#882: the provider's `Retry-After` hint, if one was captured at
+    /// the `ApiError → RuntimeError` mapping site. `None` for every error
+    /// that isn't [`Self::rate_limited`], and for a rate-limited one with no
+    /// usable header.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
+    /// Reserved for PR-B: once the retry loop lands, this will report
+    /// whether its own rate-limit retry budget ran out against the same
+    /// model. PR-A ships no production caller of
+    /// [`Self::rate_limit_retries_exhausted`] outside its own
+    /// forward-looking unit test. See [`Self::rate_limit_retries_exhausted`].
+    #[must_use]
+    pub fn is_rate_limit_retries_exhausted(&self) -> bool {
+        self.known_kind == Some("rate_limit_retries_exhausted")
+    }
+
     /// A short machine-readable classification (chela#347 AC3): used by the
     /// exit hook's auto-callback so the caller's BLOCKED detail says WHY
     /// without embedding a free-form provider message. Order matters —
@@ -935,6 +1043,8 @@ impl RuntimeError {
             "policy-terminal"
         } else if self.auth_failure {
             "provider"
+        } else if self.rate_limited {
+            "rate-limited"
         } else if self.transient {
             "transient"
         } else if let Some(kind) = self.known_kind {
@@ -13968,6 +14078,68 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 before,
                 "non-transient failure must roll back the failed turn's partial messages"
             );
+        }
+
+        /// chela#882 B11 / AC5: `rate_limit_retries_exhausted` is NOT a
+        /// transient error. This test pre-builds the error PR-B's retry loop
+        /// will eventually produce once `try_active`'s own rate-limit
+        /// retries run out on the same model (PR-A ships no caller that
+        /// constructs it outside this test) and asserts the turn loop must
+        /// not retry it again — that would be a second retry layer touching
+        /// the same rate-limited condition, violating the Invariant. The
+        /// turn is rolled back exactly like any other non-retryable error:
+        /// the conversation is kept, not reset.
+        #[test]
+        fn exhausted_rate_limit_is_not_retried_by_turn_loop_and_keeps_conversation() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rollbacks = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 2,
+                call: 0,
+                error: RuntimeError::rate_limit_retries_exhausted("z.ai", "glm-5.3", 7),
+                seen_message_counts: seen,
+                rollbacks: rollbacks.clone(),
+            };
+            let mut runtime = runtime_with(client);
+            runtime.run_turn("turn 1").expect("turn 1 ok");
+            let before = runtime.session().messages.len();
+
+            let err = runtime
+                .run_turn("turn 2")
+                .expect_err("turn 2 fails with the exhausted rate-limit error");
+            assert!(
+                err.is_rate_limit_retries_exhausted(),
+                "error must be flagged as rate-limit-retries-exhausted"
+            );
+            assert!(
+                !err.is_transient(),
+                "an exhausted rate-limit error must not be transient, or run_turn \
+                 would retry it itself — a second retry layer on top of PR-B's \
+                 eventual one in try_active"
+            );
+            assert!(
+                !err.is_rate_limited(),
+                "exhaustion is terminal, not a single retryable rate-limited response"
+            );
+
+            // AC5: single attempt at the turn-loop level — the scripted
+            // client's `call` counter only advances past `fail_on` if
+            // run_turn retried it itself.
+            assert_eq!(
+                *rollbacks.lock().unwrap(),
+                1,
+                "run_turn must roll back the failed turn exactly once, not retry it"
+            );
+            assert_eq!(
+                runtime.session().messages.len(),
+                before,
+                "conversation must be kept (rolled back to pre-turn state), not reset"
+            );
+
+            // Conversation is still usable afterward — kept, not reset.
+            runtime
+                .run_turn("turn 3 (after exhaustion)")
+                .expect("conversation must remain usable after a non-retryable error");
         }
 
         /// Plan test #10: delegation/ping state restored to PRE-TURN values,

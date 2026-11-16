@@ -271,7 +271,32 @@
 # SO#1603 (chela#885 review R1): 10360 -> 10395, measured via scripts/loc-gate.sh.
 # count_unrun_bash_blocks + unrun_bash_note: unrun bash blocks are reported, not silent.
 # 10395 -> 10420 (agent-devops#1382 PR-B, a loc_bump): ConversationRuntime holds the registry ModelTable (field, builder), prices and sizes through pricing_for/context_window_for, and records pricing_source on the archived task. Measured 10395 at the base (c5cca15), 10420 at this head via scripts/loc-gate.sh, +25. No code moved between crates.
-chela-kernel = 10420
+# 10420 -> 10511 (chela#882 PR-A, a loc_bump): RuntimeError gains rate_limited/
+# retry_after fields + rate_limited()/rate_limit_retries_exhausted() constructors
+# and is_rate_limited()/retry_after()/is_rate_limit_retries_exhausted() accessors
+# (error classification, part 1 of 3 stacked PRs — L2 retry/concurrency-cap core
+# and config/wiring land as separate PRs B and C). Measured 10420 at base
+# (29509da), 10511 at this head via scripts/loc-gate.sh, +91. No cap lowered.
+# 10511 -> 10514 (chela#882 PR-A review R1 fix, a loc_bump): corrected doc
+# comment on RuntimeError::rate_limited() naming the real caller
+# (fallback.rs::classify(), not try_active directly) after the review R1
+# finding that the original text was inaccurate. Measured 10511 at this PR's
+# prior head, 10514 at this head via scripts/loc-gate.sh, +3. No cap lowered.
+# 10514 -> 10517 (chela#882 PR-A review R2 fix, a loc_bump): reworded the
+# rate_limited/retry_after struct field doc comments (review R2 finding: they
+# still described PR-B's retry loop as already active, contradicting the R1
+# fix to the constructor doc three blocks below). Measured 10514 at this PR's
+# prior head, 10517 at this head via scripts/loc-gate.sh, +3. No cap lowered.
+# 10517 -> 10524 (chela#882 PR-A review R4 fix, a loc_bump): review R4 found a
+# third doc comment (on rate_limit_retries_exhausted(), review R1/R2 already
+# fixed the sibling rate_limited/retry_after field docs) still stating PR-B's
+# retry budget as already active — swept the whole family this time: reworded
+# that constructor doc, the is_rate_limited()/is_rate_limit_retries_exhausted()
+# accessor docs, and a forward-looking unit test's doc comment + assert
+# message that made the same "try_active already retried it" claim. Measured
+# 10517 at this PR's prior head, 10524 at this head via scripts/loc-gate.sh,
+# +7. No cap lowered.
+chela-kernel = 10524
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -454,7 +479,12 @@ chela-kernel = 10420
 # sandbox::user_shell() picks bash when installed for bash.rs and both sandbox launchers,
 # clear_signal_mask() starts each tool child with an empty signal mask, exec-bit check in
 # user_shell_from, errno-correct clear_signal_mask, prelude sh note.
-chela-tools = 12374
+# 12374 -> 12380 (chela#882 PR-A, a loc_bump): map_provider_error's new rate-limited
+# branch (checked before is_retryable, maps to RuntimeError::rate_limited) plus the
+# mechanical `rate_limit:` field added to existing ApiError::Api test literals
+# (error classification, part 1 of 3 stacked PRs). Measured 12374 at base (29509da),
+# 12380 at this head via scripts/loc-gate.sh, +6. No cap lowered.
+chela-tools = 12380
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -518,7 +548,39 @@ chela-tools = 12374
 # chela#862: 7592 -> 7607, measured before/after via scripts/loc-gate.sh.
 # Codex and OpenAI-compatible builders append framed task state after session items.
 # 7607 -> 7689 (agent-devops#1382 PR-B, a loc_bump): Registry gains the strict `models:` parser (pricing/context_window validation, load error on any invalid entry). Measured 7607 at the base (c5cca15), 7689 at this head via scripts/loc-gate.sh, +82. No code moved between crates.
-chela-providers = 7689
+# 7689 -> 7886 (chela#882 PR-A, a loc_bump): RateLimitInfo{code, retry_after} on
+# ApiError::Api; is_rate_limited()/retry_after() accessors; hand-rolled Retry-After
+# header parsing (integer seconds + IMF-fixdate) and parse_error_code(), wired into
+# client.rs/openai.rs/responses_api.rs's HTTP-error sites plus the mechanical
+# `rate_limit:` field threaded through login_codex.rs/codex_auth_store.rs's other
+# construction sites (error classification, part 1 of 3 stacked PRs). Measured
+# 7689 at base (29509da), 7886 at this head via scripts/loc-gate.sh, +197. No cap lowered.
+# 7886 -> 7932 (chela#882 PR-A review R1 fix, a loc_bump): fallback.rs::classify()
+# now checks is_rate_limited() before the status-string match (review R1 found a
+# rate-limited error fell through to a model-level retry it was never meant to
+# get in this PR); parse_imf_fixdate/days_from_civil gained day/hour/min/sec/year
+# bounds validation and checked arithmetic throughout (review R1: unvalidated
+# fields from an attacker-controlled Retry-After header could silently compute a
+# wrong Duration or overflow). Measured 7886 at this PR's prior head, 7932 at
+# this head via scripts/loc-gate.sh, +46 (incl. a 2-line cargo fmt reflow). No
+# cap lowered.
+# 7932 -> 7960 (chela#882 PR-A review R2 fix, a loc_bump): parse_imf_fixdate's
+# R1 bounds check validated `day` against a fixed 1-to-31 range only, never
+# against the actual days-in-month for (year, month) — review R2
+# (silent-failure-hunter) found "30 Feb"/"31 Apr"/non-leap "29 Feb" still
+# passed validation and silently rolled over into the next month via
+# days_from_civil instead of returning the documented None. Added
+# days_in_month(year, month) with leap-year handling plus a regression test
+# for the impossible-day-for-month case; also strengthened the existing
+# out-of-range-year test with a case that exercises the 0-to-9999 bound
+# itself rather than only the overflow guard. Measured 7932 at this PR's
+# prior head, 7960 at this head via scripts/loc-gate.sh, +28. No cap lowered.
+# 7960 -> 7961 (chela#882 PR-A review R4 fix, a loc_bump): reworded client.rs's
+# `send_with_retry` comment on the rate-limited match arm (same family sweep as
+# the chela-kernel R4 fix above) — it claimed `fallback.rs::try_active` already
+# owns rate-limit waits; PR-A does no waiting anywhere. Measured 7960 at this
+# PR's prior head, 7961 at this head via scripts/loc-gate.sh, +1. No cap lowered.
+chela-providers = 7961
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1362,8 +1424,33 @@ chela = 9255
 # Measured 55539 at 10275ee, 55552 at this head via scripts/loc-gate.sh.
 # 55552 -> 55776 (agent-devops#1382 PR-B): the four raises above, +224 (epic agent-devops#1382, AC1/AC3). Honest-trim attempt: the parser reuses the existing
 # map/model helpers and the plumbing is one Option<Arc<ModelTable>>; no further trim found.
+# 55776 -> 56070 (chela#882 PR-A, a loc_bump): the chela-kernel (+91), chela-providers
+# (+197) and chela-tools (+6) raises above, +294 (error classification + L1
+# Retry-After capture, part 1 of 3 stacked PRs for chela#882). Measured 55776 at
+# the base (29509da), 56070 at this head via scripts/loc-gate.sh. No cap lowered.
+# 56070 -> 56119 (chela#882 PR-A review R1 fix, a loc_bump): the chela-kernel
+# (+3) and chela-providers (+46) review-fix raises above, +49 (silent-failure-
+# hunter + security-reviewer findings: the rate-limit classification fix and
+# the IMF-fixdate bounds/overflow fix, incl. a cargo fmt reflow). Measured
+# 56070 at this PR's prior head, 56119 at this head via scripts/loc-gate.sh.
+# No cap lowered.
+# 56119 -> 56147 (chela#882 PR-A review R2 fix, a loc_bump): the chela-providers
+# raise above, +28 (silent-failure-hunter review R2 finding: parse_imf_fixdate's
+# day-vs-month validation gap, days_in_month + regression tests). Measured
+# 56119 at this PR's prior head, 56147 at this head via scripts/loc-gate.sh.
+# No cap lowered.
+# 56147 -> 56150 (chela#882 PR-A review R2 fix #2, a loc_bump): the chela-kernel
+# raise above, +3 (code-reviewer review R2 finding: stale field doc comments).
+# Measured 56147 at this PR's prior head, 56150 at this head via
+# scripts/loc-gate.sh. No cap lowered.
+# 56150 -> 56158 (chela#882 PR-A review R4 fix, a loc_bump): the chela-kernel
+# (+7) and chela-providers (+1) review R4 raises above, +8 (code-reviewer
+# review R4 finding, fixed by family sweep per psak's ruling rather than a
+# single-line patch — the 3rd round in the "doc text claims PR-B behaviour is
+# active" family). Measured 56150 at this PR's prior head, 56158 at this head
+# via scripts/loc-gate.sh. No cap lowered.
 [total]
-max = 55776
+max = 56158
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

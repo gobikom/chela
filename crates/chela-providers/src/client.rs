@@ -574,12 +574,20 @@ impl AnthropicClient {
                 Ok(response) => {
                     match expect_success(response, self.provider_label.as_deref()).await {
                         Ok(response) => return Ok(response),
+                        // chela#882: rate-limited responses are returned at once,
+                        // carrying `retry_after` for the layer above —
+                        // `fallback.rs::try_active`, the ONE layer that will own
+                        // rate-limit waits once PR-B's retry policy lands; PR-A
+                        // does no waiting anywhere. Short transport/5xx retries
+                        // (408/409/5xx) are unaffected.
+                        Err(error) if error.is_rate_limited() => return Err(error),
                         Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
                             last_error = Some(error);
                         }
                         Err(error) => return Err(error),
                     }
                 }
+                Err(error) if error.is_rate_limited() => return Err(error),
                 Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
                     last_error = Some(error);
                 }
@@ -922,9 +930,12 @@ async fn expect_success(
         return Ok(response);
     }
 
+    // chela#882: headers must be read before `.text()` consumes `response`.
+    let retry_after = crate::error::retry_after_from_headers(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
+    let code = crate::error::parse_error_code(&body);
 
     Err(ApiError::Api {
         status,
@@ -937,6 +948,7 @@ async fn expect_success(
         body,
         retryable,
         provider: provider_label.map(String::from),
+        rate_limit: Box::new(crate::error::RateLimitInfo { code, retry_after }),
     })
 }
 
