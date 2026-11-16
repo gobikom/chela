@@ -62,8 +62,9 @@ const CAPTURE_CHUNK_BYTES: usize = 64 * 1024;
 const REAP_GRACE_MS: u64 = 2_000;
 
 use crate::sandbox::{
-    base_command, build_linux_sandbox_command, isolate_launcher_env,
-    resolve_sandbox_status_for_request, FilesystemIsolationMode, SandboxConfig, SandboxStatus,
+    base_command, build_linux_sandbox_command, isolate_launcher_env, launcher_refusal,
+    resolve_sandbox_status_for_request, warn_unconfined, FilesystemIsolationMode, SandboxConfig,
+    SandboxStatus,
 };
 
 /// Env vars scrubbed from every `bash` child, by exact name.
@@ -267,6 +268,12 @@ struct CappedRun {
     notes: Vec<String>,
 }
 
+/// chela#910 T9 seam: counts every child spawn on the `bash` path, so a test can prove a
+/// refusal spawned nothing.
+#[cfg(test)]
+pub(crate) static BASH_SPAWN_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Run `command`, capturing at most [`MAX_CAPTURED_OUTPUT_BYTES`] and killing it on either
 /// the byte cap or the deadline.
 ///
@@ -287,6 +294,8 @@ async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<Ca
         // process along.
         .process_group(0)
         .spawn()?;
+    #[cfg(test)]
+    BASH_SPAWN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     // ONE deadline, spanning the capture AND the reap.
     //
@@ -679,8 +688,46 @@ async fn execute_bash_async(
         input.extra_env.as_ref(),
         &mut launch_notes,
     );
+    // chela#910 finding 8: a refused launcher is a typed ERROR, not a command result. The
+    // old stand-in ran `/bin/false` and returned `Ok` with exit 1 plus a note, which read
+    // as "the command failed" instead of "chela refused to launch it". Nothing is spawned.
+    if let Some(reason) = launcher_refusal(&launch_notes) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            reason.to_string(),
+        ));
+    }
+    // chela#910 finding 7 + R2 security fix: the fail-open is explicit and SINGLE-RESOLVE.
+    // A tool call that ASKED for filesystem confinement but cannot get it still proceeds
+    // UNCONFINED (unchanged default — changing it is a product decision for นุด, out of
+    // scope): one warning per process plus one per change of reason says so. With
+    // CHELA_REQUIRE_CONFINEMENT=1 (any build, not only tests) the call refuses instead,
+    // naming the reason. The verdict is read from the SAME `sandbox_status` the launcher
+    // was built from — never re-resolved here: the probe underneath is live state, so a
+    // second resolve could disagree with the launcher (a "supported" second read would
+    // wave through a call whose launcher never confined anything).
+    let confinement_requested = sandbox_status.requested.enabled
+        && sandbox_status.requested.filesystem_mode != FilesystemIsolationMode::Off;
+    if confinement_requested && !sandbox_status.filesystem_active {
+        // Always populated on this branch: the single resolve folded its reason (the
+        // probe verdict, or the launcher-trust error that already explains it) into
+        // `fallback_reason` whenever confinement was requested but came back inactive.
+        if let Some(reason) = sandbox_status.fallback_reason.as_deref() {
+            if std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some_and(|v| v == "1") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "chela: CHELA_REQUIRE_CONFINEMENT=1 but filesystem confinement is \
+                         unavailable: {reason}"
+                    ),
+                ));
+            }
+            warn_unconfined(reason);
+        }
+    }
     let timeout_ms = effective_timeout_ms(input.timeout);
-    // A spawn error must not lose what the launcher had to say (a refusal runs `/bin/false`).
+    // A spawn error must not lose what the launcher had to say (chela#910: a refusal is an
+    // `Err` returned before this point, so the notes here are launcher-env notes).
     let mut run = run_capped(command, timeout_ms).await.map_err(|error| {
         if launch_notes.is_empty() {
             error
@@ -1926,6 +1973,147 @@ mod tests {
             output.stdout.ends_with(".sandbox-tmp"),
             "TMPDIR must be pinned into the workspace, got {:?}",
             output.stdout
+        );
+    }
+
+    /// chela#910 T9: with `CHELA_REQUIRE_CONFINEMENT=1` a run that cannot get filesystem
+    /// confinement REFUSES — `Err` naming the reason, nothing spawned; without the var the
+    /// same run proceeds unconfined with exactly one warn per reason (not per call).
+    ///
+    /// The probe seam and the environment are process-global, so everything runs under
+    /// `test_env_lock`, each env-mutating window wraps only fast `printf` calls, and the
+    /// leading sleep lets the first wave of parallel `bash` tests finish before the
+    /// window opens (concurrent callers during a refusal window would see the forced
+    /// reason too).
+    #[test]
+    fn require_confinement_refuses_unconfined_run() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#910 t9: forced unavailable";
+        let warns_before = crate::sandbox::unconfined_warn_count();
+
+        // Without the var: the run proceeds unconfined, one warn for the reason.
+        let saved = std::env::var_os("CHELA_REQUIRE_CONFINEMENT");
+        std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+        let previous = crate::sandbox::force_probe_reason(Some(reason));
+        for _ in 0..3 {
+            let output = execute_bash(input("printf ok")).expect("proceeds unconfined");
+            assert_eq!(output.stdout, "ok");
+        }
+        let warns = crate::sandbox::unconfined_warn_count() - warns_before;
+        assert_eq!(warns, 1, "one warn per reason, not per call");
+
+        // With the var: the same run refuses, and nothing is spawned.
+        std::env::set_var("CHELA_REQUIRE_CONFINEMENT", "1");
+        let spawns_refusal = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let refused = execute_bash(input("printf nope")).expect_err("must refuse");
+        let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+        if let Some(value) = saved {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+        }
+        crate::sandbox::restore_probe(previous);
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{refused}"
+        );
+        assert!(refused.to_string().contains(reason), "{refused}");
+        assert_eq!(
+            spawns_after, spawns_refusal,
+            "a CHELA_REQUIRE_CONFINEMENT refusal must spawn nothing"
+        );
+    }
+
+    /// chela#910 R3 security fix: confinement is resolved ONCE per `execute_bash` call —
+    /// the refusal under `CHELA_REQUIRE_CONFINEMENT=1` reads the SAME status the launcher
+    /// was built from, never a second resolve. The seam serves a verdict SEQUENCE: first
+    /// read `Some(reason)` (the status the launcher was built from says confinement is
+    /// unavailable), a second read `None`. On the double-resolve the second read would
+    /// say "supported", the refusal would be skipped, and the command would spawn — the
+    /// zero-spawns assert is what fails there.
+    #[test]
+    fn require_confinement_refusal_uses_the_first_resolves_verdict() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#910 r3: first resolve says unavailable";
+        let saved = std::env::var_os("CHELA_REQUIRE_CONFINEMENT");
+        std::env::set_var("CHELA_REQUIRE_CONFINEMENT", "1");
+        // Supported baseline: with the sequence installed, only a SECOND resolve could
+        // ever reach this state — and a second resolve is exactly what must not happen.
+        let prior = crate::sandbox::force_probe_reason(None);
+        let sequence = crate::sandbox::force_probe_sequence(vec![Some(reason.to_string()), None]);
+        let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let refused =
+            execute_bash(input("printf nope")).expect_err("must refuse on the first verdict");
+        let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+        if let Some(value) = saved {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+        }
+        crate::sandbox::restore_probe(prior);
+        drop(sequence);
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{refused}"
+        );
+        assert!(refused.to_string().contains(reason), "{refused}");
+        assert_eq!(
+            spawns_after, spawns_before,
+            "the refusal must come from the first resolve's status, before any spawn"
+        );
+    }
+
+    /// chela#910 T10: a refused launcher is a typed `Err` from `execute_bash` (never
+    /// `Ok` with exit 1 through `/bin/false`), and the resolved status reports filesystem
+    /// confinement inactive. The probe is seeded non-`Supported` first — under a refused
+    /// launcher a real probe would refuse too (it needs the launcher), and the seed makes
+    /// the status deterministic even after an earlier test cached `Supported`. The env var
+    /// is removed for the window: the refusal comes from the launcher check, which fires
+    /// before the CHELA_REQUIRE_CONFINEMENT check, so a concurrent run in the window
+    /// cannot be refused twice over.
+    #[test]
+    fn refused_launcher_is_an_error() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let saved = std::env::var_os("CHELA_REQUIRE_CONFINEMENT");
+        std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+        let previous = crate::sandbox::force_probe_reason(Some(
+            "chela#910 t10: filesystem confinement unavailable (launcher refused)",
+        ));
+        let forced = "chela#910 t10: launcher not trusted";
+        let (error, status, spawns) = crate::sandbox::with_forced_launcher_refusal(forced, || {
+            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let error =
+                execute_bash(input("printf nope")).expect_err("a refused launcher is an Err");
+            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let status = super::sandbox_status_for_input(&input("true"), std::path::Path::new("/"));
+            (error, status, spawns_after - spawns_before)
+        });
+        if let Some(value) = saved {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+        }
+        crate::sandbox::restore_probe(previous);
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(crate::sandbox::LAUNCHER_REFUSAL_PREFIX),
+            "{error}"
+        );
+        assert!(error.to_string().contains(forced), "{error}");
+        assert_eq!(
+            spawns, 0,
+            "a refused launcher must spawn nothing (chela#910 R1 review)"
+        );
+        assert!(
+            !status.filesystem_active,
+            "a refused launcher must not report filesystem confinement active"
         );
     }
 }

@@ -9,6 +9,17 @@ use chela_tools::bash::{execute_bash, BashCommandInput};
 use common::{confined, lock, scratch, Cleanup, EnvGuard};
 use std::path::{Path, PathBuf};
 
+/// chela#910 Design 4: the exact number of load lines one confined `bash -lc "echo
+/// ran:$PWD"` call produces from the command's own SHELL (`bash`) — measured, not guessed;
+/// the measured log is cited in the PR body. Exactly one: the login shell itself. `echo`
+/// is a builtin, so the shell spawns nothing that re-loads. The login shell's
+/// `/etc/profile.d` helpers (`locale-check`, `locale` on this host) also load the planted
+/// library with the workspace as cwd, but they run AFTER the shell starts, post-pivot,
+/// inside the sandbox — the filter below allows loads only from the shell's side of the
+/// log in time, never by name. If this number is wrong the assert prints the measured
+/// log — update this const from that log, never by guess.
+const EXPECTED_SHELL_LOADS: usize = 1;
+
 /// chela#902: the host-side launcher loads libraries with the workspace as its cwd, so a
 /// loader variable pointing into the workspace must never reach it. The planted library's
 /// constructor writes a marker OUTSIDE the workspace; that path is not mounted in the
@@ -167,27 +178,44 @@ fn planted_library_loads_only_in_the_command_shell(
     };
     assert!(stdout.contains("ran:"), "the call works: {stdout}");
     let loads = std::fs::read_to_string(&log).unwrap_or_default();
-    let host_side: Vec<&str> = loads
-        .lines()
-        .filter(|l| {
-            // chela#903 R4: invert the old program-name denylist (it missed `pivot_root`, and
-            // `awk` resolves to mawk/gawk). The command's own shell and everything it starts
-            // run in the workspace; any other load is a host-side spawn of the launcher, whatever
-            // it is called, and must not have loaded the planted library at all.
-            let cwd = l.split(' ').nth(1).unwrap_or("");
-            cwd != ws.display().to_string()
-        })
-        .collect();
+    println!("chela#910 measured loads ({tag}, {var}): {loads:?}");
+    // chela#910 Design 4: exact filter, measured not guessed (measured log cited in the
+    // PR body). Each line is `<exe> <cwd>`. The log is append-only, so it is also
+    // TIME-ORDERED — and that is the discriminator: anything that loads the planted
+    // library BEFORE the command's own shell is a host-side process (the launcher chain:
+    // `unshare`, the launcher `sh`, a helper), whatever its exe is called and whatever
+    // its cwd is. The old `cwd != ws` filter (chela#903 R4) was blind to a host-side
+    // spawn that ran with the workspace as its cwd (#910 finding 6); a name allowlist
+    // cannot fix that, because the command's own login shell legitimately runs
+    // `/etc/profile.d` helpers (`locale-check`, `locale` here) that load the library
+    // with cwd = ws too — only their position in time separates the sides. So: the
+    // FIRST line must be the command's own shell (exe basename `bash`, cwd exactly `ws`)
+    // — a host-side load before it fails, even a host-side `bash`. After it, loads are
+    // the shell's own descendants, post-pivot inside the sandbox: the command's own
+    // doing, not a host-side leak. And there is exactly one shell line: a second `bash`
+    // would be a nested or host-side bash.
+    let ws_string = ws.display().to_string();
+    let lines: Vec<&str> = loads.lines().collect();
+    let is_shell_line = |line: &str| {
+        let (exe, cwd) = line.split_once(' ').unwrap_or(("", ""));
+        Path::new(exe)
+            .file_name()
+            .is_some_and(|name| name == "bash")
+            && cwd == ws_string
+    };
     assert!(
-        host_side.is_empty(),
-        "{var} loaded before the command's shell: {host_side:?}"
+        !lines.is_empty(),
+        "the command's shell never loaded {var}; measured log:\n{loads}"
     );
-    let shell = ws.display().to_string();
     assert!(
-        loads
-            .lines()
-            .any(|l| l.contains("bash ") && l.ends_with(&shell)),
-        "the command's shell keeps {var} and starts in the workspace: {loads:?}"
+        is_shell_line(lines[0]),
+        "a host-side process loaded {var} before the command's shell: {:?}; measured log:\n{loads}",
+        lines[0]
+    );
+    let shell_loads = lines.iter().filter(|line| is_shell_line(line)).count();
+    assert_eq!(
+        shell_loads, EXPECTED_SHELL_LOADS,
+        "expected exactly {EXPECTED_SHELL_LOADS} shell load(s); measured log:\n{loads}"
     );
 }
 

@@ -3,7 +3,7 @@
 **The lean, learning agent harness.**
 
 chela replaces Claude Code / Codex CLI as the runtime for OpenClaw pool agents:
-a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling 29 750) that moves guardrails, task state, and
+a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling 57 512) that moves guardrails, task state, and
 verify-before-done from prompt prose into kernel code. Full rationale and
 architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 
@@ -294,6 +294,16 @@ A missing explicit path is an error; an invalid file warns once and all names
 pass through literally. With no file, existing literal model names remain unchanged.
 Copy a validated export to another host using `soul-orchestra models export > models.yaml`
 or `scp`; the YAML contains no secrets, but each `key_ref` must exist on that host.
+
+## Bash tool confinement (Linux)
+
+A `bash` tool call that asks for filesystem confinement probes the host with a
+real capability probe (single-flight; only a `Supported` result is cached for the
+process — anything else is re-checked at most every 30 s). When confinement is
+unavailable the call still runs unconfined and stderr warns once per reason:
+`chela: WARNING tool call running WITHOUT filesystem confinement: …`. Set
+`CHELA_REQUIRE_CONFINEMENT=1` to refuse such calls instead — a permission-denied
+error naming the reason, with nothing spawned.
 
 ## License
 

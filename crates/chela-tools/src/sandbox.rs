@@ -71,7 +71,8 @@ use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -136,8 +137,10 @@ pub struct LinuxSandboxCommand {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// Set when the launcher could not be trusted: `program` is then `/bin/false` and the
-    /// caller must show this to the user (chela#902).
+    /// Set when the launcher could not be trusted (chela#902). chela#910 finding 8:
+    /// `execute_bash` turns this into a typed `Err` BEFORE spawning anything; the
+    /// `/bin/false` program is only a placeholder for callers that cannot return an error
+    /// and must refuse some other way.
     pub refusal: Option<String>,
 }
 
@@ -571,57 +574,289 @@ pivot_root . .oldroot
 ///
 /// Decided by **attempting it**, not by sniffing the OS or reading
 /// `kernel.apparmor_restrict_unprivileged_userns`: an environment check goes stale silently
-/// the day the host image changes, a capability probe cannot. A success or a definite refusal
-/// is cached for the process, anything else is retried at most once per
-/// [`PROBE_RETHROTTLE`]. Only ever reached when confinement is actually requested: the
-/// `enabled: false` default spawns nothing.
+/// the day the host image changes, a capability probe cannot. chela#910: ONLY a `Supported`
+/// result is cached for the process — a refusal is a fact about today's host image, not a
+/// permanent property, so every other result is re-checked at most once per
+/// [`PROBE_RETHROTTLE`] and is still `Some(reason)` to every caller. At most one probe runs
+/// per process at a time (chela#910 single-flight); a caller waiting on another thread's
+/// probe is released by [`PROBE_WAIT_BOUND`]. Only ever reached when confinement is actually
+/// requested: the `enabled: false` default spawns nothing.
 pub(crate) fn confinement_unsupported_reason() -> Option<String> {
-    static STATE: Mutex<ProbeState> = Mutex::new(ProbeState {
-        settled: None,
-        last_inconclusive: None,
-    });
-    cached_probe(&STATE, probe_confinement, PROBE_RETHROTTLE)
-}
-
-/// Re-probe an inconclusive result at most this often.
-const PROBE_RETHROTTLE: Duration = Duration::from_secs(30);
-
-struct ProbeState {
-    /// A success or a definite refusal: kept for the process.
-    settled: Option<Option<String>>,
-    /// The last inconclusive reason and when it was seen: reported, never settled.
-    last_inconclusive: Option<(Instant, String)>,
-}
-
-/// chela#903: the cache decision, apart from the probe so it can be tested. The lock is never
-/// held across the probe (a wedged probe must not stall every other caller): look, release,
-/// probe, then store. An inconclusive result is still `Some(reason)` to the caller, so a run
-/// that requires confinement fails closed on it.
-fn cached_probe(
-    state: &Mutex<ProbeState>,
-    probe: impl FnOnce() -> ProbeResult,
-    throttle: Duration,
-) -> Option<String> {
+    // chela#910 R3: the test seam answers before the cached probe — an installed
+    // [`PROBE_SEQUENCE`] entry is served as-is, exactly once, in order.
+    #[cfg(test)]
     {
-        let seen = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(settled) = &seen.settled {
-            return settled.clone();
-        }
-        if let Some((at, reason)) = &seen.last_inconclusive {
-            if at.elapsed() < throttle {
-                return Some(reason.clone());
-            }
+        let mut sequence = PROBE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(verdict) = sequence.pop_front() {
+            return verdict;
         }
     }
+    cached_probe(
+        &PROBE_STATE,
+        &PROBE_CV,
+        probe_confinement,
+        PROBE_RETHROTTLE,
+        PROBE_WAIT_BOUND,
+    )
+}
+
+/// chela#910: hoisted from the function so tests can seed the seam without probing.
+static PROBE_STATE: Mutex<ProbeState> = Mutex::new(ProbeState {
+    supported: false,
+    last_inconclusive: None,
+    in_flight: false,
+});
+static PROBE_CV: Condvar = Condvar::new();
+
+/// chela#910 finding 7: the fail-open made VISIBLE. When a tool call asked for filesystem
+/// confinement and cannot get it, the run still proceeds unconfined (unchanged product
+/// default — changing it is นุด's call, out of scope) unless
+/// `CHELA_REQUIRE_CONFINEMENT=1`. This emits one warning per process, plus one whenever the
+/// reason CHANGES (the probe is re-checked, so it can), naming the reason. Harness stderr is
+/// chela-tools' `warn!` — the crate has no logger.
+static UNCONFINED_WARNED: Mutex<Option<String>> = Mutex::new(None);
+static UNCONFINED_WARN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// chela#910 T9: the warn count for tests — one warn per reason per process, not per call.
+#[cfg(test)]
+pub(crate) fn unconfined_warn_count() -> usize {
+    UNCONFINED_WARN_COUNT.load(Ordering::SeqCst)
+}
+
+pub(crate) fn warn_unconfined(reason: &str) {
+    let mut seen = UNCONFINED_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.as_deref() == Some(reason) {
+        return; // already said for this reason in this process
+    }
+    // chela#910 R2 review (sfh): the verdict is recorded BEFORE the write, and the write
+    // itself cannot panic. `eprintln!` panics when stderr is gone — a closed pipe under a
+    // harness would take the whole tool call down with the warning — and recording only
+    // after a successful write would re-warn on every later call. The write was ATTEMPTED,
+    // which is all the per-process contract promises.
+    *seen = Some(reason.to_string());
+    UNCONFINED_WARN_COUNT.fetch_add(1, Ordering::SeqCst);
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "chela: WARNING tool call running WITHOUT filesystem confinement: {reason} \
+             (set CHELA_REQUIRE_CONFINEMENT=1 to refuse instead)\n"
+        ),
+    );
+}
+
+/// chela#910 R3: test-only verdict SEQUENCE, consumed front-first by
+/// [`confinement_unsupported_reason`] BEFORE the cached probe. Serves exactly the
+/// double-resolve shape the R2 security finding described: first read `Some(reason)`,
+/// second read `None`. Empty queue (the normal case) falls through to real probe state.
+#[cfg(test)]
+static PROBE_SEQUENCE: Mutex<std::collections::VecDeque<Option<String>>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// chela#910 R3: installs a [`PROBE_SEQUENCE`] and uninstalls it on Drop — including on
+/// a panic unwinding through the test — so a failing test cannot leak queued verdicts
+/// into later ones (the R2 review flagged `with_forced_launcher_refusal` for exactly this
+/// missing unwind reset; not repeated here).
+#[cfg(test)]
+pub(crate) struct ProbeSequenceGuard {
+    prior: std::collections::VecDeque<Option<String>>,
+}
+
+#[cfg(test)]
+impl Drop for ProbeSequenceGuard {
+    fn drop(&mut self) {
+        let mut sequence = PROBE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+        *sequence = std::mem::take(&mut self.prior);
+    }
+}
+
+/// chela#910 R3: queue a fixed sequence of probe verdicts for tests. See
+/// [`PROBE_SEQUENCE`]; restore by dropping the guard.
+#[cfg(test)]
+pub(crate) fn force_probe_sequence(verdicts: Vec<Option<String>>) -> ProbeSequenceGuard {
+    let mut sequence = PROBE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+    ProbeSequenceGuard {
+        prior: std::mem::replace(&mut *sequence, verdicts.into()),
+    }
+}
+
+/// chela#910 T9/T10: what [`force_probe_reason`] found before seeding. `Virgin` is a
+/// fresh, never-probed state, distinct from `Supported` — `Option<String>` could not say
+/// them apart, and restoring a virgin state as `None` would fabricate a `Supported`
+/// verdict no probe ever produced (chela#910 R1 review).
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum PriorProbe {
+    Supported,
+    Reason(String),
+    Virgin,
+}
+
+/// chela#910 T9: seed the probe seam with a non-`Supported` reason so
+/// [`confinement_unsupported_reason`] reports it without probing (or a `Supported` verdict
+/// with `None`). Returns the previous state; restore it with [`restore_probe`], which
+/// round-trips all three priors exactly.
+#[cfg(test)]
+pub(crate) fn force_probe_reason(reason: Option<&str>) -> PriorProbe {
+    let mut seen = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = if seen.supported {
+        PriorProbe::Supported
+    } else {
+        seen.last_inconclusive
+            .take()
+            .map(|(_, r)| PriorProbe::Reason(r))
+            .unwrap_or(PriorProbe::Virgin)
+    };
+    seen.supported = reason.is_none();
+    seen.last_inconclusive = reason.map(|r| (Instant::now(), r.to_string()));
+    seen.in_flight = false; // a seed must never wedge the single-flight flag
+    previous
+}
+
+/// chela#910 R1 review: restore a prior returned by [`force_probe_reason`] exactly —
+/// `Virgin` restores as virgin, not as a fabricated `Supported`.
+#[cfg(test)]
+pub(crate) fn restore_probe(prior: PriorProbe) {
+    let mut seen = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match prior {
+        PriorProbe::Supported => {
+            seen.supported = true;
+            seen.last_inconclusive = None;
+        }
+        PriorProbe::Reason(reason) => {
+            seen.supported = false;
+            seen.last_inconclusive = Some((Instant::now(), reason));
+        }
+        PriorProbe::Virgin => {
+            seen.supported = false;
+            seen.last_inconclusive = None;
+        }
+    }
+    seen.in_flight = false;
+}
+
+/// Re-probe a non-`Supported` result at most this often.
+const PROBE_RETHROTTLE: Duration = Duration::from_secs(30);
+
+/// The longest a caller WAITS for another thread's in-flight probe (chela#910): the
+/// probe's own wall-clock bound plus the kill, BOTH sequential drain deadlines (stdout
+/// then stderr, each with its own [`PROBE_DRAIN_DEADLINE`]) and the reap deadline, plus
+/// slack — the invariant is a waiter's guarantee: no waiter blocks longer than this, and
+/// one released at the bound gets "still running", never a hang. (The prober itself can
+/// additionally block on unbounded probe-dir filesystem calls; the bound does not scope
+/// those — chela#910 R1 review.)
+const PROBE_WAIT_BOUND: Duration = Duration::from_secs(
+    PROBE_TIMEOUT.as_secs()
+        + 2 * PROBE_DRAIN_DEADLINE.as_secs()
+        + PROBE_REAP_DEADLINE.as_secs()
+        + 1,
+);
+
+struct ProbeState {
+    /// `true` only after a `Supported` probe: kept for the process (chela#910 — nothing
+    /// else is settled; a refusal is re-checked per [`PROBE_RETHROTTLE`]).
+    supported: bool,
+    /// The last non-`Supported` reason and when it was seen: reported, never settled.
+    last_inconclusive: Option<(Instant, String)>,
+    /// chela#910 single-flight: one probe per process at a time; concurrent callers wait on
+    /// [`PROBE_CV`] and read whatever the prober stored.
+    in_flight: bool,
+}
+
+/// chela#903/chela#910: the cache + single-flight decision, apart from the probe so it can
+/// be tested. The lock is never held across the probe (a wedged probe must not stall every
+/// other caller); `in_flight` plus the condvar make concurrent first callers run ONE probe
+/// and share its result, and only the prober writes the result, so there is no overwrite
+/// race. A non-`Supported` result is still `Some(reason)` to every caller, so a run that
+/// requires confinement ([`CHELA_REQUIRE_CONFINEMENT`]) refuses on it.
+fn cached_probe(
+    state: &Mutex<ProbeState>,
+    cv: &Condvar,
+    probe: impl FnOnce() -> ProbeResult,
+    throttle: Duration,
+    wait_bound: Duration,
+) -> Option<String> {
+    fn throttled(seen: &ProbeState, throttle: Duration) -> Option<String> {
+        if seen.supported {
+            return None;
+        }
+        seen.last_inconclusive
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < throttle)
+            .map(|(_, reason)| reason.clone())
+    }
+
+    let mut seen = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(reason) = throttled(&seen, throttle) {
+        return Some(reason);
+    }
+    if seen.supported {
+        return None;
+    }
+    if seen.in_flight {
+        // Another thread is probing: wait for it, bounded. A wedged prober releases this
+        // caller at `wait_bound` with "still running" — the caller never blocks longer than
+        // the probe's whole bound.
+        let (guard, _timed_out) = cv
+            .wait_timeout_while(seen, wait_bound, |s| s.in_flight)
+            .unwrap_or_else(|e| e.into_inner());
+        seen = guard;
+        if !seen.in_flight {
+            // The prober stored its result: read it.
+            if seen.supported {
+                return None;
+            }
+            if let Some((_, reason)) = seen.last_inconclusive.as_ref() {
+                return Some(reason.clone());
+            }
+            // No verdict was ever stored: the prober panicked (the drop guard cleared
+            // `in_flight` without a result). An unanswered probe fails closed — `None`
+            // here would read as `Supported` downstream (chela#910 R1 review).
+            return Some("filesystem confinement probe did not complete (will retry)".to_string());
+        }
+        return Some("filesystem confinement probe still running (will retry)".to_string());
+    }
+    seen.in_flight = true;
+    drop(seen);
+
+    // A panicking probe must not leave `in_flight` set for the rest of the process: the
+    // guard clears and notifies on unwind too — and it STORES a fail-closed verdict first,
+    // so a parked waiter (or the next caller) reads `Some(reason)`, never a `None` that
+    // downstream would read as `Supported` (chela#910 R1 review). The waiter-side read in
+    // the wake path is the same contract's second layer.
+    struct InFlight<'a> {
+        state: &'a Mutex<ProbeState>,
+        cv: &'a Condvar,
+        stored: std::cell::Cell<bool>,
+    }
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            let mut seen = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            seen.in_flight = false;
+            if !self.stored.get() {
+                seen.last_inconclusive = Some((
+                    Instant::now(),
+                    "filesystem confinement probe did not complete (internal error)".to_string(),
+                ));
+            }
+            self.cv.notify_all();
+        }
+    }
+    let _guard = InFlight {
+        state,
+        cv,
+        stored: std::cell::Cell::new(false),
+    };
+
     let result = probe();
     let reason = result.reason();
     let mut seen = state.lock().unwrap_or_else(|e| e.into_inner());
     if result.is_cacheable() {
-        seen.settled = Some(reason.clone());
+        seen.supported = true;
         seen.last_inconclusive = None;
     } else {
         seen.last_inconclusive = reason.clone().map(|r| (Instant::now(), r));
     }
+    _guard.stored.set(true);
     reason
 }
 
@@ -629,37 +864,41 @@ fn cached_probe(
 #[derive(Debug, PartialEq, Eq)]
 enum ProbeResult {
     Supported,
-    /// The host refused (not Linux, or the kernel/LSM said no): will not change.
-    Definite(String),
-    /// The probe could not settle it: not cached, retried on the next call.
+    /// The host refused (not Linux, or the kernel/LSM said no at a kernel stage). chela#910:
+    /// NOT cached — a refusal is re-checked at most every [`PROBE_RETHROTTLE`] like every
+    /// other non-`Supported` result; it only decides the message wording.
+    Refused(String),
+    /// The probe could not settle it: not cached; re-probed at most once per
+    /// [`PROBE_RETHROTTLE`].
     Inconclusive(String),
 }
 
 impl ProbeResult {
     /// `Some(reason)` for anything but `Supported`: an inconclusive probe is still "not
-    /// confined" to the caller, so a run that requires confinement fails on it.
+    /// confined" to the caller, so a run that requires confinement refuses on it.
     fn reason(&self) -> Option<String> {
         match self {
             Self::Supported => None,
-            Self::Definite(r) | Self::Inconclusive(r) => Some(r.clone()),
+            Self::Refused(r) | Self::Inconclusive(r) => Some(r.clone()),
         }
     }
 
+    /// chela#910: only `Supported` is a fact worth keeping for the process.
     fn is_cacheable(&self) -> bool {
-        !matches!(self, Self::Inconclusive(_))
+        matches!(self, Self::Supported)
     }
 }
 
 /// A non-zero probe exit, judged by WHICH STAGE failed (the script's own `STAGE=` tag on
-/// stdout), never by error text alone. `Definite` only when the stage was `userns` or `mount`
-/// and that stage's stderr shows EPERM/EACCES/AppArmor. A `setup` stage (mkdir), a missing or
-/// unknown tag (including the outer `unshare` refusing to start the script: re-probed at most
-/// every [`PROBE_RETHROTTLE`]), a signal (no exit code) or any other text is `Inconclusive`.
+/// stdout), never by error text alone. chela#910: the classification decides only the
+/// MESSAGE WORDING — nothing is cached on it (a stage-tag mis-attribution changes a
+/// sentence, not a verdict). A `userns`/`mount` stage with EPERM/EACCES/AppArmor on stderr
+/// is worded as a host denial naming the stage and the re-check interval; everything else —
+/// a `setup` stage (mkdir), a missing or unknown tag (including the outer `unshare`
+/// refusing to start the script), a signal (no exit code) or any other text — keeps the
+/// "could not be determined (will retry)" wording. Both are re-checked at most every
+/// [`PROBE_RETHROTTLE`].
 fn classify_probe_exit(code: Option<i32>, stdout: &str, stderr: &str) -> ProbeResult {
-    let verdict = format!(
-        "filesystem confinement unavailable on this host: {}",
-        last_line(stderr)
-    );
     let undecided = format!(
         "filesystem confinement could not be determined (will retry): {}",
         last_line(stderr)
@@ -677,7 +916,12 @@ fn classify_probe_exit(code: Option<i32>, stdout: &str, stderr: &str) -> ProbeRe
         .iter()
         .any(|m| lower.contains(m));
     if kernel_stage && denied {
-        ProbeResult::Definite(verdict)
+        ProbeResult::Refused(format!(
+            "filesystem confinement denied by the host at stage {} (re-checked every {}s): {}",
+            stage.unwrap_or("unknown"),
+            PROBE_RETHROTTLE.as_secs(),
+            last_line(stderr)
+        ))
     } else {
         ProbeResult::Inconclusive(undecided)
     }
@@ -698,7 +942,7 @@ fn probe_command(unshare: &Path, sh: &Path, probe_root: &Path) -> Command {
 
 fn probe_confinement() -> ProbeResult {
     if !cfg!(target_os = "linux") {
-        return ProbeResult::Definite("filesystem confinement requires Linux".to_string());
+        return ProbeResult::Refused("filesystem confinement requires Linux".to_string());
     }
     let (unshare, sh) = match (
         trust_check_owned_by("unshare", &TRUSTED_BIN_DIRS, None, 0),
@@ -713,22 +957,41 @@ fn probe_confinement() -> ProbeResult {
             return if e.unchecked {
                 ProbeResult::Inconclusive(message)
             } else {
-                ProbeResult::Definite(message)
+                ProbeResult::Refused(message)
             };
         }
     };
 
     // Outside any workspace: the probe mounts things, so it gets a scratch dir of its own.
-    let probe_root = env::temp_dir().join(format!("chela-confine-probe-{}", std::process::id()));
-    if let Err(error) = std::fs::create_dir_all(&probe_root) {
+    // chela#910: `<pid>-<n>` — two probes in one process never share a dir, and it is
+    // CREATED with `create_dir` (not `create_dir_all`): an existing path is a START
+    // failure (the probe never runs in, or cleans up, a dir it did not itself create).
+    probe_confinement_at(&unshare, &sh, next_probe_dir())
+}
+
+/// chela#910 T6 seam: the probe against a caller-chosen dir, so a test can hand it a dir
+/// that already exists and prove the start REFUSES rather than reusing it — the monotonic
+/// counter means an outside caller cannot otherwise know the next allocation.
+fn probe_confinement_at(unshare: &Path, sh: &Path, probe_root: std::path::PathBuf) -> ProbeResult {
+    if let Err(error) = std::fs::create_dir(&probe_root) {
         return ProbeResult::Inconclusive(format!(
             "filesystem confinement probe could not start: {error}"
         ));
     }
 
-    let outcome = run_probe(probe_command(&unshare, &sh, &probe_root), PROBE_TIMEOUT);
+    let outcome = run_probe(probe_command(unshare, sh, &probe_root), PROBE_TIMEOUT);
     let _ = std::fs::remove_dir_all(&probe_root);
     outcome
+}
+
+/// chela#910: a fresh, unique scratch dir per probe attempt in this process.
+fn next_probe_dir() -> std::path::PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    env::temp_dir().join(format!(
+        "chela-confine-probe-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 /// Wall-clock bound on the capability probe.
@@ -754,10 +1017,11 @@ fn run_probe(mut command: Command, limit: Duration) -> ProbeResult {
     }
 }
 
-/// `Supported` if the child exited 0 within `limit`; otherwise why not. Always reaped. On a
-/// timeout the WHOLE group is killed (the nested `unshare` holds the pipes too), then the
-/// pipes are read with a byte cap and a deadline, so a wedged mount syscall can neither hang
-/// the first tool call nor leave a process behind.
+/// `Supported` if the child exited 0 within `limit`; otherwise why not. Always reaped, or
+/// handed to a detached reaper (chela#910). On a timeout the WHOLE group is killed (the
+/// nested `unshare` holds the pipes too), then the pipes are read with a byte cap and a
+/// deadline, so a wedged mount syscall can neither hang the first tool call nor leave a
+/// process behind on this thread.
 fn wait_bounded(mut child: std::process::Child, limit: Duration) -> ProbeResult {
     let deadline = Instant::now() + limit;
     loop {
@@ -766,12 +1030,11 @@ fn wait_bounded(mut child: std::process::Child, limit: Duration) -> ProbeResult 
                 if status.success() {
                     return ProbeResult::Supported;
                 }
-                let (stdout, stderr) = drain_output(&mut child);
+                let (stdout, stderr) = drain_output(child.stdout.take(), child.stderr.take());
                 return classify_probe_exit(status.code(), &stdout, &stderr);
             }
             Ok(None) if Instant::now() >= deadline => {
-                kill_probe_group(&mut child);
-                let (_, stderr) = drain_output(&mut child);
+                let (_, stderr) = kill_probe_group(child);
                 return ProbeResult::Inconclusive(format!(
                     "filesystem confinement probe timed out after {}s{}",
                     limit.as_secs_f32().round(),
@@ -780,8 +1043,7 @@ fn wait_bounded(mut child: std::process::Child, limit: Duration) -> ProbeResult 
             }
             Ok(None) => std::thread::sleep(PROBE_POLL_INTERVAL),
             Err(error) => {
-                kill_probe_group(&mut child);
-                let (_, stderr) = drain_output(&mut child);
+                let (_, stderr) = kill_probe_group(child);
                 return ProbeResult::Inconclusive(format!(
                     "filesystem confinement probe failed: {error}{}",
                     diagnostic(&stderr)
@@ -796,19 +1058,90 @@ const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// dead (a pipe still held by something outside the group must not block the caller).
 const PROBE_OUTPUT_CAP: u64 = 8 * 1024;
 const PROBE_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
+/// chela#910: how long a killed probe child is given to be reaped before it is handed to a
+/// detached reaper thread. A D-state child then costs one parked thread and a warning, not
+/// a hung first tool call.
+const PROBE_REAP_DEADLINE: Duration = Duration::from_secs(2);
 
-fn kill_probe_group(child: &mut std::process::Child) {
+/// chela#910 seam: bounded reap apart from the child type, so a fake that never exits can
+/// prove the bound without a real D-state process.
+trait Reap {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+}
+
+impl Reap for std::process::Child {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        std::process::Child::try_wait(self)
+    }
+}
+
+/// Poll for reapability until `deadline`; `false` when the child never was. A wait error
+/// counts as NOT reaped (chela#910 R1 review): it is logged here, and the caller's
+/// not-reaped path — the pid warning plus the detached reaper — takes the child, so an
+/// unexpected errno can neither zombie it silently nor skip the leak mitigation.
+fn reap_bounded(reap: &mut impl Reap, deadline: Duration) -> bool {
+    let deadline = Instant::now() + deadline;
+    loop {
+        match reap.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() >= deadline => return false,
+            Ok(None) => std::thread::sleep(PROBE_POLL_INTERVAL),
+            Err(error) => {
+                // Non-panicking write: a broken stderr must not turn a log line into a
+                // panic on exactly the degraded-host paths this code exists for.
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "chela: WARNING probe reap poll errored ({error}); \
+                         the detached reaper takes the child"
+                    ),
+                );
+                return false;
+            }
+        }
+    }
+}
+
+/// Kill the probe's whole group, take its pipes, and reap bounded. chela#910: an unbounded
+/// `wait()` here could hang the caller on a D-state child — after [`PROBE_REAP_DEADLINE`]
+/// the still-unreaped `Child` moves into a detached reaper thread (named in a warning, no
+/// silent leak) and the caller returns with its already-`Inconclusive` result. Takes
+/// ownership: on that path there is nothing left for the caller to wait on.
+fn kill_probe_group(mut child: std::process::Child) -> (String, String) {
     // SAFETY: `kill(2)` with the child's own group (`process_group(0)` made it equal to the
     // pid) and SIGKILL; failure is expected when the group is already gone.
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let _ = child.kill();
-    let _ = child.wait();
+    // The pipes come out BEFORE any move, so `drain_output` still reads them either way.
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if !reap_bounded(&mut child, PROBE_REAP_DEADLINE) {
+        let pid = child.id();
+        // The reaper is spawned BEFORE the warning (chela#910 R1 review): the warning
+        // write below is non-panicking, but even a panic between here and the write must
+        // not cancel the leak mitigation — the thread holds the child either way.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "chela: WARNING probe child {pid} was not reaped within {PROBE_REAP_DEADLINE:?}; \
+                 a detached reaper thread will collect it"
+            ),
+        );
+    }
+    drain_output(stdout, stderr)
 }
 
 /// stdout and stderr, each capped and read on a thread that is given a deadline.
-fn drain_output(child: &mut std::process::Child) -> (String, String) {
+/// chela#910: takes the two pipes (they leave the child before any move), not `&mut Child`.
+fn drain_output(
+    stdout: Option<impl Read + Send + 'static>,
+    stderr: Option<impl Read + Send + 'static>,
+) -> (String, String) {
     fn read_capped(pipe: Option<impl Read + Send + 'static>) -> String {
         let Some(pipe) = pipe else {
             return String::new();
@@ -821,10 +1154,7 @@ fn drain_output(child: &mut std::process::Child) -> (String, String) {
         });
         rx.recv_timeout(PROBE_DRAIN_DEADLINE).unwrap_or_default()
     }
-    (
-        read_capped(child.stdout.take()),
-        read_capped(child.stderr.take()),
-    )
+    (read_capped(stdout), read_capped(stderr))
 }
 
 /// What the probe wrote, for appending to an error; empty when there is nothing to say.
@@ -935,7 +1265,9 @@ impl SandboxConfig {
 /// Split out from [`resolve_sandbox_status_for_request`] so the decision can be perturbed
 /// in a test by passing `namespace_supported: false` — the alternative, clearing `PATH`,
 /// is process-global and raced every other test that spawns a child.
-fn resolve_filesystem_confinement(
+/// chela#910: `pub(crate)` — `execute_bash` re-reads this exact decision to make the
+/// fail-open visible (warn) and to refuse under `CHELA_REQUIRE_CONFINEMENT=1`.
+pub(crate) fn resolve_filesystem_confinement(
     request: &SandboxRequest,
     namespace_supported: bool,
 ) -> (bool, Option<String>) {
@@ -1128,6 +1460,39 @@ struct TrustError {
     message: String,
 }
 
+/// chela#910 T10 seam: tests force the launcher trust decision to fail so the refusal path
+/// is reachable on hosts where `/usr/bin/unshare` is root-owned and trusted. The override is
+/// only set while `TRUST_LOCK` is held (`with_forced_launcher_refusal`), and every trust
+/// check in the crate funnels through [`trust_check_owned_by`], so the status resolver, the
+/// launcher builder and the probe all agree on the refusal.
+#[cfg(test)]
+pub(crate) static TRUST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+pub(crate) static FORCE_LAUNCHER_REFUSAL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Run `f` with the launcher trust forced to fail with `reason` (T10).
+#[cfg(test)]
+pub(crate) fn with_forced_launcher_refusal<T>(reason: &str, f: impl FnOnce() -> T) -> T {
+    let _guard = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *FORCE_LAUNCHER_REFUSAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
+    let out = f();
+    *FORCE_LAUNCHER_REFUSAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    out
+}
+
+/// chela#910 T10: the forced refusal, when set (only under [`TRUST_LOCK`]).
+#[cfg(test)]
+fn forced_launcher_refusal() -> Option<String> {
+    FORCE_LAUNCHER_REFUSAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 fn trust_check_owned_by(
     name: &str,
     dirs: &[&str],
@@ -1135,6 +1500,13 @@ fn trust_check_owned_by(
     owner: u32,
 ) -> Result<PathBuf, TrustError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(test)]
+    if let Some(reason) = forced_launcher_refusal() {
+        return Err(TrustError {
+            unchecked: false,
+            message: reason,
+        });
+    }
     let refused = |message: String| TrustError {
         unchecked: false,
         message,
@@ -1188,8 +1560,10 @@ fn trust_check_owned_by(
     }
 }
 
-/// Refuses the run: `/bin/false` stands in for a launcher that could not be trusted, and the
-/// reason travels in `refusal` so the tool result can say why (chela#902).
+/// Refuses the run (chela#902): `bash` refuses with a typed `Err` naming this reason before
+/// anything is spawned (chela#910 finding 8 — it never actually runs `/bin/false`); callers
+/// that cannot return an error (`monitor_start`) check [`launcher_refusal`] on the notes
+/// instead.
 pub const LAUNCHER_REFUSAL_PREFIX: &str = "chela: confinement launcher refused";
 
 /// The launcher refusal among `notes`, if any: callers that cannot show notes next to a
@@ -1390,10 +1764,22 @@ fn build_launcher(
     status: &SandboxStatus,
     dirs: &[&str],
 ) -> Option<LinuxSandboxCommand> {
-    if !cfg!(target_os = "linux")
-        || !status.enabled
-        || (!status.namespace_active && !status.network_active && !status.filesystem_active)
-    {
+    if !cfg!(target_os = "linux") || !status.enabled {
+        return None;
+    }
+    // chela#910 T10 seam: the forced refusal fires AFTER the enabled gate but BEFORE the
+    // active-dims gate — the status resolver has already zeroed the dims for the same
+    // refusal (its own trust pass funnels through the force), so without this the refusal
+    // branch would be unreachable from `execute_bash` and untestable. It mirrors the
+    // TOCTOU shape the branch defends against: the status said active, the builder
+    // refuses anyway. Gated behind `status.enabled` (chela#910 R1 review): a
+    // sandbox-DISABLED call must fall through to the plain run, never see a test-only
+    // refusal.
+    #[cfg(test)]
+    if let Some(reason) = forced_launcher_refusal() {
+        return Some(refused_launcher(&reason));
+    }
+    if !status.namespace_active && !status.network_active && !status.filesystem_active {
         return None;
     }
 
@@ -1523,26 +1909,33 @@ fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_linux_sandbox_command, cached_probe, classify_probe_exit, run_probe,
-        FilesystemIsolationMode, ProbeResult, ProbeState, SandboxConfig,
+        build_linux_sandbox_command, cached_probe, classify_probe_exit, kill_probe_group,
+        next_probe_dir, probe_confinement_at, reap_bounded, run_probe, FilesystemIsolationMode,
+        ProbeResult, ProbeState, Reap, SandboxConfig, PROBE_WAIT_BOUND,
     };
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Barrier, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     const EPERM_LINE: &str = "unshare: unshare failed: Operation not permitted";
 
-    fn fresh() -> Mutex<ProbeState> {
-        Mutex::new(ProbeState {
-            settled: None,
-            last_inconclusive: None,
-        })
+    fn fresh() -> (Mutex<ProbeState>, Condvar) {
+        (
+            Mutex::new(ProbeState {
+                supported: false,
+                last_inconclusive: None,
+                in_flight: false,
+            }),
+            Condvar::new(),
+        )
     }
 
-    /// chela#903 R4 Invariant: `Definite` only when the probe script reports that the failing
-    /// stage was `userns` or `mount` AND that stage's stderr shows a refusal. Boundary 1
-    /// (RED at f0c8929, which matched the text from any stage): a `mkdir` EACCES.
+    /// chela#903 R4 Invariant (the variant chela#910 renamed `Definite` → `Refused`,
+    /// wording-only, never cached): `Refused` only when the probe script reports that the
+    /// failing stage was `userns` or `mount` AND that stage's stderr shows a refusal.
+    /// Boundary 1 (RED at f0c8929, which matched the text from any stage): a `mkdir`
+    /// EACCES.
     #[test]
     fn a_setup_stage_failure_is_inconclusive_whatever_it_says() {
         for line in [
@@ -1555,26 +1948,44 @@ mod tests {
         }
     }
 
+    /// chela#910 Design 1: a kernel-stage refusal only decides the MESSAGE — the wording
+    /// names the stage and the re-check interval. It is NOT cached (`is_cacheable` is
+    /// `Supported` only), so it is re-probed at most every `PROBE_RETHROTTLE`.
     #[test]
-    fn a_userns_stage_refusal_is_definite() {
+    fn a_userns_stage_refusal_is_worded_as_a_host_denial() {
         let r = classify_probe_exit(
             Some(1),
             "STAGE=mount\nSTAGE=setup\nSTAGE=userns\n",
             EPERM_LINE,
         );
-        assert!(matches!(r, ProbeResult::Definite(_)), "{r:?}");
-        assert!(r.is_cacheable());
+        let ProbeResult::Refused(message) = &r else {
+            panic!("not a refusal: {r:?}");
+        };
+        assert!(
+            message.contains("denied by the host at stage userns"),
+            "{message}"
+        );
+        assert!(message.contains("(re-checked every 30s)"), "{message}");
+        assert!(message.contains(EPERM_LINE), "{message}");
+        assert!(!r.is_cacheable(), "chela#910: a refusal is never cached");
         assert!(ProbeResult::Supported.is_cacheable());
     }
 
     #[test]
-    fn a_mount_stage_eacces_or_apparmor_refusal_is_definite() {
+    fn a_mount_stage_denial_is_worded_as_a_host_denial() {
         for line in [
             "mount: /tmp/x: permission denied.",
             "apparmor=\"DENIED\" operation=\"mount\"",
         ] {
             let r = classify_probe_exit(Some(1), "STAGE=mount\n", line);
-            assert!(matches!(r, ProbeResult::Definite(_)), "{line}: {r:?}");
+            let ProbeResult::Refused(message) = &r else {
+                panic!("{line}: {r:?}");
+            };
+            assert!(
+                message.contains("denied by the host at stage mount"),
+                "{line}: {message}"
+            );
+            assert!(!r.is_cacheable(), "{line}: never cached");
         }
     }
 
@@ -1665,16 +2076,18 @@ mod tests {
 
     #[test]
     fn the_cache_lock_is_not_held_while_the_probe_runs() {
-        let state = fresh();
+        let (state, cv) = fresh();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 cached_probe(
                     &state,
+                    &cv,
                     || {
                         std::thread::sleep(Duration::from_millis(600));
                         ProbeResult::Supported
                     },
                     Duration::from_secs(30),
+                    PROBE_WAIT_BOUND,
                 )
             });
             std::thread::sleep(Duration::from_millis(150));
@@ -1682,18 +2095,23 @@ mod tests {
         });
     }
 
+    /// chela#910 Design 1: BOTH non-`Supported` results are throttled and never settled.
+    /// (Was `inconclusive_is_throttled_and_never_settled_while_definite_is_cached`: the old
+    /// code cached `Definite` forever; nothing but `Supported` is cached now.)
     #[test]
-    fn inconclusive_is_throttled_and_never_settled_while_definite_is_cached() {
+    fn non_supported_results_are_throttled_and_never_settled() {
         let probes = AtomicUsize::new(0);
-        let state = fresh();
+        let (state, cv) = fresh();
         for _ in 0..10 {
             let reason = cached_probe(
                 &state,
+                &cv,
                 || {
                     probes.fetch_add(1, Ordering::SeqCst);
                     ProbeResult::Inconclusive("hung".into())
                 },
                 Duration::from_secs(30),
+                PROBE_WAIT_BOUND,
             );
             assert_eq!(
                 reason.as_deref(),
@@ -1707,31 +2125,475 @@ mod tests {
             "10 calls inside 30s, one probe"
         );
         assert!(
-            state.lock().unwrap().settled.is_none(),
+            !state.lock().unwrap_or_else(|e| e.into_inner()).supported,
             "never cached as a verdict"
         );
-        // Past the throttle it probes again, and a definite refusal then sticks.
+        // Past the throttle it probes again — and a refusal is not cached either: the old
+        // code settled `Definite` here for the life of the process (chela#910 T1 shape).
         let reason = cached_probe(
             &state,
-            || ProbeResult::Definite("no".into()),
+            &cv,
+            || ProbeResult::Refused("no".into()),
             Duration::ZERO,
+            PROBE_WAIT_BOUND,
         );
         assert_eq!(reason.as_deref(), Some("no"));
-        let again = cached_probe(&state, || unreachable!("settled"), Duration::ZERO);
-        assert_eq!(again.as_deref(), Some("no"));
+        let again = cached_probe(
+            &state,
+            &cv,
+            || ProbeResult::Refused("no2".into()),
+            Duration::ZERO,
+            PROBE_WAIT_BOUND,
+        );
+        assert_eq!(
+            again.as_deref(),
+            Some("no2"),
+            "a refusal is re-probed, not settled"
+        );
+        assert!(!state.lock().unwrap_or_else(|e| e.into_inner()).supported);
     }
 
     #[test]
     fn a_supported_probe_is_cached_as_none() {
-        let state = fresh();
+        let (state, cv) = fresh();
         assert_eq!(
-            cached_probe(&state, || ProbeResult::Supported, Duration::ZERO),
+            cached_probe(
+                &state,
+                &cv,
+                || ProbeResult::Supported,
+                Duration::ZERO,
+                PROBE_WAIT_BOUND
+            ),
             None
         );
         assert_eq!(
-            cached_probe(&state, || unreachable!("settled"), Duration::ZERO),
+            cached_probe(
+                &state,
+                &cv,
+                || unreachable!("settled"),
+                Duration::from_secs(30),
+                PROBE_WAIT_BOUND
+            ),
             None
         );
+    }
+
+    /// chela#910 T1 (fails on the old code, which cached the old `Definite` forever): a
+    /// kernel-stage denial is throttled like any other non-`Supported` result — reported
+    /// without re-probing inside the window, re-probed after it.
+    #[test]
+    fn failed_probe_is_reprobed_after_throttle() {
+        let probes = AtomicUsize::new(0);
+        let (state, cv) = fresh();
+        let denial = || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            classify_probe_exit(Some(1), "STAGE=userns\n", EPERM_LINE)
+        };
+        let first = cached_probe(
+            &state,
+            &cv,
+            denial,
+            Duration::from_secs(30),
+            PROBE_WAIT_BOUND,
+        );
+        assert!(first.is_some(), "fails closed: {first:?}");
+        let second = cached_probe(
+            &state,
+            &cv,
+            denial,
+            Duration::from_secs(30),
+            PROBE_WAIT_BOUND,
+        );
+        assert_eq!(
+            second, first,
+            "inside the throttle the denial is reported, not re-probed"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        let third = cached_probe(&state, &cv, denial, Duration::ZERO, PROBE_WAIT_BOUND);
+        assert!(third.is_some());
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "re-probed after the throttle"
+        );
+    }
+
+    /// chela#910 T2: `Supported` is the only result kept for the process.
+    #[test]
+    fn supported_is_cached_for_the_process() {
+        let probes = AtomicUsize::new(0);
+        let (state, cv) = fresh();
+        for _ in 0..5 {
+            assert_eq!(
+                cached_probe(
+                    &state,
+                    &cv,
+                    || {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        ProbeResult::Supported
+                    },
+                    Duration::ZERO,
+                    PROBE_WAIT_BOUND
+                ),
+                None
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "5 calls, one probe");
+    }
+
+    /// chela#910 T3: 4 concurrent first callers run ONE probe and share its result.
+    /// Mutation check: remove the `in_flight` wait in `cached_probe` and the count is > 1.
+    #[test]
+    fn concurrent_first_callers_run_one_probe() {
+        const CALLERS: usize = 4;
+        let probes = AtomicUsize::new(0);
+        let (state, cv) = fresh();
+        let barrier = Barrier::new(CALLERS);
+        let results: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..CALLERS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    results.lock().unwrap().push(cached_probe(
+                        &state,
+                        &cv,
+                        || {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(200));
+                            ProbeResult::Inconclusive("slow".into())
+                        },
+                        Duration::from_secs(30),
+                        PROBE_WAIT_BOUND,
+                    ));
+                });
+            }
+        });
+        let results = results.into_inner().unwrap();
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "one probe for {CALLERS} callers"
+        );
+        assert_eq!(results.len(), CALLERS);
+        assert!(
+            results.iter().all(|r| r.as_deref() == Some("slow")),
+            "{results:?}"
+        );
+    }
+
+    /// chela#910 T4: a waiter whose prober exceeds the bound returns "still running"
+    /// within the bound — and the prober's result is stored for later callers.
+    #[test]
+    fn waiter_returns_within_bound_when_prober_hangs() {
+        let (state, cv) = fresh();
+        let bound = Duration::from_millis(300);
+        let probe_started = Barrier::new(2);
+        let (prober_result, waited, waiter_elapsed) = std::thread::scope(|scope| {
+            let prober = scope.spawn(|| {
+                cached_probe(
+                    &state,
+                    &cv,
+                    || {
+                        probe_started.wait();
+                        std::thread::sleep(Duration::from_millis(900));
+                        ProbeResult::Inconclusive("late".into())
+                    },
+                    Duration::from_secs(30),
+                    bound,
+                )
+            });
+            // The barrier releases only once the prober's closure is RUNNING, which proves
+            // `in_flight` is set and the lock dropped — no sleep-and-hope.
+            probe_started.wait();
+            let started = Instant::now();
+            let waited = cached_probe(
+                &state,
+                &cv,
+                || unreachable!("the prober is in flight"),
+                Duration::from_secs(30),
+                bound,
+            );
+            let waiter_elapsed = started.elapsed();
+            (prober.join().unwrap(), waited, waiter_elapsed)
+        });
+        assert_eq!(
+            waited.as_deref(),
+            Some("filesystem confinement probe still running (will retry)"),
+            "{waited:?}"
+        );
+        assert!(
+            waiter_elapsed < bound + Duration::from_millis(200),
+            "{waiter_elapsed:?}"
+        );
+        assert_eq!(prober_result.as_deref(), Some("late"));
+        // When the prober finishes, its result is stored and a later call sees it.
+        let later = cached_probe(
+            &state,
+            &cv,
+            || unreachable!("stored by the prober"),
+            Duration::from_secs(30),
+            bound,
+        );
+        assert_eq!(later.as_deref(), Some("late"));
+    }
+
+    /// chela#910 T5: a panicking probe clears `in_flight` (drop guard), so the next caller
+    /// runs a new probe instead of waiting the full bound.
+    #[test]
+    fn prober_panic_clears_in_flight() {
+        let (state, cv) = fresh();
+        let bound = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cached_probe(
+                        &state,
+                        &cv,
+                        || panic!("probe exploded"),
+                        Duration::from_secs(30),
+                        bound,
+                    )
+                }));
+                assert!(caught.is_err(), "the probe must have panicked");
+            });
+        });
+        let started = Instant::now();
+        let reason = cached_probe(
+            &state,
+            &cv,
+            || ProbeResult::Inconclusive("after panic".into()),
+            Duration::ZERO,
+            bound,
+        );
+        assert_eq!(reason.as_deref(), Some("after panic"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited on a stale in_flight: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// chela#910 R1 review: a probe that panics must leave a fail-closed verdict behind.
+    /// The drop guard stores one on unwind, so the NEXT caller is served `Some(reason)`
+    /// from the throttle — never `None` (which downstream reads as `Supported` and would
+    /// skip the `CHELA_REQUIRE_CONFINEMENT` refusal). The closure below is unreachable
+    /// while the guard stores: if the store regresses, the test fails loudly here.
+    #[test]
+    fn panicking_prober_leaves_a_fail_closed_verdict() {
+        let (state, cv) = fresh();
+        let bound = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cached_probe(
+                        &state,
+                        &cv,
+                        || panic!("probe exploded"),
+                        Duration::from_secs(30),
+                        bound,
+                    )
+                }));
+                assert!(caught.is_err(), "the probe must have panicked");
+            });
+        });
+        let started = Instant::now();
+        let reason = cached_probe(
+            &state,
+            &cv,
+            || unreachable!("the synthetic verdict is served from the throttle"),
+            Duration::from_secs(30), // a real throttle: the stored verdict must be served
+            bound,
+        );
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("did not complete")),
+            "a panicked probe must fail closed for the next caller, got {reason:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "served from the throttle, not a re-probe: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// chela#910 R1 review: a waiter parked on an in-flight probe that PANICS fails
+    /// closed too — with the guard's unwind-store both interleavings (waiter parked on
+    /// the condvar, or waiter arriving just after the drop) read `Some(reason)`. The
+    /// barrier proves the prober's closure was RUNNING when the waiter entered; no
+    /// assertion depends on which side of the drop the waiter lands.
+    #[test]
+    fn panicking_prober_fails_closed_for_parked_waiters() {
+        let (state, cv) = fresh();
+        let bound = Duration::from_secs(5);
+        let probe_started = Barrier::new(2);
+        let (panicked, waited, waiter_elapsed) = std::thread::scope(|scope| {
+            let prober = scope.spawn(|| {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cached_probe(
+                        &state,
+                        &cv,
+                        || {
+                            probe_started.wait();
+                            panic!("probe exploded")
+                        },
+                        Duration::from_secs(30),
+                        bound,
+                    )
+                }));
+                caught.is_err()
+            });
+            // The barrier releases only once the prober's closure is RUNNING, so
+            // `in_flight` is provably set; whether the waiter parks on the condvar or
+            // arrives just after the drop, the verdict it reads is the stored one.
+            probe_started.wait();
+            let started = Instant::now();
+            let waited = cached_probe(
+                &state,
+                &cv,
+                || unreachable!("served from in_flight or the stored verdict"),
+                Duration::from_secs(30),
+                bound,
+            );
+            let waiter_elapsed = started.elapsed();
+            (prober.join().unwrap(), waited, waiter_elapsed)
+        });
+        assert!(panicked, "the prober must have panicked");
+        assert!(
+            waited
+                .as_deref()
+                .is_some_and(|r| r.contains("did not complete")),
+            "an unanswered probe must fail closed, got {waited:?}"
+        );
+        assert!(
+            waiter_elapsed < bound,
+            "released by the drop guard's notify, not the bound: {waiter_elapsed:?}"
+        );
+    }
+
+    /// chela#910 R1 review: the drop guard's notify RELEASES a parked waiter promptly
+    /// with the STORED result, not at the bound. Mutation check: delete the `notify_all`
+    /// from the guard and the waiter degrades to the bound wait ("still running") —
+    /// T3 cannot catch that on a loaded host (its non-prober threads arrive after the
+    /// store), this pins the release path directly. The result string is the
+    /// discriminator; the elapsed check is secondary.
+    #[test]
+    fn waiter_is_released_promptly_with_the_stored_result() {
+        let (state, cv) = fresh();
+        let bound = Duration::from_secs(5);
+        let probe_started = Barrier::new(2);
+        let (prober_result, waited, waiter_elapsed) = std::thread::scope(|scope| {
+            let prober = scope.spawn(|| {
+                cached_probe(
+                    &state,
+                    &cv,
+                    || {
+                        probe_started.wait();
+                        std::thread::sleep(Duration::from_millis(300));
+                        ProbeResult::Inconclusive("late".into())
+                    },
+                    Duration::from_secs(30),
+                    bound,
+                )
+            });
+            probe_started.wait();
+            let started = Instant::now();
+            let waited = cached_probe(
+                &state,
+                &cv,
+                || unreachable!("the prober is in flight"),
+                Duration::from_secs(30),
+                bound,
+            );
+            let waiter_elapsed = started.elapsed();
+            (prober.join().unwrap(), waited, waiter_elapsed)
+        });
+        assert_eq!(prober_result.as_deref(), Some("late"));
+        assert_eq!(
+            waited.as_deref(),
+            Some("late"),
+            "the notify must release the waiter with the stored result, not the bound"
+        );
+        assert!(
+            waiter_elapsed < bound,
+            "released promptly: {waiter_elapsed:?}"
+        );
+    }
+
+    /// chela#910 T6: consecutive probe dirs differ, and a dir that already exists is an
+    /// `Inconclusive` start failure, never a reuse. The seam hands the probe a
+    /// caller-chosen dir: the counter's next allocation is unknowable from outside, but
+    /// `create_dir` (not `create_dir_all`) is the property, and it is dir-agnostic.
+    #[test]
+    fn probe_dirs_are_unique_and_exclusive() {
+        let first = next_probe_dir();
+        let second = next_probe_dir();
+        assert_ne!(first, second, "consecutive allocations must differ");
+        let precreated = std::env::temp_dir().join(format!(
+            "chela-confine-probe-test-{}-taken",
+            std::process::id()
+        ));
+        std::fs::create_dir(&precreated).expect("pre-create");
+        let r = probe_confinement_at(
+            Path::new("/usr/bin/unshare"),
+            Path::new("/bin/sh"),
+            precreated.clone(),
+        );
+        let _ = std::fs::remove_dir_all(&precreated);
+        assert!(
+            matches!(r, ProbeResult::Inconclusive(ref m) if m.contains("could not start")),
+            "an existing dir is a start failure, not a reuse: {r:?}"
+        );
+    }
+
+    /// chela#910 T7 (seam): a child that never exits must not block the killer past the
+    /// reap deadline — it returns within the deadline and hands the child to the reaper.
+    #[test]
+    fn unreaped_child_does_not_block() {
+        struct NeverReaped;
+        impl Reap for NeverReaped {
+            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok(None) // never reaped, never errors
+            }
+        }
+        let started = Instant::now();
+        let reaped = reap_bounded(&mut NeverReaped, Duration::from_millis(200));
+        assert!(!reaped, "the fake child never exits");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// chela#910 T7 (real): `sleep 30` in its own group, killed — `kill_probe_group`
+    /// returns well under the unbounded `wait()` it used to block on, and the process is
+    /// gone. The old code's hang needs a D-state child that cannot be made on demand; the
+    /// seam test above covers that path.
+    #[test]
+    fn kill_probe_group_returns_promptly_and_reaps() {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").process_group(0);
+        let child = command.spawn().expect("spawn sleep 30");
+        let pid = child.id();
+        let started = Instant::now();
+        let _ = kill_probe_group(child);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let gone = (0..50).any(|_| {
+            let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| !s.contains(") Z "))
+                .unwrap_or(false);
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        assert!(gone, "pid {pid} outlived kill_probe_group");
     }
 
     #[test]
@@ -3341,7 +4203,11 @@ mod tests {
     #[test]
     fn host_side_spawns_go_through_one_helper() {
         let source = include_str!("sandbox.rs");
-        let production = &source[..source.find("#[cfg(test)]").expect("test module")];
+        // chela#910: the cut moved from the first `#[cfg(test)]` to the test module marker —
+        // the file now carries test-only seams (probe seeding, launcher-refusal force, warn
+        // counter) in production position, all `#[cfg(test)]`, none of them a Command
+        // constructor. The scan's intent is unchanged: production code, one Command::new.
+        let production = &source[..source.find("#[cfg(test)]\nmod ").expect("test module")];
         assert_eq!(
             production.matches("Command::new(").count(),
             1,
