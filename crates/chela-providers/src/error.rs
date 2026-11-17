@@ -125,6 +125,14 @@ pub enum ApiError {
         message: String,
     },
     InvalidSseFrame(&'static str),
+    /// chela#920 R1 M1: a value chela itself generated failed HTTP header
+    /// validation — a client-side defect, never a credential problem
+    /// (deliberately not `Auth`, which would send the operator to fix auth
+    /// for a key-format bug; the key is non-secret so the cause is named).
+    InvalidRequestHeader {
+        header: &'static str,
+        reason: String,
+    },
     BackoffOverflow {
         attempt: u32,
         base_delay: Duration,
@@ -193,6 +201,7 @@ impl ApiError {
             | Self::InvalidBaseUrl(_)
             | Self::Io(_)
             | Self::Json(_)
+            | Self::InvalidRequestHeader { .. }
             | Self::BackoffOverflow { .. } => false,
         }
     }
@@ -484,6 +493,9 @@ impl Display for ApiError {
                 write!(f, "stream error ({error_type}): {message}")
             }
             Self::InvalidSseFrame(message) => write!(f, "invalid sse frame: {message}"),
+            Self::InvalidRequestHeader { header, reason } => {
+                write!(f, "invalid request header {header}: {reason}")
+            }
             Self::BackoffOverflow {
                 attempt,
                 base_delay,

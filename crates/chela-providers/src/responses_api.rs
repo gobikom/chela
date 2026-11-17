@@ -15,8 +15,14 @@
 //! Constraints of the subscription endpoint: `store: false` is REQUIRED
 //! (400 otherwise), and `max_output_tokens` / `previous_response_id` are
 //! REJECTED (400 "Unsupported parameter") — neither is ever sent.
+//!
+//! Every request also carries a per-process cache-routing key (chela#905):
+//! `prompt_cache_key` in the body and the same value as the `session_id`
+//! header, from [`session_cache_key`], so one chela session sticks to one
+//! prompt-cache shard instead of re-billing the whole context on a miss.
 
 use std::io::Write;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chela_kernel::{AssistantEvent, TokenUsage};
@@ -33,6 +39,52 @@ const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex/responses"
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MODEL_PREFIX: &str = "chatgpt-codex/";
+
+/// Process-wide cache-routing key for every Responses API request
+/// (chela#905). One interactive chela process is one session, and every
+/// Codex client in the process (primary, `--fallback` / `/model`
+/// candidates, credential-reloaded) is a `ChatGptCodexRuntimeClient`
+/// reading this value, so all of them present the same key without extra
+/// plumbing — that is the whole point of keeping it process-global rather
+/// than per client.
+static SESSION_CACHE_KEY: OnceLock<String> = OnceLock::new();
+
+/// The cache-routing key for this process: random, non-empty, at most 64
+/// characters, `[A-Za-z0-9_-]` only (valid as both a JSON string and an
+/// HTTP header value), and constant for the life of the process. It holds
+/// no account id, path or secret — it is drawn from `/dev/urandom` and
+/// routes nothing but OpenAI's prompt-cache shard selection (chela#905).
+#[must_use]
+pub fn session_cache_key() -> &'static str {
+    SESSION_CACHE_KEY.get_or_init(|| match crate::oauth::generate_state() {
+        Ok(key) => key,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chatgpt-codex] warning: /dev/urandom unavailable ({e}); \
+                 prompt cache key uses a weaker fallback"
+            );
+            fallback_cache_key()
+        }
+    })
+}
+
+/// `/dev/urandom`-unavailable fallback: a `RandomState`-seeded hash over
+/// the pid and clock nanos. Still per-process and header-safe, just less
+/// uniformly random (chela#905 FAILURE_MODES).
+fn fallback_cache_key() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let mut hasher = RandomState::new().build_hasher();
+    std::process::id().hash(&mut hasher);
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    format!("chela-{:016x}{:08x}", hasher.finish(), std::process::id())
+}
 
 /// Streaming client for the ChatGPT/Codex Responses API.
 pub struct ResponsesApiClient {
@@ -51,6 +103,10 @@ pub struct ResponsesApiRequest {
     pub model: String,
     pub input: Vec<Value>,
     pub tools: Vec<Value>,
+    /// chela#905: cache-routing key; same for every request in a process.
+    /// Sent as body `prompt_cache_key` and header `session_id` on every
+    /// request — a keyless request is unrepresentable (chela#920 R1 M2).
+    pub prompt_cache_key: String,
 }
 
 impl ResponsesApiRequest {
@@ -105,40 +161,18 @@ impl ResponsesApiClient {
         &self,
         request: &ResponsesApiRequest,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let mut auth_value =
-            HeaderValue::from_str(&format!("Bearer {}", self.access_token.expose_secret()))
-                .map_err(|_| {
-                    ApiError::Auth(
-                        "the credential for the Authorization header cannot be sent as \
-                         an HTTP header value (its value is deliberately not reported)"
-                            .to_string(),
-                    )
-                })?;
-        auth_value.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth_value);
-        headers.insert(
-            "chatgpt-account-id",
-            HeaderValue::from_str(&self.account_id).map_err(|_| {
-                ApiError::Auth("chatgpt-account-id is not a valid header value".to_string())
-            })?,
-        );
-        headers.insert("originator", HeaderValue::from_static("pi"));
-        headers.insert(
-            "OpenAI-Beta",
-            HeaderValue::from_static("responses=experimental"),
-        );
-
         // A bare routing prefix (`chatgpt-codex/`) strips to an empty wire
         // model — reject it here rather than sending `"model": ""` and
-        // relying on the server's 400 (plan edge case, chela#222).
+        // relying on the server's 400 (plan edge case, chela#222). Kept
+        // before any header work so this error always surfaces first.
         if wire_model(&request.model).is_empty() {
             return Err(ApiError::Auth(format!(
                 "model {:?} has no model id after the routing prefix",
                 request.model
             )));
         }
+
+        let headers = self.request_headers(request)?;
 
         let effective_request;
         let req_ref = if let Some(ref redactor) = self.redactor {
@@ -245,6 +279,49 @@ impl ResponsesApiClient {
 
         Ok((events, completed))
     }
+
+    /// Build the request headers. Pure in everything but the credential —
+    /// testable without a network. Built from the ORIGINAL request (not the
+    /// redacted clone): both carry the same `prompt_cache_key`, but the
+    /// header must not depend on redaction being configured (chela#905).
+    fn request_headers(&self, request: &ResponsesApiRequest) -> Result<HeaderMap, ApiError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut auth_value =
+            HeaderValue::from_str(&format!("Bearer {}", self.access_token.expose_secret()))
+                .map_err(|_| {
+                    ApiError::Auth(
+                        "the credential for the Authorization header cannot be sent as \
+                         an HTTP header value (its value is deliberately not reported)"
+                            .to_string(),
+                    )
+                })?;
+        auth_value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_value);
+        headers.insert(
+            "chatgpt-account-id",
+            HeaderValue::from_str(&self.account_id).map_err(|_| {
+                ApiError::Auth("chatgpt-account-id is not a valid header value".to_string())
+            })?,
+        );
+        headers.insert("originator", HeaderValue::from_static("pi"));
+        headers.insert(
+            "OpenAI-Beta",
+            HeaderValue::from_static("responses=experimental"),
+        );
+        let key = &request.prompt_cache_key;
+        headers.insert(
+            "session_id",
+            HeaderValue::from_str(key).map_err(|error| ApiError::InvalidRequestHeader {
+                header: "session_id",
+                reason: format!(
+                    "prompt cache key of {} bytes failed header validation: {error}",
+                    key.len()
+                ),
+            })?,
+        );
+        Ok(headers)
+    }
 }
 
 /// Strip the routing prefix — the server wants the bare model id.
@@ -266,6 +343,7 @@ pub fn build_body(request: &ResponsesApiRequest) -> Value {
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(request.tools.clone());
     }
+    body["prompt_cache_key"] = Value::String(request.prompt_cache_key.clone());
     body
 }
 
@@ -616,6 +694,7 @@ mod tests {
             model: "chatgpt-codex/gpt-5.5".into(),
             input: vec![json!({ "role": "user", "content": "hi" })],
             tools: vec![],
+            prompt_cache_key: "k".to_string(),
         };
         let body = build_body(&request);
         assert_eq!(body["model"], "gpt-5.5");
@@ -623,6 +702,118 @@ mod tests {
         assert_eq!(body["stream"], true);
         assert!(body.get("max_output_tokens").is_none());
         assert!(body.get("previous_response_id").is_none());
+    }
+
+    fn request_with_key(key: &str) -> ResponsesApiRequest {
+        ResponsesApiRequest {
+            model: "chatgpt-codex/gpt-5.5".into(),
+            input: vec![json!({ "role": "user", "content": "hi" })],
+            tools: vec![],
+            prompt_cache_key: key.to_string(),
+        }
+    }
+
+    #[test]
+    fn build_body_sets_prompt_cache_key() {
+        let body = build_body(&request_with_key("k"));
+        assert_eq!(body["prompt_cache_key"], "k");
+        // Everything else unchanged.
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["model"], "gpt-5.5");
+    }
+
+    #[test]
+    fn session_cache_key_is_stable_and_header_safe() {
+        let first = session_cache_key();
+        let second = session_cache_key();
+        assert!(std::ptr::eq(first, second), "same &'static str");
+        assert_eq!(first, second);
+        assert!(!first.is_empty());
+        assert!(first.len() <= 64, "len {first} = {}", first.len());
+        HeaderValue::from_str(first).expect("header-safe");
+        assert!(
+            first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "base64url alphabet only: {first}"
+        );
+    }
+
+    #[test]
+    fn fallback_cache_key_is_stable_in_shape_and_header_safe() {
+        let key = fallback_cache_key();
+        assert!(!key.is_empty());
+        assert!(key.len() <= 64, "len {key} = {}", key.len());
+        HeaderValue::from_str(&key).expect("header-safe");
+        assert!(key.starts_with("chela-"), "{key}");
+        assert!(
+            key.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "header-safe alphabet: {key}"
+        );
+    }
+
+    #[test]
+    fn request_headers_carry_session_id_matching_body_key() {
+        let client = ResponsesApiClient::new(Credential::new("token"), "account".to_string());
+        let request = request_with_key("k");
+        let headers = client.request_headers(&request).expect("headers");
+        let body = build_body(&request);
+        assert_eq!(
+            headers.get("session_id").map(HeaderValue::as_ref),
+            Some(b"k".as_ref()),
+        );
+        assert_eq!(body["prompt_cache_key"], "k");
+        // `Authorization` stays sensitive; the routing key is NOT sensitive.
+        let auth = headers.get(AUTHORIZATION).expect("auth header");
+        assert!(auth.is_sensitive());
+        assert!(!headers
+            .get("session_id")
+            .expect("session_id")
+            .is_sensitive());
+    }
+
+    #[test]
+    fn invalid_session_id_header_is_not_an_auth_failure() {
+        // chela#920 R1 M1: a locally-generated key that fails header
+        // validation is a chela-side defect, not a credential problem —
+        // the error must not route to the auth/exit-3 path.
+        let client = ResponsesApiClient::new(Credential::new("token"), "account".to_string());
+        let request = request_with_key("bad\nkey");
+        let error = client
+            .request_headers(&request)
+            .expect_err("invalid header value must be rejected");
+        assert!(
+            matches!(error, ApiError::InvalidRequestHeader { .. }),
+            "got: {error:?}"
+        );
+        assert!(!error.is_auth_failure());
+        let message = error.to_string();
+        assert!(
+            message.contains("session_id"),
+            "message must name the header: {message}"
+        );
+        assert!(
+            message.contains(&request.prompt_cache_key.len().to_string()),
+            "message must name the key length: {message}"
+        );
+        assert!(
+            !message.contains("auth"),
+            "message must not present as an auth error: {message}"
+        );
+    }
+
+    #[test]
+    fn redaction_keeps_prompt_cache_key() {
+        let redactor = SecretRedactor::new(&std::collections::HashMap::from([(
+            "GH_TOKEN".to_string(),
+            "ghp_nevermatch123456".to_string(),
+        )]));
+        let mut request = request_with_key("abc-def_123");
+        request.redact_secrets(&redactor);
+        assert_eq!(request.prompt_cache_key, "abc-def_123");
+        assert_eq!(build_body(&request)["prompt_cache_key"], "abc-def_123");
     }
 
     #[test]
@@ -736,6 +927,7 @@ mod tests {
             model: "chatgpt-codex/".to_string(),
             input: vec![],
             tools: vec![],
+            prompt_cache_key: "k".to_string(),
         };
         let runtime = tokio::runtime::Runtime::new().expect("rt");
         let outcome = runtime.block_on(client.stream(&request));

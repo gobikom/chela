@@ -3984,6 +3984,51 @@ impl ChatGptCodexRuntimeClient {
         self.extra_tools = tools;
         self
     }
+
+    /// Build the Responses API request for one turn: join the system
+    /// sections, resolve the tool list, convert the messages. Pure in the
+    /// client's configuration — testable offline. chela#905: every request
+    /// carries the process-wide `prompt_cache_key` from
+    /// `session_cache_key()`, so primary, fallback/`/model` candidates and
+    /// credential-reloaded clients all route to the same cache shard.
+    fn build_request(
+        &self,
+        request: &ApiRequest,
+    ) -> chela_providers::responses_api::ResponsesApiRequest {
+        // chela#560 (C2): strip the internal boundary marker before joining.
+        let system = join_system_sections(&request.system_prompt);
+
+        let mut tools: Vec<ToolDefinition> =
+            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
+                .into_iter()
+                .map(|spec| ToolDefinition {
+                    name: spec.name.to_string(),
+                    description: Some(spec.description.to_string()),
+                    input_schema: spec.input_schema,
+                })
+                .collect();
+        for mcp_def in &self.extra_tools {
+            tools.push(ToolDefinition {
+                name: mcp_def.name.clone(),
+                description: Some(mcp_def.description.clone()),
+                input_schema: mcp_def.input_schema.clone(),
+            });
+        }
+
+        chela_providers::responses_api::ResponsesApiRequest {
+            model: self.model.clone(),
+            input: chela_providers::responses_api::messages_to_responses_input(
+                system.as_deref(),
+                &request.messages,
+                request.task_state.as_deref(),
+            ),
+            // `loop_config.max_output_tokens` is deliberately NOT mapped:
+            // the subscription endpoint rejects `max_output_tokens` with
+            // 400 "Unsupported parameter".
+            tools: chela_providers::responses_api::tools_to_responses(&tools),
+            prompt_cache_key: chela_providers::responses_api::session_cache_key().to_string(),
+        }
+    }
 }
 
 impl ApiClient for ChatGptCodexRuntimeClient {
@@ -4027,38 +4072,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-        // chela#560 (C2): strip the internal boundary marker before joining.
-        let system = join_system_sections(&request.system_prompt);
-
-        let mut tools: Vec<ToolDefinition> =
-            tool_specs_for_allowed_tools(Some(&self.allowed_tools))
-                .into_iter()
-                .map(|spec| ToolDefinition {
-                    name: spec.name.to_string(),
-                    description: Some(spec.description.to_string()),
-                    input_schema: spec.input_schema,
-                })
-                .collect();
-        for mcp_def in &self.extra_tools {
-            tools.push(ToolDefinition {
-                name: mcp_def.name.clone(),
-                description: Some(mcp_def.description.clone()),
-                input_schema: mcp_def.input_schema.clone(),
-            });
-        }
-
-        let responses_request = chela_providers::responses_api::ResponsesApiRequest {
-            model: self.model.clone(),
-            input: chela_providers::responses_api::messages_to_responses_input(
-                system.as_deref(),
-                &request.messages,
-                request.task_state.as_deref(),
-            ),
-            // `loop_config.max_output_tokens` is deliberately NOT mapped:
-            // the subscription endpoint rejects `max_output_tokens` with
-            // 400 "Unsupported parameter".
-            tools: chela_providers::responses_api::tools_to_responses(&tools),
-        };
+        let responses_request = self.build_request(&request);
 
         let (events, provider_finished) =
             block_on_interruptible(&self.runtime, self.client.stream(&responses_request))?
@@ -4091,6 +4105,79 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    /// chela#905 AC3: a primary-built client, an independently constructed
+    /// one (stand-in for a `build_bare_client` candidate, which needs auth
+    /// on disk) and one whose `client` field was replaced (stand-in for
+    /// `reload_credentials`, which also needs auth) all build requests with
+    /// the same process-wide `prompt_cache_key`.
+    #[test]
+    fn codex_requests_share_cache_key_across_client_instances() {
+        fn codex_client() -> super::ChatGptCodexRuntimeClient {
+            super::ChatGptCodexRuntimeClient::new_from_client(
+                chela_providers::responses_api::ResponsesApiClient::new(
+                    chela_providers::Credential::new("test-token"),
+                    "acct".to_string(),
+                ),
+                "codex-5",
+                LoopConfig::default(),
+                BTreeSet::new(),
+            )
+            .expect("local client construction cannot fail")
+        }
+        let request = super::ApiRequest {
+            system_prompt: vec!["sys".to_string()],
+            task_state: Some("[ ] AC1".to_string()),
+            messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
+        };
+        let primary = codex_client().build_request(&request);
+        let candidate = codex_client().build_request(&request);
+        let mut reloaded = codex_client();
+        reloaded.client = chela_providers::responses_api::ResponsesApiClient::new(
+            chela_providers::Credential::new("reload-token"),
+            "acct".to_string(),
+        );
+        let reloaded = reloaded.build_request(&request);
+        let expected = chela_providers::responses_api::session_cache_key();
+        assert_eq!(primary.prompt_cache_key, expected);
+        assert_eq!(candidate.prompt_cache_key, expected);
+        assert_eq!(reloaded.prompt_cache_key, expected);
+    }
+
+    /// chela#905 pure-move regression: `build_request` produces exactly the
+    /// `model` / `input` / `tools` that the old `stream` body built (system
+    /// at position 0, task state last), plus the new cache key.
+    #[test]
+    fn codex_build_request_matches_previous_stream_shape() {
+        let codex = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("test-token"),
+                "acct".to_string(),
+            ),
+            "codex-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail");
+        let request = super::ApiRequest {
+            system_prompt: vec!["sys".to_string()],
+            task_state: Some("[ ] AC1".to_string()),
+            messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
+        };
+        let built = codex.build_request(&request);
+        assert_eq!(built.model, "codex-5");
+        let system = super::join_system_sections(&request.system_prompt);
+        let expected_input = chela_providers::responses_api::messages_to_responses_input(
+            system.as_deref(),
+            &request.messages,
+            request.task_state.as_deref(),
+        );
+        assert_eq!(built.input, expected_input);
+        assert_eq!(built.input[0]["role"], "system");
+        assert_eq!(built.input.last().unwrap()["role"], "user");
+        let expected_tools = chela_providers::responses_api::tools_to_responses(&[]);
+        assert_eq!(built.tools, expected_tools);
+    }
+
     /// SO#1603 review R1: an unrun bash block is reported on both skill paths
     /// (raw pass-through and step-driven), and a skill with none carries no note.
     #[test]

@@ -576,7 +576,8 @@ chela-kernel = 10628
 # 13342 at this head, both via scripts/loc-gate.sh; PR rows above end at 13036 because the
 # #915 merge-main added no row on this side). No cap lowered.
 # 13342 + 40 -> 13382 (chela#878 R6, a loc_bump): the fallback-warning builder, the save-line helper and their unit tests. Measured 13342 at base aef762fa, 13382 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 13382
+# 13382 -> 13395 (chela#905, a loc_bump): build_request extracted verbatim from the Codex stream body plus the prompt_cache_key fill and two unit tests. Measured 13382 at base 36a80207, 13395 at this head, via scripts/loc-gate.sh, +13. No cap lowered.
+chela-tools = 13395
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -692,7 +693,9 @@ chela-tools = 13382
 # (`Box<dyn ApiClient>` is not `Send`). Measured 8280 at this PR's base
 # (origin/main post PR-B merge), 8300 at this head via scripts/loc-gate.sh,
 # +20. No cap lowered.
-chela-providers = 8300
+# 8300 -> 8371 (chela#905, a loc_bump): the session_cache_key generator with its urandom fallback, the prompt_cache_key request field, the extracted request_headers with the session_id insert, and their unit tests. Measured 8300 at base 36a80207, 8371 at this head, via scripts/loc-gate.sh, +71. No cap lowered.
+# 8371 -> 8386 (chela#905 R1 review fixes, a loc_bump): the InvalidRequestHeader error variant with its Display and is_retryable arms, the unconditional session_id insert with the new error mapping, and the invalid-key non-auth test. Measured 8371 at review head 672e6b44, 8386 at this head, via scripts/loc-gate.sh, +15. No cap lowered.
+chela-providers = 8386
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1628,8 +1631,10 @@ chela = 9269
 # on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 57617
+max = 57716
+# 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
 # 57576 + 41 -> 57617 (chela#878 R6, a loc_bump): exactly the chela-tools +40 and chela +1 raises above. Measured 57576 at base aef762fa, 57617 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
+# 57617 -> 57701 (chela#905, a loc_bump): exactly the chela-providers +71 and chela-tools +13 raises above. Measured 57617 at base 36a80207, 57701 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),
