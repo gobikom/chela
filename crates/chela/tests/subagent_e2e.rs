@@ -126,6 +126,7 @@ fn mock(
     child_delay: Duration,
     child_observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     mock_failed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    full_text_sabotage: Option<PathBuf>,
 ) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -138,6 +139,7 @@ fn mock(
             let child_started = child_started.clone();
             let child_observed = child_observed.clone();
             let mock_failed = mock_failed.clone();
+            let full_text_sabotage = full_text_sabotage.clone();
             std::thread::spawn(move || {
                 let Some(body) = read_request(&mut stream) else {
                     return;
@@ -151,6 +153,30 @@ fn mock(
                     let (started, ready) = &*child_started;
                     *started.lock().unwrap() = true;
                     ready.notify_all();
+                    // chela#878: make every scratch dir's `full.txt` a directory, so the
+                    // child's end-of-run save fails while `result.json` still works. This
+                    // runs before the first reply, so the failure is certain by the time
+                    // the child writes at its end.
+                    if let Some(tmp) = &full_text_sabotage {
+                        let entries =
+                            std::fs::read_dir(tmp).expect("sabotage: read the sandbox tmp dir");
+                        for entry in entries.flatten() {
+                            let scratch = entry.path();
+                            if scratch
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("chela-subagent-"))
+                            {
+                                // Re-runs on the child's later requests are expected; any
+                                // other failure must not pass as a silent no-op sabotage.
+                                if let Err(e) = std::fs::create_dir(scratch.join("full.txt")) {
+                                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                                        panic!("sabotage full.txt: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
                     std::thread::sleep(child_delay);
                 }
                 if parent && matches!(parent_mode, Parent::BackgroundThenDone) && results > 0 {
@@ -249,7 +275,7 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
         "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
     )
     .expect("definition");
-    let url = mock(mode, agent_input, child_delay, None, None);
+    let url = mock(mode, agent_input, child_delay, None, None, None);
     let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([
             "-p",
@@ -457,6 +483,7 @@ fn killing_the_parent_takes_the_subagent_with_it() {
         Duration::from_secs(60),
         None,
         None,
+        None,
     );
     let mut parent = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([
@@ -507,6 +534,152 @@ fn killing_the_parent_takes_the_subagent_with_it() {
 
 fn ts(event: &Value) -> String {
     event["ts"].as_str().unwrap_or_default().to_string()
+}
+
+/// chela#878: when the full-text save fails, the child warns on its stderr, the parent
+/// names the summary fallback itself, and the whole report is replaced by the cap.
+#[test]
+fn a_failed_full_text_save_warns_and_the_parent_still_gets_the_summary() {
+    let tag = "save-warn";
+    let root = std::env::temp_dir().join(format!("chela-750-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["home", "chela-home", "tmp", "work/.claude/agents"] {
+        std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+    }
+    std::fs::write(
+        root.join("work/.claude/agents/rev.md"),
+        "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
+    )
+    .expect("definition");
+    let url = mock(
+        Parent::One,
+        json!({"subagent_type": "rev", "description": "review", "prompt": "look"}),
+        Duration::ZERO,
+        None,
+        None,
+        Some(root.join("tmp")),
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "-p",
+            "go",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(root.join("work"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CHELA_HOME", root.join("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("CHELA_EVENT_LOG", "1")
+        .env("CHELA_AGENT_ID", "parent")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chela");
+    let stdout = {
+        let mut s = child.stdout.take().expect("stdout");
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    };
+    let parent_stderr = {
+        let mut s = child.stderr.take().expect("stderr");
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    };
+    // The child's stderr lands in its scratch dir's stderr.log, which the runner deletes
+    // with the scratch dir on drop — so the content is captured while the run is in
+    // flight. Once found, the file is held open: an open fd keeps reading it after the
+    // unlink, so the final drain after the parent exits is guaranteed complete.
+    let mut child_stderr_log = String::new();
+    let mut stderr_handle: Option<std::fs::File> = None;
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if stderr_handle.is_none() {
+            for entry in std::fs::read_dir(root.join("tmp"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if let Ok(f) = std::fs::File::open(entry.path().join("stderr.log")) {
+                    stderr_handle = Some(f);
+                }
+            }
+        }
+        if let Some(f) = stderr_handle.as_mut() {
+            // The fd reads INCREMENTS from its own position — append, never replace,
+            // or an early poll chunk would drop later content out of the log.
+            let mut buf = String::new();
+            let _ = f.read_to_string(&mut buf);
+            child_stderr_log.push_str(&buf);
+        }
+        if child.try_wait().expect("wait").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "parent did not exit within {LIMIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The child is reaped before the parent exits, so the log is complete — but the
+    // runner can close it after our last poll; drain once more for the tail.
+    if let Some(f) = stderr_handle.as_mut() {
+        let mut buf = String::new();
+        let _ = f.read_to_string(&mut buf);
+        child_stderr_log.push_str(&buf);
+    }
+    let stdout = stdout.join().expect("stdout reader");
+    let parent_stderr = parent_stderr.join().expect("stderr reader");
+
+    // The parent got a successful result, but not the full text: the capped summary.
+    let result = Run {
+        root: root.clone(),
+        stdout,
+    }
+    .parent_tool_result();
+    assert_eq!(result["is_error"], false, "{result}");
+    let output = result["output"].as_str().unwrap_or_default();
+    assert!(output.contains("long"), "{output}");
+    assert!(
+        !output.contains("child report END"),
+        "the full text must not survive a failed save: {output}"
+    );
+    assert!(
+        output.contains("the subagent's full text is unavailable"),
+        "the parent must name the summary fallback itself: {output}"
+    );
+    // chela#897 R6 (T2): the sabotage makes full.txt a directory, so the parent's own
+    // read fails non-NotFound — arm (a) must carry its cause end to end.
+    assert!(
+        output.contains("read failed:"),
+        "the read-failed arm must name the read error: {output}"
+    );
+    assert!(
+        output.contains("cut to the WorkerResult summary cap"),
+        "the truncation notice must still fire: {output}"
+    );
+
+    assert!(
+        child_stderr_log.contains("WARNING: subagent full-text not saved to"),
+        "no save warning in the child's stderr ({child_stderr_log:?}); parent stderr:\n{parent_stderr}"
+    );
+    assert!(child_stderr_log.contains("full.txt"), "{child_stderr_log}");
+    cleanup(&root);
 }
 
 /// B8, on the shipped binary: two `agent` calls in one assistant message run at the same
@@ -620,6 +793,7 @@ fn a_background_agent_still_running_at_done_does_not_outlive_the_parent() {
         Duration::from_secs(120),
         Some(child_observed.clone()),
         Some(mock_failed.clone()),
+        None,
     );
     let mut parent = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args([

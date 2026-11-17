@@ -508,6 +508,17 @@ chela-kernel = 10628
 # mechanical `rate_limit:` field added to existing ApiError::Api test literals
 # (error classification, part 1 of 3 stacked PRs). Measured 12374 at base (29509da),
 # 12380 at this head via scripts/loc-gate.sh, +6. No cap lowered.
+# 12380 -> 12387 (chela#878 review round 1, a loc_bump): the parent-side fallback — when the
+# subagent's full text is missing the runner now appends a 'warning: the subagent's full text
+# is unavailable — showing the summary' line to the tool output regardless of the truncation
+# flag (the child's own save warning dies with the Scratch dir; the ≤500-char-summary path had
+# no visible signal at all). Measured 12380 after merging origin/main (chela#882), 12387 at
+# this head via scripts/loc-gate.sh, +7. No code moved between crates.
+# 12387 -> 12409 (chela#878 round 2, the #912 review fix, a loc_bump): the parent no longer
+# swallows the result.json read and parse errors — a missing or unparseable result.json now
+# fails the tool with the path and the cause instead of a cause-free 'empty result' behind
+# which the fell_back warning was unreachable. Measured 12387 at the R2 head (e0d4bee5),
+# 12409 at this head via scripts/loc-gate.sh, +22. No code moved between crates.
 # 12380 -> 12416 (chela#882 PR-C, a loc_bump): `wrap_with_fallback` reads the
 # five new `rate_limit_*`/`retry_after_max_secs`/`provider_concurrency`
 # config keys and chains `.with_rate_limit_config(...)` and
@@ -528,6 +539,9 @@ chela-kernel = 10628
 # 12867 -> 12949 (chela#903 R4 re-plan, a loc_bump): the probe script tags its stages, the probe
 # runs in its own process group with a bounded drain, and the cache decision is a testable fn
 # with a 30s throttle. Measured 12949. No cap lowered.
+# 12949 -> 12978 (chela#878 on the post-#903 base, a loc_bump): this PR's two chela-tools
+# raises above, +29 over main at f492752. Measured 12978 at this head via
+# scripts/loc-gate.sh. No code moved between crates. No cap lowered.
 # 12949 -> 13174 (chela#910, a loc_bump): only Supported is cached; single-flight probe with a
 # unique dir and a bounded reap; the fail-open is warned and the require-confinement env
 # refuses; a refused launcher is a typed Err before spawn. Measured 13174 via
@@ -541,6 +555,12 @@ chela-kernel = 10628
 # (chela#903 sandbox launcher chain), both on the same 12380 base. Measured via
 # scripts/loc-gate.sh on the merged tree. No cap lowered. No product change — mechanical
 # ceiling sync only.
+# 13014 -> 13036 (chela#878 R3 review fixes, a loc_bump): the full-text read keeps its
+# NotFound-as-normal-fallback case but names any other read failure in the parent warning,
+# the empty-summary error carries the child's stderr tail, and the result.json parse-error
+# arm gets its unit test, +22 (review #897 R3: silent-failure-hunter and code-reviewer
+# findings). Measured 13014 at the merge head (4562e46), 13036 at this head via
+# scripts/loc-gate.sh. No cap lowered.
 # 13228+12985-12949 -> 13264 (chela#910 merge of origin/main, a loc_bump): this PR's
 # own 13228 (chela#910 R1 fix round) and main's independently-merged 12985 (the chela#913
 # sync of chela#882 PR-C +36) both trace back to the shared 12949 base; the merged tree
@@ -552,7 +572,11 @@ chela-kernel = 10628
 # non-panicking stderr write with seen-before-write ordering; the double-resolve test and
 # its verdict-sequence seam are cfg(test) (excluded). Measured 13291 via scripts/loc-gate.sh.
 # No cap lowered.
-chela-tools = 13291
+# 13036 + main's 306 chela#910 raise via #915 -> 13342 (measured 13291 at main 0e503eab,
+# 13342 at this head, both via scripts/loc-gate.sh; PR rows above end at 13036 because the
+# #915 merge-main added no row on this side). No cap lowered.
+# 13342 + 40 -> 13382 (chela#878 R6, a loc_bump): the fallback-warning builder, the save-line helper and their unit tests. Measured 13342 at base aef762fa, 13382 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 13382
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1288,7 +1312,10 @@ chela-tui = 4500
 # tests. Measured 9217 at this review-fix head (post cargo fmt), via
 # loc-gate.sh. No other cap moved.
 # 9230 -> 9255 (agent-devops#1382 PR-B, a loc_bump): Passes the registry table to the runtime and usage ledger; the cost line names the source once per registry-priced model. Measured 9230 at the base (c5cca15), 9255 at this head via scripts/loc-gate.sh, +25. No code moved between crates.
-chela = 9255
+# 9255 -> 9260 (chela#878, a loc_bump): the silent fs::write on the subagent full-text save becomes a surfaced stderr warning. Measured 9255 at the base (origin/main 29509da), 9260 at this head via scripts/loc-gate.sh, +5. Exact, no headroom. No code moved between crates.
+# 9260 -> 9268 (chela#878 review round 1, a loc_bump): the child now sets WorkerResult.truncated from the full report length when last_assistant_text pre-capped the summary at SUMMARY_MAX (new_capped never saw that cut, so the parent's cap warning could never fire on the text-report path). Measured 9260 at the interim head b4065b9, 9268 at this head via scripts/loc-gate.sh, +8. No code moved between crates.
+# 9268 + 1 -> 9269 (chela#878 R6, a loc_bump): the coupling comment above the child's save-failure eprintln. Measured 9268 at base aef762fa, 9269 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 9269
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1537,6 +1564,11 @@ chela = 9255
 # single-line patch — the 3rd round in the "doc text claims PR-B behaviour is
 # active" family). Measured 56150 at this PR's prior head, 56158 at this head
 # via scripts/loc-gate.sh. No cap lowered.
+# 56158 -> 56178 (chela#878 review round 1): the chela-tools (+7) and chela
+# (+8, on top of the pre-#882 +5) raises of this PR, +20 over the merged
+# main at the time. Measured 56158 after merging origin/main (chela#882
+# PR-A), 56178 at that head via scripts/loc-gate.sh. Measured again on the
+# post-PR-B base in the row below. No cap lowered.
 # 56158 -> 56411 (chela#887 PR-3a re-route, a loc_bump): the chela-tools +253 above. Measured
 # 56411 at this head via scripts/loc-gate.sh. No cap lowered.
 # 56411 -> 56548 (chela#887 PR-3a Revision 2, a loc_bump): the chela-tools +137 above. Measured
@@ -1553,6 +1585,10 @@ chela = 9255
 # above (+11), the concurrency_key Box-forwarding fix. Measured 56486 at
 # this PR's prior head, 56497 at this head via scripts/loc-gate.sh.
 # No cap lowered.
+# 56497 -> 56539 (chela#878 round 2, the #912 review fix plus the #878
+# raises restated on the post-PR-B base): the chela-tools raise of the
+# result.json read/parse fix below. Measured 56539 at this head via
+# scripts/loc-gate.sh. No cap lowered.
 # 57066 -> 57291 (chela#910, a loc_bump): exactly the chela-tools raise above (+225).
 # Measured 57291 via scripts/loc-gate.sh. No cap lowered. (History line lives above the
 # section: the gate reads the total max within two lines of its header.)
@@ -1564,10 +1600,21 @@ chela = 9255
 # test seam — the last 2 of 3 stacked PRs plus #907). Measured 56497 at
 # this PR's base (origin/main post PR-B merge), 56637 at this head via
 # scripts/loc-gate.sh. No cap lowered.
+# 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
+# 57066 -> 57108 (chela#878 rounds 1 and 2 on the post-#903 base, a loc_bump): the chela-tools
+# +29 and chela +20 of this PR. Measured 57108 at this head via
+# scripts/loc-gate.sh. No cap lowered.
 # 56637 -> 57206 (chela#913 merge of origin/main, a loc_bump): this PR's
 # own 56637 (chela#882 PR-C) and main's independently-merged 57066 (chela#903) both trace back
 # to the shared 56497 base; the merged tree stacks both deltas. Measured via scripts/loc-gate.sh
 # on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
+# 57108 (this PR's #878 head) + 140 (chela#882 PR-C via #913) -> 57248 (the #913/#914/#916
+# merge into this branch): this PR's 57108 and main's 57206 both trace back to the shared
+# 57066 base; the merged tree stacks both deltas. Measured via scripts/loc-gate.sh on the
+# merged tree. No cap lowered. No product change — mechanical ceiling sync only.
+# 57248 -> 57270 (chela#878 R3 review fixes, a loc_bump): exactly the chela-tools +22
+# above (silent-failure-hunter and code-reviewer R3 findings). Measured 57248 at the
+# merge head (4562e46), 57270 at this head via scripts/loc-gate.sh. No cap lowered.
 # 57345+57206-57066 -> 57485 (chela#910 merge of origin/main, a loc_bump): this PR's
 # own 57345 (chela#910 R1 fix round) and main's independently-merged 57206 (the chela#913
 # sync of chela#882 PR-C +140) both trace back to the shared 57066 base; the merged tree
@@ -1575,9 +1622,14 @@ chela = 9255
 # lowered. No product change — mechanical ceiling sync only.
 # 57485 -> 57512 (chela#910 R2 fix round, a loc_bump): exactly the chela-tools raise
 # above (+27). Measured 57512 via scripts/loc-gate.sh. No cap lowered.
+# 57270 (this PR's R3-fix head) + main's 306 chela#910 R2 raise (via #915) -> 57576
+# (the #915 merge into this branch): this PR's 57270 and main's 57512 both trace back to
+# the shared 57206 base; the merged tree stacks both deltas. Measured via scripts/loc-gate.sh
+# on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 57512
+max = 57617
+# 57576 + 41 -> 57617 (chela#878 R6, a loc_bump): exactly the chela-tools +40 and chela +1 raises above. Measured 57576 at base aef762fa, 57617 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.
 # 55310 -> 55360 (chela#876 PR-A review-fix round 1): exactly the chela crate raise in the
 # review-fix round (9130 -> 9180). Measured 55327 at the review-fix head (post cargo fmt),

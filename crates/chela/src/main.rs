@@ -4291,12 +4291,20 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     .unwrap_or_default();
                 // chela#750 review F6: WorkerResult caps the summary at 500 characters, which
                 // would cut a subagent's report. The agent tool names a file for the full text.
+                // chela#878: last_assistant_text pre-caps its fallback at SUMMARY_MAX, so
+                // new_capped never sees a cut — flag it from the full report length instead.
+                let report = summary
+                    .done_summary()
+                    .or_else(|| summary.last_assistant_text(usize::MAX));
+                // chela#897 R6: the agent tool lifts this exact line from the child's stderr log to name the fallback cause; keep byte-identical.
                 if let Some(path) = std::env::var_os("CHELA_SUBAGENT_FULL_TEXT") {
-                    let full = summary
-                        .done_summary()
-                        .or_else(|| summary.last_assistant_text(usize::MAX));
-                    if let Some(text) = full {
-                        let _ = std::fs::write(path, text);
+                    if let Some(text) = &report {
+                        if let Err(e) = std::fs::write(&path, text) {
+                            eprintln!(
+                                "[chela] WARNING: subagent full-text not saved to {}: {e}",
+                                path.display()
+                            );
+                        }
                     }
                 }
                 let cwd_now = current_cwd_string();
@@ -4329,6 +4337,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     cwd: &cwd_now,
                 });
                 result.chain_depth = chain_depth;
+                if report
+                    .as_ref()
+                    .is_some_and(|t| t.chars().count() > SUMMARY_MAX)
+                {
+                    result.truncated = true;
+                }
                 let json = match result.to_json_string() {
                     Ok(j) => j,
                     Err(e) => {

@@ -413,9 +413,11 @@ impl SubagentContext {
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_log_in(&self.logs(), pid);
-        let result: Option<ChildResult> = std::fs::read_to_string(&result_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
+        let result_read = std::fs::read_to_string(&result_path);
+        let result: Option<ChildResult> = match &result_read {
+            Ok(text) => serde_json::from_str(text).ok(),
+            Err(_) => None,
+        };
         let cost = result
             .as_ref()
             .and_then(|r| r.cost.as_ref())
@@ -452,16 +454,52 @@ impl SubagentContext {
             let tail = tail_of(&stderr_path);
             return fail("error", format!("child {how}: {tail}"));
         }
+        // chela#912 (review #897 R2): distinguish a read or parse failure from a
+        // genuinely empty summary — a swallowed error here makes the fell_back
+        // warning unreachable and hides the cause behind one "empty result".
+        let result = match result_read {
+            Ok(text) => match serde_json::from_str::<ChildResult>(&text) {
+                Ok(r) => r,
+                Err(e) => {
+                    return fail(
+                        "error",
+                        format!("result.json unparseable at {}: {e}", result_path.display()),
+                    )
+                }
+            },
+            Err(e) => {
+                return fail(
+                    "error",
+                    format!("cannot read result.json at {}: {e}", result_path.display()),
+                )
+            }
+        };
         // The full final text, when the child wrote it (capped at 256 KiB); else the
-        // 500-character WorkerResult summary, flagged when it was cut.
-        let full = std::fs::read(&full_text_path)
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned())
-            .filter(|t| !t.trim().is_empty());
-        let truncated = full.is_none() && result.as_ref().is_some_and(|r| r.truncated);
-        let summary = full.unwrap_or_else(|| result.map(|r| r.summary).unwrap_or_default());
+        // 500-character WorkerResult summary, flagged when it was cut. An absent file
+        // is the normal fell-back case; any other read failure is named in the warning
+        // below rather than looking like a save the child skipped.
+        let mut read_error = None;
+        let full = match std::fs::read(&full_text_path) {
+            Ok(b) => Some(String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned())
+                .filter(|t| !t.trim().is_empty()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                read_error = Some(e);
+                None
+            }
+        };
+        let fell_back = full.is_none();
+        let truncated = fell_back && result.truncated;
+        let summary = full.unwrap_or(result.summary);
         if summary.trim().is_empty() {
-            return fail("error", "empty result".to_string());
+            // chela#897 R3 (silent-failure-hunter): the child's "no summary extractable"
+            // diagnostic dies with the Scratch dir on this path — carry its stderr tail
+            // the way the non-zero-exit path already does.
+            let tail = tail_of(&stderr_path);
+            if tail.is_empty() {
+                return fail("error", "empty result".to_string());
+            }
+            return fail("error", format!("empty result: {tail}"));
         }
         finish("ok");
         let mut out = format!("[subagent {} · {model}", def.name);
@@ -473,6 +511,16 @@ impl SubagentContext {
             out.push_str(&format!(
                 "\n[warning: tools not available to this subagent and dropped: {}]",
                 dropped.join(", ")
+            ));
+        }
+        if fell_back {
+            // chela#878: the child's save warning dies with the Scratch dir — the parent names the fallback.
+            // chela#897 R3 (silent-failure-hunter): a read failure is not a save failure —
+            // an unreadable full text must not read as one the child skipped.
+            // chela#897 R6: one builder for every arm, so the fallback always names a cause.
+            out.push_str(&format!(
+                "\n{}",
+                fallback_warning(read_error.as_ref(), &stderr_path)
             ));
         }
         if truncated {
@@ -618,6 +666,51 @@ fn find_log_in(logs: &Path, pid: u32) -> Option<String> {
                 .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
         })
         .map(|p| p.display().to_string())
+}
+
+/// The child's save-failure line, taken from its stderr log while the scratch dir
+/// still exists (read before `Scratch` drops). Returns the LAST line containing
+/// `subagent full-text not saved to`, with the `[chela] WARNING: ` prefix stripped
+/// and capped at 512 bytes on a char boundary. `Err` = the log itself could not be
+/// read; `Ok(None)` = the log has no such line.
+fn save_failure_line(path: &Path) -> Result<Option<String>, std::io::Error> {
+    const SAVE_LINE_CAP: usize = 512;
+    let marker = "subagent full-text not saved to";
+    let text = std::fs::read_to_string(path)?;
+    let line = text.lines().rev().find(|l| l.contains(marker)).map(|l| {
+        l.trim()
+            .strip_prefix("[chela] WARNING: ")
+            .unwrap_or(l.trim())
+    });
+    Ok(line.map(|l| {
+        if l.len() <= SAVE_LINE_CAP {
+            l.to_string()
+        } else {
+            let mut end = SAVE_LINE_CAP;
+            while !l.is_char_boundary(end) {
+                end -= 1;
+            }
+            l[..end].to_string()
+        }
+    }))
+}
+
+/// The one builder of the subagent summary-fallback warning (chela#897 R6). Arms in
+/// priority order: (a) the parent's own read error; else (b) the child's save-failure
+/// line from its stderr log; else (c) `no cause recorded` (or `stderr log unreadable`
+/// when the log itself cannot be read). The child's side of the coupling is the
+/// byte-identical `[chela] WARNING: subagent full-text not saved to` eprintln in
+/// main.rs — rewording it drops the cause from arm (b), which T1 pins.
+fn fallback_warning(read_error: Option<&std::io::Error>, stderr_path: &Path) -> String {
+    let base = "[warning: the subagent's full text is unavailable — showing the summary]";
+    if let Some(e) = read_error {
+        return format!("{base} (read failed: {e})");
+    }
+    match save_failure_line(stderr_path) {
+        Ok(Some(line)) => format!("{base} ({line})"),
+        Ok(None) => format!("{base} (no cause recorded)"),
+        Err(e) => format!("{base} (no cause recorded; stderr log unreadable: {e})"),
+    }
 }
 
 #[cfg(test)]
@@ -928,7 +1021,21 @@ mod tests {
             .run_blocking("c", CALL)
             .expect_err("missing")
             .to_string();
-        assert!(error.contains("empty result"), "{error}");
+        // chela#912: a child that exits 0 without writing result.json is a read
+        // failure, not a summary the parent chose to show — name the missing file.
+        assert!(error.contains("cannot read result.json"), "{error}");
+        let h = Fixture::new(
+            "garbage",
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+             echo 'not json' > \"$R\"",
+        );
+        let error = h
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("garbage")
+            .to_string();
+        // chela#897 R3 (code-reviewer): the parse-error arm is as loud as the read arm.
+        assert!(error.contains("result.json unparseable at"), "{error}");
     }
 
     #[test]
@@ -1173,5 +1280,102 @@ mod tests {
             matches!(&notes[1], SubagentNote::End { call_id, status: "error", .. }
             if call_id == "toolu_7")
         );
+    }
+
+    fn stderr_log(tag: &str, content: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("chela-897-r6-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let path = dir.join("stderr.log");
+        std::fs::write(&path, content).expect("write stderr log");
+        path
+    }
+
+    const SAVE_LINE: &str =
+        "[chela] WARNING: subagent full-text not saved to /tmp/x/full.txt: Is a directory (os error 21)";
+
+    /// T1 (chela#897 R6): save failed, parent read fine — the warning carries the
+    /// child's save line with the OS error text, without the child's prefix.
+    #[test]
+    fn fallback_warning_names_the_child_save_line_when_the_parent_read_is_fine() {
+        let path = stderr_log("t1", &format!("noise before\n{SAVE_LINE}\nnoise after\n"));
+        let w = fallback_warning(None, &path);
+        assert!(w.contains("full-text not saved to"), "{w}");
+        assert!(w.contains("os error 21"), "{w}");
+        assert!(!w.contains("[chela] WARNING:"), "{w}");
+        assert!(!w.contains("(read failed:"), "{w}");
+        let dir = path.parent().expect("parent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// T3 (chela#897 R6): no matching save line and no read error — the cause-free
+    /// warning is replaced by the literal `no cause recorded`.
+    #[test]
+    fn fallback_warning_says_no_cause_recorded_without_a_save_line() {
+        let path = stderr_log("t3", "an unrelated child line\nanother one\n");
+        let w = fallback_warning(None, &path);
+        assert!(w.contains("(no cause recorded)"), "{w}");
+        let dir = path.parent().expect("parent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// T4 (chela#897 R6): the matching line comes early in a log larger than
+    /// STDERR_TAIL — a plain `tail_of` would miss it; the helper must not.
+    #[test]
+    fn save_failure_line_is_found_even_when_a_tail_would_miss_it() {
+        let filler = "x".repeat(4096);
+        let path = stderr_log(
+            "t4",
+            &format!("subagent full-text not saved to /tmp/early: boom\n{filler}\n"),
+        );
+        let line = save_failure_line(&path)
+            .expect("log readable")
+            .expect("save line present");
+        assert!(line.contains("/tmp/early"), "{line}");
+        let dir = path.parent().expect("parent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Priority (chela#897 R6): with both a read error and a save line, arm (a) wins.
+    #[test]
+    fn a_read_error_wins_over_the_child_save_line() {
+        let path = stderr_log("prio", &format!("{SAVE_LINE}\n"));
+        let e = std::io::Error::from_raw_os_error(21);
+        let w = fallback_warning(Some(&e), &path);
+        assert!(w.contains("(read failed:"), "{w}");
+        assert!(!w.contains("full-text not saved to"), "{w}");
+        let dir = path.parent().expect("parent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The stderr log itself is unreadable — the cause is named, never a silent empty.
+    #[test]
+    fn fallback_warning_names_an_unreadable_stderr_log() {
+        let path = std::env::temp_dir()
+            .join(format!("chela-897-r6-missing-{}", std::process::id()))
+            .join("no-such-dir")
+            .join("stderr.log");
+        let w = fallback_warning(None, &path);
+        assert!(
+            w.contains("(no cause recorded; stderr log unreadable:"),
+            "{w}"
+        );
+    }
+
+    /// Design 1's cap: a save line longer than 512 bytes is cut on a char boundary.
+    #[test]
+    fn save_failure_line_is_capped_at_512_bytes_on_a_char_boundary() {
+        let long = format!(
+            "subagent full-text not saved to /p: {}\u{2026}",
+            "\u{e9}".repeat(600)
+        );
+        let path = stderr_log("cap", &long);
+        let line = save_failure_line(&path)
+            .expect("log readable")
+            .expect("save line present");
+        assert!(line.len() <= 512, "{}", line.len());
+        assert!(line.is_char_boundary(line.len()));
+        let dir = path.parent().expect("parent");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
