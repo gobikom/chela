@@ -72,6 +72,8 @@ jobs:
       # env!("CARGO_MANIFEST_DIR") baked to the other checkout (run 38374250347). The logic and
       # its refusals live in the script, so this run: text reads no runner variable and
       # local-gates can reproduce the step. Self-test: ci/test-ci-target-dir.sh.
+      # The script also caps the dir at CHELA_CI_TARGET_CAP_MB MB (default 16384) before any
+      # cargo command runs — agent-devops#1347 item 2.
       - name: ensure cargo target cache dir
         run: bash scripts/ci-target-dir.sh
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the

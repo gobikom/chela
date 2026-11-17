@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Self-test for scripts/ci-target-dir.sh (chela#708): each arm, and every refusal, observed.
+# agent-devops#1347 item 2: the CI-arm cap — under/at/over, the trim order, every refusal
+# (bad cap values, symlinks, a missing du) — T1-T8 below. Sizes use whole 1M files so
+# `du -sm`, which rounds the total up, is deterministic on any block size.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/ci-target-dir.sh"
@@ -74,6 +77,228 @@ fi
 if run "local-not-true" 0 GITHUB_ACTIONS=false RUNNER_NAME=goko-runner-chela; then
   if grep -q 'local run' <<<"$OUT"; then pass "local-not-true: GITHUB_ACTIONS=false takes the local arm"
   else fail "local-not-true: wrong arm: $OUT"; fi
+fi
+
+# --- agent-devops#1347 item 2: the cap on the CI arm -------------------------
+# Each case rebuilds a fresh $HOME/.cache/chela-ci/$RUNNER/target under SCRATCH. One
+# helper builds exactly-1M files: du -sm rounds the TOTAL up, so with 1M files and >=1M
+# margins the observed MB is the same on 4K and 64K filesystems alike.
+mfile() { head -c 1048576 /dev/zero > "$1"; }
+fresh_cap_case() { # fresh home + empty GITHUB_ENV; sets runner/dir/envf
+  rm -rf -- "${SCRATCH:?}/home/.cache"
+  envf="$SCRATCH/env-cap"; : > "$envf"
+  runner=goko-runner-chela
+  dir="$SCRATCH/home/.cache/chela-ci/$runner/target"
+}
+
+# T1: under the cap — nothing removed; the log states the size and the cap.
+fresh_cap_case
+mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
+if run cap-T1-under 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=5; then
+  if ! grep -qF 'cargo target dir for runner goko-runner-chela: 2M (cap 5M)' <<<"$OUT"; then
+    fail "cap-T1: size-and-cap log line missing: $OUT"
+  elif [ ! -f "$dir/debug/deps/a" ]; then
+    fail "cap-T1: a file was removed under the cap"
+  else pass "cap-T1: 2M under cap 5M — untouched, size and cap logged"; fi
+fi
+
+# T2: over the cap, and incremental/ alone brings it under — deps/ is kept.
+fresh_cap_case
+mkdir -p "$dir/debug/incremental" "$dir/debug/deps" "$dir/release/incremental"
+for f in f1 f2 f3; do mfile "$dir/debug/incremental/$f"; done
+mfile "$dir/release/incremental/r1"
+for f in a b c; do mfile "$dir/debug/deps/$f"; done
+if run cap-T2-incremental 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=5; then
+  if [ -e "$dir/debug/incremental" ] || [ -e "$dir/release/incremental" ]; then
+    fail "cap-T2: incremental dirs were not removed"
+  elif [ ! -f "$dir/debug/deps/a" ]; then
+    fail "cap-T2: deps/ was removed"
+  elif ! grep -qF '8M > cap 5M; removed incremental -> 4M' <<<"$OUT"; then
+    fail "cap-T2: trim log line missing: $OUT"
+  elif ! grep -q '^CARGO_TARGET_DIR=' "$envf"; then
+    fail "cap-T2: GITHUB_ENV was not written"
+  else pass "cap-T2: 8M -> 4M via incremental, deps/ kept, exported"; fi
+fi
+
+# T3: over the cap with nothing incremental to drop — the dir is emptied but stays a dir,
+# and the export still happens (a cold build, not a broken job).
+fresh_cap_case
+mkdir -p "$dir/debug/deps"
+for i in 1 2 3 4 5 6 7; do mfile "$dir/debug/deps/a$i"; done
+if run cap-T3-emptied 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=5; then
+  if [ ! -d "$dir" ]; then
+    fail "cap-T3: the target dir itself was removed"
+  elif [ -n "$(find "$dir" -mindepth 1 -print -quit)" ]; then
+    fail "cap-T3: the dir was not emptied"
+  elif ! grep -qF '8M > cap 5M; emptied -> 1M' <<<"$OUT"; then
+    fail "cap-T3: emptied log line missing: $OUT"
+  elif ! grep -q '^CARGO_TARGET_DIR=' "$envf"; then
+    fail "cap-T3: GITHUB_ENV was not written"
+  else pass "cap-T3: 8M -> emptied (dir kept), exported"; fi
+fi
+
+# T4: exactly at the cap — the comparison is `>`, so the dir is untouched.
+fresh_cap_case
+mkdir -p "$dir/debug/deps"
+for i in 1 2 3; do mfile "$dir/debug/deps/a$i"; done
+if run cap-T4-at-cap 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=4; then
+  if [ ! -f "$dir/debug/deps/a1" ]; then
+    fail "cap-T4: a dir at exactly the cap was trimmed"
+  elif ! grep -qF 'cargo target dir for runner goko-runner-chela: 4M (cap 4M)' <<<"$OUT"; then
+    fail "cap-T4: size-and-cap log line missing: $OUT"
+  else pass "cap-T4: 4M at cap 4M — untouched (> comparison)"; fi
+fi
+
+# T5: a cap that is not 1..9999999 MB — 0, abc, -5, empty — fails the job and removes
+# nothing. Set-but-empty is a typo, not "use the default": the default must come from the
+# variable being UNSET, which the next case pins at 16384.
+for bad in 0 abc -5 ''; do
+  fresh_cap_case
+  mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
+  label=$(printf '%q' "$bad")
+  if run "cap-T5-bad-$label" 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB="$bad"; then
+    if [ ! -f "$dir/debug/deps/a" ]; then
+      fail "cap-T5-bad-$label: a file was removed despite refusing the cap"
+    elif [ -s "$envf" ]; then
+      fail "cap-T5-bad-$label: GITHUB_ENV was written despite refusing the cap"
+    elif ! grep -q '::error::' <<<"$OUT"; then
+      fail "cap-T5-bad-$label: no ::error:: annotation: $OUT"
+    else pass "cap-T5-bad-$label: refused, nothing removed"; fi
+  fi
+done
+fresh_cap_case
+if run cap-T5-unset-default 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if grep -qF 'cap 16384M' <<<"$OUT"; then
+    pass "cap-T5-unset: unset CHELA_CI_TARGET_CAP_MB means the 16384 default"
+  else fail "cap-T5-unset: default cap not logged: $OUT"; fi
+fi
+
+# T6: a symlink at the target dir or its parent is refused — never rm through a link.
+fresh_cap_case
+mkdir -p "$SCRATCH/real-target/debug/deps"; mfile "$SCRATCH/real-target/debug/deps/a"
+mkdir -p "$(dirname "$dir")"; ln -s "$SCRATCH/real-target" "$dir"
+if run cap-T6-dir-symlink 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if [ ! -f "$SCRATCH/real-target/debug/deps/a" ]; then
+    fail "cap-T6-dir-symlink: the link target was modified"
+  elif [ ! -L "$dir" ]; then
+    fail "cap-T6-dir-symlink: the symlink did not survive"
+  else pass "cap-T6-dir-symlink: refused, link target untouched"; fi
+fi
+fresh_cap_case
+mkdir -p "$SCRATCH/real-parent/target"; mfile "$SCRATCH/real-parent/target/keep"
+mkdir -p "$SCRATCH/home/.cache/chela-ci"; ln -s "$SCRATCH/real-parent" "$SCRATCH/home/.cache/chela-ci/$runner"
+if run cap-T6-parent-symlink 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if [ ! -f "$SCRATCH/real-parent/target/keep" ]; then
+    fail "cap-T6-parent-symlink: the link target was modified"
+  elif [ ! -L "$SCRATCH/home/.cache/chela-ci/$runner" ]; then
+    fail "cap-T6-parent-symlink: the symlink did not survive"
+  else pass "cap-T6-parent-symlink: refused, link target untouched"; fi
+fi
+
+# T7: du itself is unavailable — the job continues (a size probe must not fail the build),
+# the skip is a ::warning:: in the log, and nothing is removed. The cap is set below what
+# the tree measures, so this only passes because the size is unknown.
+fresh_cap_case
+mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
+DUSHIM="$SCRATCH/du-shim"; mkdir -p "$DUSHIM"
+printf '#!/bin/sh\necho "du: simulated unavailable" >&2\nexit 1\n' > "$DUSHIM/du"; chmod +x "$DUSHIM/du"
+if run cap-T7-du-missing 0 PATH="$DUSHIM:$PATH" GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=1; then
+  if ! grep -q '::warning::' <<<"$OUT"; then
+    fail "cap-T7: no ::warning:: for the unknown size: $OUT"
+  elif [ ! -f "$dir/debug/deps/a" ]; then
+    fail "cap-T7: a file was removed despite the unknown size"
+  elif ! grep -q '^CARGO_TARGET_DIR=' "$envf"; then
+    fail "cap-T7: GITHUB_ENV was not written"
+  else pass "cap-T7: du missing -> warning, nothing removed, exported"; fi
+fi
+
+# T8: the #708 cases above (both runners, the refusals, the local arm) are this same file's
+# earlier cases — they keep running unchanged in the same invocation.
+
+# --- review R1 fixes: deeper symlink levels, du exit codes, no-op logs -------------
+# T6c: a symlink at target/debug (a level the trim rm traverses) is refused and the
+# link target is untouched — the R1 High finding's regression case.
+fresh_cap_case
+mkdir -p "$SCRATCH/victim/incremental"; mfile "$SCRATCH/victim/incremental/keep"
+mkdir -p "$dir"; ln -s "$SCRATCH/victim" "$dir/debug"
+for i in 1 2 3; do mfile "$dir/root$i"; done
+if run cap-T6c-debug-symlink 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if [ ! -f "$SCRATCH/victim/incremental/keep" ]; then
+    fail "cap-T6c: the trim removed files through the target/debug symlink"
+  elif [ ! -L "$dir/debug" ]; then
+    fail "cap-T6c: the symlink did not survive"
+  elif [ ! -e "$dir/root1" ]; then
+    fail "cap-T6c: the refusal must come before any removal, but content was trimmed"
+  else pass "cap-T6c: target/debug symlink refused before any removal, victim untouched"; fi
+fi
+
+# T6d: $HOME/.cache itself is a link — refused, nothing created through it.
+fresh_cap_case
+mkdir -p "$SCRATCH/realcache"; mfile "$SCRATCH/realcache/keep"
+ln -s "$SCRATCH/realcache" "$SCRATCH/home/.cache"
+if run cap-T6d-cache-symlink 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if [ -e "$SCRATCH/realcache/chela-ci" ]; then
+    fail "cap-T6d: a dir was created through the ~/.cache symlink"
+  elif [ ! -L "$SCRATCH/home/.cache" ]; then
+    fail "cap-T6d: the symlink did not survive"
+  else pass "cap-T6d: ~/.cache symlink refused before mkdir, nothing created through it"; fi
+fi
+
+# T6e: the parent-level symlink refusal now comes BEFORE mkdir -p — the runner-level link
+# creates no target/ inside the link target.
+fresh_cap_case
+mkdir -p "$SCRATCH/real-parent-e"   # unique: T6's own case already made real-parent/target
+mkdir -p "$SCRATCH/home/.cache/chela-ci"; ln -s "$SCRATCH/real-parent-e" "$SCRATCH/home/.cache/chela-ci/$runner"
+if run cap-T6e-parent-before-mkdir 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if [ -e "$SCRATCH/real-parent-e/target" ]; then
+    fail "cap-T6e: mkdir ran through the runner-level symlink before the refusal"
+  else pass "cap-T6e: runner-level symlink refused before mkdir -p"; fi
+fi
+
+# T9: du exits 1 with a numeric stdout (unreadable subdir) — the size is NOT trusted:
+# a ::warning:: names the exit code, nothing is removed, the export still happens.
+fresh_cap_case
+mkdir -p "$dir/debug/deps" "$dir/lockdir"
+for i in 1 2 3; do mfile "$dir/debug/deps/a$i"; done
+chmod 000 "$dir/lockdir"
+if run cap-T9-du-partial 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=1; then
+  chmod 755 "$dir/lockdir"
+  if ! grep -qF '::warning::cargo target dir for runner goko-runner-chela: size unknown (du exit 1' <<<"$OUT"; then
+    fail "cap-T9: the du-exit-1 warning with exit code is missing: $OUT"
+  elif [ ! -f "$dir/debug/deps/a1" ]; then
+    fail "cap-T9: content was removed on an untrusted measurement"
+  elif ! grep -q '^CARGO_TARGET_DIR=' "$envf"; then
+    fail "cap-T9: GITHUB_ENV was not written"
+  else pass "cap-T9: du rc=1 + numeric stdout -> warning (exit named), nothing removed, exported"; fi
+fi
+
+# T10: over the cap with NO incremental dirs — no "removed incremental" line is logged
+# (the rm was a no-op), and the dir is emptied directly.
+fresh_cap_case
+mkdir -p "$dir/debug/deps"
+for i in 1 2 3; do mfile "$dir/debug/deps/a$i"; done
+if run cap-T10-no-incremental 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=1; then
+  if grep -q 'removed incremental' <<<"$OUT"; then
+    fail "cap-T10: a no-op trim logged 'removed incremental': $OUT"
+  elif ! grep -qF '4M > cap 1M; emptied -> 1M' <<<"$OUT"; then
+    fail "cap-T10: the emptied log line is missing: $OUT"
+  elif [ -n "$(find "$dir" -mindepth 1 -print -quit)" ]; then
+    fail "cap-T10: the dir was not emptied"
+  else pass "cap-T10: no-op stage (a) logs nothing false; emptied directly"; fi
+fi
+
+# T11: a ::warning:: reason carrying a CR (or multiline du output) stays on one log line.
+fresh_cap_case
+mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
+DUSHIM="$SCRATCH/du-shim2"; mkdir -p "$DUSHIM"
+printf '#!/bin/sh\nprintf "line1\\r\\nline2\\n" >&2\nexit 1\n' > "$DUSHIM/du"; chmod +x "$DUSHIM/du"
+if run cap-T11-warning-single-line 0 PATH="$DUSHIM:$PATH" GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=1; then
+  WLINE=$(grep '::warning::' <<<"$OUT" | head -n1)
+  if [ "$(grep -c '::warning::' <<<"$OUT")" -ne 1 ]; then
+    fail "cap-T11: warning not exactly one line: $OUT"
+  elif [[ "$WLINE" == *$'\r'* ]]; then
+    fail "cap-T11: CR not stripped from the warning: $WLINE"
+  else pass "cap-T11: multiline du failure -> single CR-free warning line"; fi
 fi
 
 echo
