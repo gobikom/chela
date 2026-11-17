@@ -18,16 +18,66 @@ name: tui-matrix
 # SECURITY: never interpolate `${{ ... }}` inside a `run:` block (see ci.yml). `${{ matrix.os }}`
 # appears only in `name:` and `runs-on:`. `shell: bash` is explicit because Windows defaults
 # to PowerShell.
+#
+# chela#906 (amendment A1, นุด's order 2026-11-17): macOS and Windows minutes from this
+# workflow cost $16.18 + $5.37 in the first 17 days of Nov 2026 (billing API), almost entirely
+# from ordinary `pull_request` runs. Invariant: macOS and Windows run only on `push: main`,
+# nightly (03:00 BKK, to catch runner-image/toolchain drift between merges), a PR carrying the
+# label `tui-matrix`, or `workflow_dispatch`. An ordinary PR runs ubuntu only. No `push` trigger
+# for branches other than main. A `paths:` filter limits runs to TUI-code changes (schedule is
+# exempt -- GitHub ignores `paths:` for `schedule:`). `concurrency` with cancel-in-progress
+# keeps a relabeled PR's old ubuntu-only run from racing its new 3-OS run.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'crates/chela-tui/**'
+      - 'crates/chela-transport/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.github/workflows/tui-matrix.yml'
   push:
     branches: [main]
+    paths:
+      - 'crates/chela-tui/**'
+      - 'crates/chela-transport/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.github/workflows/tui-matrix.yml'
+  schedule:
+    # 03:00 BKK (UTC+7). Measured ~$0.062/min (macOS) + Windows, ~1 min/run => ~$0.08/run,
+    # ~$2.4/month. Catches runner-image and toolchain drift on main between merges.
+    - cron: '0 20 * * *'
+  workflow_dispatch:
 permissions:
   contents: read
+
+# chela#906: group is keyed per PR (or per ref for push/schedule/dispatch). A new push to a PR
+# cancels that PR's own older run; adding the tui-matrix label cancels an in-flight ubuntu-only
+# run and replaces it with the 3-OS run (same group, same PR). Runs on main (push, schedule,
+# dispatch) are never cancelled -- push/schedule/dispatch use a different group prefix than
+# pull_request, and the ref fallback only applies to those non-PR events. Both expressions are
+# evaluated by GitHub, not bash, so they are safe under the SECURITY rule above.
+#
+# chela#906 A1 fix (psak pre-review): `concurrency:` is workflow-level -- a run JOINS its group
+# (and, with cancel-in-progress, can CANCEL the group's current run) as soon as the triggering
+# event matches `on:`, which is before the job's own `if:` is ever evaluated. Without this
+# carve-out, adding any label other than tui-matrix would join the PR's own group and cancel
+# its real in-progress check, even though the job itself is then skipped (boundary 7b). The
+# `github.run_id` fallback is unique per run, so that labeled event gets its own group and
+# never collides with (or cancels) the PR's real run.
+concurrency:
+  group: tui-matrix-${{ github.event_name }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'tui-matrix') && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   tui-matrix:
     name: tui-matrix (${{ matrix.os }})
+    # chela#906 A1: a `labeled` event only starts a run when the label just added is
+    # tui-matrix -- adding any other label must not start a run (boundary 7).
+    if: github.event.action != 'labeled' || github.event.label.name == 'tui-matrix'
     runs-on: ${{ matrix.os }}
     # A cold build of ratatui and its dependencies is a few minutes per platform; Windows is
     # the slowest. 30m leaves a wide margin and still bounds a hang.
@@ -35,7 +85,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # chela#906 A1: ubuntu only on an ordinary pull_request (no tui-matrix label); all 3 OS
+        # on push:main, the nightly schedule, workflow_dispatch, and a PR labelled tui-matrix --
+        # this reads the PR's CURRENT labels, so every later push to a labelled PR also gets
+        # all 3 OS (boundary 8).
+        os: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'tui-matrix')) && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
