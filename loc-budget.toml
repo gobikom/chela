@@ -577,7 +577,9 @@ chela-kernel = 10628
 # #915 merge-main added no row on this side). No cap lowered.
 # 13342 + 40 -> 13382 (chela#878 R6, a loc_bump): the fallback-warning builder, the save-line helper and their unit tests. Measured 13342 at base aef762fa, 13382 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 13382 -> 13395 (chela#905, a loc_bump): build_request extracted verbatim from the Codex stream body plus the prompt_cache_key fill and two unit tests. Measured 13382 at base 36a80207, 13395 at this head, via scripts/loc-gate.sh, +13. No cap lowered.
-chela-tools = 13395
+# 13395 -> 13463 (chela#917, a loc_bump): the model-visible unconfined note on every unconfined run (normal, spawn-error and timeout paths) plus the strict fail-closed require_confinement parser, its enum and the value escape helper. Measured 13395 at base d18b7c77 (origin/main), 13463 at this head, via scripts/loc-gate.sh, +68. No cap lowered.
+# 13463 -> 13477 (chela#917 R1 review fixes, a loc_bump): empty/whitespace-only CHELA_REQUIRE_CONFINEMENT fails closed (moved from T4 to the refusal test), the switch consulted whenever confinement was requested and inactive with a debug_assert + synthesized fallback reason, T8 non-UTF-8 fail-closed test, spawn-error note test (E2BIG), the T1-T7 env/probe Drop guard, sandbox.rs's skip helper routed through require_confinement, tests/ helper doc clarifications. Measured 13463 at the R1 head (8340fe20), 13477 at this head, via scripts/loc-gate.sh, +14. No cap lowered.
+chela-tools = 13477
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1631,8 +1633,10 @@ chela = 9269
 # on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 57716
+max = 57798
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
+# 57716 -> 57784 (chela#917, a loc_bump): exactly the chela-tools +68 raise above. Measured 57716 at base d18b7c77 (origin/main), 57784 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 57784 -> 57798 (chela#917 R1 review fixes, a loc_bump): exactly the chela-tools +14 raise above. Measured 57784 at the R1 head (8340fe20), 57798 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 57576 + 41 -> 57617 (chela#878 R6, a loc_bump): exactly the chela-tools +40 and chela +1 raises above. Measured 57576 at base aef762fa, 57617 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
 # 57617 -> 57701 (chela#905, a loc_bump): exactly the chela-providers +71 and chela-tools +13 raises above. Measured 57617 at base 36a80207, 57701 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
 # 50180 -> 50469 (chela#758): the three raises above. Measured 50174 at the base, 50469 at head.

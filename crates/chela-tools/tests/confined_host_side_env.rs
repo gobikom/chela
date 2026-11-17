@@ -24,7 +24,9 @@ const EXPECTED_SHELL_LOADS: usize = 1;
 /// loader variable pointing into the workspace must never reach it. The planted library's
 /// constructor writes a marker OUTSIDE the workspace; that path is not mounted in the
 /// sandbox, so only a host-side load can create it. Needs a C compiler to build the
-/// library; without one the test skips, or fails under `CHELA_REQUIRE_CONFINEMENT`.
+/// library; without one the test skips, or fails under a REQUIRING `CHELA_REQUIRE_CONFINEMENT`
+/// value (`1`/`true`/`yes`/`on`, or any unrecognized value — strict parse, chela#917; this
+/// helper approximates "requiring" with `is_some()`, the parser is `pub(crate)`).
 /// Perturbation that must turn this red: let the launcher inherit `LD_PRELOAD`.
 #[test]
 fn workspace_planted_library_is_never_loaded_on_the_host() {
@@ -79,7 +81,7 @@ fn workspace_planted_library_is_never_loaded_on_the_host() {
 
 /// chela#903: builds a library whose constructor appends `<exe> <cwd>` to `log` (an absolute
 /// path that is writable both before and after the pivot). `None` when there is no C compiler
-/// (a failure under `CHELA_REQUIRE_CONFINEMENT`).
+/// (a failure under a REQUIRING `CHELA_REQUIRE_CONFINEMENT` value).
 fn build_logging_library(dir: &Path, log: &Path) -> Option<PathBuf> {
     let (source, object) = (dir.join("l.c"), dir.join("l.so"));
     std::fs::write(
@@ -115,8 +117,10 @@ fn build_logging_library(dir: &Path, log: &Path) -> Option<PathBuf> {
 }
 
 /// Runs `echo ran` through the launcher with `extra` input fields, whichever mode they select.
-/// `None` when the host cannot run that mode (a failure under `CHELA_REQUIRE_CONFINEMENT`):
-/// `mode` is the one that must be active, so a "full" test cannot pass on a weaker launcher.
+/// `None` when the host cannot run that mode (a failure under a REQUIRING
+/// `CHELA_REQUIRE_CONFINEMENT` value; the `is_some()` here approximates "requiring" — the
+/// strict parser is `pub(crate)`): `mode` is the one that must be active, so a "full" test
+/// cannot pass on a weaker launcher.
 fn launched(extra: serde_json::Value, mode: &str) -> Option<String> {
     let mut value = serde_json::json!({
         "command": "echo ran:$PWD",

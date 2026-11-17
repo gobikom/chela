@@ -610,8 +610,9 @@ static PROBE_CV: Condvar = Condvar::new();
 
 /// chela#910 finding 7: the fail-open made VISIBLE. When a tool call asked for filesystem
 /// confinement and cannot get it, the run still proceeds unconfined (unchanged product
-/// default — changing it is นุด's call, out of scope) unless
-/// `CHELA_REQUIRE_CONFINEMENT=1`. This emits one warning per process, plus one whenever the
+/// default — changing it is นุด's call, out of scope) unless `CHELA_REQUIRE_CONFINEMENT`
+/// parses strict (chela#917: `1`, `true`, `yes`, `on`, or any unrecognized value). This
+/// emits one warning per process, plus one whenever the
 /// reason CHANGES (the probe is re-checked, so it can), naming the reason. Harness stderr is
 /// chela-tools' `warn!` — the crate has no logger.
 static UNCONFINED_WARNED: Mutex<Option<String>> = Mutex::new(None);
@@ -639,9 +640,49 @@ pub(crate) fn warn_unconfined(reason: &str) {
         &mut std::io::stderr(),
         format_args!(
             "chela: WARNING tool call running WITHOUT filesystem confinement: {reason} \
-             (set CHELA_REQUIRE_CONFINEMENT=1 to refuse instead)\n"
+             (set CHELA_REQUIRE_CONFINEMENT to 1, true, yes or on to refuse instead)\n"
         ),
     );
+}
+
+/// The parsed `CHELA_REQUIRE_CONFINEMENT` switch (chela#917). The old comparison accepted
+/// only the exact string `"1"`; everything else — `true`, `TRUE `, a typo — silently
+/// failed open, so an operator who meant to refuse got unconfined runs. Set-but-unrecognized
+/// now FAILS CLOSED: an operator flipping this switch wants strictness, so a spelling the
+/// parser does not know refuses too, naming the value.
+pub(crate) enum RequireConfinement {
+    /// Unset, or an explicit false spelling: unconfined runs proceed.
+    Off,
+    /// An accepted truthy spelling: unconfined runs refuse.
+    Require,
+    /// Set to something the parser does not know (non-UTF-8 included): refuse, and name
+    /// the value so the typo is fixable. It is a user switch, not a secret.
+    Unrecognized(String),
+}
+
+pub(crate) fn require_confinement() -> RequireConfinement {
+    let Some(raw) = std::env::var_os("CHELA_REQUIRE_CONFINEMENT") else {
+        return RequireConfinement::Off;
+    };
+    let Some(value) = raw.to_str() else {
+        return RequireConfinement::Unrecognized(debug_escape_env_value(&raw));
+    };
+    match value
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "1" | "true" | "yes" | "on" => RequireConfinement::Require,
+        "0" | "false" | "no" | "off" => RequireConfinement::Off,
+        _ => RequireConfinement::Unrecognized(debug_escape_env_value(&raw)),
+    }
+}
+
+/// Debug-escape an env value for a refusal message, truncated to 32 characters so a
+/// corrupted value cannot flood the error text.
+fn debug_escape_env_value(value: &std::ffi::OsStr) -> String {
+    let truncated: String = value.to_string_lossy().chars().take(32).collect();
+    format!("{truncated:?}")
 }
 
 /// chela#910 R3: test-only verdict SEQUENCE, consumed front-first by
@@ -1266,7 +1307,8 @@ impl SandboxConfig {
 /// in a test by passing `namespace_supported: false` — the alternative, clearing `PATH`,
 /// is process-global and raced every other test that spawns a child.
 /// chela#910: `pub(crate)` — `execute_bash` re-reads this exact decision to make the
-/// fail-open visible (warn) and to refuse under `CHELA_REQUIRE_CONFINEMENT=1`.
+/// fail-open visible (warn) and to refuse under a requiring `CHELA_REQUIRE_CONFINEMENT`
+/// value (see [`require_confinement`]).
 pub(crate) fn resolve_filesystem_confinement(
     request: &SandboxRequest,
     namespace_supported: bool,
@@ -2748,17 +2790,20 @@ mod tests {
     /// `true` when the caller should skip: this host cannot confine.
     ///
     /// A skip that reports `ok` is invisible under plain `cargo test`, which is how a
-    /// broken sandbox stays green. Two defences: the reason is always printed, and setting
-    /// `CHELA_REQUIRE_CONFINEMENT` turns a skip into a failure — so a host that is supposed
-    /// to support confinement (this dev box, and CI as of chela#75) proves the tests
-    /// actually ran rather than quietly stepping over them.
+    /// broken sandbox stays green. Two defences: the reason is always printed, and a
+    /// requiring `CHELA_REQUIRE_CONFINEMENT` value turns a skip into a failure — so a host
+    /// that is supposed to support confinement (this dev box, and CI as of chela#75) proves
+    /// the tests actually ran rather than quietly stepping over them.
     fn skip_unless_confinement_supported(test_name: &str) -> bool {
         let Some(reason) = super::confinement_unsupported_reason() else {
             return false;
         };
         assert!(
-            std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_none(),
-            "CHELA_REQUIRE_CONFINEMENT is set, so {test_name} may not skip: {reason}"
+            !matches!(
+                super::require_confinement(),
+                super::RequireConfinement::Require | super::RequireConfinement::Unrecognized(_)
+            ),
+            "CHELA_REQUIRE_CONFINEMENT requires confinement, so {test_name} may not skip: {reason}"
         );
         println!("SKIPPED {test_name}: {reason}");
         true

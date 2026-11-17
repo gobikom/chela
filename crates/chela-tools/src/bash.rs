@@ -701,44 +701,87 @@ async fn execute_bash_async(
     // A tool call that ASKED for filesystem confinement but cannot get it still proceeds
     // UNCONFINED (unchanged default — changing it is a product decision for นุด, out of
     // scope): one warning per process plus one per change of reason says so. With
-    // CHELA_REQUIRE_CONFINEMENT=1 (any build, not only tests) the call refuses instead,
-    // naming the reason. The verdict is read from the SAME `sandbox_status` the launcher
+    // CHELA_REQUIRE_CONFINEMENT parsed strict (chela#917 — truthy spellings and any
+    // unrecognized value fail closed) the call refuses instead, naming the reason. The
+    // verdict is read from the SAME `sandbox_status` the launcher
     // was built from — never re-resolved here: the probe underneath is live state, so a
     // second resolve could disagree with the launcher (a "supported" second read would
     // wave through a call whose launcher never confined anything).
     let confinement_requested = sandbox_status.requested.enabled
         && sandbox_status.requested.filesystem_mode != FilesystemIsolationMode::Off;
+    // chela#917: the reason goes into the MODEL-VISIBLE note on every unconfined run —
+    // not once per process. `warn_unconfined` writes harness stderr once per reason, which
+    // a new subagent (fresh context) never sees; each tool call's result must carry the
+    // note itself.
+    let mut unconfined_note: Option<String> = None;
     if confinement_requested && !sandbox_status.filesystem_active {
-        // Always populated on this branch: the single resolve folded its reason (the
-        // probe verdict, or the launcher-trust error that already explains it) into
-        // `fallback_reason` whenever confinement was requested but came back inactive.
-        if let Some(reason) = sandbox_status.fallback_reason.as_deref() {
-            if std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some_and(|v| v == "1") {
+        // Hoisted out of the `Some(reason)` arm (chela#923 R1): the switch must be consulted
+        // whenever confinement was requested and came back inactive — not only when the
+        // resolver supplied a reason. A future resolver arm returning `(false, None)` would
+        // otherwise silently disable BOTH the refusal and the model-visible note. The single
+        // resolve folds its reason into `fallback_reason` whenever confinement was requested
+        // but came back inactive, so the synthesized text is unreachable today; the
+        // `debug_assert!` turns a resolver regression into a loud test failure instead of a
+        // silent gap, and release builds still carry a reason so both invariants hold.
+        let reason = match sandbox_status.fallback_reason.as_deref() {
+            Some(reason) => reason,
+            None => {
+                debug_assert!(
+                    sandbox_status.fallback_reason.is_some(),
+                    "chela#917 invariant: confinement requested but inactive must carry a fallback reason"
+                );
+                "filesystem confinement was requested but the run is unconfined (no reason reported)"
+            }
+        };
+        match crate::sandbox::require_confinement() {
+            crate::sandbox::RequireConfinement::Off => {
+                warn_unconfined(reason);
+                unconfined_note = Some(format!(
+                    "chela: this command ran WITHOUT filesystem confinement: {reason}"
+                ));
+            }
+            crate::sandbox::RequireConfinement::Require => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "chela: CHELA_REQUIRE_CONFINEMENT=1 but filesystem confinement is \
-                         unavailable: {reason}"
+                        "chela: CHELA_REQUIRE_CONFINEMENT is set but filesystem confinement \
+                         is unavailable: {reason}"
                     ),
                 ));
             }
-            warn_unconfined(reason);
+            crate::sandbox::RequireConfinement::Unrecognized(value) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "chela: CHELA_REQUIRE_CONFINEMENT is set to an unrecognized value \
+                         {value}; filesystem confinement is unavailable: {reason}. Accepted \
+                         values: unset, 0, false, no, off (proceed unconfined); 1, true, \
+                         yes, on (refuse)"
+                    ),
+                ));
+            }
         }
     }
     let timeout_ms = effective_timeout_ms(input.timeout);
     // A spawn error must not lose what the launcher had to say (chela#910: a refusal is an
-    // `Err` returned before this point, so the notes here are launcher-env notes).
+    // `Err` returned before this point, so the notes here are launcher-env notes), nor the
+    // chela#917 unconfined note — a spawn failure under a missing-confinement window is
+    // exactly when the model needs to know the run would have been unconfined.
+    let mut error_notes: Vec<&str> = launch_notes.iter().map(String::as_str).collect();
+    if let Some(note) = unconfined_note.as_deref() {
+        error_notes.push(note);
+    }
     let mut run = run_capped(command, timeout_ms).await.map_err(|error| {
-        if launch_notes.is_empty() {
+        if error_notes.is_empty() {
             error
         } else {
-            io::Error::new(
-                error.kind(),
-                format!("{error}; {}", launch_notes.join("; ")),
-            )
+            io::Error::new(error.kind(), format!("{error}; {}", error_notes.join("; ")))
         }
     })?;
     run.notes.extend(launch_notes);
+    if let Some(note) = unconfined_note {
+        run.notes.push(note);
+    }
     // Model-visible, not just harness-visible. `prepare_sandbox_dirs` prints its own
     // failures to the harness's stderr, which the agent driving the tool never sees; it
     // would only meet a confusing downstream "no such file or directory" from a tool that
@@ -2022,6 +2065,283 @@ mod tests {
         assert_eq!(
             spawns_after, spawns_refusal,
             "a CHELA_REQUIRE_CONFINEMENT refusal must spawn nothing"
+        );
+    }
+
+    /// chela#923 R1 (silent-failure-hunter, Medium): sets `CHELA_REQUIRE_CONFINEMENT` for
+    /// the test window (`None` = removed) and installs the forced probe verdict, restoring
+    /// BOTH on Drop — including when a failed assert panics through the test. Without the
+    /// guard, a red T-test left the process-global probe forced-unavailable and the env var
+    /// mutated for every later test in the binary.
+    struct RestoreEnvAndProbe {
+        saved: Option<std::ffi::OsString>,
+        previous: crate::sandbox::PriorProbe,
+    }
+
+    impl RestoreEnvAndProbe {
+        fn new(value: Option<&str>, reason: Option<&str>) -> Self {
+            let saved = std::env::var_os("CHELA_REQUIRE_CONFINEMENT");
+            match value {
+                Some(v) => std::env::set_var("CHELA_REQUIRE_CONFINEMENT", v),
+                None => std::env::remove_var("CHELA_REQUIRE_CONFINEMENT"),
+            }
+            Self {
+                saved,
+                previous: crate::sandbox::force_probe_reason(reason),
+            }
+        }
+    }
+
+    impl Drop for RestoreEnvAndProbe {
+        fn drop(&mut self) {
+            std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+            if let Some(value) = self.saved.take() {
+                std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+            }
+            let previous =
+                std::mem::replace(&mut self.previous, crate::sandbox::PriorProbe::Virgin);
+            crate::sandbox::restore_probe(previous);
+        }
+    }
+
+    /// chela#917 T1: with the switch unset, an unconfined run (confinement requested,
+    /// unavailable) proceeds, and the MODEL-VISIBLE stderr — the channel the model
+    /// actually reads — names the situation and the reason. The harness-stderr warn is
+    /// not enough (that was chela#915's finding).
+    #[test]
+    fn unconfined_run_note_is_model_visible() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t1: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        let output = execute_bash(input("printf ok")).expect("proceeds unconfined");
+        assert_eq!(output.stdout, "ok");
+        assert!(
+            output.stderr.contains("WITHOUT filesystem confinement"),
+            "model-visible stderr must name the unconfined run: {output:?}"
+        );
+        assert!(
+            output.stderr.contains(reason),
+            "model-visible stderr must carry the reason: {output:?}"
+        );
+    }
+
+    /// chela#917 T2: the note is per CALL, not once per process. The harness-stderr warn
+    /// dedupes per reason, but each call's tool result is a fresh context for a (possibly
+    /// new) subagent, so a second unconfined run must carry the note again.
+    #[test]
+    fn unconfined_note_appears_on_every_call() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t2: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        let first = execute_bash(input("printf a")).expect("first call proceeds");
+        let second = execute_bash(input("printf b")).expect("second call proceeds");
+        for (label, output) in [("first", first), ("second", second)] {
+            assert!(
+                output.stderr.contains("WITHOUT filesystem confinement"),
+                "{label} call's stderr lost the note: {output:?}"
+            );
+            assert!(
+                output.stderr.contains(reason),
+                "{label} call's stderr lost the reason: {output:?}"
+            );
+        }
+    }
+
+    /// chela#917 T3: every truthy spelling — exact case not required, surrounding
+    /// whitespace not required — refuses, and nothing is spawned. The old check accepted
+    /// only the exact string `"1"`, so `"true"` silently failed open.
+    #[test]
+    fn require_confinement_truthy_spellings_all_refuse() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t3: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        for value in ["true", "YES", " 1\n", "on"] {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let refused =
+                execute_bash(input("printf nope")).expect_err("every truthy spelling must refuse");
+            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "value {value:?}: {refused}"
+            );
+            assert!(
+                refused.to_string().contains(reason),
+                "value {value:?}: {refused}"
+            );
+            assert_eq!(
+                spawns_after, spawns_before,
+                "a refusal for {value:?} must spawn nothing"
+            );
+        }
+    }
+
+    /// chela#917 T4: every explicit false spelling runs unconfined (with the note), so
+    /// operators who deliberately opted out keep today's behaviour. Set-but-empty and
+    /// whitespace-only are NOT here (chela#923 R1): they are neither unset nor an explicit
+    /// false spelling, so they fail closed — see T5.
+    #[test]
+    fn require_confinement_falsy_spellings_run_with_note() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t4: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        for value in ["0", "false", "OFF", " off\n"] {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+            let output = execute_bash(input("printf ok"))
+                .expect("every false spelling must proceed unconfined");
+            std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+            assert_eq!(output.stdout, "ok", "value {value:?}");
+            assert!(
+                output.stderr.contains("WITHOUT filesystem confinement"),
+                "value {value:?}: stderr must carry the note: {output:?}"
+            );
+        }
+    }
+
+    /// chela#917 T5: an unrecognized value FAILS CLOSED — refusal, and the message names
+    /// the debug-escaped value and the accepted spellings so the typo is fixable. The
+    /// empty value counts (chela#923 R1): it is set, and it is not an explicit false
+    /// spelling, so it must refuse rather than silently proceed unconfined.
+    #[test]
+    fn require_confinement_unrecognized_value_fails_closed() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t5: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        for value in ["maybe", ""] {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let refused =
+                execute_bash(input("printf nope")).expect_err("an unrecognized value must refuse");
+            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "value {value:?}: {refused}"
+            );
+            let message = refused.to_string();
+            assert!(
+                message.contains(&format!("{value:?}")),
+                "value {value:?}: names the value: {message}"
+            );
+            assert!(
+                message.contains("true"),
+                "value {value:?}: names a truthy spelling: {message}"
+            );
+            assert!(
+                message.contains("off"),
+                "value {value:?}: names a falsy spelling: {message}"
+            );
+            assert!(
+                message.contains(reason),
+                "value {value:?}: names the reason: {message}"
+            );
+            assert_eq!(
+                spawns_after, spawns_before,
+                "value {value:?}: a fail-closed refusal must spawn nothing"
+            );
+        }
+    }
+
+    /// chela#917 T6: when confinement was NOT requested, the switch is ignored entirely —
+    /// no refusal, no note, even with a truthy value set (and a forced-unavailable probe,
+    /// to prove the skip comes from the request shape, not from confinement being fine).
+    #[test]
+    fn switch_ignored_when_confinement_not_requested() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t6: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(Some("1"), Some(reason));
+        let mut request = input("printf ok");
+        request.filesystem_mode = Some(FilesystemIsolationMode::Off);
+        let output = execute_bash(request).expect("unrequested confinement ignores the switch");
+        assert_eq!(output.stdout, "ok");
+        assert!(
+            !output.stderr.contains("WITHOUT filesystem confinement"),
+            "no unconfined note when confinement was never requested: {output:?}"
+        );
+    }
+
+    /// chela#917 T7: the TIMEOUT path — which builds its stderr separately — must carry
+    /// the note too, in the partial result the model receives.
+    #[test]
+    fn unconfined_note_survives_the_timeout_path() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t7: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        let mut request = input("sleep 900");
+        request.timeout = Some(500);
+        let output = execute_bash(request).expect("timed-out run still returns a result");
+        assert!(output.interrupted, "the run must have timed out");
+        assert!(output.stderr.contains("exceeded timeout"), "{output:?}");
+        assert!(
+            output.stderr.contains("WITHOUT filesystem confinement"),
+            "timeout partial result must carry the note: {output:?}"
+        );
+        assert!(output.stderr.contains(reason), "{output:?}");
+    }
+
+    /// chela#923 R1 T8: a NON-UTF-8 value must also fail closed — `to_str()` returns
+    /// `None` and the value flows into `Unrecognized` directly. Without this test a
+    /// mutation back to `is_some()` semantics (proceed on "set at all") stays green.
+    #[test]
+    #[cfg(unix)]
+    fn require_confinement_non_utf8_value_fails_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 t8: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        let value = std::ffi::OsStr::from_bytes(b"\xff\xfe");
+        std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+        let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let refused =
+            execute_bash(input("printf nope")).expect_err("a non-UTF-8 value must refuse");
+        let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains(reason),
+            "names the reason: {refused}"
+        );
+        assert_eq!(
+            spawns_after, spawns_before,
+            "a fail-closed refusal must spawn nothing"
+        );
+    }
+
+    /// chela#923 R1 (silent-failure-hunter, Medium): a SPAWN ERROR after the unconfined
+    /// gate must carry the note in the error text — an oversized command (single argv
+    /// string over `MAX_ARG_STRLEN`, 128 KiB on Linux) fails with E2BIG, and the model
+    /// still needs to know the run would have been unconfined.
+    #[test]
+    fn unconfined_note_survives_a_spawn_error() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let reason = "chela#917 spawn-error: forced unavailable";
+        let _restore = RestoreEnvAndProbe::new(None, Some(reason));
+        let oversized = format!(": {}", "x".repeat(140_000));
+        let error = execute_bash(input(&oversized))
+            .expect_err("an oversized argv string must fail to spawn");
+        assert!(
+            error.to_string().contains("WITHOUT filesystem confinement"),
+            "spawn-error message must carry the unconfined note: {error}"
+        );
+        assert!(
+            error.to_string().contains(reason),
+            "spawn-error message must name the reason: {error}"
         );
     }
 

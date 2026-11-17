@@ -300,10 +300,15 @@ or `scp`; the YAML contains no secrets, but each `key_ref` must exist on that ho
 A `bash` tool call that asks for filesystem confinement probes the host with a
 real capability probe (single-flight; only a `Supported` result is cached for the
 process — anything else is re-checked at most every 30 s). When confinement is
-unavailable the call still runs unconfined and stderr warns once per reason:
+unavailable the call still runs unconfined, and every such call's tool result carries a
+model-visible note naming the reason (`chela: this command ran WITHOUT filesystem
+confinement: …`) while stderr warns once per reason:
 `chela: WARNING tool call running WITHOUT filesystem confinement: …`. Set
-`CHELA_REQUIRE_CONFINEMENT=1` to refuse such calls instead — a permission-denied
-error naming the reason, with nothing spawned.
+`CHELA_REQUIRE_CONFINEMENT` to refuse such calls instead — a permission-denied
+error naming the reason, with nothing spawned. Parsed strict (chela#917): unset, or
+`0` / `false` / `no` / `off` (any case, surrounding whitespace ignored) proceeds
+unconfined; `1` / `true` / `yes` / `on` refuses; any other value — a typo included —
+also refuses (fail closed), naming the unrecognized value and the accepted spellings.
 
 ## License
 

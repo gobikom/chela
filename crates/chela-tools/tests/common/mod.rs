@@ -22,6 +22,13 @@ pub fn scratch(name: &str) -> PathBuf {
 
 /// Run `command` confined and return the sandbox status; `None` when this host cannot confine
 /// (skipped, or a failure under `CHELA_REQUIRE_CONFINEMENT`, which also fails on a run error).
+///
+/// "Under `CHELA_REQUIRE_CONFINEMENT`" means a REQUIRING value — `1`/`true`/`yes`/`on`, or
+/// any unrecognized value (strict parse, chela#917: fail closed). An explicit opt-out
+/// spelling (`0`/`false`/`no`/`off`) or an unset var lets the tests skip. This helper
+/// approximates that with `is_some()` — the parser itself is `pub(crate)`, invisible to
+/// integration tests — so a set-but-falsy value turns skips into failures rather than
+/// observing the operator's opt-out. CI (ci.yml) sets `1`, the requiring spelling.
 pub fn confined(command: &str, extra: serde_json::Value) -> Option<(SandboxStatus, String)> {
     let mut value = serde_json::json!({
         "command": command,
@@ -33,6 +40,8 @@ pub fn confined(command: &str, extra: serde_json::Value) -> Option<(SandboxStatu
         .expect("object")
         .extend(extra.as_object().expect("object").clone());
     let input: BashCommandInput = serde_json::from_value(value).expect("bash input");
+    // Approximation: an unrecognized value is treated as requiring too, matching the
+    // runtime parser's fail-closed default; see the doc comment above.
     let required = std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some();
     let status = match execute_bash(input) {
         Ok(out) => (out.sandbox_status, out.stdout),
