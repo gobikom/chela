@@ -83,6 +83,7 @@ pub enum FilesystemIsolationMode {
     Off,
     #[default]
     WorkspaceOnly,
+    WorkspaceReadOnly,
     AllowList,
 }
 
@@ -92,6 +93,7 @@ impl FilesystemIsolationMode {
         match self {
             Self::Off => "off",
             Self::WorkspaceOnly => "workspace-only",
+            Self::WorkspaceReadOnly => "workspace-read-only",
             Self::AllowList => "allow-list",
         }
     }
@@ -393,6 +395,9 @@ for extra in "$@"; do
 done
 mkdir -p "$newroot$workspace"
 mount --bind "$workspace" "$newroot$workspace"
+if [ "$workspace_ro" = 1 ]; then
+    mount -o remount,bind,ro "$newroot$workspace"
+fi
 mkdir -p "$newroot/.oldroot"
 cd "$newroot"
 pivot_root . .oldroot
@@ -522,7 +527,7 @@ exec "$__chela_shell" -lc "$__chela_program"
 ///   harness user has open.
 fn confinement_prelude() -> String {
     format!(
-        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nshift 3\n\
+        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nworkspace_ro=\"$4\"\nshift 4\n\
          __chela_inner='{INNER_SCRIPT}'\n{RECURSIVE_RO_HELPER}\n{MINIMAL_DEV_HELPER}\n{ALLOWLIST_RELOCATE_HELPER}\n\
          {CONFINEMENT_PRELUDE_BODY}"
     )
@@ -1262,6 +1267,7 @@ fn confinement_argv(
     workspace: &Path,
     mounts: &[String],
     command: &str,
+    workspace_read_only: bool,
 ) -> Vec<String> {
     let mut argv = vec![
         sh.display().to_string(),
@@ -1271,6 +1277,7 @@ fn confinement_argv(
         newroot.display().to_string(),
         workspace.display().to_string(),
         command.to_string(),
+        u8::from(workspace_read_only).to_string(),
     ];
     // One argv entry per mount, so an entry can contain `:` and cannot glob. The previous
     // `:`-joined string was split with an unquoted expansion, which did both.
@@ -1279,6 +1286,20 @@ fn confinement_argv(
 }
 
 impl SandboxConfig {
+    pub(crate) fn from_preset(preset: Option<chela_kernel::config::SandboxPreset>) -> Self {
+        use chela_kernel::config::SandboxPreset;
+        let mode = match preset {
+            Some(SandboxPreset::ReadOnly) => FilesystemIsolationMode::WorkspaceReadOnly,
+            Some(SandboxPreset::WorkspaceWrite) => FilesystemIsolationMode::WorkspaceOnly,
+            _ => return Self::default(),
+        };
+        Self {
+            enabled: Some(true),
+            filesystem_mode: Some(mode),
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn resolve_request(
         &self,
@@ -1856,6 +1877,7 @@ fn build_launcher(
             cwd,
             &bound_mounts,
             command,
+            status.filesystem_mode == FilesystemIsolationMode::WorkspaceReadOnly,
         ));
     } else {
         // chela#903: not the command's shell straight from `unshare` (the model's LD_* would

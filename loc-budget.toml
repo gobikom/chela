@@ -320,7 +320,9 @@
 # that max is not below min. Measured 10544 at this PR's base (origin/main post
 # PR-B merge), 10628 at this head via scripts/loc-gate.sh, +84. No cap
 # lowered.
-chela-kernel = 10628
+# 10628 -> 10681 (chela#899 PR-3b.1, loc_bump): typed operator presets and strict config parsing, measured with scripts/loc-gate.sh.
+# 10681 -> 10689 (chela#899 PR-3b.1 R3, loc_bump): distinguish absent secrets config from failed discovery.
+chela-kernel = 10689
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -579,7 +581,9 @@ chela-kernel = 10628
 # 13382 -> 13395 (chela#905, a loc_bump): build_request extracted verbatim from the Codex stream body plus the prompt_cache_key fill and two unit tests. Measured 13382 at base 36a80207, 13395 at this head, via scripts/loc-gate.sh, +13. No cap lowered.
 # 13395 -> 13463 (chela#917, a loc_bump): the model-visible unconfined note on every unconfined run (normal, spawn-error and timeout paths) plus the strict fail-closed require_confinement parser, its enum and the value escape helper. Measured 13395 at base d18b7c77 (origin/main), 13463 at this head, via scripts/loc-gate.sh, +68. No cap lowered.
 # 13463 -> 13477 (chela#917 R1 review fixes, a loc_bump): empty/whitespace-only CHELA_REQUIRE_CONFINEMENT fails closed (moved from T4 to the refusal test), the switch consulted whenever confinement was requested and inactive with a debug_assert + synthesized fallback reason, T8 non-UTF-8 fail-closed test, spawn-error note test (E2BIG), the T1-T7 env/probe Drop guard, sandbox.rs's skip helper routed through require_confinement, tests/ helper doc clarifications. Measured 13463 at the R1 head (8340fe20), 13477 at this head, via scripts/loc-gate.sh, +14. No cap lowered.
-chela-tools = 13477
+# 13477 -> 13574 (chela#899 PR-3b.1, loc_bump): enforce the preset in bash, monitor, and file tools and bind read-only, measured with scripts/loc-gate.sh.
+# 13574 -> 13576 (chela#899 PR-3b.1 R3, loc_bump): preset-aware refusal and remediation hint.
+chela-tools = 13576
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1320,7 +1324,10 @@ chela-tui = 4500
 # 9255 -> 9260 (chela#878, a loc_bump): the silent fs::write on the subagent full-text save becomes a surfaced stderr warning. Measured 9255 at the base (origin/main 29509da), 9260 at this head via scripts/loc-gate.sh, +5. Exact, no headroom. No code moved between crates.
 # 9260 -> 9268 (chela#878 review round 1, a loc_bump): the child now sets WorkerResult.truncated from the full report length when last_assistant_text pre-capped the summary at SUMMARY_MAX (new_capped never saw that cut, so the parent's cap warning could never fire on the text-report path). Measured 9260 at the interim head b4065b9, 9268 at this head via scripts/loc-gate.sh, +8. No code moved between crates.
 # 9268 + 1 -> 9269 (chela#878 R6, a loc_bump): the coupling comment above the child's save-failure eprintln. Measured 9268 at base aef762fa, 9269 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela = 9269
+# 9269 -> 9304 (chela#899 PR-3b.1, loc_bump): CLI, policy context, child preset wiring, and a non-panicking registry diagnostic, measured with scripts/loc-gate.sh.
+# 9304 -> 9393 (chela#899 PR-3b.1 review fixes, loc_bump): credential separation checks, startup warning, child argv test seam, and best-effort registry warnings.
+# 9393 -> 9475 (chela#899 PR-3b.1 R3, loc_bump): exhaustively classify secret paths and report downgraded confinement.
+chela = 9475
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1631,9 +1638,12 @@ chela = 9269
 # (the #915 merge into this branch): this PR's 57270 and main's 57512 both trace back to
 # the shared 57206 base; the merged tree stacks both deltas. Measured via scripts/loc-gate.sh
 # on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
+# 57798 -> 57983 (chela#899 PR-3b.1, loc_bump): sum of the three crate raises for presets and the registry diagnostic, measured with scripts/loc-gate.sh.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 57798
+max = 58164
+# 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.
+# 57983 -> 58072 (chela#899 PR-3b.1 review fixes, loc_bump): exact +89 in the chela binary, measured with scripts/loc-gate.sh.
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
 # 57716 -> 57784 (chela#917, a loc_bump): exactly the chela-tools +68 raise above. Measured 57716 at base d18b7c77 (origin/main), 57784 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 57784 -> 57798 (chela#917 R1 review fixes, a loc_bump): exactly the chela-tools +14 raise above. Measured 57784 at the R1 head (8340fe20), 57798 at this head, via scripts/loc-gate.sh. No cap lowered.

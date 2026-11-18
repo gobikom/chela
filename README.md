@@ -45,6 +45,14 @@ python3 bench/run.py --tasks bench/tasks/smoke --max-runs 2 --harness claude-cod
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
 
+## Sandbox configuration
+
+Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"workspace-write"}}`.
+The `--sandbox` flag overrides this setting. The available presets are `read-only`,
+`workspace-write`, and `danger-full-access`. Omitting the setting preserves the default behavior.
+Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
+even with a confining preset.
+
 ## Providers and model selection
 
 chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,

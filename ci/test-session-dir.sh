@@ -253,7 +253,9 @@ fi
 
 # Spool on a full disk AND stderr unwritable (L2 I2): `ulimit -f 0` makes every spool
 # write EFBIG (chela ignores SIGXFSZ), stderr is /dev/full. The fail-closed path must not
-# depend on stderr: exit 10, never a panic (101).
+# depend on stderr: exit 10, never a panic (101). An invalid registry deliberately
+# triggers an advisory diagnostic before the spool opens, even on a clean runner.
+printf '%s\n' '[' > "$SCRATCH/invalid-model-registry.yaml"
 mkfifo "$SCRATCH/fsz-stdin"
 { printf '%s\n' "$KEY_LINE"; exec sleep 30; } > "$SCRATCH/fsz-stdin" &
 WRITER=$!
@@ -261,7 +263,8 @@ RC=0
 START=$SECONDS
 ( ulimit -f 0; exec env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u GLM_API_KEY \
     OPENAI_API_KEY=dummy-offline-key-no-model-turn \
-    "$BIN" --interactive --input-format stream-json --session-dir "$SCRATCH/fsz" \
+    "$BIN" --model-registry "$SCRATCH/invalid-model-registry.yaml" \
+    --interactive --input-format stream-json --session-dir "$SCRATCH/fsz" \
     < "$SCRATCH/fsz-stdin" > /dev/null 2> /dev/full ) || RC=$?
 ELAPSED=$((SECONDS - START))
 kill "$WRITER" 2>/dev/null || true

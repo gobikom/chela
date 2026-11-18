@@ -168,8 +168,47 @@ impl Default for VerifyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxPreset {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+impl SandboxPreset {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
+        }
+    }
+}
+
+impl std::str::FromStr for SandboxPreset {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "read-only" => Ok(Self::ReadOnly),
+            "workspace-write" => Ok(Self::WorkspaceWrite),
+            "danger-full-access" => Ok(Self::DangerFullAccess),
+            _ => Err("expected read-only, workspace-write, or danger-full-access"),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxFileConfig {
+    preset: SandboxPreset,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChelaConfig {
+    sandbox_preset: Option<SandboxPreset>,
     home: PathBuf,
     model: String,
     loop_config: LoopConfig,
@@ -253,6 +292,7 @@ impl ChelaConfig {
     pub fn defaults_in(home: impl Into<PathBuf>) -> Self {
         Self {
             home: home.into(),
+            sandbox_preset: None,
             model: DEFAULT_MODEL.to_string(),
             loop_config: LoopConfig::default(),
             oauth: None,
@@ -429,6 +469,20 @@ impl ChelaConfig {
                 });
             }
             self.budget_max_output_tokens = Some(raw);
+        }
+        if let Some(sandbox) = object.get("sandbox") {
+            if !sandbox.is_object() {
+                return Err(ConfigError::Field {
+                    key: "sandbox",
+                    message: "must be an object".to_string(),
+                });
+            }
+            let parsed: SandboxFileConfig =
+                serde_json::from_value(sandbox.clone()).map_err(|e| ConfigError::Field {
+                    key: "sandbox",
+                    message: e.to_string(),
+                })?;
+            self.sandbox_preset = Some(parsed.preset);
         }
         if let Some(tiers) = object.get("tool_tiers") {
             let obj = tiers.as_object().ok_or(ConfigError::Field {
@@ -612,6 +666,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn mcp_servers(&self) -> &HashMap<String, McpServerEntry> {
         &self.mcp_servers
+    }
+
+    #[must_use]
+    pub fn sandbox_preset(&self) -> Option<SandboxPreset> {
+        self.sandbox_preset
     }
 
     /// chela#290: whether `http_fetch` may reach private/loopback addresses.

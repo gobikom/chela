@@ -81,8 +81,16 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                 dirs_config().join("chela/secrets.yaml"),
                 dirs_config().join("chela/secrets.json"),
             ];
-            match candidates.iter().find(|p| p.exists()) {
-                Some(p) => p.clone(),
+            match candidates
+                .iter()
+                .find_map(|path| match path.try_exists() {
+                    Ok(false) => None,
+                    Ok(true) => Some(Ok(path.clone())),
+                    Err(error) => Some(Err(format!("cannot inspect {}: {error}", path.display()))),
+                })
+                .transpose()?
+            {
+                Some(path) => path,
                 None => {
                     return Ok(LoadedSecrets {
                         env_vars: HashMap::new(),

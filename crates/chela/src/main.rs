@@ -13,9 +13,11 @@
 //! `exit_code_for_completed_turn` and `exit_outcome_for_turn_error`. A PER-CALL policy denial
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,7 @@ use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
 };
+use chela_kernel::config::SandboxPreset;
 use chela_kernel::{
     load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
     Session, SkillRegistry, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
@@ -82,6 +85,8 @@ OPTIONS:
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
                           or chatgpt-codex/ to use a ChatGPT subscription
                           (e.g. chatgpt-codex/gpt-5.5) — see AUTH
+        --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
+                          Operator verify commands run outside the sandbox.
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
                           chela never switches models automatically (chela#627)
         --model-registry <path>  Read model aliases and fallback chains from YAML.
@@ -411,6 +416,10 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn warn_model_registry(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "[chela] {message}");
+}
+
 /// Resolve the registry once, before provider construction and fallback validation.
 fn resolve_models(
     model: &mut Option<String>,
@@ -434,15 +443,18 @@ fn resolve_models(
         Lookup::Found(path) => match model_registry::load(&path) {
             Ok(registry) => {
                 for warning in &registry.warnings {
-                    eprintln!("[chela] model registry {}: {warning}", path.display());
+                    warn_model_registry(format_args!(
+                        "model registry {}: {warning}",
+                        path.display()
+                    ));
                 }
                 Some(registry)
             }
             Err(error) => {
-                eprintln!(
-                    "[chela] model registry {} invalid: {error} — ignoring it",
+                warn_model_registry(format_args!(
+                    "model registry {} invalid: {error} — ignoring it",
                     path.display()
-                );
+                ));
                 None
             }
         },
@@ -472,14 +484,18 @@ fn resolve_models(
             .chain(fallbacks.iter().map(String::as_str))
         {
             if looks_unresolvable(name) {
-                eprintln!("[chela] model registry not found; using '{name}' as-is");
+                warn_model_registry(format_args!(
+                    "model registry not found; using '{name}' as-is"
+                ));
             }
         }
     }
     if let Some(registry) = &registry {
         let warn_if_unresolved = |name: &str| {
             if looks_unresolvable(name) && registry.resolve(name) == name {
-                eprintln!("[chela] model registry has no alias '{name}'; using it as-is");
+                warn_model_registry(format_args!(
+                    "model registry has no alias '{name}'; using it as-is"
+                ));
             }
         };
         if let Some(name) = model.as_deref() {
@@ -523,6 +539,7 @@ struct CommonOptions {
     verbose: bool,
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
+    sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
     /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
     /// never switched to automatically. `agent/` models are rejected at parse
     /// time — they are subprocess-based, not a direct `ApiClient`.
@@ -590,6 +607,7 @@ struct OneShotOptions {
     verbose: bool,
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
+    sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
     /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
     /// never switched to automatically. `agent/` models are rejected at parse
     /// time — they are subprocess-based, not a direct `ApiClient`.
@@ -739,6 +757,7 @@ impl Cli {
         let mut tasks_path: Option<std::path::PathBuf> = None;
         let mut max_parallel: usize = 3;
         let mut verbose = false;
+        let mut sandbox_preset: Option<chela_kernel::config::SandboxPreset> = None;
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
         let mut result_path: Option<std::path::PathBuf> = None;
@@ -840,9 +859,15 @@ impl Cli {
                     cwd = Some(value("--cwd")?);
                     index += 2;
                 }
-                // chela#301: repeatable. Adds to the DEFAULT (~/.task-state),
-                // never replaces it — a pool config that adds /tmp must not
-                // silently lose the ping-reply state dir.
+                "--sandbox" => {
+                    sandbox_preset = Some(
+                        value("--sandbox")?
+                            .parse()
+                            .map_err(|e| format!("--sandbox: {e}"))?,
+                    );
+                    index += 2;
+                }
+                // chela#301: repeatable, adds to the defaults without replacing them.
                 "--trusted-path" => {
                     trusted_paths.push(value("--trusted-path")?);
                     index += 2;
@@ -1075,6 +1100,9 @@ impl Cli {
             if verbose {
                 passthrough.push("--verbose".to_string());
             }
+            if let Some(preset) = sandbox_preset {
+                passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
+            }
             for tp in &trusted_paths {
                 passthrough.push("--trusted-path".to_string());
                 passthrough.push(tp.clone());
@@ -1131,6 +1159,9 @@ impl Cli {
             }
             if verbose {
                 passthrough.push("--verbose".to_string());
+            }
+            if let Some(preset) = sandbox_preset {
+                passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
             }
             for tp in &trusted_paths {
                 passthrough.push("--trusted-path".to_string());
@@ -1196,6 +1227,7 @@ impl Cli {
                 output_format: resolved_format,
                 verbose,
                 trusted_paths,
+                sandbox_preset,
                 fallback_models,
                 result_path,
                 continue_session_id,
@@ -1300,6 +1332,7 @@ impl Cli {
                 output_format: resolved_format,
                 verbose,
                 trusted_paths,
+                sandbox_preset,
                 fallback_models,
                 resume,
                 continue_session,
@@ -1334,6 +1367,7 @@ impl Cli {
             output_format: resolved_format,
             verbose,
             trusted_paths,
+            sandbox_preset,
             fallback_models,
             result_path,
             continue_session_id: None,
@@ -2448,6 +2482,30 @@ fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> 
     }
 }
 
+fn agent_child_args(
+    trusted_paths: &[String],
+    mut policy_args: Vec<String>,
+    profile: Option<&str>,
+    auth: Option<AuthChoice>,
+    sandbox_preset: Option<SandboxPreset>,
+) -> Vec<String> {
+    let mut args: Vec<String> = trusted_paths
+        .iter()
+        .flat_map(|p| ["--trusted-path".to_string(), p.clone()])
+        .collect();
+    if let Some(preset) = sandbox_preset {
+        args.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
+    }
+    args.append(&mut policy_args);
+    if let Some(profile) = profile {
+        args.extend(["--profile".to_string(), profile.to_string()]);
+    }
+    if auth == Some(AuthChoice::Subscription) {
+        args.extend(["--auth".to_string(), "subscription".to_string()]);
+    }
+    args
+}
+
 fn policy_flag(p: PolicyChoice) -> &'static str {
     ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
 }
@@ -2486,6 +2544,138 @@ fn build_policy_context(
         secret_dirs,
         secret_source_paths,
     }
+}
+
+fn secret_bearing_paths<'a>(
+    ctx: &'a PolicyContext,
+    home: &'a Path,
+    user_home: &Path,
+) -> Vec<Cow<'a, Path>> {
+    // No rest pattern: adding a policy field must prompt an explicit classification.
+    let PolicyContext {
+        credential_paths,
+        secret_dirs,
+        secret_source_paths,
+        cwd: _,
+        has_credentials: _,
+        confinement_active: _,
+        phase_tag: _,
+        budget_max_output_tokens: _,
+        budget_spent_output_tokens: _,
+    } = ctx;
+    credential_paths
+        .iter()
+        .chain(secret_dirs)
+        .chain(secret_source_paths)
+        .map(|path| Cow::Borrowed(path.as_path()))
+        .chain([
+            Cow::Borrowed(home),
+            Cow::Owned(user_home.join(".claude")),
+            Cow::Owned(user_home.join(".codex")),
+        ])
+        .collect()
+}
+
+// A missing store can still be created under a mounted directory. Resolve its nearest
+// existing ancestor; other resolution failures cannot prove isolation.
+fn workspace_contains_any(
+    workspace: &Path,
+    paths: Vec<Cow<'_, Path>>,
+    initial_cwd: Option<&Path>,
+) -> Option<String> {
+    let Ok(workspace) = workspace.canonicalize() else {
+        return Some("workspace could not be resolved".into());
+    };
+    for path in paths {
+        let unresolved = || format!("secret path could not be resolved: {}", path.display());
+        let absolute = if path.is_absolute() {
+            Cow::Borrowed(path.as_ref())
+        } else {
+            let Some(base) = initial_cwd else {
+                return Some(unresolved());
+            };
+            Cow::Owned(base.join(path.as_ref()))
+        };
+        let resolved = absolute
+            .ancestors()
+            .find_map(|ancestor| match ancestor.canonicalize() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                result => Some(result),
+            });
+        match resolved {
+            Some(Ok(resolved)) if !resolved.starts_with(&workspace) => {}
+            Some(Ok(_)) => {
+                return Some(format!(
+                    "secret path inside workspace: {}",
+                    absolute.display()
+                ))
+            }
+            _ => return Some(unresolved()),
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum SecretsState {
+    Known,
+    Unknown,
+}
+
+fn preset_confinement_active(
+    ctx: &PolicyContext,
+    home: &Path,
+    initial_cwd: Option<&Path>,
+    user_home: Option<&Path>,
+    secrets_state: SecretsState,
+    preset: Option<SandboxPreset>,
+    status: &chela_tools::sandbox::SandboxStatus,
+) -> (bool, Option<Event>) {
+    let Some(preset @ (SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)) = preset else {
+        return (false, None);
+    };
+    if !status.filesystem_active {
+        return (false, sandbox_startup_warning(Some(preset), status));
+    }
+    let reason = match (secrets_state, user_home.filter(|p| p.is_absolute())) {
+        (SecretsState::Unknown, _) => "secrets config failed to load".into(),
+        (_, None) => "HOME unset or not absolute".into(),
+        (SecretsState::Known, Some(user_home)) => {
+            match workspace_contains_any(
+                &ctx.cwd,
+                secret_bearing_paths(ctx, home, user_home),
+                initial_cwd,
+            ) {
+                None => return (true, None),
+                Some(reason) => reason,
+            }
+        }
+    };
+    (
+        false,
+        Some(Event::Error {
+            code: "sandbox_confinement_downgraded".to_string(),
+            fatal: false,
+            message: format!("operator sandbox preset '{}': {reason}", preset.as_str()),
+        }),
+    )
+}
+
+fn sandbox_startup_warning(
+    preset: Option<SandboxPreset>,
+    status: &chela_tools::sandbox::SandboxStatus,
+) -> Option<Event> {
+    let preset =
+        preset.filter(|p| matches!(p, SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite))?;
+    (!status.filesystem_active).then(|| Event::Error {
+        code: "sandbox_unavailable".to_string(),
+        fatal: false,
+        message: format!(
+            "operator sandbox preset '{}' requires filesystem confinement: {}",
+            preset.as_str(),
+            status.fallback_reason.as_deref().unwrap_or("unavailable")
+        ),
+    })
 }
 
 struct RuntimeBundle {
@@ -2640,6 +2830,7 @@ fn build_runtime_with_emitter(
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
     // (see resolve_policy_choice's doc).
     let credential_paths = known_credential_paths();
+    let initial_cwd = std::env::current_dir().ok();
     // Credentials may live on disk (chela login) OR in the environment (API key).
     // Policy must activate for either channel (chela#125).
     let has_credentials = credential_paths
@@ -3123,20 +3314,41 @@ fn build_runtime_with_emitter(
         .unwrap_or_else(|| {
             chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
         });
-    let policy_context = build_policy_context(
+    let sandbox_preset = options.sandbox_preset.or(config.sandbox_preset());
+    let mut policy_context = build_policy_context(
         &cwd,
         credential_paths.clone(),
         has_credentials,
         config.budget_max_output_tokens(),
         loaded_secrets
             .as_ref()
-            .map(|s| s.secret_dirs.clone())
+            .map(|s| s.secret_dirs.iter().map(|path| cwd.join(path)).collect())
             .unwrap_or_default(),
         loaded_secrets
             .as_ref()
-            .map(|s| s.source_paths.clone())
+            .map(|s| s.source_paths.iter().map(|path| cwd.join(path)).collect())
             .unwrap_or_default(),
     );
+    let secrets_state = if loaded_secrets.is_some() {
+        SecretsState::Known
+    } else {
+        SecretsState::Unknown
+    };
+    let user_home = std::env::var_os("HOME");
+    let sandbox_status = chela_tools::bash::preset_sandbox_status(&cwd, sandbox_preset);
+    let (confinement_active, warning) = preset_confinement_active(
+        &policy_context,
+        &cwd.join(config.home()),
+        initial_cwd.as_deref(),
+        user_home.as_deref().map(Path::new),
+        secrets_state,
+        sandbox_preset,
+        &sandbox_status,
+    );
+    policy_context.confinement_active = confinement_active;
+    if let Some(warning) = warning {
+        emitter.emit_lossy(&warning);
+    }
     if let Some(message) = chela_policy::allow_all_waiver_message(
         policy_choice == PolicyChoice::AllowAll && options.hermetic.is_none(),
         policy_was_explicit,
@@ -3174,6 +3386,7 @@ fn build_runtime_with_emitter(
             let bridge_executor = ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
+                .with_sandbox_preset(sandbox_preset)
                 .with_confinement(confinement.clone())
                 .with_content_store(content_store.clone())
                 .with_redactor(secret_redactor.clone())
@@ -3224,6 +3437,7 @@ fn build_runtime_with_emitter(
                 ChelaToolExecutor::new()
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
+                    .with_sandbox_preset(sandbox_preset)
                     .with_confinement(confinement.clone())
                     .with_content_store(content_store.clone())
                     .with_redactor(secret_redactor.clone()),
@@ -3237,6 +3451,7 @@ fn build_runtime_with_emitter(
                 ChelaToolExecutor::new()
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
+                    .with_sandbox_preset(sandbox_preset)
                     .with_confinement(confinement.clone())
                     .with_content_store(content_store.clone())
                     .with_redactor(secret_redactor.clone())
@@ -3248,6 +3463,7 @@ fn build_runtime_with_emitter(
             ChelaToolExecutor::new()
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
+                .with_sandbox_preset(sandbox_preset)
                 .with_confinement(confinement.clone())
                 .with_content_store(content_store.clone())
                 .with_redactor(secret_redactor.clone()),
@@ -3281,18 +3497,13 @@ fn build_runtime_with_emitter(
     // spawn a less restricted child.
     let executor = match &agent_spec {
         Some(_) => {
-            let mut passthrough: Vec<String> = options
-                .trusted_paths
-                .iter()
-                .flat_map(|p| ["--trusted-path".to_string(), p.clone()])
-                .collect();
-            passthrough.extend(child_policy_args(options.policy, policy_choice));
-            if let Some(profile) = &options.profile {
-                passthrough.extend(["--profile".to_string(), profile.clone()]);
-            }
-            if options.auth == Some(AuthChoice::Subscription) {
-                passthrough.extend(["--auth".to_string(), "subscription".to_string()]);
-            }
+            let passthrough = agent_child_args(
+                &options.trusted_paths,
+                child_policy_args(options.policy, policy_choice),
+                options.profile.as_deref(),
+                options.auth,
+                sandbox_preset,
+            );
             match std::env::current_exe() {
                 Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
                     chela_bin,
@@ -3895,6 +4106,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         output_format,
         verbose: options.verbose,
         trusted_paths: options.trusted_paths,
+        sandbox_preset: options.sandbox_preset,
         fallback_models: options.fallback_models,
         resume: false,
         continue_session: false,
@@ -7799,6 +8011,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -7836,6 +8049,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -7874,6 +8088,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: vec!["claude-opus-4-6".to_string()],
                 result_path: None,
                 continue_session_id: None,
@@ -7979,6 +8194,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
                 result_path: None,
                 continue_session_id: None,
@@ -8179,6 +8395,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -8204,6 +8421,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -8506,6 +8724,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -8540,6 +8759,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -8587,6 +8807,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: false,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -9074,6 +9295,376 @@ truncated-stream gap"
     }
 
     #[test]
+    fn sandbox_policy_requires_known_secret_separation() {
+        use super::{preset_confinement_active, HeadlessPolicy, PolicyEngine, SecretsState};
+        use chela_kernel::config::SandboxPreset::*;
+        use chela_policy::{PolicyContext, PolicyDecision};
+        use chela_tools::sandbox::SandboxStatus;
+        use std::path::Path;
+
+        let root = std::env::temp_dir().join(format!("chela-preset-policy-{}", std::process::id()));
+        let parent = root.join("credentials-parent");
+        let home = parent.join("chela-home");
+        let ws = root.join("workspace");
+        let user_home = root.join("user-home");
+        let cwd_claude = root.join("claude-parent");
+        let cwd_codex = root.join("codex-parent");
+        for path in [&home, &ws, &user_home, &cwd_claude, &cwd_codex] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(cwd_claude.join("store"), user_home.join(".claude"))
+                .unwrap();
+            std::os::unix::fs::symlink(cwd_codex.join("store"), user_home.join(".codex")).unwrap();
+            std::fs::create_dir(cwd_claude.join("store")).unwrap();
+            std::fs::create_dir(cwd_codex.join("store")).unwrap();
+        }
+        #[cfg(unix)]
+        let alias = {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&parent, &alias).unwrap();
+            alias
+        };
+        let ctx = PolicyContext {
+            cwd: ws.clone(),
+            has_credentials: true,
+            credential_paths: [home.join("credentials.json")].into(),
+            ..Default::default()
+        };
+        struct Case<'a> {
+            name: &'static str,
+            preset: Option<chela_kernel::config::SandboxPreset>,
+            ctx: PolicyContext,
+            user_home: Option<&'a Path>,
+            initial_cwd: Option<&'a Path>,
+            secrets: SecretsState,
+            active: bool,
+            expected: bool,
+            warning: Option<&'static str>,
+        }
+        let base = || Case {
+            name: "known, disjoint",
+            preset: Some(WorkspaceWrite),
+            ctx: ctx.clone(),
+            user_home: Some(&user_home),
+            initial_cwd: Some(&root),
+            secrets: SecretsState::Known,
+            active: true,
+            expected: true,
+            warning: None,
+        };
+        let cwd_ctx = |cwd: &Path| PolicyContext {
+            cwd: cwd.into(),
+            ..ctx.clone()
+        };
+        let contained = Some("secret path inside workspace:");
+        let cases = [
+            Case {
+                name: "no preset",
+                preset: None,
+                expected: false,
+                ..base()
+            },
+            Case {
+                name: "danger full access",
+                preset: Some(DangerFullAccess),
+                expected: false,
+                ..base()
+            },
+            base(),
+            Case {
+                name: "read only, disjoint",
+                preset: Some(ReadOnly),
+                ..base()
+            },
+            Case {
+                name: "chela home parent",
+                ctx: cwd_ctx(&parent),
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            Case {
+                name: "chela home itself",
+                ctx: cwd_ctx(&home),
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            #[cfg(unix)]
+            Case {
+                name: "Claude store parent",
+                ctx: cwd_ctx(&cwd_claude),
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            #[cfg(unix)]
+            Case {
+                name: "Codex store parent",
+                ctx: cwd_ctx(&cwd_codex),
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            Case {
+                name: "credential inside workspace",
+                ctx: PolicyContext {
+                    credential_paths: [ws.join("missing/credential.json")].into(),
+                    ..ctx.clone()
+                },
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            Case {
+                name: "secret dir inside workspace",
+                ctx: PolicyContext {
+                    secret_dirs: vec![ws.join("missing/nested")],
+                    ..ctx.clone()
+                },
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            Case {
+                name: "secret source inside workspace",
+                ctx: PolicyContext {
+                    secret_source_paths: vec![ws.join(".env")],
+                    ..ctx.clone()
+                },
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            Case {
+                name: "secrets config load failed",
+                secrets: SecretsState::Unknown,
+                expected: false,
+                warning: Some("secrets config failed to load"),
+                ..base()
+            },
+            Case {
+                name: "HOME unset",
+                user_home: None,
+                expected: false,
+                warning: Some("HOME unset"),
+                ..base()
+            },
+            Case {
+                name: "HOME empty",
+                user_home: Some(Path::new("")),
+                expected: false,
+                warning: Some("HOME unset"),
+                ..base()
+            },
+            Case {
+                name: "HOME relative",
+                user_home: Some(Path::new("user-home")),
+                expected: false,
+                warning: Some("HOME unset"),
+                ..base()
+            },
+            #[cfg(unix)]
+            Case {
+                name: "symlinked workspace",
+                ctx: cwd_ctx(&alias),
+                expected: false,
+                warning: contained,
+                ..base()
+            },
+            Case {
+                name: "relative secret path without initial cwd",
+                ctx: PolicyContext {
+                    secret_source_paths: vec![".env".into()],
+                    ..ctx.clone()
+                },
+                initial_cwd: None,
+                expected: false,
+                warning: Some("secret path could not be resolved"),
+                ..base()
+            },
+            Case {
+                name: "relative secret path resolved outside workspace",
+                ctx: PolicyContext {
+                    secret_source_paths: vec![".env".into()],
+                    ..ctx.clone()
+                },
+                ..base()
+            },
+            Case {
+                name: "filesystem unavailable",
+                active: false,
+                expected: false,
+                warning: Some("test probe unavailable"),
+                ..base()
+            },
+        ];
+        for mut case in cases {
+            let status = SandboxStatus {
+                filesystem_active: case.active,
+                fallback_reason: Some("test probe unavailable".into()),
+                ..Default::default()
+            };
+            let (active, event) = preset_confinement_active(
+                &case.ctx,
+                &home,
+                case.initial_cwd,
+                case.user_home,
+                case.secrets,
+                case.preset,
+                &status,
+            );
+            assert_eq!(active, case.expected, "{}", case.name);
+            case.ctx.confinement_active = active;
+            let decision = HeadlessPolicy.check(
+                "bash",
+                &serde_json::json!({"command":"true"}),
+                Some(&case.ctx),
+            );
+            if case.expected {
+                assert_eq!(decision, PolicyDecision::Allow, "{}", case.name);
+            } else {
+                assert!(
+                    matches!(decision, PolicyDecision::DenyTerminal { .. }),
+                    "{}",
+                    case.name
+                );
+            }
+            match (case.warning, event) {
+                (None, None) => {}
+                (
+                    Some(reason),
+                    Some(chela_transport::Event::Error {
+                        code,
+                        fatal: false,
+                        message,
+                    }),
+                ) => {
+                    assert_eq!(
+                        code,
+                        if case.active {
+                            "sandbox_confinement_downgraded"
+                        } else {
+                            "sandbox_unavailable"
+                        }
+                    );
+                    assert!(
+                        message.contains(reason) && message.contains(case.preset.unwrap().as_str()),
+                        "{}: {message}",
+                        case.name
+                    );
+                }
+                _ => panic!("unexpected warning result: {}", case.name),
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sandbox_startup_warning_names_unavailable_confining_preset() {
+        use super::sandbox_startup_warning;
+        use chela_kernel::config::SandboxPreset::*;
+        use chela_tools::sandbox::SandboxStatus;
+
+        let mut status = SandboxStatus {
+            fallback_reason: Some("test probe unavailable".into()),
+            ..Default::default()
+        };
+        for preset in [ReadOnly, WorkspaceWrite] {
+            let Some(chela_transport::Event::Error {
+                code,
+                fatal,
+                message,
+            }) = sandbox_startup_warning(Some(preset), &status)
+            else {
+                panic!("expected warning for {preset:?}")
+            };
+            assert_eq!(code, "sandbox_unavailable");
+            assert!(!fatal);
+            assert!(
+                message.contains(preset.as_str()) && message.contains("test probe unavailable")
+            );
+        }
+        assert!(sandbox_startup_warning(None, &status).is_none());
+        assert!(sandbox_startup_warning(Some(DangerFullAccess), &status).is_none());
+        status.filesystem_active = true;
+        assert!(sandbox_startup_warning(Some(ReadOnly), &status).is_none());
+    }
+
+    #[test]
+    fn sandbox_flag_overrides_config_and_reaches_workers() {
+        use chela_kernel::config::SandboxPreset;
+        let mut config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
+        let path = std::path::Path::new("config.json");
+        for invalid in [
+            serde_json::json!({"preset":"bogus"}),
+            serde_json::json!({"preset":"read-only","extra":true}),
+            serde_json::json!(["read-only"]),
+        ] {
+            let err = config
+                .apply_file(&serde_json::json!({"sandbox":invalid}), path)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                chela_kernel::ConfigError::Field { key: "sandbox", .. }
+            ));
+        }
+        config
+            .apply_file(&serde_json::json!({"sandbox":{"preset":"read-only"}}), path)
+            .unwrap();
+        let Cli::OneShot(o) =
+            Cli::parse(&args(&["-p", "x", "--sandbox", "workspace-write"])).unwrap()
+        else {
+            panic!("expected one-shot");
+        };
+        assert_eq!(config.sandbox_preset(), Some(SandboxPreset::ReadOnly));
+        assert_eq!(
+            o.sandbox_preset.or(config.sandbox_preset()),
+            Some(SandboxPreset::WorkspaceWrite)
+        );
+        let effective = o.sandbox_preset.or(config.sandbox_preset());
+        assert_eq!(
+            super::agent_child_args(&[], vec![], None, None, effective),
+            ["--sandbox", "workspace-write"]
+        );
+        assert_eq!(
+            super::agent_child_args(&[], vec![], None, None, config.sandbox_preset()),
+            ["--sandbox", "read-only"]
+        );
+        let Cli::Orchestrate(orch) = Cli::parse(&args(&[
+            "--orchestrate",
+            "--tasks",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+            "--result",
+            "/tmp/chela-result",
+            "--sandbox",
+            "danger-full-access",
+        ]))
+        .unwrap() else {
+            panic!("expected orchestrator");
+        };
+        assert_eq!(orch.passthrough, ["--sandbox", "danger-full-access"]);
+        let Cli::Supervise(o) = Cli::parse(&args(&[
+            "-p",
+            "x",
+            "--supervise",
+            "--result",
+            "/tmp/chela-result",
+            "--sandbox",
+            "read-only",
+        ]))
+        .unwrap() else {
+            panic!("expected supervisor");
+        };
+        assert!(o
+            .passthrough
+            .windows(2)
+            .any(|p| p == ["--sandbox", "read-only"]));
+    }
+
+    #[test]
     fn empty_argv_is_a_usage_error_not_a_run() {
         assert!(Cli::parse(&[]).is_err());
     }
@@ -9155,6 +9746,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -9187,6 +9779,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -9217,6 +9810,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -9270,6 +9864,7 @@ truncated-stream gap"
                 output_format: OutputFormat::StreamJson,
                 verbose: true,
                 trusted_paths: Vec::new(),
+                sandbox_preset: None,
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,

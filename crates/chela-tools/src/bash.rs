@@ -221,8 +221,26 @@ pub struct BashCommandOutput {
 }
 
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
+    execute_bash_with_preset(input, None)
+}
+
+pub(crate) fn execute_bash_with_preset(
+    input: BashCommandInput,
+    preset: Option<chela_kernel::config::SandboxPreset>,
+) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
-    let sandbox_status = sandbox_status_for_input(&input, &cwd);
+    let config = SandboxConfig::from_preset(preset);
+    if config.enabled == Some(true) && input.dangerously_disable_sandbox == Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "sandbox preset {} set by operator; cannot disable",
+                preset.expect("enabled preset").as_str()
+            ),
+        ));
+    }
+    let sandbox_status = sandbox_status_for_input(&input, &cwd, &config);
+    require_operator_confinement(preset, &sandbox_status)?;
 
     if input.run_in_background.unwrap_or(false) {
         return Err(io::Error::new(
@@ -908,18 +926,21 @@ fn redact_output(
     }
 }
 
-fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> SandboxStatus {
-    // Upstream read the sandbox profile through `ConfigLoader`, which lives in
-    // chela-kernel and would make chela-kernel <-> chela-tools circular. v0 has
-    // no per-project sandbox profile to read: the defaults are off and bench
-    // isolation is the external bwrap wrapper. Per-request overrides below still
-    // work. See PATCHES.md.
-    let config = SandboxConfig::default();
+fn sandbox_status_for_input(
+    input: &BashCommandInput,
+    cwd: &std::path::Path,
+    config: &SandboxConfig,
+) -> SandboxStatus {
+    let floor = config.enabled == Some(true);
     let request = config.resolve_request(
-        input.dangerously_disable_sandbox.map(|disabled| !disabled),
+        if floor {
+            None
+        } else {
+            input.dangerously_disable_sandbox.map(|disabled| !disabled)
+        },
         input.namespace_restrictions,
         input.isolate_network,
-        input.filesystem_mode,
+        if floor { None } else { input.filesystem_mode },
         // NOT `input.allowed_mounts`. Review demonstrated a tool call supplying
         // `allowedMounts: ["<credential dir>"]` and reading the OAuth store out of a
         // sandbox that reported `filesystem_active: true` — the model widening the boundary
@@ -931,13 +952,34 @@ fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> 
     resolve_sandbox_status_for_request(&request, cwd)
 }
 
-/// chela#610: the default sandbox status for tools that take no per-request sandbox
-/// overrides (`monitor_start`). Same `SandboxConfig::default()` resolution as `bash`
-/// with no overrides applied.
-pub(crate) fn default_sandbox_status(cwd: &std::path::Path) -> SandboxStatus {
-    let config = SandboxConfig::default();
+/// Status with no per-call overrides, for `monitor_start` and session policy.
+pub fn preset_sandbox_status(
+    cwd: &std::path::Path,
+    preset: Option<chela_kernel::config::SandboxPreset>,
+) -> SandboxStatus {
+    let config = SandboxConfig::from_preset(preset);
     let request = config.resolve_request(None, None, None, None, None);
     resolve_sandbox_status_for_request(&request, cwd)
+}
+
+pub(crate) fn require_operator_confinement(
+    preset: Option<chela_kernel::config::SandboxPreset>,
+    status: &SandboxStatus,
+) -> io::Result<()> {
+    use chela_kernel::config::SandboxPreset;
+    if let Some(preset @ (SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)) =
+        preset.filter(|_| !status.filesystem_active)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "operator sandbox preset '{}' requires filesystem confinement: {}; enable user namespaces or use --sandbox danger-full-access",
+                preset.as_str(),
+                status.fallback_reason.as_deref().unwrap_or("unavailable")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve a sandbox status straight from tool-input overrides, for the sandbox tests.
@@ -959,7 +1001,11 @@ pub(crate) fn sandbox_status_for_test(
         extra_env: None,
         redactor: None,
     };
-    sandbox_status_for_input(&input, std::path::Path::new("/workspace"))
+    sandbox_status_for_input(
+        &input,
+        std::path::Path::new("/workspace"),
+        &SandboxConfig::default(),
+    )
 }
 
 /// chela#610: shared with `monitor_start` — same sandbox construction, cwd, env
@@ -1084,6 +1130,28 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
 mod tests {
     use super::{execute_bash, BashCommandInput, BashCommandOutput};
     use crate::sandbox::FilesystemIsolationMode;
+
+    #[test]
+    fn unavailable_operator_confinement_is_a_permission_denial() {
+        use super::require_operator_confinement;
+        use crate::sandbox::SandboxStatus;
+        use chela_kernel::config::SandboxPreset;
+
+        let status = SandboxStatus {
+            fallback_reason: Some("test probe unavailable".into()),
+            ..Default::default()
+        };
+        for preset in [SandboxPreset::ReadOnly, SandboxPreset::WorkspaceWrite] {
+            let error = require_operator_confinement(Some(preset), &status).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            let message = error.to_string();
+            assert!(message.contains("test probe unavailable"));
+            assert!(message.contains(preset.as_str()));
+            assert!(message.contains("enable user namespaces"));
+            assert!(message.contains("--sandbox danger-full-access"));
+        }
+        assert!(require_operator_confinement(None, &status).is_ok());
+    }
 
     fn input(command: &str) -> BashCommandInput {
         BashCommandInput {
@@ -2408,7 +2476,11 @@ mod tests {
             let error =
                 execute_bash(input("printf nope")).expect_err("a refused launcher is an Err");
             let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-            let status = super::sandbox_status_for_input(&input("true"), std::path::Path::new("/"));
+            let status = super::sandbox_status_for_input(
+                &input("true"),
+                std::path::Path::new("/"),
+                &super::SandboxConfig::default(),
+            );
             (error, status, spawns_after - spawns_before)
         });
         if let Some(value) = saved {

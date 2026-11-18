@@ -46,7 +46,7 @@ use chela_providers::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bash::{execute_bash, BashCommandInput, BashCommandOutput};
+use crate::bash::{BashCommandInput, BashCommandOutput};
 use crate::file_ops::{
     edit_file, fingerprint_confined, glob_search, grep_search, read_file_fingerprinted, write_file,
     write_file_with_ctx, ConfinementContext, GrepSearchInput,
@@ -696,7 +696,7 @@ pub(crate) fn execute_tool(
     let max_chars = budgets.for_tool(name);
     match name {
         "bash" => from_value::<BashCommandInput>(input)
-            .and_then(|i| run_bash(i, max_chars))
+            .and_then(|i| run_bash(i, max_chars, None))
             .map(not_file_scoped),
         "read_file" => from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars)),
         "read_files" => from_value::<read_files::ReadFilesInput>(input)
@@ -767,8 +767,15 @@ fn from_value<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, String> 
     serde_json::from_value(input.clone()).map_err(|error| error.to_string())
 }
 
-fn run_bash(input: BashCommandInput, max_chars: usize) -> Result<RenderedOutput, String> {
-    render(&execute_bash(input).map_err(io_to_string)?, max_chars)
+fn run_bash(
+    input: BashCommandInput,
+    max_chars: usize,
+    preset: Option<chela_kernel::config::SandboxPreset>,
+) -> Result<RenderedOutput, String> {
+    render(
+        &bash::execute_bash_with_preset(input, preset).map_err(io_to_string)?,
+        max_chars,
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1440,6 +1447,7 @@ pub struct ChelaToolExecutor {
     /// `ChelaConfig.allow_private_fetch` / `CHELA_ALLOW_PRIVATE_FETCH` by the
     /// binary and handed in here; the model has no argument that reaches it.
     allow_private_fetch: bool,
+    sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
     /// chela#301: the run's confinement roots (workspace + operator-trusted
     /// paths), built once by the binary. `None` defers to the file primitives'
     /// workspace-only default at call time.
@@ -1550,6 +1558,15 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_skill_registry(mut self, registry: SkillRegistry) -> Self {
         self.skill_registry = Some(registry);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_preset(
+        mut self,
+        preset: Option<chela_kernel::config::SandboxPreset>,
+    ) -> Self {
+        self.sandbox_preset = preset;
         self
     }
 
@@ -2013,6 +2030,13 @@ impl ToolExecutor for ChelaToolExecutor {
                 return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
             }
         }
+        if self.sandbox_preset == Some(chela_kernel::config::SandboxPreset::ReadOnly)
+            && matches!(tool_name, "write_file" | "edit_file")
+        {
+            return Err(ToolError::new(
+                "sandbox preset read-only set by operator; cannot write files",
+            ));
+        }
         // chela#610: monitor_* tools are session-owned (supervisor state lives on
         // this executor) and never cacheable — routed here, BEFORE the cache lookup
         // and before the `execute_tool` free function, which stays untouched.
@@ -2030,7 +2054,7 @@ impl ToolExecutor for ChelaToolExecutor {
             let redactor = self.redactor.clone();
             let id = self
                 .monitor_supervisor
-                .start(&parsed, redactor)
+                .start_with_preset(&parsed, redactor, self.sandbox_preset)
                 .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
             let rendered = truncate_output(
@@ -2198,7 +2222,17 @@ impl ToolExecutor for ChelaToolExecutor {
             return Ok(stub);
         }
 
-        let outcome = if let Some(result) = self.try_content_tool(tool_name, &value) {
+        let outcome = if tool_name == "bash" && self.sandbox_preset.is_some() {
+            from_value::<BashCommandInput>(&value)
+                .and_then(|i| {
+                    run_bash(
+                        i,
+                        self.budgets.tightened(self.context_pct).for_tool(tool_name),
+                        self.sandbox_preset,
+                    )
+                })
+                .map(not_file_scoped)
+        } else if let Some(result) = self.try_content_tool(tool_name, &value) {
             result
         } else {
             execute_tool(
@@ -2300,7 +2334,7 @@ impl ToolExecutor for ChelaToolExecutor {
         }
         let input: BashCommandInput =
             from_value(&serde_json::json!({ "command": command })).map_err(ToolError::new)?;
-        let out = execute_bash(input);
+        let out = bash::execute_bash_with_preset(input, self.sandbox_preset);
         // As the model's `bash`: anything may have moved, whatever the outcome,
         // so no cached result may be served as current after this (review r1).
         self.cache.bump_epoch();

@@ -205,6 +205,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         output_format: OutputFormat::Text,
         verbose: false,
         trusted_paths: Vec::new(),
+        sandbox_preset: None,
         fallback_models: Vec::new(),
         resume: false,
         continue_session: false,

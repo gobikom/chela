@@ -13,6 +13,97 @@ mod common;
 use common::{confined, confined_twice, lock, scratch, Cleanup, EnvGuard};
 use std::path::PathBuf;
 
+#[test]
+fn operator_presets_enforce_bash_file_and_monitor_boundaries() {
+    use chela_kernel::{config::SandboxPreset, ToolExecutor};
+    use chela_tools::ChelaToolExecutor;
+    use serde_json::json;
+
+    let _guard = lock();
+    let (ws, outside) = (scratch("preset-ws"), scratch("preset-outside"));
+    let _cleanup = Cleanup(vec![ws.clone(), outside.clone()]);
+    std::env::set_current_dir(&ws).expect("cwd");
+    let mut writer =
+        ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite));
+    let refused = writer
+        .execute(
+            "bash",
+            &json!({"command":"touch refused", "dangerouslyDisableSandbox":true}).to_string(),
+        )
+        .unwrap_err();
+    assert!(refused
+        .to_string()
+        .contains("sandbox preset workspace-write set by operator; cannot disable"));
+    assert!(!ws.join("refused").exists());
+
+    let mut reader = ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::ReadOnly));
+    for (tool, input) in [
+        ("write_file", json!({"path":"file-write", "content":"no"})),
+        (
+            "edit_file",
+            json!({"path":"file-write", "old_string":"no", "new_string":"yes"}),
+        ),
+    ] {
+        let refused = reader.execute(tool, &input.to_string()).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("sandbox preset read-only set by operator"));
+    }
+    assert!(!ws.join("file-write").exists());
+    if confined("echo control-ran", json!({})).is_none() {
+        return;
+    }
+
+    let command = format!("touch inside && echo INSIDE_OK; if touch '{}'; then echo OUTSIDE_WRITTEN; else echo OUTSIDE_DENIED; fi", outside.join("out").display());
+    let output = writer
+        .execute(
+            "bash",
+            &json!({"command":command, "filesystemMode":"off"}).to_string(),
+        )
+        .unwrap();
+    assert!(
+        output.contains("INSIDE_OK") && output.contains("OUTSIDE_DENIED"),
+        "{output}"
+    );
+    assert!(ws.join("inside").exists());
+    assert!(!outside.join("out").exists());
+
+    let probe = "if touch read-only-marker; then echo WRITE_SUCCEEDED; else echo WRITE_DENIED; fi";
+    let output = reader
+        .execute(
+            "bash",
+            &json!({"command":probe, "filesystemMode":"workspace-only"}).to_string(),
+        )
+        .unwrap();
+    assert!(output.contains("WRITE_DENIED"), "{output}");
+    assert!(!ws.join("read-only-marker").exists());
+
+    let started = reader
+        .execute(
+            "monitor_start",
+            &json!({"command":probe,"description":"preset probe","timeoutSecs":10}).to_string(),
+        )
+        .unwrap();
+    let id = started.split_whitespace().nth(2).expect("monitor id");
+    let input = json!({"monitor_id": id}).to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let page = reader
+            .execute("monitor_check", &input)
+            .expect("poll monitor");
+        assert!(!page.contains("WRITE_SUCCEEDED"), "{page}");
+        if page.contains("WRITE_DENIED") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no monitor result: {page}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!ws.join("read-only-marker").exists());
+}
+
 /// Confined bash writes `<workspace>/x`, but not a `~/.task-state/<id>/x`-shaped path, not
 /// anything under a `hooks/` dir there, and not a sibling dir the user can write (`/etc` is
 /// no control: unprivileged `touch` fails there anyway). Perturbation that must turn this

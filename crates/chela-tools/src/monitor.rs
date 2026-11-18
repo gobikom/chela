@@ -43,7 +43,8 @@ use std::time::{Duration, Instant};
 use chela_context::redactor::SecretRedactor;
 use serde::Deserialize;
 
-use crate::bash::{default_sandbox_status, prepare_command};
+use crate::bash::{prepare_command, preset_sandbox_status, require_operator_confinement};
+use chela_kernel::config::SandboxPreset;
 
 /// Ring-buffer ceiling per stream (stdout and stderr each).
 pub const MAX_BUFFER_BYTES: usize = 256 * 1024;
@@ -664,6 +665,15 @@ impl MonitorSupervisor {
         input: &MonitorStartInput,
         redactor: Option<SecretRedactor>,
     ) -> Result<String, String> {
+        self.start_with_preset(input, redactor, None)
+    }
+
+    pub(crate) fn start_with_preset(
+        &mut self,
+        input: &MonitorStartInput,
+        redactor: Option<SecretRedactor>,
+        preset: Option<SandboxPreset>,
+    ) -> Result<String, String> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err("monitor supervisor is shut down — no new monitors".to_string());
         }
@@ -691,15 +701,11 @@ impl MonitorSupervisor {
         let deadline = Instant::now() + Duration::from_secs(timeout);
 
         // Same spawn path as `bash`: sandbox launcher (or `sh -lc`) + env hardening.
+        let status = preset_sandbox_status(&cwd, preset);
+        require_operator_confinement(preset, &status).map_err(|e| e.to_string())?;
         let mut launch_notes = Vec::new();
-        let mut command: Command = prepare_command(
-            &input.command,
-            &cwd,
-            &default_sandbox_status(&cwd),
-            true,
-            None,
-            &mut launch_notes,
-        );
+        let mut command: Command =
+            prepare_command(&input.command, &cwd, &status, true, None, &mut launch_notes);
         // A refused launcher runs `/bin/false`: say why in the tool result, never start it.
         if let Some(refusal) = crate::sandbox::launcher_refusal(&launch_notes) {
             return Err(format!("monitor_start refused: {refusal}"));
