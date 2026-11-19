@@ -322,7 +322,8 @@
 # lowered.
 # 10628 -> 10681 (chela#899 PR-3b.1, loc_bump): typed operator presets and strict config parsing, measured with scripts/loc-gate.sh.
 # 10681 -> 10689 (chela#899 PR-3b.1 R3, loc_bump): distinguish absent secrets config from failed discovery.
-chela-kernel = 10689
+# 10689 -> 10690 (chela#929 R1, loc_bump): typed MCP config rejection context.
+chela-kernel = 10690
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1327,7 +1328,8 @@ chela-tui = 4500
 # 9269 -> 9304 (chela#899 PR-3b.1, loc_bump): CLI, policy context, child preset wiring, and a non-panicking registry diagnostic, measured with scripts/loc-gate.sh.
 # 9304 -> 9393 (chela#899 PR-3b.1 review fixes, loc_bump): credential separation checks, startup warning, child argv test seam, and best-effort registry warnings.
 # 9393 -> 9475 (chela#899 PR-3b.1 R3, loc_bump): exhaustively classify secret paths and report downgraded confinement.
-chela = 9475
+# 9475 -> 9902 (chela#929, loc_bump): MCP CLI parsing, inspection, atomic edits and diagnostics, measured with scripts/loc-gate.sh.
+chela = 9902
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1639,9 +1641,10 @@ chela = 9475
 # the shared 57206 base; the merged tree stacks both deltas. Measured via scripts/loc-gate.sh
 # on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
 # 57798 -> 57983 (chela#899 PR-3b.1, loc_bump): sum of the three crate raises for presets and the registry diagnostic, measured with scripts/loc-gate.sh.
+# 58164 -> 58592 (chela#929, loc_bump): MCP CLI and loader diagnostics, measured with scripts/loc-gate.sh.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 58164
+max = 58592
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.
 # 57983 -> 58072 (chela#899 PR-3b.1 review fixes, loc_bump): exact +89 in the chela binary, measured with scripts/loc-gate.sh.
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.

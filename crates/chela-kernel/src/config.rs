@@ -51,6 +51,7 @@ pub enum ConfigError {
     Io(std::io::Error),
     Parse { path: PathBuf, message: String },
     Field { key: &'static str, message: String },
+    McpField(String, Option<&'static str>, String),
 }
 
 impl Display for ConfigError {
@@ -61,6 +62,12 @@ impl Display for ConfigError {
                 write!(f, "invalid config at {}: {message}", path.display())
             }
             Self::Field { key, message } => write!(f, "invalid config value for {key}: {message}"),
+            Self::McpField(server, _, message) => {
+                write!(
+                    f,
+                    "invalid config value for mcp_servers: server '{server}' {message}"
+                )
+            }
         }
     }
 }
@@ -870,10 +877,11 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
     })?;
     let mut servers = HashMap::new();
     for (name, entry) in object {
-        let entry_obj = entry.as_object().ok_or_else(|| ConfigError::Field {
-            key: "mcp_servers",
-            message: format!("server '{name}' must be an object"),
-        })?;
+        let error =
+            |field, message: &str| ConfigError::McpField(name.clone(), field, message.into());
+        let entry_obj = entry
+            .as_object()
+            .ok_or_else(|| error(None, "must be an object"))?;
         let command = entry_obj
             .get("command")
             .and_then(Value::as_str)
@@ -884,20 +892,16 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
             .map(ToOwned::to_owned);
         match (&command, &url) {
             (Some(_), Some(_)) => {
-                return Err(ConfigError::Field {
-                    key: "mcp_servers",
-                    message: format!(
-                        "server '{name}' sets both 'command' and 'url' — exactly one must be set"
-                    ),
-                });
+                return Err(error(
+                    None,
+                    "sets both 'command' and 'url' — exactly one must be set",
+                ));
             }
             (None, None) => {
-                return Err(ConfigError::Field {
-                    key: "mcp_servers",
-                    message: format!(
-                        "server '{name}' missing 'command' or 'url' string — exactly one must be set"
-                    ),
-                });
+                return Err(error(
+                    None,
+                    "missing 'command' or 'url' string — exactly one must be set",
+                ));
             }
             _ => {}
         }
@@ -926,9 +930,11 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
             .map(ToOwned::to_owned);
         let timeout_secs = match entry_obj.get("timeout_secs") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| ConfigError::Field {
-                key: "mcp_servers",
-                message: format!("server '{name}' timeout_secs must be a positive integer"),
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                error(
+                    Some("timeout_secs"),
+                    "timeout_secs must be a positive integer",
+                )
             })?),
         };
         let auth_token = entry_obj
@@ -938,12 +944,7 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
         let autoload = match entry_obj.get("autoload") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
-            Some(_) => {
-                return Err(ConfigError::Field {
-                    key: "mcp_servers",
-                    message: format!("server '{name}' autoload must be a boolean"),
-                })
-            }
+            Some(_) => return Err(error(Some("autoload"), "autoload must be a boolean")),
         };
         servers.insert(
             name.clone(),

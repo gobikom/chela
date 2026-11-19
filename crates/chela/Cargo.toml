@@ -20,6 +20,10 @@ chela-tools = { workspace = true }
 chela-transport = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+url = { workspace = true }
+tempfile = "3"
+time = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

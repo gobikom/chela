@@ -291,6 +291,22 @@ Prefer `url` when the backend already serves MCP over HTTP (e.g. behind
 nginx): it connects natively instead of spawning a stdio bridge child per
 session, which saves hundreds of MB of RAM across concurrent sessions.
 
+`chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
+`chela mcp add NAME` takes `--command COMMAND` (with repeatable `--arg`) or `--url URL`,
+plus optional `--autoload true|false`, `--timeout-secs 1..86400`, and `--replace`.
+`chela mcp remove NAME` deletes a definition. `check` and `--auth-token-file` are follow-ups.
+
+```sh
+chela mcp add playwright --command npx --arg @playwright/mcp@0.0.84 --arg --headless --arg --isolated --arg --browser --arg chromium --autoload false
+```
+
+Keep secrets in `env`, not arguments, and keep config and backups private. Edits preserve unrelated JSON values, not formatting; running sessions are unaffected. Other writers can race between final comparison and rename.
+
+| Exit | Errors |
+| --- | --- |
+| 2 | Invalid flags or configuration; the edit was refused. |
+| 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the CLI reports that the config was updated. |
+
 ## Model registry (agent-devops#1348)
 
 `--model`, `--fallback`, and interactive `/model <name>` accept registry aliases;

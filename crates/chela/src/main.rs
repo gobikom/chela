@@ -44,6 +44,7 @@ use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 mod interactive_signals;
 mod logs;
+mod mcp_cli;
 mod plain_input;
 mod self_test;
 mod session_mode;
@@ -65,7 +66,7 @@ USAGE:
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
-    chela --help | --version
+    chela mcp list|add|remove\n    chela --help | --version
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
@@ -303,6 +304,7 @@ fn main() -> ProcessExitCode {
         Ok(Cli::SelfTest) => ProcessExitCode::from(self_test::run()),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
+        Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
         Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
@@ -647,6 +649,7 @@ enum Cli {
     SelfTest,
     Logs(logs::LogsOptions),
     Store(StoreSubcommand),
+    Mcp(Vec<String>),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
     Supervise(SuperviseCliOptions),
@@ -698,6 +701,9 @@ impl Cli {
     fn parse(args: &[String]) -> Result<Self, String> {
         if args.is_empty() {
             return Err("no arguments given".to_string());
+        }
+        if args[0] == "mcp" {
+            return Ok(Self::Mcp(args[1..].to_vec()));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
             return Ok(Self::Help);
