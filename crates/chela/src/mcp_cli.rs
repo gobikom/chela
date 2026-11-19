@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: chela mcp list|add|remove";
+const USAGE: &str = "Usage: chela mcp list|add|remove|check";
 type Failure = (u8, String);
 
 fn usage(message: &str) -> Failure {
@@ -63,6 +63,9 @@ fn run_command(args: &[String]) -> Result<u8, Failure> {
     {
         ["--help" | "-h"] => println!("{USAGE}"),
         ["list"] => list(&default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))?)?,
+        ["check"] => {
+            return check(&default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))?)
+        }
         ["remove", name] if valid_name(name) => edit(name, None, false)?,
         ["add", name, flags @ ..] if valid_name(name) => {
             let (entry, replace) = parse_add(flags)?;
@@ -93,12 +96,13 @@ fn http_url(value: &str) -> Option<url::Url> {
 
 fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
     let mut entry = serde_json::Map::new();
-    let (mut args, mut replace) = (Vec::new(), false);
+    let (mut args, mut token_file, mut replace) = (Vec::new(), None, false);
     let mut iter = flags.iter().copied().enumerate();
     while let Some((index, flag)) = iter.next() {
         let (key, expected) = match flag {
             "--command" => ("command", "non-empty command"),
             "--url" => ("url", "http(s) URL"),
+            "--auth-token-file" => ("auth_token", "non-empty file path"),
             "--arg" => ("args", "argument string"),
             "--autoload" => ("autoload", "true or false"),
             "--timeout-secs" => ("timeout_secs", "integer 1..=86400"),
@@ -109,12 +113,19 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
             "--replace" => return Err(usage("--replace given more than once")),
             _ => return Err(usage(&format!("unknown option (argument {})", index + 1))),
         };
-        if entry.contains_key(key) {
+        if entry.contains_key(key) || (flag == "--auth-token-file" && token_file.is_some()) {
             return Err(usage(&format!("{flag} given more than once")));
         }
         let invalid = || usage(&format!("invalid value for {flag}: expected {expected}"));
         let (_, value) = iter.next().ok_or_else(invalid)?;
+        if matches!(flag, "--command" | "--url" | "--auth-token-file") && value.starts_with('-') {
+            return Err(invalid());
+        }
         let value = match flag {
+            "--auth-token-file" if !value.is_empty() => {
+                token_file = Some(Path::new(value));
+                continue;
+            }
             "--command" if !value.is_empty() => json!(value),
             "--url" if http_url(value).is_some() => json!(value),
             "--arg" => {
@@ -135,10 +146,52 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
     if stdio == entry.contains_key("url") || (!stdio && !args.is_empty()) {
         return Err(usage("choose --command with optional --arg, or --url"));
     }
+    if token_file.is_some() && (stdio || !entry.contains_key("url")) {
+        return Err(usage(
+            "--auth-token-file requires --url and cannot be used with --command",
+        ));
+    }
     if !args.is_empty() {
         entry.insert("args".into(), json!(args));
     }
+    if let Some(path) = token_file {
+        entry.insert("auth_token".into(), json!(read_token(path)?));
+    }
     Ok((Value::Object(entry), replace))
+}
+
+fn read_token(path: &Path) -> Result<String, Failure> {
+    const LIMIT: u64 = 8192;
+    let reject = |reason: &str| usage(&format!("--auth-token-file {}: {reason}", path.display()));
+    let failed = |error: io::Error| match (error.raw_os_error(), error.kind()) {
+        (Some(libc::ELOOP), _) => reject("symlink (not followed)"),
+        (_, io::ErrorKind::NotFound) => reject("not found"),
+        (_, io::ErrorKind::PermissionDenied) => reject("permission denied"),
+        _ => reject(&format!("cannot read: {}", cause(&error))),
+    };
+    let file = open_read(path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    if !meta.is_file() {
+        return Err(reject("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(reject("larger than 8 KiB"));
+    }
+    let mut token = String::from_utf8(bytes).map_err(|_| reject("not UTF-8"))?;
+    while token.ends_with('\n') {
+        token.pop();
+        if token.ends_with('\r') {
+            token.pop();
+        }
+    }
+    if token.is_empty() {
+        return Err(reject("empty"));
+    }
+    Ok(token)
 }
 
 fn open_read(path: &Path) -> io::Result<File> {
@@ -188,10 +241,89 @@ fn validate(home: &Path, value: &Value) -> Result<ChelaConfig, Failure> {
     Ok(config)
 }
 
-fn list(home: &Path) -> Result<(), Failure> {
+fn read_config(home: &Path) -> Result<ChelaConfig, Failure> {
     let snapshot = snapshot(&home.join("config.json")).map_err(snapshot_failure)?;
     let bytes = snapshot.as_ref().map_or(&[][..], |s| s.bytes.as_slice());
-    let config = validate(home, &parse_config(bytes)?)?;
+    validate(home, &parse_config(bytes)?)
+}
+
+fn check(home: &Path) -> Result<u8, Failure> {
+    let config = read_config(home)?;
+    let mut entries: Vec<_> = config.mcp_servers().iter().collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+    if entries.is_empty() {
+        println!("no MCP servers configured");
+    }
+    let mut failed = false;
+    for (name, entry) in entries {
+        let name = if valid_name(name) { name } else { "<server>" };
+        let result = match entry.command.as_deref() {
+            Some(command) => check_command(command),
+            None if entry.url.as_deref().and_then(http_url).is_some() => Ok(()),
+            None => Err("url is not http(s)".into()),
+        };
+        match result {
+            Ok(()) => println!("{name}: ok"),
+            Err(reason) => {
+                println!("{name}: error: {reason}");
+                failed = true;
+            }
+        }
+    }
+    Ok(u8::from(failed))
+}
+
+fn check_command(command: &str) -> Result<(), String> {
+    fn executable(path: &Path) -> io::Result<bool> {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            return Ok(false);
+        }
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: path is a live, NUL-terminated C string. This checks access without executing it.
+        if unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0 {
+            Ok(true)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    let path = Path::new(command);
+    let diagnostic = |error: io::Error| format!("cannot check command: {}", cause(&error));
+    if path.is_absolute() {
+        return match executable(path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("command is not a regular executable file".into()),
+            Err(error) => Err(diagnostic(error)),
+        };
+    }
+    if command.is_empty() || command.contains('/') {
+        return Err("command must be an absolute path or a name on PATH".into());
+    }
+    let paths = std::env::var_os("PATH").ok_or("PATH is not set")?;
+    let mut error = None;
+    for dir in std::env::split_paths(&paths) {
+        match executable(&dir.join(path)) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    Err(error.map_or_else(
+        || "command is not a regular executable file on PATH".into(),
+        diagnostic,
+    ))
+}
+
+fn list(home: &Path) -> Result<(), Failure> {
+    let config = read_config(home)?;
     let mut entries: Vec<_> = config.mcp_servers().iter().collect();
     entries.sort_unstable_by_key(|(name, _)| *name);
     if entries.is_empty() {

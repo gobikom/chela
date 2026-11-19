@@ -294,7 +294,11 @@ session, which saves hundreds of MB of RAM across concurrent sessions.
 `chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
 `chela mcp add NAME` takes `--command COMMAND` (with repeatable `--arg`) or `--url URL`,
 plus optional `--autoload true|false`, `--timeout-secs 1..86400`, and `--replace`.
-`chela mcp remove NAME` deletes a definition. `check` and `--auth-token-file` are follow-ups.
+`chela mcp remove NAME` deletes a definition. For HTTP servers, `add --url URL`
+accepts `--auth-token-file PATH`: a regular UTF-8 file of at most 8 KiB, not a
+symlink. Trailing newlines are stripped; the token is stored in `config.json`.
+`chela mcp check` checks executable paths and HTTP(S) URL syntax in name order.
+It does not launch servers, use the network, or support `--probe`.
 
 ```sh
 chela mcp add playwright --command npx --arg @playwright/mcp@0.0.84 --arg --headless --arg --isolated --arg --browser --arg chromium --autoload false
@@ -304,7 +308,8 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 
 | Exit | Errors |
 | --- | --- |
-| 2 | Invalid flags or configuration; the edit was refused. |
+| 1 | `check` found an invalid server definition (E0). |
+| 2 | Invalid flags or configuration; the edit was refused. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
 | 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the CLI reports that the config was updated. |
 
 ## Model registry (agent-devops#1348)

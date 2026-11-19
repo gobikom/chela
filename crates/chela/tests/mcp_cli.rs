@@ -185,3 +185,125 @@ fn missing_config_and_first_add() {
     assert!(text.contains("bad http <invalid URL>"));
     assert!(text.contains("warning: server bad: url is not http(s)"));
 }
+
+#[test]
+fn check_reports_sorted_offline_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    assert_eq!(cli(home, &["check"], 0).trim(), "no MCP servers configured");
+    let path = home.join("config.json");
+    let executable = home.join("executable");
+    let ordinary = home.join("ordinary");
+    fs::write(&executable, "not an executable image").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&ordinary, b"").unwrap();
+    let entries = json!({"mcp_servers": {
+        "a-abs": {"command": executable}, "b-path": {"command": "sh"},
+        "c-missing": {"command": home.join("missing")}, "d-mode": {"command": ordinary},
+        "e-url": {"url": "CANARY-TOK-929"}, "f-http": {"url": "https://example.test"}
+    }})
+    .to_string();
+    fs::write(&path, &entries).unwrap();
+    let text = cli(home, &["check"], 1);
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert_eq!(&lines[..2], ["a-abs: ok", "b-path: ok"]);
+    assert!(lines[2].starts_with("c-missing: error: cannot check command: NotFound"));
+    assert_eq!(
+        &lines[3..],
+        [
+            "d-mode: error: command is not a regular executable file",
+            "e-url: error: url is not http(s)",
+            "f-http: ok"
+        ]
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), entries);
+    fs::write(path, "{").unwrap();
+    assert!(cli(home, &["check"], 2).contains("config.json: invalid JSON"));
+}
+
+#[test]
+fn token_file_and_dash_prefix_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let config = home.join("config.json");
+    let token = home.join("token");
+    let path = token.to_str().unwrap();
+    let add = [
+        "add",
+        "remote",
+        "--url",
+        "https://example.test",
+        "--auth-token-file",
+        path,
+    ];
+    fs::write(&config, b"{}").unwrap();
+    assert!(cli(home, &add, 2).contains(&format!("--auth-token-file {path}: not found")));
+    std::os::unix::fs::symlink("missing", &token).unwrap();
+    assert!(cli(home, &add, 2).contains("symlink (not followed)"));
+    fs::remove_file(&token).unwrap();
+    fs::create_dir(&token).unwrap();
+    assert!(cli(home, &add, 2).contains("not a regular file"));
+    fs::remove_dir(&token).unwrap();
+    for (bytes, cause) in [
+        (&[b'x'; 8193][..], "larger than 8 KiB"),
+        (&[0xff][..], "not UTF-8"),
+        (&b"\n"[..], "empty"),
+    ] {
+        fs::write(&token, bytes).unwrap();
+        assert!(cli(home, &add, 2).contains(&format!("--auth-token-file {path}: {cause}")));
+    }
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can open mode-000 files; the normal-user suite exercises actual EACCES.
+    if fs::File::open(&token).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        assert!(cli(home, &add, 2).contains("permission denied"));
+    }
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(cli(
+        home,
+        &[
+            "add",
+            "remote",
+            "--url",
+            "https://example.test",
+            "--auth-token-file",
+            home.join("token/child").to_str().unwrap()
+        ],
+        2
+    )
+    .contains("cannot read: NotADirectory"));
+    for (flag, expected) in [
+        ("--command", "non-empty command"),
+        ("--url", "http(s) URL"),
+        ("--auth-token-file", "non-empty file path"),
+    ] {
+        assert!(cli(home, &["add", "remote", flag, "-CANARY-TOK-929"], 2)
+            .contains(&format!("invalid value for {flag}: expected {expected}")));
+    }
+    fs::write(&token, "CANARY-TOK-929\r\n").unwrap();
+    assert!(cli(
+        home,
+        &[
+            "add",
+            "remote",
+            "--command",
+            "sh",
+            "--auth-token-file",
+            path
+        ],
+        2
+    )
+    .contains("--auth-token-file requires --url"));
+    assert_eq!(fs::read(&config).unwrap(), b"{}");
+    assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+    cli(home, &add, 0);
+    let value: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(
+        value["mcp_servers"]["remote"]["auth_token"],
+        "CANARY-TOK-929"
+    );
+    assert!(cli(home, &["list"], 0).contains("auth_token=set"));
+    assert_eq!(cli(home, &["check"], 0).trim(), "remote: ok");
+    assert!(cli(home, &add, 2).contains("server already exists"));
+    assert!(!home.join("logs").exists());
+}

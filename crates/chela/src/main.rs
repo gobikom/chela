@@ -66,7 +66,7 @@ USAGE:
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
-    chela mcp list|add|remove\n    chela --help | --version
+    chela mcp list|add|remove|check\n    chela --help | --version
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)

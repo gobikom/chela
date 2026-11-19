@@ -1329,7 +1329,8 @@ chela-tui = 4500
 # 9304 -> 9393 (chela#899 PR-3b.1 review fixes, loc_bump): credential separation checks, startup warning, child argv test seam, and best-effort registry warnings.
 # 9393 -> 9475 (chela#899 PR-3b.1 R3, loc_bump): exhaustively classify secret paths and report downgraded confinement.
 # 9475 -> 9902 (chela#929, loc_bump): MCP CLI parsing, inspection, atomic edits and diagnostics, measured with scripts/loc-gate.sh.
-chela = 9902
+# 9902 -> 10030 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
+chela = 10030
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1642,9 +1643,10 @@ chela = 9902
 # on the merged tree. No cap lowered. No product change — mechanical ceiling sync only.
 # 57798 -> 57983 (chela#899 PR-3b.1, loc_bump): sum of the three crate raises for presets and the registry diagnostic, measured with scripts/loc-gate.sh.
 # 58164 -> 58592 (chela#929, loc_bump): MCP CLI and loader diagnostics, measured with scripts/loc-gate.sh.
+# 58592 -> 58720 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 58592
+max = 58720
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.
 # 57983 -> 58072 (chela#899 PR-3b.1 review fixes, loc_bump): exact +89 in the chela binary, measured with scripts/loc-gate.sh.
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
