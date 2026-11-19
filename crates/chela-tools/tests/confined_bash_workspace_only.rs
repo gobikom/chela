@@ -13,6 +13,201 @@ use common::{confined, confined_twice, lock, scratch, Cleanup, EnvGuard};
 use std::path::PathBuf;
 
 #[test]
+fn confined_gh_checks_all_existing_store_candidates() {
+    let _guard = lock();
+    let (ws, allow) = (scratch("gh-candidates-ws"), scratch("gh-candidates-allow"));
+    let _cleanup = Cleanup(vec![ws.clone(), allow.clone()]);
+    std::env::set_current_dir(&ws).unwrap();
+    let explicit = ws.join("explicit-gh");
+    let home = ws.join("operator-home");
+    let workspace_xdg = ws.join("workspace-xdg");
+    let _home = EnvGuard::set("HOME", &home);
+    let _explicit = EnvGuard::set("GH_CONFIG_DIR", &explicit);
+    let _xdg = EnvGuard::set("XDG_CONFIG_HOME", "workspace-xdg");
+    let xdg_store = workspace_xdg.join("gh");
+    std::fs::create_dir_all(&xdg_store).unwrap();
+    if confined("echo relative-xdg-ignored", serde_json::json!({})).is_none() {
+        return;
+    }
+    let _absolute_xdg = EnvGuard::set("XDG_CONFIG_HOME", &workspace_xdg);
+    let store_error = |expected: &std::path::Path| {
+        use chela_kernel::{config::SandboxPreset, ToolExecutor};
+        use chela_tools::ChelaToolExecutor;
+
+        let err = ChelaToolExecutor::new()
+            .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+            .execute("bash", r#"{"command":"touch ran"}"#)
+            .unwrap_err()
+            .to_string();
+        let expected = expected.canonicalize().unwrap();
+        assert!(
+            err.contains(&format!(
+                "would expose the gh credential store {} through mount",
+                expected.display()
+            )),
+            "{err}"
+        );
+        assert!(!ws.join("ran").exists());
+    };
+    store_error(&xdg_store);
+    std::fs::create_dir(&explicit).unwrap();
+    store_error(&explicit);
+    std::fs::remove_dir(&explicit).unwrap();
+    std::fs::remove_dir(&xdg_store).unwrap();
+    let default = home.join(".config/gh");
+    std::fs::create_dir_all(&default).unwrap();
+    store_error(&default);
+    std::fs::remove_dir(&default).unwrap();
+    let (_, stdout) = confined("echo no-existing-store", serde_json::json!({})).unwrap();
+    assert_eq!(stdout, "no-existing-store\n");
+    std::os::unix::fs::symlink(allow.join("missing"), &explicit).unwrap();
+    use chela_kernel::{config::SandboxPreset, ToolExecutor};
+    let err = chela_tools::ChelaToolExecutor::new()
+        .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+        .execute("bash", r#"{"command":"touch ran"}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot resolve the gh credential store"),
+        "{err}"
+    );
+    assert!(!ws.join("ran").exists());
+}
+
+#[test]
+fn confined_gh_token_mode_never_falls_back() {
+    use chela_kernel::{
+        config::{SandboxGh, SandboxPreset},
+        ToolExecutor,
+    };
+    use chela_tools::{bash::BashCommandOutput, ChelaToolExecutor};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let _guard = lock();
+    let (ws, host) = (scratch("gh-ws"), scratch("gh-host"));
+    let _cleanup = Cleanup(vec![ws.clone(), host.clone()]);
+    std::env::set_current_dir(&ws).unwrap();
+    let config = host.join("operator-config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("hosts.yml"), "test login").unwrap();
+    let _home = EnvGuard::set("HOME", &host);
+    let _gh_dir = EnvGuard::set("GH_CONFIG_DIR", &config);
+    let _ambient = EnvGuard::set("GITHUB_TOKEN", "ambient-test-token");
+    if confined("echo control-ran", serde_json::json!({})).is_none() {
+        return;
+    }
+    let exec = |enabled, file: Option<&std::path::Path>, command: &str| {
+        ChelaToolExecutor::new()
+            .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+            .with_sandbox_gh(SandboxGh {
+                enabled,
+                token_file: file.map(|path| path.to_str().unwrap().into()),
+            })
+            .execute("bash", &serde_json::json!({"command": command}).to_string())
+    };
+    assert!(
+        exec(None, None, "test -z \"${GH_CONFIG_DIR+x}${GH_TOKEN+x}\"").is_ok_and(|text| {
+            serde_json::from_str::<BashCommandOutput>(&text)
+                .unwrap()
+                .return_code_interpretation
+                .is_none()
+        })
+    );
+    let absent = format!(
+        "test ! -e '{}' && test -z \"${{GH_CONFIG_DIR+x}}${{GITHUB_TOKEN+x}}\"",
+        config.join("hosts.yml").display()
+    );
+    let token = host.join("token");
+    std::fs::write(&token, "  chela-gh-fixture-token\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        ws.join("gh"),
+        "#!/bin/sh\ntest \"$*\" = 'api user' && test -n \"$GH_TOKEN\" && echo token-present\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(ws.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (enabled, tail) in [
+        (None, "./gh api user"),
+        (Some(false), "test -z \"${GH_TOKEN+x}\""),
+    ] {
+        let file = enabled.is_none().then_some(token.as_path());
+        let text = exec(enabled, file, &format!("{absent} && {tail}")).unwrap();
+        let out: BashCommandOutput = serde_json::from_str(&text).unwrap();
+        assert_eq!(out.return_code_interpretation, None, "{}", out.stderr);
+        assert_eq!(out.stdout.contains("token-present"), enabled.is_none());
+        assert!(!text.contains("chela-gh-fixture-token"));
+    }
+    let conflict = exec(Some(false), Some(&token), "touch ran").unwrap_err();
+    assert!(conflict.to_string().contains("--no-gh conflicts"));
+    {
+        let _default_config = EnvGuard::set("GH_CONFIG_DIR", "");
+        let default = host.join(".config/gh");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.join("hosts.yml"), "fake login").unwrap();
+        std::env::set_current_dir(&host).unwrap();
+        for file in [None, Some(token.as_path())] {
+            let err = exec(None, file, "touch ran").unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("would expose the gh credential store"),
+                "{err}"
+            );
+        }
+        assert!(!host.join("ran").exists());
+        std::fs::remove_dir_all(default).unwrap();
+        let run = |command| {
+            let text = exec(None, None, command).unwrap();
+            let out: BashCommandOutput = serde_json::from_str(&text).unwrap();
+            assert_eq!(out.return_code_interpretation, None, "{}", out.stderr);
+            out.stdout
+        };
+        assert_eq!(run("echo absent-store"), "absent-store\n");
+        let _unset = EnvGuard::set("HOME", "");
+        std::env::remove_var("HOME");
+        assert_eq!(run("echo unset-home"), "unset-home\n");
+        std::env::set_current_dir(&ws).unwrap();
+    }
+    {
+        let store = ws.join("gh-config");
+        std::fs::create_dir(&store).unwrap();
+        let _override = EnvGuard::set("GH_CONFIG_DIR", &store);
+        let err = exec(None, None, "touch ran").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("would expose the gh credential store"),
+            "{err}"
+        );
+    }
+    let empty = host.join("empty");
+    let public = host.join("public");
+    let symlink_path = host.join("link");
+    let unreadable = host.join("unreadable");
+    for (path, text, mode) in [
+        (&empty, " \n", 0o600),
+        (&public, "token", 0o604),
+        (&unreadable, "token", 0o000),
+        (&ws.join("token"), "token", 0o600),
+    ] {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    symlink(&token, &symlink_path).unwrap();
+    for invalid in [
+        host.join("missing"),
+        empty,
+        public,
+        symlink_path,
+        unreadable,
+        ws.join("token"),
+        PathBuf::from("relative"),
+    ] {
+        let err = exec(None, Some(&invalid), "touch ran").unwrap_err();
+        assert!(err.to_string().contains("sandbox.gh_token_file"), "{err}");
+        assert!(!ws.join("ran").exists());
+    }
+}
+
+#[test]
 fn operator_presets_enforce_bash_file_and_monitor_boundaries() {
     use chela_kernel::{config::SandboxPreset, ToolExecutor};
     use chela_tools::ChelaToolExecutor;

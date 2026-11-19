@@ -323,7 +323,9 @@
 # 10628 -> 10681 (chela#899 PR-3b.1, loc_bump): typed operator presets and strict config parsing, measured with scripts/loc-gate.sh.
 # 10681 -> 10689 (chela#899 PR-3b.1 R3, loc_bump): distinguish absent secrets config from failed discovery.
 # 10689 -> 10690 (chela#929 R1, loc_bump): typed MCP config rejection context.
-chela-kernel = 10690
+# 10690 -> 10726 (chela#899 PR-3b.3a, loc_bump): operator GitHub grant configuration and child flags; measured with scripts/loc-gate.sh.
+# 10726 -> 10733 (chela#941 R1, loc_bump): explicit GitHub grant conflict errors; measured with scripts/loc-gate.sh.
+chela-kernel = 10733
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -584,7 +586,8 @@ chela-kernel = 10690
 # 13463 -> 13477 (chela#917 R1 review fixes, a loc_bump): empty/whitespace-only CHELA_REQUIRE_CONFINEMENT fails closed (moved from T4 to the refusal test), the switch consulted whenever confinement was requested and inactive with a debug_assert + synthesized fallback reason, T8 non-UTF-8 fail-closed test, spawn-error note test (E2BIG), the T1-T7 env/probe Drop guard, sandbox.rs's skip helper routed through require_confinement, tests/ helper doc clarifications. Measured 13463 at the R1 head (8340fe20), 13477 at this head, via scripts/loc-gate.sh, +14. No cap lowered.
 # 13477 -> 13574 (chela#899 PR-3b.1, loc_bump): enforce the preset in bash, monitor, and file tools and bind read-only, measured with scripts/loc-gate.sh.
 # 13574 -> 13576 (chela#899 PR-3b.1 R3, loc_bump): preset-aware refusal and remediation hint.
-chela-tools = 13576
+# 13576 -> 13765 (chela#899 PR-3b.3a', loc_bump): token-file GitHub grant, confined Bash token validation, environment isolation, and gh store guards; measured with scripts/loc-gate.sh.
+chela-tools = 13765
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1330,7 +1333,9 @@ chela-tui = 4500
 # 9393 -> 9475 (chela#899 PR-3b.1 R3, loc_bump): exhaustively classify secret paths and report downgraded confinement.
 # 9475 -> 9902 (chela#929, loc_bump): MCP CLI parsing, inspection, atomic edits and diagnostics, measured with scripts/loc-gate.sh.
 # 9902 -> 10030 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
-chela = 10030
+# 10030 -> 10059 (chela#899 PR-3b.3a, loc_bump): CLI, child inheritance, and protected GitHub config paths; measured with scripts/loc-gate.sh.
+# 10059 -> 10063 (chela#941 R1, loc_bump): CLI and runtime grant conflict checks; measured with scripts/loc-gate.sh.
+chela = 10063
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1644,9 +1649,10 @@ chela = 10030
 # 57798 -> 57983 (chela#899 PR-3b.1, loc_bump): sum of the three crate raises for presets and the registry diagnostic, measured with scripts/loc-gate.sh.
 # 58164 -> 58592 (chela#929, loc_bump): MCP CLI and loader diagnostics, measured with scripts/loc-gate.sh.
 # 58592 -> 58720 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
+# 58720 -> 58985 (chela#899 PR-3b.3a', loc_bump): token-only grant and all candidate-store checks, measured with scripts/loc-gate.sh.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 58720
+max = 58985
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.
 # 57983 -> 58072 (chela#899 PR-3b.1 review fixes, loc_bump): exact +89 in the chela binary, measured with scripts/loc-gate.sh.
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.

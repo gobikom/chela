@@ -62,7 +62,11 @@ fn lexical(root: &Path, requested: &str) -> Result<Vec<PathBuf>, UserReadRefusal
     Ok(parts)
 }
 
-fn open_at(dir: Option<&OwnedFd>, name: &Path, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_at(
+    dir: Option<&OwnedFd>,
+    name: &Path,
+    flags: libc::c_int,
+) -> std::io::Result<OwnedFd> {
     let name = CString::new(name.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let at = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);

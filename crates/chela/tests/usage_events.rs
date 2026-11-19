@@ -32,9 +32,17 @@ fn sse(block: &str, delta: &str, stop: &str, usage: &str) -> String {
 }
 
 fn tool_call() -> String {
+    bash_call("echo usage")
+}
+
+fn bash_call(command: &str) -> String {
+    let delta = serde_json::json!({
+        "type": "input_json_delta",
+        "partial_json": serde_json::json!({"command": command}).to_string(),
+    });
     sse(
         r#"{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}"#,
-        r#"{"type":"input_json_delta","partial_json":"{\"command\": \"echo usage\"}"}"#,
+        &delta.to_string(),
         "tool_use",
         r#"{"input_tokens":1200,"output_tokens":40,"cache_creation_input_tokens":800,"cache_read_input_tokens":0}"#,
     )
@@ -108,11 +116,16 @@ fn run(
     for sub in ["home", "chela-home", "tmp", "cwd"] {
         std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    let log_canary = tag == "gh-canary";
+    cmd.env_clear();
+    if log_canary {
+        cmd.env("CHELA_EVENT_LOG", "1");
+    }
+    let mut child = cmd
         .args(["--output-format", "stream-json", "--policy", "allow-all"])
         .args(args)
         .current_dir(root.join("cwd"))
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", root.join("home"))
         .env("CHELA_HOME", root.join("chela-home"))
@@ -129,6 +142,23 @@ fn run(
     pipe.write_all(stdin.as_bytes()).expect("write stdin");
     drop(pipe);
     let out = child.wait_with_output().expect("wait chela");
+    if log_canary {
+        let logs = std::fs::read_dir(root.join("chela-home/logs")).expect("event logs");
+        let files: Vec<_> = logs.map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        let log = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(log.contains("tool_result"));
+        for text in [
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            log.into(),
+        ] {
+            assert!(
+                !text.contains(GH_CANARY),
+                "token in Chela output or event log"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
     let evs = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -139,6 +169,54 @@ fn run(
         String::from_utf8_lossy(&out.stderr).into_owned(),
         out.status.code(),
     )
+}
+
+const GH_CANARY: &str = "ghp_chela899_canary_not_a_credential";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gh_grant_does_not_log_the_token() {
+    use chela_kernel::config::SandboxPreset;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sample = tempfile::tempdir().unwrap();
+    let path = sample.path().canonicalize().unwrap().join("token");
+    if !chela_tools::bash::preset_sandbox_status(sample.path(), Some(SandboxPreset::WorkspaceWrite))
+        .filesystem_active
+    {
+        assert!(
+            std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_none(),
+            "CI requires confinement"
+        );
+        return;
+    }
+    std::fs::write(&path, format!(" {GH_CANARY}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let script = vec![
+        bash_call("test -n \"$GH_TOKEN\" && echo grant-present"),
+        text(CACHED),
+    ];
+    let (events, err, code) = run(
+        "gh-canary",
+        script,
+        &[
+            "-p",
+            "check grant",
+            "--sandbox",
+            "workspace-write",
+            "--gh-token-file",
+            path.to_str().unwrap(),
+        ],
+        "",
+    );
+    let result = events
+        .iter()
+        .find(|event| event["type"] == "tool_result")
+        .unwrap();
+    assert_eq!(code, Some(0), "{err}");
+    let output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["stdout"], "grant-present\n");
+    assert_eq!(output["sandboxStatus"]["filesystem_active"], true);
 }
 
 /// The four counts, then `calls` and `usage_missing_calls`: the shape of a logged `usage` object.

@@ -207,15 +207,53 @@ impl std::str::FromStr for SandboxPreset {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SandboxFileConfig {
-    preset: SandboxPreset,
+    preset: Option<SandboxPreset>,
+    gh: Option<bool>,
+    gh_token_file: Option<String>,
+}
+
+/// Operator-only GitHub access settings for filesystem-confined Bash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxGh {
+    pub enabled: Option<bool>,
+    pub token_file: Option<String>,
+}
+
+impl SandboxGh {
+    pub fn resolve(self, config: &Self) -> Result<Self, &'static str> {
+        let settings = Self {
+            enabled: self.enabled.or(config.enabled),
+            token_file: self.token_file.or_else(|| config.token_file.clone()),
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.enabled == Some(false) && self.token_file.is_some() {
+            return Err("sandbox.gh: false / --no-gh conflicts with sandbox.gh_token_file / --gh-token-file");
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn flags(&self) -> Vec<String> {
+        if self.enabled == Some(false) {
+            return vec!["--no-gh".into()];
+        }
+        self.token_file.as_ref().map_or_else(Vec::new, |path| {
+            vec!["--gh-token-file".into(), path.clone()]
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChelaConfig {
     sandbox_preset: Option<SandboxPreset>,
+    sandbox_gh: SandboxGh,
     home: PathBuf,
     model: String,
     loop_config: LoopConfig,
@@ -300,6 +338,7 @@ impl ChelaConfig {
         Self {
             home: home.into(),
             sandbox_preset: None,
+            sandbox_gh: SandboxGh::default(),
             model: DEFAULT_MODEL.to_string(),
             loop_config: LoopConfig::default(),
             oauth: None,
@@ -489,7 +528,11 @@ impl ChelaConfig {
                     key: "sandbox",
                     message: e.to_string(),
                 })?;
-            self.sandbox_preset = Some(parsed.preset);
+            self.sandbox_preset = parsed.preset;
+            self.sandbox_gh = SandboxGh {
+                enabled: parsed.gh,
+                token_file: parsed.gh_token_file,
+            };
         }
         if let Some(tiers) = object.get("tool_tiers") {
             let obj = tiers.as_object().ok_or(ConfigError::Field {
@@ -678,6 +721,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn sandbox_preset(&self) -> Option<SandboxPreset> {
         self.sandbox_preset
+    }
+
+    #[must_use]
+    pub fn sandbox_gh(&self) -> &SandboxGh {
+        &self.sandbox_gh
     }
 
     /// chela#290: whether `http_fetch` may reach private/loopback addresses.
@@ -1209,6 +1257,27 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gh_disabled_and_token_file_conflict_across_config_sources() {
+        use super::SandboxGh;
+        let disabled = SandboxGh {
+            enabled: Some(false),
+            token_file: None,
+        };
+        let token = SandboxGh {
+            enabled: None,
+            token_file: Some("/operator/token".into()),
+        };
+        for (cli, config) in [(&disabled, &token), (&token, &disabled)] {
+            assert!(cli
+                .clone()
+                .resolve(config)
+                .unwrap_err()
+                .contains("conflicts"));
+        }
+        assert_eq!(token.clone().resolve(&SandboxGh::default()).unwrap(), token);
+    }
+
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
         LoopConfig, ALLOW_PRIVATE_FETCH_ENV, BUDGET_MAX_OUTPUT_TOKENS_ENV, CHELA_HOME_ENV,

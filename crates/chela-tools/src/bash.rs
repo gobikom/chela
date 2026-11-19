@@ -67,6 +67,15 @@ use crate::sandbox::{
     SandboxStatus,
 };
 
+const GH_ENV_KEYS: &[&str] = &[
+    "GH_CONFIG_DIR",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "XDG_CONFIG_HOME",
+];
+
 /// Env vars scrubbed from every `bash` child, by exact name.
 const SCRUBBED_ENV_KEYS: [&str; 5] = [
     "CLAUDE_CONFIG_HOME",
@@ -220,13 +229,172 @@ pub struct BashCommandOutput {
     pub output_truncated: Option<bool>,
 }
 
-pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
-    execute_bash_with_preset(input, None)
+use chela_kernel::config::SandboxGh;
+
+/// Candidate host GitHub CLI stores, in deterministic diagnostic order.
+pub fn gh_store_candidates(home: &std::path::Path) -> impl Iterator<Item = std::path::PathBuf> {
+    let explicit = env::var_os("GH_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let xdg = env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("gh"));
+    [
+        explicit,
+        xdg,
+        (!home.as_os_str().is_empty()).then(|| home.join(".config/gh")),
+    ]
+    .into_iter()
+    .flatten()
 }
 
+pub(crate) fn protect_gh_store(cwd: &std::path::Path, status: &SandboxStatus) -> io::Result<()> {
+    use std::path::Path;
+
+    if !status.filesystem_active {
+        return Ok(());
+    }
+    let home = env::var_os("HOME").unwrap_or_default();
+    for path in gh_store_candidates(Path::new(&home)) {
+        let path = cwd.join(path);
+        let resolve_error = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "chela: cannot resolve the gh credential store {}: {error}",
+                    path.display()
+                ),
+            )
+        };
+        let store = match path.canonicalize() {
+            Ok(store) => store,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match path.symlink_metadata() {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => continue,
+                    Err(other) => return Err(resolve_error(other)),
+                    Ok(_) => return Err(resolve_error(error)),
+                }
+            }
+            Err(error) => return Err(resolve_error(error)),
+        };
+        check_gh_store_mounts(cwd, status, &store)?;
+    }
+    Ok(())
+}
+
+fn check_gh_store_mounts(
+    cwd: &std::path::Path,
+    status: &SandboxStatus,
+    store: &std::path::Path,
+) -> io::Result<()> {
+    use std::path::PathBuf;
+
+    // Keep in step with the system sources in CONFINEMENT_PRELUDE_BODY.
+    let system = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc"];
+    let extras = if status.filesystem_mode == FilesystemIsolationMode::AllowList {
+        status.allowed_mounts.as_slice()
+    } else {
+        &[]
+    };
+    for source in std::iter::once(cwd.to_path_buf())
+        .chain(system.into_iter().map(PathBuf::from))
+        .chain(extras.iter().map(PathBuf::from))
+    {
+        let mount = match source.canonicalize() {
+            Ok(mount) => mount,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && source != cwd => continue,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "chela: cannot check gh credential store against mount {}: {error}",
+                        source.display()
+                    ),
+                ))
+            }
+        };
+        if store.starts_with(&mount) || mount.starts_with(store) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("chela: confined bash would expose the gh credential store {} through mount {}; move the workspace or remove the allow-list entry", store.display(), mount.display())));
+        }
+    }
+    Ok(())
+}
+
+fn gh_token(path: &std::path::Path, cwd: &std::path::Path) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, Path};
+
+    let invalid = |reason: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sandbox.gh_token_file: {reason}"),
+        )
+    };
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid(
+            "expected an absolute path without parent traversal",
+        ));
+    }
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|_| invalid("cannot resolve workspace"))?;
+    if path.starts_with(cwd) {
+        return Err(invalid("token file is inside the workspace"));
+    }
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let open_error = |_| invalid("cannot open token file (missing, unreadable, or symlink)");
+    let mut dir = crate::user_read::open_at(None, Path::new("/"), dir_flags).map_err(open_error)?;
+    let mut parts = path.components().skip(1).peekable();
+    while let Some(Component::Normal(name)) = parts.next() {
+        if parts.peek().is_some() {
+            dir = crate::user_read::open_at(Some(&dir), Path::new(name), dir_flags)
+                .map_err(open_error)?;
+            continue;
+        }
+        let fd = crate::user_read::open_at(
+            Some(&dir),
+            Path::new(name),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )
+        .map_err(open_error)?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata().map_err(open_error)?;
+        if !meta.is_file() || meta.mode() & 0o004 != 0 {
+            return Err(invalid(
+                "expected a regular file that is not world-readable",
+            ));
+        }
+        let mut token = String::new();
+        file.take(8193)
+            .read_to_string(&mut token)
+            .map_err(|_| invalid("cannot read token file"))?;
+        let trimmed = token.trim();
+        if token.len() > 8192 || trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(invalid("token is empty, too large, or contains NUL"));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    Err(invalid("expected a regular token file"))
+}
+
+pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
+    execute_bash_with_gh(input, None, &SandboxGh::default())
+}
+
+#[cfg(test)]
 pub(crate) fn execute_bash_with_preset(
     input: BashCommandInput,
     preset: Option<chela_kernel::config::SandboxPreset>,
+) -> io::Result<BashCommandOutput> {
+    execute_bash_with_gh(input, preset, &SandboxGh::default())
+}
+
+pub(crate) fn execute_bash_with_gh(
+    input: BashCommandInput,
+    preset: Option<chela_kernel::config::SandboxPreset>,
+    gh: &SandboxGh,
 ) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let config = SandboxConfig::from_preset(preset);
@@ -251,6 +419,24 @@ pub(crate) fn execute_bash_with_preset(
         ));
     }
 
+    let mut input = input;
+    if sandbox_status.filesystem_active {
+        gh.validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        protect_gh_store(&cwd, &sandbox_status)?;
+        if let Some(extra) = input.extra_env.as_mut() {
+            for key in GH_ENV_KEYS {
+                extra.remove(*key);
+            }
+        }
+        if let Some(path) = &gh.token_file {
+            let token = gh_token(std::path::Path::new(path), &cwd)?;
+            input
+                .extra_env
+                .get_or_insert_with(HashMap::new)
+                .insert("GH_TOKEN".into(), token);
+        }
+    }
     let runtime = Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
 }
@@ -1043,6 +1229,14 @@ pub(crate) fn prepare_command(
         if let Some(extra) = extra_env {
             prepared.envs(extra);
         }
+        if sandbox_status.filesystem_active {
+            for key in GH_ENV_KEYS {
+                prepared.env_remove(key);
+            }
+            if let Some(token) = extra_env.and_then(|vars| vars.get("GH_TOKEN")) {
+                prepared.env("GH_TOKEN", token);
+            }
+        }
         notes.extend(isolate_launcher_env(&mut prepared, &trusted, extra_env));
         // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
         unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
@@ -1138,6 +1332,35 @@ mod tests {
             .enable_all()
             .build()?
             .block_on(super::execute_bash_async(input, status, cwd))
+    }
+
+    #[test]
+    fn gh_store_on_an_allow_list_mount_is_refused() {
+        let _guard = crate::test_env_lock();
+        let root =
+            std::env::temp_dir().join(format!("chela-gh-store-mount-{}", std::process::id()));
+        let ws = root.join("ws");
+        let host = root.join("host");
+        let path = host.join("gh");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let old = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &host);
+        let cwd = ws.canonicalize().unwrap();
+        let mut status = super::preset_sandbox_status(&cwd, Some(SandboxPreset::WorkspaceWrite));
+        status.filesystem_active = true;
+        status.filesystem_mode = FilesystemIsolationMode::AllowList;
+        status.allowed_mounts = vec![host.display().to_string()];
+        let result = super::protect_gh_store(&cwd, &status);
+        match old {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("would expose the gh credential store"));
     }
 
     #[test]

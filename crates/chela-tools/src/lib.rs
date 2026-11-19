@@ -31,6 +31,7 @@ use chela_context::{
     ContentBlock, ContentWitness, ConversationMessage, MessageRole, RenderedOutput,
     ToolOutputBudgets, ToolResultCache,
 };
+use chela_kernel::config::SandboxGh;
 use chela_kernel::skill_engine::{self};
 use chela_kernel::{
     apply_task_tool_call, is_task_state_tool, ApiClient, ApiRequest, AssistantEvent,
@@ -697,7 +698,7 @@ pub(crate) fn execute_tool(
     let max_chars = budgets.for_tool(name);
     match name {
         "bash" => from_value::<BashCommandInput>(input)
-            .and_then(|i| run_bash(i, max_chars, None))
+            .and_then(|i| run_bash(i, max_chars, None, &SandboxGh::default()))
             .map(not_file_scoped),
         "read_file" => from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars)),
         "read_files" => from_value::<read_files::ReadFilesInput>(input)
@@ -772,9 +773,10 @@ fn run_bash(
     input: BashCommandInput,
     max_chars: usize,
     preset: Option<chela_kernel::config::SandboxPreset>,
+    gh: &SandboxGh,
 ) -> Result<RenderedOutput, String> {
     render(
-        &bash::execute_bash_with_preset(input, preset).map_err(io_to_string)?,
+        &bash::execute_bash_with_gh(input, preset, gh).map_err(io_to_string)?,
         max_chars,
     )
 }
@@ -1449,6 +1451,7 @@ pub struct ChelaToolExecutor {
     /// binary and handed in here; the model has no argument that reaches it.
     allow_private_fetch: bool,
     sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
+    sandbox_gh: SandboxGh,
     /// chela#301: the run's confinement roots (workspace + operator-trusted
     /// paths), built once by the binary. `None` defers to the file primitives'
     /// workspace-only default at call time.
@@ -1568,6 +1571,12 @@ impl ChelaToolExecutor {
         preset: Option<chela_kernel::config::SandboxPreset>,
     ) -> Self {
         self.sandbox_preset = preset;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox_gh(mut self, settings: SandboxGh) -> Self {
+        self.sandbox_gh = settings;
         self
     }
 
@@ -2230,6 +2239,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         i,
                         self.budgets.tightened(self.context_pct).for_tool(tool_name),
                         self.sandbox_preset,
+                        &self.sandbox_gh,
                     )
                 })
                 .map(not_file_scoped)
@@ -2335,7 +2345,7 @@ impl ToolExecutor for ChelaToolExecutor {
         }
         let input: BashCommandInput =
             from_value(&serde_json::json!({ "command": command })).map_err(ToolError::new)?;
-        let out = bash::execute_bash_with_preset(input, self.sandbox_preset);
+        let out = bash::execute_bash_with_gh(input, self.sandbox_preset, &self.sandbox_gh);
         // As the model's `bash`: anything may have moved, whatever the outcome,
         // so no cached result may be served as current after this (review r1).
         self.cache.bump_epoch();

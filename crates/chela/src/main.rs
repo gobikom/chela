@@ -27,7 +27,7 @@ use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
 };
-use chela_kernel::config::SandboxPreset;
+use chela_kernel::config::{SandboxGh, SandboxPreset};
 use chela_kernel::{
     load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
     Session, SkillRegistry, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
@@ -88,6 +88,8 @@ OPTIONS:
                           (e.g. chatgpt-codex/gpt-5.5) — see AUTH
         --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
                           Operator verify commands run outside the sandbox.
+        --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
+        --no-gh                Keep confined Bash logged out (default; conflicts with a token file)
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
                           chela never switches models automatically (chela#627)
         --model-registry <path>  Read model aliases and fallback chains from YAML.
@@ -542,6 +544,7 @@ struct CommonOptions {
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
     sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
+    sandbox_gh: SandboxGh,
     /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
     /// never switched to automatically. `agent/` models are rejected at parse
     /// time — they are subprocess-based, not a direct `ApiClient`.
@@ -610,6 +613,7 @@ struct OneShotOptions {
     /// chela#301: operator-trusted write roots outside the workspace.
     trusted_paths: Vec<String>,
     sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
+    sandbox_gh: SandboxGh,
     /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
     /// never switched to automatically. `agent/` models are rejected at parse
     /// time — they are subprocess-based, not a direct `ApiClient`.
@@ -764,6 +768,7 @@ impl Cli {
         let mut max_parallel: usize = 3;
         let mut verbose = false;
         let mut sandbox_preset: Option<chela_kernel::config::SandboxPreset> = None;
+        let mut sandbox_gh = SandboxGh::default();
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
         let mut result_path: Option<std::path::PathBuf> = None;
@@ -871,6 +876,14 @@ impl Cli {
                             .parse()
                             .map_err(|e| format!("--sandbox: {e}"))?,
                     );
+                    index += 2;
+                }
+                "--no-gh" => {
+                    sandbox_gh.enabled = Some(false);
+                    index += 1;
+                }
+                "--gh-token-file" => {
+                    sandbox_gh.token_file = Some(value("--gh-token-file")?);
                     index += 2;
                 }
                 // chela#301: repeatable, adds to the defaults without replacing them.
@@ -1039,6 +1052,7 @@ impl Cli {
         let resolved_format =
             resolve_format(output_format.as_deref(), std::io::stdout().is_terminal())?;
 
+        sandbox_gh.validate()?;
         let verbose = verbose
             || std::env::var("CHELA_VERBOSE")
                 .ok()
@@ -1109,6 +1123,7 @@ impl Cli {
             if let Some(preset) = sandbox_preset {
                 passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
             }
+            passthrough.extend(sandbox_gh.flags());
             for tp in &trusted_paths {
                 passthrough.push("--trusted-path".to_string());
                 passthrough.push(tp.clone());
@@ -1169,6 +1184,7 @@ impl Cli {
             if let Some(preset) = sandbox_preset {
                 passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
             }
+            passthrough.extend(sandbox_gh.flags());
             for tp in &trusted_paths {
                 passthrough.push("--trusted-path".to_string());
                 passthrough.push(tp.clone());
@@ -1234,6 +1250,7 @@ impl Cli {
                 verbose,
                 trusted_paths,
                 sandbox_preset,
+                sandbox_gh,
                 fallback_models,
                 result_path,
                 continue_session_id,
@@ -1339,6 +1356,7 @@ impl Cli {
                 verbose,
                 trusted_paths,
                 sandbox_preset,
+                sandbox_gh,
                 fallback_models,
                 resume,
                 continue_session,
@@ -1374,6 +1392,7 @@ impl Cli {
             verbose,
             trusted_paths,
             sandbox_preset,
+            sandbox_gh,
             fallback_models,
             result_path,
             continue_session_id: None,
@@ -2494,6 +2513,7 @@ fn agent_child_args(
     profile: Option<&str>,
     auth: Option<AuthChoice>,
     sandbox_preset: Option<SandboxPreset>,
+    sandbox_gh: &SandboxGh,
 ) -> Vec<String> {
     let mut args: Vec<String> = trusted_paths
         .iter()
@@ -2502,6 +2522,7 @@ fn agent_child_args(
     if let Some(preset) = sandbox_preset {
         args.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
     }
+    args.extend(sandbox_gh.flags());
     args.append(&mut policy_args);
     if let Some(profile) = profile {
         args.extend(["--profile".to_string(), profile.to_string()]);
@@ -2579,6 +2600,7 @@ fn secret_bearing_paths<'a>(
             Cow::Owned(user_home.join(".claude")),
             Cow::Owned(user_home.join(".codex")),
         ])
+        .chain(chela_tools::bash::gh_store_candidates(user_home).map(Cow::Owned))
         .collect()
 }
 
@@ -2873,6 +2895,11 @@ fn build_runtime_with_emitter(
             ))
         }
     };
+
+    let sandbox_gh = options
+        .sandbox_gh
+        .resolve(config.sandbox_gh())
+        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_gh_conflict", error))?;
 
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
@@ -3393,6 +3420,7 @@ fn build_runtime_with_emitter(
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
                 .with_sandbox_preset(sandbox_preset)
+                .with_sandbox_gh(sandbox_gh.clone())
                 .with_confinement(confinement.clone())
                 .with_content_store(content_store.clone())
                 .with_redactor(secret_redactor.clone())
@@ -3444,6 +3472,7 @@ fn build_runtime_with_emitter(
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
                     .with_sandbox_preset(sandbox_preset)
+                    .with_sandbox_gh(sandbox_gh.clone())
                     .with_confinement(confinement.clone())
                     .with_content_store(content_store.clone())
                     .with_redactor(secret_redactor.clone()),
@@ -3458,6 +3487,7 @@ fn build_runtime_with_emitter(
                     .with_allowed_tools(allowed.clone())
                     .with_allow_private_fetch(config.allow_private_fetch())
                     .with_sandbox_preset(sandbox_preset)
+                    .with_sandbox_gh(sandbox_gh.clone())
                     .with_confinement(confinement.clone())
                     .with_content_store(content_store.clone())
                     .with_redactor(secret_redactor.clone())
@@ -3470,6 +3500,7 @@ fn build_runtime_with_emitter(
                 .with_allowed_tools(allowed.clone())
                 .with_allow_private_fetch(config.allow_private_fetch())
                 .with_sandbox_preset(sandbox_preset)
+                .with_sandbox_gh(sandbox_gh.clone())
                 .with_confinement(confinement.clone())
                 .with_content_store(content_store.clone())
                 .with_redactor(secret_redactor.clone()),
@@ -3509,6 +3540,7 @@ fn build_runtime_with_emitter(
                 options.profile.as_deref(),
                 options.auth,
                 sandbox_preset,
+                &sandbox_gh,
             );
             match std::env::current_exe() {
                 Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
@@ -4113,6 +4145,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         verbose: options.verbose,
         trusted_paths: options.trusted_paths,
         sandbox_preset: options.sandbox_preset,
+        sandbox_gh: options.sandbox_gh,
         fallback_models: options.fallback_models,
         resume: false,
         continue_session: false,
@@ -8018,6 +8051,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -8056,6 +8090,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -8095,6 +8130,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: vec!["claude-opus-4-6".to_string()],
                 result_path: None,
                 continue_session_id: None,
@@ -8201,6 +8237,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
                 result_path: None,
                 continue_session_id: None,
@@ -8402,6 +8439,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -8428,6 +8466,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -8731,6 +8770,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -8766,6 +8806,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -8814,6 +8855,7 @@ truncated-stream gap"
                 verbose: false,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -9632,11 +9674,18 @@ truncated-stream gap"
         );
         let effective = o.sandbox_preset.or(config.sandbox_preset());
         assert_eq!(
-            super::agent_child_args(&[], vec![], None, None, effective),
+            super::agent_child_args(&[], vec![], None, None, effective, config.sandbox_gh()),
             ["--sandbox", "workspace-write"]
         );
         assert_eq!(
-            super::agent_child_args(&[], vec![], None, None, config.sandbox_preset()),
+            super::agent_child_args(
+                &[],
+                vec![],
+                None,
+                None,
+                config.sandbox_preset(),
+                config.sandbox_gh()
+            ),
             ["--sandbox", "read-only"]
         );
         let Cli::Orchestrate(orch) = Cli::parse(&args(&[
@@ -9753,6 +9802,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -9786,6 +9836,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -9817,6 +9868,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -9871,6 +9923,7 @@ truncated-stream gap"
                 verbose: true,
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
+                sandbox_gh: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,

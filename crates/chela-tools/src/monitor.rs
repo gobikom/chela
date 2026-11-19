@@ -703,6 +703,7 @@ impl MonitorSupervisor {
         // Same spawn path as `bash`: sandbox launcher (or `sh -lc`) + env hardening.
         let status = preset_sandbox_status(&cwd, preset);
         require_operator_confinement(preset, &status).map_err(|e| e.to_string())?;
+        crate::bash::protect_gh_store(&cwd, &status).map_err(|e| e.to_string())?;
         let mut launch_notes = Vec::new();
         let mut command: Command =
             prepare_command(&input.command, &cwd, &status, true, None, &mut launch_notes);

@@ -206,6 +206,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         verbose: false,
         trusted_paths: Vec::new(),
         sandbox_preset: None,
+        sandbox_gh: chela_kernel::config::SandboxGh::default(),
         fallback_models: Vec::new(),
         resume: false,
         continue_session: false,

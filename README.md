@@ -53,6 +53,15 @@ The `--sandbox` flag overrides this setting. The available presets are `read-onl
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset.
 
+Confined Bash does not mount the host `gh` config directory or inherit GitHub tokens.
+Without a token file, `gh` starts logged out. To grant a token, use `--gh-token-file
+<path>` or `sandbox.gh_token_file`. The file must be absolute, outside the workspace,
+regular, not a symlink, and not world-readable. Invalid files fail closed without
+falling back to stored credentials. `--no-gh` or `sandbox.gh: false` conflicts with
+setting a token file. The agent can read a token it was granted. Chela refuses to
+launch if the workspace or another baseline mount would expose any existing `gh` store:
+`GH_CONFIG_DIR`, an absolute `$XDG_CONFIG_HOME/gh`, or `$HOME/.config/gh`.
+
 ## Providers and model selection
 
 chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
