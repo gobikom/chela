@@ -10,7 +10,7 @@
 #   - tmux
 #   - a built chela binary (CHELA_BIN or cargo build first)
 #   - when opted in, working provider credentials for CHELA_REPRO_MODEL
-#     (default glm-5.3) — no stub provider ships in plain mode (chela#876)
+#     (default chatgpt-codex/gpt-6.2-sol) — no stub provider ships in plain mode (chela#876)
 #
 # Usage: CHELA_REPRO=1 scripts/repro-busy-paste.sh
 set -euo pipefail
@@ -18,7 +18,7 @@ set -euo pipefail
 SESSION="repro876-$$"   # hyphen: tmux rewrites a dot to '_' at creation but NOT in -t lookups
 DIR="$(mktemp -d /tmp/repro876.XXXXXX)"
 CAP="$DIR/capture.txt"
-MODEL="${CHELA_REPRO_MODEL:-glm-5.3}"
+MODEL="${CHELA_REPRO_MODEL:-chatgpt-codex/gpt-6.2-sol}"
 CHELA_BIN="${CHELA_BIN:-$(pwd)/target/debug/chela}"
 
 cleanup() {
