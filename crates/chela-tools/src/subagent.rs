@@ -29,6 +29,8 @@ use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
 pub const STALL: Duration = Duration::from_secs(600);
+/// Default minimum for an explicitly supplied caller timeout.
+pub const AGENT_MIN_TIMEOUT_SECS: u64 = 1800;
 /// The events log is scanned once per this many polls (the file is read incrementally).
 const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
@@ -67,6 +69,8 @@ pub struct SubagentContext {
     pub registry: AgentRegistry,
     /// No-progress limit ([`STALL`] in production; tests shrink it).
     pub stall: Duration,
+    /// Operator floor for explicit model caps. Missing model caps remain unset.
+    pub caller_timeout_floor: Duration,
     /// Where the child's events log lives; `None` = `<chela home>/logs` (tests point it elsewhere).
     pub logs_dir: Option<PathBuf>,
     /// An extra token (tests). The process-wide session token is always honoured too.
@@ -168,6 +172,35 @@ fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
         ));
     }
     Ok(parsed)
+}
+
+/// Read the operator's optional positive timeout floor, using the default on bad input.
+#[must_use]
+pub fn caller_timeout_floor(raw: Option<&std::ffi::OsStr>) -> Duration {
+    if let Some(raw) = raw {
+        let seconds = raw
+            .to_str()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|&seconds| seconds > 0);
+        if let Some(seconds) = seconds {
+            return Duration::from_secs(seconds);
+        }
+        eprintln!("[agents] CHELA_AGENT_MIN_TIMEOUT_SECS must be a positive integer; using {AGENT_MIN_TIMEOUT_SECS}");
+    }
+    Duration::from_secs(AGENT_MIN_TIMEOUT_SECS)
+}
+
+fn effective_caller_cap(
+    requested_secs: Option<u64>,
+    floor: Duration,
+    warn: impl FnOnce(u64, u64),
+) -> Option<Duration> {
+    let secs = requested_secs?;
+    let requested = Duration::from_secs(secs);
+    if requested < floor {
+        warn(secs, floor.as_secs());
+    }
+    Some(requested.max(floor))
 }
 
 /// Incremental reader of the child's events log: true when a NEW progress event appeared.
@@ -408,7 +441,13 @@ impl SubagentContext {
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
         let pid = child.id();
-        let cap = input.timeout_secs.map(Duration::from_secs);
+        let cap = effective_caller_cap(
+            input.timeout_secs,
+            self.caller_timeout_floor,
+            |requested, floor| {
+                eprintln!("[agents] timeout_secs {requested} raised to floor {floor}")
+            },
+        );
         let outcome = self.wait(&mut child, cap);
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
@@ -759,6 +798,7 @@ mod tests {
                 passthrough: vec!["--trusted-path".to_string(), "/x".to_string()],
                 registry: AgentRegistry::discover(&self.dir.join("proj"), None),
                 stall: Duration::from_secs(20),
+                caller_timeout_floor: caller_timeout_floor(None),
                 logs_dir: Some(self.dir.join("logs")),
                 cancel: None,
                 on_note: None,
@@ -965,6 +1005,47 @@ mod tests {
     }
 
     #[test]
+    fn explicit_timeout_uses_the_floor_and_warns_once_only_when_raised() {
+        let floor = Duration::from_secs(AGENT_MIN_TIMEOUT_SECS);
+        for (requested, expected) in [
+            (None, None),
+            (Some(1), Some(1800)),
+            (Some(120), Some(1800)),
+            (Some(1799), Some(1800)),
+            (Some(1800), Some(1800)),
+            (Some(3600), Some(3600)),
+        ] {
+            let mut warning = None;
+            let effective = effective_caller_cap(requested, floor, |requested, floor| {
+                assert!(warning.replace((requested, floor)).is_none());
+            });
+            assert_eq!(effective, expected.map(Duration::from_secs));
+            assert_eq!(
+                warning,
+                requested
+                    .filter(|secs| *secs < 1800)
+                    .map(|secs| (secs, 1800))
+            );
+        }
+    }
+
+    #[test]
+    fn operator_configures_a_positive_timeout_floor() {
+        for (raw, secs) in [
+            (None, 1800),
+            (Some("900"), 900),
+            (Some("3600"), 3600),
+            (Some("0"), 1800),
+            (Some("invalid"), 1800),
+        ] {
+            assert_eq!(
+                caller_timeout_floor(raw.map(std::ffi::OsStr::new)),
+                Duration::from_secs(secs)
+            );
+        }
+    }
+
+    #[test]
     fn timeout_secs_fires_with_the_caller_cap_message_and_reaps() {
         // (c) + (d): the child keeps making progress, so only the caller's cap can fire.
         let f = Fixture::new(
@@ -973,9 +1054,10 @@ mod tests {
         );
         let mut ctx = f.ctx();
         ctx.stall = Duration::from_secs(30);
+        ctx.caller_timeout_floor = Duration::from_secs(2);
         let input = r#"{"subagent_type":"rev","description":"d","prompt":"p","timeout_secs":1}"#;
         let error = ctx.run_blocking("c", input).expect_err("cap").to_string();
-        assert_eq!(error, "timed out after 1s (caller cap)");
+        assert_eq!(error, "timed out after 2s (caller cap)");
         assert_reaped(&f);
     }
 
@@ -989,8 +1071,7 @@ mod tests {
         let mut ctx = f.ctx();
         ctx.stall = Duration::from_secs(1);
         let ctx = Arc::new(ctx);
-        let input =
-            r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true}"#;
+        let input = r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true,"timeout_secs":1}"#;
         ctx.dispatch("bg", input).expect("started");
         assert!(ctx.background.wait(Duration::from_secs(10)));
         let notice = ctx.background.take().join("\n");

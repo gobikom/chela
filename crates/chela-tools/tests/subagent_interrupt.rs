@@ -40,6 +40,7 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         passthrough: Vec::new(),
         registry: AgentRegistry::discover(&dir.join("proj"), None),
         stall: Duration::from_secs(4),
+        caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(None),
         logs_dir: None,
         cancel: None,
         on_note: None,

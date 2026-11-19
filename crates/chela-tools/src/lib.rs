@@ -2514,7 +2514,7 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
                 "prompt": { "type": "string", "description": "The task for the subagent" },
                 "run_in_background": { "type": "boolean" },
                 "model": { "type": "string" },
-                "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional total cap in seconds. Absent = no total cap; a subagent is still killed after 600s with no progress." }
+                "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional total cap in seconds. Values below the operator floor are raised. Omit to use only the 600s no-progress limit." }
             },
             "required": ["subagent_type", "description", "prompt"],
             "additionalProperties": false

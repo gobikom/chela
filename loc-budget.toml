@@ -587,7 +587,8 @@ chela-kernel = 10733
 # 13477 -> 13574 (chela#899 PR-3b.1, loc_bump): enforce the preset in bash, monitor, and file tools and bind read-only, measured with scripts/loc-gate.sh.
 # 13574 -> 13576 (chela#899 PR-3b.1 R3, loc_bump): preset-aware refusal and remediation hint.
 # 13576 -> 13765 (chela#899 PR-3b.3a', loc_bump): token-file GitHub grant, confined Bash token validation, environment isolation, and gh store guards; measured with scripts/loc-gate.sh.
-chela-tools = 13765
+# 13765 -> 13802 (chela#945, loc_bump): parse the operator floor and clamp explicit subagent caps with one warning. Measured with scripts/loc-gate.sh.
+chela-tools = 13802
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1335,7 +1336,8 @@ chela-tui = 4500
 # 9902 -> 10030 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
 # 10030 -> 10059 (chela#899 PR-3b.3a, loc_bump): CLI, child inheritance, and protected GitHub config paths; measured with scripts/loc-gate.sh.
 # 10059 -> 10063 (chela#941 R1, loc_bump): CLI and runtime grant conflict checks; measured with scripts/loc-gate.sh.
-chela = 10063
+# 10063 -> 10066 (chela#945, loc_bump): wire the operator's floor into the agent executor. Measured with scripts/loc-gate.sh.
+chela = 10066
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1650,9 +1652,10 @@ chela = 10063
 # 58164 -> 58592 (chela#929, loc_bump): MCP CLI and loader diagnostics, measured with scripts/loc-gate.sh.
 # 58592 -> 58720 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
 # 58720 -> 58985 (chela#899 PR-3b.3a', loc_bump): token-only grant and all candidate-store checks, measured with scripts/loc-gate.sh.
+# 58985 -> 59025 (chela#945, loc_bump): +37 chela-tools and +3 chela, measured with scripts/loc-gate.sh.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 58985
+max = 59025
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.
 # 57983 -> 58072 (chela#899 PR-3b.1 review fixes, loc_bump): exact +89 in the chela binary, measured with scripts/loc-gate.sh.
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
@@ -1993,7 +1996,8 @@ chela-rpc = 1012
 # 9349 -> 9355 (chela#651 P1d C): the Scripted test gate answers propose_plan (required trait method).
 # 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
 # 10033 -> 10082 (chela#750 child policy): child policy-inheritance argv tests + RequireApproval denied without waiting.
-chela-tools = 10154
+# chela#945: measured 13152 at base and 13192 at head (+40 excluded lines for timeout-floor tests).
+chela-tools = 13192
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

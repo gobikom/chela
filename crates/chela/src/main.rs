@@ -3551,6 +3551,9 @@ fn build_runtime_with_emitter(
                     passthrough,
                     registry: agent_registry,
                     stall: chela_tools::subagent::STALL,
+                    caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
+                        std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
+                    ),
                     logs_dir: None,
                     cancel: None,
                     on_note: Some(subagent_event_sink(emitter.clone())),
