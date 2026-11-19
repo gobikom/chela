@@ -5,7 +5,6 @@
 
 mod common;
 
-use chela_tools::bash::{execute_bash, BashCommandInput};
 use common::{confined, lock, scratch, Cleanup, EnvGuard};
 use std::path::{Path, PathBuf};
 
@@ -116,56 +115,14 @@ fn build_logging_library(dir: &Path, log: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Runs `echo ran` through the launcher with `extra` input fields, whichever mode they select.
-/// `None` when the host cannot run that mode (a failure under a REQUIRING
-/// `CHELA_REQUIRE_CONFINEMENT` value; the `is_some()` here approximates "requiring" — the
-/// strict parser is `pub(crate)`): `mode` is the one that must be active, so a "full" test
-/// cannot pass on a weaker launcher.
-fn launched(extra: serde_json::Value, mode: &str) -> Option<String> {
-    let mut value = serde_json::json!({
-        "command": "echo ran:$PWD",
-        "dangerouslyDisableSandbox": false,
-        "namespaceRestrictions": true,
-    });
-    value
-        .as_object_mut()
-        .expect("object")
-        .extend(extra.as_object().expect("object").clone());
-    let input: BashCommandInput = serde_json::from_value(value).expect("bash input");
-    let required = std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some();
-    match execute_bash(input) {
-        Ok(out)
-            if out.sandbox_status.as_ref().is_some_and(|s| {
-                s.active
-                    && match mode {
-                        "full" => s.filesystem_active,
-                        "network-only" => s.network_active && !s.filesystem_active,
-                        _ => s.namespace_active && !s.filesystem_active && !s.network_active,
-                    }
-            }) =>
-        {
-            Some(out.stdout)
-        }
-        other => {
-            assert!(!required, "launcher run failed or not active: {other:?}");
-            println!("SKIPPED: host cannot run this mode");
-            None
-        }
-    }
-}
-
 /// chela#903 Invariant: with a loader variable naming a workspace library, no process that runs
 /// before the command's own shell (`unshare`, the `sh` that sets up the namespace, the nested
 /// `unshare`) loads it; the shell does (the command still gets its variables) with the
-/// workspace as cwd. Every mode: full, network-only, namespace-only.
+/// workspace as cwd. The other launcher modes are covered by the sandbox unit tests;
+/// the operator presets do not expose a network-only or namespace-only mode.
 /// Perturbation that must turn this red: restore the carried variables before the nested
 /// `unshare`, or spawn a launcher without `isolate_launcher_env`.
-fn planted_library_loads_only_in_the_command_shell(
-    tag: &str,
-    var: &'static str,
-    extra: serde_json::Value,
-    mode: &str,
-) {
+fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str) {
     let _guard = lock();
     let (ws, outside) = (scratch(tag), scratch(&format!("{tag}-out")));
     std::env::set_current_dir(&ws).expect("cwd");
@@ -177,7 +134,7 @@ fn planted_library_loads_only_in_the_command_shell(
     std::fs::copy(&object, ws.join("l.so")).expect("plant");
     let _var = EnvGuard::set(var, ws.join("l.so"));
     let _library_path = EnvGuard::set("LD_LIBRARY_PATH", format!(":{}", ws.display()));
-    let Some(stdout) = launched(extra, mode) else {
+    let Some((_, stdout)) = confined("echo ran:$PWD", serde_json::json!({})) else {
         return;
     };
     assert!(stdout.contains("ran:"), "the call works: {stdout}");
@@ -225,40 +182,10 @@ fn planted_library_loads_only_in_the_command_shell(
 
 #[test]
 fn full_mode_ld_preload_loads_only_in_the_command_shell() {
-    planted_library_loads_only_in_the_command_shell(
-        "l903a",
-        "LD_PRELOAD",
-        serde_json::json!({}),
-        "full",
-    );
+    planted_library_loads_only_in_the_command_shell("l903a", "LD_PRELOAD");
 }
 
 #[test]
 fn full_mode_ld_audit_loads_only_in_the_command_shell() {
-    planted_library_loads_only_in_the_command_shell(
-        "l903b",
-        "LD_AUDIT",
-        serde_json::json!({}),
-        "full",
-    );
-}
-
-#[test]
-fn network_only_ld_preload_loads_only_in_the_command_shell() {
-    planted_library_loads_only_in_the_command_shell(
-        "l903c",
-        "LD_PRELOAD",
-        serde_json::json!({ "isolateNetwork": true, "filesystemMode": "off" }),
-        "network-only",
-    );
-}
-
-#[test]
-fn namespace_only_ld_preload_loads_only_in_the_command_shell() {
-    planted_library_loads_only_in_the_command_shell(
-        "l903d",
-        "LD_PRELOAD",
-        serde_json::json!({ "filesystemMode": "off" }),
-        "namespace-only",
-    );
+    planted_library_loads_only_in_the_command_shell("l903b", "LD_AUDIT");
 }

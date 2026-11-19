@@ -1,9 +1,8 @@
 //! chela#887 (epic #888, PR-3a): confined bash writes the workspace and nothing else.
 //!
 //! Invariant: in confined mode, bash's writable host set is exactly the workspace. No tool
-//! input and no trusted root widens it. The default stays unconfined, and
-//! `dangerouslyDisableSandbox` is pre-existing and out of scope. Trusted roots shared with
-//! the file tools are PR-3b.
+//! input and no trusted root widens it. The default stays unconfined.
+//! Trusted roots shared with the file tools are PR-3b.
 //!
 //! The probes need real confinement and detect it by attempting it;
 //! `CHELA_REQUIRE_CONFINEMENT` turns a skip into a failure (CI sets it).
@@ -36,6 +35,11 @@ fn operator_presets_enforce_bash_file_and_monitor_boundaries() {
         .contains("sandbox preset workspace-write set by operator; cannot disable"));
     assert!(!ws.join("refused").exists());
 
+    let rejected = writer.execute("monitor_start", r#"{"command":"touch refused","description":"invalid input","dangerouslyDisableSandbox":false}"#).unwrap_err();
+    assert!(rejected
+        .to_string()
+        .contains("unknown field `dangerouslyDisableSandbox`"));
+
     let mut reader = ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::ReadOnly));
     for (tool, input) in [
         ("write_file", json!({"path":"file-write", "content":"no"})),
@@ -55,18 +59,20 @@ fn operator_presets_enforce_bash_file_and_monitor_boundaries() {
     }
 
     let command = format!("touch inside && echo INSIDE_OK; if touch '{}'; then echo OUTSIDE_WRITTEN; else echo OUTSIDE_DENIED; fi", outside.join("out").display());
-    let output = writer
-        .execute(
-            "bash",
-            &json!({"command":command, "filesystemMode":"off"}).to_string(),
-        )
-        .unwrap();
-    assert!(
-        output.contains("INSIDE_OK") && output.contains("OUTSIDE_DENIED"),
-        "{output}"
-    );
-    assert!(ws.join("inside").exists());
-    assert!(!outside.join("out").exists());
+    for send_flag in [false, true] {
+        let mut input = json!({"command": command, "filesystemMode":"off"});
+        if send_flag {
+            input["dangerouslyDisableSandbox"] = json!(false);
+        }
+        let output = writer.execute("bash", &input.to_string()).unwrap();
+        assert!(
+            output.contains("INSIDE_OK") && output.contains("OUTSIDE_DENIED"),
+            "{output}"
+        );
+        assert!(ws.join("inside").exists());
+        assert!(!outside.join("out").exists());
+        std::fs::remove_file(ws.join("inside")).unwrap();
+    }
 
     let probe = "if touch read-only-marker; then echo WRITE_SUCCEEDED; else echo WRITE_DENIED; fi";
     let output = reader

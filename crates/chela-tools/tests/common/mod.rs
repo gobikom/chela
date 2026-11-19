@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use chela_tools::bash::{execute_bash, BashCommandInput};
-use chela_tools::sandbox::SandboxStatus;
+use chela_kernel::{config::SandboxPreset, ToolExecutor};
+use chela_tools::{bash::BashCommandOutput, sandbox::SandboxStatus, ChelaToolExecutor};
 
 /// bash reads the process cwd, so the tests share one lock.
 pub fn lock() -> MutexGuard<'static, ()> {
@@ -39,12 +39,16 @@ pub fn confined(command: &str, extra: serde_json::Value) -> Option<(SandboxStatu
         .as_object_mut()
         .expect("object")
         .extend(extra.as_object().expect("object").clone());
-    let input: BashCommandInput = serde_json::from_value(value).expect("bash input");
+    let mut executor =
+        ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite));
     // Approximation: an unrecognized value is treated as requiring too, matching the
     // runtime parser's fail-closed default; see the doc comment above.
     let required = std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some();
-    let status = match execute_bash(input) {
-        Ok(out) => (out.sandbox_status, out.stdout),
+    let status = match executor.execute("bash", &value.to_string()) {
+        Ok(out) => {
+            let out: BashCommandOutput = serde_json::from_str(&out).expect("bash output");
+            (out.sandbox_status, out.stdout)
+        }
         Err(error) => {
             assert!(!required, "confined bash run failed: {error}");
             println!("SKIPPED: confined run failed: {error}");

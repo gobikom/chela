@@ -118,7 +118,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     "timeout": { "type": "integer", "minimum": 1, "maximum": 600000 },
                     "description": { "type": "string" },
                     "run_in_background": { "type": "boolean" },
-                    "dangerouslyDisableSandbox": { "type": "boolean" }
+                    "dangerouslyDisableSandbox": { "type": "boolean", "description": "Does not enable confinement. Ignored with no preset or danger-full-access; true is refused with workspace-write or read-only." }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -133,7 +133,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                           Output is polled via monitor_check (32 KiB pages). The \
                           process group is killed after timeoutSecs (default 600, \
                           max 3600; NOT extended by polling). monitor_stop may take \
-                          up to ~8s (SIGTERM + 5s grace + SIGKILL + reader drain)."
+                          up to ~8s (SIGTERM + 5s grace + SIGKILL + reader drain). \
+                          Confinement is set by the operator preset."
                 .to_string(),
             input_schema: json!({
                 "type": "object",

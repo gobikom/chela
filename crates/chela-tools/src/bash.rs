@@ -933,11 +933,8 @@ fn sandbox_status_for_input(
 ) -> SandboxStatus {
     let floor = config.enabled == Some(true);
     let request = config.resolve_request(
-        if floor {
-            None
-        } else {
-            input.dangerously_disable_sandbox.map(|disabled| !disabled)
-        },
+        // Only the operator preset can enable confinement.
+        None,
         input.namespace_restrictions,
         input.isolate_network,
         if floor { None } else { input.filesystem_mode },
@@ -1004,7 +1001,7 @@ pub(crate) fn sandbox_status_for_test(
     sandbox_status_for_input(
         &input,
         std::path::Path::new("/workspace"),
-        &SandboxConfig::default(),
+        &SandboxConfig::from_preset(Some(chela_kernel::config::SandboxPreset::WorkspaceWrite)),
     )
 }
 
@@ -1128,8 +1125,20 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_bash, BashCommandInput, BashCommandOutput};
+    use super::{execute_bash, execute_bash_with_preset, BashCommandInput, BashCommandOutput};
     use crate::sandbox::FilesystemIsolationMode;
+    use chela_kernel::config::SandboxPreset;
+
+    // Exercise the lower-level launcher fallback separately from the operator-facing
+    // preset gate, which always refuses to run when required confinement is unavailable.
+    fn run_requested_confinement(input: BashCommandInput) -> std::io::Result<BashCommandOutput> {
+        let cwd = std::env::current_dir()?;
+        let status = super::preset_sandbox_status(&cwd, Some(SandboxPreset::WorkspaceWrite));
+        super::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(super::execute_bash_async(input, status, cwd))
+    }
 
     #[test]
     fn unavailable_operator_confinement_is_a_permission_denial() {
@@ -1179,15 +1188,20 @@ mod tests {
     }
 
     #[test]
-    fn disables_sandbox_when_requested() {
-        let mut request = input("printf 'hello'");
-        request.dangerously_disable_sandbox = Some(true);
-        request.namespace_restrictions = None;
-        request.isolate_network = None;
-        request.filesystem_mode = None;
-        let output = execute_bash(request).expect("bash command should execute");
-
-        assert!(!output.sandbox_status.expect("sandbox status").enabled);
+    fn only_operator_presets_enable_confinement() {
+        let _guard = crate::test_env_lock();
+        for field in [None, Some(false), Some(true)] {
+            let mut request = input("printf ok");
+            request.dangerously_disable_sandbox = field;
+            for preset in [None, Some(SandboxPreset::DangerFullAccess)] {
+                let output = execute_bash_with_preset(request.clone(), preset).unwrap();
+                assert_eq!(output.stdout, "ok");
+                assert!(
+                    !output.sandbox_status.unwrap().enabled,
+                    "{preset:?}, {field:?}"
+                );
+            }
+        }
     }
 
     /// SO#1603 B7: a model's command runs under bash when bash is installed, so bash
@@ -1208,7 +1222,12 @@ mod tests {
         unsandboxed.filesystem_mode = None;
         let confinable = crate::sandbox::confinement_unsupported_reason().is_none();
         for (sandboxed, request) in [(true, input(script)), (false, unsandboxed)] {
-            let output = execute_bash(request).expect("bash command should execute");
+            let output = if sandboxed && confinable {
+                execute_bash_with_preset(request, Some(SandboxPreset::WorkspaceWrite))
+            } else {
+                execute_bash(request)
+            }
+            .expect("bash command should execute");
             assert_eq!(output.stdout, "bash-ok", "stderr: {}", output.stderr);
             // Review R1: the sandboxed leg must really have run inside the prelude.
             let confined = output
@@ -1560,11 +1579,12 @@ mod tests {
     /// already blocked on the very call that will not return, and the alternative is the hang.
     fn execute_bash_within(
         request: BashCommandInput,
+        preset: Option<SandboxPreset>,
         bound: std::time::Duration,
     ) -> BashCommandOutput {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(execute_bash(request));
+            let _ = sender.send(execute_bash_with_preset(request, preset));
         });
         match receiver.recv_timeout(bound) {
             Ok(result) => result.expect("bash command should execute"),
@@ -1667,12 +1687,9 @@ mod tests {
 
             let mut request = input(command);
             request.timeout = Some(1_000);
-            if !confine {
-                request.dangerously_disable_sandbox = Some(true);
-            }
-
+            let preset = confine.then_some(SandboxPreset::WorkspaceWrite);
             let started = std::time::Instant::now();
-            let output = execute_bash_within(request, std::time::Duration::from_secs(30));
+            let output = execute_bash_within(request, preset, std::time::Duration::from_secs(30));
             let elapsed = started.elapsed();
 
             // The mode this row asked for must be the mode that ran, or every assertion
@@ -1933,7 +1950,8 @@ mod tests {
         request.timeout = Some(500);
         request.dangerously_disable_sandbox = Some(false);
         request.namespace_restrictions = Some(true);
-        let output = execute_bash(request).expect("bash command should execute");
+        let output = execute_bash_with_preset(request, Some(SandboxPreset::WorkspaceWrite))
+            .expect("bash command should execute");
         assert!(output.interrupted);
 
         // Give the kill a moment to be reaped, then look for anything still carrying the
@@ -2108,7 +2126,8 @@ mod tests {
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         let previous = crate::sandbox::force_probe_reason(Some(reason));
         for _ in 0..3 {
-            let output = execute_bash(input("printf ok")).expect("proceeds unconfined");
+            let output =
+                run_requested_confinement(input("printf ok")).expect("proceeds unconfined");
             assert_eq!(output.stdout, "ok");
         }
         let warns = crate::sandbox::unconfined_warn_count() - warns_before;
@@ -2117,7 +2136,7 @@ mod tests {
         // With the var: the same run refuses, and nothing is spawned.
         std::env::set_var("CHELA_REQUIRE_CONFINEMENT", "1");
         let spawns_refusal = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-        let refused = execute_bash(input("printf nope")).expect_err("must refuse");
+        let refused = run_requested_confinement(input("printf nope")).expect_err("must refuse");
         let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         if let Some(value) = saved {
@@ -2182,7 +2201,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t1: forced unavailable";
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
-        let output = execute_bash(input("printf ok")).expect("proceeds unconfined");
+        let output = run_requested_confinement(input("printf ok")).expect("proceeds unconfined");
         assert_eq!(output.stdout, "ok");
         assert!(
             output.stderr.contains("WITHOUT filesystem confinement"),
@@ -2203,8 +2222,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t2: forced unavailable";
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
-        let first = execute_bash(input("printf a")).expect("first call proceeds");
-        let second = execute_bash(input("printf b")).expect("second call proceeds");
+        let first = run_requested_confinement(input("printf a")).expect("first call proceeds");
+        let second = run_requested_confinement(input("printf b")).expect("second call proceeds");
         for (label, output) in [("first", first), ("second", second)] {
             assert!(
                 output.stderr.contains("WITHOUT filesystem confinement"),
@@ -2229,8 +2248,8 @@ mod tests {
         for value in ["true", "YES", " 1\n", "on"] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
             let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-            let refused =
-                execute_bash(input("printf nope")).expect_err("every truthy spelling must refuse");
+            let refused = run_requested_confinement(input("printf nope"))
+                .expect_err("every truthy spelling must refuse");
             let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
             std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
             assert_eq!(
@@ -2261,7 +2280,7 @@ mod tests {
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         for value in ["0", "false", "OFF", " off\n"] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
-            let output = execute_bash(input("printf ok"))
+            let output = run_requested_confinement(input("printf ok"))
                 .expect("every false spelling must proceed unconfined");
             std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
             assert_eq!(output.stdout, "ok", "value {value:?}");
@@ -2285,8 +2304,8 @@ mod tests {
         for value in ["maybe", ""] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
             let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-            let refused =
-                execute_bash(input("printf nope")).expect_err("an unrecognized value must refuse");
+            let refused = run_requested_confinement(input("printf nope"))
+                .expect_err("an unrecognized value must refuse");
             let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
             std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
             assert_eq!(
@@ -2347,7 +2366,8 @@ mod tests {
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let mut request = input("sleep 900");
         request.timeout = Some(500);
-        let output = execute_bash(request).expect("timed-out run still returns a result");
+        let output =
+            run_requested_confinement(request).expect("timed-out run still returns a result");
         assert!(output.interrupted, "the run must have timed out");
         assert!(output.stderr.contains("exceeded timeout"), "{output:?}");
         assert!(
@@ -2371,8 +2391,8 @@ mod tests {
         let value = std::ffi::OsStr::from_bytes(b"\xff\xfe");
         std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
         let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-        let refused =
-            execute_bash(input("printf nope")).expect_err("a non-UTF-8 value must refuse");
+        let refused = run_requested_confinement(input("printf nope"))
+            .expect_err("a non-UTF-8 value must refuse");
         let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         assert_eq!(
@@ -2401,7 +2421,7 @@ mod tests {
         let reason = "chela#917 spawn-error: forced unavailable";
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let oversized = format!(": {}", "x".repeat(140_000));
-        let error = execute_bash(input(&oversized))
+        let error = run_requested_confinement(input(&oversized))
             .expect_err("an oversized argv string must fail to spawn");
         assert!(
             error.to_string().contains("WITHOUT filesystem confinement"),
@@ -2432,8 +2452,8 @@ mod tests {
         let prior = crate::sandbox::force_probe_reason(None);
         let sequence = crate::sandbox::force_probe_sequence(vec![Some(reason.to_string()), None]);
         let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-        let refused =
-            execute_bash(input("printf nope")).expect_err("must refuse on the first verdict");
+        let refused = run_requested_confinement(input("printf nope"))
+            .expect_err("must refuse on the first verdict");
         let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         if let Some(value) = saved {
@@ -2473,13 +2493,12 @@ mod tests {
         let forced = "chela#910 t10: launcher not trusted";
         let (error, status, spawns) = crate::sandbox::with_forced_launcher_refusal(forced, || {
             let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-            let error =
-                execute_bash(input("printf nope")).expect_err("a refused launcher is an Err");
+            let error = run_requested_confinement(input("printf nope"))
+                .expect_err("a refused launcher is an Err");
             let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
-            let status = super::sandbox_status_for_input(
-                &input("true"),
+            let status = super::preset_sandbox_status(
                 std::path::Path::new("/"),
-                &super::SandboxConfig::default(),
+                Some(SandboxPreset::WorkspaceWrite),
             );
             (error, status, spawns_after - spawns_before)
         });
