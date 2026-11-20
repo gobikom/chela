@@ -62,8 +62,9 @@ jobs:
     # 26m, dfdee69ec 20m, cd1b47b64 26m (gate-dependency self-test 7-9m, cargo test 3-7m).
     # Plan mode adds ~2m (its own step, and ci/test-plan-mode.sh under the gate-dependency
     # shim); PR #738 run 38502223310 was cancelled at 30m with every finished step green.
-    # No step or assertion changes; a hang still fails the job, now at 40m.
-    timeout-minutes: 40
+    # chela#951: runs 44514033338 and 44520314577 hit 40m before the runner layout changed.
+    # A hang still fails the job, now at 60m.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
