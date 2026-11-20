@@ -1845,9 +1845,31 @@ mod tests {
             started.elapsed()
         );
         let hang = fake("hang", "sleep 30\n".into());
-        let started = std::time::Instant::now();
-        assert_eq!(verdict(&hang, &r, "README.md", None), UNAVAILABLE, "hang");
-        let took = started.elapsed();
+        let busy = format!(
+            "git_unavailable: spawn: {}",
+            std::io::Error::from_raw_os_error(libc::ETXTBSY)
+        );
+        let mut retries = 0;
+        let (refusal, took) = loop {
+            let started = std::time::Instant::now();
+            let refusal =
+                admit(&hang, "README.md", &path, opened, &bytes, None).expect_err("refused");
+            let took = started.elapsed();
+            // A parallel fork can briefly hold the newly written fixture open.
+            if refusal.reason != busy || retries == 5 {
+                break (refusal, took);
+            }
+            retries += 1;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(refusal.policy_id, UNAVAILABLE, "hang");
+        assert_eq!(
+            refusal.reason,
+            format!(
+                "git_unavailable: timeout after {}s",
+                super::GIT_TIMEOUT.as_secs()
+            )
+        );
         assert!(
             took >= super::GIT_TIMEOUT && took < super::GIT_TIMEOUT * 2,
             "{took:?}"
