@@ -228,7 +228,7 @@ impl ResponsesApiClient {
         // sequence split across chunks cannot corrupt a frame.
         let mut buffer = Vec::new();
         let mut events = Vec::new();
-        let mut tool_calls: Vec<(String, String, String, String)> = Vec::new();
+        let mut tool_calls: Vec<PendingCall> = Vec::new();
         let mut completed = false;
         // First server-side error event seen (response.failed/error/incomplete):
         // reported after the loop so the user sees the CAUSE, not just a
@@ -254,15 +254,7 @@ impl ResponsesApiClient {
             }
         }
 
-        // Flush accumulated tool calls — argument deltas were concatenated
-        // raw and are only now a complete JSON string.
-        for (call_id, _item_id, name, input) in tool_calls {
-            events.push(AssistantEvent::ToolUse {
-                id: call_id,
-                name,
-                input,
-            });
-        }
+        flush_tool_calls(tool_calls, &mut events, &mut std::io::stderr());
         events.push(AssistantEvent::MessageStop);
 
         if let Some(reason) = stream_error {
@@ -449,12 +441,48 @@ fn next_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
         })
 }
 
+type PendingCall = (String, String, String, String, bool); // call ID, item ID, name, input, filled by done
+
+fn flush_tool_calls(
+    calls: Vec<PendingCall>,
+    events: &mut Vec<AssistantEvent>,
+    warnings: &mut impl Write,
+) {
+    for (id, _, name, input, _) in calls {
+        if input.is_empty() {
+            let _ = writeln!(
+                warnings,
+                "[chatgpt-codex] warning: tool call {id:?} ({name:?}) has no recovered arguments"
+            );
+        }
+        events.push(AssistantEvent::ToolUse { id, name, input });
+    }
+}
+
 fn parse_sse_frame(
     frame: &str,
     events: &mut Vec<AssistantEvent>,
-    tool_calls: &mut Vec<(String, String, String, String)>,
+    tool_calls: &mut Vec<PendingCall>,
     completed: &mut bool,
     stream_error: &mut Option<String>,
+) {
+    parse_sse_frame_with_warnings(
+        frame,
+        events,
+        tool_calls,
+        completed,
+        stream_error,
+        &mut std::io::stderr(),
+    );
+}
+
+fn parse_sse_frame_with_warnings(
+    frame: &str,
+    events: &mut Vec<AssistantEvent>,
+    tool_calls: &mut Vec<PendingCall>,
+    completed: &mut bool,
+    stream_error: &mut Option<String>,
+    warnings: &mut impl Write,
 ) {
     // `strip_prefix("event:")` + `.trim()` (not the exact "event: " literal)
     // so `event:foo`, `event:\tfoo` and a trailing `\r` left by a
@@ -520,8 +548,41 @@ fn parse_sse_frame(
                         item_id,
                         name.to_string(),
                         String::new(),
+                        false,
                     ));
                 }
+            }
+        }
+        "response.output_item.done" => {
+            let item = &value["item"];
+            if item["type"].as_str() != Some("function_call") {
+                return;
+            }
+            let [Some(call), Some(id), Some(name)] =
+                ["call_id", "id", "name"].map(|key| item[key].as_str().filter(|s| !s.is_empty()))
+            else {
+                return;
+            };
+            // Match every identity field before considering argument recovery.
+            let mut matches = tool_calls
+                .iter_mut()
+                .filter(|(c, i, n, _, _)| c == call && i == id && n == name);
+            let Some((_, _, _, input, filled)) =
+                matches.next().filter(|_| matches.next().is_none())
+            else {
+                return;
+            };
+            if !input.is_empty() {
+                return;
+            }
+            if let Some(args) = item["arguments"]
+                .as_str()
+                .filter(|args| serde_json::from_str::<serde_json::Map<_, _>>(args).is_ok())
+            {
+                input.push_str(args);
+                *filled = true;
+            } else {
+                let _ = writeln!(std::io::stderr(), "[chatgpt-codex] warning: output_item.done for {call:?} has no valid arguments object");
             }
         }
         "response.function_call_arguments.delta" => {
@@ -542,16 +603,18 @@ fn parse_sse_frame(
                 let idx = if let Some(k) = key {
                     tool_calls
                         .iter()
-                        .position(|(call_id, item_id, _, _)| call_id == k || item_id == k)
+                        .position(|(call_id, item_id, ..)| call_id == k || item_id == k)
                         .or(if tool_calls.len() == 1 { Some(0) } else { None })
                 } else if tool_calls.len() == 1 {
                     Some(0)
                 } else {
                     None
                 };
-                let target = idx.and_then(|i| tool_calls.get_mut(i).map(|(_, _, _, input)| input));
-                match target {
-                    Some(input) => input.push_str(delta),
+                match idx.and_then(|i| tool_calls.get_mut(i)) {
+                    Some((id, _, _, _, true)) => {
+                        let _ = writeln!(warnings, "[chatgpt-codex] warning: ignoring argument delta after completion filled tool call {id:?}");
+                    }
+                    Some((_, _, _, input, false)) => input.push_str(delta),
                     None => eprintln!(
                         "[chatgpt-codex] warning: function_call argument delta could not \
                          be attributed to an open call ({n} open) — dropped",
@@ -1014,6 +1077,103 @@ mod tests {
     }
 
     #[test]
+    fn output_item_done_fills_only_unique_empty_exact_matches() {
+        use serde_json::json;
+
+        for (call_id, id, name, args, prior, copies, expected) in [
+            ("a", "item_a", "lookup", "{}", "", 1, "{}"),
+            ("other", "item_a", "lookup", "{}", "", 1, ""),
+            ("a", "other", "lookup", "{}", "", 1, ""),
+            ("a", "item_a", "other", "{}", "", 1, ""),
+            ("a", "item_a", "lookup", "{}", "{\"x\":1}", 1, "{\"x\":1}"),
+            ("a", "item_a", "lookup", "{bad", "", 1, ""),
+            ("a", "item_a", "lookup", "[1]", "", 1, ""),
+            ("a", "item_a", "lookup", "{}", "", 0, ""),
+            ("a", "item_a", "lookup", "{}", "", 2, ""),
+        ] {
+            let mut tools = Vec::new();
+            let mut frame = |event, data: Value| {
+                parse_sse_frame(
+                    &format!("event: response.{event}\ndata: {data}\n\n"),
+                    &mut Vec::new(),
+                    &mut tools,
+                    &mut false,
+                    &mut None,
+                );
+            };
+            let item = |c, i, n, a| json!({"item":{"type":"function_call","call_id":c,"id":i,"name":n,"arguments":a}});
+            for _ in 0..copies {
+                frame("output_item.added", item("a", "item_a", "lookup", ""));
+            }
+            frame("output_item.added", item("b", "item_b", "lookup", ""));
+            if !prior.is_empty() {
+                frame(
+                    "function_call_arguments.delta",
+                    json!({"item_id":"item_a","delta":prior}),
+                );
+            }
+            frame(
+                "output_item.done",
+                item("b", "item_b", "lookup", "{\"b\":2}"),
+            );
+            frame("output_item.done", item(call_id, id, name, args));
+            assert_eq!(tools.len(), copies + 1);
+            for call in &tools[..copies] {
+                assert_eq!(
+                    call.3, expected,
+                    "completion identity ({call_id}, {id}, {name})"
+                );
+            }
+            assert_eq!(tools[copies].3, "{\"b\":2}");
+        }
+    }
+
+    #[test]
+    fn flush_preserves_completion_fill_and_reports_empty_input() {
+        use serde_json::json;
+        let mut calls = Vec::new();
+        let mut events = Vec::new();
+        let mut warnings = Vec::new();
+        let item = |id, name, arguments| json!({"item":{"type":"function_call","call_id":id,"id":id,"name":name,"arguments":arguments}});
+        let mut completed = false;
+        let mut error = None;
+        for (kind, data) in [
+            ("output_item.added", item("filled", "lookup", "")),
+            ("output_item.added", item("empty", "search", "")),
+            ("output_item.done", item("empty", "wrong_name", "{}")),
+            ("output_item.done", item("filled", "lookup", "{}")),
+            (
+                "function_call_arguments.delta",
+                json!({"item_id":"filled","delta":"{}"}),
+            ),
+            ("completed", json!({})),
+        ] {
+            parse_sse_frame_with_warnings(
+                &format!("event: response.{kind}\ndata: {data}\n\n"),
+                &mut events,
+                &mut calls,
+                &mut completed,
+                &mut error,
+                &mut warnings,
+            );
+        }
+        assert!(completed && error.is_none());
+        assert_eq!(
+            String::from_utf8(warnings.clone()).unwrap().lines().count(),
+            1
+        );
+        assert!(String::from_utf8(warnings)
+            .unwrap()
+            .contains("filled tool call \"filled\""));
+        let mut warnings = Vec::new();
+        flush_tool_calls(calls, &mut events, &mut warnings);
+        assert_eq!(String::from_utf8(warnings).unwrap(), "[chatgpt-codex] warning: tool call \"empty\" (\"search\") has no recovered arguments\n");
+        assert!(
+            matches!(events.as_slice(), [AssistantEvent::ToolUse { id: a, input: x, .. }, AssistantEvent::ToolUse { id: b, input: y, .. }] if a == "filled" && x == "{}" && b == "empty" && y.is_empty())
+        );
+    }
+
+    #[test]
     fn interleaved_parallel_tool_calls_keep_arguments_separate() {
         // Regression (multi-agent review R2): argument deltas keyed by
         // item_id/call_id, NOT "append to last". Two interleaved calls must
@@ -1052,11 +1212,11 @@ mod tests {
         assert_eq!(tools.len(), 2);
         let a = tools
             .iter()
-            .find(|(call_id, _, _, _)| call_id == "call_a")
+            .find(|(call_id, ..)| call_id == "call_a")
             .unwrap();
         let b = tools
             .iter()
-            .find(|(call_id, _, _, _)| call_id == "call_b")
+            .find(|(call_id, ..)| call_id == "call_b")
             .unwrap();
         assert_eq!(a.2, "get_weather"); // name
         assert_eq!(a.3, "{\"city\":\"NYC\"}"); // input
@@ -1088,7 +1248,7 @@ mod tests {
             &mut completed,
             &mut err,
         );
-        assert!(tools.iter().all(|(_, _, _, input)| input.is_empty()));
+        assert!(tools.iter().all(|(_, _, _, input, _)| input.is_empty()));
     }
 
     #[test]

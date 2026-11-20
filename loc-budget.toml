@@ -706,7 +706,9 @@ chela-tools = 13802
 # +20. No cap lowered.
 # 8300 -> 8371 (chela#905, a loc_bump): the session_cache_key generator with its urandom fallback, the prompt_cache_key request field, the extracted request_headers with the session_id insert, and their unit tests. Measured 8300 at base 36a80207, 8371 at this head, via scripts/loc-gate.sh, +71. No cap lowered.
 # 8371 -> 8386 (chela#905 R1 review fixes, a loc_bump): the InvalidRequestHeader error variant with its Display and is_retryable arms, the unconditional session_id insert with the new error mapping, and the invalid-key non-auth test. Measured 8371 at review head 672e6b44, 8386 at this head, via scripts/loc-gate.sh, +15. No cap lowered.
-chela-providers = 8386
+# 8386 -> 8418 (chela#883, loc_bump): fill-only argument recovery and empty-input warning (+32 measured production LOC).
+# 8418 -> 8446 (chela#883 R1, loc_bump): completion-fill lock and testable flush diagnostics (+28 measured production LOC).
+chela-providers = 8446
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1655,7 +1657,9 @@ chela = 10066
 # 58985 -> 59025 (chela#945, loc_bump): +37 chela-tools and +3 chela, measured with scripts/loc-gate.sh.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 59025
+max = 59085
+# 59057 -> 59085 (chela#883 R1, loc_bump): exact +28 provider production lines.
+# 59025 -> 59057 (chela#883, loc_bump): exact +32 provider production lines.
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.
 # 57983 -> 58072 (chela#899 PR-3b.1 review fixes, loc_bump): exact +89 in the chela binary, measured with scripts/loc-gate.sh.
 # 57701 -> 57716 (chela#905 R1 review fixes, a loc_bump): exactly the chela-providers +15 raise above (chela-tools unchanged, 13395). Measured 57701 at review head 672e6b44, 57716 at this head, via scripts/loc-gate.sh. No cap lowered. No product change — mechanical ceiling sync only.
