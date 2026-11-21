@@ -99,6 +99,9 @@ pub struct TextRenderer {
     // cursor positioning; a second render without an intervening turn would
     // corrupt the cursor position.
     prompt_rendered: bool,
+    // chela#936: when set, every `write_line` is also kept here, so a caller
+    // (tests, embedders) can see what reached the pane without a pty.
+    recorded: Option<Vec<String>>,
     // chela#533 B13: cat/grep filename for the next render_tool_result.
     last_bash_filename: Option<String>,
     // chela#533 B14: same-tool-name run tracking (vs B4's identical-only).
@@ -147,6 +150,7 @@ impl TextRenderer {
             prev_tool_call: None,
             repeat_tool_count: 0,
             prompt_rendered: false,
+            recorded: None,
             last_bash_filename: None,
             batch_run_name: None,
             batch_run_count: 0,
@@ -185,6 +189,7 @@ impl TextRenderer {
             prev_tool_call: None,
             repeat_tool_count: 0,
             prompt_rendered: false,
+            recorded: None,
             last_bash_filename: None,
             batch_run_name: None,
             batch_run_count: 0,
@@ -765,6 +770,33 @@ impl TextRenderer {
         self.start_spinner("Thinking");
     }
 
+    /// chela#936: one line for a compaction outcome the kernel reported
+    /// (`compact_blocked`, `compact_hook_failed`, `compact_veto_overridden`,
+    /// `post_compact_context_added`, …). `write_line` re-arms the prompt, so
+    /// the caller's next `render_prompt_block` draws a fresh one — a blocked
+    /// `/compact` no longer leaves `❯ /compact` on screen looking unsent.
+    /// `mid_turn` (an auto compaction) restarts the spinner; a manual
+    /// `/compact` runs between turns, where no spinner belongs.
+    pub fn render_compact_notice(&mut self, code: &str, reason: Option<&str>, mid_turn: bool) {
+        self.stop_spinner();
+        let (color, line) = compact_notice_line(code, reason);
+        self.write_line(&self.fmt_color(color, &line));
+        if mid_turn {
+            self.start_spinner("Thinking");
+        }
+    }
+
+    /// Keep a copy of every line written from now on (chela#936).
+    pub fn record_lines(&mut self) {
+        self.recorded.get_or_insert_with(Vec::new);
+    }
+
+    /// The lines kept since [`Self::record_lines`]; empty when not recording.
+    #[must_use]
+    pub fn recorded_lines(&self) -> &[String] {
+        self.recorded.as_deref().unwrap_or(&[])
+    }
+
     pub fn render_policy_block(&mut self, policy_id: &str, reason: &str) {
         self.stop_spinner();
         let line = format!("⚠ [{policy_id}] {reason}");
@@ -1056,6 +1088,9 @@ impl TextRenderer {
     /// holds `&mut`, only `render_status` was `&self`).
     pub fn write_line(&mut self, line: &str) {
         self.prompt_rendered = false;
+        if let Some(rec) = &mut self.recorded {
+            rec.push(line.to_string());
+        }
         let mut out = io::stdout();
         let lifted = self.status_height > 0 && self.is_tty;
         let mut failed: Option<io::Error> = None;
@@ -1542,6 +1577,36 @@ fn truncate_at_word(text: &str, max: usize) -> String {
     match truncated.rfind(' ') {
         Some(pos) if pos > max / 2 => format!("{}…", &truncated[..pos]),
         _ => format!("{truncated}…"),
+    }
+}
+
+/// chela#936: colour + text for a compaction notice. The reason comes from a
+/// hook's stderr; the hooks crate already sanitises it, and `sanitize_line`
+/// strips any control character again here so the pane is never driven by it.
+fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, String) {
+    let reason = reason.map(|r| sanitize_line(r).replace(['\n', '\r', '\t'], " "));
+    let with = |head: &str| match &reason {
+        Some(r) if !r.trim().is_empty() => format!("{head}: {}", r.trim()),
+        _ => head.to_string(),
+    };
+    match code {
+        "compact_blocked" => ("31", with("✗ /compact blocked by PreCompact hook")),
+        "compact_veto_overridden" => (
+            "33",
+            with("⚠ /compact: PreCompact hook said no — proceeded (fail-open)"),
+        ),
+        "compact_hook_failed" => ("33", with("⚠ /compact: PreCompact hook failed — proceeded")),
+        "post_compact_context_added" => {
+            ("2;33", with("/compact: PostCompact resume context added"))
+        }
+        "post_compact_hook_failed" => ("33", with("⚠ /compact: PostCompact hook failed")),
+        "compact_transcript_unavailable" => (
+            "33",
+            with("⚠ /compact: no transcript for the hooks (transcript_path empty)"),
+        ),
+        "compact_noop" => ("2", with("/compact: nothing to compact yet")),
+        "compact_interrupted" => ("33", with("⚠ /compact: interrupted — history untouched")),
+        other => ("33", with(&format!("⚠ /compact: {other}"))),
     }
 }
 
@@ -2391,6 +2456,129 @@ second line",
             plain.fmt_model_banner("glm-5.3", "gpt-5.5"),
             "═══ MODEL: glm-5.3 → gpt-5.5 ═══"
         );
+    }
+
+    /// chela#936 AC2: a blocked `/compact` re-arms the prompt, so the next
+    /// `render_prompt_block` draws a fresh one instead of leaving the old
+    /// `❯ /compact` line on screen.
+    #[test]
+    fn compact_notice_re_arms_the_prompt() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+        renderer.record_lines();
+        renderer.render_compact_notice("compact_blocked", Some("state stale"), false);
+        assert!(!renderer.prompt_rendered);
+        assert_eq!(
+            renderer.recorded_lines(),
+            ["✗ /compact blocked by PreCompact hook: state stale"]
+        );
+        renderer.render_prompt_block();
+        assert!(renderer.prompt_rendered);
+        let lines = renderer.recorded_lines();
+        assert!(lines.len() > 1, "a fresh prompt block was drawn: {lines:?}");
+        assert!(lines[1].starts_with('─'), "{lines:?}");
+    }
+
+    /// chela#986 R1: the spinner comes back only for an auto (mid-turn)
+    /// compaction; a manual `/compact` runs between turns.
+    #[test]
+    fn compact_notice_restarts_the_spinner_only_mid_turn() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_compact_notice("compact_blocked", None, false);
+        assert!(renderer.spinner_handle.is_none(), "manual: no spinner");
+        renderer.render_compact_notice("compact_veto_overridden", None, true);
+        assert!(renderer.spinner_handle.is_some(), "auto: spinner restarted");
+        renderer.stop_spinner();
+        assert!(renderer.spinner_handle.is_none());
+    }
+
+    #[test]
+    fn compact_notice_lines_name_each_code() {
+        let cases = [
+            (
+                "compact_blocked",
+                Some("stale"),
+                "31",
+                "✗ /compact blocked by PreCompact hook: stale",
+            ),
+            (
+                "compact_veto_overridden",
+                Some("stale"),
+                "33",
+                "⚠ /compact: PreCompact hook said no — proceeded (fail-open): stale",
+            ),
+            (
+                "compact_hook_failed",
+                Some("timed out"),
+                "33",
+                "⚠ /compact: PreCompact hook failed — proceeded: timed out",
+            ),
+            (
+                "post_compact_context_added",
+                Some("5 bytes"),
+                "2;33",
+                "/compact: PostCompact resume context added: 5 bytes",
+            ),
+            (
+                "post_compact_hook_failed",
+                Some("timed out"),
+                "33",
+                "⚠ /compact: PostCompact hook failed: timed out",
+            ),
+            (
+                "compact_transcript_unavailable",
+                Some("disk full"),
+                "33",
+                "⚠ /compact: no transcript for the hooks (transcript_path empty): disk full",
+            ),
+            (
+                "compact_noop",
+                None,
+                "2",
+                "/compact: nothing to compact yet",
+            ),
+            (
+                "compact_interrupted",
+                None,
+                "33",
+                "⚠ /compact: interrupted — history untouched",
+            ),
+            (
+                "compact_blocked",
+                None,
+                "31",
+                "✗ /compact blocked by PreCompact hook",
+            ),
+            (
+                "compact_blocked",
+                Some("  "),
+                "31",
+                "✗ /compact blocked by PreCompact hook",
+            ),
+            ("brand_new", Some("x"), "33", "⚠ /compact: brand_new: x"),
+        ];
+        for (code, reason, color, want) in cases {
+            assert_eq!(
+                compact_notice_line(code, reason),
+                (color, want.to_string()),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_notice_reason_cannot_drive_the_terminal() {
+        let (_, line) = compact_notice_line("compact_blocked", Some("a\x1b]52;c;evil\x07b\nc"));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.ends_with("a]52;c;evilb c"), "{line:?}");
+    }
+
+    #[test]
+    fn not_recording_keeps_nothing() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.write_line("x");
+        assert!(renderer.recorded_lines().is_empty());
     }
 
     // chela#543: write_line auto re-arms the prompt flag.

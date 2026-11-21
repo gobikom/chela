@@ -17,6 +17,7 @@ pub mod approval;
 pub mod builtin_skills;
 pub mod callback;
 pub mod compact;
+pub mod compact_transcript;
 pub mod config;
 pub mod conversation;
 pub mod interrupt;

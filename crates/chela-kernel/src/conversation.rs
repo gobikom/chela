@@ -2206,7 +2206,14 @@ pub trait TurnObserver {
     /// chela#844 W3-2 round 2 (I2): a compaction outcome that emits no
     /// [`Self::on_compact`]. `code` is a stable machine string:
     /// `"compact_noop"` | `"compact_interrupted"` | `"compact_blocked"` |
-    /// `"compact_hook_failed"`.
+    /// `"compact_hook_failed"` | `"post_compact_hook_failed"` |
+    /// `"compact_veto_overridden"` | `"post_compact_context_added"` |
+    /// `"compact_transcript_unavailable"` (the snapshot failed; hooks got `""`).
+    ///
+    /// chela#864: `"compact_veto_overridden"` = the hook said no under
+    /// `fail_mode: open` (compaction ran); `"compact_hook_failed"` = the hook
+    /// could not run at all; `"post_compact_context_added"` = PostCompact text
+    /// was injected, reason `"<n> bytes"`, once per injection.
     ///
     /// `"compact_noop"`/`"compact_interrupted"` are summariser-level outcomes
     /// and stay manual-trigger-only, byte-identical to base.
@@ -2317,6 +2324,10 @@ pub struct ConversationRuntime<C, T> {
     /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
     approvals: std::sync::Arc<ApprovalChannel>,
     hook_engine: Option<HookEngine>,
+    /// chela#865: where `compact_with` writes the per-attempt transcript
+    /// snapshot a compaction hook gets as `transcript_path`. `None` → hooks
+    /// get `""`.
+    compact_transcript_dir: Option<std::path::PathBuf>,
     /// `None` means never measured — distinct from `Some(PolicyContext::default())`, which
     /// an explicit `.with_policy_context(..)` call chose. See the [`PolicyEngine::check`]
     /// trait doc for why a credential-aware engine must be able to tell the two apart.
@@ -2543,6 +2554,7 @@ where
             policy_engine: policy_engine.into(),
             approvals: std::sync::Arc::default(),
             hook_engine: None,
+            compact_transcript_dir: None,
             policy_context: None,
             system_prompt,
             max_iterations: usize::MAX,
@@ -2981,6 +2993,14 @@ where
     #[must_use]
     pub fn with_hook_engine(mut self, hook_engine: HookEngine) -> Self {
         self.hook_engine = Some(hook_engine);
+        self
+    }
+
+    /// chela#865: the private directory (`$CHELA_HOME/compact-transcripts`)
+    /// for the transcript snapshot compaction hooks receive.
+    #[must_use]
+    pub fn with_compact_transcript_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.compact_transcript_dir = Some(dir);
         self
     }
 
@@ -4188,6 +4208,17 @@ where
                 );
                 Some(("compact_hook_failed", reason.clone()))
             }
+            PreCompactOutcome::VetoOverridden { reason } => {
+                eprintln!(
+                    "[chela] WARNING: PreCompact hook said no, overridden (fail-open): {reason}"
+                );
+                self.observer.on_compact_notice(
+                    "compact_veto_overridden",
+                    Some(reason),
+                    trigger.label(),
+                );
+                Some(("compact_veto_overridden", reason.clone()))
+            }
         }
     }
 
@@ -4241,6 +4272,42 @@ where
         // overwrites this when a hook actually ran.
         let mut pre_compact_outcome = PreCompactOutcome::NoHook;
 
+        // chela#865: one snapshot per attempt, shared by Pre and Post. The
+        // guard lives to the end of this function, so every return below
+        // (block, interrupt, summariser failure, success) removes the file.
+        let snapshot = self
+            .hook_engine
+            .as_ref()
+            .filter(|h| h.has_compact_hooks())
+            .and(self.compact_transcript_dir.as_deref())
+            .map(|dir| {
+                crate::compact_transcript::write_snapshot(
+                    dir,
+                    self.session_store_id().unwrap_or(""),
+                    &self.session.messages,
+                )
+            });
+        let transcript = match snapshot {
+            Some(Ok(guard)) => guard,
+            // chela#986 R1: a failed snapshot is reported, not just logged —
+            // in the TUI stderr is a log file nobody sees.
+            Some(Err(reason)) => {
+                eprintln!(
+                    "[chela] WARNING: compact transcript {reason} — hooks get transcript_path=\"\""
+                );
+                self.observer.on_compact_notice(
+                    "compact_transcript_unavailable",
+                    Some(&reason),
+                    trigger.label(),
+                );
+                None
+            }
+            None => None,
+        };
+        let transcript_path = transcript
+            .as_ref()
+            .map_or("", crate::compact_transcript::SnapshotGuard::path);
+
         // chela#844 W3-3: gate compaction on a PreCompact hook before touching
         // history. Both auto call sites and the manual REPL command reach this
         // through the one shared body above, so the gate runs exactly once per
@@ -4261,6 +4328,7 @@ where
                 session_id: self.session_store_id().unwrap_or(""),
                 cwd: &cwd,
                 custom_instructions: sanitized_instructions,
+                transcript_path,
             };
             let outcome = hooks.run_pre_compact(&payload);
             self.emit_pre_compact_outcome(trigger, &outcome);
@@ -4398,6 +4466,7 @@ where
                         session_id: self.session_store_id().unwrap_or(""),
                         cwd: &cwd,
                         custom_instructions: sanitized_instructions,
+                        transcript_path,
                     };
                     hooks.run_post_compact(
                         &payload,
@@ -4430,6 +4499,12 @@ where
                 eprintln!(
                     "[chela] PostCompact hook added {} bytes of context",
                     text.len()
+                );
+                // chela#864 E: the events log records the injection too.
+                self.observer.on_compact_notice(
+                    "post_compact_context_added",
+                    Some(&format!("{} bytes", text.len())),
+                    trigger.label(),
                 );
                 self.session.push(ConversationMessage::user_text(format!(
                     "[PostCompact hook output]\n{text}"
@@ -10684,6 +10759,376 @@ mod tests {
         assert_eq!(code, "post_compact_hook_failed");
         assert_eq!(reason.as_deref(), Some("PostCompact hook exited 2"));
         assert_eq!(trigger, "auto");
+    }
+
+    /// chela#865: a hook command that records the `transcript_path` it got
+    /// (appended to `<dir>/paths`) and copies the file while it still exists
+    /// (to `<dir>/<CHELA_EVENT>.jsonl`), then runs `tail`.
+    fn transcript_recorder(dir: &std::path::Path, tail: &str) -> serde_json::Value {
+        let d = dir.display();
+        serde_json::json!([
+            "sh",
+            "-c",
+            format!(
+                "p=$(sed -n 's/.*\"transcript_path\":\"\\([^\"]*\\)\".*/\\1/p'); \
+             echo \"$p\" >> '{d}/paths'; \
+             if [ -n \"$p\" ]; then cp \"$p\" \"{d}/$CHELA_EVENT.jsonl\"; fi; {tail}"
+            )
+        ])
+    }
+
+    fn recorded_paths(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("paths"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn with_transcript_hooks<A: ApiClient, T: ToolExecutor + SkillPreparer>(
+        runtime: ConversationRuntime<A, T>,
+        rec: &std::path::Path,
+        transcripts: &std::path::Path,
+        pre_tail: &str,
+        fail_mode: &str,
+    ) -> ConversationRuntime<A, T> {
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": transcript_recorder(rec, pre_tail), "fail_mode": fail_mode}],
+            "PostCompact": [{"command": transcript_recorder(rec, "true")}]
+        }))
+        .unwrap();
+        runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_transcript_dir(transcripts.to_path_buf())
+    }
+
+    /// Every recorded path was a real file during the hook and is gone now;
+    /// the transcript dir is empty.
+    fn assert_transcript_gone(rec: &std::path::Path, transcripts: &std::path::Path, n: usize) {
+        let paths = recorded_paths(rec);
+        assert_eq!(paths.len(), n, "{paths:?}");
+        for p in &paths {
+            assert!(!p.is_empty(), "hook got an empty transcript_path");
+            assert!(p.starts_with(&transcripts.display().to_string()), "{p}");
+            assert!(!std::path::Path::new(p).exists(), "left over: {p}");
+        }
+        assert_eq!(std::fs::read_dir(transcripts).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pre_and_post_hooks_see_a_readable_transcript() {
+        let rec = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let transcripts = home.path().join("compact-transcripts");
+        let mut runtime = with_transcript_hooks(
+            runtime_over_budget(20, 4_000),
+            rec.path(),
+            &transcripts,
+            "true",
+            "closed",
+        );
+        let report = runtime.compact_manual(None);
+        assert!(report.tokens_after < report.tokens_before);
+        let paths = recorded_paths(rec.path());
+        assert_eq!(paths.len(), 2, "Pre and Post both ran: {paths:?}");
+        assert_eq!(paths[0], paths[1], "one snapshot per attempt, shared");
+        for event in ["PreCompact", "PostCompact"] {
+            let copy = std::fs::read_to_string(rec.path().join(format!("{event}.jsonl"))).unwrap();
+            let first: serde_json::Value =
+                serde_json::from_str(copy.lines().next().unwrap()).unwrap();
+            assert_eq!(first["type"], "user", "{event}");
+            assert!(first["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("xxx"));
+        }
+        assert_transcript_gone(rec.path(), &transcripts, 2);
+    }
+
+    #[test]
+    fn transcript_removed_after_blocked_compaction() {
+        let rec = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let transcripts = home.path().join("t");
+        let mut runtime = with_transcript_hooks(
+            runtime_over_budget(20, 4_000),
+            rec.path(),
+            &transcripts,
+            "echo stale >&2; exit 2",
+            "closed",
+        );
+        let report = runtime.compact_manual(None);
+        assert!(matches!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::Blocked { .. }
+        ));
+        assert_transcript_gone(rec.path(), &transcripts, 1);
+    }
+
+    #[test]
+    fn transcript_removed_after_fail_open_compaction() {
+        let rec = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let transcripts = home.path().join("t");
+        let mut runtime = with_transcript_hooks(
+            runtime_over_budget(20, 4_000),
+            rec.path(),
+            &transcripts,
+            "echo stale >&2; exit 2",
+            "open",
+        );
+        let report = runtime.compact_manual(None);
+        assert!(matches!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::VetoOverridden { .. }
+        ));
+        assert_transcript_gone(rec.path(), &transcripts, 2);
+    }
+
+    #[test]
+    fn transcript_removed_after_allowed_auto_compaction() {
+        let rec = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let transcripts = home.path().join("t");
+        let mut runtime = with_transcript_hooks(
+            runtime_over_budget(20, 4_000),
+            rec.path(),
+            &transcripts,
+            "true",
+            "open",
+        );
+        runtime.run_turn("go").unwrap();
+        let paths = recorded_paths(rec.path());
+        assert!(paths.len() >= 2, "{paths:?}");
+        assert_transcript_gone(rec.path(), &transcripts, paths.len());
+    }
+
+    fn failing_summariser_runtime(
+        interrupt: bool,
+    ) -> ConversationRuntime<impl ApiClient, StaticToolExecutor> {
+        struct FailingSummariser {
+            token: crate::interrupt::CancellationToken,
+            interrupt: bool,
+        }
+        impl ApiClient for FailingSummariser {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    if self.interrupt {
+                        self.token.cancel();
+                    }
+                    return Err(RuntimeError::new("summariser down"));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let mut session = Session::new();
+        for _ in 0..10 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            FailingSummariser {
+                token: token.clone(),
+                interrupt,
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000);
+        runtime.with_interrupt_token(token);
+        runtime
+    }
+
+    #[test]
+    fn transcript_removed_after_interrupted_compaction() {
+        let rec = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let transcripts = home.path().join("t");
+        let mut runtime = with_transcript_hooks(
+            failing_summariser_runtime(true),
+            rec.path(),
+            &transcripts,
+            "true",
+            "closed",
+        );
+        let report = runtime.compact_manual(None);
+        assert!(report.interrupted);
+        assert_transcript_gone(rec.path(), &transcripts, 1);
+    }
+
+    #[test]
+    fn transcript_removed_after_summariser_failed_compaction() {
+        let rec = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let transcripts = home.path().join("t");
+        let mut runtime = with_transcript_hooks(
+            failing_summariser_runtime(false),
+            rec.path(),
+            &transcripts,
+            "true",
+            "closed",
+        );
+        let report = runtime.compact_manual(None);
+        assert!(!report.interrupted);
+        assert_eq!(report.outcome, CompactionOutcome::SummariserFailed);
+        let n = recorded_paths(rec.path()).len();
+        assert!(n >= 1);
+        assert_transcript_gone(rec.path(), &transcripts, n);
+    }
+
+    #[test]
+    fn no_transcript_dir_means_an_empty_transcript_path() {
+        let rec = tempfile::tempdir().unwrap();
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": transcript_recorder(rec.path(), "true")}]
+        }))
+        .unwrap();
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let _ = runtime.compact_manual(None);
+        assert_eq!(recorded_paths(rec.path()), vec![String::new()]);
+    }
+
+    /// chela#986 R1: a snapshot that cannot be written is reported as a
+    /// `compact_transcript_unavailable` notice; the hook still runs with `""`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_snapshot_emits_transcript_unavailable_notice() {
+        let rec = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": transcript_recorder(rec.path(), "true")}]
+        }))
+        .unwrap();
+        let mut runtime = runtime_over_budget(20, 4_000)
+            .with_observer(Box::new(NoticeRecorder(notices.clone())))
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_transcript_dir(link);
+        let _ = runtime.compact_manual(None);
+        assert_eq!(recorded_paths(rec.path()), vec![String::new()]);
+        let got: Vec<_> = notices
+            .borrow()
+            .iter()
+            .filter(|n| n.0 == "compact_transcript_unavailable")
+            .cloned()
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0]
+                .1
+                .as_deref()
+                .is_some_and(|r| r.contains("not a real directory")),
+            "{got:?}"
+        );
+        assert_eq!(got[0].2, "manual");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    /// chela#864 C: a hook that says no under `fail_mode: open` is reported
+    /// as an overridden veto, not as a hook failure; compaction still runs.
+    #[test]
+    fn fail_open_veto_emits_compact_veto_overridden_notice() {
+        let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime =
+            runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command": ["sh", "-c", "echo 'state stale' >&2; exit 2"], "fail_mode": "open"}]
+        }))
+        .unwrap();
+        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let report = runtime.compact_manual(None);
+        assert_eq!(
+            report.pre_compact_outcome,
+            PreCompactOutcome::VetoOverridden {
+                reason: "state stale".to_string()
+            }
+        );
+        assert!(report.tokens_after < report.tokens_before, "compaction ran");
+        assert_eq!(
+            notices.borrow().as_slice(),
+            [(
+                "compact_veto_overridden".to_string(),
+                Some("state stale".to_string()),
+                "manual".to_string()
+            )]
+        );
+    }
+
+    fn context_notices(notices: &Notices) -> Vec<(String, Option<String>, String)> {
+        notices
+            .borrow()
+            .iter()
+            .filter(|n| n.0 == "post_compact_context_added")
+            .cloned()
+            .collect()
+    }
+
+    /// chela#864 E: injected PostCompact text is on the wire, once per
+    /// injection, with its byte count — on both triggers.
+    #[test]
+    fn post_compact_context_added_once_per_injection_on_both_triggers() {
+        for manual in [true, false] {
+            let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut runtime = runtime_over_budget(20, 4_000)
+                .with_observer(Box::new(NoticeRecorder(notices.clone())));
+            let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+                "PostCompact": [{"command": ["sh", "-c", "printf hello"]}]
+            }))
+            .unwrap();
+            runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+            if manual {
+                let _ = runtime.compact_manual(None);
+            } else {
+                runtime.run_turn("go").unwrap();
+            }
+            let trigger = if manual { "manual" } else { "auto" };
+            let added = context_notices(&notices);
+            assert!(!added.is_empty(), "{trigger}");
+            let injections = runtime
+                .session()
+                .messages
+                .iter()
+                .filter(|m| m.plain_text().starts_with("[PostCompact hook output]"))
+                .count();
+            assert_eq!(
+                added.len(),
+                injections.max(1),
+                "{trigger}: one notice per injection"
+            );
+            for n in &added {
+                assert_eq!(n.1.as_deref(), Some("5 bytes"), "{trigger}");
+                assert_eq!(n.2, trigger);
+            }
+        }
+    }
+
+    #[test]
+    fn post_compact_without_text_emits_no_context_notice() {
+        for script in ["true", "echo no; exit 2"] {
+            let notices: Notices = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut runtime = runtime_over_budget(20, 4_000)
+                .with_observer(Box::new(NoticeRecorder(notices.clone())));
+            let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+                "PostCompact": [{"command": ["sh", "-c", script]}]
+            }))
+            .unwrap();
+            runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+            let _ = runtime.compact_manual(None);
+            assert!(context_notices(&notices).is_empty(), "{script}");
+        }
     }
 
     /// chela#844 W3-4 review (security-reviewer, High): `PostCompact` stdout

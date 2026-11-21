@@ -44,6 +44,11 @@ pub struct CompactHookPayload<'a> {
     pub session_id: &'a str,
     pub cwd: &'a str,
     pub custom_instructions: &'a str,
+    /// chela#865: a Claude-Code-shaped JSONL of the session's recent text
+    /// turns, written by the kernel for this one attempt and removed after
+    /// it. Empty when there is no session text or the file could not be
+    /// written — the hook then sees `""`, the same as "no transcript".
+    pub transcript_path: &'a str,
 }
 
 /// chela#844 W3-3 re-plan (Invariant O): what a PreCompact gate decided, as a
@@ -61,7 +66,9 @@ pub enum PreCompactOutcome {
     Allow,
     /// A hook exited nonzero under fail-closed: a deliberate veto.
     /// `reason` is the sanitized, capped first stderr line, or the fixed
-    /// fallback when stderr was empty.
+    /// fallback when stderr was empty. chela#986: when an earlier hook in the
+    /// same attempt failed to run or was overridden, its reason follows after
+    /// `; earlier: ` (bounded as in `join_reasons`).
     Blocked { reason: String },
     /// The hook infrastructure itself failed — spawn error or timeout — or a
     /// nonzero exit under fail-open: compaction proceeds, but the failure is
@@ -70,7 +77,19 @@ pub enum PreCompactOutcome {
     /// configured `fail_mode`: `fail_mode` expresses how to treat the HOOK's
     /// OWN verdict (its exit code), not whether the harness trusts its own
     /// ability to run the hook at all.
+    ///
+    /// chela#864: a hook's own nonzero exit under fail-open is NOT this
+    /// variant any more — that is [`Self::VetoOverridden`]. This one means
+    /// the infrastructure failed (spawn error or timeout). chela#986: an
+    /// overridden veto in the same attempt rides along in `reason` after
+    /// `; a fail-open hook also said no: `.
     HookFailedOpen { reason: String },
+    /// chela#864: a hook ran and said no (nonzero exit), but its `fail_mode`
+    /// is open, so compaction proceeds anyway. Distinct from
+    /// [`Self::HookFailedOpen`] so a dashboard can tell "the gate said no and
+    /// was overridden" from "the gate is broken". When both happen in one
+    /// run, the infrastructure failure wins: it is the louder signal.
+    VetoOverridden { reason: String },
     /// No PreCompact hook matched this trigger (none configured, or all
     /// filtered out by `matcher`). No signal beyond today's.
     NoHook,
@@ -140,6 +159,28 @@ fn strip_unsafe_chars(text: &str) -> String {
         .collect()
 }
 
+/// chela#986 R3: `s` cut to `max` chars, with a visible `…` when anything was cut.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// chela#986 R3: several hook reasons joined with `; `, each clipped to 72
+/// chars and at most three listed, then `(+N more)`. That keeps every
+/// combined reason under the 512-char terminal cap, so no hook's failure is
+/// dropped by the cap without a marker.
+fn join_reasons(reasons: &[String]) -> String {
+    let mut out: Vec<String> = reasons.iter().take(3).map(|r| clip(r, 72)).collect();
+    if reasons.len() > 3 {
+        out.push(format!("(+{} more)", reasons.len() - 3));
+    }
+    out.join("; ")
+}
+
 /// Strip control and bidi characters, and cap the length at 512, before a
 /// PreCompact hook's `reason` (the hook's own first stderr line, entirely
 /// off-process content) reaches stderr, the observer, the wire event, or
@@ -202,10 +243,13 @@ impl HookEngine {
             "session_id": p.session_id,
             "cwd": p.cwd,
             "custom_instructions": p.custom_instructions,
+            "transcript_path": p.transcript_path,
         })
         .to_string();
         let mut matched_any = false;
-        let mut fail_open_reason: Option<String> = None;
+        // chela#986 R2: every failing hook's reason is kept, not just the first.
+        let mut infra: Vec<String> = Vec::new();
+        let mut vetoes: Vec<String> = Vec::new();
         for hook in &self.pre_compact {
             if hook.matcher.as_deref().is_some_and(|m| m != p.trigger) {
                 continue;
@@ -235,23 +279,51 @@ impl HookEngine {
                         stderr.to_string()
                     };
                     if mode == FailMode::Closed {
+                        // An earlier hook that broke or was overridden still
+                        // reaches the user inside the block's reason.
+                        let earlier: Vec<String> = infra.into_iter().chain(vetoes).collect();
+                        let reason = if earlier.is_empty() {
+                            reason
+                        } else {
+                            format!(
+                                "{}; earlier: {}",
+                                clip(&reason, 200),
+                                join_reasons(&earlier)
+                            )
+                        };
                         return PreCompactOutcome::Blocked {
                             reason: sanitise_for_terminal(&reason),
                         };
                     }
-                    fail_open_reason.get_or_insert(reason);
+                    vetoes.push(reason);
                 }
                 // The hook infrastructure itself failed (couldn't spawn, ran
                 // too long) — not a verdict from the hook, so `fail_mode`
                 // does not apply: this always proceeds, signalled.
                 Err(err) => {
-                    fail_open_reason.get_or_insert(err);
+                    infra.push(err);
                 }
             }
         }
-        if let Some(reason) = fail_open_reason {
+        // chela#864 precedence: Blocked (returned above) > HookFailedOpen >
+        // VetoOverridden > Allow/NoHook.
+        // chela#986 R1 (I2): infra still outranks the veto, but a veto that
+        // was overridden is never dropped — its reason rides along.
+        if !infra.is_empty() {
+            let mut reason = join_reasons(&infra);
+            if !vetoes.is_empty() {
+                reason = format!(
+                    "{reason}; a fail-open hook also said no: {}",
+                    join_reasons(&vetoes)
+                );
+            }
             return PreCompactOutcome::HookFailedOpen {
                 reason: sanitise_for_terminal(&reason),
+            };
+        }
+        if !vetoes.is_empty() {
+            return PreCompactOutcome::VetoOverridden {
+                reason: sanitise_for_terminal(&join_reasons(&vetoes)),
             };
         }
         if matched_any {
@@ -279,6 +351,7 @@ impl HookEngine {
             "session_id": p.session_id,
             "cwd": p.cwd,
             "custom_instructions": p.custom_instructions,
+            "transcript_path": p.transcript_path,
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
             "outcome": outcome,
@@ -963,6 +1036,7 @@ mod tests {
             session_id: "session-1",
             cwd: "/tmp",
             custom_instructions: "remember this",
+            transcript_path: "/tmp/t.jsonl",
         }
     }
 
@@ -1001,12 +1075,174 @@ mod tests {
 
     #[test]
     fn pre_compact_auto_nonzero_is_advisory() {
+        // chela#864: reclassified from HookFailedOpen — the hook said no and
+        // fail-open overrode it; nothing failed.
         assert_eq!(
             compact_engine(compact_hook("echo no >&2; exit 2")).run_pre_compact(&payload("auto")),
-            PreCompactOutcome::HookFailedOpen {
+            PreCompactOutcome::VetoOverridden {
                 reason: "no".into()
             }
         );
+    }
+
+    #[test]
+    fn fail_open_nonzero_exit_is_veto_overridden() {
+        let mut hook = compact_hook("echo 'state stale' >&2; exit 2");
+        hook.fail_mode = Some(FailMode::Open);
+        assert_eq!(
+            compact_engine(hook).run_pre_compact(&payload("manual")),
+            PreCompactOutcome::VetoOverridden {
+                reason: "state stale".into()
+            }
+        );
+    }
+
+    #[test]
+    fn infra_failure_outranks_overridden_veto() {
+        let mut veto = compact_hook("echo no >&2; exit 2");
+        veto.fail_mode = Some(FailMode::Open);
+        let mut slow = compact_hook("exec sleep 2");
+        slow.timeout_secs = 1;
+        for order in [vec![veto.clone(), slow.clone()], vec![slow, veto]] {
+            let engine = HookEngine::new(HooksSection {
+                pre_compact: order,
+                ..Default::default()
+            });
+            assert_eq!(
+                engine.run_pre_compact(&payload("auto")),
+                PreCompactOutcome::HookFailedOpen {
+                    reason: "hook timed out; a fail-open hook also said no: no".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn block_carries_earlier_failures_and_every_reason_is_kept() {
+        let mut slow = compact_hook("exec sleep 2");
+        slow.timeout_secs = 1;
+        let mut open = compact_hook("echo meh >&2; exit 2");
+        open.fail_mode = Some(FailMode::Open);
+        let mut closed = compact_hook("echo stop >&2; exit 2");
+        closed.fail_mode = Some(FailMode::Closed);
+        let engine = HookEngine::new(HooksSection {
+            pre_compact: vec![slow.clone(), open.clone(), closed],
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.run_pre_compact(&payload("auto")),
+            PreCompactOutcome::Blocked {
+                reason: "stop; earlier: hook timed out; meh".into()
+            }
+        );
+        let mut open2 = compact_hook("echo nope >&2; exit 2");
+        open2.fail_mode = Some(FailMode::Open);
+        let engine = HookEngine::new(HooksSection {
+            pre_compact: vec![slow.clone(), open.clone(), slow, open2.clone()],
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.run_pre_compact(&payload("auto")),
+            PreCompactOutcome::HookFailedOpen {
+                reason: "hook timed out; hook timed out; a fail-open hook also said no: meh; nope"
+                    .into()
+            }
+        );
+        let engine = HookEngine::new(HooksSection {
+            pre_compact: vec![open, open2],
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.run_pre_compact(&payload("auto")),
+            PreCompactOutcome::VetoOverridden {
+                reason: "meh; nope".into()
+            }
+        );
+    }
+
+    #[test]
+    fn long_reasons_are_clipped_visibly_never_dropped_by_the_cap() {
+        let long = "x".repeat(600);
+        let mut slow = compact_hook("exec sleep 2");
+        slow.timeout_secs = 1;
+        let mut closed = compact_hook(&format!("echo {long} >&2; exit 2"));
+        closed.fail_mode = Some(FailMode::Closed);
+        let engine = HookEngine::new(HooksSection {
+            pre_compact: vec![slow, closed],
+            ..Default::default()
+        });
+        let PreCompactOutcome::Blocked { reason } = engine.run_pre_compact(&payload("auto")) else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(
+            reason,
+            format!("{}…; earlier: hook timed out", "x".repeat(200))
+        );
+        // Only vetoes before the block, and more than three of them.
+        let mut hooks = Vec::new();
+        for i in 0..5 {
+            let mut h = compact_hook(&format!("echo v{i}{long} >&2; exit 2"));
+            h.fail_mode = Some(FailMode::Open);
+            hooks.push(h);
+        }
+        let engine = HookEngine::new(HooksSection {
+            pre_compact: hooks.clone(),
+            ..Default::default()
+        });
+        let PreCompactOutcome::VetoOverridden { reason } = engine.run_pre_compact(&payload("auto"))
+        else {
+            panic!("expected VetoOverridden");
+        };
+        assert!(reason.ends_with("; (+2 more)"), "{reason}");
+        assert!(reason.chars().count() < 512, "{}", reason.len());
+        let mut closed = compact_hook("echo stop >&2; exit 2");
+        closed.fail_mode = Some(FailMode::Closed);
+        let engine = HookEngine::new(HooksSection {
+            pre_compact: vec![hooks[0].clone(), closed],
+            ..Default::default()
+        });
+        let PreCompactOutcome::Blocked { reason } = engine.run_pre_compact(&payload("auto")) else {
+            panic!("expected Blocked");
+        };
+        assert_eq!(reason, format!("stop; earlier: v0{}…", "x".repeat(70)));
+    }
+
+    #[test]
+    fn payload_json_carries_transcript_path() {
+        let script = "cat > \"$OUT\"";
+        for event in ["pre", "post"] {
+            let out = std::env::temp_dir().join(format!(
+                "chela-hooks-payload-{}-{event}.json",
+                std::process::id()
+            ));
+            let hook = CompactHookConfig {
+                matcher: None,
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    script.replace("$OUT", &out.display().to_string()),
+                ],
+                timeout_secs: 5,
+                fail_mode: None,
+            };
+            let engine = if event == "pre" {
+                compact_engine(hook)
+            } else {
+                HookEngine::new(HooksSection {
+                    post_compact: vec![hook],
+                    ..Default::default()
+                })
+            };
+            if event == "pre" {
+                let _ = engine.run_pre_compact(&payload("manual"));
+            } else {
+                let _ = engine.run_post_compact(&payload("manual"), 10, 5, "summarised");
+            }
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+            assert_eq!(v["transcript_path"], "/tmp/t.jsonl", "{event}");
+            let _ = std::fs::remove_file(&out);
+        }
     }
 
     #[test]
@@ -1105,7 +1341,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&actual).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"hook_event_name":"PreCompact", "trigger":"manual", "session_id":"session-1", "cwd":"/tmp", "custom_instructions":"remember this"})
+            serde_json::json!({"hook_event_name":"PreCompact", "trigger":"manual", "session_id":"session-1", "cwd":"/tmp", "custom_instructions":"remember this", "transcript_path":"/tmp/t.jsonl"})
         );
         assert_eq!(
             engine.run_pre_compact(&payload("manual")),

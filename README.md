@@ -365,7 +365,16 @@ advisory.
 `PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;
 omit `matcher` to run for both. The stdin JSON contains exactly
 `hook_event_name: "PreCompact"`, `trigger`, `session_id` (empty without a
-store), `cwd` and `custom_instructions` (empty for auto). The environment sets
+store), `cwd`, `custom_instructions` (empty for auto) and `transcript_path`.
+`transcript_path` names a Claude-Code-shaped JSONL snapshot of the recent
+conversation (the last 64 user/assistant messages, text blocks only — tool
+calls and results are left out — at most 256 KiB), written mode 0600 under
+`${CHELA_HOME}/compact-transcripts/` (a 0700 directory) for this attempt only:
+the same file is passed to `PostCompact`, and it is removed when the attempt
+ends, whatever the outcome; a file left by a killed process is swept after
+24 hours. It is `""` when the session has no text yet or the file could not be
+written — the latter is reported as a `compact_transcript_unavailable` notice
+with the reason. The environment sets
 `CHELA_EVENT=PreCompact` and `CHELA_TOOL=compact`. On a nonzero exit, the block
 reason is the hook's first stderr line, or a fixed fallback string
 (`"blocked by PreCompact hook (no reason given)"`) when stderr is empty —
@@ -379,10 +388,23 @@ off-process string gets before reaching a terminal.
 | Manual | Block compaction | `open` proceeds; `closed` blocks |
 | Auto | Warn and proceed | `closed` blocks; `open` proceeds |
 
+When a hook exits nonzero but `fail_mode` (or the auto default) proceeds
+anyway, chela reports it as `compact_veto_overridden` with the hook's reason;
+`compact_hook_failed` means only that the hook could not run (spawn error,
+timeout). When both happen in one attempt, `compact_hook_failed` is reported and
+its reason also carries the overridden veto. A fail-closed block outranks both,
+and its reason carries any earlier infra failure or overridden veto after
+`; earlier: `. When several hooks fail, every reason is kept, joined with `; `:
+each is clipped to 72 characters with a `…`, at most three are listed, and the
+rest are counted as `(+N more)`, so the 512-character cap never drops one
+silently.
+
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the
-hook's own block reason — there is no separate completion line, since the
-hook has already said why it did not run.
+hook's own block reason — on stderr, and in the text-mode pane as
+`✗ /compact blocked by PreCompact hook: <reason>` followed by a fresh prompt;
+there is no separate completion line, since the hook has already said why it
+did not run.
 
 Example operator gate:
 
@@ -401,7 +423,8 @@ fields as `PreCompact`, but not `fail_mode`: `PostCompact` is advisory on
 every trigger, never blocking, so a config with `fail_mode` set on a
 `PostCompact` entry is rejected at startup rather than silently ignored. Its
 stdin carries the same `hook_event_name: "PostCompact"`, `trigger`,
-`session_id`, `cwd` and `custom_instructions` fields as `PreCompact`, plus
+`session_id`, `cwd`, `custom_instructions` and `transcript_path` fields as
+`PreCompact`, plus
 `tokens_before`, `tokens_after` and `outcome` (the compaction's own outcome
 label). It runs only when compaction actually freed room — not on `Declined`
 or `NothingToSummarise`.
@@ -412,7 +435,8 @@ override and zero-width characters (the same filter applied to the
 capped at 4096 bytes in total (not per hook) with a `\n[truncated]` suffix if
 the combined text is longer; once that budget is used up, later hooks are not
 run. The combined text is inserted exactly once as a tail user message for
-the next model request — it becomes ordinary conversation history, resent to
+the next model request (signalled once as `post_compact_context_added` with
+its byte count) — it becomes ordinary conversation history, resent to
 the model on every later request and persisted in the session store, so
 treat anything a `PostCompact` hook prints as content, not a one-shot log
 line; do not print secrets to its stdout. Nonzero exit, a timeout or a spawn

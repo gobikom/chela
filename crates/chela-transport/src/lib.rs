@@ -322,7 +322,10 @@ pub enum Event {
     /// event — the under-target no-op, a STOP that interrupts the summariser, a
     /// PreCompact hook veto, or the hook infrastructure itself failing open.
     /// `code` is a stable machine string: `"compact_noop"` | `"compact_interrupted"`
-    /// | `"compact_blocked"` | `"compact_hook_failed"` | `"post_compact_hook_failed"`.
+    /// | `"compact_blocked"` | `"compact_hook_failed"` | `"post_compact_hook_failed"`
+    /// | `"compact_veto_overridden"` | `"post_compact_context_added"`
+    /// | `"compact_transcript_unavailable"` (chela#986: the transcript snapshot
+    /// could not be written; the hooks got `transcript_path=""`).
     /// chela-tui renders it; without it those outcomes were invisible there (the
     /// child's stderr goes to a log file shown only on exit).
     ///
@@ -335,6 +338,13 @@ pub enum Event {
     /// same discipline to the symmetric advisory hook: a `PostCompact` failure is
     /// never undone, but the kernel's one chokepoint still signals it here, not
     /// only to stderr.
+    ///
+    /// chela#864: `"compact_veto_overridden"` — a PreCompact hook ran and said
+    /// no, and `fail_mode: open` proceeded anyway (reason = the hook's own
+    /// line); `"compact_hook_failed"` now means only that the hook could not
+    /// run (spawn error, timeout). `"post_compact_context_added"` — PostCompact
+    /// text was injected into the session (reason = `"<n> bytes"`), once per
+    /// injection. Both fire for both triggers.
     CompactNotice {
         code: String,
         /// chela#844 W3-3 round 3 (review E): the human-readable cause for

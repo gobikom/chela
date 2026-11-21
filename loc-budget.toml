@@ -325,7 +325,9 @@
 # 10689 -> 10690 (chela#929 R1, loc_bump): typed MCP config rejection context.
 # 10690 -> 10726 (chela#899 PR-3b.3a, loc_bump): operator GitHub grant configuration and child flags; measured with scripts/loc-gate.sh.
 # 10726 -> 10733 (chela#941 R1, loc_bump): explicit GitHub grant conflict errors; measured with scripts/loc-gate.sh.
-chela-kernel = 10733
+# 10733 -> 10995 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +262, compact_transcript.rs (0600 snapshot in a 0700 dir, O_NOFOLLOW, bounded, RAII removal) + its wiring in compact_with, the compact_veto_overridden and post_compact_context_added notices. Measured 10733 at base f78f417, 10995 at this head. No cap lowered.
+# 10995 -> 11044 (PR #986 R1 fixes, loc_bump): exact +49, compact_transcript_unavailable notice on a failed snapshot + stale-snapshot sweep. No cap lowered.
+chela-kernel = 11044
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -797,7 +799,11 @@ chela-context = 4490
 # hook's own stderr, unlike the sibling run_pre_compact veto path — now reads
 # `run.stderr.lines().next()` into the failure message, same as PreCompact's
 # reason. +2, measured before (630) and after (632) via loc-gate.sh.
-chela-hooks = 632
+# 632 -> 657 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +25, VetoOverridden outcome + infra/veto precedence in run_pre_compact, transcript_path in both payloads. Measured 632 at base f78f417, 657 at this head, via scripts/loc-count.py over the crate's src (the loc-gate.sh counter). No cap lowered.
+# 657 -> 663 (PR #986 R1 fixes, loc_bump): exact +6, an overridden veto's reason rides along in HookFailedOpen. No cap lowered.
+# 663 -> 675 (PR #986 R2 fix, loc_bump): exact +12, every failing PreCompact hook's reason is kept, and a fail-closed block carries the earlier infra failures and overridden vetoes. No cap lowered.
+# 675 -> 703 (PR #986 R3 fix, loc_bump): exact +28, clip()/join_reasons() bound every combined PreCompact reason under the 512 cap with a visible `…` and `(+N more)`, plus enum docs. No cap lowered.
+chela-hooks = 703
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
 # supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
@@ -909,7 +915,9 @@ chela-policy = 2780
 # on Event::CompactNotice listing the new `post_compact_hook_failed` code and
 # explaining its purpose, mirroring `compact_hook_failed`'s discipline. +4,
 # measured before (5076) and after (5080) via loc-gate.sh.
-chela-transport = 5080
+# 5080 -> 5141 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +62 (measured 5079 at base f78f417, 5141 at this head), TextRenderer::render_compact_notice + compact_notice_line + opt-in line recording, CompactNotice code-list docs. No cap lowered.
+# 5141 -> 5149 (PR #986 R1 fixes, loc_bump): exact +8, named arms for post_compact_hook_failed (was a dead misspelled arm), compact_transcript_unavailable, compact_noop, compact_interrupted. No cap lowered.
+chela-transport = 5149
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1340,7 +1348,8 @@ chela-tui = 4500
 # 10059 -> 10063 (chela#941 R1, loc_bump): CLI and runtime grant conflict checks; measured with scripts/loc-gate.sh.
 # 10063 -> 10066 (chela#945, loc_bump): wire the operator's floor into the agent executor. Measured with scripts/loc-gate.sh.
 # 10066 -> 10415 (chela#950, loc_bump): exact +349 production lines for the non-canonical tty line reader in plain_input.rs (lone-Escape discrimination, local line editing and echo, local recovery of a stalled escape sequence), bounded line and escape-sequence state, sequence abort at a line delimiter, Ctrl-D flush then EOF, echo through its own non-blocking writable tty handle, and in-band Ctrl-C: VINTR off so the byte arrives in order, reader clears line, paste and parser state then runs the one shared first/second SIGINT decision in interactive_signals.rs before routing later bytes. Measured 10066 at base 9deb81f3 (origin/main), 10415 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela = 10415
+# 10415 -> 10425 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +10, TextObserver::on_compact_notice (the blocked reason reaches the text pane) and the compact-transcripts dir wiring. Measured 10415 at base f78f417, 10425 at this head. No cap lowered.
+chela = 10425
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1659,7 +1668,11 @@ chela = 10415
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 61145
+max = 61615
+# 61587 -> 61615 (PR #986 R3 fix, loc_bump): exact +28 = hooks +28. Measured 61615 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61575 -> 61587 (PR #986 R2 fix, loc_bump): exact +12 = hooks +12. Measured 61587 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61508 -> 61575 (PR #986 R1 fixes, loc_bump): exact +67 = hooks +6, kernel +49, transport +8, tui +4. Measured 61575 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61145 -> 61508 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +363 = hooks +25, kernel +262, transport +62, tui +4, chela +10. Measured 61145 at base f78f4171 (origin/main), 61508 at this head, via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61106 -> 61145 (chela#972/#974/#975, a loc_bump): exact +39 chela-tui production lines (sara am look-alike escape, bidi escape in paint_safe, VT/FF/NEL/U+2028/U+2029 as line breaks, refusal names those breaks), measured with scripts/loc-count.py against main 19c229f6. No cap lowered.
 # 60816 -> 61106 (chela#983, a loc_bump): exact +290, the #968 TUI follow-up fixes (#969 #970 #973 #976-#981: malformed/sanitized approval refusals, edit-window hints, notice dedupe). Measured 61106 at head 0a8e3f70 by CI scripts/loc-gate.sh. No cap lowered.
 # 59434 -> 60816 (chela#968, a loc_bump, label size-exception): exact +1382, the carried #651 T2 TUI feature (approval card, transcript, Thai segmentation) that already went through chela#810 and chela#820. Measured 60816 at head 4b30cd35 by CI scripts/loc-gate.sh. No cap lowered.

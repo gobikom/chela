@@ -2376,6 +2376,12 @@ impl TurnObserver for TextObserver {
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
     }
+    /// chela#936: a compaction outcome (a blocked `/compact` and its reason,
+    /// an overridden veto, injected resume context) reaches the pane, not
+    /// only stderr. An auto compaction is mid-turn, so the spinner restarts.
+    fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
+        lock_renderer(&self.renderer).render_compact_notice(code, reason, trigger == "auto");
+    }
     /// chela#517 B3: phase changes render as in-process ⟳ notifications —
     /// main-thread only, same discipline as render_policy_block above.
     fn on_phase_change(
@@ -3810,6 +3816,8 @@ fn build_runtime_with_emitter(
     .with_policy_context(policy_context)
     .with_approval_channel(approval_channel)
     .with_hook_engine(hook_engine)
+    // chela#865: compact hooks get a `transcript_path` snapshot under here.
+    .with_compact_transcript_dir(config.home().join("compact-transcripts"))
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())
@@ -5904,7 +5912,9 @@ fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactRepor
     use chela_kernel::compact::CompactionOutcome;
     // chela#844 W3-3: a PreCompact hook already printed its own reason
     // (`[chela] PreCompact blocked: {reason}`) at the point of decision —
-    // nothing else in this report is meaningful to print. A fail-open hook
+    // and, chela#936, the `compact_blocked` notice put it in the text pane
+    // through `TextObserver` — nothing else in this report is meaningful to
+    // print. A fail-open hook
     // failure is NOT this case: compaction still ran, so the report below
     // still applies.
     if matches!(
@@ -10381,6 +10391,93 @@ truncated-stream gap"
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("is a directory"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// chela#936 AC1: a real exit-2 PreCompact hook on a manual `/compact`
+    /// puts its reason in the text pane and re-arms the prompt.
+    mod compact_pane {
+        use super::super::TextObserver;
+        use chela_kernel::{
+            ApiClient, ApiRequest, ConversationMessage, ConversationRuntime, PermissionPolicy,
+            RuntimeError, Session, StreamOutcome,
+        };
+        use chela_transport::text::TextRenderer;
+        use std::sync::{Arc, Mutex};
+
+        struct NoCallApi;
+        impl ApiClient for NoCallApi {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::new("a blocked /compact must not summarise"))
+            }
+        }
+
+        fn recording_observer() -> (Arc<Mutex<TextRenderer>>, TextObserver) {
+            // `new()` (the only public constructor) colours only on a tty;
+            // the asserts below match the text inside any colour codes.
+            let mut renderer = TextRenderer::new();
+            renderer.record_lines();
+            let renderer = Arc::new(Mutex::new(renderer));
+            let observer = TextObserver {
+                renderer: renderer.clone(),
+                tool_starts: std::collections::HashMap::new(),
+            };
+            (renderer, observer)
+        }
+
+        #[test]
+        fn text_observer_renders_compact_blocked_reason() {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer();
+            observer.on_compact_notice("compact_blocked", Some("state.yaml stale"), "manual");
+            let lines = renderer.lock().unwrap().recorded_lines().to_vec();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("✗ /compact blocked by PreCompact hook: state.yaml stale"),
+                "{lines:?}"
+            );
+        }
+
+        #[test]
+        fn manual_compact_blocked_by_exit2_hook_reaches_the_text_pane() {
+            let (renderer, observer) = recording_observer();
+            renderer.lock().unwrap().render_prompt_block();
+            let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+                "PreCompact": [{"command": ["sh", "-c", "echo 'gate: handoff 3h old' >&2; exit 2"]}]
+            }))
+            .unwrap();
+            let mut session = Session::new();
+            for _ in 0..10 {
+                session.push(ConversationMessage::user_text("x".repeat(4_000)));
+            }
+            let mut runtime = ConversationRuntime::new(
+                session,
+                NoCallApi,
+                chela_kernel::StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_observer(Box::new(observer));
+            let report = runtime.compact_manual(None);
+            assert!(matches!(
+                report.pre_compact_outcome,
+                chela_hooks::PreCompactOutcome::Blocked { .. }
+            ));
+            let mut r = renderer.lock().unwrap();
+            let lines = r.recorded_lines().to_vec();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l
+                        .contains("✗ /compact blocked by PreCompact hook: gate: handoff 3h old")),
+                "{lines:?}"
+            );
+            // The REPL's `render_prompt_block()` after `/compact` now draws a
+            // fresh prompt (the notice re-armed it).
+            let before = lines.len();
+            r.render_prompt_block();
+            assert!(r.recorded_lines().len() > before, "no fresh prompt drawn");
+        }
     }
 
     mod hook_a_integration {

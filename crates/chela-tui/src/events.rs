@@ -562,6 +562,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 "compact_interrupted" => "interrupted — history untouched".to_string(),
                 "compact_blocked" => "blocked".to_string(),
                 "compact_hook_failed" => "hook failed (fail-open)".to_string(),
+                // chela#864: the hook ran and said no, `fail_mode: open`
+                // overrode it; and PostCompact text was injected.
+                "compact_veto_overridden" => "gate said no — proceeded (fail-open)".to_string(),
+                "post_compact_context_added" => "resume context added".to_string(),
+                "post_compact_hook_failed" => "PostCompact hook failed".to_string(),
+                "compact_transcript_unavailable" => {
+                    "no transcript for the hooks (transcript_path empty)".to_string()
+                }
                 other => other.to_string(),
             };
             let label = if reason.is_empty() {
@@ -1243,12 +1251,37 @@ mod tests {
                 r#"{"type":"compact_notice","code":"compact_hook_failed"}"#,
                 "hook failed",
             ),
+            (
+                r#"{"type":"compact_notice","code":"compact_veto_overridden","reason":"state stale"}"#,
+                "gate said no — proceeded (fail-open) — state stale",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"compact_veto_overridden"}"#,
+                "gate said no — proceeded (fail-open)",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"post_compact_context_added","reason":"5 bytes"}"#,
+                "resume context added — 5 bytes",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"post_compact_hook_failed","reason":"hook timed out"}"#,
+                "PostCompact hook failed — hook timed out",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"compact_transcript_unavailable","reason":"disk full"}"#,
+                "no transcript for the hooks (transcript_path empty) — disk full",
+            ),
         ] {
             let out = line(json, &mut live);
             assert_eq!(out.len(), 1, "the notice must be exactly one row: {json}");
             let text = plain(&out);
             assert!(text.contains("/compact"), "notice line missing: {text}");
             assert!(text.contains(want), "{want:?} missing: {text}");
+            // chela#864 AC3: a named arm, never the raw-code fallthrough.
+            assert!(!text.contains("compact_veto_overridden"), "{text}");
+            assert!(!text.contains("post_compact_context_added"), "{text}");
+            assert!(!text.contains("post_compact_hook_failed"), "{text}");
+            assert!(!text.contains("compact_transcript_unavailable"), "{text}");
         }
     }
 
@@ -1258,6 +1291,36 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn compact_hook_failed_round_trips_through_the_real_wire_format() {
+        assert_round_trip(
+            "compact_hook_failed",
+            "hook timed out",
+            "hook failed (fail-open)",
+        );
+    }
+
+    /// chela#864 AC4: both new codes survive the real wire format.
+    #[test]
+    #[cfg(unix)]
+    fn compact_veto_overridden_round_trips_through_the_real_wire_format() {
+        assert_round_trip(
+            "compact_veto_overridden",
+            "state stale",
+            "gate said no — proceeded (fail-open)",
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn post_compact_context_added_round_trips_through_the_real_wire_format() {
+        assert_round_trip(
+            "post_compact_context_added",
+            "5 bytes",
+            "resume context added",
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_round_trip(code: &str, reason: &str, label: &str) {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
@@ -1277,8 +1340,8 @@ mod tests {
         let emitter = chela_transport::StreamEmitter::new(Box::new(recorder.clone()), "test-agent");
         emitter
             .emit(&chela_transport::Event::CompactNotice {
-                code: "compact_hook_failed".to_string(),
-                reason: Some("hook timed out".to_string()),
+                code: code.to_string(),
+                reason: Some(reason.to_string()),
                 trigger: "auto".to_string(),
             })
             .expect("emit");
@@ -1289,8 +1352,8 @@ mod tests {
         assert_eq!(out.len(), 1, "the notice must be exactly one row");
         let text = plain(&out);
         assert!(
-            text.contains("hook timed out"),
-            "reason lost across the real wire format: {text}"
+            text.contains(&format!("{label} — {reason}")),
+            "{code}: label or reason lost across the real wire format: {text}"
         );
     }
 }
