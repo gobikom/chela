@@ -922,7 +922,9 @@ mod tests {
         sha2::Sha256::digest([b"test-key\0".as_slice(), message].concat()).into()
     }
 
-    use super::{admit, path_identity, pin_now, pin_session_at, resolve_git, ReadPin, Written};
+    use super::{
+        admit, path_identity, pin_now, pin_session_at, resolve_git, Identity, ReadPin, Written,
+    };
     use chela_kernel::UserReadRefusal;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -976,12 +978,42 @@ mod tests {
         pin_now(&real_git(), root)
     }
 
+    /// `admit`, retried while the spawn fails with ETXTBSY: another test
+    /// thread's fork can briefly hold a just-written fake git open (#971).
+    /// Any other result, refusal or not, is returned as is. A spawn still busy
+    /// after every retry panics: returned, it would count as `UNAVAILABLE` and
+    /// pass those assertions without the fake ever running.
+    fn admit_settled(
+        pin: &ReadPin,
+        rel: &str,
+        path: &Path,
+        opened: Identity,
+        bytes: &[u8],
+        written: Option<Written>,
+    ) -> Result<(), UserReadRefusal> {
+        let busy = format!(
+            "git_unavailable: spawn: {}",
+            std::io::Error::from_raw_os_error(libc::ETXTBSY)
+        );
+        let mut tries = 0;
+        loop {
+            match admit(pin, rel, path, opened, bytes, written) {
+                Err(r) if r.reason == busy => {
+                    assert!(tries < 20, "ETXTBSY persisted after 20 retries: {r:?}");
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// The gate's verdict on `rel` under `root`, as `read_user_file` calls it.
     fn verdict(pin: &ReadPin, root: &Path, rel: &str, written: Option<Written>) -> String {
         let path = root.join(rel);
         let bytes = std::fs::read(&path).expect("read");
         let opened = path_identity(&path).expect("stat");
-        match admit(pin, rel, &path, opened, &bytes, written) {
+        match admit_settled(pin, rel, &path, opened, &bytes, written) {
             Ok(()) => "ok".to_string(),
             Err(UserReadRefusal { policy_id, .. }) => policy_id,
         }
@@ -1786,7 +1818,8 @@ mod tests {
             std::fs::read(&path).expect("read"),
             path_identity(&path).expect("stat"),
         );
-        let refusal = admit(&loud, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        let refusal =
+            admit_settled(&loud, "README.md", &path, opened, &bytes, None).expect_err("refused");
         // git's stderr is classified, never copied: not in the reason, not logged.
         assert!(
             refusal.reason.ends_with("(corrupt object)"),
@@ -1808,7 +1841,8 @@ mod tests {
             "odd",
             "echo 'fatal: zz-unknown-0451' >&2; exit 128\n".into(),
         );
-        let refusal = admit(&odd, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        let refusal =
+            admit_settled(&odd, "README.md", &path, opened, &bytes, None).expect_err("refused");
         assert!(refusal.reason.ends_with("(other)"), "{}", refusal.reason);
         assert!(
             !logged().iter().any(|l| l.contains("zz-unknown")),
@@ -1819,9 +1853,20 @@ mod tests {
         let ReadPin::Repo { git: failing, .. } = fake("pin128", "exit 128\n".into()) else {
             unreachable!()
         };
+        // The detail names git's exit, so a busy spawn cannot pass as it (#982 R1).
+        let mut tries = 0;
+        let failed = loop {
+            match pin_now(&failing, &r) {
+                ReadPin::Unavailable(d) if d.contains("Text file busy") && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => break other,
+            }
+        };
         assert!(
-            matches!(pin_now(&failing, &r), ReadPin::Unavailable(_)),
-            "pin exit 128"
+            matches!(&failed, ReadPin::Unavailable(d) if d.starts_with("rev-parse exit 128")),
+            "pin exit 128: {failed:?}"
         );
         let broken = dir("broken", false);
         std::fs::write(broken.0.join(".git"), "gitdir: /nonexistent/chela-test\n").expect(".git");
@@ -1833,7 +1878,8 @@ mod tests {
         // deadline, the group killed (r8 security; mutant: no cap).
         let big = fake("big", "head -c 20000000 /dev/zero; sleep 30\n".into());
         let started = std::time::Instant::now();
-        let refusal = admit(&big, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        let refusal =
+            admit_settled(&big, "README.md", &path, opened, &bytes, None).expect_err("refused");
         assert!(
             refusal.reason.ends_with("(object too large)"),
             "{}",
@@ -1845,23 +1891,11 @@ mod tests {
             started.elapsed()
         );
         let hang = fake("hang", "sleep 30\n".into());
-        let busy = format!(
-            "git_unavailable: spawn: {}",
-            std::io::Error::from_raw_os_error(libc::ETXTBSY)
-        );
-        let mut retries = 0;
-        let (refusal, took) = loop {
-            let started = std::time::Instant::now();
-            let refusal =
-                admit(&hang, "README.md", &path, opened, &bytes, None).expect_err("refused");
-            let took = started.elapsed();
-            // A parallel fork can briefly hold the newly written fixture open.
-            if refusal.reason != busy || retries == 5 {
-                break (refusal, took);
-            }
-            retries += 1;
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
+        // ETXTBSY retries add at most 20 x 50 ms, well inside the bounds below.
+        let started = std::time::Instant::now();
+        let refusal =
+            admit_settled(&hang, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        let took = started.elapsed();
         assert_eq!(refusal.policy_id, UNAVAILABLE, "hang");
         assert_eq!(
             refusal.reason,
