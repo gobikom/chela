@@ -708,7 +708,7 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
             if seed_changed {
                 notice(
                     app,
-                    "the edit starts from the action as shown: control characters, tabs or \\r in the agent's text were removed or replaced",
+                    "the edit starts from the action as shown: control characters, tabs, \\r or line breaks other than \\n (such as U+2028) in the agent's text were removed or replaced",
                 );
             }
             if let Some(appr) = app.live.pending_approval.as_mut() {
@@ -986,9 +986,9 @@ fn take_graphemes(s: &str, budget: usize) -> String {
 /// offered only for a tool the card can edit (#983 R2).
 fn seed_changed_refusal(editable: bool) -> &'static str {
     if editable {
-        "the agent's action has control characters, tabs or \\r the card cannot show: deny (n/d), or edit (e) to send it as shown"
+        "the agent's action has control characters, tabs, \\r or line breaks other than \\n (such as U+2028) the card cannot show: deny (n/d), or edit (e) to send it as shown"
     } else {
-        "the agent's action has control characters, tabs or \\r the card cannot show: it can only be denied (n/d)"
+        "the agent's action has control characters, tabs, \\r or line breaks other than \\n (such as U+2028) the card cannot show: it can only be denied (n/d)"
     }
 }
 
@@ -1225,15 +1225,16 @@ fn draw_approval(
                 lines.len(),
                 inner.height
             ))
-        // Both checks run on the painted form (`thai::display` splits sara am), so a
-        // line that passes is painted exactly as measured (#968 R8, security).
-        } else if let Some(shown) =
-            lines
-                .iter()
-                .find_map(|l| match thai_words::action_display(&thai::display(l)) {
-                    std::borrow::Cow::Borrowed(_) => None,
-                    std::borrow::Cow::Owned(shown) => Some(shown),
-                })
+        // The allowlist check runs on the raw line, as on the card: `thai::display`
+        // turns sara am into nikhahit + sara aa, the look-alike pair that the check
+        // escapes (#972). The width check runs on the painted form, so a line that
+        // passes is painted exactly as measured (#968 R8, security).
+        } else if let Some(shown) = lines
+            .iter()
+            .find_map(|l| match thai_words::action_display(l) {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(shown) => Some(shown),
+            })
         {
             // Name what was escaped (#980): an ordinary `é` is not a security refusal,
             // the card just cannot show it as typed.
@@ -1262,12 +1263,9 @@ fn draw_approval(
             .map(|l| {
                 // Escaped like the card (#980): a glyph typed into the buffer is not
                 // shown as if the TUI drew it.
-                let painted = thai::display(l);
+                let shown = thai_words::action_display(l);
                 Line::from(fit_spans(
-                    vec![(
-                        thai_words::action_display(&painted).into_owned(),
-                        Style::new(),
-                    )],
+                    vec![(thai::display(&shown).into_owned(), Style::new())],
                     w,
                 ))
             })
@@ -2215,6 +2213,35 @@ mod approval_card_tests {
         });
     }
 
+    /// #972: an edit that types nikhahit + sara aa (the sara am look-alike) is
+    /// refused by name, while real sara am, which edit mode paints as that same pair,
+    /// still passes.
+    #[test]
+    fn edit_with_the_sara_am_look_alike_is_refused_but_sara_am_passes() {
+        with_ascii(false, || {
+            for (action, refused) in [
+                ("echo น้ำ", false),
+                ("echo ก\u{E4D}\u{E32}", true),
+                ("echo ก\u{E4D}\u{E49}\u{E32}", true),
+            ] {
+                let mut app = app_with_pending(action);
+                on_approval_key(
+                    KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                    &mut app,
+                )
+                .unwrap();
+                let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+                assert_eq!(!app.card_fits, refused, "{action:?}: {text}");
+                if refused {
+                    // The refusal itself names the escape, not just the buffer row.
+                    assert!(text.contains("cannot show (⟨U+0E4D⟩"), "{text}");
+                } else {
+                    assert!(text.contains("echo น"), "{text}");
+                }
+            }
+        });
+    }
+
     /// #968 R8 security Important: `กิำ` passed the raw check, but edit mode paints
     /// sara am split (U+0E4D U+0E32), so the painted row was escaped, cut with an
     /// ellipsis, and Enter still sent the hidden `; rm -rf ~`. The card escapes it and
@@ -2452,6 +2479,14 @@ mod approval_card_tests {
                 Some(seed_changed_refusal(false))
             );
             assert!(!seed_changed_refusal(false).contains("(e)"));
+            // #985 R2 M1: U+2028/U+2029/VT/FF/NEL now split the action too; the
+            // refusal must name that class, not only control chars, tabs and \r.
+            for editable in [true, false] {
+                assert!(
+                    seed_changed_refusal(editable).contains("line breaks other than \\n"),
+                    "{editable}"
+                );
+            }
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,

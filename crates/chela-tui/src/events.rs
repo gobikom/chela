@@ -141,13 +141,19 @@ fn str_of(v: &Value, key: &str) -> String {
 /// at all — worse than the ambiguity this function exists to remove). `\t`
 /// becomes a space so tab-indented text does not lose its indentation
 /// (ratatui's `is_control` would otherwise drop both verbatim).
+///
+/// The other line breaks, VT, FF, NEL (U+0085) and the line and paragraph
+/// separators (U+2028, U+2029), become `\n` like `\r`, so none of them fuses
+/// two lines with no sign (#975). Format chars (Cf) are kept
+/// here: ZWJ and ZWNJ join emoji and words. They are escaped where they are
+/// shown instead: `action_display` escapes every one on the card, `paint_safe`
+/// the zero-width ones and every bidi control on the transcript.
 fn sanitize(input: String) -> String {
     input
         .replace("\r\n", "\n")
         .chars()
         .filter_map(|c| match c {
-            '\n' => Some('\n'),
-            '\r' => Some('\n'),
+            '\n' | '\r' | '\u{B}' | '\u{C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
             '\t' => Some(' '),
             _ if c.is_control() => None,
             _ => Some(c),
@@ -810,7 +816,14 @@ mod tests {
     /// does not start from the agent's exact text.
     #[test]
     fn approval_request_flags_an_action_that_sanitize_changed() {
-        for (action, changed) in [("ls -l", false), ("a\\u000bb", true), ("a\\tb", true)] {
+        for (action, changed) in [
+            ("ls -l", false),
+            ("a\\u000bb", true),
+            ("a\\tb", true),
+            ("a\\u000cb", true),
+            ("a\\u0085b", true),
+            ("a\\u2028b", true),
+        ] {
             let _guard = display_test_lock();
             let mut live = Live::default();
             line(
@@ -821,6 +834,10 @@ mod tests {
             );
             let appr = live.pending_approval.expect("pending");
             assert_eq!(appr.seed_changed, changed, "{action}");
+            // A line break is kept as a break, not dropped (#975).
+            if action.contains("\\u") {
+                assert_eq!(appr.action, "a\nb", "{action}");
+            }
         }
     }
 
@@ -1160,6 +1177,24 @@ mod tests {
         let out = line(r#"{"type":"turn_end","stop_reason":"done"}"#, &mut live);
         assert!(plain(&out).starts_with("OK"));
         set_ascii(false);
+    }
+
+    /// #975: VT, FF and NEL are line breaks too, so like `\r` none of them may fuse
+    /// two lines; format chars pass through for the display forms to escape.
+    #[test]
+    fn sanitize_turns_vt_ff_and_nel_into_line_breaks_and_keeps_format_chars() {
+        for brk in ["\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            assert_eq!(
+                sanitize(format!("echo ok{brk}rm -rf /")),
+                "echo ok\nrm -rf /",
+                "{brk:?} must not fuse two lines"
+            );
+        }
+        // Cf is kept here (#975): the display forms escape it, not the wire text.
+        assert_eq!(
+            sanitize("a\u{202E}b\u{200D}c".into()),
+            "a\u{202E}b\u{200D}c"
+        );
     }
 
     /// #820 R1 addendum: a lone `\r` must never be silently dropped -- that fused

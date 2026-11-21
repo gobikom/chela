@@ -192,11 +192,20 @@ fn shown_as_is(g: &str) -> bool {
 /// With `strict`, a literal `<` that opens `<U+` is escaped too in ASCII mode, where
 /// `<U+…>` is the escape form: typed text could otherwise pass for an escaped char
 /// (#973). In Unicode mode `⟨` is never `shown_as_is`, so the action cannot forge it.
+/// Also with `strict`, a cluster holding a nikhahit (U+0E4D) directly before sara
+/// aa (U+0E32) is escaped: the pair paints exactly like sara am (U+0E33), so `กํา`
+/// would read as `กำ`, and with a tone mark after the nikhahit `กํ้า` as `ก้ำ` (#972).
+/// `strict` input is raw text: `thai::display` makes that pair out of
+/// every sara am, so it runs after this, never before.
 fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borrow::Cow<'_, str> {
     let ascii = crate::events::ascii();
     let forged = |i: usize, g: &str| strict && ascii && g == "<" && s[i + 1..].starts_with("U+");
+    let confusable = |i: usize, g: &str| {
+        strict && g.contains('\u{E4D}') && s[i + g.len()..].starts_with('\u{E32}')
+    };
+    let kept = |i: usize, g: &str| keep(g) && !confusable(i, g);
     if s.grapheme_indices(true)
-        .all(|(i, g)| g == "\n" || (keep(g) && !forged(i, g)))
+        .all(|(i, g)| g == "\n" || (kept(i, g) && !forged(i, g)))
     {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -211,7 +220,7 @@ fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borr
             out.push_str("<U+003C>");
             continue;
         }
-        if g == "\n" || keep(g) {
+        if g == "\n" || kept(i, g) {
             out.push_str(g);
             continue;
         }
@@ -245,6 +254,12 @@ fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borr
 /// `shown_as_is` is escaped, so each painted unit takes 1..=2 cells and no char of
 /// the action is invisible (#968 R3/R4, security). Display only: the action that is
 /// answered and hashed is never rewritten.
+///
+/// Look-alikes inside the allowlist are a known limit (#972, นุด option A): Latin
+/// pairs such as `O`/`0` and `l`/`1` are shown as typed, since escaping them would
+/// make every ordinary command unreadable. The one Thai pair that paints
+/// identically, nikhahit + sara aa vs sara am, is escaped (`escape_where`). The
+/// card shows the action; the policy (#663) is the security boundary.
 pub fn action_display(s: &str) -> std::borrow::Cow<'_, str> {
     escape_where(s, shown_as_is, true)
 }
@@ -265,10 +280,31 @@ pub fn card_display(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Painter-safe form for every transcript row: only clusters ratatui would drop
-/// (wider than `MAX_UNIT_CELLS`, or zero width) are escaped, so ordinary chat text,
-/// emoji with variation selectors included, renders unchanged.
+/// (wider than `MAX_UNIT_CELLS`, or zero width) and bidi controls are escaped, so
+/// ordinary chat text, emoji with variation selectors and ZWJ sequences included,
+/// renders unchanged.
+///
+/// Not the strict `action_display` form, on purpose (#974, นุด option A): no
+/// transcript row is answered. An approval is decided only on the card, which uses
+/// `action_display`, and the action transcript line uses it too. Chat text may hold
+/// a command the user copies, but copying runs nothing without a new approval, so
+/// chat stays readable in every script instead of turning into `⟨U+…⟩` escapes.
+/// Bidi controls are escaped even here, since they can reorder what is shown (#975).
+/// Each is a zero-width cluster of its own today, so `paints_whole` already rejects
+/// it; the explicit check is defence in depth, so a later change to `paints_whole`
+/// cannot let one through.
 pub fn paint_safe(s: &str) -> std::borrow::Cow<'_, str> {
-    escape_where(s, paints_whole, false)
+    escape_where(
+        s,
+        |g| paints_whole(g) && !g.chars().any(bidi_control),
+        false,
+    )
+}
+
+/// The invisible chars that reorder the text around them (Trojan Source,
+/// CVE-2021-42574): embeddings, overrides and isolates, plus the three marks.
+fn bidi_control(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Display width of a word as ratatui paints it: grapheme by grapheme (`cell_width`).
@@ -292,8 +328,6 @@ mod tests {
             "a\nb",
             "น้ำ ๑๒",
             "กำ ฿100 ๆ",
-            // sara am as `thai::display` splits it in the edit buffer.
-            "น\u{E49}\u{E4D}\u{E32}",
             "a-b_c ~/x.sh | $(y) \\ ;",
         ] {
             assert!(
@@ -425,6 +459,72 @@ mod tests {
             paint_safe(&format!("e{}", "\u{FF9E}".repeat(3))),
             "e⟨U+FF9E×3⟩"
         );
+    }
+
+    /// #975: a bidi control reorders what is shown around it, so even chat escapes
+    /// every one of them; ZWJ and ZWNJ, which join emoji and words, stay.
+    #[test]
+    fn paint_safe_escapes_every_bidi_control() {
+        let _guard = crate::events::display_test_lock();
+        for c in ['\u{61C}', '\u{200E}', '\u{200F}']
+            .into_iter()
+            .chain('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+        {
+            assert_eq!(
+                paint_safe(&format!("a{c}b")),
+                format!("a⟨U+{:04X}⟩b", c as u32)
+            );
+        }
+        // Trojan Source shape: the override cannot flip the text after it.
+        assert_eq!(paint_safe("ok\u{202E}fdp.exe"), "ok⟨U+202E⟩fdp.exe");
+        assert_eq!(paint_safe("👨\u{200D}👩"), "👨\u{200D}👩");
+    }
+
+    /// #972: nikhahit + sara aa paints exactly like sara am, so the strict form
+    /// escapes the nikhahit; real sara am, and the non-strict forms, are unchanged.
+    #[test]
+    fn nikhahit_before_sara_aa_is_escaped_on_the_card_only() {
+        let _guard = crate::events::display_test_lock();
+        assert_eq!(action_display("ก\u{E4D}\u{E32}"), "ก⟨U+0E4D⟩า");
+        assert_eq!(
+            action_display("rm ก\u{E4D}\u{E32}.txt"),
+            "rm ก⟨U+0E4D⟩า.txt"
+        );
+        assert_eq!(
+            action_display("น\u{E49}\u{E4D}\u{E32}"),
+            "น⟨U+0E49⟩⟨U+0E4D⟩า"
+        );
+        // A tone mark after the nikhahit stacks the same way (R1 High).
+        assert_eq!(
+            action_display("ก\u{E4D}\u{E49}\u{E32}"),
+            "ก⟨U+0E4D⟩⟨U+0E49⟩า"
+        );
+        assert_eq!(
+            action_display("น\u{E4D}\u{E48}\u{E32}"),
+            "น⟨U+0E4D⟩⟨U+0E48⟩า"
+        );
+        assert_eq!(
+            action_display("ก\u{E4D}\u{E38}\u{E32}"),
+            "ก⟨U+0E4D⟩⟨U+0E38⟩า"
+        );
+        assert!(matches!(
+            action_display("กำ น้ำ"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A nikhahit not followed by sara aa is not the look-alike.
+        assert!(matches!(
+            action_display("ก\u{E4D}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            paint_safe("ก\u{E4D}\u{E32}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            card_display("ก\u{E4D}\u{E32}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
