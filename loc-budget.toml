@@ -1339,7 +1339,8 @@ chela-tui = 4500
 # 10030 -> 10059 (chela#899 PR-3b.3a, loc_bump): CLI, child inheritance, and protected GitHub config paths; measured with scripts/loc-gate.sh.
 # 10059 -> 10063 (chela#941 R1, loc_bump): CLI and runtime grant conflict checks; measured with scripts/loc-gate.sh.
 # 10063 -> 10066 (chela#945, loc_bump): wire the operator's floor into the agent executor. Measured with scripts/loc-gate.sh.
-chela = 10066
+# 10066 -> 10415 (chela#950, loc_bump): exact +349 production lines for the non-canonical tty line reader in plain_input.rs (lone-Escape discrimination, local line editing and echo, local recovery of a stalled escape sequence), bounded line and escape-sequence state, sequence abort at a line delimiter, Ctrl-D flush then EOF, echo through its own non-blocking writable tty handle, and in-band Ctrl-C: VINTR off so the byte arrives in order, reader clears line, paste and parser state then runs the one shared first/second SIGINT decision in interactive_signals.rs before routing later bytes. Measured 10066 at base 9deb81f3 (origin/main), 10415 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 10415
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1655,9 +1656,10 @@ chela = 10066
 # 58592 -> 58720 (chela#929 part 2, loc_bump): offline MCP checks and token-file validation, measured with scripts/loc-gate.sh.
 # 58720 -> 58985 (chela#899 PR-3b.3a', loc_bump): token-only grant and all candidate-store checks, measured with scripts/loc-gate.sh.
 # 58985 -> 59025 (chela#945, loc_bump): +37 chela-tools and +3 chela, measured with scripts/loc-gate.sh.
+# 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 59085
+max = 59434
 # 59057 -> 59085 (chela#883 R1, loc_bump): exact +28 provider production lines.
 # 59025 -> 59057 (chela#883, loc_bump): exact +32 provider production lines.
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.

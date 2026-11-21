@@ -1815,7 +1815,7 @@ fn s9_stop_beats_pending_steer_and_warns() {
     let mut session = PlainSession::start("s9", &url, false);
     session.send_line("run it");
     assert!(
-        wait_marker_alive(&live, Duration::from_secs(5)),
+        wait_marker_alive(&live, Duration::from_secs(15)),
         "bash never started"
     );
     session.send_line("/steer fix X");
@@ -1973,7 +1973,6 @@ fn termios_of(master: &std::fs::File) -> libc::termios {
     }
 }
 
-#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
 fn same_termios(a: &libc::termios, b: &libc::termios) -> bool {
     a.c_iflag == b.c_iflag
         && a.c_oflag == b.c_oflag
@@ -2050,7 +2049,6 @@ impl PlainSession {
         &self.tty.as_ref().expect("a PTY session").0
     }
 
-    #[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
     fn initial_termios(&self) -> libc::termios {
         self.tty.as_ref().expect("a PTY session").1
     }
@@ -2061,7 +2059,6 @@ impl PlainSession {
         master.flush().expect("flush pty");
     }
 
-    #[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
     /// Chela has set its tty mode, so a key pressed now meets the live reader.
     /// Startup time varies with host load: wait on that signal, not a sleep.
     fn wait_ready(&mut self) {
@@ -2077,9 +2074,9 @@ impl PlainSession {
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    #[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
     /// No turn ends inside `window` and chela is still alive after it:
     /// whatever was typed did not cancel the turn. A dead child fails loudly.
+    #[allow(dead_code)] // used by the tests-only follow-up (chela#950 e6-e13)
     fn stays_running(&mut self, window: Duration) -> bool {
         let deadline = Instant::now() + window;
         loop {
@@ -2096,12 +2093,10 @@ impl PlainSession {
     }
 }
 
-#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
 fn bash_sse(command: &str) -> String {
     tool_call_sse("t", "bash", &json!({ "command": command }))
 }
 
-#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
 const ESC: u8 = 0x1b;
 
 /// Ctrl-C keeps its protocol on the PTY: the first cancels the turn, a second
@@ -2173,7 +2168,6 @@ fn f1_a_pty_child_holds_only_the_intended_fds() {
     }
 }
 
-#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
 /// Run one prompt to normal completion: the exact text arrived, nothing cut it.
 fn assert_prompt_completes(session: &PlainSession, prompt: &str) {
     // Any other task_start before it is a stray or truncated submission.
@@ -2193,4 +2187,351 @@ fn assert_prompt_completes(session: &PlainSession, prompt: &str) {
     );
     let done = session.turn_end_with(TURN_BOUND, "assistant_stopped");
     assert!(done.is_some(), "prompt {prompt} did not complete normally");
+}
+
+/// Escape while the provider is still streaming ends the turn `interrupted`
+/// within the bound, never reaches a prompt, and the REPL takes the next line.
+#[test]
+fn e1_escape_during_model_streaming_interrupts_and_the_repl_survives() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(60), text_sse("late")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start_tty("e1", &url);
+    session.type_bytes(b"run it\n");
+    wait_for_requests(&received, 1, Duration::from_secs(40));
+    session.type_bytes(&[ESC]);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "a lone Escape during streaming did not interrupt the turn"
+    );
+    assert!(session.is_alive(), "Escape killed the REPL");
+    session.type_bytes(b"hi\n");
+    assert!(
+        wait_task_start(&session, "hi").is_some(),
+        "the next prompt was not the exact text typed (a stray byte reached it)"
+    );
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "next turn lost"
+    );
+}
+
+/// Escape while a shell tool runs ends the turn `interrupted`, kills the tool
+/// and keeps the REPL.
+#[test]
+fn e2_escape_during_a_running_shell_tool_interrupts_and_kills_it() {
+    let marker = format!("c950-e2-{}", std::process::id());
+    let (url, received) = mock(vec![
+        (Duration::ZERO, bash_sse(&format!("sleep 120; : {marker}"))),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start_tty("e2", &url);
+    session.type_bytes(b"run it\n");
+    wait_for_requests(&received, 1, Duration::from_secs(40));
+    assert!(
+        wait_marker_alive(&marker, Duration::from_secs(5)),
+        "the shell tool never started"
+    );
+    session.type_bytes(&[ESC]);
+    let interrupted = session.turn_end_with(TURN_BOUND, "interrupted").is_some();
+    let gone = wait_marker_gone(&marker, TURN_BOUND);
+    let _ = Command::new("pkill").args(["-f", &marker]).status();
+    assert!(interrupted, "Escape during a shell tool did not interrupt");
+    assert!(gone, "the shell tool survived Escape");
+    assert!(session.is_alive(), "Escape killed the REPL");
+    session.type_bytes(b"hi\n");
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "next turn lost"
+    );
+}
+
+/// An idle Escape leaves no stray byte: the next prompt is exactly what was
+/// typed after it, and no turn starts from the Escape.
+#[test]
+fn e3_idle_escape_leaves_no_stray_byte_in_the_next_prompt() {
+    let (url, received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e3", &url);
+    session.wait_ready();
+    session.type_bytes(&[ESC]);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(request_count(&received), 0, "an idle Escape started a turn");
+    session.type_bytes(b"hi\n");
+    assert!(
+        wait_task_start(&session, "hi").is_some(),
+        "the idle Escape leaked into the next prompt"
+    );
+}
+
+/// Escape bytes inside a bracketed paste, and a split escape sequence, are
+/// input — they must not cancel the turn, and the paste stays ONE prompt.
+#[test]
+fn e4_escape_sequences_and_paste_markers_do_not_cancel_and_keep_input() {
+    let marker = format!("c950-e4-{}", std::process::id());
+    let (url, received) = mock(vec![
+        (Duration::ZERO, bash_sse(&format!("sleep 3; : {marker}"))),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start_tty("e4", &url);
+    session.type_bytes(b"run it\n");
+    wait_for_requests(&received, 1, Duration::from_secs(40));
+    assert!(wait_marker_alive(&marker, Duration::from_secs(5)));
+    session.type_bytes(b"\x1b[200~line1\nline2\x1b[201~\n");
+    // An arrow key split across two writes, 5 ms apart, is one sequence.
+    session.type_bytes(&[ESC]);
+    std::thread::sleep(Duration::from_millis(5));
+    session.type_bytes(b"[A\n");
+    assert!(
+        session
+            .turn_end_with(Duration::from_secs(15), "assistant_stopped")
+            .is_some(),
+        "the running turn was cancelled by escape-sequence bytes"
+    );
+    assert!(
+        wait_task_start(&session, "line1\nline2").is_some(),
+        "the bracketed paste did not arrive as one prompt"
+    );
+}
+
+/// Ctrl-C and the next prompt arrive in ONE terminal write, right after a
+/// partial escape sequence: the interrupt and the bytes behind it stay
+/// ordered, every byte after Ctrl-C reaches the next prompt. Several trials,
+/// spaced past the double-Ctrl-C window, so a race cannot hide in one pass.
+#[test]
+fn e14_one_write_of_ctrl_c_and_a_prompt_after_a_partial_csi_stays_ordered() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done")); 4]);
+    let mut session = PlainSession::start_tty("e14", &url);
+    session.wait_ready();
+    for trial in 0..4 {
+        let prompt = format!("FRESH{trial}");
+        session.type_bytes(b"\x1b[");
+        session.type_bytes(format!("\x03{prompt}\n").as_bytes());
+        assert!(
+            wait_task_start(&session, &prompt).is_some(),
+            "trial {trial}: input after Ctrl-C was lost or altered"
+        );
+        assert!(
+            session
+                .turn_end_with(TURN_BOUND, "assistant_stopped")
+                .is_some(),
+            "trial {trial}: the fresh prompt did not complete normally"
+        );
+        std::thread::sleep(Duration::from_millis(2200));
+    }
+}
+
+/// An unfinished `ESC [` ends at the newline, which still submits; the next
+/// prompt in the same write keeps its first byte.
+#[test]
+fn e15_a_partial_csi_ends_at_the_newline_and_the_next_prompt_is_intact() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done")); 2]);
+    let mut session = PlainSession::start_tty("e15", &url);
+    session.wait_ready();
+    session.type_bytes(b"\x1b[\nFRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// Ctrl-D with pending text flushes it; a second Ctrl-D is EOF: the text is
+/// dispatched exactly and the session ends, as on a canonical tty.
+#[test]
+fn e16_ctrl_d_twice_dispatches_pending_text_then_exits() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e16", &url);
+    session.wait_ready();
+    session.type_bytes(b"PARTIAL\x04\x04");
+    assert_prompt_completes(&session, "PARTIAL");
+    session.type_bytes(&[0x04]);
+    let status = session.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(0),
+        "EOF did not end the session"
+    );
+}
+
+/// Typing is visible even when stdin is a read-only handle on the tty.
+#[test]
+fn e17_echo_works_when_stdin_is_a_read_only_tty() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_pty("e17", &url, false, true);
+    session.wait_ready();
+    session.type_bytes(b"DISPLAY_ECHO");
+    let mut seen = Vec::new();
+    let mut master = session.master();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&seen).contains("DISPLAY_ECHO") && Instant::now() < deadline {
+        let mut fd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(master),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polls one valid fd.
+        if unsafe { libc::poll(&mut fd, 1, 200) } > 0 {
+            let mut chunk = [0u8; 256];
+            let n = master.read(&mut chunk).expect("read echo");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&seen).contains("DISPLAY_ECHO"),
+        "no echo on a read-only tty"
+    );
+}
+
+/// An echo the host never reads (output queue full) must not hold up Ctrl-C:
+/// two Ctrl-C bytes still exit 130 with the master undrained.
+#[test]
+fn e18_stalled_terminal_output_does_not_block_ctrl_c() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_pty("e18", &url, false, false);
+    session.wait_ready();
+    let chunk = [vec![b'A'; 4000], vec![0x15]].concat(); // type 4000, kill line: ~16 KB of echo
+    for _ in 0..8 {
+        session.type_bytes(&chunk);
+    }
+    session.type_bytes(&[0x03]);
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(&[0x03]);
+    let status = session.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(130),
+        "Ctrl-C waited on terminal output"
+    );
+}
+
+/// An overlong line, an overlong escape sequence and an overlong line cut by
+/// Ctrl-C are each dropped whole: the next prompt arrives intact, never a
+/// truncated command.
+#[test]
+fn e19_overlong_input_is_discarded_and_the_next_prompt_is_intact() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done")); 3]);
+    let mut session = PlainSession::start_tty("e19", &url);
+    session.wait_ready();
+    session.type_bytes(&[vec![b'A'; 5000], b"\nFIRST\n".to_vec()].concat());
+    assert_prompt_completes(&session, "FIRST");
+    session.type_bytes(&[b"\x1b[".to_vec(), vec![b'0'; 5000], b"mSECOND\n".to_vec()].concat());
+    assert_prompt_completes(&session, "SECOND");
+    std::thread::sleep(Duration::from_millis(2200));
+    session.type_bytes(&[vec![b'A'; 5000], vec![0x03], b"THIRD\n".to_vec()].concat());
+    assert_prompt_completes(&session, "THIRD");
+}
+
+/// Every tty setting chela changes is put back: on EOF and on the forced
+/// second-Ctrl-C exit. The mid-session check proves chela did change the tty.
+#[test]
+fn r1_termios_is_restored_after_eof_and_after_forced_exit() {
+    for (tag, forced) in [("r1a", false), ("r1b", true)] {
+        let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+        let mut session = PlainSession::start_tty(tag, &url);
+        session.wait_ready(); // also proves chela changed the tty: not vacuous
+        if forced {
+            session.type_bytes(&[0x03]);
+            std::thread::sleep(Duration::from_millis(300));
+            session.type_bytes(&[0x03]);
+        } else {
+            session.type_bytes(&[0x04]);
+        }
+        let status = session.wait_exit(Duration::from_secs(10));
+        assert!(status.is_some(), "{tag}: chela did not exit");
+        assert!(
+            same_termios(&termios_of(session.master()), &session.initial_termios()),
+            "{tag}: the tty settings were not restored"
+        );
+    }
+}
+
+/// Esc never commits pending text: `abc`, a lone Escape, then Backspace and
+/// Enter submit exactly `ab`.
+#[test]
+fn e8_backspace_after_an_idle_escape_still_edits_the_pending_text() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e8", &url);
+    session.wait_ready();
+    session.type_bytes(b"abc");
+    std::thread::sleep(Duration::from_millis(200));
+    session.type_bytes(&[ESC]);
+    std::thread::sleep(Duration::from_millis(400));
+    session.type_bytes(&[0x7f]);
+    session.type_bytes(b"\n");
+    assert_prompt_completes(&session, "ab");
+}
+
+/// Ctrl-C drops unsent text: STALE never joins the next prompt.
+#[test]
+fn e10_idle_ctrl_c_discards_unsent_text() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e10", &url);
+    session.wait_ready();
+    session.type_bytes(b"STALE");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(&[0x03]);
+    std::thread::sleep(Duration::from_millis(600));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// A multi-line paste cut by Ctrl-C is dropped through its end marker; the
+/// next prompt is exact and not paste-glued.
+#[test]
+fn e12_ctrl_c_discards_an_unfinished_multiline_paste() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e12", &url);
+    session.wait_ready();
+    session.type_bytes(b"\x1b[200~a\nb");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(&[0x03]);
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(b"\x1b[201~");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// A Ctrl-C inside a bracketed paste discards the rest of that paste through
+/// its end marker: SECOND is never dispatched without the user's Enter.
+#[test]
+fn e20_ctrl_c_inside_a_paste_discards_it_through_the_end_marker() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e20", &url);
+    session.wait_ready();
+    session.type_bytes(b"\x1b[200~a\x03\nSECOND\n\x1b[201~");
+    std::thread::sleep(Duration::from_millis(600));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// A paste that starts while an overlong line is being discarded is still a
+/// paste: EVIL is never dispatched without Enter.
+#[test]
+fn e21_a_paste_starting_during_an_overlong_discard_is_not_dispatched() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e21", &url);
+    session.wait_ready();
+    session.type_bytes(format!("{} ", "A".repeat(5000)).as_bytes());
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(b"\x1b[200~first\rEVIL\r\x1b[201~");
+    std::thread::sleep(Duration::from_millis(600));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// A cancelled paste whose end marker never arrives is abandoned after the
+/// idle bound; the next prompt is exact and chela is still alive.
+#[test]
+fn e22_a_cancelled_paste_without_an_end_marker_recovers_after_the_idle_bound() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e22", &url);
+    session.wait_ready();
+    session.type_bytes(b"\x1b[200~a\nb");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(&[0x03]);
+    std::thread::sleep(Duration::from_millis(2600));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
 }

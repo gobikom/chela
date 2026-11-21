@@ -299,6 +299,17 @@ pub(crate) fn spawn_plain_signal_thread(
     let set = terminal_sigset()?;
     let exited = Arc::new(AtomicBool::new(false));
     let cancel_token = token.clone();
+    let last_int = Arc::new(std::sync::Mutex::new(None));
+    {
+        // chela#950: terminal Ctrl-C (an in-band byte) takes the same decision
+        // as an external SIGINT, on the reader, before later bytes are routed.
+        let (token, running, last) = (token.clone(), turn_running.clone(), last_int.clone());
+        crate::plain_input::set_terminal_interrupt(Box::new(move || {
+            if sigint_is_second(&last, &token, &running) {
+                plain_force_exit(130);
+            }
+        }));
+    }
     let guard = PlainSignalGuard {
         exited: exited.clone(),
         cancel: move || cancel_token.cancel(),
@@ -307,7 +318,8 @@ pub(crate) fn spawn_plain_signal_thread(
         .name("chela-signal".to_string())
         .spawn(move || {
             let _guard = guard;
-            plain_signal_loop(
+            plain_signal_loop_with(
+                &last_int,
                 &token,
                 &turn_running,
                 || {
@@ -318,14 +330,7 @@ pub(crate) fn spawn_plain_signal_thread(
                         error => Err(error),
                     }
                 },
-                |code| {
-                    chela_providers::process_group::kill_all();
-                    // chela#876 PR-A: put the tty back before `_exit` —
-                    // destructors never run on this path.
-                    crate::plain_input::restore_tty_best_effort();
-                    // SAFETY: immediate process exit; no Rust state relied on after it.
-                    unsafe { libc::_exit(code) }
-                },
+                plain_force_exit,
             );
         })
         .map_err(|error| format!("spawn signal thread: {error}"))?;
@@ -350,28 +355,58 @@ pub(crate) fn cancel_running_turn_or_hint(
     }
 }
 
+fn plain_force_exit(code: libc::c_int) {
+    chela_providers::process_group::kill_all();
+    // chela#876 PR-A: put the tty back before `_exit` — destructors never run.
+    crate::plain_input::restore_tty_best_effort();
+    // SAFETY: immediate process exit; no Rust state relied on after it.
+    unsafe { libc::_exit(code) }
+}
+
+/// The one first/second SIGINT decision (external or terminal Ctrl-C): true
+/// when this is the second inside the window; else cancel or hint.
+fn sigint_is_second(
+    last: &std::sync::Mutex<Option<Instant>>,
+    token: &CancellationToken,
+    turn_running: &AtomicBool,
+) -> bool {
+    let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    if last.is_some_and(|prev| now.duration_since(prev) < DOUBLE_SIGNAL_WINDOW) {
+        elog!("chela: second SIGINT; exiting");
+        return true;
+    }
+    *last = Some(now);
+    cancel_running_turn_or_hint(token, turn_running);
+    false
+}
+
+#[cfg(test)]
+fn plain_signal_loop(
+    token: &CancellationToken,
+    turn_running: &AtomicBool,
+    wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
+    force_exit: impl Fn(libc::c_int),
+) {
+    plain_signal_loop_with(&Default::default(), token, turn_running, wait, force_exit);
+}
+
 /// Generic over the wait and the force-exit so a test can drive it without
 /// real signals or ending the test process.
-fn plain_signal_loop(
+fn plain_signal_loop_with(
+    last_int: &std::sync::Mutex<Option<Instant>>,
     token: &CancellationToken,
     turn_running: &AtomicBool,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     force_exit: impl Fn(libc::c_int),
 ) {
-    let mut last_int: Option<Instant> = None;
     loop {
         match wait() {
             Ok(libc::SIGINT) => {
-                let now = Instant::now();
-                let double_tap =
-                    last_int.is_some_and(|prev| now.duration_since(prev) < DOUBLE_SIGNAL_WINDOW);
-                if double_tap {
-                    elog!("chela: second SIGINT; exiting");
+                if sigint_is_second(last_int, token, turn_running) {
                     force_exit(130);
                     return; // unreachable in production: force_exit always _exits
                 }
-                last_int = Some(now);
-                cancel_running_turn_or_hint(token, turn_running);
             }
             Ok(signal) => {
                 elog!("chela: received signal {signal}; exiting");

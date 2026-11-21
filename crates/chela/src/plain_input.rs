@@ -215,6 +215,12 @@ impl PasteAssembler {
 
     /// End of the input stream: flush an unterminated paste (case 7, EOF
     /// arm). `None` when there is nothing held.
+    /// Drop an unfinished paste (Ctrl-C): nothing of it is delivered.
+    fn reset(&mut self) {
+        self.lines.clear();
+        self.bytes = 0;
+    }
+
     fn flush(&mut self) -> Option<Fed> {
         if self.lines.is_empty() {
             return None;
@@ -277,6 +283,16 @@ pub(crate) fn enable_paste_mode() -> Result<(), String> {
         }
         let mut saved = SAVED_TERMIOS.lock().unwrap_or_else(|p| p.into_inner());
         *saved = Some(t);
+        // chela#950: non-canonical with ISIG kept (Ctrl-C unchanged): the
+        // kernel holds no partial line, so an Escape can be told from an
+        // escape sequence by the bytes already delivered. The reader edits
+        // the line and echoes it itself; `saved` restores everything.
+        t.c_lflag &= !(libc::ICANON | libc::ECHO);
+        t.c_cc[libc::VMIN] = 1;
+        t.c_cc[libc::VTIME] = 0;
+        // VINTR off (ISIG stays for quit and suspend): Ctrl-C arrives as byte
+        // 0x03 in order with the text around it, never out of band.
+        t.c_cc[libc::VINTR] = 0;
         if libc::tcsetattr(0, libc::TCSANOW, &t) != 0 {
             *saved = None;
             return Err("tcsetattr failed".to_string());
@@ -488,6 +504,300 @@ fn route_line(
     true
 }
 
+/// chela#950: the terminal Ctrl-C decision, registered by the signal thread.
+/// The tty has VINTR off, so Ctrl-C is an in-band byte: the reader clears its
+/// state, then runs this (the same first/second policy an external SIGINT
+/// gets) to completion before it routes any later byte.
+static TERMINAL_INTERRUPT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn set_terminal_interrupt(decide: Box<dyn Fn() + Send + Sync>) {
+    let _ = TERMINAL_INTERRUPT.set(decide);
+}
+
+const ESC: u8 = 0x1b;
+const ETX: u8 = 0x03;
+/// A typed line is bounded like the kernel's canonical 4096 bytes; a paste line
+/// by the paste budget. An overlong line is discarded whole, never truncated.
+const MAX_LINE_BYTES: usize = 4096;
+/// chela#950: how long an Esc must stand alone to count as the Escape key and
+/// not the start of an escape sequence (a terminal sends one in one write).
+const ESC_SEQUENCE_WAIT_MS: i32 = 100;
+/// A discarded paste with no end marker is abandoned after this much idle input.
+const PASTE_IDLE_MS: i32 = 2000;
+
+/// One byte of fd 0 (`wait_ms < 0` blocks); `Ok(None)` is EOF, a `TimedOut`
+/// error is "nothing arrived in time".
+fn read_byte(wait_ms: i32) -> std::io::Result<Option<u8>> {
+    use std::io::{Error, ErrorKind};
+    let (mut fd, mut b) = (
+        libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        0u8,
+    );
+    loop {
+        // SAFETY: poll and a one-byte read on fd 0 with valid pointers.
+        let polled = if wait_ms < 0 {
+            1
+        } else {
+            unsafe { libc::poll(&mut fd, 1, wait_ms) }
+        };
+        let got = match polled {
+            0 => return Err(ErrorKind::TimedOut.into()),
+            1.. => unsafe { libc::read(0, (&mut b as *mut u8).cast(), 1) },
+            _ => -1,
+        };
+        match got {
+            0 => return Ok(None),
+            1 => return Ok(Some(b)),
+            _ => match Error::last_os_error() {
+                e if e.kind() == ErrorKind::Interrupted => {}
+                e => return Err(e),
+            },
+        }
+    }
+}
+
+/// chela#950: the tty line reader, the one owner of fd 0 on a tty. Replaces
+/// the kernel's canonical editing (erase, word-erase, kill, Ctrl-D) for the
+/// bytes it reads, and echoes while idle. Escape discrimination uses only
+/// bytes already delivered: ESC with nothing following within the wait is a
+/// lone Escape (cancels a running turn, else dropped; pending text stays
+/// editable); ESC `[` or `O` starts a sequence that is consumed whole, so an
+/// arrow never cancels. A bracketed-paste start marker is kept verbatim for
+/// [`PasteAssembler`] and its body is literal until the end marker.
+#[derive(Default)]
+struct TtyLine {
+    buf: Vec<u8>,
+    in_paste: bool,
+    /// Set by a Ctrl-C; the thread drops its paste assembler on seeing it.
+    interrupted: bool,
+    /// Dropping an overlong line (or paste) up to its delimiter.
+    discarding: bool,
+    /// ^D already flushed pending text: the next ^D is EOF, as on a tty.
+    eof_armed: bool,
+    /// A byte read ahead that belongs to ground-state input (see `nested`).
+    pending: Option<u8>,
+}
+
+impl TtyLine {
+    fn erase_char(&mut self, echo: &impl Fn(&[u8])) {
+        while let Some(last) = self.buf.pop() {
+            if last & 0xC0 != 0x80 {
+                echo(b"\x08 \x08");
+                break;
+            }
+        }
+    }
+
+    /// The next byte of an escape sequence. A Ctrl-C ends the sequence: it is
+    /// kept in `pending` for ground-state input and `Ok(None)` ends it.
+    fn nested(&mut self) -> std::io::Result<Option<u8>> {
+        let b = read_byte(ESC_SEQUENCE_WAIT_MS)?;
+        // A control byte (Ctrl-C, newline, ESC) ends the sequence unconsumed.
+        if b.is_some_and(|c| c < 0x20) {
+            self.pending = b;
+            return Ok(None);
+        }
+        Ok(b)
+    }
+
+    fn sequence(&mut self) -> std::io::Result<()> {
+        // Only the paste marker needs its bytes: later ones are skipped, not kept.
+        let (mut seq, mut long) = (Vec::new(), false);
+        loop {
+            let b = match self.nested() {
+                Ok(Some(b)) => b,
+                // A sequence that stalls or ends is dropped; the REPL goes on.
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) => return Err(e),
+            };
+            if seq.len() < 8 {
+                seq.push(b);
+            } else {
+                long = true;
+            }
+            if (0x40..=0x7e).contains(&b) {
+                if !long && seq == b"200~" {
+                    self.buf.extend_from_slice(PASTE_START.as_bytes());
+                    self.in_paste = true;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One line (with its `\n`), like `read_line`: `Ok(0)` only at EOF.
+    fn read_line(
+        &mut self,
+        line: &mut String,
+        on_lone_escape: &impl Fn(),
+        echo: &impl Fn(&[u8]),
+    ) -> std::io::Result<usize> {
+        loop {
+            // A paste being discarded waits for its end marker, but not forever.
+            let wait = if self.discarding && self.in_paste {
+                PASTE_IDLE_MS
+            } else {
+                -1
+            };
+            let byte = match self.pending.take() {
+                Some(b) => Some(b),
+                None => match read_byte(wait) {
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut && wait >= 0 => {
+                        self.buf.clear();
+                        self.in_paste = false;
+                        self.discarding = false;
+                        self.interrupted = true;
+                        elog!("chela: paste end marker not seen; discarded paste abandoned after 2s idle");
+                        continue;
+                    }
+                    other => other?,
+                },
+            };
+            let Some(b) = byte else {
+                if self.discarding {
+                    self.buf.clear(); // a discard tail is never delivered
+                }
+                break; // EOF: a held partial line is delivered, then Ok(0)
+            };
+            if b == ETX {
+                // Reset first, then decide cancel or exit, then read on.
+                self.buf.clear();
+                // Inside a bracketed paste the rest of it is dropped through
+                // its end marker: no pasted line is dispatched without Enter.
+                self.discarding = self.in_paste;
+                if self.discarding {
+                    elog!("chela: discarding the rest of the cancelled paste (ends at paste end, or after 2s idle)");
+                }
+                self.interrupted = true;
+                if let Some(decide) = TERMINAL_INTERRUPT.get() {
+                    decide();
+                }
+                continue;
+            }
+            if b != 0x04 {
+                self.eof_armed = false;
+            }
+            if self.discarding {
+                self.buf.push(b);
+                let keep = self.buf.len().saturating_sub(PASTE_END.len());
+                self.buf.drain(..keep); // only the end marker's width is kept
+                                        // Paste markers are tracked in discard too: a paste that starts
+                                        // here is discarded through its own end marker.
+                if !self.in_paste && self.buf.ends_with(PASTE_START.as_bytes()) {
+                    self.in_paste = true;
+                    continue;
+                }
+                let done = if self.in_paste {
+                    self.buf.ends_with(PASTE_END.as_bytes())
+                } else {
+                    b == b'\n' || b == b'\r'
+                };
+                if done {
+                    self.buf.clear();
+                    self.in_paste = false;
+                    self.discarding = false;
+                    self.interrupted = true; // the assembler drops its partial paste
+                    elog!("chela: input discarded (overlong or cancelled paste)");
+                }
+                continue;
+            }
+            let limit = if self.in_paste {
+                MAX_PASTE_BYTES
+            } else {
+                MAX_LINE_BYTES
+            };
+            if self.buf.len() >= limit && (b >= 0x20 || b == b'\t' || self.in_paste) {
+                self.buf.clear();
+                self.discarding = true;
+                continue;
+            }
+            if self.in_paste {
+                self.buf.push(b);
+                self.in_paste = !self.buf.ends_with(PASTE_END.as_bytes());
+                if b == b'\n' || b >= 0x20 {
+                    echo(&[b]);
+                }
+                if b == b'\n' {
+                    break;
+                }
+                continue;
+            }
+            match b {
+                b'\n' | b'\r' => {
+                    echo(b"\n");
+                    self.buf.push(b'\n');
+                    break;
+                }
+                ESC => match self.nested() {
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => on_lone_escape(),
+                    Err(e) => return Err(e),
+                    Ok(Some(b'[')) => self.sequence()?,
+                    Ok(Some(b'O')) => {
+                        let _ = self.nested();
+                    }
+                    Ok(Some(next)) => self.pending = Some(next), // Alt+key: plain input
+                    Ok(None) => {}
+                },
+                0x7f | 0x08 => self.erase_char(echo),
+                0x15 => {
+                    while !self.buf.is_empty() {
+                        self.erase_char(echo);
+                    }
+                }
+                0x17 => {
+                    while self.buf.last() == Some(&b' ') {
+                        self.erase_char(echo);
+                    }
+                    while self.buf.last().is_some_and(|c| *c != b' ') {
+                        self.erase_char(echo);
+                    }
+                }
+                0x04 if self.buf.is_empty() || self.eof_armed => break,
+                0x04 => self.eof_armed = true,
+                b'\t' | 0x20..=0x7e | 0x80..=0xff => {
+                    self.buf.push(b);
+                    echo(&[b]);
+                }
+                _ => {}
+            }
+        }
+        *line = String::from_utf8(std::mem::take(&mut self.buf))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(line.len())
+    }
+}
+
+/// A writable, non-blocking handle on the terminal behind fd 0 for echo: its
+/// own open file description, so fd 0's flags (and a read-only stdin) are
+/// untouched. No handle means no echo, said once.
+fn open_echo_tty() -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // SAFETY: ttyname returns null or a NUL-terminated path in static storage.
+    let name = unsafe { libc::ttyname(0).as_ref() }.map(|c| {
+        unsafe { std::ffi::CStr::from_ptr(c) }
+            .to_string_lossy()
+            .into_owned()
+    });
+    let opened = name.and_then(|n| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(n)
+            .ok()
+    });
+    if opened.is_none() {
+        elog!("chela: cannot open the terminal for echo; typed text will not be shown");
+    }
+    opened
+}
+
 /// Spawn the detached reader thread (never joined; exit works as today).
 /// `ack` gates the stderr acks (tty-only), never the dropped-steer warning.
 pub(crate) fn spawn_plain_input_thread(
@@ -504,6 +814,8 @@ pub(crate) fn spawn_plain_input_thread(
             let stdin = std::io::stdin();
             let mut line = String::new();
             let mut assembler = PasteAssembler::new(paste_assembly);
+            let mut tty_line = TtyLine::default();
+            let echo_tty = paste_assembly.then(open_echo_tty).flatten();
             // chela#839 (B8): queued-line ack counter, reset on idle.
             let mut queued = 0usize;
             let deliver = |text: &str, queued: &mut usize| -> bool {
@@ -511,7 +823,32 @@ pub(crate) fn spawn_plain_input_thread(
             };
             loop {
                 line.clear();
-                match stdin.lock().read_line(&mut line) {
+                let read = if paste_assembly {
+                    tty_line.read_line(
+                        &mut line,
+                        &|| {
+                            if turn_running.load(Ordering::SeqCst) {
+                                token.cancel();
+                                elog!("chela: Escape received — cancelling turn");
+                            }
+                        },
+                        &|bytes: &[u8]| {
+                            if !turn_running.load(Ordering::SeqCst) {
+                                // Non-blocking and best-effort: a stalled terminal
+                                // output queue never holds up input or Ctrl-C.
+                                if let Some(mut tty) = echo_tty.as_ref() {
+                                    let _ = std::io::Write::write(&mut tty, bytes);
+                                }
+                            }
+                        },
+                    )
+                } else {
+                    stdin.lock().read_line(&mut line)
+                };
+                if std::mem::take(&mut tty_line.interrupted) {
+                    assembler.reset();
+                }
+                match read {
                     Ok(0) => {
                         // Case 7, EOF arm: an unterminated paste is flushed as
                         // one prompt with a warning, never dropped silently.
