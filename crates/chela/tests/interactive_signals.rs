@@ -200,6 +200,8 @@ struct PlainSession {
     /// chela#839: every parsed event, retained for whole-stream comparisons.
     log: Arc<Mutex<Vec<Value>>>,
     stderr: Arc<Mutex<String>>,
+    /// chela#950: the PTY master and the slave's termios before chela ran.
+    tty: Option<(std::fs::File, libc::termios)>,
     _sandbox: Sandbox,
 }
 
@@ -208,6 +210,16 @@ impl PlainSession {
     /// exec, mimicking a parent (e.g. agent-runner) that launched chela that
     /// way (AC-A5 / test A4).
     fn start(tag: &str, url: &str, ignore_terminal_signals: bool) -> Self {
+        Self::launch(tag, url, ignore_terminal_signals, None)
+    }
+
+    fn launch(
+        tag: &str,
+        url: &str,
+        ignore_terminal_signals: bool,
+        slave: Option<std::os::fd::OwnedFd>,
+    ) -> Self {
+        let tty = slave.is_some();
         let sandbox = Sandbox::new(tag);
         let root = sandbox.0.clone();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
@@ -231,9 +243,21 @@ impl PlainSession {
         .env("CHELA_LOG_PROMPTS", "1")
         .env("ANTHROPIC_API_KEY", "sk-ant-mock")
         .env("ANTHROPIC_BASE_URL", url)
-        .stdin(Stdio::piped())
+        .stdin(slave.map_or_else(Stdio::piped, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+        if tty {
+            // SAFETY: setsid + TIOCSCTTY in the child between fork and exec make
+            // the PTY its controlling terminal (Ctrl-C then raises SIGINT).
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         if ignore_terminal_signals {
             // SAFETY: only signal dispositions are touched, in the child after
             // fork and before exec.
@@ -246,7 +270,8 @@ impl PlainSession {
             }
         }
         let mut child = cmd.spawn().expect("spawn chela");
-        let stdin = child.stdin.take().expect("stdin");
+        drop(cmd); // closes the parent copy of a PTY slave
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout");
         let mut stderr_pipe = child.stderr.take().expect("stderr");
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -273,10 +298,11 @@ impl PlainSession {
         });
         Self {
             child,
-            stdin: Some(stdin),
+            stdin,
             events,
             log,
             stderr,
+            tty: None,
             _sandbox: sandbox,
         }
     }
@@ -1932,4 +1958,239 @@ fn s12_steer_over_fifo_is_silent_and_applied() {
         !steer_stderr.contains("queued"),
         "FIFO stderr got a queued ack: {steer_stderr}"
     );
+}
+
+// chela#950: Escape in the plain tty interface. These tests give chela a real
+// PTY as stdin (`start_tty`) and type bytes at it, as a terminal would.
+
+fn termios_of(master: &std::fs::File) -> libc::termios {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: tcgetattr on a live pty master reads the slave's termios.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(master.as_raw_fd(), &mut t), 0, "tcgetattr");
+        t
+    }
+}
+
+#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+fn same_termios(a: &libc::termios, b: &libc::termios) -> bool {
+    a.c_iflag == b.c_iflag
+        && a.c_oflag == b.c_oflag
+        && a.c_cflag == b.c_cflag
+        && a.c_lflag == b.c_lflag
+        && a.c_cc == b.c_cc
+}
+
+impl PlainSession {
+    fn start_tty(tag: &str, url: &str) -> Self {
+        Self::start_pty(tag, url, true, false)
+    }
+
+    /// `drain` off leaves the echo unread (back-pressure); `read_only` hands
+    /// the child a read-only handle on the slave as stdin.
+    fn start_pty(tag: &str, url: &str, drain: bool, read_only: bool) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (mut m, mut s) = (0, 0);
+        // SAFETY: openpty fills two fresh fds; no termios/winsize/name requested.
+        let rc = unsafe {
+            libc::openpty(
+                &mut m,
+                &mut s,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        for fd in [m, s] {
+            // SAFETY: fd is a fresh openpty fd; the child must not inherit it.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        // SAFETY: both fds are owned by this function from here on.
+        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        let initial = termios_of(&master);
+        let slave = if read_only {
+            use std::os::unix::fs::OpenOptionsExt;
+            // The same slave, reopened read-only (by the raw number, so the
+            // read-write handle must still be open for this call).
+            let ro = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(format!("/proc/self/fd/{s}"));
+            // Close the read-write handle now: only the read-only one is launched.
+            drop(slave);
+            OwnedFd::from(ro.expect("open the slave read-only"))
+        } else {
+            slave
+        };
+        let mut session = Self::launch(tag, url, false, Some(slave));
+        if drain {
+            // Drain the tty echo so the master never back-pressures the child.
+            let mut drain = master.try_clone().expect("clone master");
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match drain.read(&mut chunk) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() != std::io::ErrorKind::Interrupted => break,
+                        _ => {}
+                    }
+                }
+            });
+        }
+        session.tty = Some((master, initial));
+        session
+    }
+
+    fn master(&self) -> &std::fs::File {
+        &self.tty.as_ref().expect("a PTY session").0
+    }
+
+    #[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+    fn initial_termios(&self) -> libc::termios {
+        self.tty.as_ref().expect("a PTY session").1
+    }
+
+    fn type_bytes(&mut self, bytes: &[u8]) {
+        let mut master = self.master();
+        master.write_all(bytes).expect("write to pty");
+        master.flush().expect("flush pty");
+    }
+
+    #[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+    /// Chela has set its tty mode, so a key pressed now meets the live reader.
+    /// Startup time varies with host load: wait on that signal, not a sleep.
+    fn wait_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while same_termios(&termios_of(self.master()), &self.initial_termios()) {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                let err = self.stderr.lock().expect("stderr").clone();
+                panic!("chela exited ({status}) before setting its tty mode: {err}");
+            }
+            assert!(Instant::now() < deadline, "chela never set its tty mode");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    #[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+    /// No turn ends inside `window` and chela is still alive after it:
+    /// whatever was typed did not cancel the turn. A dead child fails loudly.
+    fn stays_running(&mut self, window: Duration) -> bool {
+        let deadline = Instant::now() + window;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(e) if e["type"] == "turn_end" => return false,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(_) => panic!("chela's event stream closed: it died inside the window"),
+            }
+        }
+        assert!(self.is_alive(), "chela exited inside the window");
+        true
+    }
+}
+
+#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+fn bash_sse(command: &str) -> String {
+    tool_call_sse("t", "bash", &json!({ "command": command }))
+}
+
+#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+const ESC: u8 = 0x1b;
+
+/// Ctrl-C keeps its protocol on the PTY: the first cancels the turn, a second
+/// within two seconds exits 130.
+#[test]
+fn e5_ctrl_c_first_cancels_second_within_the_window_exits_130() {
+    let (url, received) = mock(vec![(Duration::from_secs(60), text_sse("late"))]);
+    let mut session = PlainSession::start_tty("e5", &url);
+    session.type_bytes(b"run it\n");
+    wait_for_requests(&received, 1, Duration::from_secs(40));
+    session.type_bytes(&[0x03]);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "the first Ctrl-C did not cancel the turn"
+    );
+    // The first Ctrl-C only cancels the running turn: chela stays up, and the
+    // second one, inside the two-second window, still ends it.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(session.is_alive(), "the first Ctrl-C exited");
+    session.type_bytes(&[0x03]);
+    let status = session.wait_exit(Duration::from_secs(10));
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(130),
+        "the second Ctrl-C did not exit 130"
+    );
+}
+
+/// The child of a PTY session holds only the fds the fixture intends: never
+/// the master, and (read-only stdin) no read-write handle on the slave.
+#[test]
+fn f1_a_pty_child_holds_only_the_intended_fds() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    for read_only in [false, true] {
+        let session = PlainSession::start_pty("f1", &url, true, read_only);
+        let dir = format!("/proc/{}", session.child.id());
+        let fd0 = std::fs::read_to_string(format!("{dir}/fdinfo/0")).expect("fdinfo 0");
+        let flags = fd0
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .expect("flags");
+        let access = i32::from_str_radix(flags.trim(), 8).expect("octal") & libc::O_ACCMODE;
+        assert_eq!(access == libc::O_RDONLY, read_only, "fd 0 access mode");
+        for entry in std::fs::read_dir(format!("{dir}/fd"))
+            .expect("fd dir")
+            .flatten()
+        {
+            let target = std::fs::read_link(entry.path()).unwrap_or_default();
+            let target = target.to_string_lossy().into_owned();
+            assert_ne!(target, "/dev/ptmx", "the child inherited the PTY master");
+            if !(target == "/dev/ptmx" || target.starts_with("/dev/pts/")) {
+                continue;
+            }
+            let info = std::fs::read_to_string(format!(
+                "{dir}/fdinfo/{}",
+                entry.file_name().to_string_lossy()
+            ))
+            .expect("fdinfo of a pty fd");
+            let flags = info
+                .lines()
+                .find_map(|l| l.strip_prefix("flags:"))
+                .expect("flags");
+            let access = i32::from_str_radix(flags.trim(), 8).expect("octal") & libc::O_ACCMODE;
+            assert!(
+                !read_only || access == libc::O_RDONLY,
+                "read_only child holds a writable pty fd {target} (access {access})"
+            );
+        }
+    }
+}
+
+#[allow(dead_code)] // fixture for the chela#950 plain-Escape tests
+/// Run one prompt to normal completion: the exact text arrived, nothing cut it.
+fn assert_prompt_completes(session: &PlainSession, prompt: &str) {
+    // Any other task_start before it is a stray or truncated submission.
+    let stray = std::cell::Cell::new(None);
+    let start = session.wait_for(TURN_BOUND, |e| {
+        let is_start = e["type"] == "task_start";
+        if is_start && e["prompt"] != prompt {
+            stray.set(Some(
+                e["prompt"].to_string().chars().take(12).collect::<String>(),
+            ));
+        }
+        is_start && e["prompt"] == prompt
+    });
+    assert!(
+        start.is_some() && stray.take().is_none(),
+        "prompt {prompt} lost, altered or preceded by a stray"
+    );
+    let done = session.turn_end_with(TURN_BOUND, "assistant_stopped");
+    assert!(done.is_some(), "prompt {prompt} did not complete normally");
 }
