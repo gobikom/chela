@@ -1659,7 +1659,8 @@ chela = 10415
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 59434
+max = 60816
+# 59434 -> 60816 (chela#968, a loc_bump, label size-exception): exact +1382, the carried #651 T2 TUI feature (approval card, transcript, Thai segmentation) that already went through chela#810 and chela#820. Measured 60816 at head 4b30cd35 by CI scripts/loc-gate.sh. No cap lowered.
 # 59057 -> 59085 (chela#883 R1, loc_bump): exact +28 provider production lines.
 # 59025 -> 59057 (chela#883, loc_bump): exact +32 provider production lines.
 # 58072 -> 58164 (chela#899 PR-3b.1 R3, loc_bump): exact +92 for secret-path verification and diagnostics.

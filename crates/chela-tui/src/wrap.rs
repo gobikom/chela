@@ -1,11 +1,16 @@
-//! Grapheme-aware hard wrap of styled spans into terminal rows.
+//! Grapheme- and word-aware hard wrap of styled spans into terminal rows.
 //!
-//! Width comes from `unicode-width`, which gives Thai combining vowels and tone
-//! marks width 0. Whether the terminal agrees is exactly what spike S1 checks.
+//! Width is ratatui's own `CellWidth` (`thai_words::cell_width`), the measure the
+//! painter uses, which gives Thai combining vowels and tone marks width 0. Whether the terminal agrees is exactly what spike S1 checks.
+//!
+//! AC-651-I: a Thai run is wrapped by `thai_words::segment`'s word units, not raw
+//! graphemes, so a line break never lands inside a dictionary word. Non-Thai text
+//! is unaffected — `segment` returns one "word" per grapheme for it, same as before.
 
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+
+use crate::thai_words;
 
 /// Split one logical line (spans, may contain '\n') into rows no wider than `width`.
 pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
@@ -15,20 +20,35 @@ pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
     let mut used = 0usize;
     for span in spans {
         let mut chunk = String::new();
-        for g in span.content.graphemes(true) {
-            if g == "\n" {
+        for word in thai_words::segment(&span.content) {
+            if word == "\n" {
                 flush_chunk(&mut row, &mut chunk, span);
                 rows.push(Line::from(std::mem::take(&mut row)));
                 used = 0;
                 continue;
             }
-            let w = g.width();
+            let w = thai_words::width(&word);
+            if w > width {
+                // Wider than one whole line (a single very long word): hard-break by
+                // grapheme, the only case where word-atomicity cannot be honoured.
+                for g in word.graphemes(true) {
+                    let gw = thai_words::cell_width(g);
+                    if used + gw > width && used > 0 {
+                        flush_chunk(&mut row, &mut chunk, span);
+                        rows.push(Line::from(std::mem::take(&mut row)));
+                        used = 0;
+                    }
+                    chunk.push_str(g);
+                    used += gw;
+                }
+                continue;
+            }
             if used + w > width && used > 0 {
                 flush_chunk(&mut row, &mut chunk, span);
                 rows.push(Line::from(std::mem::take(&mut row)));
                 used = 0;
             }
-            chunk.push_str(g);
+            chunk.push_str(&word);
             used += w;
         }
         flush_chunk(&mut row, &mut chunk, span);
@@ -46,6 +66,7 @@ fn flush_chunk(row: &mut Vec<Span<'static>>, chunk: &mut String, like: &Span<'st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     fn text(rows: &[Line<'static>]) -> Vec<String> {
         rows.iter()
@@ -74,5 +95,23 @@ mod tests {
     #[test]
     fn newline_breaks_rows() {
         assert_eq!(text(&wrap(&[Span::raw("a\nb")], 20)), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn thai_word_wraps_as_a_whole_not_split_across_the_line() {
+        // A width-based (not word-based) wrap would have room for the word's first
+        // grapheme cluster after "AAAA" but not the rest of it, splitting the word
+        // across two rows. The word-aware wrap must keep it whole on row 2 instead.
+        let word = "ประเทศ"; // in thai_words.txt verbatim
+        let prefix = "AAAA";
+        let first_cluster_w = word.graphemes(true).next().unwrap().width() as u16;
+        let width = prefix.width() as u16 + first_cluster_w;
+        let rows = wrap(&[Span::raw(format!("{prefix}{word}"))], width);
+        let rendered = text(&rows);
+        assert_eq!(
+            rendered[0], prefix,
+            "row 1 must not contain any part of the word"
+        );
+        assert_eq!(rendered[1], word, "row 2 must contain the whole word");
     }
 }
