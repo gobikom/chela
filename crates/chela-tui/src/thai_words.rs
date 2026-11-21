@@ -111,9 +111,12 @@ fn paints_whole(g: &str) -> bool {
 /// chars, extra jamo, wide marks, spacing marks such as Tamil U+0BBE that glibc
 /// gives a cell and macOS none), so the card no longer trusts per-script tables.
 /// Look-alike blanks (U+00A0, U+3000), format chars, private-use and unassigned
-/// chars are outside this set by construction.
+/// chars are outside this set by construction. Sara am (U+0E33) is not in it: it is
+/// shown only after a consonant (`shown_as_is`). On its own it has no base, and
+/// `thai::display` paints it as U+0E4D U+0E32, whose ring the painter drops, so a lone
+/// sara am would show as sara aa (#969).
 fn spacing_char(c: char) -> bool {
-    matches!(c, ' '..='~' | '\u{E01}'..='\u{E30}' | '\u{E32}' | '\u{E33}' | '\u{E3F}'..='\u{E46}' | '\u{E4F}'..='\u{E5B}')
+    matches!(c, ' '..='~' | '\u{E01}'..='\u{E30}' | '\u{E32}' | '\u{E3F}'..='\u{E46}' | '\u{E4F}'..='\u{E5B}')
 }
 
 /// The three stacking positions of a Thai combining mark (general category Mn,
@@ -185,17 +188,29 @@ fn shown_as_is(g: &str) -> bool {
 
 /// `s` with every cluster that fails `keep` written as escaped runs of its chars,
 /// `⟨U+FF9E×100⟩` (ASCII `<U+FF9E x100>`). `\n` is kept: it is a row break, not text.
-fn escape_where(s: &str, keep: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
-    if s.graphemes(true).all(|g| g == "\n" || keep(g)) {
+///
+/// With `strict`, a literal `<` that opens `<U+` is escaped too in ASCII mode, where
+/// `<U+…>` is the escape form: typed text could otherwise pass for an escaped char
+/// (#973). In Unicode mode `⟨` is never `shown_as_is`, so the action cannot forge it.
+fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borrow::Cow<'_, str> {
+    let ascii = crate::events::ascii();
+    let forged = |i: usize, g: &str| strict && ascii && g == "<" && s[i + 1..].starts_with("U+");
+    if s.grapheme_indices(true)
+        .all(|(i, g)| g == "\n" || (keep(g) && !forged(i, g)))
+    {
         return std::borrow::Cow::Borrowed(s);
     }
-    let (open, times, close) = if crate::events::ascii() {
+    let (open, times, close) = if ascii {
         ("<", " x", ">")
     } else {
         ("⟨", "×", "⟩")
     };
     let mut out = String::with_capacity(s.len());
-    for g in s.graphemes(true) {
+    for (i, g) in s.grapheme_indices(true) {
+        if forged(i, g) {
+            out.push_str("<U+003C>");
+            continue;
+        }
         if g == "\n" || keep(g) {
             out.push_str(g);
             continue;
@@ -231,28 +246,29 @@ fn escape_where(s: &str, keep: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, st
 /// the action is invisible (#968 R3/R4, security). Display only: the action that is
 /// answered and hashed is never rewritten.
 pub fn action_display(s: &str) -> std::borrow::Cow<'_, str> {
-    escape_where(s, shown_as_is)
+    escape_where(s, shown_as_is, true)
 }
 
 /// The TUI's own glyphs (gutter, ellipsis, status icons) and the escape brackets.
 /// Never part of an action as shown: `action_display` escapes them in the action.
 const UI_GLYPHS: &[&str] = &[
-    "·", "…", "∴", "⎿", "│", "■", "▲", "◆", "○", "●", "⚠", "✓", "✗", "❯", "⟲", "⟨", "⟩", "×",
+    "·", "…", "∴", "⎿", "│", "■", "▲", "◆", "○", "●", "⚠", "✓", "✗", "❯", "⟲", "⟨", "⟩", "×", "↑",
+    "↓",
 ];
 
 /// Display form of a whole card row: `action_display` plus the TUI's own glyphs. The
-/// action and the approval's fields are passed through `action_display` first, so a
-/// glyph here can only come from the TUI itself (or from an edit buffer, whose Enter
-/// is checked against `action_display`).
+/// action, the approval's fields and the edit buffer are passed through
+/// `action_display` first, so a glyph here can only come from the TUI itself.
 pub fn card_display(s: &str) -> std::borrow::Cow<'_, str> {
-    escape_where(s, |g| shown_as_is(g) || UI_GLYPHS.contains(&g))
+    // Not strict: its input is already `action_display` form, escapes included.
+    escape_where(s, |g| shown_as_is(g) || UI_GLYPHS.contains(&g), false)
 }
 
 /// Painter-safe form for every transcript row: only clusters ratatui would drop
 /// (wider than `MAX_UNIT_CELLS`, or zero width) are escaped, so ordinary chat text,
 /// emoji with variation selectors included, renders unchanged.
 pub fn paint_safe(s: &str) -> std::borrow::Cow<'_, str> {
-    escape_where(s, paints_whole)
+    escape_where(s, paints_whole, false)
 }
 
 /// Display width of a word as ratatui paints it: grapheme by grapheme (`cell_width`).
@@ -341,6 +357,9 @@ mod tests {
                 "\u{E01}\u{E49}\u{E4D}\u{E33}".to_string(),
                 "ก⟨U+0E49⟩⟨U+0E4D⟩⟨U+0E33⟩",
             ),
+            // #969: sara am with no consonant before it, painted as sara aa.
+            ("\u{E33}; rm".to_string(), "⟨U+0E33⟩; rm"),
+            (" \u{E33}".to_string(), " ⟨U+0E33⟩"),
         ];
         for (input, want) in &cases {
             let shown = action_display(input);
@@ -354,8 +373,18 @@ mod tests {
         }
         crate::events::set_ascii(true);
         let ascii = action_display(&cases[0].0).into_owned();
+        // #973: typed text shaped like the ASCII escape form cannot pass for one.
+        let forged = action_display("echo <U+0E01> <b").into_owned();
+        let chat = paint_safe("<U+0E01>").into_owned();
         crate::events::set_ascii(false);
         assert_eq!(ascii, "e<U+FF9E x100>c");
+        assert_eq!(forged, "echo <U+003C>U+0E01> <b");
+        assert_eq!(chat, "<U+0E01>", "chat text is not an approval");
+        assert_eq!(
+            action_display("<U+0E01>"),
+            "<U+0E01>",
+            "not the escape form here"
+        );
     }
 
     /// The allowlist is printable ASCII and the Thai block only: every spacing char
@@ -366,7 +395,7 @@ mod tests {
         let all = || (0u32..=0x10FFFF).filter_map(char::from_u32);
         let char_cells = |c: char| cell_width(c.encode_utf8(&mut [0; 4]));
         let spacing: Vec<char> = all().filter(|&c| spacing_char(c)).collect();
-        assert_eq!(spacing.len(), 95 + 48 + 2 + 8 + 13);
+        assert_eq!(spacing.len(), 95 + 48 + 1 + 8 + 13);
         assert!(spacing
             .iter()
             .all(|&c| c.is_ascii() || ('\u{E01}'..='\u{E5B}').contains(&c)));

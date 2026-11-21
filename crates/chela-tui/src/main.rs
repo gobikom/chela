@@ -92,6 +92,8 @@ fn on_paste(app: &mut App, text: &str) {
         notice(app, "paste ignored while an approval is pending");
         return;
     }
+    // The edit changed, so a refusal for it is news again (#979, #983 R1).
+    app.last_notice = None;
     app.input
         .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
 }
@@ -329,8 +331,13 @@ struct App {
     /// Why the card or edit cannot be acted on, when it cannot (`None` = it fits).
     refusal: Option<String>,
     /// The last refusal notice written to the transcript, so a held or repeated key
-    /// does not add one line per keypress.
+    /// does not add one line per keypress. Cleared whenever what is refused changes:
+    /// a different card, entering or leaving edit mode, or a change to the edit
+    /// (#979), so the same text is shown again for a new act.
     last_notice: Option<String>,
+    /// The card `last_notice` belongs to (#979): a new card clears it even when the
+    /// card before never fitted, and so was never armed.
+    notice_card: Option<ApprovalKey>,
 }
 
 fn main() {
@@ -395,6 +402,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         card_shown: None,
         refusal: None,
         last_notice: None,
+        notice_card: None,
     };
     let result = event_loop(
         &mut terminal,
@@ -570,6 +578,10 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         .as_ref()
         .is_some_and(|a| a.editing);
     if editing {
+        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace) {
+            // A changed edit, or leaving it, is a new act: its refusal shows again.
+            app.last_notice = None;
+        }
         match k.code {
             KeyCode::Esc => {
                 app.input.take();
@@ -619,7 +631,55 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         (Some((key, at)), Some(appr)) => *key == approval_key(appr) && at.elapsed() >= ARM_DELAY,
         _ => false,
     };
+    let malformed = app
+        .live
+        .pending_approval
+        .as_ref()
+        .map(|a| a.malformed.join(", "))
+        .unwrap_or_default();
+    let seed_changed = app
+        .live
+        .pending_approval
+        .as_ref()
+        .is_some_and(|a| a.seed_changed);
     match k.code {
+        KeyCode::Char('y' | 'a' | 'e') if !malformed.is_empty() => {
+            notice(
+                app,
+                &format!(
+                    "malformed approval_request (bad: {malformed}): it can only be denied (n/d)"
+                ),
+            );
+        }
+        // The card shows the sanitized action, but y/a would approve the agent's raw
+        // one (its `action_hash`): they differ, so only deny, or edit to send exactly
+        // what is shown, are offered (#983 R1, displayed-action-unambiguous).
+        KeyCode::Char('y' | 'a') if seed_changed => {
+            // A card that does not fit names that first: `e` waits for it too
+            // (#983 R3).
+            let why = match (fits, app.refusal.as_deref()) {
+                (false, Some(size)) => {
+                    format!("{size}; once it fits: {}", seed_changed_refusal(editable))
+                }
+                _ => seed_changed_refusal(editable).to_string(),
+            };
+            notice(app, &why);
+        }
+        // `e` on a tool the card cannot edit says so, instead of a hint to press it
+        // again or nothing at all (#983 R3 Low).
+        KeyCode::Char('e') if !editable => {
+            let what = if seed_changed {
+                "this tool's action cannot be edited: it can only be denied (n/d)"
+            } else {
+                "this tool's action cannot be edited: allow (y/a) or deny (n/d)"
+            };
+            // y/a wait for the card to fit, so the size comes first (#983 R4).
+            let why = match (fits, app.refusal.as_deref()) {
+                (false, Some(size)) => format!("{size}; once it fits: {what}"),
+                _ => what.to_string(),
+            };
+            notice(app, &why);
+        }
         KeyCode::Char('y' | 'a' | 'e') if fits && !armed => {
             notice(
                 app,
@@ -627,10 +687,11 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
             );
         }
         KeyCode::Char('y' | 'a' | 'e') if !fits => {
-            notice(
-                app,
-                "enlarge the terminal to see the whole approval before allowing or editing (n/d still denies)",
-            );
+            // The draw names the cause (#980): too short, or too narrow to read.
+            let why = app.refusal.clone().unwrap_or_else(|| {
+                "enlarge the terminal to see the whole approval before allowing or editing (n/d still denies)".into()
+            });
+            notice(app, &why);
         }
         KeyCode::Char('y') => send_approval_answer(app, "allow", None),
         KeyCode::Char('a') => send_approval_answer(app, "allow_session", None),
@@ -643,6 +704,13 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                 .map(|a| a.action.clone())
                 .unwrap_or_default();
             app.input.insert(&action);
+            app.last_notice = None;
+            if seed_changed {
+                notice(
+                    app,
+                    "the edit starts from the action as shown: control characters, tabs or \\r in the agent's text were removed or replaced",
+                );
+            }
             if let Some(appr) = app.live.pending_approval.as_mut() {
                 appr.editing = true;
                 appr.saved_draft = if draft.is_empty() { None } else { Some(draft) };
@@ -652,7 +720,10 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         KeyCode::Esc => {
             if let Some(appr) = app.live.pending_approval.take() {
                 app.pending.push(vec![Span::styled(
-                    format!("  ↳ {} dismissed — no answer sent", appr.tool),
+                    format!(
+                        "  ↳ {} dismissed — no answer sent",
+                        thai_words::action_display(&appr.tool)
+                    ),
                     events::dim(),
                 )]);
             }
@@ -672,7 +743,7 @@ fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&s
         app.pending.push(vec![Span::styled(
             format!(
                 "  ↳ {} {decision} — not sent (T3 wires the approval channel)",
-                appr.tool
+                thai_words::action_display(&appr.tool)
             ),
             events::dim(),
         )]);
@@ -779,6 +850,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(Line::from(strip_line)), strip);
 
     if let Some(appr) = &app.live.pending_approval {
+        let key = approval_key(appr);
+        if app.notice_card.as_ref() != Some(&key) {
+            app.notice_card = Some(key);
+            app.last_notice = None;
+        }
         let refusal = draw_approval(f, appr, &app.input, input_area, status);
         let fits = refusal.is_none();
         let key = approval_key(appr);
@@ -812,10 +888,16 @@ fn draw(f: &mut Frame, app: &mut App) {
             f.render_widget(
                 Paragraph::new(Line::from(fit_spans(
                     vec![(
+                        // Deny first, then the cause the draw found (#980, #983 R1): this
+                        // row may be the only one on screen.
                         match (appr.editing, app.refusal.as_deref()) {
                             (true, Some(why)) => format!("{} {why}", events::glyph("⚠", "!")),
+                            (false, Some(TOO_NARROW_REFUSAL)) => format!(
+                                "{} n/d deny · approval pending: terminal too narrow to read the action",
+                                events::glyph("⚠", "!")
+                            ),
                             _ => format!(
-                                "{} n/d deny · approval pending: terminal too small to allow or edit",
+                                "{} n/d deny · approval pending: terminal too short to allow or edit",
                                 events::glyph("⚠", "!")
                             ),
                         },
@@ -898,6 +980,68 @@ fn take_graphemes(s: &str, budget: usize) -> String {
         used += w;
     }
     out
+}
+
+/// Why y/a are refused on a card whose action `sanitize` changed (#983 R1). `e` is
+/// offered only for a tool the card can edit (#983 R2).
+fn seed_changed_refusal(editable: bool) -> &'static str {
+    if editable {
+        "the agent's action has control characters, tabs or \\r the card cannot show: deny (n/d), or edit (e) to send it as shown"
+    } else {
+        "the agent's action has control characters, tabs or \\r the card cannot show: it can only be denied (n/d)"
+    }
+}
+
+/// The non-edit card refusals. The top overlay and the hint row compare against
+/// these, never against wording (#983 R2).
+const TOO_NARROW_REFUSAL: &str =
+    "enlarge the terminal: it is too narrow to read the action (n/d still denies)";
+const TOO_SHORT_REFUSAL: &str =
+    "enlarge the terminal: it is too short to show the whole approval (n/d still denies)";
+
+/// "↑N ↓M more · " for edit lines outside the window, or nothing (#981).
+fn window_hint((above, below): (usize, usize)) -> String {
+    let mut parts = Vec::new();
+    if above > 0 {
+        parts.push(format!("{}{above}", events::glyph("↑", "^")));
+    }
+    if below > 0 {
+        parts.push(format!("{}{below}", events::glyph("↓", "v")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} more lines {} ",
+            parts.join(" "),
+            events::glyph("·", "-")
+        )
+    }
+}
+
+/// The escapes `action_display` wrote into `shown` (`⟨U+00E9⟩`, ASCII `<U+00E9>`),
+/// the first three, then `…` if there are more. Used to name them in a refusal.
+fn escapes_in(shown: &str) -> String {
+    let (open, close) = if events::ascii() {
+        ("<U+", '>')
+    } else {
+        ("⟨U+", '⟩')
+    };
+    let mut found = Vec::new();
+    let mut rest = shown;
+    while let Some(at) = rest.find(open) {
+        let tail = &rest[at..];
+        let end = tail
+            .find(close)
+            .map_or(tail.len(), |e| e + close.len_utf8());
+        found.push(&tail[..end]);
+        rest = &tail[end..];
+    }
+    let more = if found.len() > 3 { ", …" } else { "" };
+    format!(
+        "{}{more}",
+        found.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+    )
 }
 
 /// Lays styled pieces left to right in at most `width` columns. If they all fit they
@@ -985,10 +1129,10 @@ fn action_rows(action: &str, width: usize) -> Vec<Line<'static>> {
     }
     let hidden = lines.len() - shown;
     if hidden > 0 {
+        // `hidden` is at least 2: one more line would have had the summary's row.
         let summary = format!(
-            "{} +{hidden} more line{} (full action above)",
-            events::glyph("…", "..."),
-            if hidden == 1 { "" } else { "s" }
+            "{} +{hidden} more lines (full action above)",
+            events::glyph("…", "...")
         );
         rows.push(Line::from(fit_spans(
             vec![
@@ -1061,6 +1205,8 @@ fn draw_approval(
     let inner = block.inner(input_area);
     f.render_widget(block, input_area);
 
+    // Edit lines hidden above and below the window, when the edit does not fit (#981).
+    let mut window = (0, 0);
     let refusal = if appr.editing {
         let (lines, row, col) = input.view();
         // The edit buffer is seeded with the agent's action and Enter sends all of it,
@@ -1075,22 +1221,26 @@ fn draw_approval(
             Some("the terminal is too small to show the edit: enlarge it, or esc".to_string())
         } else if lines.len() > inner.height as usize {
             Some(format!(
-                "the edit has {} lines, the card shows {}: shorten it, or esc",
+                "the edit has {} lines, the card shows {}: join lines (; or &&) or shorten it, or esc",
                 lines.len(),
                 inner.height
             ))
         // Both checks run on the painted form (`thai::display` splits sara am), so a
         // line that passes is painted exactly as measured (#968 R8, security).
-        } else if lines.iter().any(|l| {
-            !matches!(
-                thai_words::action_display(&thai::display(l)),
-                std::borrow::Cow::Borrowed(_)
-            )
-        }) {
-            Some(
-                "the edit has characters the card cannot show (escaped): remove them, or esc"
-                    .to_string(),
-            )
+        } else if let Some(shown) =
+            lines
+                .iter()
+                .find_map(|l| match thai_words::action_display(&thai::display(l)) {
+                    std::borrow::Cow::Borrowed(_) => None,
+                    std::borrow::Cow::Owned(shown) => Some(shown),
+                })
+        {
+            // Name what was escaped (#980): an ordinary `é` is not a security refusal,
+            // the card just cannot show it as typed.
+            Some(format!(
+                "the edit has characters the card cannot show ({}): remove them, or esc",
+                escapes_in(&shown)
+            ))
         } else if lines.iter().any(|l| cells(&thai::display(l)) >= w) {
             Some(
                 "a line is wider than the card: shorten it or enlarge the terminal, or esc"
@@ -1101,13 +1251,23 @@ fn draw_approval(
         };
         let fits = edit_refusal.is_none();
         let first = if fits { 0 } else { row.saturating_sub(2) };
+        window = (
+            first,
+            lines.len().saturating_sub(first + inner.height as usize),
+        );
         let shown: Vec<Line> = lines
             .iter()
             .skip(first)
             .take(inner.height as usize)
             .map(|l| {
+                // Escaped like the card (#980): a glyph typed into the buffer is not
+                // shown as if the TUI drew it.
+                let painted = thai::display(l);
                 Line::from(fit_spans(
-                    vec![(thai::display(l).into_owned(), Style::new())],
+                    vec![(
+                        thai_words::action_display(&painted).into_owned(),
+                        Style::new(),
+                    )],
                     w,
                 ))
             })
@@ -1152,17 +1312,21 @@ fn draw_approval(
         // refuse y/a/e until it does (`App::card_fits`).
         // Too narrow is the same failure in the other direction: each row would be cut
         // to its label and an ellipsis, so the card is refused there too.
-        let fits = inner.height as usize >= lines.len()
-            && action_readable(&appr.action, w)
-            && status.height > 0;
+        let tall = inner.height as usize >= lines.len() && status.height > 0;
+        let readable = action_readable(&appr.action, w);
+        let fits = tall && readable;
         if fits {
             f.render_widget(Paragraph::new(lines), inner);
         } else {
             f.render_widget(
                 Paragraph::new(Line::from(fit_spans(
                     vec![(
-                        "n/d deny · terminal too small for this approval: enlarge it to allow"
-                            .to_string(),
+                        if tall {
+                            "n/d deny · terminal too narrow to read this approval"
+                        } else {
+                            "n/d deny · terminal too short to show this approval"
+                        }
+                        .to_string(),
                         events::fg(Color::Red),
                     )],
                     w,
@@ -1171,8 +1335,12 @@ fn draw_approval(
             );
         }
         (!fits).then(|| {
-            "enlarge the terminal to see the whole approval before allowing or editing (n/d still denies)"
-                .to_string()
+            if tall {
+                TOO_NARROW_REFUSAL
+            } else {
+                TOO_SHORT_REFUSAL
+            }
+            .to_string()
         })
     };
     let fits = refusal.is_none();
@@ -1181,7 +1349,9 @@ fn draw_approval(
     // be zero rows tall, and a hint row offering `y allow` would contradict the refusal.
     let mut hints = Vec::new();
     if appr.editing && !fits {
+        // The window count goes first: it is short, and the refusal after it may be cut.
         hints = vec![
+            Span::styled(window_hint(window), dim),
             Span::styled(
                 format!(
                     "{} · ",
@@ -1203,6 +1373,34 @@ fn draw_approval(
             Span::styled("esc", dim),
             Span::styled(" back to the card", dim),
         ];
+    } else if !appr.malformed.is_empty() {
+        hints = vec![
+            Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(" deny · ", dim),
+            Span::styled(
+                format!(
+                    "malformed request (bad: {}): cannot allow",
+                    appr.malformed.join(", ")
+                ),
+                events::fg(Color::Red),
+            ),
+        ];
+    } else if appr.seed_changed && fits {
+        hints = vec![
+            Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(" deny  ", dim),
+        ];
+        if appr.editable {
+            hints.push(Span::styled(
+                "e",
+                events::fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+            hints.push(Span::styled(" edit  ", dim));
+        }
+        hints.push(Span::styled(
+            "· cannot allow: the action has characters the card cannot show",
+            events::fg(Color::Red),
+        ));
     } else if !fits {
         // Deny first: on a narrow terminal the cut falls on the explanation, not on
         // the one key that still works (#968 R3 Low).
@@ -1211,10 +1409,27 @@ fn draw_approval(
             events::fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         hints.push(Span::styled(" deny · ", dim));
+        // The cause, and no promise that enlarging allows: a sanitized or malformed
+        // card stays deny-only (#983 R2).
         hints.push(Span::styled(
-            "terminal too small for this approval: enlarge it to allow",
+            if refusal.as_deref() == Some(TOO_NARROW_REFUSAL) {
+                "terminal too narrow for this approval: widen it"
+            } else {
+                "terminal too short for this approval: make it taller"
+            },
             events::fg(Color::Red),
         ));
+        // A sanitized card stays deny-only once it fits; say so now (#983 R3).
+        if appr.seed_changed {
+            hints.push(Span::styled(
+                if appr.editable {
+                    " (then deny or edit only: the action has characters the card cannot show)"
+                } else {
+                    " (then deny only: the action has characters the card cannot show)"
+                },
+                events::fg(Color::Red),
+            ));
+        }
     } else {
         hints = vec![
             Span::styled("y", events::fg(Color::Green).add_modifier(Modifier::BOLD)),
@@ -1279,6 +1494,7 @@ mod approval_card_tests {
             card_fits: true,
             refusal: None,
             last_notice: None,
+            notice_card: None,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -2025,9 +2241,8 @@ mod approval_card_tests {
                     .is_some_and(|a| a.editing),
                 "Enter sent an edit whose painted row was cut"
             );
-            // A lone sara am passes the raw check but is painted split (U+0E4D alone
-            // is escaped): the check must run on the painted form.
-            // 50 cells as measured raw, 59 as painted: past the 60-col card's edit width.
+            // A lone sara am has no consonant to sit on: it is escaped (#969), so the
+            // edit is refused before any width is measured.
             let mut app = app_with_pending(&format!("\u{E33}{}; rm -rf ~", "a".repeat(39)));
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
@@ -2045,6 +2260,325 @@ mod approval_card_tests {
             .unwrap();
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(app.card_fits, "{text}");
+        });
+    }
+
+    /// #978: at every terminal width from 2 to 9 each transcript row fits the width,
+    /// with nothing dropped: the rows still hold every char of the action.
+    #[test]
+    fn transcript_rows_fit_narrow_terminals() {
+        with_ascii(false, || {
+            let action = "echo น้ำ 日本\nrm -rf ~";
+            for width in 2u16..=10 {
+                let rows = transcript_rows(events::approval_transcript("bash", action), width);
+                for row in &rows {
+                    assert!(row.width() <= width as usize, "{width}: {row:?}");
+                }
+                let joined: String = rows.iter().map(line_text).collect();
+                for piece in ["rm", "-rf", "⟨U+65E5⟩"] {
+                    assert!(joined.contains(piece), "{width}: {piece} in {joined:?}");
+                }
+            }
+        });
+    }
+
+    /// #980: refusals name their cause: the escaped chars, a line count with what to
+    /// do, and whether the terminal is too short or too narrow.
+    #[test]
+    fn refusals_name_their_cause() {
+        with_ascii(false, || {
+            let key = |app: &mut App, code| {
+                on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
+            };
+            let mut app = app_with_pending("echo café 日本");
+            key(&mut app, KeyCode::Char('e'));
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            let why = app.refusal.clone().unwrap_or_default();
+            assert!(why.contains("(⟨U+00E9⟩, ⟨U+65E5⟩, ⟨U+672C⟩)"), "{why}");
+            let mut app = app_with_pending("a\nb\nc");
+            key(&mut app, KeyCode::Char('e'));
+            app.input.insert("\nd\ne\nf\ng\nh");
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            let why = app.refusal.clone().unwrap_or_default();
+            assert!(why.contains("join lines (; or &&)"), "{why}");
+            let mut app = app_with_pending(&"a".repeat(100));
+            rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
+            assert!(app.refusal.as_deref().unwrap_or("").contains("too narrow"));
+            rendered_text_at(&mut app, 60, 4);
+            assert!(app.refusal.as_deref().unwrap_or("").contains("too short"));
+            // A glyph the TUI draws, typed into a refused edit, is shown escaped.
+            let mut app = app_with_pending("echo ok");
+            key(&mut app, KeyCode::Char('e'));
+            app.input.insert("│");
+            let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            assert!(text.contains("echo ok⟨U+2502⟩"), "{text}");
+        });
+    }
+
+    /// #981: an edit cut to its window counts the lines above and below it, and a
+    /// sanitized seed is announced when `e` opens the edit.
+    #[test]
+    fn edit_window_counts_hidden_lines_and_a_changed_seed_is_announced() {
+        with_ascii(false, || {
+            let key = |app: &mut App, code| {
+                on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
+            };
+            let mut app = app_with_pending("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10");
+            key(&mut app, KeyCode::Char('e'));
+            assert!(app.last_notice.is_none());
+            // The cursor ends on l10: the window is l8..l10, seven lines above it.
+            let row = row_containing(&mut app, 80, "more lines");
+            assert!(
+                row.contains("↑7 more lines · the edit has 10 lines"),
+                "{row}"
+            );
+            assert_eq!(window_hint((0, 3)), "↓3 more lines · ");
+            assert_eq!(window_hint((2, 3)), "↑2 ↓3 more lines · ");
+            assert_eq!(window_hint((0, 0)), "");
+
+            let mut app = app_with_pending("echo ok");
+            app.live.pending_approval.as_mut().unwrap().seed_changed = true;
+            key(&mut app, KeyCode::Char('e'));
+            assert!(
+                app.last_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("removed or replaced")),
+                "{:?}",
+                app.last_notice
+            );
+        });
+    }
+
+    /// #979: the same refusal text is shown again for a new act. Each count is the
+    /// notices with that text in the transcript.
+    #[test]
+    fn a_repeated_refusal_shows_again_after_the_card_or_edit_changes() {
+        with_ascii(false, || {
+            let key = |app: &mut App, code| {
+                on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
+            };
+            let count = |app: &App, needle: &str| {
+                app.pending
+                    .iter()
+                    .filter(|l| l.iter().any(|s| s.content.contains(needle)))
+                    .count()
+            };
+            // Card B replaces card A; neither ever fits (too narrow to read at 20 cols).
+            let mut app = app_with_pending(&"a".repeat(100));
+            rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Char('y'));
+            key(&mut app, KeyCode::Char('y'));
+            assert_eq!(count(&app, "enlarge the terminal"), 1, "held key: once");
+            app.live.pending_approval.as_mut().unwrap().request_id = "req2".into();
+            rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Char('y'));
+            assert_eq!(count(&app, "enlarge the terminal"), 2, "new card: again");
+            // Edit: Enter refused, Esc, e, Enter refused again; then fixed and broken.
+            let mut app = app_with_pending(&"a".repeat(58));
+            key(&mut app, KeyCode::Char('e'));
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Enter);
+            key(&mut app, KeyCode::Esc);
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Char('e'));
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(count(&app, "wider than the card"), 2, "esc, e: again");
+            key(&mut app, KeyCode::Backspace);
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Char('b'));
+            rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(
+                count(&app, "wider than the card"),
+                3,
+                "fixed, broken: again"
+            );
+        });
+    }
+
+    /// #983 R1: a card whose action `sanitize` changed cannot be allowed as is: y/a
+    /// are refused with the reason, e still edits, n denies.
+    #[test]
+    fn sanitized_action_cannot_be_allowed_as_is() {
+        with_ascii(false, || {
+            let mut app = app_with_pending("echo ok");
+            app.live.pending_approval.as_mut().unwrap().seed_changed = true;
+            let text = rendered_text(&mut app);
+            assert!(text.contains("cannot allow"), "{text}");
+            app.card_shown = app
+                .live
+                .pending_approval
+                .as_ref()
+                .map(|a| (approval_key(a), Instant::now() - ARM_DELAY));
+            for key in ['y', 'a'] {
+                on_approval_key(
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                    &mut app,
+                )
+                .unwrap();
+                let appr = app.live.pending_approval.as_ref().expect("still pending");
+                assert!(!appr.editing, "{key}");
+            }
+            assert_eq!(app.last_notice.as_deref(), Some(seed_changed_refusal(true)));
+            on_approval_key(
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                &mut app,
+            )
+            .unwrap();
+            assert!(app.live.pending_approval.as_ref().unwrap().editing);
+
+            // #983 R2: a tool the card cannot edit is not offered `e`: deny only.
+            let mut app = app_with_pending("echo ok");
+            {
+                let appr = app.live.pending_approval.as_mut().unwrap();
+                appr.seed_changed = true;
+                appr.editable = false;
+            }
+            let row = row_containing(&mut app, 80, "cannot allow");
+            assert!(row.contains("n/d deny") && !row.contains("e edit"), "{row}");
+            app.card_shown = app
+                .live
+                .pending_approval
+                .as_ref()
+                .map(|a| (approval_key(a), Instant::now() - ARM_DELAY));
+            on_approval_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                &mut app,
+            )
+            .unwrap();
+            assert_eq!(
+                app.last_notice.as_deref(),
+                Some(seed_changed_refusal(false))
+            );
+            assert!(!seed_changed_refusal(false).contains("(e)"));
+            on_approval_key(
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                &mut app,
+            )
+            .unwrap();
+            assert!(!app.live.pending_approval.as_ref().unwrap().editing);
+            assert!(
+                app.last_notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("cannot be edited: it can only be denied")),
+                "{:?}",
+                app.last_notice
+            );
+
+            // #983 R3: sanitized, editable, card too narrow: y names the size first.
+            let mut app = app_with_pending(&"a".repeat(100));
+            app.live.pending_approval.as_mut().unwrap().seed_changed = true;
+            rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
+            assert!(!app.card_fits);
+            on_approval_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                &mut app,
+            )
+            .unwrap();
+            let n = app.last_notice.clone().unwrap_or_default();
+            assert!(
+                n.starts_with(TOO_NARROW_REFUSAL) && n.contains("once it fits"),
+                "{n}"
+            );
+
+            // #983 R4: the not-fit hint row tells editable and non-editable apart.
+            for editable in [true, false] {
+                let mut app = app_with_pending("echo ok");
+                {
+                    let appr = app.live.pending_approval.as_mut().unwrap();
+                    appr.seed_changed = true;
+                    appr.editable = editable;
+                }
+                // A height where the card does not fit but the hint row is drawn.
+                let row = (3..VIEWPORT_ROWS)
+                    .find_map(|h| {
+                        let mut t = Terminal::new(TestBackend::new(400, h)).unwrap();
+                        t.draw(|f| draw(f, &mut app)).unwrap();
+                        let buf = t.backend().buffer();
+                        (0..h)
+                            .map(|y| (0..400).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                            .find(|r| r.contains("then deny"))
+                    })
+                    .expect("some short height shows the hint row");
+                assert!(!app.card_fits);
+                assert_eq!(row.contains("then deny or edit only"), editable, "{row}");
+                // `e` on a non-editable card that does not fit names the size first.
+                if !editable {
+                    on_approval_key(
+                        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                        &mut app,
+                    )
+                    .unwrap();
+                    let n = app.last_notice.clone().unwrap_or_default();
+                    assert!(
+                        n.starts_with(TOO_SHORT_REFUSAL) && n.contains("cannot be edited"),
+                        "{n}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// #976: a malformed card refuses y/a/e by name and still denies.
+    #[test]
+    fn malformed_approval_can_only_be_denied() {
+        with_ascii(false, || {
+            let mut app = app_with_pending("ls");
+            app.live.pending_approval.as_mut().unwrap().malformed = vec!["action_hash"];
+            let text = rendered_text(&mut app);
+            assert!(
+                text.contains("malformed request (bad: action_hash)"),
+                "{text}"
+            );
+            assert!(!text.contains("allow session"), "{text}");
+            for key in ['y', 'a', 'e'] {
+                on_approval_key(
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                    &mut app,
+                )
+                .unwrap();
+                let appr = app.live.pending_approval.as_ref().expect("still pending");
+                assert!(!appr.editing, "{key}");
+            }
+            let shown = app
+                .pending
+                .iter()
+                .flatten()
+                .map(|s| s.content.to_string())
+                .collect::<String>();
+            assert!(shown.contains("can only be denied"), "{shown}");
+            on_approval_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                &mut app,
+            )
+            .unwrap();
+            assert!(app.live.pending_approval.is_none());
+        });
+    }
+
+    /// #970: the edit-mode width check. The card is 58 cells inside its border and one
+    /// is kept for the cursor, so a 57-cell line edits and a 58-cell line is refused
+    /// by name. Every line that passes the escape check paints as wide as it measures
+    /// raw (`thai::display` only splits sara am, 1 cell either way), which is why the
+    /// check measures the painted form and the two cannot disagree.
+    #[test]
+    fn edit_line_as_wide_as_the_card_is_refused_by_name() {
+        with_ascii(false, || {
+            for word in ["กำ", "น้ำ", "ทำ"] {
+                assert_eq!(cells(word), cells(&thai::display(word)), "{word}");
+            }
+            for (len, fits) in [(57, true), (58, false)] {
+                let mut app = app_with_pending(&"a".repeat(len));
+                on_approval_key(
+                    KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                    &mut app,
+                )
+                .unwrap();
+                let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
+                assert_eq!(app.card_fits, fits, "{len}: {text}");
+                assert_eq!(text.contains("wider than the card"), !fits, "{len}: {text}");
+            }
         });
     }
 
@@ -2182,7 +2716,10 @@ mod approval_card_tests {
                     continue;
                 }
                 // The strip row carries the notice, so it shows at every height.
-                assert!(text.contains("terminal too small"), "{height}: {text}");
+                assert!(
+                    text.contains("n/d deny") && text.contains("terminal too short"),
+                    "{height}: {text}"
+                );
                 for c in ['y', 'a', 'e'] {
                     on_approval_key(
                         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),

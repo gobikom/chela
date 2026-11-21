@@ -29,6 +29,14 @@ pub struct PendingApproval {
     /// `Esc` can restore it instead of discarding it (the edit buffer is
     /// otherwise indistinguishable from an ordinary abandoned draft).
     pub saved_draft: Option<String>,
+    /// Wire fields that were missing, not a string, or empty where a value is
+    /// required (#976). A card built from defaults cannot be allowed or edited:
+    /// only n/d (deny) and esc work on it.
+    pub malformed: Vec<&'static str>,
+    /// The wire action had characters `sanitize` removed or replaced (control
+    /// characters, `\r`, tabs), so the edit buffer, seeded from `action`, is not the
+    /// agent's exact text. `e` says so before the user sends it (#981).
+    pub seed_changed: bool,
 }
 
 impl PendingApproval {
@@ -53,6 +61,8 @@ impl PendingApproval {
             editable,
             editing: false,
             saved_draft: None,
+            malformed: Vec::new(),
+            seed_changed: false,
         }
     }
 

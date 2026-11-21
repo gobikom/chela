@@ -155,6 +155,28 @@ fn sanitize(input: String) -> String {
         .collect()
 }
 
+/// The `approval_request` fields that are missing or not a string, or empty where
+/// the answer needs a value (`id`, `tool`, `action_hash`), in wire order. Every
+/// field is a `String` in `chela-transport`'s `ApprovalRequest`, so anything else
+/// is a malformed frame, not a default to fill in (#976).
+fn malformed_fields(v: &Value) -> Vec<&'static str> {
+    [
+        "id",
+        "tool",
+        "action",
+        "action_hash",
+        "tier",
+        "rule",
+        "reason",
+    ]
+    .into_iter()
+    .filter(|&key| match v.get(key) {
+        Some(Value::String(x)) => x.is_empty() && matches!(key, "id" | "tool" | "action_hash"),
+        _ => true,
+    })
+    .collect()
+}
+
 /// One glyph per event-type board (AC-649-H), with an ASCII fallback for a
 /// non-UTF-8 locale.
 pub fn glyph(unicode: &'static str, fallback: &'static str) -> &'static str {
@@ -174,7 +196,21 @@ fn tool_summary(input: Option<&Value>) -> String {
     };
     for key in ["command", "file_path", "path", "pattern", "url", "query"] {
         if let Some(Value::String(x)) = parsed.get(key) {
-            return sanitize(x.lines().next().unwrap_or("").to_string());
+            // Only the first line fits a summary row; the rest is counted, not
+            // dropped without a sign (#977).
+            let text = sanitize(x.clone());
+            // A trailing newline hides nothing, so it is not counted.
+            let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
+            let first = lines.next().unwrap_or("").to_string();
+            let more = lines.count();
+            return match more {
+                0 => first,
+                n => format!(
+                    "{first} {} +{n} more line{}",
+                    glyph("…", "..."),
+                    if n == 1 { "" } else { "s" }
+                ),
+            };
         }
     }
     String::new()
@@ -447,7 +483,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     format!(
                         "{} {} approval superseded — no answer sent{}",
                         glyph("·", "-"),
-                        stale.tool,
+                        crate::thai_words::action_display(&stale.tool),
                         if stale.editing {
                             " (edit discarded)"
                         } else {
@@ -461,10 +497,21 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     live.interrupted_draft = stale.saved_draft;
                 }
             }
+            let malformed = malformed_fields(&v);
             let tool = str_of(&v, "tool");
             let action = str_of(&v, "action");
             lines.extend(approval_transcript(&tool, &action));
-            live.pending_approval = Some(PendingApproval::new(
+            if !malformed.is_empty() {
+                lines.push(vec![s(
+                    format!(
+                        "  {} malformed approval_request (bad: {}): n/d deny only",
+                        glyph("⚠", "!"),
+                        malformed.join(", ")
+                    ),
+                    fg(Color::Red),
+                )]);
+            }
+            let mut pending = PendingApproval::new(
                 str_of(&v, "id"),
                 tool,
                 action,
@@ -472,7 +519,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 str_of(&v, "tier"),
                 str_of(&v, "rule"),
                 str_of(&v, "reason"),
-            ));
+            );
+            pending.malformed = malformed;
+            pending.seed_changed =
+                matches!(v.get("action"), Some(Value::String(raw)) if *raw != pending.action);
+            live.pending_approval = Some(pending);
             lines
         }
         "compact" => {
@@ -739,6 +790,107 @@ mod tests {
         assert_eq!(appr.request_id, "r1");
         assert_eq!(appr.tool, "bash");
         assert!(appr.editable);
+    }
+
+    /// #977: a multi-line tool input shows its first line and counts the rest.
+    #[test]
+    fn tool_summary_counts_the_lines_it_does_not_show() {
+        let _guard = display_test_lock();
+        let one = serde_json::json!({"command": "ls"});
+        assert_eq!(tool_summary(Some(&one)), "ls");
+        let three = serde_json::json!({"command": "ls\nrm -rf ~\r\necho"});
+        assert_eq!(tool_summary(Some(&three)), "ls … +2 more lines");
+        let two = serde_json::json!({"command": "ls\nrm -rf ~"});
+        assert_eq!(tool_summary(Some(&two)), "ls … +1 more line");
+        let trailing = serde_json::json!({"command": "ls\n"});
+        assert_eq!(tool_summary(Some(&trailing)), "ls");
+    }
+
+    /// #981: an action that `sanitize` changed is flagged, so `e` can say the edit
+    /// does not start from the agent's exact text.
+    #[test]
+    fn approval_request_flags_an_action_that_sanitize_changed() {
+        for (action, changed) in [("ls -l", false), ("a\\u000bb", true), ("a\\tb", true)] {
+            let _guard = display_test_lock();
+            let mut live = Live::default();
+            line(
+                &format!(
+                    r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"{action}","action_hash":"h","tier":"t","rule":"r","reason":"x"}}"#
+                ),
+                &mut live,
+            );
+            let appr = live.pending_approval.expect("pending");
+            assert_eq!(appr.seed_changed, changed, "{action}");
+        }
+    }
+
+    /// #976: a frame with a field missing, not a string, or an empty id is marked
+    /// malformed and says so in the transcript; a whole frame is not.
+    #[test]
+    fn malformed_approval_request_names_its_bad_fields() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"approval_request","id":"","tool":"bash","action":"ls","tier":"t","rule":7,"reason":"x"}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.malformed, vec!["id", "action_hash", "rule"]);
+        assert!(
+            plain(&out).contains("malformed approval_request (bad: id, action_hash, rule)"),
+            "{}",
+            plain(&out)
+        );
+        let mut live = Live::default();
+        line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"","action_hash":"h","tier":"","rule":"","reason":""}"#,
+            &mut live,
+        );
+        assert!(live.pending_approval.expect("pending").malformed.is_empty());
+        // Each field on its own: missing, then not a string.
+        let whole = serde_json::json!({"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"t","rule":"r","reason":"x"});
+        for key in [
+            "id",
+            "tool",
+            "action",
+            "action_hash",
+            "tier",
+            "rule",
+            "reason",
+        ] {
+            for bad in [None, Some(serde_json::json!(7))] {
+                let mut frame = whole.clone();
+                match &bad {
+                    None => frame.as_object_mut().unwrap().remove(key),
+                    Some(v) => frame.as_object_mut().unwrap().insert(key.into(), v.clone()),
+                };
+                let mut live = Live::default();
+                line(&frame.to_string(), &mut live);
+                let appr = live.pending_approval.expect("pending");
+                assert_eq!(appr.malformed, vec![key], "{key} {bad:?}");
+            }
+        }
+        let mut live = Live::default();
+        line(
+            r#"{"type":"approval_request","id":"r1","tool":"","action":"ls","action_hash":"h","tier":"t","rule":"r","reason":"x"}"#,
+            &mut live,
+        );
+        assert_eq!(
+            live.pending_approval.expect("pending").malformed,
+            vec!["tool"]
+        );
+    }
+
+    /// #969: a lone sara am opening an action is escaped in the transcript too.
+    #[test]
+    fn transcript_escapes_a_lone_sara_am() {
+        let _guard = display_test_lock();
+        let out = approval_transcript("bash", "\u{E33}; rm -rf ~");
+        assert!(
+            plain(&out).contains("⟨U+0E33⟩; rm -rf ~"),
+            "{}",
+            plain(&out)
+        );
     }
 
     /// #651 T2 design B: the transcript carries every line of the action, whole and

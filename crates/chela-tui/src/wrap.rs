@@ -13,8 +13,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::thai_words;
 
 /// Split one logical line (spans, may contain '\n') into rows no wider than `width`.
+/// The floor is 2 cells, the widest grapheme the painter keeps (`MAX_UNIT_CELLS`), so
+/// a row is never wider than a terminal of 2 or more columns. The old floor of 8 made
+/// rows wider than a narrower terminal, which clipped them with no sign (#978).
 pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
-    let width = width.max(8) as usize;
+    let width = width.max(2) as usize;
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut row: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
@@ -103,7 +106,9 @@ mod tests {
         // grapheme cluster after "AAAA" but not the rest of it, splitting the word
         // across two rows. The word-aware wrap must keep it whole on row 2 instead.
         let word = "ประเทศ"; // in thai_words.txt verbatim
-        let prefix = "AAAA";
+                             // The width must hold the whole word (6 cells), or it is hard-broken: with
+                             // "AAAA" the test ran at width 5 and passed only through the old floor of 8.
+        let prefix = "AAAAAA";
         let first_cluster_w = word.graphemes(true).next().unwrap().width() as u16;
         let width = prefix.width() as u16 + first_cluster_w;
         let rows = wrap(&[Span::raw(format!("{prefix}{word}"))], width);
