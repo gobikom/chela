@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chela-policy = { workspace = true }
 libc = { workspace = true }
 # chela#516: MCP Streamable HTTP transport. Same call as `libc` above — both are
 # already in the tree via chela-providers/chela-tools, so the direct edges add no

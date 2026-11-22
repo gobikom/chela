@@ -49,8 +49,8 @@ use serde_json::{json, Value};
 
 use crate::bash::{BashCommandInput, BashCommandOutput};
 use crate::file_ops::{
-    edit_file, fingerprint_confined, glob_search, grep_search, read_file_fingerprinted, write_file,
-    write_file_with_ctx, ConfinementContext, GrepSearchInput,
+    edit_file_with_ctx, fingerprint_confined_with_ctx, glob_search_with_ctx, grep_search_with_ctx,
+    read_file_fingerprinted_with_ctx, write_file_with_ctx, ConfinementContext, GrepSearchInput,
 };
 use crate::http::HttpFetchInput;
 
@@ -283,11 +283,13 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::WorkspaceWrite,
         },
-        // chela#290: spec verbatim from the vendored surface; implementation
-        // canonicalizes and confines every match (file_ops::glob_search).
+        // chela#290: spec from the vendored surface, plus the dirs-only note (chela#934);
+        // implementation canonicalizes and confines every match (file_ops::glob_search).
         ToolSpec {
             name: "glob_search".to_string(),
-            description: "Find files by glob pattern.".to_string(),
+            description: "Find files by glob pattern. A trailing `/` or a final `**` matches \
+                directories only, so use `dir/**/*` for files."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -696,13 +698,17 @@ pub(crate) fn execute_tool(
     confinement: Option<&ConfinementContext>,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
+    // chela#934: every file tool resolves against this one context (bash never sees it).
+    let ctx = || confinement_or_workspace(confinement);
     match name {
         "bash" => from_value::<BashCommandInput>(input)
             .and_then(|i| run_bash(i, max_chars, None, &SandboxGh::default()))
             .map(not_file_scoped),
-        "read_file" => from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars)),
+        "read_file" => {
+            from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars, &ctx()?))
+        }
         "read_files" => from_value::<read_files::ReadFilesInput>(input)
-            .and_then(read_files::run_read_files)
+            .and_then(|i| read_files::run_read_files(i, &ctx()?))
             .map(|text| {
                 (
                     truncate_output(text, max_chars),
@@ -710,16 +716,16 @@ pub(crate) fn execute_tool(
                 )
             }),
         "edit_file" => from_value::<EditFileInput>(input)
-            .and_then(|i| run_edit_file(i, max_chars))
+            .and_then(|i| run_edit_file(i, max_chars, &ctx()?))
             .map(not_file_scoped),
         "grep_search" => from_value::<GrepSearchInput>(input)
-            .and_then(|i| run_grep_search(i, max_chars))
+            .and_then(|i| run_grep_search(i, max_chars, &ctx()?))
             .map(not_file_scoped),
         "write_file" => from_value::<WriteFileInput>(input)
-            .and_then(|i| run_write_file(i, max_chars, confinement))
+            .and_then(|i| run_write_file(i, max_chars, &ctx()?))
             .map(not_file_scoped),
         "glob_search" => from_value::<GlobSearchInput>(input)
-            .and_then(|i| run_glob_search(i, max_chars))
+            .and_then(|i| run_glob_search(i, max_chars, &ctx()?))
             .map(not_file_scoped),
         "http_fetch" => from_value::<HttpFetchInput>(input)
             .and_then(|i| run_http_fetch(i, max_chars, allow_private_fetch))
@@ -745,13 +751,30 @@ pub(crate) fn execute_tool(
 ///
 /// A missing or non-string `path` yields `Unavailable`, which is a MISS: a call
 /// whose input will not deserialise is not one to serve from cache.
-fn witness_for_lookup(tool_name: &str, input: &Value) -> ContentWitness {
+fn witness_for_lookup(
+    tool_name: &str,
+    input: &Value,
+    confinement: Option<&ConfinementContext>,
+) -> ContentWitness {
     if tool_name != "read_file" {
         return ContentWitness::NotFileScoped;
     }
-    match input.get("path").and_then(Value::as_str) {
-        Some(path) => fingerprint_confined(path),
-        None => ContentWitness::Unavailable,
+    match (
+        input.get("path").and_then(Value::as_str),
+        confinement_or_workspace(confinement),
+    ) {
+        (Some(path), Ok(ctx)) => fingerprint_confined_with_ctx(path, &ctx),
+        _ => ContentWitness::Unavailable,
+    }
+}
+
+/// The executor's confinement context, or workspace-only when none was set (chela#934).
+fn confinement_or_workspace(
+    confinement: Option<&ConfinementContext>,
+) -> Result<ConfinementContext, String> {
+    match confinement {
+        Some(ctx) => Ok(ctx.clone()),
+        None => ConfinementContext::workspace_only().map_err(io_to_string),
     }
 }
 
@@ -785,24 +808,31 @@ fn run_bash(
 fn run_read_file(
     input: ReadFileInput,
     max_chars: usize,
+    ctx: &ConfinementContext,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     // The fingerprint rides with the read — same open handle, taken before the
     // bytes — so the state recorded for this entry describes the content this
     // call actually returned. See `read_file_fingerprinted` for why a separate
     // stat here would manufacture the assurance the guard exists to remove.
     let (output, witness) =
-        read_file_fingerprinted(&input.path, input.offset, input.limit).map_err(io_to_string)?;
+        read_file_fingerprinted_with_ctx(&input.path, input.offset, input.limit, ctx)
+            .map_err(io_to_string)?;
     render(&output, max_chars).map(|rendered| (rendered, witness))
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_edit_file(input: EditFileInput, max_chars: usize) -> Result<RenderedOutput, String> {
+fn run_edit_file(
+    input: EditFileInput,
+    max_chars: usize,
+    ctx: &ConfinementContext,
+) -> Result<RenderedOutput, String> {
     render(
-        &edit_file(
+        &edit_file_with_ctx(
             &input.path,
             &input.old_string,
             &input.new_string,
             input.replace_all.unwrap_or(false),
+            ctx,
         )
         .map_err(io_to_string)?,
         max_chars,
@@ -810,23 +840,27 @@ fn run_edit_file(input: EditFileInput, max_chars: usize) -> Result<RenderedOutpu
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_grep_search(input: GrepSearchInput, max_chars: usize) -> Result<RenderedOutput, String> {
+fn run_grep_search(
+    input: GrepSearchInput,
+    max_chars: usize,
+    ctx: &ConfinementContext,
+) -> Result<RenderedOutput, String> {
     if input.head_limit == Some(0) {
         return Err("head_limit must be >= 1".to_string());
     }
-    render(&grep_search(&input).map_err(io_to_string)?, max_chars)
+    render(
+        &grep_search_with_ctx(&input, ctx).map_err(io_to_string)?,
+        max_chars,
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_write_file(
     input: WriteFileInput,
     max_chars: usize,
-    confinement: Option<&ConfinementContext>,
+    ctx: &ConfinementContext,
 ) -> Result<RenderedOutput, String> {
-    let result = match confinement {
-        Some(ctx) => write_file_with_ctx(&input.path, &input.content, ctx),
-        None => write_file(&input.path, &input.content),
-    };
+    let result = write_file_with_ctx(&input.path, &input.content, ctx);
     render(&result.map_err(io_to_string)?, max_chars)
 }
 
@@ -1284,9 +1318,13 @@ struct PhaseInfo {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_glob_search(input: GlobSearchInput, max_chars: usize) -> Result<RenderedOutput, String> {
+fn run_glob_search(
+    input: GlobSearchInput,
+    max_chars: usize,
+    ctx: &ConfinementContext,
+) -> Result<RenderedOutput, String> {
     render(
-        &glob_search(&input.pattern, input.path.as_deref()).map_err(io_to_string)?,
+        &glob_search_with_ctx(&input.pattern, input.path.as_deref(), ctx).map_err(io_to_string)?,
         max_chars,
     )
 }
@@ -2206,7 +2244,9 @@ impl ToolExecutor for ChelaToolExecutor {
             }
             let parsed: read_files::ReadFilesInput = serde_json::from_value(input_value.clone())
                 .map_err(|error| ToolError::new(error.to_string()))?;
-            let result = read_files::run_read_files(parsed).map_err(ToolError::new)?;
+            let ctx =
+                confinement_or_workspace(self.confinement.as_ref()).map_err(ToolError::new)?;
+            let result = read_files::run_read_files(parsed, &ctx).map_err(ToolError::new)?;
             let result = self.redact_if_needed(result);
             let max_chars = self.budgets.for_tool(tool_name);
             let rendered = truncate_output(result, max_chars);
@@ -2227,7 +2267,7 @@ impl ToolExecutor for ChelaToolExecutor {
         // question. It is computed here rather than inside the cache so that
         // `tool_cache.rs` performs no filesystem access — its module doc says so,
         // and the value it receives is opaque to it (chela#137 §2, AC6).
-        let now = witness_for_lookup(tool_name, &value);
+        let now = witness_for_lookup(tool_name, &value, self.confinement.as_ref());
         if let Some(stub) = self.cache.lookup(tool_name, &value, now) {
             return Ok(stub);
         }
@@ -7456,6 +7496,555 @@ mod tests {
         .expect("client builds with a bearer token");
         let mut boxed: Box<dyn chela_kernel::ApiClient> = Box::new(client);
         boxed.rollback_failed_turn(); // must not panic, must not end the world
+    }
+
+    // ------------------------------------- chela#934: file tools honour --trusted-path
+
+    /// Every confined file tool resolves against the executor's ONE
+    /// `ConfinementContext` (invariant SAME-CONFINEMENT-CONTEXT). The workspace
+    /// stays the test cwd (the crate dir); the trusted root and the "outside"
+    /// dir are scratch dirs under the temp dir, so no test here moves the cwd.
+    mod trusted_file_tools {
+        use super::super::{file_ops::ConfinementContext, ChelaToolExecutor};
+        use chela_kernel::ToolExecutor;
+        use serde_json::json;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const REFUSAL: &str = "not under any trusted path";
+
+        fn scratch(label: &str) -> PathBuf {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "chela-934-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            dir.canonicalize().expect("canonical scratch")
+        }
+
+        /// A trusted root holding `note.txt`, plus an untrusted sibling dir
+        /// holding `secret.txt` — the same shape for every tool.
+        struct Fixture {
+            root: PathBuf,
+            outside: PathBuf,
+        }
+
+        impl Fixture {
+            fn new(label: &str) -> Self {
+                let root = scratch(&format!("{label}-root"));
+                let outside = scratch(&format!("{label}-out"));
+                std::fs::write(root.join("note.txt"), "trusted needle\n").expect("seed");
+                std::fs::write(outside.join("secret.txt"), "outside needle\n").expect("seed");
+                Self { root, outside }
+            }
+
+            fn executor(&self) -> ChelaToolExecutor {
+                ChelaToolExecutor::new().with_confinement(
+                    ConfinementContext::with_trusted(vec![self.root.clone()]).expect("ctx"),
+                )
+            }
+
+            fn note(&self) -> String {
+                self.root.join("note.txt").to_string_lossy().into_owned()
+            }
+
+            fn secret(&self) -> String {
+                self.outside
+                    .join("secret.txt")
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        }
+
+        fn run(
+            executor: &mut ChelaToolExecutor,
+            tool: &str,
+            input: &serde_json::Value,
+        ) -> Result<String, String> {
+            executor
+                .execute(tool, &input.to_string())
+                .map_err(|e| e.to_string())
+        }
+
+        fn refused(result: Result<String, String>, what: &str) {
+            let error = result.expect_err(what);
+            assert!(error.contains(REFUSAL), "{what}: {error}");
+        }
+
+        #[cfg(unix)]
+        fn plant_escape_link(root: &Path, target: &Path) {
+            std::os::unix::fs::symlink(target, root.join("escape.txt")).expect("symlink");
+        }
+
+        #[test]
+        fn trusted_root_read_file() {
+            let fx = Fixture::new("read");
+            let mut ex = fx.executor();
+            let ok = run(&mut ex, "read_file", &json!({"path": fx.note()})).expect("trusted read");
+            assert!(ok.contains("trusted needle"), "{ok}");
+            refused(
+                run(&mut ex, "read_file", &json!({"path": fx.secret()})),
+                "outside read",
+            );
+        }
+
+        #[test]
+        fn trusted_root_read_files() {
+            let fx = Fixture::new("reads");
+            let mut ex = fx.executor();
+            let out = run(
+                &mut ex,
+                "read_files",
+                &json!({"files": [{"path": fx.note()}, {"path": fx.secret()}]}),
+            )
+            .expect("batch call itself succeeds");
+            let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
+            let rows = parsed["results"].as_array().expect("results array");
+            assert!(
+                rows[0]["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("trusted needle")),
+                "{out}"
+            );
+            assert!(
+                rows[1]["content"].is_null(),
+                "outside file must not be served: {out}"
+            );
+            assert!(
+                rows[1]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(REFUSAL)),
+                "{out}"
+            );
+        }
+
+        #[test]
+        fn trusted_root_edit_file() {
+            let fx = Fixture::new("edit");
+            let mut ex = fx.executor();
+            run(
+                &mut ex,
+                "edit_file",
+                &json!({"path": fx.note(), "old_string": "trusted", "new_string": "edited"}),
+            )
+            .expect("trusted edit");
+            let after = std::fs::read_to_string(fx.root.join("note.txt")).expect("read back");
+            assert_eq!(after, "edited needle\n");
+            refused(
+                run(
+                    &mut ex,
+                    "edit_file",
+                    &json!({"path": fx.secret(), "old_string": "outside", "new_string": "x"}),
+                ),
+                "outside edit",
+            );
+            let untouched = std::fs::read_to_string(fx.outside.join("secret.txt")).expect("read");
+            assert_eq!(untouched, "outside needle\n");
+        }
+
+        #[test]
+        fn trusted_root_grep_search() {
+            let fx = Fixture::new("grep");
+            #[cfg(unix)]
+            plant_escape_link(&fx.root, &fx.outside.join("secret.txt"));
+            let mut ex = fx.executor();
+            let out = run(
+                &mut ex,
+                "grep_search",
+                &json!({"pattern": "needle", "path": fx.root.to_string_lossy(), "output_mode": "content"}),
+            )
+            .expect("trusted grep");
+            assert!(out.contains("trusted needle"), "{out}");
+            assert!(
+                !out.contains("outside needle"),
+                "an outside match must be filtered: {out}"
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "grep_search",
+                    &json!({"pattern": "needle", "path": fx.outside.to_string_lossy()}),
+                ),
+                "outside grep",
+            );
+        }
+
+        #[test]
+        fn trusted_root_glob_search() {
+            let fx = Fixture::new("glob");
+            #[cfg(unix)]
+            plant_escape_link(&fx.root, &fx.outside.join("secret.txt"));
+            let mut ex = fx.executor();
+            let out = run(
+                &mut ex,
+                "glob_search",
+                &json!({"pattern": "*.txt", "path": fx.root.to_string_lossy()}),
+            )
+            .expect("trusted glob");
+            assert!(out.contains("note.txt"), "{out}");
+            assert!(
+                !out.contains("secret.txt"),
+                "an outside match must be filtered: {out}"
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "glob_search",
+                    &json!({"pattern": "*.txt", "path": fx.outside.to_string_lossy()}),
+                ),
+                "outside glob",
+            );
+        }
+
+        #[test]
+        fn fingerprint_uses_executor_ctx() {
+            let fx = Fixture::new("fp");
+            let mut ex = fx.executor();
+            let input = json!({"path": fx.note()});
+            run(&mut ex, "read_file", &input).expect("first read");
+            let second = run(&mut ex, "read_file", &input).expect("second read");
+            assert_eq!(
+                ex.cache_stats().hits,
+                1,
+                "the repeat read of an unchanged trusted file must be a cache hit: {second}"
+            );
+        }
+
+        #[test]
+        fn file_tools_agree_with_write_file_on_trusted_root() {
+            let fx = Fixture::new("agree");
+            let mut ex = fx.executor();
+            let path = fx.root.join("written.txt").to_string_lossy().into_owned();
+            let root = fx.root.to_string_lossy().into_owned();
+            run(
+                &mut ex,
+                "write_file",
+                &json!({"path": path, "content": "agree needle\n"}),
+            )
+            .expect("write");
+            run(&mut ex, "read_file", &json!({"path": path})).expect("read");
+            run(&mut ex, "read_files", &json!({"files": [{"path": path}]})).expect("read_files");
+            run(
+                &mut ex,
+                "edit_file",
+                &json!({"path": path, "old_string": "agree", "new_string": "agreed"}),
+            )
+            .expect("edit");
+            let grep = run(
+                &mut ex,
+                "grep_search",
+                &json!({"pattern": "agreed", "path": root}),
+            )
+            .expect("grep");
+            assert!(grep.contains("written.txt"), "{grep}");
+            let glob = run(
+                &mut ex,
+                "glob_search",
+                &json!({"pattern": "written.*", "path": root}),
+            )
+            .expect("glob");
+            assert!(glob.contains("written.txt"), "{glob}");
+
+            let out_path = fx.outside.join("w.txt").to_string_lossy().into_owned();
+            let out_dir = fx.outside.to_string_lossy().into_owned();
+            refused(
+                run(
+                    &mut ex,
+                    "write_file",
+                    &json!({"path": out_path, "content": "x"}),
+                ),
+                "write",
+            );
+            refused(
+                run(&mut ex, "read_file", &json!({"path": fx.secret()})),
+                "read",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "read_files",
+                    &json!({"files": [{"path": fx.secret()}]}),
+                ),
+                "read_files",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "edit_file",
+                    &json!({"path": fx.secret(), "old_string": "o", "new_string": "x"}),
+                ),
+                "edit",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "grep_search",
+                    &json!({"pattern": "x", "path": out_dir}),
+                ),
+                "grep",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "glob_search",
+                    &json!({"pattern": "*", "path": out_dir}),
+                ),
+                "glob",
+            );
+        }
+
+        /// Review r1 (#934): a symlink inside the trusted root that points outside it, passed
+        /// DIRECTLY as the path, is refused by read_file, edit_file and grep_search (the
+        /// directory walk skips symlinks, so only a direct path exercises the check).
+        #[cfg(unix)]
+        #[test]
+        fn trusted_root_symlink_escape_is_refused_directly() {
+            let fx = Fixture::new("symlink");
+            plant_escape_link(&fx.root, &fx.outside.join("secret.txt"));
+            let link = fx.root.join("escape.txt").to_string_lossy().into_owned();
+            let mut ex = fx.executor();
+            refused(
+                run(&mut ex, "read_file", &json!({"path": link})),
+                "read via symlink",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "edit_file",
+                    &json!({"path": link, "old_string": "outside", "new_string": "x"}),
+                ),
+                "edit via symlink",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "grep_search",
+                    &json!({"pattern": "needle", "path": link, "output_mode": "content"}),
+                ),
+                "grep via symlink",
+            );
+            let untouched = std::fs::read_to_string(fx.outside.join("secret.txt")).expect("read");
+            assert_eq!(untouched, "outside needle\n");
+        }
+
+        /// Review r1 (#934): `{root}/../outside/secret.txt` lexically starts under the trusted
+        /// root but resolves outside it; every file tool refuses it, and a `../*` glob is
+        /// refused with a trusted root set.
+        #[test]
+        fn trusted_root_dotdot_escape_is_refused() {
+            let fx = Fixture::new("dotdot");
+            let name = fx.outside.file_name().expect("name").to_string_lossy();
+            let escape = format!("{}/../{name}/secret.txt", fx.root.display());
+            let mut ex = fx.executor();
+            refused(
+                run(&mut ex, "read_file", &json!({"path": escape})),
+                "read ..",
+            );
+            refused(
+                run(&mut ex, "read_files", &json!({"files": [{"path": escape}]})),
+                "read_files ..",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "edit_file",
+                    &json!({"path": escape, "old_string": "outside", "new_string": "x"}),
+                ),
+                "edit ..",
+            );
+            refused(
+                run(
+                    &mut ex,
+                    "grep_search",
+                    &json!({"pattern": "needle", "path": escape}),
+                ),
+                "grep ..",
+            );
+            let glob = run(
+                &mut ex,
+                "glob_search",
+                &json!({"pattern": "../*", "path": fx.root.to_string_lossy()}),
+            )
+            .expect_err("glob ..");
+            assert!(glob.contains("not allowed"), "{glob}");
+            let untouched = std::fs::read_to_string(fx.outside.join("secret.txt")).expect("read");
+            assert_eq!(untouched, "outside needle\n");
+        }
+
+        /// chela#934 QA (AC1): a directory symlink inside the trusted root that points at an
+        /// outside dir is never descended. Proof that the outside tree is not read: the
+        /// result (every field but the wall-clock `durationMs`) is identical for an outside
+        /// dir of 1 or 5 files and for one made unreadable (chmod 000), with no error and
+        /// nothing in `skipped`. A walk that entered it would count those files as skipped,
+        /// and would report the in-root note.txt a second time through `door/back`.
+        #[cfg(unix)]
+        #[test]
+        fn glob_dir_symlink_out_of_trusted_root_leaks_nothing() {
+            use std::os::unix::fs::PermissionsExt;
+            let glob_with_outside_files = |n: usize, unreadable: bool| -> Vec<serde_json::Value> {
+                let fx = Fixture::new(&format!("globdir{n}{unreadable}"));
+                for i in 0..n {
+                    std::fs::write(fx.outside.join(format!("leak{i}.txt")), "x").expect("seed");
+                }
+                std::os::unix::fs::symlink(&fx.outside, fx.root.join("door")).expect("dir link");
+                // A way back in: a walk that entered `door` would report note.txt twice.
+                std::os::unix::fs::symlink(fx.root.join("note.txt"), fx.outside.join("back"))
+                    .expect("back link");
+                let mode = |m| std::fs::Permissions::from_mode(m);
+                if unreadable {
+                    std::fs::set_permissions(&fx.outside, mode(0o000)).expect("chmod 000");
+                }
+                let mut ex = fx.executor();
+                let out = run(
+                    &mut ex,
+                    "glob_search",
+                    &json!({"pattern": "**/*", "path": fx.root.to_string_lossy()}),
+                );
+                std::fs::set_permissions(&fx.outside, mode(0o755)).expect("restore");
+                let out = out.expect("glob");
+                assert!(!out.contains("leak") && !out.contains("secret"), "{out}");
+                let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
+                assert_eq!(parsed["skipped"], json!(0), "{out}");
+                assert_eq!(
+                    out.matches("note.txt").count(),
+                    1,
+                    "note.txt exactly once: {out}"
+                );
+                let root = fx.root.to_string_lossy().into_owned();
+                ["filenames", "numFiles", "skipped", "truncated"]
+                    .iter()
+                    .map(|key| {
+                        let field = parsed[*key].to_string().replace(&root, "ROOT");
+                        serde_json::from_str(&field).expect("field")
+                    })
+                    .collect()
+            };
+            let one = glob_with_outside_files(1, false);
+            assert_eq!(one, glob_with_outside_files(5, false));
+            assert_eq!(one, glob_with_outside_files(5, true));
+        }
+
+        /// Review r4 I1: a `./` prefix matches under a trusted root too.
+        #[test]
+        fn glob_dot_slash_prefix_still_matches() {
+            let fx = Fixture::new("dotslash");
+            std::fs::create_dir_all(fx.root.join("src")).expect("src");
+            std::fs::write(fx.root.join("src/a.rs"), "a").expect("seed");
+            let mut ex = fx.executor();
+            for pattern in ["./src/*.rs", "./**/*.rs"] {
+                let out = run(
+                    &mut ex,
+                    "glob_search",
+                    &json!({"pattern": pattern, "path": fx.root.to_string_lossy()}),
+                )
+                .expect("glob");
+                assert!(out.contains("src/a.rs"), "{pattern}: {out}");
+            }
+        }
+
+        /// Review r4 I2: with equal mtimes, the 100 kept matches and their order follow the
+        /// file names, so truncation is deterministic.
+        #[test]
+        fn glob_truncation_is_filename_ordered_for_equal_mtimes() {
+            let fx = Fixture::new("order");
+            let dir = fx.root.join("many");
+            std::fs::create_dir_all(&dir).expect("dir");
+            let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+            // Written in reverse so creation order cannot stand in for name order.
+            for i in (0..105).rev() {
+                let path = dir.join(format!("f{i:03}.txt"));
+                std::fs::write(&path, "x").expect("seed");
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_modified(stamp))
+                    .expect("mtime");
+            }
+            let mut ex = fx.executor();
+            let out = run(
+                &mut ex,
+                "glob_search",
+                &json!({"pattern": "many/*.txt", "path": fx.root.to_string_lossy()}),
+            )
+            .expect("glob");
+            let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
+            let want: Vec<String> = (0..100)
+                .map(|i| {
+                    dir.join(format!("f{i:03}.txt"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(parsed["filenames"], json!(want));
+            assert_eq!(parsed["truncated"], json!(true));
+        }
+
+        #[test]
+        fn no_ctx_file_tools_stay_workspace_only() {
+            let fx = Fixture::new("noctx");
+            let mut ex = ChelaToolExecutor::new();
+            let root = fx.root.to_string_lossy().into_owned();
+            let escape = "path escapes the workspace";
+            for (tool, input) in [
+                ("read_file", json!({"path": fx.note()})),
+                (
+                    "edit_file",
+                    json!({"path": fx.note(), "old_string": "trusted", "new_string": "x"}),
+                ),
+                ("grep_search", json!({"pattern": "needle", "path": root})),
+                ("glob_search", json!({"pattern": "*.txt", "path": root})),
+                ("write_file", json!({"path": fx.note(), "content": "x"})),
+            ] {
+                let error = run(&mut ex, tool, &input).expect_err(tool);
+                assert!(error.contains(escape), "{tool}: {error}");
+            }
+            let batch = run(
+                &mut ex,
+                "read_files",
+                &json!({"files": [{"path": fx.note()}]}),
+            )
+            .expect_err("read_files");
+            assert!(batch.contains(escape), "read_files: {batch}");
+            let kept = std::fs::read_to_string(fx.root.join("note.txt")).expect("read");
+            assert_eq!(kept, "trusted needle\n");
+        }
+
+        #[test]
+        fn two_executors_do_not_share_roots() {
+            let a = Fixture::new("two-a");
+            let b = Fixture::new("two-b");
+            let mut ex_a = a.executor();
+            let mut ex_b = b.executor();
+            run(&mut ex_a, "read_file", &json!({"path": a.note()})).expect("A reads RA");
+            run(&mut ex_b, "read_file", &json!({"path": b.note()})).expect("B reads RB");
+            refused(
+                run(&mut ex_a, "read_file", &json!({"path": b.note()})),
+                "A must not read RB",
+            );
+            refused(
+                run(&mut ex_b, "read_file", &json!({"path": a.note()})),
+                "B must not read RA",
+            );
+        }
+
+        #[test]
+        fn read_only_preset_refuses_trusted_edit() {
+            let fx = Fixture::new("ro");
+            let mut ex = fx
+                .executor()
+                .with_sandbox_preset(Some(chela_kernel::config::SandboxPreset::ReadOnly));
+            let error = run(
+                &mut ex,
+                "edit_file",
+                &json!({"path": fx.note(), "old_string": "trusted", "new_string": "x"}),
+            )
+            .expect_err("read-only preset refuses edits, trusted root or not");
+            assert!(error.contains("read-only"), "{error}");
+            let kept = std::fs::read_to_string(fx.root.join("note.txt")).expect("read");
+            assert_eq!(kept, "trusted needle\n");
+        }
     }
 }
 

@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::file_ops::read_file_fingerprinted;
+use crate::file_ops::{read_file_fingerprinted_with_ctx, ConfinementContext};
 
 const MAX_FILES: usize = 10;
 const MAX_TOTAL_CHARS: usize = 24_000;
@@ -39,7 +39,10 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
     }
 }
 
-pub(crate) fn run_read_files(input: ReadFilesInput) -> Result<String, String> {
+pub(crate) fn run_read_files(
+    input: ReadFilesInput,
+    ctx: &ConfinementContext,
+) -> Result<String, String> {
     if input.files.is_empty() {
         return Err("read_files: files array must not be empty".to_string());
     }
@@ -62,7 +65,7 @@ pub(crate) fn run_read_files(input: ReadFilesInput) -> Result<String, String> {
             continue;
         }
 
-        match read_file_fingerprinted(&entry.path, entry.offset, entry.limit) {
+        match read_file_fingerprinted_with_ctx(&entry.path, entry.offset, entry.limit, ctx) {
             Ok((output, _witness)) => {
                 let content = &output.file.content;
                 let lines = output.file.num_lines;

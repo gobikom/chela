@@ -203,16 +203,15 @@ fn fingerprint_of(metadata: &std::fs::Metadata) -> ContentWitness {
 /// the metadata comes from the handle actually opened rather than from a path
 /// that could resolve elsewhere a moment later.
 ///
-/// The INSERT side is different and stricter — see [`read_file_fingerprinted`].
+/// The INSERT side is different and stricter — see [`read_file_fingerprinted_with_ctx`].
+///
+/// chela#934: resolved against the executor's confinement context.
 #[must_use]
-pub fn fingerprint_confined(path: &str) -> ContentWitness {
+pub fn fingerprint_confined_with_ctx(path: &str, ctx: &ConfinementContext) -> ContentWitness {
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let Ok(ctx) = ConfinementContext::workspace_only() else {
-        return ContentWitness::Unavailable;
-    };
-    match open_confined(path, &ctx) {
+    match open_confined(path, ctx) {
         Ok((file, _)) => match file.metadata() {
             Ok(metadata) => match fingerprint_of(&metadata) {
                 ContentWitness::Fingerprint(fp) => {
@@ -242,12 +241,24 @@ pub fn fingerprint_confined(path: &str) -> ContentWitness {
 ///
 /// A residual window remains — unavoidable without file locking — but it is as
 /// narrow as the read itself.
+#[cfg(test)]
 pub fn read_file_fingerprinted(
     path: &str,
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> io::Result<(ReadFileOutput, ContentWitness)> {
-    let (mut file, absolute_path) = open_confined(path, &ConfinementContext::workspace_only()?)?;
+    read_file_fingerprinted_with_ctx(path, offset, limit, &ConfinementContext::workspace_only()?)
+}
+
+/// chela#934: the `read_file_fingerprinted` contract above, against the executor's
+/// confinement context. The workspace-only wrapper is test-only.
+pub fn read_file_fingerprinted_with_ctx(
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    ctx: &ConfinementContext,
+) -> io::Result<(ReadFileOutput, ContentWitness)> {
+    let (mut file, absolute_path) = open_confined(path, ctx)?;
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -289,6 +300,7 @@ pub fn read_file_fingerprinted(
 /// Kept so the many callers that do not care about cache freshness read the same
 /// way the cached path does — one implementation, one open handle, no second
 /// code path to drift.
+#[cfg(test)]
 pub fn read_file(
     path: &str,
     offset: Option<usize>,
@@ -297,16 +309,28 @@ pub fn read_file(
     read_file_fingerprinted(path, offset, limit).map(|(output, _)| output)
 }
 
+#[cfg(test)]
 pub fn edit_file(
     path: &str,
     old_string: &str,
     new_string: &str,
     replace_all: bool,
 ) -> io::Result<EditFileOutput> {
+    let ctx = ConfinementContext::workspace_only()?;
+    edit_file_with_ctx(path, old_string, new_string, replace_all, &ctx)
+}
+
+/// chela#934: `edit_file` against the executor's confinement context.
+pub fn edit_file_with_ctx(
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    ctx: &ConfinementContext,
+) -> io::Result<EditFileOutput> {
     // Read AND write through one verified handle. Re-opening by path to write would
     // reintroduce the same check-then-use gap this function just closed for the read.
-    let (mut file, absolute_path) =
-        open_confined_for_write(path, &ConfinementContext::workspace_only()?)?;
+    let (mut file, absolute_path) = open_confined_for_write(path, ctx)?;
     let mut original_file = String::new();
     file.read_to_string(&mut original_file)?;
     if old_string == new_string {
@@ -353,16 +377,25 @@ pub fn edit_file(
     })
 }
 
+#[cfg(test)]
 pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
+    grep_search_with_ctx(input, &ConfinementContext::workspace_only()?)
+}
+
+/// chela#934: `grep_search` against the executor's confinement context; every match is
+/// re-verified against the same context, not only the search root.
+pub fn grep_search_with_ctx(
+    input: &GrepSearchInput,
+    ctx: &ConfinementContext,
+) -> io::Result<GrepSearchOutput> {
     // An explicit path is confined by `normalize_path`; the default is the workspace root
     // itself, canonicalized so the walk below stays inside it.
-    let ctx = ConfinementContext::workspace_only()?;
     let base_path = input
         .path
         .as_deref()
-        .map(|p| normalize_path(p, &ctx))
+        .map(|p| normalize_path(p, ctx))
         .transpose()?
-        .map_or_else(workspace_root, Ok)?;
+        .unwrap_or_else(|| ctx.root.clone());
 
     let regex = RegexBuilder::new(&input.pattern)
         .case_insensitive(input.case_insensitive.unwrap_or(false))
@@ -395,7 +428,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 
         // Verified read: the walk stays inside the confined root, but each individual
         // open still has to prove the handle is the object the path named.
-        let Some(file_contents) = read_confined_file(&file_path) else {
+        let Some(file_contents) = read_confined_file(&file_path, ctx) else {
             skipped += 1;
             continue;
         };
@@ -474,22 +507,32 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 /// chela#290: find files by glob pattern inside the workspace, newest first,
 /// capped at 100 results.
 ///
-/// Derived from upstream `glob_search` with three security/observability
+/// Derived from upstream `glob_search` with these security/observability
 /// changes: (1) absolute patterns and patterns containing `..` are REFUSED
-/// before traversal starts — the glob engine never reads outside the workspace;
-/// (2) every match is CANONICALIZED and verified against the workspace root
-/// before it is returned, so symlinks whose target sits outside are not
-/// reported; (3) candidates dropped by that filter are COUNTED in
-/// [`GlobSearchOutput::skipped`] and logged to stderr — an I/O permission error
-/// is distinguishable from "no matches".
+/// before traversal starts; (2) traversal is chela's own `glob`-style walk from the
+/// search base (chela#934, [`GlobWalk`]): every directory is canonicalized and
+/// confined before it is entered, so a directory symlink that points outside the
+/// roots is never read, and a symlink cycle ends; (3) every match, including a symlink to a file, is CANONICALIZED and
+/// verified against the roots before it is returned; (4) candidates dropped by
+/// that filter are COUNTED in [`GlobSearchOutput::skipped`] and logged to
+/// stderr — an I/O permission error is distinguishable from "no matches".
+#[cfg(test)]
 pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+    glob_search_with_ctx(pattern, path, &ConfinementContext::workspace_only()?)
+}
+
+/// chela#934: the `glob_search` contract above, against the executor's confinement
+/// context; each match is confined with the same context.
+pub fn glob_search_with_ctx(
+    pattern: &str,
+    path: Option<&str>,
+    ctx: &ConfinementContext,
+) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
-    let root = workspace_root()?;
-    let ctx = ConfinementContext::workspace_only()?;
     let base_dir = path
-        .map(|p| normalize_path(p, &ctx))
+        .map(|p| normalize_path(p, ctx))
         .transpose()?
-        .unwrap_or_else(|| root.clone());
+        .unwrap_or_else(|| ctx.root.clone());
 
     // Cycle 2: traversal itself is confined, not just the results. An
     // ABSOLUTE pattern points the glob engine anywhere on disk (its matches
@@ -514,27 +557,107 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
         ));
     }
 
-    let search_pattern = base_dir.join(pattern).to_string_lossy().into_owned();
-
-    let entries = glob::glob(&search_pattern)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-
+    // Split as `glob` 0.3 did (`split_terminator` on separators), so a `.` or an empty
+    // component (`a//b`) stays a component: a literal one is joined and must resolve
+    // to a directory (`a.rs/.` is no match), and after `**` it never matches a name.
+    let invalid =
+        |error: glob::PatternError| io::Error::new(io::ErrorKind::InvalidInput, error.to_string());
+    let parts: Vec<String> = pattern
+        .split_terminator(std::path::is_separator)
+        .map(str::to_owned)
+        .collect();
+    // Leading literal components are joined and stat-ed, never listed, as `glob` did: a
+    // searchable but unreadable directory on the way still resolves.
+    let literal = parts
+        .iter()
+        .take_while(|part| !part.contains(['*', '?', '[']))
+        .count();
+    let tail = &parts[literal..];
+    // Per-component patterns, matched one path component at a time as `glob` did.
+    let components = tail
+        .iter()
+        .map(|c| Pattern::new(c))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    // `glob` matched component by component, so `*` never crossed a `/`.
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    // In `glob`, a trailing separator or a terminal `**` matches directories only, so
+    // such a pattern can never yield a file. The legacy `base.join("")` ended in a
+    // separator, so an empty pattern is one too (even with a file as the base).
+    let dirs_only = pattern.is_empty()
+        || pattern.ends_with('/')
+        || parts.last().is_some_and(|last| last == "**");
     // Canonicalize each match and verify confinement before it can be
     // returned. Unreadable/unresolvable candidates are COUNTED, not silently
     // dropped (cycle 2): an I/O permission error must be distinguishable from
-    // "no matches" in the output the model reads.
+    // "no matches" in the output the model reads. That includes a walk error,
+    // such as an unreadable directory the pattern would descend into, and an
+    // in-root literal component that exists but cannot be resolved (EACCES, ELOOP).
     let mut skipped = 0usize;
-    let mut matches: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|candidate| candidate.is_file())
-        .filter_map(|candidate| match candidate.canonicalize() {
-            Ok(canonical) if canonical.starts_with(&root) => Some(canonical),
-            _ => {
-                skipped += 1;
-                None
+    let mut matches: Vec<PathBuf> = Vec::new();
+    // The literal prefix is resolved one component at a time and each step is confined
+    // at once, so nothing below the first component outside the roots is ever stat-ed
+    // (an outside link is refused like an outside search base, and `skipped` cannot
+    // probe whether outside paths exist). Only the final component of a fully literal
+    // pattern may point outside: as `glob` + `is_file`, an outside regular file counts.
+    let resolved = 'resolve: {
+        if dirs_only {
+            break 'resolve None;
+        }
+        let mut current = base_dir.clone();
+        for (index, part) in parts[..literal].iter().enumerate() {
+            let last = tail.is_empty() && index + 1 == literal;
+            current = match current.join(part).canonicalize() {
+                Ok(next) => match confine(&next, ctx) {
+                    Ok(inside) => inside,
+                    Err(_) if last => {
+                        skipped += usize::from(next.is_file());
+                        break 'resolve None;
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    break 'resolve None
+                }
+                Err(_) => {
+                    skipped += 1;
+                    break 'resolve None;
+                }
+            };
+        }
+        Some(current)
+    };
+    match resolved {
+        None => {}
+        Some(file) if tail.is_empty() => {
+            if file.is_file() {
+                matches.push(file);
             }
-        })
-        .collect();
+        }
+        Some(walk_root) => {
+            let mut walk = GlobWalk {
+                parts: tail,
+                patterns: &components,
+                options,
+                ctx,
+                ancestors: Vec::new(),
+                unreadable: HashSet::new(),
+                found: Vec::new(),
+                skipped: 0,
+            };
+            walk.fill(&walk_root, 0);
+            skipped += walk.skipped;
+            matches = walk.found;
+        }
+    }
     if skipped > 0 {
         eprintln!(
             "[glob_search] {skipped} candidate(s) skipped: unreadable or outside the workspace"
@@ -562,6 +685,124 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
         truncated,
         skipped,
     })
+}
+
+/// chela#934: the `glob` 0.3 walk (one pattern component at a time) with every
+/// descent confined, yielding in `glob`'s order (its LIFO todo stack, replayed by
+/// recursion): a listed directory's entries go in ascending name order; under `**`
+/// each entry is first matched against the next component (anything that pushes runs
+/// first) and, if a directory, its own entries follow before the next sibling. So with
+/// equal mtimes the cap keeps the same 100 as `glob`. A literal component is looked
+/// up, never listed. A name that is not UTF-8 never matches, but `**` still enters
+/// such a directory, as `glob` does. A directory, symlinked or not, is canonicalized
+/// and confined before it is entered: one outside the roots is skipped quietly and
+/// nothing below it is read. A (directory, component) pair already on the current
+/// descent ends a symlink cycle. Nothing else is deduplicated: a file reached by two
+/// paths (two aliases, or two ways for `**` to match) is returned twice, as `glob`
+/// did. Unlike `glob`, a `.*` never matches the
+/// virtual `.` or `..`, which would escape the base (`..` is refused).
+struct GlobWalk<'a> {
+    parts: &'a [String],
+    patterns: &'a [Pattern],
+    options: glob::MatchOptions,
+    ctx: &'a ConfinementContext,
+    ancestors: Vec<(PathBuf, usize)>,
+    unreadable: HashSet<PathBuf>,
+    found: Vec<PathBuf>,
+    skipped: usize,
+}
+
+impl GlobWalk<'_> {
+    /// `glob`'s `fill_todo`: matches `parts[index..]` below `path`, entering it only
+    /// when it resolves to a directory inside the roots.
+    fn fill(&mut self, path: &Path, index: usize) {
+        let dir = match path.canonicalize() {
+            Ok(dir) if confine(&dir, self.ctx).is_ok() && dir.is_dir() => dir,
+            Ok(_) => return,
+            Err(error) => return self.unresolved(path, &error),
+        };
+        if self.ancestors.contains(&(dir.clone(), index)) {
+            return;
+        }
+        self.ancestors.push((dir.clone(), index));
+        let part = self.parts[index].as_str();
+        let last = index + 1 == self.parts.len();
+        if !part.contains(['*', '?', '[']) {
+            let next = dir.join(part);
+            if last {
+                self.candidate(&next);
+            } else {
+                self.fill(&next, index + 1);
+            }
+        } else if let Ok(entries) = fs::read_dir(&dir) {
+            let mut entries: Vec<fs::DirEntry> = entries
+                .filter_map(|entry| entry.inspect_err(|_| self.skipped += 1).ok())
+                .collect();
+            entries.sort_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let plain_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+                self.entry(&entry.path(), plain_file, index);
+            }
+        } else {
+            // A directory listed for two components is counted once.
+            self.skipped += usize::from(self.unreadable.insert(dir));
+        }
+        self.ancestors.pop();
+    }
+
+    /// `glob`'s pop of a listed entry at `index`.
+    fn entry(&mut self, path: &Path, plain_file: bool, mut index: usize) {
+        let mut contents = None;
+        if self.parts[index] == "**" {
+            while self.parts.get(index + 1).is_some_and(|part| part == "**") {
+                index += 1;
+            }
+            if !plain_file {
+                contents = Some(index);
+            }
+            index += 1;
+        }
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| self.patterns[index].matches_with(name, self.options)) {
+            if index + 1 == self.parts.len() {
+                self.candidate(path);
+            } else if !plain_file {
+                self.fill(path, index + 1);
+            }
+        }
+        if let Some(index) = contents {
+            self.fill(path, index);
+        }
+    }
+
+    /// Counts `path` (always in-root: its parent is a confined directory) when it exists
+    /// but cannot be resolved, e.g. below a mode-000 directory. NotFound and
+    /// NotADirectory are plain no-matches. A symlink whose resolution fails (dangling,
+    /// outside, or into an unreadable in-root directory) is silent by design, so an
+    /// outside link target is never probed.
+    fn unresolved(&mut self, path: &Path, error: &io::Error) {
+        let silent = |kind| matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+        let counted = !silent(error.kind())
+            && match path.symlink_metadata() {
+                Ok(meta) => !meta.is_symlink(),
+                Err(inner) => !silent(inner.kind()),
+            };
+        self.skipped += usize::from(counted);
+    }
+
+    /// As `glob` + `is_file`: a file match is canonicalized and confined; one that
+    /// resolves outside the roots is counted, as is an in-root one that cannot be read.
+    fn candidate(&mut self, path: &Path) {
+        match path.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return,
+            Err(error) => return self.unresolved(path, &error),
+        }
+        match path.canonicalize() {
+            Ok(file) if confine(&file, self.ctx).is_ok() => self.found.push(file),
+            _ => self.skipped += 1,
+        }
+    }
 }
 
 fn collect_search_files(base_path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -1152,10 +1393,9 @@ fn same_object(_handle: &fs::Metadata, _path: &fs::Metadata) -> Result<(), ()> {
 ///
 /// Used by `grep_search`, which walks a confined tree. Returns `None` when the file cannot
 /// be read or fails verification, matching the walk's skip-and-continue behaviour.
-fn read_confined_file(path: &Path) -> Option<String> {
-    let ctx = ConfinementContext::workspace_only().ok()?;
+fn read_confined_file(path: &Path, ctx: &ConfinementContext) -> Option<String> {
     let file = File::open(path).ok()?;
-    verify_handle_matches_path(&file, path, &ctx).ok()?;
+    verify_handle_matches_path(&file, path, ctx).ok()?;
     let mut buffer = String::new();
     let mut file = file;
     file.read_to_string(&mut buffer).ok()?;
@@ -1701,6 +1941,570 @@ mod tests {
         });
     }
 
+    /// Review r4 I1: a `./` prefix still matches, with and without `**`.
+    #[test]
+    fn glob_dot_slash_prefix_still_matches() {
+        in_workspace("glob-dot-slash", |root| {
+            seed(root, "src/a.rs", "a");
+            for pattern in ["./src/*.rs", "./**/*.rs"] {
+                let output = glob_search(pattern, None).expect("glob should succeed");
+                assert_eq!(output.num_files, 1, "{pattern}: {:?}", output.filenames);
+                assert_eq!(output.skipped, 0, "{pattern}");
+            }
+        });
+    }
+
+    /// Review r4 S1: an unreadable directory inside the workspace is counted in `skipped`,
+    /// not silently dropped. Skipped when running as root, which can read it anyway.
+    #[cfg(unix)]
+    #[test]
+    fn glob_counts_an_unreadable_in_root_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        in_workspace("glob-unreadable", |root| {
+            seed(root, "locked/inner.txt", "x");
+            let locked = root.join("locked");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let output = glob_search("**/*.txt", None);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            if !readable_anyway {
+                assert_eq!(output.expect("glob").skipped, 1);
+            }
+        });
+    }
+
+    /// Codex r4: a trailing separator or a terminal `**` matches directories only in
+    /// `glob`, so neither yields a file.
+    #[test]
+    fn glob_dirs_only_patterns_match_no_files() {
+        in_workspace("glob-dirs-only", |root| {
+            seed(root, "src/a.rs", "a");
+            for pattern in ["src/*.rs/", "src/**"] {
+                let output = glob_search(pattern, None).expect("glob should succeed");
+                assert_eq!(output.num_files, 0, "{pattern}: {:?}", output.filenames);
+            }
+        });
+    }
+
+    /// Codex r4: an unreadable directory the pattern never descends into is not counted;
+    /// one it does descend into still is. Skipped when running as root.
+    #[cfg(unix)]
+    #[test]
+    fn glob_skips_only_count_dirs_the_pattern_visits() {
+        use std::os::unix::fs::PermissionsExt;
+        in_workspace("glob-unrelated-locked", |root| {
+            seed(root, "src/a.rs", "a");
+            seed(root, "locked/inner.rs", "x");
+            let locked = root.join("locked");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let narrow = glob_search("src/*.rs", None);
+            let broad = glob_search("**/*.rs", None);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            if !readable_anyway {
+                let narrow = narrow.expect("narrow glob");
+                assert_eq!((narrow.num_files, narrow.skipped), (1, 0));
+                assert_eq!(broad.expect("broad glob").skipped, 1);
+            }
+        });
+    }
+
+    /// Codex r4: on an in-root fixture without symlinks, the walk returns exactly the
+    /// files the legacy `glob::glob` + `is_file` pipeline returned.
+    #[test]
+    fn glob_walk_matches_legacy_glob_file_sets() {
+        in_workspace("glob-differential", |root| {
+            for name in [
+                "top.rs",
+                "src/a.rs",
+                "src/b.txt",
+                "src/deep/c.rs",
+                ".hid/d.rs",
+                "doc/e.rs",
+                "src/sub/s.rs",
+            ] {
+                seed(root, name, "x");
+            }
+            // Round 9: an in-root directory alias picked by a wildcard is followed.
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(root.join("src"), root.join("alias")).expect("alias");
+            let patterns = [
+                "*.rs",
+                "src/*.rs",
+                "**/*.rs",
+                "src/**/*.rs",
+                "./src/*.rs",
+                "*/*",
+                "src/*.rs/",
+                "src/**",
+                "s*/**/*.rs",
+                "src/**/deep/*.rs",
+                "[sd]*/*.rs",
+                "SRC/*.rs",
+                "[!.]*/*.rs",
+                "?rc/*.rs",
+                "src/a.rs",
+                "src/deep/c.rs",
+                "missing/*.rs",
+                "a*/*.rs",
+                "a*/sub/*.rs",
+                "**/alias/*.rs",
+                // Codex r11: `.` and empty components are kept, as `glob` splits them.
+                "src/a.rs/.",
+                "src/*.rs/.",
+                "src/**//a.rs",
+                "src/**/./a.rs",
+                "src/./a.rs",
+                "src//a.rs",
+                "src/*.rs/./",
+                "src/a.rs//",
+                "src//",
+                "*//*.rs",
+                "src/*/.",
+                "./src/./*.rs",
+            ];
+            for pattern in patterns {
+                assert_eq!(
+                    walked_files(pattern),
+                    legacy_files(root, pattern),
+                    "{pattern}"
+                );
+            }
+        });
+    }
+
+    /// The legacy pipeline in its yield order: `glob::glob` + `is_file`, canonicalized.
+    fn legacy_order(root: &Path, pattern: &str) -> Vec<String> {
+        glob::glob(&root.join(pattern).to_string_lossy())
+            .expect("legacy pattern")
+            .flatten()
+            .filter(|candidate| candidate.is_file())
+            .filter_map(|candidate| candidate.canonicalize().ok())
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Codex r12: with a file as `path`, an empty pattern is legacy's `a.rs/` (dirs
+    /// only), so no pattern yields the file itself.
+    #[test]
+    fn glob_file_base_matches_legacy() {
+        in_workspace("glob-file-base", |root| {
+            seed(root, "src/a.rs", "x");
+            let base = root.join("src/a.rs");
+            for pattern in ["", "*", ".", "./", "**/*", "a.rs", "./."] {
+                let output = glob_search(pattern, Some("src/a.rs")).expect("glob");
+                assert_eq!(
+                    output.filenames,
+                    legacy_files(&base, pattern),
+                    "{pattern:?}"
+                );
+                assert_eq!(output.num_files, 0, "{pattern:?}");
+            }
+            let output = glob_search("", None).expect("empty pattern");
+            assert_eq!(output.filenames, legacy_files(root, ""));
+        });
+    }
+
+    /// Codex r12: a generated sweep against real `glob::glob`, crossing patterns over
+    /// {literal, `*`, `?`, `[a]`, `**`, `.`, empty} components (with a leading `./` and a
+    /// trailing `/` or `/.`) with the base, a subdirectory and a file as `path`, over
+    /// file and directory aliases, a mode-000 directory and (Linux) non-UTF-8 names.
+    /// File multisets must match. CI runs depth 2; `CHELA_GLOB_SWEEP_DEPTH=4` runs the
+    /// full sweep. No outside link or cycle is seeded, and no wildcard starts with `.`,
+    /// so the accepted deviations (virtual `.`/`..`, outside links, cycles) cannot show.
+    #[cfg(unix)]
+    #[test]
+    fn glob_generated_sweep_matches_legacy() {
+        use std::os::unix::fs::PermissionsExt;
+        let depth = std::env::var("CHELA_GLOB_SWEEP_DEPTH")
+            .ok()
+            .and_then(|depth| depth.parse().ok())
+            .unwrap_or(2usize);
+        in_workspace("glob-sweep", |root| {
+            for name in [
+                "a.rs",
+                "src/a.rs",
+                "src/b.txt",
+                "src/deep/a.rs",
+                "src/deep/x/a.rs",
+            ] {
+                seed(root, name, "x");
+            }
+            seed(root, ".hid/a.rs", "x");
+            seed(root, "locked/a.rs", "x");
+            std::os::unix::fs::symlink(root.join("src/a.rs"), root.join("alias.rs")).expect("f");
+            std::os::unix::fs::symlink(root.join("src"), root.join("d")).expect("d");
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let raw = root.join(std::ffi::OsStr::from_bytes(b"s\xff"));
+                std::fs::create_dir(&raw).expect("raw dir");
+                std::fs::write(raw.join("a.rs"), "x").expect("raw file");
+                std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"\xff.rs")), "x")
+                    .expect("raw name");
+            }
+            let locked = root.join("locked");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let atoms = ["src", "a.rs", "*", "?.rs", "[a]*", "**", ".", ""];
+            let mut bodies: Vec<String> = Vec::new();
+            let mut layer = vec![String::new()];
+            for _ in 0..depth {
+                layer = layer
+                    .iter()
+                    .flat_map(|head| {
+                        atoms.iter().map(move |atom| match head.is_empty() {
+                            true => (*atom).to_string(),
+                            false => format!("{head}/{atom}"),
+                        })
+                    })
+                    .collect();
+                bodies.extend(layer.iter().cloned());
+            }
+            let (mut runs, mut mismatches) = (0usize, Vec::new());
+            for base in [None, Some("src"), Some("src/a.rs")] {
+                let dir = base.map_or(root.to_path_buf(), |base| root.join(base));
+                for body in &bodies {
+                    for prefix in ["", "./"] {
+                        for suffix in ["", "/", "/."] {
+                            let pattern = format!("{prefix}{body}{suffix}");
+                            if pattern.starts_with('/') {
+                                continue;
+                            }
+                            runs += 1;
+                            let mut walked = glob_search(&pattern, base).expect("glob").filenames;
+                            walked.sort();
+                            if walked != legacy_files(&dir, &pattern) {
+                                mismatches.push((base, pattern));
+                            }
+                        }
+                    }
+                }
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            eprintln!(
+                "glob sweep: {runs} combinations, {} mismatches",
+                mismatches.len()
+            );
+            assert!(mismatches.is_empty(), "{runs} runs: {mismatches:?}");
+        });
+    }
+
+    /// The legacy result as a sorted list, so multiplicity counts.
+    fn legacy_files(root: &Path, pattern: &str) -> Vec<String> {
+        let mut files = legacy_order(root, pattern);
+        files.sort();
+        files
+    }
+
+    fn walked_files(pattern: &str) -> Vec<String> {
+        let mut files = glob_search(pattern, None).expect("glob").filenames;
+        files.sort();
+        files
+    }
+
+    /// Codex r9: a name that is not UTF-8 never matches a component, as in `glob`, but
+    /// `**` still enters such a directory. Linux only: APFS rejects such names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn glob_non_utf8_names_match_like_legacy() {
+        use std::os::unix::ffi::OsStrExt;
+        in_workspace("glob-non-utf8", |root| {
+            let raw = |name: &[u8]| root.join(std::ffi::OsStr::from_bytes(name));
+            seed(root, "good.rs", "x");
+            seed(root, "ok/y.rs", "x");
+            std::fs::write(raw(b"raw-\xff.rs"), "x").expect("raw file");
+            std::fs::create_dir(raw(b"d\xff")).expect("raw dir");
+            std::fs::write(raw(b"d\xff").join("x.rs"), "x").expect("file in raw dir");
+            for pattern in ["*.rs", "raw-?.rs", "*/*.rs", "**/*.rs", "*/x.rs"] {
+                assert_eq!(
+                    walked_files(pattern),
+                    legacy_files(root, pattern),
+                    "{pattern}"
+                );
+            }
+            assert_eq!(walked_files("raw-?.rs").len(), 0);
+            assert_eq!(walked_files("*/*.rs").len(), 1);
+            assert_eq!(walked_files("**/*.rs").len(), 3);
+        });
+    }
+
+    /// Codex r9: with equal mtimes the kept 100 and their order are `glob`'s yield
+    /// order, where a directory's contents come before its later siblings.
+    #[test]
+    fn glob_equal_mtime_order_matches_legacy_yield_order() {
+        in_workspace("glob-yield-order", |root| {
+            let mut names: Vec<String> = (0..100).map(|i| format!("cap/a-sub/{i:03}.rs")).collect();
+            names.push("cap/z.rs".into());
+            for name in [
+                "deep/0.rs",
+                "deep/a/m.rs",
+                "deep/a/b/c/x.rs",
+                "deep/a/b/y.rs",
+                "deep/a/b/b/z.rs",
+                "deep/a/n.rs",
+                "deep/b.rs",
+                "deep/c/k/q.rs",
+                "deep/c/z.rs",
+                "deep/d.rs",
+                "deep/c/k/b/w.rs",
+            ] {
+                names.push(name.into());
+            }
+            let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+            for name in names.iter().rev() {
+                seed(root, name, "x");
+                std::fs::File::options()
+                    .write(true)
+                    .open(root.join(name))
+                    .and_then(|file| file.set_modified(stamp))
+                    .expect("mtime");
+            }
+            let output = glob_search("cap/**/*.rs", None).expect("glob");
+            let legacy = legacy_order(root, "cap/**/*.rs");
+            assert!(output.truncated);
+            assert_eq!(output.filenames, legacy[..100]);
+            assert!(output.filenames.iter().any(|f| f.ends_with("a-sub/099.rs")));
+            assert!(!output.filenames.iter().any(|f| f.ends_with("cap/z.rs")));
+            for pattern in [
+                "deep/**/*.rs",
+                "deep/*/**/*.rs",
+                "**/b/*.rs",
+                "deep/**/b/**/*.rs",
+            ] {
+                let output = glob_search(pattern, None).expect("glob");
+                assert_eq!(output.filenames, legacy_order(root, pattern), "{pattern}");
+            }
+        });
+    }
+
+    /// Codex r9: two in-root links to one file are two results, as in `glob`; both
+    /// resolve inside the roots.
+    #[cfg(unix)]
+    #[test]
+    fn glob_aliases_of_one_file_keep_their_multiplicity() {
+        in_workspace("glob-alias-multiplicity", |root| {
+            seed(root, "src/f.rs", "x");
+            std::os::unix::fs::symlink(root.join("src/f.rs"), root.join("l1.rs")).expect("l1");
+            std::os::unix::fs::symlink(root.join("src/f.rs"), root.join("l2.rs")).expect("l2");
+            std::os::unix::fs::symlink(root.join("src"), root.join("d1")).expect("d1");
+            std::os::unix::fs::symlink(root.join("src"), root.join("d2")).expect("d2");
+            let file = root.join("src/f.rs").canonicalize().expect("canonical");
+            for (pattern, count) in [("l*.rs", 2), ("*.rs", 2), ("*/f.rs", 3), ("**/*.rs", 5)] {
+                let walked = walked_files(pattern);
+                assert_eq!(walked, legacy_files(root, pattern), "{pattern}");
+                assert_eq!(walked.len(), count, "{pattern}");
+                assert!(walked.iter().all(|f| Path::new(f) == file), "{pattern}");
+            }
+        });
+    }
+
+    /// Codex r9: a literal below a wildcard-picked mode-000 directory is counted as it
+    /// is below a literal one. Skipped when running as root.
+    #[cfg(unix)]
+    #[test]
+    fn glob_wildcard_then_literal_counts_like_a_literal_prefix() {
+        use std::os::unix::fs::PermissionsExt;
+        in_workspace("glob-wildcard-literal-000", |root| {
+            seed(root, "locked/exists.rs", "x");
+            let locked = root.join("locked");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let outputs =
+                ["lock*/exists.rs", "locked/exists.rs"].map(|p| (p, glob_search(p, None)));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            if !readable_anyway {
+                for (pattern, output) in outputs {
+                    let output = output.expect("glob");
+                    assert_eq!((output.num_files, output.skipped), (0, 1), "{pattern}");
+                }
+            }
+        });
+    }
+
+    /// Round 9: `**` through a symlink cycle (`loop -> .`) terminates and returns each
+    /// file once.
+    #[cfg(unix)]
+    #[test]
+    fn glob_double_star_symlink_cycle_terminates() {
+        in_workspace("glob-cycle", |root| {
+            seed(root, "a.rs", "x");
+            seed(root, "sub/b.rs", "x");
+            std::os::unix::fs::symlink(root, root.join("loop")).expect("loop");
+            std::os::unix::fs::symlink(root, root.join("sub/back")).expect("back");
+            let output = glob_search("**/*.rs", None).expect("glob should succeed");
+            assert_eq!(output.num_files, 2, "{:?}", output.filenames);
+            assert_eq!(walked_files("**/*.rs").len(), 2);
+        });
+    }
+
+    /// Codex r5: literal components are stat-ed, not listed, as in `glob`, so a file
+    /// below a searchable but unreadable (0111) directory is still found. With a
+    /// wildcard tail the directory genuinely needs listing, so expect legacy parity.
+    #[cfg(unix)]
+    #[test]
+    fn glob_literal_prefix_skips_read_dir_like_legacy() {
+        use std::os::unix::fs::PermissionsExt;
+        in_workspace("glob-literal-0111", |root| {
+            seed(root, "lookup/visible.rs", "x");
+            seed(root, "lookup/deeper/child.rs", "x");
+            seed(root, "other/visible.rs", "x");
+            let lookup = root.join("lookup");
+            std::fs::set_permissions(&lookup, std::fs::Permissions::from_mode(0o111))
+                .expect("chmod 111");
+            // Round 9: a literal suffix after a wildcard is looked up, not listed.
+            let suffixes = ["look*/visible.rs", "look*/deeper/*.rs", "*/visible.rs"]
+                .map(|pattern| (pattern, walked_files(pattern), legacy_files(root, pattern)));
+            let literal = glob_search("lookup/visible.rs", None);
+            let wildcard = glob_search("lookup/*.rs", None);
+            let legacy: Vec<PathBuf> = glob::glob(&root.join("lookup/*.rs").to_string_lossy())
+                .expect("legacy pattern")
+                .flatten()
+                .filter(|candidate| candidate.is_file())
+                .collect();
+            std::fs::set_permissions(&lookup, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            let literal = literal.expect("literal glob");
+            assert_eq!((literal.num_files, literal.skipped), (1, 0), "{literal:?}");
+            assert_eq!(wildcard.expect("wildcard glob").num_files, legacy.len());
+            for (pattern, walked, legacy) in suffixes {
+                assert!(!legacy.is_empty(), "{pattern}: the fixture must match");
+                assert_eq!(walked, legacy, "{pattern}");
+            }
+        });
+    }
+
+    /// Round 10 I1: a mode-000 directory picked by a wildcard is counted when a literal
+    /// component follows, as it is for a literal prefix. Skipped when running as root.
+    #[cfg(unix)]
+    #[test]
+    fn glob_unreadable_dir_under_a_wildcard_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        in_workspace("glob-wildcard-000", |root| {
+            seed(root, "locked/inner.rs", "x");
+            seed(root, "locked/sub/x.rs", "x");
+            let locked = root.join("locked");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let outputs = ["*/inner.rs", "*/sub/*.rs"].map(|p| (p, glob_search(p, None)));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            if !readable_anyway {
+                for (pattern, output) in outputs {
+                    let output = output.expect("glob");
+                    assert_eq!((output.num_files, output.skipped), (0, 1), "{pattern}");
+                }
+            }
+        });
+    }
+
+    /// Codex r5: a literal prefix that is a symlink out of the roots is refused before
+    /// anything below it is listed; nothing outside leaks.
+    #[cfg(unix)]
+    #[test]
+    fn glob_literal_prefix_symlink_out_of_root_is_refused() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        in_workspace("glob-literal-escape", |root| {
+            let outside = RemoveOnDrop(PathBuf::from(format!("{}-outside", root.display())));
+            std::fs::create_dir_all(&outside.0).expect("outside dir");
+            std::fs::write(outside.0.join("secret.rs"), "s").expect("outside file");
+            let link = |target: PathBuf, name: &str| {
+                std::os::unix::fs::symlink(target, root.join(name)).expect("symlink");
+            };
+            link(outside.0.clone(), "out");
+            link(outside.0.join("secret.rs"), "outfile");
+            link(outside.0.join("missing.rs"), "dangling");
+            // Fully literal: only an outside regular file is counted, as glob + is_file.
+            for (pattern, skipped) in [("out", 0), ("outfile", 1), ("dangling", 0)] {
+                let output = glob_search(pattern, None).expect("literal glob");
+                assert_eq!(
+                    (output.num_files, output.skipped),
+                    (0, skipped),
+                    "{pattern}"
+                );
+            }
+            // Review r7 I1: below an outside component nothing is resolved, so an existing
+            // and a missing outside path are refused identically (no existence probe).
+            for pattern in ["out/*.rs", "out/secret.rs", "out/missing.rs", "out/a/b.rs"] {
+                let error = glob_search(pattern, None).expect_err("an outside prefix is refused");
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{pattern}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    glob_search("out/missing.rs", None).unwrap_err().to_string()
+                );
+            }
+        });
+    }
+
+    /// Delta review r6 I1: a literal prefix that exists but cannot be resolved (0o000
+    /// parent) is counted in `skipped`, not reported as a silent no-match.
+    #[cfg(unix)]
+    #[test]
+    fn glob_unresolvable_literal_prefix_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        in_workspace("glob-literal-000", |root| {
+            seed(root, "locked/inner.rs", "x");
+            let locked = root.join("locked");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let outputs = ["locked/inner.rs", "locked/*.rs"].map(|p| (p, glob_search(p, None)));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                .expect("restore");
+            if !readable_anyway {
+                for (pattern, output) in outputs {
+                    let output = output.expect("glob");
+                    assert_eq!((output.num_files, output.skipped), (0, 1), "{pattern}");
+                }
+            }
+        });
+    }
+
+    /// Review r7 S1: a literal path through a regular file (ENOTDIR) is a plain no-match.
+    #[test]
+    fn glob_literal_through_a_file_is_a_plain_no_match() {
+        in_workspace("glob-literal-notdir", |root| {
+            seed(root, "src/a.rs", "a");
+            let output = glob_search("src/a.rs/x", None).expect("glob should succeed");
+            assert_eq!((output.num_files, output.skipped), (0, 0));
+        });
+    }
+
+    /// Codex r5 (documented deviation): `glob` let `.*` match the virtual `.` and `..`,
+    /// escaping `src`; the walk matches real dot-directories only.
+    #[test]
+    fn glob_dot_wildcard_matches_real_dot_dirs_only() {
+        in_workspace("glob-dot-wildcard", |root| {
+            for name in ["top.rs", ".root.rs", "src/a.rs", "src/.hidden/i.rs"] {
+                seed(root, name, "x");
+            }
+            let output = glob_search("src/.*/*.rs", None).expect("glob should succeed");
+            assert_eq!(output.num_files, 1, "{:?}", output.filenames);
+            assert!(
+                output.filenames[0].ends_with("src/.hidden/i.rs"),
+                "{:?}",
+                output.filenames
+            );
+        });
+    }
+
     #[test]
     fn glob_search_rejects_absolute_patterns() {
         in_workspace("glob-abs-reject", |_| {
@@ -1718,6 +2522,15 @@ mod tests {
                 glob_search("../../*.txt", None).expect_err("`..` patterns must be refused");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains(".."), "{error}");
+            // Review r12 S1: a `..` hidden behind `.`, `//` or at the end, and a `//` root.
+            for pattern in ["a/./../x", "a//../x", "x/..", "//x"] {
+                let error = glob_search(pattern, None).expect_err(pattern);
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{pattern}"
+                );
+            }
         });
     }
 

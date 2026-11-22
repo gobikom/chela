@@ -6,6 +6,8 @@
 //! (chela#103/chela#24) adds [`HeadlessPolicy`]: structural `bash` capability denial
 //! (L1) plus a best-effort credential-negative argument matrix (L2).
 
+pub mod child_env;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};

@@ -601,6 +601,7 @@ fn run_hook_command(
     }
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
+    chela_policy::child_env::harden_std(&mut cmd);
     cmd.env("CHELA_TOOL", tool_name);
     cmd.env("CHELA_EVENT", event);
     cmd.stdin(Stdio::piped());
@@ -1450,5 +1451,111 @@ mod tests {
         assert!(validate_post_compact_hooks(&[hook])
             .unwrap_err()
             .contains("fail_mode"));
+    }
+
+    /// chela#893 AC3: a hook child starts with an empty signal mask even when the spawning
+    /// thread has SIGTERM blocked. The control proves the probe can see a non-empty mask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ac3_signal_mask_cleared_hook() {
+        let probe = || -> u64 {
+            let run = run_hook_command(
+                &["grep".into(), "SigBlk".into(), "/proc/self/status".into()],
+                5,
+                "bash",
+                "PreToolUse",
+                "",
+                4096,
+            )
+            .expect("hook runs");
+            sig_blocked(&run.stdout)
+        };
+        let (hook_mask, control_mask) = on_sigterm_blocked(|| {
+            let control = std::process::Command::new("grep")
+                .args(["SigBlk", "/proc/self/status"])
+                .output()
+                .expect("control");
+            (
+                probe(),
+                sig_blocked(&String::from_utf8_lossy(&control.stdout)),
+            )
+        });
+        assert_ne!(
+            control_mask, 0,
+            "control child must inherit the blocked mask"
+        );
+        assert_eq!(hook_mask, 0, "hook child inherited a blocked signal mask");
+    }
+
+    /// chela#893 AC3: no inherited startup-injection variable reaches a hook child.
+    #[test]
+    fn ac3_env_scrubbed_hook() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let planted = [
+            "BASH_ENV",
+            "ENV",
+            "BASH_FUNC_chela_probe%%",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+        ];
+        for key in planted {
+            std::env::set_var(key, "x");
+        }
+        let run = run_hook_command(&["env".into()], 5, "bash", "PreToolUse", "", 1 << 16);
+        for key in planted {
+            std::env::remove_var(key);
+        }
+        let stdout = run.expect("hook runs").stdout;
+        for key in [
+            "BASH_ENV=",
+            "ENV=",
+            "BASH_FUNC_",
+            "SHELLOPTS=",
+            "BASHOPTS=",
+            "PS4=",
+        ] {
+            assert!(
+                !stdout.lines().any(|line| line.starts_with(key)),
+                "{key} reached the hook child"
+            );
+        }
+        assert!(
+            stdout.contains("CHELA_TOOL=bash"),
+            "hook env still set: {stdout}"
+        );
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    fn sig_blocked(status: &str) -> u64 {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .expect("SigBlk line")
+    }
+
+    /// Run `f` on a fresh thread whose mask blocks SIGTERM, as chela's own threads do.
+    #[cfg(target_os = "linux")]
+    fn on_sigterm_blocked<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: a local set, applied to this test thread only.
+                    unsafe {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    }
+                    f()
+                })
+                .join()
+                .expect("blocked thread")
+        })
     }
 }

@@ -53,6 +53,12 @@ The `--sandbox` flag overrides this setting. The available presets are `read-onl
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset.
 
+`--trusted-path` roots (and the default `~/.task-state`) are readable and editable by every
+file tool (`read_file`, `read_files`, `edit_file`, `grep_search`, `glob_search`,
+`write_file`). Confined Bash does not get them. The operator preset alone decides whether
+Bash is confined; `dangerouslyDisableSandbox: false` without a confining preset is noted
+and ignored.
+
 Confined Bash does not mount the host `gh` config directory or inherit GitHub tokens.
 Without a token file, `gh` starts logged out. To grant a token, use `--gh-token-file
 <path>` or `sandbox.gh_token_file`. The file must be absolute, outside the workspace,

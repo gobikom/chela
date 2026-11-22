@@ -227,6 +227,7 @@ name = "chela-hooks"
 version = "1.47.0"
 dependencies = [
  "chela-policy",
+ "libc",
  "regex",
  "serde",
  "serde_json",
@@ -293,6 +294,7 @@ dependencies = [
 name = "chela-rpc"
 version = "1.47.0"
 dependencies = [
+ "chela-policy",
  "futures-util",
  "libc",
  "reqwest",

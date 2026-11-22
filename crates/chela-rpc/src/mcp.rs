@@ -207,6 +207,9 @@ impl StdioIo {
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }
+        // chela#893: the shared hardening (startup-injection scrub, empty signal mask) runs
+        // first, so an operator's own `env` entry (applied below) still reaches the server.
+        chela_policy::child_env::harden_std(cmd.as_std_mut());
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
@@ -1552,5 +1555,134 @@ for line in sys.stdin:
                 "request {i} must NOT carry Authorization header when no token"
             );
         }
+    }
+
+    /// Spawn `bash -c <script>` (bash, not sh: dash clears the mask itself) through the MCP stdio path on a thread whose mask blocks
+    /// SIGTERM (as chela's own threads do), and return what the script wrote to `out`.
+    #[cfg(target_os = "linux")]
+    fn spawn_mcp_probe(script: &str, env: HashMap<String, String>) -> String {
+        let dir = write_script("").parent().expect("dir").to_path_buf();
+        let out = dir.join("probe.out");
+        let config = McpServerConfig {
+            command: Some("bash".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    "{{ {script}; }} > '{}.tmp'; mv '{0}.tmp' '{0}'; sleep 5",
+                    out.display()
+                ),
+            ],
+            env,
+            cwd: None,
+            timeout_secs: Some(5),
+            verbose: false,
+        };
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: a local set, applied to this test thread only.
+                    unsafe {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    }
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("runtime");
+                    rt.block_on(async {
+                        let _io = StdioIo::spawn("probe", &config, "bash")
+                            .await
+                            .expect("spawn");
+                        for _ in 0..100 {
+                            if out.exists() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    });
+                })
+                .join()
+                .expect("blocked thread");
+        });
+        let text = std::fs::read_to_string(&out).expect("probe output");
+        let _ = std::fs::remove_dir_all(dir);
+        text
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sig_blocked(status: &str) -> u64 {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .expect("SigBlk line")
+    }
+
+    /// chela#893 AC3: an MCP stdio child starts with an empty signal mask. The control is
+    /// a plain `grep` from the same blocked thread, which must see the inherited mask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ac3_signal_mask_cleared_mcp() {
+        let control = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: a local set, applied to this test thread only.
+                    unsafe {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    }
+                    std::process::Command::new("grep")
+                        .args(["SigBlk", "/proc/self/status"])
+                        .output()
+                        .expect("control")
+                })
+                .join()
+                .expect("control thread")
+        });
+        assert_ne!(sig_blocked(&String::from_utf8_lossy(&control.stdout)), 0);
+        let probe = spawn_mcp_probe("grep SigBlk /proc/self/status", HashMap::new());
+        assert_eq!(sig_blocked(&probe), 0, "MCP child inherited a blocked mask");
+    }
+
+    /// chela#893 AC3 + A-3: inherited startup-injection variables are scrubbed from an MCP
+    /// stdio child, while a `BASH_ENV` the operator set in the server's own `env` survives.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ac3_env_scrubbed_mcp() {
+        let planted = [
+            "BASH_ENV",
+            "ENV",
+            "BASH_FUNC_chela_probe%%",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+        ];
+        let env_out = {
+            // The only test in this crate that touches the environment.
+            for key in planted {
+                std::env::set_var(key, "inherited");
+            }
+            let mut env = HashMap::new();
+            env.insert("BASH_ENV".to_string(), "/operator/rc".to_string());
+            let out = spawn_mcp_probe("env", env);
+            for key in planted {
+                std::env::remove_var(key);
+            }
+            out
+        };
+        assert!(
+            env_out.lines().any(|l| l == "BASH_ENV=/operator/rc"),
+            "{env_out}"
+        );
+        assert!(
+            !env_out.contains("inherited"),
+            "an inherited key reached MCP: {env_out}"
+        );
     }
 }

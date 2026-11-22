@@ -327,7 +327,8 @@
 # 10726 -> 10733 (chela#941 R1, loc_bump): explicit GitHub grant conflict errors; measured with scripts/loc-gate.sh.
 # 10733 -> 10995 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +262, compact_transcript.rs (0600 snapshot in a 0700 dir, O_NOFOLLOW, bounded, RAII removal) + its wiring in compact_with, the compact_veto_overridden and post_compact_context_added notices. Measured 10733 at base f78f417, 10995 at this head. No cap lowered.
 # 10995 -> 11044 (PR #986 R1 fixes, loc_bump): exact +49, compact_transcript_unavailable notice on a failed snapshot + stale-snapshot sweep. No cap lowered.
-chela-kernel = 11044
+# 11044 -> 11045 (chela#893, loc_bump): exact +1, run_verify_command binds its bash Command and hardens it through chela_policy child_env harden_std. Measured 11044 at base 70def4e, 11045 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 11045
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -591,7 +592,15 @@ chela-kernel = 11044
 # 13576 -> 13765 (chela#899 PR-3b.3a', loc_bump): token-file GitHub grant, confined Bash token validation, environment isolation, and gh store guards; measured with scripts/loc-gate.sh.
 # 13765 -> 13802 (chela#945, loc_bump): parse the operator floor and clamp explicit subagent caps with one warning. Measured with scripts/loc-gate.sh.
 # 13802 -> 13851 (chela#858 #859, loc_bump): exact +49, PolicyAwareBridge hook_engine + call_tool wrapper firing PostToolUse on Ok/ToolError/PolicyDenied/unknown-tool (not DenyTerminal), and the agent/ no-bridge arm failing closed (agent-no-policy-bridge) instead of the unpoliced one-shot spawn. Measured 13802 at base 24acb5d, 13851 at this head, via scripts/loc-count.py. No cap lowered.
-chela-tools = 13851
+# 13851 -> 13922 (chela#934 #938 #893, loc_bump): exact +71, the _with_ctx file-tool primitives (read_file, read_files, edit_file, grep_search, glob_search, fingerprint) and one executor ctx resolved per call so every file tool honours --trusted-path, the operator-preset note for an ignored dangerouslyDisableSandbox false, the startup-injection scrub chained into env_keys_to_scrub, and a cfg(test) sh-fallback seam the counter keeps (BODYLESS, as forced_launcher_refusal). clear_signal_mask moved out to chela-policy child_env (one shared helper for bash, hooks, MCP and verify, chela#893 AC3), not to fit this cap. Measured 13851 at base 70def4e, 13922 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 13922 -> 13949 (chela#934 r5, loc_bump): exact +27, glob_search prunes its no-follow walk to the directories glob::glob would open (per-component patterns until a `**`) and yields no files for a trailing separator or terminal `**`, as glob did. Measured 13949 at this head via scripts/loc-gate.sh. No cap lowered.
+# 13949 -> 13977 (chela#934 r6, loc_bump): exact +28, glob_search joins and stats the pattern's leading literal components instead of listing them (as glob::glob did), confines that prefix like an explicit search base before walking below it, and the glob tool description notes dirs-only patterns. Measured 13977 at this head via scripts/loc-gate.sh. No cap lowered.
+# 13977 -> 13989 (chela#934 r7, loc_bump): exact +12, glob_search counts a literal prefix that exists but cannot be resolved (any error but NotFound) in skipped, and counts a fully literal outside target only when it is a regular file, as glob + is_file did. Measured 13989 at this head via scripts/loc-gate.sh. No cap lowered.
+# 13989 -> 14008 (chela#934 r8, loc_bump): exact +19, glob_search resolves the literal prefix one component at a time and confines each step, refusing at the first outside component so `skipped` cannot probe outside paths; NotFound and NotADirectory are plain no-matches. Measured 14008 at this head via scripts/loc-gate.sh. No cap lowered.
+# 14008 -> 14067 (chela#934 r9, loc_bump): exact +59, glob_search's walkdir walk replaced by GlobWalk, a glob 0.3-style walker (literal components looked up, wildcards listed sorted, `**` recursive) that canonicalizes and confines every directory before entering it, follows in-root directory aliases, and ends symlink cycles with a visited set; the cfg(test) sh-fallback seam was removed (its test moved to tests/startup_injection.rs). Measured 14067 at this head via scripts/loc-gate.sh. No cap lowered.
+# 14067 -> 14074 (chela#934 r10, loc_bump): exact +7, GlobWalk counts an in-root path below an unreadable directory picked by a wildcard (descend and candidate share one unresolved() rule; a symlink whose resolution fails stays silent so outside targets are never probed). Measured 14074 at this head via scripts/loc-gate.sh. No cap lowered.
+# 14074 -> 14083 (chela#934 r11, loc_bump): exact +9, GlobWalk replays glob 0.3's todo-stack yield order (fill/entry), skips non-UTF-8 names at matching while `**` still enters them, and ends symlink cycles by ancestor (dir, component) pairs instead of a global visited set so alias multiplicity matches glob. Measured 14083 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 14083
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -804,7 +813,8 @@ chela-context = 4490
 # 657 -> 663 (PR #986 R1 fixes, loc_bump): exact +6, an overridden veto's reason rides along in HookFailedOpen. No cap lowered.
 # 663 -> 675 (PR #986 R2 fix, loc_bump): exact +12, every failing PreCompact hook's reason is kept, and a fail-closed block carries the earlier infra failures and overridden vetoes. No cap lowered.
 # 675 -> 703 (PR #986 R3 fix, loc_bump): exact +28, clip()/join_reasons() bound every combined PreCompact reason under the 512 cap with a visible `…` and `(+N more)`, plus enum docs. No cap lowered.
-chela-hooks = 703
+# 703 -> 704 (chela#893, loc_bump): exact +1, run_hook_command hardens its child through chela_policy child_env harden_std (startup-injection scrub plus an empty signal mask). Measured 703 at base 70def4e, 704 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-hooks = 704
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
 # supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
@@ -1670,7 +1680,15 @@ chela = 10471
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 61710
+max = 62010
+# 62001 -> 62010 (chela#934 r11, loc_bump): exact +9 = chela-tools +9 (GlobWalk glob-0.3 order and multiplicity). Measured 62010 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61994 -> 62001 (chela#934 r10, loc_bump): exact +7 = chela-tools +7 (GlobWalk unresolved counting). Measured 62001 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61935 -> 61994 (chela#934 r9, loc_bump): exact +59 = chela-tools +59 (GlobWalk). Measured 61994 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61916 -> 61935 (chela#934 r8, loc_bump): exact +19 = chela-tools +19 (per-component literal-prefix resolution). Measured 61935 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61904 -> 61916 (chela#934 r7, loc_bump): exact +12 = chela-tools +12 (glob literal-prefix error counting). Measured 61916 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61876 -> 61904 (chela#934 r6, loc_bump): exact +28 = chela-tools +28 (glob literal-prefix resolution and description). Measured 61904 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61856 -> 61876 (chela#934 r5, loc_bump): exact +20, chela-tools +30 (glob walk pruning and dirs-only patterns), less the 10 headroom left by the previous rounds. Measured 61876 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61710 -> 61856 (chela#934 #938 #893, loc_bump): exact +146, chela-tools +71, chela-policy +63 (new child_env module, under its row cap), chela-rpc +10 (MCP scrub and pre_exec, under its row cap), chela-hooks +1, chela-kernel +1. Measured 61710 at base 70def4e (origin/main), 61856 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 61615 -> 61710 (chela#858 #859, loc_bump): exact +95 = chela +46 + chela-tools +49 (chela-providers comment edits held at +0). Measured 61710 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61587 -> 61615 (PR #986 R3 fix, loc_bump): exact +28 = hooks +28. Measured 61615 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61575 -> 61587 (PR #986 R2 fix, loc_bump): exact +12 = hooks +12. Measured 61587 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.

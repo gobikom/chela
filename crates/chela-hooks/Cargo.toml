@@ -10,3 +10,6 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 wait-timeout = { workspace = true }
 chela-policy = { workspace = true }
+
+[dev-dependencies]
+libc = { workspace = true }

@@ -15,6 +15,7 @@ use std::time::Duration;
 use chela_providers::process_group::TrackedGroup;
 
 use chela_context::redactor::SecretRedactor;
+use chela_policy::child_env::clear_signal_mask;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
@@ -91,7 +92,12 @@ const SCRUBBED_ENV_KEYS: [&str; 5] = [
 /// silently start leaking the day it is introduced.
 const SCRUBBED_ENV_PREFIXES: [&str; 2] = ["ANTHROPIC_", "CHELA_"];
 
-/// Names of the variables this process would leak to a child, for the hardening step.
+/// chela#938: the one-line note for a `dangerouslyDisableSandbox: false` that changed nothing.
+const IGNORED_FALSE_NOTE: &str =
+    "chela: dangerouslyDisableSandbox: false ignored: no confining operator sandbox preset, so bash runs unconfined";
+
+/// Names of the variables this process would leak to a child, for the hardening step,
+/// plus the shell startup-injection variables (chela#893).
 fn env_keys_to_scrub() -> Vec<std::ffi::OsString> {
     std::env::vars_os()
         .map(|(key, _)| key)
@@ -102,6 +108,7 @@ fn env_keys_to_scrub() -> Vec<std::ffi::OsString> {
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
         })
+        .chain(chela_policy::child_env::startup_injection_keys())
         .collect()
 }
 
@@ -986,6 +993,9 @@ async fn execute_bash_async(
     if let Some(note) = unconfined_note {
         run.notes.push(note);
     }
+    if !sandbox_status.requested.enabled && input.dangerously_disable_sandbox == Some(false) {
+        run.notes.push(IGNORED_FALSE_NOTE.to_string());
+    }
     // Model-visible, not just harness-visible. `prepare_sandbox_dirs` prints its own
     // failures to the harness's stderr, which the agent driving the tool never sees; it
     // would only meet a confusing downstream "no such file or directory" from a tool that
@@ -1254,25 +1264,6 @@ pub(crate) fn prepare_command(
     prepared
 }
 
-/// SO#1603: chela blocks the terminal signals process-wide (`prepare_process_signals`), and a
-/// spawned child inherits the mask. dash cleared it at startup; bash keeps it, which would
-/// leave the model's command deaf to SIGINT/SIGTERM. Start every tool child with an empty mask.
-fn clear_signal_mask() -> io::Result<()> {
-    // SAFETY: sigemptyset/pthread_sigmask on a local set, between fork and exec.
-    unsafe {
-        let mut empty: libc::sigset_t = std::mem::zeroed();
-        if libc::sigemptyset(&mut empty) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // pthread_sigmask returns its error number and does not set errno (review R1).
-        let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
-        }
-    }
-    Ok(())
-}
-
 fn prepare_tokio_command(
     command: &str,
     cwd: &std::path::Path,
@@ -1408,6 +1399,97 @@ mod tests {
         assert_eq!(output.stdout, "hello");
         assert!(!output.interrupted);
         assert!(output.sandbox_status.is_some());
+    }
+
+    // ------------------------------- chela#938: an ignored `dangerouslyDisableSandbox: false`
+
+    /// `false` changes nothing without a confining preset, so the model is told once; under
+    /// a confining preset `false` is simply the state it already has, and nothing is said.
+    #[test]
+    fn ignored_false_is_noted() {
+        let _guard = crate::test_env_lock();
+        let count = |stderr: &str| stderr.matches(super::IGNORED_FALSE_NOTE).count();
+        let mut request = input("printf ok");
+        request.dangerously_disable_sandbox = Some(false);
+        let plain = execute_bash_with_preset(request.clone(), None).expect("unconfined run");
+        assert_eq!(count(&plain.stderr), 1, "stderr: {}", plain.stderr);
+        let mut omitted = request.clone();
+        omitted.dangerously_disable_sandbox = None;
+        let quiet = execute_bash_with_preset(omitted, None).expect("unconfined run");
+        assert_eq!(count(&quiet.stderr), 0, "stderr: {}", quiet.stderr);
+        if crate::sandbox::confinement_unsupported_reason().is_some() {
+            eprintln!("skipped the WorkspaceWrite half: confinement unavailable on this host");
+            return;
+        }
+        let confined = execute_bash_with_preset(request, Some(SandboxPreset::WorkspaceWrite))
+            .expect("confined run");
+        assert_eq!(count(&confined.stderr), 0, "stderr: {}", confined.stderr);
+    }
+
+    // --------------------------------------- chela#893: clean env + empty mask for children
+
+    // chela#893 AC1/AC2/AC4 plant startup-injection variables in the process env, so they
+    // live in their own test binary: tests/startup_injection.rs.
+
+    /// Runs `f` on a fresh thread with SIGTERM and SIGALRM blocked, the state chela's
+    /// `prepare_process_signals` leaves a thread in. The mask dies with the thread.
+    #[cfg(target_os = "linux")]
+    fn on_blocked_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: plain sigset manipulation on this thread's own mask.
+                    unsafe {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        libc::sigaddset(&mut set, libc::SIGALRM);
+                        assert_eq!(
+                            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                            0
+                        );
+                    }
+                    f()
+                })
+                .join()
+                .expect("probe thread")
+        })
+    }
+
+    /// The `SigBlk` mask from a `/proc/<pid>/status` dump.
+    #[cfg(target_os = "linux")]
+    fn sig_blocked(status: &str) -> u64 {
+        let line = status
+            .lines()
+            .find(|l| l.starts_with("SigBlk:"))
+            .unwrap_or_else(|| panic!("no SigBlk line in {status}"));
+        u64::from_str_radix(line["SigBlk:".len()..].trim(), 16).expect("hex mask")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ac3_signal_mask_cleared_bash() {
+        let (control, child) = on_blocked_thread(|| {
+            let control = std::process::Command::new("grep")
+                .args(["SigBlk", "/proc/self/status"])
+                .output()
+                .expect("control grep");
+            let child = execute_bash(input("grep SigBlk /proc/self/status")).expect("bash");
+            (
+                String::from_utf8_lossy(&control.stdout).into_owned(),
+                child.stdout,
+            )
+        });
+        assert_ne!(
+            sig_blocked(&control),
+            0,
+            "control: the probe thread did not block signals"
+        );
+        assert_eq!(
+            sig_blocked(&child),
+            0,
+            "the bash child inherited a blocked mask: {child}"
+        );
     }
 
     #[test]

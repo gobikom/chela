@@ -1677,14 +1677,15 @@ fn run_verify_command(
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    let mut child = match Command::new("bash")
-        .arg("-c")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(command)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .spawn()
-    {
+        .process_group(0);
+    // chela#893: no inherited startup injection, and an empty signal mask.
+    chela_policy::child_env::harden_std(&mut cmd);
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             return VerifyCommandResult {
@@ -8537,6 +8538,98 @@ mod tests {
             result.stdout.chars().count(),
             6000,
             "every Thai character survives the chunked capture"
+        );
+    }
+
+    /// chela#893 AC3: the verify command (`bash -c`) starts with an empty signal mask even
+    /// when the spawning thread blocks SIGTERM. The control is a plain `grep` from the same
+    /// thread, which must see the inherited mask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ac3_signal_mask_cleared_verify() {
+        let sig_blocked = |status: &str| -> u64 {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigBlk:"))
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+                .expect("SigBlk line")
+        };
+        let (verify, control) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: a local set, applied to this test thread only.
+                    unsafe {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    }
+                    let control = std::process::Command::new("grep")
+                        .args(["SigBlk", "/proc/self/status"])
+                        .output()
+                        .expect("control");
+                    let verify = super::run_verify_command("grep SigBlk /proc/self/status", None);
+                    (
+                        verify.stdout,
+                        String::from_utf8_lossy(&control.stdout).into_owned(),
+                    )
+                })
+                .join()
+                .expect("blocked thread")
+        });
+        assert_ne!(
+            sig_blocked(&control),
+            0,
+            "control child must inherit the mask"
+        );
+        assert_eq!(
+            sig_blocked(&verify),
+            0,
+            "verify child inherited a blocked mask"
+        );
+    }
+
+    /// chela#893 AC3: a planted `BASH_ENV` is neither sourced by the verify command's
+    /// `bash -c` nor visible to it, and no other startup-injection variable reaches it.
+    #[test]
+    fn ac3_env_scrubbed_verify() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("sourced");
+        let rc = dir.path().join("rc");
+        std::fs::write(&rc, format!("touch '{}'\n", marker.display())).expect("rc");
+        let planted = [
+            "ENV",
+            "BASH_FUNC_chela_probe%%",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+        ];
+        std::env::set_var("BASH_ENV", &rc);
+        for key in planted {
+            std::env::set_var(key, "x");
+        }
+        let result = super::run_verify_command("env", None);
+        std::env::remove_var("BASH_ENV");
+        for key in planted {
+            std::env::remove_var(key);
+        }
+        for key in [
+            "BASH_ENV=",
+            "ENV=",
+            "BASH_FUNC_",
+            "SHELLOPTS=",
+            "BASHOPTS=",
+            "PS4=",
+        ] {
+            assert!(
+                !result.stdout.lines().any(|line| line.starts_with(key)),
+                "{key} reached the verify command"
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "the verify command sourced the planted BASH_ENV"
         );
     }
 

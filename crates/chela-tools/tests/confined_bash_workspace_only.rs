@@ -486,3 +486,139 @@ fn carried_variables_cannot_clobber_the_prelude() {
     };
     assert_eq!(stdout.trim_end(), "ran:echo HIJACKED:vee:en", "{stdout:?}");
 }
+
+/// chela#938: the operator preset alone sets the effective sandbox state of a bash call; the
+/// 12 cells are preset {none, read-only, workspace-write, danger-full-access} x
+/// `dangerouslyDisableSandbox` {omitted, true, false}. Confined cells skip loudly on a host
+/// that cannot confine (and fail under `CHELA_REQUIRE_CONFINEMENT`).
+#[test]
+fn operator_preset_wins_grid() {
+    use chela_kernel::{config::SandboxPreset, ToolExecutor};
+    use chela_tools::{bash::BashCommandOutput, ChelaToolExecutor};
+
+    #[derive(Debug, PartialEq)]
+    enum Want {
+        Unconfined,
+        ReadOnly,
+        Writable,
+        Refused,
+    }
+    let _guard = lock();
+    let (ws, outside) = (scratch("grid-ws"), scratch("grid-outside"));
+    let _cleanup = Cleanup(vec![ws.clone(), outside.clone()]);
+    std::env::set_current_dir(&ws).expect("cwd");
+    let can_confine = confined("true", serde_json::json!({})).is_some();
+    let note = "dangerouslyDisableSandbox: false ignored";
+    let probe = format!(
+        "if echo x > {ws}/a; then echo WS_OK; else echo WS_DENIED; fi; \
+         if echo x > {out}/b; then echo OUT_OK; else echo OUT_DENIED; fi",
+        ws = ws.display(),
+        out = outside.display()
+    );
+    let presets = [
+        None,
+        Some(SandboxPreset::ReadOnly),
+        Some(SandboxPreset::WorkspaceWrite),
+        Some(SandboxPreset::DangerFullAccess),
+    ];
+    let mut cells = 0;
+    for preset in presets {
+        for field in [None, Some(true), Some(false)] {
+            let want = match (preset, field) {
+                (Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite), Some(true)) => {
+                    Want::Refused
+                }
+                (Some(SandboxPreset::ReadOnly), _) => Want::ReadOnly,
+                (Some(SandboxPreset::WorkspaceWrite), _) => Want::Writable,
+                _ => Want::Unconfined,
+            };
+            let cell = format!("{preset:?} x {field:?}");
+            for p in [ws.join("a"), outside.join("b")] {
+                let _ = std::fs::remove_file(p);
+            }
+            let mut input = serde_json::json!({ "command": probe });
+            if let Some(flag) = field {
+                input["dangerouslyDisableSandbox"] = serde_json::json!(flag);
+            }
+            let result = ChelaToolExecutor::new()
+                .with_sandbox_preset(preset)
+                .execute("bash", &input.to_string());
+            if want == Want::Refused {
+                let error = result.expect_err(&cell).to_string();
+                assert!(error.contains("cannot disable"), "{cell}: {error}");
+                assert!(!ws.join("a").exists(), "{cell}: nothing may run");
+                cells += 1;
+                continue;
+            }
+            if want != Want::Unconfined && !can_confine {
+                println!("SKIPPED {cell}: host cannot confine");
+                continue;
+            }
+            let out: BashCommandOutput =
+                serde_json::from_str(&result.expect(&cell)).expect("bash output");
+            let (ws_line, out_line) = match want {
+                Want::Unconfined => ("WS_OK", "OUT_OK"),
+                Want::ReadOnly => ("WS_DENIED", "OUT_DENIED"),
+                _ => ("WS_OK", "OUT_DENIED"),
+            };
+            assert!(
+                out.stdout.contains(ws_line) && out.stdout.contains(out_line),
+                "{cell}: {}",
+                out.stdout
+            );
+            assert_eq!(ws.join("a").exists(), ws_line == "WS_OK", "{cell}");
+            assert_eq!(outside.join("b").exists(), out_line == "OUT_OK", "{cell}");
+            let confined_now = out.sandbox_status.is_some_and(|s| s.filesystem_active);
+            assert_eq!(confined_now, want != Want::Unconfined, "{cell}");
+            let noted = out.stderr.matches(note).count();
+            let want_note = usize::from(want == Want::Unconfined && field == Some(false));
+            assert_eq!(noted, want_note, "{cell}: {}", out.stderr);
+            cells += 1;
+        }
+    }
+    if can_confine {
+        assert_eq!(cells, 12, "every cell must have run");
+    }
+}
+
+/// Operator option b (2026-11-22): `--trusted-path` widens the file tools only. Confined bash,
+/// on an executor holding a trusted root, still cannot write into it, while `write_file` on
+/// the same executor can. Perturbation that must turn this red: bind a trusted root into
+/// the bash sandbox read-write.
+#[test]
+fn bash_cannot_write_trusted_root_under_workspace_write() {
+    use chela_kernel::{config::SandboxPreset, ToolExecutor};
+    use chela_tools::{file_ops::ConfinementContext, ChelaToolExecutor};
+
+    let _guard = lock();
+    let (ws, trusted) = (scratch("tr-ws"), scratch("tr-root"));
+    let _cleanup = Cleanup(vec![ws.clone(), trusted.clone()]);
+    std::env::set_current_dir(&ws).expect("cwd");
+    if confined("true", serde_json::json!({})).is_none() {
+        return;
+    }
+    let ctx = ConfinementContext::with_trusted(vec![trusted.clone()]).expect("ctx");
+    let mut executor = ChelaToolExecutor::new()
+        .with_confinement(ctx)
+        .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite));
+    let command = format!(
+        "if echo x > {}/z; then echo TRUSTED_WRITTEN; else echo TRUSTED_DENIED; fi",
+        trusted.display()
+    );
+    let output = executor
+        .execute(
+            "bash",
+            &serde_json::json!({ "command": command }).to_string(),
+        )
+        .expect("confined bash runs");
+    assert!(output.contains("TRUSTED_DENIED"), "{output}");
+    assert!(!trusted.join("z").exists(), "bash reached the trusted root");
+    let path = trusted.join("w").display().to_string();
+    executor
+        .execute(
+            "write_file",
+            &serde_json::json!({ "path": path, "content": "ok" }).to_string(),
+        )
+        .expect("write_file keeps the trusted root");
+    assert!(trusted.join("w").exists());
+}
