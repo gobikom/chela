@@ -489,7 +489,10 @@ impl FallbackApiClient {
     /// failures: one retry after each auth-backoff wait (default
     /// [`AUTH_BACKOFF_SECS`]), reloading credentials first (a rotated key or
     /// refreshed OAuth token is picked up); the final auth error keeps
-    /// `is_auth_failure()` for exit code 3. Every retry first rolls the client
+    /// `is_auth_failure()` for exit code 3. chela#927: a `token_expired`
+    /// rejection fails fast after a wait whose reload succeeded but left the
+    /// credential fingerprint unchanged — retrying the same rejected token
+    /// can never succeed. Every retry first rolls the client
     /// back (chela#639 review): a stateful agent/ client that streamed part
     /// of the failed attempt must not be reused dirty.
     fn try_active(&mut self, request: &ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -529,13 +532,29 @@ impl FallbackApiClient {
                      ({auth_retry}/{})",
                     self.auth_backoff_secs.len()
                 );
+                // chela#927: taken BEFORE the wait, so a refresh by another
+                // process during the wait shows up as a changed credential.
+                let rejected = error
+                    .is_auth_token_expired()
+                    .then(|| client.credential_fingerprint())
+                    .flatten();
                 client.rollback_failed_turn();
                 self.sleeper.sleep(secs * 1000);
-                if let Err(reload) = client.reload_credentials() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] WARNING: credential reload failed for {name}: {reload}"
-                    );
+                match client.reload_credentials() {
+                    // A failed reload keeps the full backoff, even on token_expired (B3).
+                    Err(reload) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "[chela] WARNING: credential reload failed for {name}: {reload}"
+                        );
+                    }
+                    Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
+                        return Err(RuntimeError::auth_token_expired(format!(
+                            "{error} — the reloaded credential is unchanged, so retrying \
+                             cannot help; run `chela login codex`"
+                        )));
+                    }
+                    Ok(()) => {}
                 }
                 continue;
             }
@@ -1022,6 +1041,10 @@ mod tests {
         /// is trivially true if `concurrency_key()` never resolves to a
         /// real key at all).
         stream_probe: Option<StreamProbe>,
+        /// chela#927: `credential_fingerprint()` answer, and what a
+        /// successful reload changes it to (`None` = reload keeps it).
+        credential: Option<String>,
+        reload_to: Option<String>,
     }
 
     impl ScriptedClient {
@@ -1042,7 +1065,18 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 concurrency_key: None,
                 stream_probe: None,
+                credential: None,
+                reload_to: None,
             }
+        }
+
+        /// chela#927: give this client a credential fingerprint, and
+        /// optionally the one a successful reload swaps in.
+        #[must_use]
+        fn with_credential(mut self, fingerprint: &str, reload_to: Option<&str>) -> Self {
+            self.credential = Some(fingerprint.to_string());
+            self.reload_to = reload_to.map(str::to_string);
+            self
         }
 
         fn exhausted_429() -> Vec<Result<StreamOutcome, RuntimeError>> {
@@ -1131,8 +1165,17 @@ mod tests {
             self.log.lock().unwrap().push("reload".to_string());
             match self.reload_error.lock().unwrap().clone() {
                 Some(error) => Err(RuntimeError::auth(error)),
-                None => Ok(()),
+                None => {
+                    if let Some(next) = self.reload_to.clone() {
+                        self.credential = Some(next);
+                    }
+                    Ok(())
+                }
             }
+        }
+
+        fn credential_fingerprint(&self) -> Option<String> {
+            self.credential.clone()
         }
 
         fn set_ping_context(&mut self, ping: PingContext) {
@@ -2023,6 +2066,121 @@ mod tests {
             vec![30_000, 60_000, 120_000],
             "invalid keeps default"
         );
+    }
+
+    // ── chela#927: token_expired fails fast when a reload cannot help ──
+
+    fn expired_err() -> Result<StreamOutcome, RuntimeError> {
+        Err(RuntimeError::auth_token_expired(
+            "codex returned 401 Unauthorized (token_expired)",
+        ))
+    }
+
+    /// B1 + B5: the server says `token_expired` (whatever the stored expiry
+    /// claims) and the reload hands back the SAME credential — one wait,
+    /// one reload, then the auth error, instead of 30+60+120 s.
+    #[test]
+    fn token_expired_with_unchanged_credential_fails_after_first_wait() {
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
+        let error = fb.stream(request()).expect_err("cannot recover");
+        assert!(
+            error.is_auth_failure() && error.is_auth_token_expired(),
+            "{error}"
+        );
+        assert_eq!(error.kind(), "provider");
+        // AC5: the returned error (not stderr) says why and what to run.
+        let text = error.to_string();
+        assert!(text.contains("reloaded credential is unchanged"), "{text}");
+        assert!(text.contains("run `chela login codex`"), "{text}");
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![30_000]);
+        assert_eq!((codex.attempts(), codex.reloads()), (1, 1));
+    }
+
+    /// Pin: expired → reload changes → retry → expired → reload unchanged → fail fast.
+    #[test]
+    fn token_expired_fails_fast_once_a_later_reload_is_unchanged() {
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![expired_err(), expired_err()])
+            .with_credential("fp-a", Some("fp-b"));
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
+        let error = fb.stream(request()).expect_err("cannot recover");
+        assert!(
+            error.to_string().contains("run `chela login codex`"),
+            "{error}"
+        );
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![30_000, 60_000]);
+        assert_eq!((codex.attempts(), codex.reloads()), (2, 2));
+    }
+
+    /// B2: another process refreshed the token during the wait — the reload
+    /// changes the fingerprint, so the retry happens and succeeds.
+    #[test]
+    fn token_expired_recovers_when_reload_changes_the_credential() {
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![expired_err(), Ok(ok_outcome())])
+            .with_credential("fp-a", Some("fp-b"));
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![30_000]);
+        assert_eq!(codex.attempts(), 2);
+    }
+
+    /// B3: a 401 that is NOT `token_expired` keeps the full backoff, even
+    /// with an unchanged fingerprint. A failed reload also keeps it.
+    #[test]
+    fn non_token_expired_auth_keeps_full_backoff() {
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![auth_err()]).with_credential("fp-a", None);
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).expect_err("auth").is_auth_failure());
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![30_000, 60_000, 120_000]
+        );
+        assert_eq!(codex.attempts(), 4);
+
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        codex.fail_reload("store unreadable");
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(
+            sleeper.slept.lock().unwrap().len(),
+            3,
+            "failed reload ≠ unchanged"
+        );
+    }
+
+    /// B4: the `CHELA_AUTH_BACKOFF_SECS` override sets the one wait.
+    #[test]
+    fn token_expired_honours_backoff_override() {
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone())
+            .with_auth_backoff_override(Some("0,0".to_string()));
+        assert!(fb
+            .stream(request())
+            .expect_err("auth")
+            .is_auth_token_expired());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![0]);
+        assert_eq!(codex.attempts(), 1);
+    }
+
+    /// B6: no fingerprint (a client that does not report one) — unchanged
+    /// behaviour, the full schedule runs.
+    #[test]
+    fn token_expired_without_fingerprint_keeps_full_backoff() {
+        let sleeper = RecordingSleeper::default();
+        let codex = ScriptedClient::new("codex", vec![expired_err()]);
+        let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
+        assert!(fb.stream(request()).is_err());
+        assert_eq!(
+            *sleeper.slept.lock().unwrap(),
+            vec![30_000, 60_000, 120_000]
+        );
+        assert_eq!(codex.attempts(), 4);
     }
 
     #[test]

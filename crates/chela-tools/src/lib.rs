@@ -3182,7 +3182,11 @@ impl AnthropicRuntimeClient {
 /// resetting the conversation. Extracted from the three inline closures so
 /// the mapping invariant is unit-testable rather than copy-pasted.
 fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
-    if error.is_auth_failure() {
+    if error.is_token_expired() {
+        // chela#927: still auth (exit 3), marked so `try_active` can fail
+        // fast when a reload cannot change the rejected credential.
+        RuntimeError::auth_token_expired(error.to_string())
+    } else if error.is_auth_failure() {
         RuntimeError::auth(error.to_string())
     } else if error.is_rate_limited() {
         // chela#882: checked before `is_retryable()` — a rate-limited error
@@ -4196,6 +4200,11 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         Ok(())
     }
 
+    /// chela#927: lets `try_active` see whether a reload changed the token.
+    fn credential_fingerprint(&self) -> Option<String> {
+        Some(self.client.credential_fingerprint())
+    }
+
     fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
         &self.extra_tools
     }
@@ -4215,9 +4224,10 @@ impl ApiClient for ChatGptCodexRuntimeClient {
                 .map_err(map_provider_error)?;
 
         if !provider_finished {
-            eprintln!(
-                "[chatgpt-codex] warning: stream ended without response.completed — \
-                 response may be truncated"
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"[chatgpt-codex] warning: stream ended without response.completed \
+                  \xe2\x80\x94 response may be truncated\n",
             );
         }
 
@@ -4241,6 +4251,63 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    /// chela#927: the real Codex client's fingerprint follows its auth
+    /// store across `reload_credentials` — unchanged store, same
+    /// fingerprint; a rewritten access token, a different one. Hermetic: a
+    /// temp `CHELA_HOME`, an unexpired token with no refresh token (so no
+    /// refresh request), and no stream call.
+    #[test]
+    fn codex_reload_fingerprint_follows_the_store() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-codex-fp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
+        std::env::set_var("CHELA_HOME", &tmp);
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + 3600;
+        let stage = |token: &str| {
+            chela_providers::save_for_profile(
+                "default",
+                &chela_providers::CodexAuth {
+                    access_token: token.to_string(),
+                    refresh_token: String::new(),
+                    expires_at,
+                    account_id: "acct".to_string(),
+                },
+            )
+            .expect("stage codex auth profile");
+        };
+        stage("tok-1");
+        let mut client = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("tok-1"),
+                "acct".to_string(),
+            ),
+            "codex-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail");
+        let before = client
+            .credential_fingerprint()
+            .expect("codex has a fingerprint");
+        client
+            .reload_credentials()
+            .expect("reload from an unchanged store");
+        let unchanged = client.credential_fingerprint();
+        stage("tok-2");
+        let reloaded = client.reload_credentials();
+        let changed = client.credential_fingerprint();
+        std::env::remove_var("CHELA_HOME");
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from a rewritten store");
+        assert_eq!(unchanged.as_deref(), Some(before.as_str()));
+        assert_ne!(changed.as_deref(), Some(before.as_str()));
+    }
+
     /// chela#905 AC3: a primary-built client, an independently constructed
     /// one (stand-in for a `build_bare_client` candidate, which needs auth
     /// on disk) and one whose `client` field was replaced (stand-in for
@@ -7339,6 +7406,60 @@ mod tests {
 
         let plain_auth = ApiError::Auth("expired token".to_string());
         assert!(!map_provider_error(plain_auth).is_transient());
+    }
+
+    /// chela#927: a 401 `token_expired` maps to an auth error carrying the
+    /// token-expired mark; a plain 401 does not.
+    #[test]
+    fn map_provider_error_marks_token_expired() {
+        use chela_providers::ApiError;
+        let unauthorized = |code: Option<&str>| ApiError::Api {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: false,
+            provider: Some("codex".to_string()),
+            rate_limit: Box::new(chela_providers::RateLimitInfo {
+                code: code.map(str::to_string),
+                retry_after: None,
+            }),
+        };
+        let expired = map_provider_error(unauthorized(Some("token_expired")));
+        assert!(expired.is_auth_failure() && expired.is_auth_token_expired());
+        assert!(!expired.is_transient());
+        let plain = map_provider_error(unauthorized(None));
+        assert!(plain.is_auth_failure() && !plain.is_auth_token_expired());
+    }
+
+    /// chela#927: the codex fingerprint follows the token (so a reload that
+    /// changes it is visible) and never contains the token itself.
+    #[test]
+    fn codex_credential_fingerprint_tracks_token_without_exposing_it() {
+        use chela_kernel::ApiClient;
+        let codex = |token: &str| {
+            super::ChatGptCodexRuntimeClient::new_from_client(
+                chela_providers::responses_api::ResponsesApiClient::new(
+                    chela_providers::Credential::new(token),
+                    "acct".to_string(),
+                ),
+                "codex-5",
+                LoopConfig::default(),
+                BTreeSet::new(),
+            )
+            .expect("local client construction cannot fail")
+        };
+        let a = codex("token-AAAA").credential_fingerprint().expect("some");
+        assert_eq!(
+            codex("token-AAAA").credential_fingerprint(),
+            Some(a.clone())
+        );
+        assert_ne!(
+            codex("token-BBBB").credential_fingerprint(),
+            Some(a.clone())
+        );
+        assert_eq!(a.len(), 16);
+        assert!(!a.contains("token"));
     }
 
     /// Deterministic non-retryable errors stay plain RuntimeError::new —

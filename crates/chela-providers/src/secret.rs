@@ -182,7 +182,8 @@ impl Credential {
     }
 
     /// chela#882: a non-reversible fingerprint of this credential, used ONLY
-    /// to key the in-process per-provider-key concurrency cap — never
+    /// to key the in-process per-provider-key concurrency cap and (chela#927)
+    /// to compare a credential before and after a reload — never
     /// printed, logged, or sent anywhere. `sha256(value)`, truncated to the
     /// first 8 bytes (16 hex characters, the plan's `sha256(key)[..16]`):
     /// enough to distinguish keys in practice, cheap as a map key. Lives

@@ -62,6 +62,11 @@ pub enum AssistantEvent {
         policy_id: String,
         reason: String,
     },
+    /// chela#957: a non-fatal provider diagnostic (e.g. a parser dropped a
+    /// contradictory or late stream event). Never content: the message
+    /// builder ignores it; `run_turn` hands it to
+    /// [`TurnObserver::on_provider_warning`].
+    ProviderWarning(String),
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +150,14 @@ pub trait ApiClient {
     /// bridge/subprocess clients (which own their own concurrency), scripted
     /// test clients, and any client with no credential of its own.
     fn concurrency_key(&self) -> Option<String> {
+        None
+    }
+
+    /// chela#927: a stable, non-reversible fingerprint of the credential the
+    /// next request would send, read before and after `reload_credentials`
+    /// to tell whether a reload changed anything. Default `None`: unknown,
+    /// so the caller never concludes "unchanged".
+    fn credential_fingerprint(&self) -> Option<String> {
         None
     }
 
@@ -268,6 +281,11 @@ impl ApiClient for Box<dyn ApiClient> {
         (**self).concurrency_key()
     }
 
+    // chela#927: same forwarding rule as `concurrency_key` above.
+    fn credential_fingerprint(&self) -> Option<String> {
+        (**self).credential_fingerprint()
+    }
+
     // chela#518: forwarding is mandatory — without these arms a call through
     // `Box<dyn ApiClient>` would hit the no-op defaults above instead of the
     // FallbackApiClient implementation.
@@ -387,6 +405,10 @@ mod box_dyn_api_client_forwarding_tests {
 
         fn concurrency_key(&self) -> Option<String> {
             Some("sentinel-key".to_string())
+        }
+
+        fn credential_fingerprint(&self) -> Option<String> {
+            Some("sentinel-fingerprint".to_string())
         }
 
         fn active_model(&self) -> Option<&str> {
@@ -520,6 +542,11 @@ mod box_dyn_api_client_forwarding_tests {
             Some("sentinel-key".to_string()),
             "concurrency_key must forward to the boxed client, not fall back to \
              the ApiClient trait default of None"
+        );
+        assert_eq!(
+            boxed.credential_fingerprint(),
+            Some("sentinel-fingerprint".to_string()),
+            "credential_fingerprint must forward to the boxed client (chela#927)"
         );
         assert_eq!(
             boxed.active_model(),
@@ -1067,6 +1094,8 @@ pub struct RuntimeError {
     retry_after: Option<Duration>,
 }
 
+const AUTH_TOKEN_EXPIRED: &str = "auth-token-expired";
+
 impl RuntimeError {
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
@@ -1109,6 +1138,23 @@ impl RuntimeError {
             rate_limited: false,
             retry_after: None,
         }
+    }
+
+    /// chela#927: an auth failure whose provider code says the token has
+    /// expired. `kind()` still reports `"provider"` (auth outranks the
+    /// known kind); only [`Self::is_auth_token_expired`] reads the mark.
+    #[must_use]
+    pub fn auth_token_expired(message: impl Into<String>) -> Self {
+        Self {
+            known_kind: Some(AUTH_TOKEN_EXPIRED),
+            ..Self::auth(message)
+        }
+    }
+
+    /// chela#927: see [`Self::auth_token_expired`].
+    #[must_use]
+    pub fn is_auth_token_expired(&self) -> bool {
+        self.auth_failure && self.known_kind == Some(AUTH_TOKEN_EXPIRED)
     }
 
     /// chela#378: a TRANSIENT error — the transport failed mid-turn (network
@@ -2170,6 +2216,9 @@ pub trait TurnObserver {
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
+    /// chela#957: a non-fatal provider diagnostic from this response. The
+    /// provider also wrote it to stderr best-effort, so the default is a no-op.
+    fn on_provider_warning(&mut self, _message: &str) {}
     /// chela#651 P1b: a tier `Ask` is about to be put to the human.
     fn on_approval_request(&mut self, _request: &ApprovalRequest) {}
     /// chela#286: every tool-call policy outcome (allow AND deny) for audit.
@@ -5213,6 +5262,11 @@ where
                 Err(error) => return Err(error),
             };
             let iter_model_ms = iter_model_t0.elapsed().as_millis();
+            for event in &outcome.events {
+                if let AssistantEvent::ProviderWarning(message) = event {
+                    self.observer.on_provider_warning(message);
+                }
+            }
             if let Some(task_state) = self.api_client.take_task_state_update() {
                 // chela#554: bridge-mode task replacement — reset the
                 // step-advance tracker so the old task's phase/step
@@ -6723,8 +6777,9 @@ fn build_assistant_message(
             AssistantEvent::MessageStop => {
                 finished = true;
             }
-            AssistantEvent::SubprocessToolCall { .. } => {}
-            AssistantEvent::SubprocessPolicyBlock { .. } => {}
+            AssistantEvent::SubprocessToolCall { .. }
+            | AssistantEvent::SubprocessPolicyBlock { .. }
+            | AssistantEvent::ProviderWarning(_) => {}
         }
     }
 
@@ -7552,6 +7607,60 @@ mod tests {
                 "policy denies work".to_string()
             )]
         );
+    }
+
+    /// chela#957: an in-band provider warning reaches the observer, in order,
+    /// and never becomes message content.
+    #[test]
+    fn provider_warnings_reach_the_observer() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Warnings(Rc<RefCell<Vec<String>>>);
+        impl super::TurnObserver for Warnings {
+            fn on_provider_warning(&mut self, message: &str) {
+                self.0.borrow_mut().push(message.to_string());
+            }
+        }
+        struct Warns;
+        impl ApiClient for Warns {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(vec![
+                    AssistantEvent::ProviderWarning("first".to_string()),
+                    AssistantEvent::TextDelta("answer".to_string()),
+                    AssistantEvent::ProviderWarning("second".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Warns,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(Warnings(seen.clone())));
+        let summary = runtime.run_turn("go").expect("warnings are non-fatal");
+        assert_eq!(*seen.borrow(), ["first", "second"]);
+        assert_eq!(
+            summary.assistant_messages[0].blocks,
+            [ContentBlock::Text {
+                text: "answer".to_string()
+            }]
+        );
+    }
+
+    /// chela#927: the token-expired mark keeps the auth classification.
+    #[test]
+    fn auth_token_expired_keeps_auth_kind() {
+        let error = RuntimeError::auth_token_expired("401 token_expired");
+        assert!(error.is_auth_failure() && error.is_auth_token_expired());
+        assert_eq!(error.kind(), "provider");
+        assert!(!RuntimeError::auth("401").is_auth_token_expired());
+        assert!(!RuntimeError::of_known_kind("x", "auth-token-expired").is_auth_token_expired());
     }
 
     /// Denies the capability outright — the M1b L1 shape, terminal rather than per-call.

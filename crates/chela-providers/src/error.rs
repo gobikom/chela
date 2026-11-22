@@ -1,5 +1,6 @@
 use std::env::VarError;
 use std::fmt::{Display, Formatter};
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Why an auth env var could not be read.
@@ -234,6 +235,23 @@ impl ApiError {
         }
     }
 
+    /// chela#927: a 401 whose body says `error.code == "token_expired"` — the
+    /// server rejected the access token itself, so only a DIFFERENT credential
+    /// can fix it (a retry with the same token is guaranteed to fail).
+    #[must_use]
+    pub fn is_token_expired(&self) -> bool {
+        match self {
+            Self::Api {
+                status, rate_limit, ..
+            } => {
+                *status == reqwest::StatusCode::UNAUTHORIZED
+                    && rate_limit.code.as_deref() == Some("token_expired")
+            }
+            Self::RetriesExhausted { last_error, .. } => last_error.is_token_expired(),
+            _ => false,
+        }
+    }
+
     /// The provider's `Retry-After` hint, if [`Self::is_rate_limited`]
     /// captured one. `None` for every other error, and for a rate-limited
     /// one with no usable header.
@@ -400,6 +418,26 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     parse_retry_after(value, SystemTime::now())
+}
+
+/// Read a non-success response's body for error classification (chela#901).
+///
+/// A decode failure used to become an EMPTY body, which starved
+/// `parse_error_code` and the message parsers and looked exactly like a
+/// provider that sent nothing. The failure is now visible twice: a
+/// best-effort stderr warning, and a body text that names it, so the
+/// resulting `ApiError` carries the decode error instead of `""`. The status
+/// classification (429, 401, ...) is unaffected — it never read the body.
+pub async fn read_error_body(response: reqwest::Response) -> String {
+    let status = response.status();
+    match response.text().await {
+        Ok(body) => body,
+        Err(decode_error) => {
+            let text = format!("<undecodable {status} response body: {decode_error}>");
+            let _ = writeln!(std::io::stderr(), "[chela] WARNING: {text}");
+            text
+        }
+    }
 }
 
 /// Parse a provider error body's `error.code` field (chela#882), accepting
@@ -695,6 +733,65 @@ mod tests {
     fn missing_env_var_still_reports_usefully() {
         let error = ApiError::from(VarError::NotPresent);
         assert!(error.to_string().contains("not set"), "{error}");
+    }
+
+    /// chela#901: a truncated error body is surfaced in the body text, not
+    /// silently emptied.
+    #[test]
+    fn undecodable_error_body_is_surfaced_not_emptied() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 64\r\n\r\nshort",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let body = runtime.block_on(async {
+            let response = reqwest::get(format!("http://127.0.0.1:{port}/"))
+                .await
+                .expect("headers arrived");
+            super::read_error_body(response).await
+        });
+        server.join().expect("server");
+        assert!(
+            body.starts_with("<undecodable 429 Too Many Requests response body:"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn token_expired_code_is_detected() {
+        let api = |status: u16, code: Option<&str>| ApiError::Api {
+            status: reqwest::StatusCode::from_u16(status).expect("status"),
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable: false,
+            provider: None,
+            rate_limit: Box::new(RateLimitInfo {
+                code: code.map(str::to_string),
+                retry_after: None,
+            }),
+        };
+        assert!(api(401, Some("token_expired")).is_token_expired());
+        assert!(!api(401, None).is_token_expired());
+        assert!(!api(403, Some("token_expired")).is_token_expired());
+        assert!(!api(401, Some("invalid_api_key")).is_token_expired());
+        let wrapped = ApiError::RetriesExhausted {
+            attempts: 1,
+            last_error: Box::new(api(401, Some("token_expired"))),
+            provider: None,
+        };
+        assert!(wrapped.is_token_expired());
     }
 
     // ---- chela#378: transport-class errors are retryable ----

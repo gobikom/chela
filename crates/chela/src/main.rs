@@ -1912,6 +1912,15 @@ impl TurnObserver for StreamObserver {
         };
         eprintln!("{banner}");
     }
+    /// chela#957: a non-fatal provider diagnostic becomes a structured,
+    /// non-fatal `error` event (stream-json NDJSON, or the log in text mode).
+    fn on_provider_warning(&mut self, message: &str) {
+        self.emitter.emit_lossy(&Event::Error {
+            code: "provider_warning".to_string(),
+            fatal: false,
+            message: message.to_string(),
+        });
+    }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         // chela#560 review round 1 (Important): memory failures were
         // structurally invisible — every concrete observer inherited the
@@ -2094,6 +2103,10 @@ impl TurnObserver for CompositeObserver {
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         self.a.on_memory_error(event);
         call_b_safe!(self, on_memory_error, event);
+    }
+    fn on_provider_warning(&mut self, message: &str) {
+        self.a.on_provider_warning(message);
+        call_b_safe!(self, on_provider_warning, message);
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
         self.a.on_turn_retry(attempt, max, reason, backoff_secs);
@@ -2399,6 +2412,11 @@ impl TurnObserver for TextObserver {
             _ => format!("phase: {to}"),
         };
         lock_renderer(&self.renderer).render_notification("phase", &detail);
+    }
+    /// chela#957: text mode's emitter is log-only, so the warning also gets
+    /// a best-effort stderr line here.
+    fn on_provider_warning(&mut self, message: &str) {
+        let _ = writeln!(std::io::stderr(), "[chela] provider warning: {message}");
     }
     fn on_verify_started(&mut self, attempt: u32) {
         eprintln!("[verify] starting verification (attempt {attempt})");
@@ -7441,6 +7459,52 @@ mod tests {
         chela_kernel::TurnObserver::on_approval_request(&mut composite, &request);
         assert_eq!(*a.lock().unwrap(), ["approval-0"]);
         assert_eq!(*b.lock().unwrap(), ["approval-0"]);
+    }
+
+    /// chela#957: a provider warning reaches both composed observers.
+    #[test]
+    fn the_composite_observer_forwards_provider_warnings() {
+        use std::sync::{Arc, Mutex};
+        struct Recording(Arc<Mutex<Vec<String>>>);
+        impl chela_kernel::TurnObserver for Recording {
+            fn on_provider_warning(&mut self, message: &str) {
+                self.0.lock().unwrap().push(message.to_string());
+            }
+        }
+        let (a, b) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut composite = super::CompositeObserver {
+            a: Box::new(Recording(a.clone())),
+            b: Box::new(Recording(b.clone())),
+        };
+        chela_kernel::TurnObserver::on_provider_warning(&mut composite, "dropped delta");
+        assert_eq!(*a.lock().unwrap(), ["dropped delta"]);
+        assert_eq!(*b.lock().unwrap(), ["dropped delta"]);
+    }
+
+    /// chela#957: StreamObserver emits a provider warning as a non-fatal
+    /// structured `error` event.
+    #[test]
+    fn the_stream_observer_emits_provider_warnings() {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let mut observer = super::StreamObserver {
+            emitter,
+            context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            usage: UsageLedger::default(),
+        };
+        chela_kernel::TurnObserver::on_provider_warning(&mut observer, "dropped delta");
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["code"], "provider_warning");
+        assert_eq!(events[0]["fatal"], false);
+        assert_eq!(events[0]["message"], "dropped delta");
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and

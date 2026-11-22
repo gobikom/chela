@@ -154,6 +154,13 @@ impl ResponsesApiClient {
         self.redactor.as_ref()
     }
 
+    /// chela#927: a non-reversible fingerprint of the access token, so the
+    /// auth-backoff loop can tell whether a credential reload changed it.
+    #[must_use]
+    pub fn credential_fingerprint(&self) -> String {
+        self.access_token.concurrency_fingerprint()
+    }
+
     /// Stream a Responses API call, collecting all chunks into
     /// [`AssistantEvent`]s. Returns the events and whether the server
     /// signalled completion (`response.completed`).
@@ -203,15 +210,8 @@ impl ResponsesApiClient {
         let status = response.status();
         if !status.is_success() {
             let retry_after = crate::error::retry_after_from_headers(response.headers());
-            // chela#901: a decode failure silently became an empty body,
-            // starving `parse_error_code` of the real error text.
-            let body_text = response.text().await.unwrap_or_else(|decode_error| {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] WARNING: failed to decode {status} response body: {decode_error}"
-                );
-                String::new()
-            });
+            // chela#901: a decode failure is surfaced, never an empty body.
+            let body_text = crate::error::read_error_body(response).await;
             let code = crate::error::parse_error_code(&body_text);
             return Err(ApiError::Api {
                 status,
@@ -450,13 +450,32 @@ fn flush_tool_calls(
 ) {
     for (id, _, name, input, _) in calls {
         if input.is_empty() {
-            let _ = writeln!(
+            warn(
+                events,
                 warnings,
-                "[chatgpt-codex] warning: tool call {id:?} ({name:?}) has no recovered arguments"
+                format!("tool call {id:?} ({name:?}) has no recovered arguments"),
             );
         }
         events.push(AssistantEvent::ToolUse { id, name, input });
     }
+}
+
+/// chela#957 + chela#947 item 2: every parser diagnostic goes BOTH to the
+/// sink (best-effort: a failing write is ignored, never a panic) and in-band
+/// as [`AssistantEvent::ProviderWarning`], so a caller learns about it even
+/// when nobody reads stderr.
+fn warn(events: &mut Vec<AssistantEvent>, sink: &mut impl Write, message: String) {
+    let _ = writeln!(sink, "[chatgpt-codex] warning: {message}");
+    events.push(AssistantEvent::ProviderWarning(message));
+}
+
+/// chela#947: a `.done` event whose `call_id` and `item_id` each resolve to a
+/// pending call, but to DIFFERENT calls, contradicts itself — finalizing
+/// either one could attribute arguments to the wrong call.
+fn contradictory_done(call_id: &str, item_id: &str, tool_calls: &[PendingCall]) -> bool {
+    let by_call = tool_calls.iter().position(|(c, ..)| c == call_id);
+    let by_item = tool_calls.iter().position(|(_, i, ..)| i == item_id);
+    matches!((by_call, by_item), (Some(a), Some(b)) if a != b)
 }
 
 fn parse_sse_frame(
@@ -507,10 +526,11 @@ fn parse_sse_frame_with_warnings(
     let Ok(value) = serde_json::from_str::<Value>(data) else {
         // A corrupted frame used to reduce the response silently; log it so
         // truncation has a visible cause (multi-agent review R2).
-        eprintln!(
-            "[chatgpt-codex] warning: discarding non-JSON SSE frame \
-             (event {event_type:?}, {n} bytes)",
-            n = data.len()
+        let n = data.len();
+        warn(
+            events,
+            warnings,
+            format!("discarding non-JSON SSE frame (event {event_type:?}, {n} bytes)"),
         );
         return;
     };
@@ -530,9 +550,12 @@ fn parse_sse_frame_with_warnings(
                         item.get("call_id").and_then(Value::as_str),
                         item.get("name").and_then(Value::as_str),
                     ) else {
-                        eprintln!(
-                            "[chatgpt-codex] warning: function_call output item missing \
-                             call_id or name — skipping malformed item"
+                        warn(
+                            events,
+                            warnings,
+                            "function_call output item missing call_id or name — skipping \
+                             malformed item"
+                                .to_string(),
                         );
                         return;
                     };
@@ -555,21 +578,45 @@ fn parse_sse_frame_with_warnings(
         }
         "response.output_item.done" => {
             let item = &value["item"];
-            if item["type"].as_str() != Some("function_call") {
+            let Some(kind) = item.as_object().and_then(|o| o.get("type")?.as_str()) else {
+                let message = "output_item.done has no item object with a string type — dropped";
+                warn(events, warnings, message.to_string());
+                return;
+            };
+            if kind != "function_call" {
                 return;
             }
-            let [Some(call), Some(id), Some(name)] =
-                ["call_id", "id", "name"].map(|key| item[key].as_str().filter(|s| !s.is_empty()))
-            else {
+            let [call, id, name] =
+                ["call_id", "id", "name"].map(|key| item[key].as_str().filter(|s| !s.is_empty()));
+            // The contradiction check runs before the name requirement, so a
+            // nameless frame whose ids name two calls reports that, too.
+            if let (Some(call), Some(id)) = (call, id) {
+                if contradictory_done(call, id, tool_calls) {
+                    warn(
+                        events,
+                        warnings,
+                        format!("output_item.done call_id {call:?} and id {id:?} name different calls — dropped"),
+                    );
+                    return;
+                }
+            }
+            let (Some(call), Some(id), Some(name)) = (call, id, name) else {
+                let message =
+                    "output_item.done function_call is missing call_id, id or name — dropped";
+                warn(events, warnings, message.to_string());
                 return;
             };
             // Match every identity field before considering argument recovery.
             let mut matches = tool_calls
                 .iter_mut()
                 .filter(|(c, i, n, _, _)| c == call && i == id && n == name);
-            let Some((_, _, _, input, filled)) =
-                matches.next().filter(|_| matches.next().is_none())
-            else {
+            let (found, several) = (matches.next(), matches.next().is_some());
+            let Some((_, _, _, input, filled)) = found.filter(|_| !several) else {
+                let count = if several { "several" } else { "no" };
+                let message = format!(
+                    "output_item.done for {call:?} matches {count} pending calls — dropped"
+                );
+                warn(events, warnings, message);
                 return;
             };
             if !input.is_empty() {
@@ -582,7 +629,11 @@ fn parse_sse_frame_with_warnings(
                 input.push_str(args);
                 *filled = true;
             } else {
-                let _ = writeln!(std::io::stderr(), "[chatgpt-codex] warning: output_item.done for {call:?} has no valid arguments object");
+                warn(
+                    events,
+                    warnings,
+                    format!("output_item.done for {call:?} has no valid arguments object"),
+                );
             }
         }
         "response.function_call_arguments.delta" => {
@@ -610,18 +661,44 @@ fn parse_sse_frame_with_warnings(
                 } else {
                     None
                 };
+                let open = tool_calls.len();
                 match idx.and_then(|i| tool_calls.get_mut(i)) {
                     Some((id, _, _, _, true)) => {
-                        let _ = writeln!(warnings, "[chatgpt-codex] warning: ignoring argument delta after completion filled tool call {id:?}");
+                        let message = format!(
+                            "ignoring argument delta after completion filled tool call {id:?}"
+                        );
+                        warn(events, warnings, message);
                     }
                     Some((_, _, _, input, false)) => input.push_str(delta),
-                    None => eprintln!(
-                        "[chatgpt-codex] warning: function_call argument delta could not \
-                         be attributed to an open call ({n} open) — dropped",
-                        n = tool_calls.len()
+                    None => warn(
+                        events,
+                        warnings,
+                        format!(
+                            "function_call argument delta could not be attributed to an \
+                             open call ({open} open) — dropped"
+                        ),
                     ),
                 }
             }
+        }
+        // chela#947: FILL-ONLY stays with output_item.done (#956); this shape
+        // only gains the contradiction warning so it is never a silent drop.
+        "response.function_call_arguments.done" => {
+            // A real event usually carries only item_id; either id suffices.
+            let [call, item] =
+                ["call_id", "item_id"].map(|key| value[key].as_str().filter(|s| !s.is_empty()));
+            let by_call = call.map(|c| tool_calls.iter().position(|(x, ..)| x == c));
+            let by_item = item.map(|i| tool_calls.iter().position(|(_, x, ..)| x == i));
+            let problem = match (by_call, by_item) {
+                (None, None) => "carries neither call_id nor item_id",
+                (Some(None), _) | (_, Some(None)) => "names an unknown call",
+                (Some(Some(a)), Some(Some(b))) if a != b => "has ids that name different calls",
+                _ => return,
+            };
+            let message = format!(
+                "function_call_arguments.done (call_id {call:?}, item_id {item:?}) {problem} — dropped"
+            );
+            warn(events, warnings, message);
         }
         "response.failed" | "error" | "response.incomplete" => {
             // Server-side failures (quota, content policy, 5xx surfaced as
@@ -640,7 +717,10 @@ fn parse_sse_frame_with_warnings(
                 .or_else(|| value.pointer("/error/code"))
                 .and_then(Value::as_str)
                 .unwrap_or(event_type);
-            eprintln!("[chatgpt-codex] stream error event ({code}): {reason}");
+            let _ = writeln!(
+                warnings,
+                "[chatgpt-codex] stream error event ({code}): {reason}"
+            );
             if stream_error.is_none() {
                 *stream_error = Some(format!("{event_type} ({code}): {reason}"));
             }
@@ -1000,6 +1080,48 @@ mod tests {
         assert!(error.to_string().contains("no model id"));
     }
 
+    /// #927: a real 401 `token_expired` body, served over the wire through
+    /// `stream`, is detected; a 401 without that code is not.
+    #[test]
+    fn token_expired_401_from_the_wire_is_detected() {
+        use std::io::{Read, Write};
+        let serve = |body: &'static str| -> ApiError {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let mut buffer = [0u8; 8192];
+                let _ = conn.read(&mut buffer);
+                let head = format!(
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(body.as_bytes());
+                let _ = conn.flush();
+            });
+            let client = ResponsesApiClient::new(Credential::new("token"), "account".to_string())
+                .with_base_url(format!("http://{addr}/responses"));
+            let request = ResponsesApiRequest {
+                model: "gpt-5.5".to_string(),
+                input: vec![],
+                tools: vec![],
+                prompt_cache_key: "k".to_string(),
+            };
+            let runtime = tokio::runtime::Runtime::new().expect("rt");
+            let outcome = runtime.block_on(client.stream(&request));
+            server.join().expect("server");
+            outcome.expect_err("a 401 must be an error")
+        };
+        let expired = serve(
+            r#"{"error":{"message":"Your authentication token has expired. Please try refreshing it.","code":"token_expired"}}"#,
+        );
+        assert!(expired.is_token_expired(), "{expired:?}");
+        let plain = serve(r#"{"error":{"message":"Unauthorized"}}"#);
+        assert!(!plain.is_token_expired(), "{plain:?}");
+    }
+
     #[test]
     fn parse_text_delta_event() {
         let mut events = Vec::new();
@@ -1158,9 +1280,10 @@ mod tests {
             );
         }
         assert!(completed && error.is_none());
+        // The wrong-name done (no match) and the late delta both warn.
         assert_eq!(
             String::from_utf8(warnings.clone()).unwrap().lines().count(),
-            1
+            2
         );
         assert!(String::from_utf8(warnings)
             .unwrap()
@@ -1168,9 +1291,291 @@ mod tests {
         let mut warnings = Vec::new();
         flush_tool_calls(calls, &mut events, &mut warnings);
         assert_eq!(String::from_utf8(warnings).unwrap(), "[chatgpt-codex] warning: tool call \"empty\" (\"search\") has no recovered arguments\n");
+        // chela#957: both warnings are also in-band; the tool calls are unchanged.
+        let in_band: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::ProviderWarning(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(in_band.len(), 3, "{in_band:?}");
+        assert!(in_band[2].contains("has no recovered arguments"));
+        let tool_uses: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, AssistantEvent::ToolUse { .. }))
+            .collect();
         assert!(
-            matches!(events.as_slice(), [AssistantEvent::ToolUse { id: a, input: x, .. }, AssistantEvent::ToolUse { id: b, input: y, .. }] if a == "filled" && x == "{}" && b == "empty" && y.is_empty())
+            matches!(tool_uses.as_slice(), [AssistantEvent::ToolUse { id: a, input: x, .. }, AssistantEvent::ToolUse { id: b, input: y, .. }] if a == "filled" && x == "{}" && b == "empty" && y.is_empty())
         );
+    }
+
+    /// Runs `frames` through the parser with an in-memory sink; returns the
+    /// in-band warnings and the sink text.
+    fn run_frames(frames: &[(&str, Value)], tools: &mut Vec<PendingCall>) -> (Vec<String>, String) {
+        let mut events = Vec::new();
+        let mut sink = Vec::new();
+        for (kind, data) in frames {
+            parse_sse_frame_with_warnings(
+                &format!("event: response.{kind}\ndata: {data}\n\n"),
+                &mut events,
+                tools,
+                &mut false,
+                &mut None,
+                &mut sink,
+            );
+        }
+        let warnings = events
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantEvent::ProviderWarning(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        (warnings, String::from_utf8(sink).unwrap())
+    }
+
+    /// chela#947 item 1: a `.done` whose `call_id` and `item_id` name two
+    /// DIFFERENT pending calls is dropped with a warning, in both completion
+    /// shapes, and neither call changes. A consistent args.done stays silent.
+    #[test]
+    fn contradictory_done_ids_warn_and_change_neither_call() {
+        use serde_json::json;
+        let added = |c, i| json!({"item":{"type":"function_call","call_id":c,"id":i,"name":"lookup","arguments":""}});
+        for done in [
+            (
+                "output_item.done",
+                json!({"item":{"type":"function_call","call_id":"a","id":"item_b","name":"lookup","arguments":"{\"x\":1}"}}),
+            ),
+            (
+                "function_call_arguments.done",
+                json!({"call_id":"a","item_id":"item_b","arguments":"{\"x\":1}"}),
+            ),
+        ] {
+            let mut tools = Vec::new();
+            let frames = [
+                ("output_item.added", added("a", "item_a")),
+                ("output_item.added", added("b", "item_b")),
+                done.clone(),
+            ];
+            let (warnings, sink) = run_frames(&frames, &mut tools);
+            assert_eq!(warnings.len(), 1, "{}: {warnings:?}", done.0);
+            assert!(warnings[0].contains("name different calls"), "{warnings:?}");
+            assert!(sink.contains(&warnings[0]), "sink keeps the stderr copy");
+            assert!(
+                tools
+                    .iter()
+                    .all(|(.., input, filled)| input.is_empty() && !filled),
+                "{}: neither call may change: {tools:?}",
+                done.0
+            );
+        }
+
+        let mut tools = Vec::new();
+        let (warnings, _) = run_frames(
+            &[
+                ("output_item.added", added("a", "item_a")),
+                (
+                    "function_call_arguments.done",
+                    json!({"call_id":"a","item_id":"item_a","arguments":"{}"}),
+                ),
+            ],
+            &mut tools,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(tools[0].3.is_empty(), "args.done stays fill-free (#956)");
+    }
+
+    /// chela#947 NO-SILENT-DROP: every drop exit of both done handlers warns;
+    /// an args.done carrying only a known item_id (the real wire shape) does not.
+    #[test]
+    fn every_dropped_done_event_warns() {
+        use serde_json::json;
+        let fc = |c: &str, i: &str, n: &str| json!({"item":{"type":"function_call","call_id":c,"id":i,"name":n,"arguments":"{}"}});
+        for (done, expected) in [
+            (
+                ("output_item.done", fc("", "item_a", "lookup")),
+                "missing call_id, id or name",
+            ),
+            (
+                ("output_item.done", fc("a", "item_a", "")),
+                "missing call_id, id or name",
+            ),
+            (("output_item.done", json!({})), "no item object"),
+            (("output_item.done", json!({"item":[]})), "no item object"),
+            (
+                (
+                    "output_item.done",
+                    json!({"item":{"call_id":"a","id":"item_d","name":"lookup"}}),
+                ),
+                "no item object",
+            ),
+            (
+                // AC1/AC3 repro: nameless, and the ids name two different calls.
+                ("output_item.done", fc("a", "item_d", "")),
+                "name different calls",
+            ),
+            (
+                ("output_item.done", fc("z", "item_z", "lookup")),
+                "matches no pending calls",
+            ),
+            (
+                ("output_item.done", fc("a", "item_a", "other")),
+                "matches no pending calls",
+            ),
+            (
+                ("output_item.done", fc("d", "item_d", "lookup")),
+                "matches several pending calls",
+            ),
+            (
+                ("function_call_arguments.done", json!({"arguments":"{}"})),
+                "neither call_id nor item_id",
+            ),
+            (
+                ("function_call_arguments.done", json!({"item_id":"item_z"})),
+                "unknown call",
+            ),
+            (
+                (
+                    "function_call_arguments.done",
+                    json!({"call_id":"z","item_id":"item_a"}),
+                ),
+                "unknown call",
+            ),
+        ] {
+            let mut tools = Vec::new();
+            let frames = [
+                ("output_item.added", fc("a", "item_a", "lookup")),
+                ("output_item.added", fc("d", "item_d", "lookup")),
+                ("output_item.added", fc("d", "item_d", "lookup")),
+                done.clone(),
+            ];
+            let (warnings, sink) = run_frames(&frames, &mut tools);
+            assert_eq!(warnings.len(), 1, "{done:?}: {warnings:?}");
+            assert!(warnings[0].contains(expected), "{done:?}: {warnings:?}");
+            assert!(sink.contains(&warnings[0]), "stderr copy: {done:?}");
+            assert_eq!(tools.len(), 3, "{done:?}");
+            assert!(tools
+                .iter()
+                .all(|(.., input, filled)| input.is_empty() && !filled));
+        }
+        let mut tools = Vec::new();
+        let (warnings, _) = run_frames(
+            &[
+                ("output_item.added", fc("a", "item_a", "lookup")),
+                ("function_call_arguments.done", json!({"item_id":"item_a"})),
+                (
+                    "output_item.done",
+                    json!({"item":{"type":"message","id":"msg_1"}}),
+                ),
+                ("output_item.done", json!({"item":{"type":"reasoning"}})),
+            ],
+            &mut tools,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// chela#957: parser warnings are emitted in-band as ProviderWarning,
+    /// with the same text the sink receives.
+    #[test]
+    fn parser_warnings_are_emitted_in_band() {
+        use serde_json::json;
+        let mut tools = Vec::new();
+        let mut events = Vec::new();
+        let mut sink = Vec::new();
+        parse_sse_frame_with_warnings(
+            "event: response.output_text.delta\ndata: {not json\n\n",
+            &mut events,
+            &mut tools,
+            &mut false,
+            &mut None,
+            &mut sink,
+        );
+        let (more, _) = run_frames(
+            &[(
+                "output_item.added",
+                json!({"item":{"type":"function_call","name":"lookup"}}),
+            )],
+            &mut tools,
+        );
+        let [AssistantEvent::ProviderWarning(message)] = events.as_slice() else {
+            panic!("expected one in-band warning, got {events:?}");
+        };
+        assert!(message.starts_with("discarding non-JSON SSE frame"));
+        assert_eq!(
+            String::from_utf8(sink).unwrap(),
+            format!("[chatgpt-codex] warning: {message}\n")
+        );
+        assert_eq!(more.len(), 1);
+        assert!(more[0].contains("missing call_id or name"));
+    }
+
+    /// chela#947 item 2: a sink that fails every write never panics the
+    /// parser (the old `eprintln!` did), and the warnings still arrive in-band.
+    #[test]
+    fn parser_diagnostics_never_panic_on_a_failing_sink() {
+        use serde_json::json;
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("closed"))
+            }
+        }
+        let added =
+            |c, i| json!({"item":{"type":"function_call","call_id":c,"id":i,"name":"lookup"}});
+        let mut tools = Vec::new();
+        let mut events = Vec::new();
+        let mut stream_error = None;
+        for (kind, data) in [
+            ("output_item.added", added("a", "item_a")),
+            ("output_item.added", added("b", "item_b")),
+            (
+                "output_item.added",
+                json!({"item":{"type":"function_call"}}),
+            ),
+            ("function_call_arguments.delta", json!({"delta":"x"})),
+            (
+                "output_item.done",
+                json!({"item":{"type":"function_call","call_id":"a","id":"item_a","name":"lookup","arguments":"[1]"}}),
+            ),
+            (
+                "output_item.done",
+                json!({"item":{"type":"function_call","call_id":"a","id":"item_b","name":"lookup","arguments":"{}"}}),
+            ),
+            (
+                "failed",
+                json!({"response":{"error":{"code":"boom","message":"bad"}}}),
+            ),
+        ] {
+            parse_sse_frame_with_warnings(
+                &format!("event: response.{kind}\ndata: {data}\n\n"),
+                &mut events,
+                &mut tools,
+                &mut false,
+                &mut stream_error,
+                &mut Broken,
+            );
+        }
+        parse_sse_frame_with_warnings(
+            "data: {nope\n\n",
+            &mut events,
+            &mut tools,
+            &mut false,
+            &mut stream_error,
+            &mut Broken,
+        );
+        flush_tool_calls(tools, &mut events, &mut Broken);
+        let warnings = events
+            .iter()
+            .filter(|event| matches!(event, AssistantEvent::ProviderWarning(_)))
+            .count();
+        // malformed item, unattributable delta, invalid args, contradiction,
+        // non-JSON frame, and two empty inputs at flush.
+        assert_eq!(warnings, 7, "{events:?}");
+        assert!(stream_error.is_some_and(|e| e.contains("boom")));
     }
 
     #[test]

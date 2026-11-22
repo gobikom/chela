@@ -672,6 +672,13 @@ fn summarise<C: ApiClient>(
             AssistantEvent::MessageStop => saw_stop = true,
             AssistantEvent::SubprocessToolCall { .. } => {}
             AssistantEvent::SubprocessPolicyBlock { .. } => {}
+            // chela#957: compaction has no observer; best-effort stderr.
+            AssistantEvent::ProviderWarning(message) => {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("[compact] provider warning: {message}\n"),
+                );
+            }
         }
     }
     if !saw_stop || !provider_finished {

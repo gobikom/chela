@@ -4,7 +4,6 @@
 //! Tool calls use the function-calling envelope.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::time::Duration;
 
 use chela_kernel::{AssistantEvent, TokenUsage};
@@ -114,15 +113,8 @@ impl OpenAIClient {
         let status = response.status();
         if !status.is_success() {
             let retry_after = crate::error::retry_after_from_headers(response.headers());
-            // chela#901: a decode failure silently became an empty body,
-            // starving `parse_error_code` of the real error text.
-            let body_text = response.text().await.unwrap_or_else(|decode_error| {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] WARNING: failed to decode {status} response body: {decode_error}"
-                );
-                String::new()
-            });
+            // chela#901: a decode failure is surfaced, never an empty body.
+            let body_text = crate::error::read_error_body(response).await;
             let code = crate::error::parse_error_code(&body_text);
             return Err(ApiError::Api {
                 status,
