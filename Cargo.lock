@@ -317,6 +317,7 @@ name = "chela-tools"
 version = "1.47.0"
 dependencies = [
  "chela-context",
+ "chela-hooks",
  "chela-kernel",
  "chela-policy",
  "chela-providers",

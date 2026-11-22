@@ -2543,6 +2543,96 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
     ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
 }
 
+/// The base policy chain shared by the direct path and the agent/ bridge:
+/// GitSafety → Budget → [`--profile` tiers] → [config tiers] → `selected`.
+/// One builder so the two paths cannot drift (PR #990 review: the bridge chain
+/// had silently dropped the `--profile` tiers).
+fn policy_base_chain(
+    profile: Option<&str>,
+    config_tier: chela_policy::TierPolicy,
+    selected: Box<dyn PolicyEngine>,
+) -> PolicyChain {
+    let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
+    if let Some(profile_name) = profile {
+        if let Some(tiers) = chela_policy::profile_tiers(profile_name) {
+            chain = chain.push(chela_policy::TierPolicy::new(
+                tiers,
+                chela_policy::profile_default_tier(profile_name),
+            ));
+        }
+    }
+    if !config_tier.is_empty() {
+        chain = chain.push(config_tier);
+    }
+    chain.push_boxed(selected)
+}
+
+/// chela#858: decide which executor carries the MCP registry and whether an
+/// agent/ bridge is built. EVERY agent/ model gets a bridge — with or without
+/// MCP — so none of its tool calls can run outside the policy chain. Returns
+/// (bridge, runtime executor, MCP runtime guard to keep alive).
+fn select_agent_bridge(
+    mcp_registry: Option<(chela_rpc::McpRegistry, tokio::runtime::Runtime)>,
+    is_agent_model: bool,
+    base_executor: impl Fn() -> ChelaToolExecutor,
+    make_bridge: impl FnOnce(ChelaToolExecutor) -> chela_tools::PolicyAwareBridge,
+) -> (
+    Option<chela_tools::PolicyAwareBridge>,
+    ChelaToolExecutor,
+    Option<tokio::runtime::Runtime>,
+) {
+    match (mcp_registry, is_agent_model) {
+        (Some((registry, rt)), true) => {
+            let handle = rt.handle().clone();
+            let bridge = make_bridge(base_executor().with_mcp_registry(registry, handle));
+            (Some(bridge), base_executor(), Some(rt))
+        }
+        // chela#858: agent/ without MCP — previously no bridge at all, so the turn
+        // ran through the one-shot spawn with no policy and no hooks.
+        (None, true) => (Some(make_bridge(base_executor())), base_executor(), None),
+        (Some((registry, rt)), false) => {
+            let handle = rt.handle().clone();
+            (
+                None,
+                base_executor().with_mcp_registry(registry, handle),
+                Some(rt),
+            )
+        }
+        (None, false) => (None, base_executor(), None),
+    }
+}
+
+/// Build the agent/ model's policy-aware tool bridge (chela#858, chela#859).
+///
+/// Every agent/ tool call goes through this bridge, MCP or not. When any hook is
+/// configured it carries the hook engine twice, mirroring the direct path:
+/// - PreToolUse: `policy` is wrapped in `HookPolicyEngine` (chela#720), so a
+///   denying hook stops the call before it runs;
+/// - PostToolUse: the engine is attached with `with_hook_engine`, so the bridge
+///   fires it after every call that yields a tool result (chela#859) — including
+///   when ONLY PostToolUse hooks are configured.
+fn build_agent_bridge(
+    executor: ChelaToolExecutor,
+    policy: Box<dyn PolicyEngine>,
+    hook_engine: &HookEngine,
+    policy_context: PolicyContext,
+    approval_channel: Arc<chela_kernel::approval::ApprovalChannel>,
+) -> chela_tools::PolicyAwareBridge {
+    let has_hooks = hook_engine.has_hooks();
+    let policy: Box<dyn PolicyEngine> = if has_hooks {
+        Box::new(HookPolicyEngine::new(policy, hook_engine.clone()))
+    } else {
+        policy
+    };
+    let bridge = chela_tools::PolicyAwareBridge::new(executor, policy, Some(policy_context))
+        .with_approval_channel(approval_channel);
+    if has_hooks {
+        bridge.with_hook_engine(hook_engine.clone())
+    } else {
+        bridge
+    }
+}
+
 /// `--policy` absent → `headless` if `has_credentials`, else `allow-all`. Explicit
 /// `--policy` always wins. `has_credentials` is measured ONCE by the caller (not
 /// re-measured here) and reused for `PolicyContext` too — two separate stat()-driven
@@ -2910,21 +3000,11 @@ fn build_runtime_with_emitter(
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
     // because TierPolicy reads tool_tiers from config.
-    let tier_policy =
-        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier());
-    let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
-    if let Some(ref profile_name) = options.profile {
-        if let Some(tiers) = chela_policy::profile_tiers(profile_name) {
-            chain = chain.push(chela_policy::TierPolicy::new(
-                tiers,
-                chela_policy::profile_default_tier(profile_name),
-            ));
-        }
-    }
-    if !tier_policy.is_empty() {
-        chain = chain.push(tier_policy);
-    }
-    let chain = chain.push_boxed(selected_policy);
+    let chain = policy_base_chain(
+        options.profile.as_deref(),
+        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
+        selected_policy,
+    );
     // chela#286 Step 6: wrap inner chain with OverridePolicy, then PhasePolicyLayer.
     // Invariant: phase restrictions wrap overrides → phase cannot be overridden.
     let config_overrides = chela_policy::load_config_overrides(config.home());
@@ -3411,109 +3491,72 @@ fn build_runtime_with_emitter(
         )))
     };
 
-    // Build the bridge for agent/ + MCP: the bridge owns the executor + policy
-    // so it can dispatch tool calls from the subprocess. The ConversationRuntime
-    // gets a plain executor (unused in agent/ mode).
-    let mut _mcp_runtime_guard = None;
+    // chela#858: every agent/ model gets a PolicyAwareBridge — with or without MCP.
+    // The bridge owns the executor + policy and dispatches every tool call the
+    // subprocess makes; without it, an agent/ turn would fall to an unpoliced
+    // one-shot `claude` spawn (no PolicyEngine, no PreToolUse hook). The
+    // ConversationRuntime gets a plain executor (unused in agent/ mode).
+    let _mcp_runtime_guard;
     // chela#651 P1b: one approval channel for the runtime AND the agent/ bridge;
     // empty (never waits) unless an --approval-channel session installs a gate.
     let approval_channel = std::sync::Arc::new(chela_kernel::approval::ApprovalChannel::default());
-    let (bridge, executor) = match mcp_registry {
-        Some((registry, rt)) if is_agent_model => {
-            let handle = rt.handle().clone();
-            _mcp_runtime_guard = Some(rt);
-            let bridge_executor = ChelaToolExecutor::new()
-                .with_allowed_tools(allowed.clone())
-                .with_allow_private_fetch(config.allow_private_fetch())
-                .with_sandbox_preset(sandbox_preset)
-                .with_sandbox_gh(sandbox_gh.clone())
-                .with_confinement(confinement.clone())
-                .with_content_store(content_store.clone())
-                .with_redactor(secret_redactor.clone())
-                .with_mcp_registry(registry, handle);
-            let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
-                PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-                PolicyChoice::Headless => Box::new(HeadlessPolicy),
-            };
-            let bridge_tier =
-                chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier());
-            let mut bridge_chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
-            if !bridge_tier.is_empty() {
-                bridge_chain = bridge_chain.push(bridge_tier);
-            }
-            let bridge_chain = bridge_chain.push_boxed(bridge_selected);
-            let bridge_overrides = chela_policy::load_config_overrides(config.home());
-            let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
-            let bridge_with_overrides: Box<dyn PolicyEngine> =
-                if !bridge_overrides.is_empty() || bridge_human.is_some() {
-                    Box::new(chela_policy::OverridePolicy::new(
-                        Box::new(bridge_chain),
-                        bridge_overrides,
-                        bridge_human,
-                    ))
-                } else {
-                    Box::new(bridge_chain)
-                };
-            let bridge_policy: Box<dyn PolicyEngine> =
-                Box::new(PhasePolicyLayer::new(bridge_with_overrides));
-            // chela#720: the bridge path built a policy chain structurally parallel to the
-            // direct path's but never wrapped it in HookPolicyEngine, so a configured
-            // PreToolUse hook silently never fired for any tool call an agent/ model made
-            // through the agent/+MCP bridge. Mirror the direct path's wrap (above, where
-            // `policy_engine` is wrapped when `hook_engine.has_hooks()`).
-            let bridge_policy: Box<dyn PolicyEngine> = if hook_engine.has_hooks() {
-                Box::new(HookPolicyEngine::new(bridge_policy, hook_engine.clone()))
-            } else {
-                bridge_policy
-            };
-            let bridge = chela_tools::PolicyAwareBridge::new(
-                bridge_executor,
-                bridge_policy,
-                Some(policy_context.clone()),
-            )
-            .with_approval_channel(approval_channel.clone());
-            (
-                Some(bridge),
-                ChelaToolExecutor::new()
-                    .with_allowed_tools(allowed.clone())
-                    .with_allow_private_fetch(config.allow_private_fetch())
-                    .with_sandbox_preset(sandbox_preset)
-                    .with_sandbox_gh(sandbox_gh.clone())
-                    .with_confinement(confinement.clone())
-                    .with_content_store(content_store.clone())
-                    .with_redactor(secret_redactor.clone()),
-            )
-        }
-        Some((registry, rt)) => {
-            let handle = rt.handle().clone();
-            _mcp_runtime_guard = Some(rt);
-            (
-                None,
-                ChelaToolExecutor::new()
-                    .with_allowed_tools(allowed.clone())
-                    .with_allow_private_fetch(config.allow_private_fetch())
-                    .with_sandbox_preset(sandbox_preset)
-                    .with_sandbox_gh(sandbox_gh.clone())
-                    .with_confinement(confinement.clone())
-                    .with_content_store(content_store.clone())
-                    .with_redactor(secret_redactor.clone())
-                    .with_mcp_registry(registry, handle),
-            )
-        }
-        None => (
-            None,
-            ChelaToolExecutor::new()
-                .with_allowed_tools(allowed.clone())
-                .with_allow_private_fetch(config.allow_private_fetch())
-                .with_sandbox_preset(sandbox_preset)
-                .with_sandbox_gh(sandbox_gh.clone())
-                .with_confinement(confinement.clone())
-                .with_content_store(content_store.clone())
-                .with_redactor(secret_redactor.clone()),
-        ),
+    // chela#651 P1c review r2: a failed secret-config load must refuse user reads —
+    // set on the shared base builder so every executor built from it carries it.
+    let secret_scan_unavailable = loaded_secrets.is_none();
+    let base_executor = || {
+        ChelaToolExecutor::new()
+            .with_secret_scan_unavailable(secret_scan_unavailable)
+            .with_allowed_tools(allowed.clone())
+            .with_allow_private_fetch(config.allow_private_fetch())
+            .with_sandbox_preset(sandbox_preset)
+            .with_sandbox_gh(sandbox_gh.clone())
+            .with_confinement(confinement.clone())
+            .with_content_store(content_store.clone())
+            .with_redactor(secret_redactor.clone())
     };
-    // chela#651 P1c review r2: a failed secret-config load must refuse user reads.
-    let executor = executor.with_secret_scan_unavailable(loaded_secrets.is_none());
+    // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
+    // [profile Tier] → [config Tier] → selected), under overrides and PhasePolicyLayer.
+    let agent_bridge_policy = || -> Box<dyn PolicyEngine> {
+        let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
+            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+            PolicyChoice::Headless => Box::new(HeadlessPolicy),
+        };
+        // The same base chain as the direct path, `--profile` tiers included
+        // (PR #990 review: the bridge chain used to omit them).
+        let bridge_chain = policy_base_chain(
+            options.profile.as_deref(),
+            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
+            bridge_selected,
+        );
+        let bridge_overrides = chela_policy::load_config_overrides(config.home());
+        let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
+        let bridge_with_overrides: Box<dyn PolicyEngine> =
+            if !bridge_overrides.is_empty() || bridge_human.is_some() {
+                Box::new(chela_policy::OverridePolicy::new(
+                    Box::new(bridge_chain),
+                    bridge_overrides,
+                    bridge_human,
+                ))
+            } else {
+                Box::new(bridge_chain)
+            };
+        Box::new(PhasePolicyLayer::new(bridge_with_overrides))
+    };
+    let (bridge, executor, mcp_runtime) = select_agent_bridge(
+        mcp_registry,
+        is_agent_model,
+        base_executor,
+        |bridge_executor| {
+            build_agent_bridge(
+                bridge_executor,
+                agent_bridge_policy(),
+                &hook_engine,
+                policy_context.clone(),
+                approval_channel.clone(),
+            )
+        },
+    );
+    _mcp_runtime_guard = mcp_runtime;
     // Capture summaries + file paths before the registry is moved into the executor.
     let skill_summaries = skill_registry.summaries();
     let skill_files: std::collections::HashMap<String, std::path::PathBuf> = skill_registry
@@ -6450,6 +6493,12 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
         // "re-send" advice would dead-loop (same payload, same 413). The
         // honest recovery is a fresh context.
         ExitCode::ContextExhausted => format!("{error} — run `/clear` or start a new session"),
+        // chela#858: a bridgeless agent/ client refuses every turn — re-sending
+        // cannot give it a bridge mid-session.
+        _ if error.kind() == "agent-no-policy-bridge" => format!(
+            "{error} — this is an internal error (please report it); restart chela to \
+             rebuild the agent/ bridge"
+        ),
         // chela#844 W3-3 re-plan (Invariant O): a PreCompact hook blocked the
         // auto-compaction this retry needed — this is a policy decision, not
         // an overflow `/clear` can fix; re-sending or clearing cannot change
@@ -6919,6 +6968,239 @@ mod tests {
             1,
             "the bridge arm must carry extra_tools even when a bridge is also configured (chela#814)"
         );
+    }
+
+    /// chela#858 helpers: a per-test scratch dir and a bash call that touches a
+    /// marker in it, so "did the call run" is a filesystem fact.
+    fn agent_bridge_scratch(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("chela-858-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        root
+    }
+
+    fn agent_bridge_touch(root: &std::path::Path) -> (std::path::PathBuf, String) {
+        let marker = root.join("ran");
+        let input = serde_json::json!({ "command": format!("touch '{}'", marker.display()) });
+        (marker, input.to_string())
+    }
+
+    fn agent_bridge_hook(command: String) -> chela_hooks::HookConfig {
+        chela_hooks::HookConfig {
+            tool: "bash".to_string(),
+            match_pattern: None,
+            command: vec!["sh".to_string(), "-c".to_string(), command],
+            timeout_secs: 5,
+            fail_mode: None,
+        }
+    }
+
+    #[test]
+    fn secret_scan_flag_survives_agent_bridge_selection() {
+        use super::{
+            AllowAllPolicy, Arc, ChelaToolExecutor, HookEngine, HooksSection, PolicyContext,
+        };
+        // chela#651 P1c r2 / chela#858: the flag is set on the shared base builder, so
+        // the runtime executor select_agent_bridge hands back on the agent/ path still
+        // refuses user reads when the secret config failed to load.
+        use chela_kernel::ToolExecutor as _;
+        let no_hooks = HookEngine::new(HooksSection::default());
+        let rule = |unavailable: bool| {
+            let base = || {
+                ChelaToolExecutor::new()
+                    .with_redactor(chela_context::redactor::SecretRedactor::new(
+                        &std::collections::HashMap::new(),
+                    ))
+                    .with_secret_scan_unavailable(unavailable)
+            };
+            let (bridge, mut executor, _rt) = super::select_agent_bridge(None, true, base, |ex| {
+                super::build_agent_bridge(
+                    ex,
+                    Box::new(AllowAllPolicy),
+                    &no_hooks,
+                    PolicyContext::default(),
+                    Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+                )
+            });
+            assert!(bridge.is_some(), "agent/ always gets a bridge");
+            match executor.read_user_file("Cargo.toml", None, &mut |_| Ok(())) {
+                Ok(_) => String::new(),
+                Err(refusal) => refusal.policy_id,
+            }
+        };
+        assert_eq!(rule(true), "read_file.secret_scan_unavailable");
+        assert_ne!(rule(false), "read_file.secret_scan_unavailable");
+    }
+
+    #[test]
+    fn agent_bridge_built_without_mcp() {
+        use super::{
+            AllowAllPolicy, Arc, ChelaToolExecutor, HookEngine, HooksSection, PolicyContext,
+            PolicyEngine,
+        };
+        // chela#858 B1/B3 shape: the bridge main.rs now builds for an agent/ model
+        // with NO MCP registry runs calls through the policy, and a denying policy
+        // stops the call before it runs.
+        use chela_kernel::BridgeToolHandler as _;
+        let root = agent_bridge_scratch("nomcp");
+        let no_hooks = HookEngine::new(HooksSection::default());
+        let mut bridge = super::build_agent_bridge(
+            ChelaToolExecutor::new(),
+            Box::new(AllowAllPolicy),
+            &no_hooks,
+            PolicyContext::default(),
+            Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+        );
+        let (marker, input) = agent_bridge_touch(&root);
+        let result = bridge.call_tool("bash", &input);
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::Ok(_)),
+            "{result:?}"
+        );
+        assert!(marker.exists(), "an allowed call runs");
+
+        struct DenyBash;
+        impl PolicyEngine for DenyBash {
+            fn check(
+                &self,
+                _tool_name: &str,
+                _input: &serde_json::Value,
+                _ctx: Option<&PolicyContext>,
+            ) -> chela_policy::PolicyDecision {
+                chela_policy::PolicyDecision::Deny {
+                    policy_id: "deny-858".into(),
+                    reason: "denied by test policy".into(),
+                }
+            }
+            fn policy_id(&self) -> &'static str {
+                "deny-858"
+            }
+        }
+        let root = agent_bridge_scratch("nomcp-deny");
+        let mut bridge = super::build_agent_bridge(
+            ChelaToolExecutor::new(),
+            Box::new(DenyBash),
+            &no_hooks,
+            PolicyContext::default(),
+            Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+        );
+        let (marker, input) = agent_bridge_touch(&root);
+        let result = bridge.call_tool("bash", &input);
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::PolicyDenied { .. }),
+            "{result:?}"
+        );
+        assert!(!marker.exists(), "a policy-denied call never runs");
+    }
+
+    #[test]
+    fn every_agent_model_gets_a_bridge_mcp_or_not() {
+        // chela#858 (PR #990 review): pins the ARM decision main.rs runs, not just
+        // the bridge builder. Reverting `(None, true)` to "no bridge" fails here.
+        use super::ChelaToolExecutor;
+        let make = |executor: ChelaToolExecutor| {
+            chela_tools::PolicyAwareBridge::new(
+                executor,
+                Box::new(chela_policy::AllowAllPolicy),
+                None,
+            )
+        };
+        let (bridge, _executor, guard) =
+            super::select_agent_bridge(None, true, ChelaToolExecutor::new, make);
+        assert!(bridge.is_some(), "agent/ without MCP must get a bridge");
+        assert!(guard.is_none());
+        let (bridge, _executor, guard) =
+            super::select_agent_bridge(None, false, ChelaToolExecutor::new, make);
+        assert!(bridge.is_none(), "a non-agent model never gets a bridge");
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn profile_tiers_reach_the_shared_base_chain() {
+        // PR #990 review (security): the agent/ bridge chain omitted `--profile`
+        // tiers. Both paths now build through `policy_base_chain`; `plan` forbids
+        // bash, so the chain must deny it even with an allow-all selected policy.
+        use super::{AllowAllPolicy, PolicyEngine};
+        let empty_config_tier = chela_policy::TierPolicy::new(
+            std::collections::HashMap::new(),
+            chela_policy::ToolTier::AutoAllow,
+        );
+        let chain =
+            super::policy_base_chain(Some("plan"), empty_config_tier, Box::new(AllowAllPolicy));
+        let decision = chain.check("bash", &serde_json::json!({"command": "true"}), None);
+        assert!(
+            !matches!(decision, chela_policy::PolicyDecision::Allow),
+            "--profile plan must deny bash on the shared chain: {decision:?}"
+        );
+        let empty_config_tier = chela_policy::TierPolicy::new(
+            std::collections::HashMap::new(),
+            chela_policy::ToolTier::AutoAllow,
+        );
+        let chain = super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy));
+        assert!(matches!(
+            chain.check("bash", &serde_json::json!({"command": "true"}), None),
+            chela_policy::PolicyDecision::Allow
+        ));
+    }
+
+    #[test]
+    fn agent_bridge_wraps_hooks_without_mcp() {
+        use super::{
+            AllowAllPolicy, Arc, ChelaToolExecutor, HookEngine, HooksSection, PolicyContext,
+        };
+        // chela#858 B2 + chela#859 B5: with hooks configured, the no-MCP bridge
+        // carries PreToolUse (deny stops the call) AND PostToolUse (fires once).
+        use chela_kernel::BridgeToolHandler as _;
+        let root = agent_bridge_scratch("hooks");
+        let post_log = root.join("post.log");
+        let post = agent_bridge_hook(format!("cat >> '{0}'; echo >> '{0}'", post_log.display()));
+
+        // PostToolUse only → has_hooks() is true; the call runs and the hook fires.
+        let engine = HookEngine::new(HooksSection {
+            post_tool_use: vec![post.clone()],
+            ..Default::default()
+        });
+        let mut bridge = super::build_agent_bridge(
+            ChelaToolExecutor::new(),
+            Box::new(AllowAllPolicy),
+            &engine,
+            PolicyContext::default(),
+            Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+        );
+        let (marker, input) = agent_bridge_touch(&root);
+        let result = bridge.call_tool("bash", &input);
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::Ok(_)),
+            "{result:?}"
+        );
+        assert!(marker.exists());
+        let lines = std::fs::read_to_string(&post_log).unwrap_or_default();
+        assert_eq!(
+            lines.lines().filter(|l| !l.trim().is_empty()).count(),
+            1,
+            "PostToolUse fires once on the no-MCP bridge: {lines:?}"
+        );
+
+        // PreToolUse deny hook → the call is denied and never runs.
+        let root = agent_bridge_scratch("hooks-deny");
+        let engine = HookEngine::new(HooksSection {
+            pre_tool_use: vec![agent_bridge_hook("echo nope-858; exit 1".to_string())],
+            ..Default::default()
+        });
+        let mut bridge = super::build_agent_bridge(
+            ChelaToolExecutor::new(),
+            Box::new(AllowAllPolicy),
+            &engine,
+            PolicyContext::default(),
+            Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+        );
+        let (marker, input) = agent_bridge_touch(&root);
+        let result = bridge.call_tool("bash", &input);
+        assert!(
+            matches!(result, chela_kernel::BridgeCallResult::PolicyDenied { .. }),
+            "{result:?}"
+        );
+        assert!(!marker.exists(), "a hook-denied call never runs");
     }
 
     /// chela#752: an unpriced model id is named in the warning, once per id.

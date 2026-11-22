@@ -127,3 +127,182 @@ fn passing_hook_allows_bridge_call_and_executes() {
         "the allowed bridge call must have executed its command"
     );
 }
+
+// ---------------------------------------------------------------------------
+// chela#859: PostToolUse hooks on the bridge path.
+//
+// The direct path runs PostToolUse after every tool call that yields a tool
+// result (conversation.rs) — Ok, error, and a policy `Deny` (which becomes an
+// error tool_result) — and none for `DenyTerminal` (no tool_result is pushed).
+// The bridge must do the same, including when ONLY PostToolUse hooks are
+// configured (`has_hooks()` is true then, but the `HookPolicyEngine` wrap runs
+// PreToolUse only).
+// ---------------------------------------------------------------------------
+
+/// A PostToolUse hook that appends its stdin payload (one JSON object) as one
+/// line to `log`.
+fn post_log_hook(log: &std::path::Path) -> HookConfig {
+    hook(&format!(
+        "cat >> '{0}'; echo >> '{0}'",
+        log.to_str().expect("utf-8 temp path")
+    ))
+}
+
+fn post_lines(log: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("PostToolUse payload is JSON"))
+        .collect()
+}
+
+/// The production-shaped bridge (as `bridge_with_hooks`), with both hook
+/// lists and the hook engine attached the way main.rs attaches it.
+fn bridge_with_pre_and_post(
+    base: Box<dyn PolicyEngine>,
+    pre_tool_use: Vec<HookConfig>,
+    post_tool_use: Vec<HookConfig>,
+) -> PolicyAwareBridge {
+    let hook_engine = HookEngine::new(HooksSection {
+        pre_tool_use,
+        post_tool_use,
+        ..Default::default()
+    });
+    assert!(hook_engine.has_hooks());
+    let policy = Box::new(PhasePolicyLayer::new(base));
+    let policy = Box::new(HookPolicyEngine::new(policy, hook_engine.clone()));
+    PolicyAwareBridge::new(ChelaToolExecutor::new(), policy, None).with_hook_engine(hook_engine)
+}
+
+fn allow_chain() -> Box<dyn PolicyEngine> {
+    Box::new(
+        PolicyChain::new()
+            .push(GitSafetyPolicy)
+            .push(BudgetPolicy)
+            .push_boxed(Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>),
+    )
+}
+
+#[test]
+fn post_only_hook_fires_on_ok_bridge_call() {
+    let sandbox = Sandbox::new("post-ok");
+    let log = sandbox.0.join("post.log");
+    let mut bridge = bridge_with_pre_and_post(allow_chain(), vec![], vec![post_log_hook(&log)]);
+
+    let result = bridge.call_tool("bash", &sandbox.touch_input());
+
+    assert!(matches!(result, BridgeCallResult::Ok(_)), "{result:?}");
+    assert!(sandbox.marker().exists(), "the call must have run");
+    let lines = post_lines(&log);
+    assert_eq!(lines.len(), 1, "PostToolUse fires exactly once: {lines:?}");
+    assert_eq!(lines[0]["is_error"], false);
+    assert!(
+        lines[0]["input"]
+            .as_str()
+            .is_some_and(|i| i.contains("touch")),
+        "the payload carries the input that ran: {lines:?}"
+    );
+}
+
+#[test]
+fn post_hook_fires_on_tool_error_and_deny() {
+    // ToolError: a readable command (so GitSafety lets it through) with a
+    // mistyped `timeout` field, which the executor's input parse rejects.
+    let sandbox = Sandbox::new("post-err");
+    let log = sandbox.0.join("post.log");
+    let mut bridge = bridge_with_pre_and_post(allow_chain(), vec![], vec![post_log_hook(&log)]);
+    let result = bridge.call_tool("bash", r#"{"command":"true","timeout":"not-a-number"}"#);
+    assert!(
+        matches!(result, BridgeCallResult::ToolError(_)),
+        "{result:?}"
+    );
+    let lines = post_lines(&log);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["is_error"], true);
+
+    // Deny: a PreToolUse deny hook → PolicyDenied, and PostToolUse still fires
+    // (is_error = true, the denial reason as output), as on the direct path.
+    let sandbox = Sandbox::new("post-deny");
+    let log = sandbox.0.join("post.log");
+    let mut bridge = bridge_with_pre_and_post(
+        allow_chain(),
+        vec![hook("echo deny-859; exit 1")],
+        vec![post_log_hook(&log)],
+    );
+    let result = bridge.call_tool("bash", &sandbox.touch_input());
+    assert!(
+        matches!(result, BridgeCallResult::PolicyDenied { .. }),
+        "{result:?}"
+    );
+    assert!(!sandbox.marker().exists(), "a denied call never runs");
+    let lines = post_lines(&log);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["is_error"], true);
+    assert!(
+        lines[0]["output"]
+            .as_str()
+            .is_some_and(|o| o.contains("deny-859")),
+        "{lines:?}"
+    );
+}
+
+struct TerminalDeny;
+impl PolicyEngine for TerminalDeny {
+    fn check(
+        &self,
+        _tool_name: &str,
+        _input: &serde_json::Value,
+        _ctx: Option<&chela_policy::PolicyContext>,
+    ) -> chela_policy::PolicyDecision {
+        chela_policy::PolicyDecision::DenyTerminal {
+            policy_id: "terminal-859".into(),
+            reason: "capability denied".into(),
+        }
+    }
+    fn policy_id(&self) -> &'static str {
+        "terminal-859"
+    }
+}
+
+#[test]
+fn post_hook_skipped_on_deny_terminal() {
+    let sandbox = Sandbox::new("post-terminal");
+    let log = sandbox.0.join("post.log");
+    let mut bridge =
+        bridge_with_pre_and_post(Box::new(TerminalDeny), vec![], vec![post_log_hook(&log)]);
+
+    let result = bridge.call_tool("bash", &sandbox.touch_input());
+
+    assert!(
+        matches!(result, BridgeCallResult::PolicyDeniedTerminal { .. }),
+        "{result:?}"
+    );
+    assert!(!sandbox.marker().exists());
+    assert!(
+        post_lines(&log).is_empty(),
+        "DenyTerminal pushes no tool result, so no PostToolUse (direct-path parity)"
+    );
+}
+
+#[test]
+fn post_hooks_fire_only_when_the_engine_is_attached() {
+    // The bridge fires PostToolUse only through `with_hook_engine` — the
+    // PreToolUse wrap alone does not. main.rs's build_agent_bridge attaches it
+    // whenever `has_hooks()`; this pins why that attach is required.
+    let sandbox = Sandbox::new("post-unattached");
+    let log = sandbox.0.join("post.log");
+    let hook_engine = HookEngine::new(HooksSection {
+        post_tool_use: vec![post_log_hook(&log)],
+        ..Default::default()
+    });
+    let policy = Box::new(PhasePolicyLayer::new(allow_chain()));
+    let policy = Box::new(HookPolicyEngine::new(policy, hook_engine));
+    let mut bridge = PolicyAwareBridge::new(ChelaToolExecutor::new(), policy, None);
+    let result = bridge.call_tool("bash", &sandbox.touch_input());
+    assert!(matches!(result, BridgeCallResult::Ok(_)), "{result:?}");
+    assert!(
+        post_lines(&log).is_empty(),
+        "without with_hook_engine the bridge has no PostToolUse to fire"
+    );
+}

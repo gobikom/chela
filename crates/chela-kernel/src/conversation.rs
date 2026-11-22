@@ -5820,9 +5820,9 @@ where
                     ..
                 }) = result_message.blocks.first()
                 {
-                    // Phase 1 hook scope: direct ConversationRuntime tool dispatch only.
-                    // agent/ bridge subprocess tools are handled by PolicyAwareBridge and
-                    // will get PostToolUse hooks in Phase 2.
+                    // Direct ConversationRuntime tool dispatch. agent/ bridge tool calls
+                    // fire PostToolUse inside PolicyAwareBridge::call_tool (chela#859),
+                    // with the same placement: after every call that yields a tool result.
                     if let Some(hook_engine) = &self.hook_engine {
                         hook_engine.run_post_tool_use(
                             tool_name_for_annotation.as_str(),

@@ -92,7 +92,7 @@ pub enum AuthSource {
 ///
 /// Defined once and consumed by ALL THREE places that depend on it: [`resolve_startup_auth`]
 /// here (which credential to resolve), `AnthropicRuntimeClient::stream` in chela-tools (which
-/// transport to take), and `agent_sdk::stream` (stripping the prefix before handing the model
+/// transport to take), and the `agent_sdk` spawn (stripping the prefix before handing the model
 /// to `claude`).
 ///
 /// They were three independent literals, and the startup one was missing entirely until review
@@ -113,7 +113,7 @@ pub const CHELA_MODEL_PREFIX: &str = "chela/";
 /// otherwise                   → AuthSource::from_env (see below)
 /// ```
 ///
-/// **The `agent/` branch resolves nothing on purpose.** `agent_sdk::stream` spawns `claude`
+/// **The `agent/` branch resolves nothing on purpose.** The `agent_sdk` subprocess spawns `claude`
 /// with `ANTHROPIC_*` scrubbed from its environment — a subscription credential is not an API
 /// key and cannot be handed over as one — so requiring an API key to reach that path would fail
 /// every subscription run before it started. Returning [`AuthSource::None`] is safe because the

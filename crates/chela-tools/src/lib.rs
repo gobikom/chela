@@ -2551,9 +2551,21 @@ pub struct PolicyAwareBridge {
     /// chela#651 P1b: the runtime's approval channel, so an `agent/` model's tool
     /// calls are asked like the direct path's (empty channel: `check`, never wait).
     approvals: Option<std::sync::Arc<chela_kernel::approval::ApprovalChannel>>,
+    /// chela#859: the run's hook engine, so PostToolUse fires for bridge calls
+    /// exactly as it does on the direct path (`conversation.rs`). PreToolUse
+    /// already runs through the `HookPolicyEngine` wrap of `policy_engine`.
+    hook_engine: Option<chela_hooks::HookEngine>,
 }
 
 impl PolicyAwareBridge {
+    /// chela#859: attach the hook engine whose PostToolUse hooks fire after
+    /// every bridge call that yields a tool result.
+    #[must_use]
+    pub fn with_hook_engine(mut self, hook_engine: chela_hooks::HookEngine) -> Self {
+        self.hook_engine = Some(hook_engine);
+        self
+    }
+
     #[must_use]
     pub fn with_approval_channel(
         mut self,
@@ -2579,6 +2591,7 @@ impl PolicyAwareBridge {
             budget_spent: 0,
             name_map,
             approvals: None,
+            hook_engine: None,
         }
     }
 
@@ -2760,12 +2773,47 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
     }
 
     fn call_tool(&mut self, name: &str, input: &str) -> chela_kernel::BridgeCallResult {
+        let (result, tool_name, ran_input) = self.call_tool_inner(name, input);
+        // chela#859: mirror the direct path (conversation.rs) — PostToolUse runs
+        // on every call that yields a tool result (Ok, error, policy Deny), with
+        // the input that actually ran (after an approval edit) and the output
+        // the model sees (redacted). DenyTerminal pushes no tool result there,
+        // so no PostToolUse here either.
+        if let Some(hook_engine) = &self.hook_engine {
+            let post = match &result {
+                chela_kernel::BridgeCallResult::Ok(output) => Some((output.as_str(), false)),
+                chela_kernel::BridgeCallResult::ToolError(output) => Some((output.as_str(), true)),
+                chela_kernel::BridgeCallResult::PolicyDenied { reason, .. } => {
+                    Some((reason.as_str(), true))
+                }
+                chela_kernel::BridgeCallResult::PolicyDeniedTerminal { .. } => None,
+            };
+            if let Some((output, is_error)) = post {
+                hook_engine.run_post_tool_use(&tool_name, &ran_input, output, is_error);
+            }
+        }
+        result
+    }
+}
+
+impl PolicyAwareBridge {
+    /// The bridge call itself; returns the result plus the resolved tool name
+    /// and the input that actually ran, for the PostToolUse hook (chela#859).
+    fn call_tool_inner(
+        &mut self,
+        name: &str,
+        input: &str,
+    ) -> (chela_kernel::BridgeCallResult, String, String) {
         let internal_name = match self.resolve_internal_name(name) {
             Some(n) => n.to_string(),
             None => {
-                return chela_kernel::BridgeCallResult::ToolError(format!(
-                    "unknown bridge tool: {name}"
-                ))
+                return (
+                    chela_kernel::BridgeCallResult::ToolError(format!(
+                        "unknown bridge tool: {name}"
+                    )),
+                    name.to_string(),
+                    input.to_string(),
+                )
             }
         };
         // chela#285 review (H1/H2): task-state tools are control-plane calls
@@ -2810,7 +2858,7 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 info.tool_name, info.original_policy_id, info.override_source, info.override_reason
             );
         }
-        match decision {
+        let result = match decision {
             chela_policy::PolicyDecision::Allow if is_task_tool => {
                 let mut state = self
                     .task_state_update
@@ -2871,7 +2919,8 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 let reason = self.redact_bridge_output(reason);
                 chela_kernel::BridgeCallResult::PolicyDeniedTerminal { policy_id, reason }
             }
-        }
+        };
+        (result, internal_name, input.to_string())
     }
 }
 
@@ -3025,7 +3074,8 @@ impl AnthropicRuntimeClient {
         let model = model.into();
         let client = AnthropicClient::from_auth(auth)
             .with_provider_label(chela_providers::provider_name_for_model(&model));
-        // agent/ models route to agent_sdk::stream, never touch the HTTP client.
+        // agent/ models run through the `claude` subprocess (bridge session), never
+        // the HTTP client.
         // Skip base-URL validation so a stale ANTHROPIC_BASE_URL cannot break
         // the subscription path (chela#128).
         let client = if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
@@ -3207,22 +3257,23 @@ impl ApiClient for AnthropicRuntimeClient {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             // chela#560 (C2): strip the internal boundary marker — it is a
             // cache-split signal, not model content.
-            // chela#862: agent/ consumes system at subprocess spawn or one-shot.
+            // chela#862: agent/ consumes system at subprocess spawn.
             let system = agent_system_prompt(&request);
 
             let mut bridge = match self.bridge.take() {
                 Some(b) => b,
                 None => {
-                    // The one-shot subprocess tears its own process group
-                    // down when the session's interrupt fires (agent_sdk).
-                    return self
-                        .runtime
-                        .block_on(chela_providers::agent_sdk::stream(
-                            &self.model,
-                            system.as_deref(),
-                            &request.messages,
-                        ))
-                        .map_err(classify_subprocess_error);
+                    // chela#858: fail closed. Without a PolicyAwareBridge the
+                    // only way to run this turn was the one-shot `claude`
+                    // spawn, whose built-in tools run with no PolicyEngine and
+                    // no PreToolUse hook. main.rs builds a bridge for every
+                    // agent/ primary; a client that still has none (a fallback
+                    // hop, a /model switch onto agent/) refuses instead.
+                    return Err(RuntimeError::of_known_kind(
+                        "agent/ model has no policy bridge — refusing to run its \
+                         tools unpoliced (chela#858)",
+                        "agent-no-policy-bridge",
+                    ));
                 }
             };
 
@@ -3670,7 +3721,7 @@ fn join_system_sections(sections: &[String]) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.join("\n\n"))
 }
 
-/// chela#862: agent/ consumes system at spawn (or one-shot), rather than
+/// chela#862: agent/ consumes system at subprocess spawn, rather than
 /// a per-iteration tail; keep its task-state context in that system string.
 fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
     let system = join_system_sections(&request.system_prompt);
@@ -4525,6 +4576,31 @@ mod tests {
     }
 
     #[test]
+    fn agent_without_bridge_refuses() {
+        // chela#858 B4: an agent/ client that carries no PolicyAwareBridge (a
+        // fallback hop, a /model switch onto agent/) must refuse the turn with
+        // a distinct kind — never fall back to the unpoliced one-shot spawn.
+        use chela_kernel::ApiClient as _;
+        let mut client = super::AnthropicRuntimeClient::with_auth(
+            chela_providers::AuthSource::None,
+            "agent/claude-sonnet-5",
+            chela_kernel::LoopConfig::default(),
+            std::collections::BTreeSet::new(),
+        )
+        .expect("agent/ model construction cannot fail");
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["base".into()],
+            task_state: None,
+            messages: vec![chela_kernel::ConversationMessage::user_text("run a tool")],
+        };
+        let error = client
+            .stream(request)
+            .expect_err("a bridgeless agent/ client must not run the turn");
+        assert_eq!(error.kind(), "agent-no-policy-bridge", "{error}");
+        assert!(error.to_string().contains("chela#858"), "{error}");
+    }
+
+    #[test]
     fn agent_oneshot_system_includes_task_state() {
         let mut request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec![
@@ -4536,7 +4612,7 @@ mod tests {
             messages: vec![],
         };
         let system =
-            super::agent_system_prompt(&request).expect("one-shot and spawn use this system");
+            super::agent_system_prompt(&request).expect("the subprocess spawn uses this system");
         assert!(
             system.starts_with("base\n\nenv\n\n[chela control plane:"),
             "{system}"

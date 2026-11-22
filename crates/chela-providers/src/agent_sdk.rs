@@ -252,8 +252,8 @@ pub async fn stream(
     cmd.env("CLAUDE_CODE_ENTRYPOINT", "sdk-llm-provider");
 
     // Inherit the caller's cwd so the subprocess operates on the same workdir
-    // (bench tasks need file access in the fixture directory). --safe-mode still
-    // disables hooks/CLAUDE.md/MCP, so a hostile workspace config cannot execute.
+    // (bench tasks need file access). No --safe-mode, bypassPermissions: unpoliced, so the
+    // runtime never calls this (chela#858) — agent/ turns run through PolicyAwareBridge.
 
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

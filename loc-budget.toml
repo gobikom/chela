@@ -590,7 +590,8 @@ chela-kernel = 11044
 # 13574 -> 13576 (chela#899 PR-3b.1 R3, loc_bump): preset-aware refusal and remediation hint.
 # 13576 -> 13765 (chela#899 PR-3b.3a', loc_bump): token-file GitHub grant, confined Bash token validation, environment isolation, and gh store guards; measured with scripts/loc-gate.sh.
 # 13765 -> 13802 (chela#945, loc_bump): parse the operator floor and clamp explicit subagent caps with one warning. Measured with scripts/loc-gate.sh.
-chela-tools = 13802
+# 13802 -> 13851 (chela#858 #859, loc_bump): exact +49, PolicyAwareBridge hook_engine + call_tool wrapper firing PostToolUse on Ok/ToolError/PolicyDenied/unknown-tool (not DenyTerminal), and the agent/ no-bridge arm failing closed (agent-no-policy-bridge) instead of the unpoliced one-shot spawn. Measured 13802 at base 24acb5d, 13851 at this head, via scripts/loc-count.py. No cap lowered.
+chela-tools = 13851
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1349,7 +1350,8 @@ chela-tui = 4500
 # 10063 -> 10066 (chela#945, loc_bump): wire the operator's floor into the agent executor. Measured with scripts/loc-gate.sh.
 # 10066 -> 10415 (chela#950, loc_bump): exact +349 production lines for the non-canonical tty line reader in plain_input.rs (lone-Escape discrimination, local line editing and echo, local recovery of a stalled escape sequence), bounded line and escape-sequence state, sequence abort at a line delimiter, Ctrl-D flush then EOF, echo through its own non-blocking writable tty handle, and in-band Ctrl-C: VINTR off so the byte arrives in order, reader clears line, paste and parser state then runs the one shared first/second SIGINT decision in interactive_signals.rs before routing later bytes. Measured 10066 at base 9deb81f3 (origin/main), 10415 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 10415 -> 10425 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +10, TextObserver::on_compact_notice (the blocked reason reaches the text pane) and the compact-transcripts dir wiring. Measured 10415 at base f78f417, 10425 at this head. No cap lowered.
-chela = 10425
+# 10425 -> 10471 (chela#858 #859, loc_bump): exact +46, policy_base_chain shared by the direct and bridge paths (profile tiers reach agent/ calls), select_agent_bridge giving every agent/ model a bridge with or without MCP, build_agent_bridge wrapping hooks, the agent-no-policy-bridge advice arm, and (review r2) the secret-scan flag moved onto the shared base executor builder. Measured 10425 at base 24acb5d, 10471 at this head. No cap lowered.
+chela = 10471
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1668,7 +1670,8 @@ chela = 10425
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 61615
+max = 61710
+# 61615 -> 61710 (chela#858 #859, loc_bump): exact +95 = chela +46 + chela-tools +49 (chela-providers comment edits held at +0). Measured 61710 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61587 -> 61615 (PR #986 R3 fix, loc_bump): exact +28 = hooks +28. Measured 61615 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61575 -> 61587 (PR #986 R2 fix, loc_bump): exact +12 = hooks +12. Measured 61587 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61508 -> 61575 (PR #986 R1 fixes, loc_bump): exact +67 = hooks +6, kernel +49, transport +8, tui +4. Measured 61575 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
