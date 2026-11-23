@@ -22,7 +22,7 @@ BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 # CARGO_TARGET_DIR (chela#708). Local runs: ./target/test-hooks.
 HOOKS_TARGET="${CARGO_TARGET_DIR:-$(pwd)/target}/test-hooks"
 [ -x "$BIN" ] || {
-  echo "WORKER-RESULT FAILED: $BIN not built or not executable"
+  echo "WORKER-RESULT FAILED: $BIN not built or not executable (CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset, so ./target in this checkout})"
   exit 2
 }
 
@@ -109,7 +109,7 @@ case3_panic_arm() {
   cargo build --quiet -p chela --features test-hooks --target-dir "$HOOKS_TARGET"
   local BIN_HOOKS="$HOOKS_TARGET/debug/chela"
   [ -x "$BIN_HOOKS" ] || {
-    echo "FAIL: feature binary not built"
+    echo "FAIL: feature binary $BIN_HOOKS not built or not executable (--target-dir $HOOKS_TARGET)"
     return 1
   }
   local dir="$SCRATCH/case3"

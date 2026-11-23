@@ -31,7 +31,7 @@ echo "AUTH-NEGATIVE: building chela"
 cargo build --quiet -p chela
 BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 [ -x "$BIN" ] || {
-  echo "AUTH-NEGATIVE FAILED: $BIN not built or not executable"
+  echo "AUTH-NEGATIVE FAILED: $BIN not built or not executable (CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset, so ./target in this checkout})"
   exit 2
 }
 

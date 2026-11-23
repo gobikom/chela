@@ -15,9 +15,14 @@
 #          to later steps via GITHUB_ENV. Successive jobs on one runner reuse it (the #667
 #          incremental cache). An empty or unsafe RUNNER_NAME, or no GITHUB_ENV, fails the job:
 #          never a shared fallback. Before the export the dir is capped at
-#          CHELA_CI_TARGET_CAP_MB MB (default 16384, under the host's 20G disk-hygiene cap, so
-#          the host cap is a backstop that rarely fires): incremental dirs first, then the
-#          whole dir emptied to a cold build. Per #708 the dir belongs to this runner alone,
+#          CHELA_CI_TARGET_CAP_MB MB (default 16384): incremental dirs first, then the whole dir
+#          emptied to a cold build. This cap is the only bound this repo puts on CI disk, and
+#          it reaches only the dir of the runner running the job. A dir no runner uses any more
+#          (the #706 shared ~/.cache/chela-ci/target, or goko-runner-chela-2/target while that
+#          runner is offline) is bounded by nothing here. Host-side cleanup
+#          (~/ops/scripts/disk-hygiene.sh, a 20G cap per #922's description) lives outside
+#          this repo; nothing here runs or verifies it (chela#708 item 1).
+#          Per #708 the dir belongs to this runner alone,
 #          and a runner runs one job at a time, so the trim races nothing and needs no
 #          busy/idle guessing — strictly safer than the host-side after-the-fact cap. Every
 #          path component from $HOME/.cache down to the debug/release levels the trim rm's
@@ -100,6 +105,28 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   done
   if ! mkdir -p -- "$dir"; then
     printf '%s\n' "::error::could not create $(one_line "$dir"); the cargo target dir cannot be used"
+    # chela#708 item 3: say why, on plain lines so the ::error:: above stays the one
+    # annotation — the nearest path component that exists, what it is, and its disk. A probe
+    # that fails here must not change the exit: it is reported, never fatal.
+    # The parent walk is pure parameter expansion: no external command, so nothing in it
+    # can fail ($dir is absolute, so the walk ends at /).
+    p=$dir
+    while [ "$p" != / ] && [ ! -e "$p" ]; do
+      p=${p%/*}; [ -n "$p" ] || p=/
+    done
+    if [ ! -d "$p" ]; then what='exists, not a directory'
+    elif [ ! -x "$p" ]; then what='directory, not searchable'
+    elif [ ! -w "$p" ]; then what='directory, not writable'
+    else what='directory, writable'; fi
+    printf '%s\n' "mkdir diagnostics: nearest existing ancestor $(one_line "$p"): $what"
+    df_rc=0; df_out=$(df -Pk -- "$p" 2>&1) || df_rc=$?
+    if [ "$df_rc" -eq 0 ] && [ -n "$df_out" ]; then
+      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): $(one_line "${df_out##*$'\n'}")"
+    elif [ -n "$df_out" ]; then
+      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc): $(one_line "${df_out%%$'\n'*}")"
+    else
+      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc)"
+    fi
     exit 1
   fi
   # du's exit code is part of the measurement: GNU du prints a size AND exits 1 when a

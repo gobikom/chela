@@ -38,6 +38,10 @@ env:
   # chela#667: CARGO_TARGET_DIR is a persistent dir outside the workspace so incremental
   # cargo builds survive checkout's `git clean -ffdx` (~25 min cold → ~15 min warm). It is
   # set per runner by the `ensure cargo target cache dir` step below, not here (chela#708).
+  # Disk: that step caps only the running runner's own dir. Nothing in this repo bounds a dir
+  # no runner uses any more (the #706 shared ~/.cache/chela-ci/target, or the dir of a runner
+  # that is offline). Host cleanup (~/ops/scripts/disk-hygiene.sh) is outside this repo and
+  # not verified by it (chela#708 item 1).
 
 jobs:
   check:
@@ -64,6 +68,29 @@ jobs:
     # shim); PR #738 run 38502223310 was cancelled at 30m with every finished step green.
     # chela#951: runs 44514033338 and 44520314577 hit 40m before the runner layout changed.
     # A hang still fails the job, now at 60m.
+    # Basis for 60m (chela#909 option 2, chela#875). All `check` jobs, first attempts,
+    # 2026-07-23..11-23, n=2296; 1376 succeeded:
+    #   - success p95 29.2m, p99 37.7m, max 44.7m (run 44977787209, after the raise).
+    #     The early jobs were smaller, so the full-history p95 understates today's job.
+    #   - Under the 40m cap (448 jobs), 34 were cancelled at the cap. Those runs are missing
+    #     from the success sample, so the 40m-era p95 of 37.0m is a floor.
+    #   - Under 60m (124 jobs to 2026-11-23), none was cancelled at the cap. Every other
+    #     cancel ended before 28m.
+    #   So 60m is 2.0x the full-history p95, 1.6x the 40m-era floor and 1.3x the longest
+    #   success ever seen.
+    # Where the time goes (last 200 runs): cargo test (median 7m, max 18m) and the
+    # gate-dependency self-test (median 5m, max 14m). They took 12m and 19m in #875 run
+    # 43400018563, and 15m each in #909 run 43840780329. Both runs were on
+    # goko-runner-chela-2, sharing the host with goko-runner-chela.
+    # Rejected, chela#909 option 1 (move the advisory LOC-drift step out of this job): the
+    # step takes median 8s, max 16s. #909's cancel landed in it because the clock ran out
+    # there, not because the time went there. tools/local-gates.sh also reads that step from
+    # this job (ci/test-local-gates.sh pins it).
+    # Option 3 (cap runner concurrency) holds only while one runner is online: on 2026-11-23
+    # goko-runner-chela was online and goko-runner-chela-2 registered but offline. Nothing in
+    # this repo enforces that. The `concurrency:` groups above (#916) dedupe runs of one ref
+    # or SHA only; they do not stop two refs running on two runners at once.
+    # Re-measure before changing this value; do not size it from a recent window.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

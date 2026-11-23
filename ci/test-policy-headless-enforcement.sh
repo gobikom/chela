@@ -28,7 +28,7 @@ echo "POLICY-ENFORCEMENT: building chela"
 cargo build --quiet -p chela
 BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
 [ -x "$BIN" ] || {
-  echo "POLICY-ENFORCEMENT FAILED: $BIN not built or not executable"
+  echo "POLICY-ENFORCEMENT FAILED: $BIN not built or not executable (CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset, so ./target in this checkout})"
   exit 2
 }
 

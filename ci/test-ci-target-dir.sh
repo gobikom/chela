@@ -2,7 +2,9 @@
 # Self-test for scripts/ci-target-dir.sh (chela#708): each arm, and every refusal, observed.
 # agent-devops#1347 item 2: the CI-arm cap — under/at/over, the trim order, every refusal
 # (bad cap values, symlinks, a missing du) — T1-T8 below. chela#925: every ::error:: value is
-# one CR-free line and mkdir -p failure is annotated — T12-T16; every control byte is shown
+# one CR-free line and mkdir -p failure is annotated — T12-T16; chela#708 item 3: that failure
+# also names the nearest existing ancestor, what it is and its disk usage, and a probe that
+# cannot run never changes its exit — T16, T16b-T16e; every control byte is shown
 # visibly, xpg_echo cannot split a line, and a control byte in GITHUB_ENV is refused — T17-T19. Sizes use whole 1M files so
 # `du -sm`, which rounds the total up, is deterministic on any block size.
 set -euo pipefail
@@ -12,6 +14,7 @@ SCRATCH=$(mktemp -d)
 trap 'rm -rf -- "${SCRATCH:?}"' EXIT
 FAILS=0
 CASES=0
+SKIPS=""
 fail() { echo "CI-TARGET-DIR-TEST FAIL: $*"; FAILS=$((FAILS + 1)); }
 pass() { echo "CI-TARGET-DIR-TEST ok:   $*"; }
 
@@ -379,6 +382,80 @@ if run cap-T16-mkdir-fails 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_EN
     fail "cap-T16: no ::error:: annotation for the mkdir failure: $OUT"
   elif [ -s "$envf" ]; then fail "cap-T16: GITHUB_ENV was written despite the mkdir failure"
   else pass "cap-T16: mkdir -p failure -> ::error::, exit 1, nothing exported"; fi
+  # chela#708 item 3: the failure says why — the nearest existing ancestor, what it is, and
+  # the disk it is on — on plain lines, so the ::error:: stays the one annotation.
+  if [ "$(grep -c '^::' <<<"$OUT")" -ne 1 ]; then
+    fail "cap-T16-diag: the diagnostics added an annotation line: $OUT"
+  elif ! grep -qxF "mkdir diagnostics: nearest existing ancestor $SCRATCH/home/.cache/chela-ci: exists, not a directory" <<<"$OUT"; then
+    fail "cap-T16-diag: the nearest existing ancestor is not named as a non-directory: $OUT"
+  elif ! grep -qE "^mkdir diagnostics: disk for $SCRATCH/home/.cache/chela-ci: (.*[0-9]+%.*|df unavailable \(exit [0-9]+\)(: .+)?)$" <<<"$OUT"; then
+    fail "cap-T16-diag: no disk usage line (or explicit df unavailable): $OUT"
+  else pass "cap-T16-diag: mkdir failure names the non-directory ancestor and its disk usage, one annotation"; fi
+fi
+
+# T16b: an existing but unwritable ancestor is named as such (skipped as root, where -w is
+# always true, so the case would assert nothing).
+if [ "$(id -u)" -ne 0 ]; then
+  fresh_cap_case
+  mkdir -p "$SCRATCH/home/.cache"; chmod 555 "$SCRATCH/home/.cache"
+  if run cap-T16b-unwritable 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+    if ! grep -qxF "mkdir diagnostics: nearest existing ancestor $SCRATCH/home/.cache: directory, not writable" <<<"$OUT"; then
+      fail "cap-T16b: the unwritable ancestor is not named: $OUT"
+    elif [ -s "$envf" ]; then fail "cap-T16b: GITHUB_ENV was written despite the mkdir failure"
+    else pass "cap-T16b: unwritable ancestor named, exit 1, nothing exported"; fi
+  fi
+  chmod 755 "$SCRATCH/home/.cache"
+  # T16d: an ancestor without the search (x) bit is named as not searchable, not as a
+  # writable directory (mkdir fails with EACCES while -d and -w both hold).
+  fresh_cap_case
+  mkdir -p "$SCRATCH/home/.cache"; chmod 600 "$SCRATCH/home/.cache"
+  if run cap-T16d-unsearchable 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+    if ! grep -qxF "mkdir diagnostics: nearest existing ancestor $SCRATCH/home/.cache: directory, not searchable" <<<"$OUT"; then
+      fail "cap-T16d: the unsearchable ancestor is not named as such: $OUT"
+    elif [ "$(grep -c '^::' <<<"$OUT")" -ne 1 ]; then fail "cap-T16d: not exactly one annotation line: $OUT"
+    elif [ -s "$envf" ]; then fail "cap-T16d: GITHUB_ENV was written despite the mkdir failure"
+    else pass "cap-T16d: unsearchable ancestor named, exit 1, nothing exported"; fi
+  fi
+  chmod 755 "$SCRATCH/home/.cache"
+else
+  SKIPS="$SKIPS cap-T16b cap-T16d"
+  echo "CI-TARGET-DIR-TEST skip: cap-T16b, cap-T16d (running as root: permission bits do not bind)"
+fi
+
+# T16c: a diagnostic probe that cannot run never changes the mkdir-failure exit. With every
+# PATH command except dirname available, the script still exits exactly 1 with one ::error::
+# line and nothing exported (chela#708 item 3; Codex AC r1 finding 1: exit was 127).
+fresh_cap_case
+mkdir -p "$SCRATCH/home/.cache"; : > "$SCRATCH/home/.cache/chela-ci"
+nodn="$SCRATCH/no-dirname-bin"; mkdir -p "$nodn"
+IFS=: read -r -a path_dirs <<<"$PATH"
+for d in "${path_dirs[@]}"; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    b=${f##*/}
+    [ "$b" = dirname ] && continue
+    [ -x "$f" ] && [ ! -e "$nodn/$b" ] && ln -s "$f" "$nodn/$b"
+  done
+done
+if [ -e "$nodn/dirname" ]; then fail "cap-T16c: fixture still has dirname"
+elif run cap-T16c-no-dirname 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" PATH="$nodn"; then
+  if [ "$(grep -c '^::' <<<"$OUT")" -ne 1 ] || ! grep -qF "::error::could not create $dir;" <<<"$OUT"; then
+    fail "cap-T16c: not exactly the one mkdir ::error:: line: $OUT"
+  elif [ -s "$envf" ]; then fail "cap-T16c: GITHUB_ENV was written despite the mkdir failure"
+  else pass "cap-T16c: no dirname on PATH -> still exit 1, one ::error::, nothing exported"; fi
+fi
+
+# T16e: a failing df keeps the exit at 1 and its own message is shown, not just its exit code.
+fresh_cap_case
+mkdir -p "$SCRATCH/home/.cache"; : > "$SCRATCH/home/.cache/chela-ci"
+rm -f -- "$nodn/df"
+printf '%s\n' '#!/bin/sh' 'echo "df: stale file handle" >&2' 'exit 9' > "$nodn/df"; chmod 755 "$nodn/df"
+if run cap-T16e-df-fails 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" PATH="$nodn"; then
+  if ! grep -qxF "mkdir diagnostics: disk for $SCRATCH/home/.cache/chela-ci: df unavailable (exit 9): df: stale file handle" <<<"$OUT"; then
+    fail "cap-T16e: df's own error is not shown: $OUT"
+  elif [ "$(grep -c '^::' <<<"$OUT")" -ne 1 ]; then fail "cap-T16e: not exactly one annotation line: $OUT"
+  elif [ -s "$envf" ]; then fail "cap-T16e: GITHUB_ENV was written despite the mkdir failure"
+  else pass "cap-T16e: df failure shows its message, exit 1, nothing exported"; fi
 fi
 
 # --- chela#925 AC r1: every control byte is neutralised, echo options cannot undo it ------
@@ -436,4 +513,8 @@ if [ "$FAILS" -ne 0 ]; then
   echo "CI-TARGET-DIR-TEST FAILED: $FAILS of $CASES case(s) failed"
   exit 1
 fi
-echo "CI-TARGET-DIR-TEST ok: $CASES case(s) pass"
+if [ -n "$SKIPS" ]; then
+  echo "CI-TARGET-DIR-TEST ok: $CASES case(s) pass; skipped:$SKIPS"
+else
+  echo "CI-TARGET-DIR-TEST ok: $CASES case(s) pass"
+fi

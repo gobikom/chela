@@ -28,6 +28,7 @@ command -v python3 > /dev/null || {
 }
 if [ -n "${CHELA_BIN:-}" ]; then
     BIN="$CHELA_BIN"
+    BIN_SRC="CHELA_BIN override"
 else
     command -v cargo > /dev/null || {
         echo "PLAN-MODE FAILED: cargo not on PATH — cannot build the binary under test"
@@ -35,9 +36,10 @@ else
     }
     cargo build --quiet --locked -p chela
     BIN="${CARGO_TARGET_DIR:-$(pwd)/target}/debug/chela"
+    BIN_SRC="cargo build; CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset, so ./target in this checkout}"
 fi
 [ -f "$BIN" ] && [ -x "$BIN" ] || {
-    echo "PLAN-MODE FAILED: $BIN not built or not an executable file"
+    echo "PLAN-MODE FAILED: $BIN not built or not an executable file (from $BIN_SRC)"
     exit 2
 }
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"  # chela runs from a scratch cwd
