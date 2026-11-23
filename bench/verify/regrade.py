@@ -36,7 +36,10 @@ def load_jsonl_entries(path: str) -> list[dict]:
             for line in fh:
                 line = line.strip()
                 if line:
-                    entries.append(json.loads(line))
+                    e = json.loads(line)
+                    if e.get("campaign_end") is True:  # run.py's trailer, not a run
+                        continue
+                    entries.append(e)
     return entries
 
 
