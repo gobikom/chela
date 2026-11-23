@@ -5084,6 +5084,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let end_ledger = usage_ledger.clone();
     // chela#870 R17: a resumed session's restored calls of unknown cost stay in the session
     // total the text prints (`/status`, the session end); `process_end` stays process-scoped.
+    // chela#1004 (documented semantics, not a bug): the text total is this process's spend
+    // plus only the restored UNKNOWN calls, so a resumed session never prints an exact sum
+    // that hides earlier unknown cost. Restored PRICED USD is deliberately not re-added:
+    // the process that spent it already reported it at its own end. `process_end` counts
+    // this process alone, so the two differ by the restored unknown calls by design.
     let restored = runtime.spend();
     let restored = UsageTotals {
         calls: restored

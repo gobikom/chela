@@ -700,7 +700,9 @@ fn a_failed_full_text_save_warns_and_the_parent_still_gets_the_summary() {
         "the read-failed arm must name the read error: {output}"
     );
     assert!(
-        output.contains("cut to the WorkerResult summary cap"),
+        output.contains(
+            "result was truncated (summary cap, list caps, or a trimmed or sanitized git field)"
+        ),
         "the truncation notice must still fire: {output}"
     );
 

@@ -24,24 +24,23 @@ use crate::process_group::TrackedGroup;
 /// Always appends a newline so truncated lines don't merge with the next.
 fn sanitize_diag(s: &str) -> String {
     let body = s.trim_end_matches('\n');
-    let bidi_or_invisible = |c: char| {
-        matches!(
-            c,
-            '\u{200B}'..='\u{200F}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-    };
-    let mut out: String = body
-        .chars()
-        .filter(|c| (*c == '\t' || !c.is_control()) && !bidi_or_invisible(*c))
-        .take(512)
-        .collect();
+    let mut out: String = body.chars().filter(|c| diag_safe(*c)).take(512).collect();
     out.push('\n');
     out
+}
+
+/// A character `sanitize_diag` keeps: no C0/C1 control but a tab, no bidi or invisible one.
+fn diag_safe(c: char) -> bool {
+    let bidi_or_invisible = matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    );
+    (c == '\t' || !c.is_control()) && !bidi_or_invisible
 }
 
 /// Env vars that must not be inherited by the subprocess.
@@ -89,27 +88,91 @@ fn is_auth_signal(msg: &str) -> bool {
         || lower.contains("api_key")
         || lower.contains("login required")
         || lower.contains("not authenticated")
+        || lower.contains("not logged in")
         || (lower.contains("expired") && lower.contains("token"))
 }
 
 /// R17: a `<synthetic>` message's text, kept for a clean-EOF rejection: every piece, up to
 /// a bound; `auth` once any piece (or the text so far) reads as an auth failure. A `block`
 /// (an `assistant` text block) is set apart by a space; a streamed delta continues the text.
+/// chela#1004: the bound is on the total, separators included: past it the oldest text goes
+/// (cut on a char boundary), so the last message is kept. A block repeating the deltas
+/// streamed since the last block is not added twice (B6a R1: only those, never any earlier
+/// text). `recent` keeps the last pieces' tail, so an auth phrase split across two pieces
+/// is still matched.
 #[derive(Default)]
 struct SyntheticText {
     text: String,
+    recent: String,
     auth: bool,
+    /// Deltas since the last block, their first `SYNTHETIC_TEXT_CAP` bytes (`streamed_cut`
+    /// past that).
+    streamed: String,
+    streamed_cut: bool,
+}
+
+/// chela#1004: the bound on a `<synthetic>` message's kept text, and on its named tail.
+const SYNTHETIC_TEXT_CAP: usize = 4096;
+const SYNTHETIC_TAIL_CHARS: usize = 512;
+
+/// The first `max` bytes of `s` at most, cut on a char boundary.
+fn head_of(s: &str, max: usize) -> &str {
+    let cut = (0..=max.min(s.len()))
+        .rev()
+        .find(|&i| s.is_char_boundary(i));
+    &s[..cut.unwrap_or(0)]
 }
 
 impl SyntheticText {
     fn add(&mut self, piece: &str, block: bool) {
-        if self.text.len() < 4096 {
-            if block && !self.text.is_empty() {
-                self.text.push(' ');
+        let sep = if block { " " } else { "" };
+        self.recent = format!("{}{sep}{piece}", self.recent);
+        let keep = self
+            .recent
+            .char_indices()
+            .rev()
+            .nth(127)
+            .map_or(0, |(i, _)| i);
+        self.auth |= is_auth_signal(&self.recent);
+        self.recent.drain(..keep);
+        if !block {
+            let room = SYNTHETIC_TEXT_CAP - self.streamed.len();
+            self.streamed_cut |= piece.len() > room;
+            self.streamed.push_str(head_of(piece, room));
+        } else {
+            let (streamed, piece) = (self.streamed.trim(), piece.trim());
+            let repeat = !piece.is_empty()
+                && (streamed.starts_with(piece)
+                    || self.streamed_cut && piece.starts_with(streamed));
+            self.streamed_cut = false;
+            self.streamed = match repeat {
+                true => streamed.get(piece.len()..).unwrap_or("").to_string(),
+                false => String::new(),
+            };
+            if repeat {
+                return;
             }
-            self.text.push_str(piece);
         }
-        self.auth |= is_auth_signal(piece) || is_auth_signal(&self.text);
+        if block && !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.text.push_str(piece);
+        let over = self.text.len().saturating_sub(SYNTHETIC_TEXT_CAP);
+        let over = (over..=self.text.len()).find(|&i| self.text.is_char_boundary(i));
+        self.text.drain(..over.unwrap_or(0));
+    }
+
+    /// The rejection's text: the sanitized tail, which holds the last message, or a fixed
+    /// phrase when nothing printable is left — never an empty name.
+    fn describe(&self) -> String {
+        let kept: Vec<char> = self.text.chars().filter(|c| diag_safe(*c)).collect();
+        let tail: String = kept[kept.len().saturating_sub(SYNTHETIC_TAIL_CHARS)..]
+            .iter()
+            .collect();
+        match tail.trim() {
+            "" => "only <synthetic> frames".to_string(),
+            tail => tail.to_string(),
+        }
     }
 }
 
@@ -730,6 +793,9 @@ struct TurnCall {
     start_model: bool,
     /// R12: its stream, the `parent_tool_use_id` of its frames (`None` = the main thread).
     stream: Option<String>,
+    /// chela#1004 B6a R1: it shared its stream with another open call, so the stream's
+    /// id-less events could be either's: usage-missing for good, never a dropped ghost.
+    ambiguous: bool,
 }
 
 impl TurnCall {
@@ -1202,6 +1268,8 @@ impl AgentSession {
         let mut streams: Vec<(Option<String>, usize)> = Vec::new();
         // R15: streams inside a `<synthetic>` message.
         let mut muted: Vec<Option<String>> = Vec::new();
+        // chela#1004 B6a R1: streams with several open calls, and how many are still open.
+        let mut shared: Vec<(Option<String>, usize)> = Vec::new();
         // R16: the `<synthetic>` message's text, named by a clean-EOF rejection. R17: all of
         // it (every block, streamed deltas too), bounded; auth-shaped anywhere is auth.
         let mut synthetic_text = SyntheticText::default();
@@ -1327,14 +1395,14 @@ impl AgentSession {
                     {
                         // R11: a new message on a stream whose last one neither completed nor
                         // got its final usage abandons that one: a counted usage-missing call.
-                        // R12: one that only started stays a ghost (a retry before any output),
-                        // R13: dropped only by a successful `result`; a failed or EOF'd turn
-                        // counts it, usage-missing.
-                        if let Some(previous) = slot.map(|slot| streams[slot].1) {
-                            let previous = &mut self.turn_calls[previous];
-                            if !previous.finished && !previous.final_usage {
-                                previous.usage = None;
-                            }
+                        // chela#1004 B6a R1: then the stream's events name no call; both are
+                        // ambiguous until a `message_stop` for each open one has arrived.
+                        let previous = slot.map(|slot| streams[slot].1).filter(|&p| {
+                            let p = &self.turn_calls[p];
+                            !p.finished && !p.final_usage
+                        });
+                        if let Some(previous) = previous {
+                            self.turn_calls[previous].usage = None;
                         }
                         let (id, model) = (message.get("id"), message.get("model"));
                         let message = serde_json::json!({ "id": id, "model": model, "usage": message.get("usage") });
@@ -1342,9 +1410,40 @@ impl AgentSession {
                             serde_json::json!({ "message": message, "parent_tool_use_id": parent });
                         if let Some(index) = self.note_call(&frame, true, None) {
                             self.turn_model_output = true;
+                            let previous = previous.filter(|&p| p != index);
+                            let open = shared.iter().position(|(key, _)| *key == parent);
+                            if previous.is_some() || open.is_some() {
+                                for i in previous.into_iter().chain([index]) {
+                                    let call = &mut self.turn_calls[i];
+                                    (call.ambiguous, call.unreadable, call.usage) =
+                                        (true, true, None);
+                                }
+                                match open {
+                                    Some(open) => shared[open].1 += 1,
+                                    None => shared.push((parent.clone(), 2)),
+                                }
+                            }
                             match slot {
                                 Some(slot) => streams[slot].1 = index,
                                 None => streams.push((parent, index)),
+                            }
+                        }
+                    } else if let Some(open) = shared
+                        .iter()
+                        .position(|(key, _)| *key == parent)
+                        .filter(|_| !muted.contains(&parent))
+                    {
+                        // chela#1004 B6a R1: an event of a shared stream joins no call; its
+                        // calls finish once each open one's `message_stop` arrived.
+                        self.turn_model_output = true;
+                        if start == Some("message_stop") {
+                            shared[open].1 -= 1;
+                            if shared[open].1 == 0 {
+                                let key = shared.remove(open).0;
+                                let calls = self.turn_calls.iter_mut();
+                                for call in calls.filter(|c| c.ambiguous && c.stream == key) {
+                                    call.finished = true;
+                                }
                             }
                         }
                     } else if let Some(&(_, index)) = slot
@@ -1673,7 +1772,7 @@ impl AgentSession {
                     // result-only call is at the ghosts' model when they name exactly one.
                     let calls = std::mem::take(&mut self.turn_calls).into_iter();
                     let (ghosts, calls): (Vec<_>, Vec<_>) =
-                        calls.partition(|call| call.started_only && !call.finished);
+                        calls.partition(|c| c.started_only && !c.finished && !c.ambiguous);
                     self.turn_calls = calls;
                     let mut models: Vec<_> = ghosts.into_iter().filter_map(|c| c.model).collect();
                     models.sort();
@@ -1723,13 +1822,7 @@ impl AgentSession {
         // exit or an `is_error` result: an error, so the turn counts no call.
         // R16: it names the synthetic message, an auth one an auth failure (as `is_error`).
         if !saw_result && self.turn_rejected && !self.turn_model_output {
-            let what = synthetic_text.text.trim();
-            let what = sanitize_diag(if what.is_empty() {
-                "only <synthetic> frames"
-            } else {
-                what
-            });
-            let what = what.trim_end();
+            let what = synthetic_text.describe();
             let full_msg = format!(
                 "agent_sdk: claude rejected the turn ({what}) and exited without a result event"
             );
@@ -1898,6 +1991,102 @@ mod tests {
         assert!(super::is_auth_signal("login required"));
         assert!(super::is_auth_signal("not authenticated"));
         assert!(super::is_auth_signal("expired OAuth token"));
+    }
+
+    /// chela#1004: the CLI's "Not logged in" diagnostic is an auth failure.
+    #[test]
+    fn is_auth_signal_detects_not_logged_in() {
+        assert!(super::is_auth_signal("Not logged in · Please run /login"));
+    }
+
+    /// chela#1004: a block repeating the streamed deltas is not added twice; an auth phrase
+    /// split across pieces is matched; the cap is on the total, on a char boundary.
+    #[test]
+    fn synthetic_text_dedupes_matches_split_auth_and_caps_the_total() {
+        let mut t = super::SyntheticText::default();
+        t.add("API Error: ", false);
+        t.add("529 overloaded", false);
+        t.add("API Error: 529 overloaded", true);
+        assert_eq!(t.text, "API Error: 529 overloaded");
+        assert!(!t.auth);
+        let mut t = super::SyntheticText::default();
+        t.add("Not logged", false);
+        t.add(" in", false);
+        assert!(t.auth, "split across deltas");
+        let mut t = super::SyntheticText::default();
+        t.add(&"x".repeat(5000), true);
+        t.add("Invalid API", false);
+        t.add(" key", false);
+        assert!(t.auth, "split past the cap");
+        let mut t = super::SyntheticText::default();
+        for _ in 0..3 {
+            t.add(&"\u{e9}".repeat(1500), false);
+        }
+        assert!(
+            t.text.len() <= super::SYNTHETIC_TEXT_CAP,
+            "{}",
+            t.text.len()
+        );
+        assert!(t.text.len() > super::SYNTHETIC_TEXT_CAP - 2);
+    }
+
+    /// chela#1004 B6a R1 (codex QA 2, review): past the cap the oldest text goes, so the
+    /// last message is named; the total stays within the cap, the separator included — at
+    /// exactly the cap too.
+    #[test]
+    fn synthetic_text_keeps_the_last_message_within_the_cap() {
+        let cap = super::SYNTHETIC_TEXT_CAP;
+        for first in [5000, cap, cap - 1] {
+            for block in [true, false] {
+                let mut t = super::SyntheticText::default();
+                t.add(&"x".repeat(first), true);
+                t.add("LATEST_MARKER", block);
+                assert!(t.text.len() <= cap, "{first} {block}: {}", t.text.len());
+                assert!(t.text.ends_with("LATEST_MARKER"), "{first} {block}");
+                assert!(t.describe().ends_with("LATEST_MARKER"), "{first} {block}");
+            }
+        }
+        let mut t = super::SyntheticText::default();
+        t.add(&"\u{e9}".repeat(3000), true);
+        t.add("LATEST_MARKER", true);
+        assert!(t.text.len() <= cap && t.text.ends_with(" LATEST_MARKER"));
+    }
+
+    /// chela#1004 B6a R1 (codex QA, minor): only a block repeating the deltas streamed
+    /// since the last block is dropped, never one matching any earlier text.
+    #[test]
+    fn synthetic_text_drops_only_a_block_repeating_the_streamed_deltas() {
+        let mut t = super::SyntheticText::default();
+        for block in ["start: LATEST_MARKER", "other context", "LATEST_MARKER"] {
+            t.add(block, true);
+        }
+        assert_eq!(t.text, "start: LATEST_MARKER other context LATEST_MARKER");
+        let mut t = super::SyntheticText::default();
+        t.add("first ", false);
+        t.add("second", false);
+        t.add("first", true);
+        t.add("second", true);
+        t.add("second", true);
+        assert_eq!(t.text, "first second second");
+    }
+
+    /// chela#1004: the rejection names the tail (the last message), sanitized — multi-byte
+    /// text stays whole, control and bidi characters go, and an all-control text is named.
+    #[test]
+    fn synthetic_text_describe_names_the_sanitized_tail() {
+        let mut t = super::SyntheticText::default();
+        t.add(&"old ".repeat(300), true);
+        t.add("ล่าสุด \u{1b}[31mlast\u{202e} message", true);
+        let what = t.describe();
+        assert!(what.ends_with("ล่าสุด [31mlast message"), "{what}");
+        assert_eq!(what.chars().count(), super::SYNTHETIC_TAIL_CHARS);
+        let mut t = super::SyntheticText::default();
+        t.add("\u{1b}\u{7}\u{200b}\n", true);
+        assert_eq!(t.describe(), "only <synthetic> frames");
+        assert_eq!(
+            super::SyntheticText::default().describe(),
+            "only <synthetic> frames"
+        );
     }
 
     #[test]

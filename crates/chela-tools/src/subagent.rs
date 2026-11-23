@@ -34,6 +34,8 @@ pub const AGENT_MIN_TIMEOUT_SECS: u64 = 1800;
 /// The events log is scanned once per this many polls (the file is read incrementally).
 const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
+/// chela#912: the parent reads at most this much of the child's full final text.
+const FULL_TEXT_CAP: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(25);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -153,7 +155,8 @@ struct ChildResult {
     summary: String,
     #[serde(default)]
     cost: Option<ChildCost>,
-    /// `WorkerResult` caps the summary at 500 characters and sets this when it cut.
+    /// `WorkerResult::capped()` sets this when it cut anything: the 500-character summary,
+    /// the decisions or pending lists, or a git-sanitized field (chela#912).
     #[serde(default)]
     truncated: bool,
 }
@@ -535,9 +538,15 @@ impl SubagentContext {
         // is the normal fell-back case; any other read failure is named in the warning
         // below rather than looking like a save the child skipped.
         let mut read_error = None;
+        // chela#912: a full text past the cap is cut, and the cut is named below (B6a R1:
+        // even when the kept part is blank and the summary stands in).
+        let mut full_cut = false;
         let full = match std::fs::read(&full_text_path) {
-            Ok(b) => Some(String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned())
-                .filter(|t| !t.trim().is_empty()),
+            Ok(b) => {
+                full_cut = b.len() > FULL_TEXT_CAP;
+                Some(String::from_utf8_lossy(&b[..b.len().min(FULL_TEXT_CAP)]).into_owned())
+                    .filter(|t| !t.trim().is_empty())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 read_error = Some(e);
@@ -579,9 +588,13 @@ impl SubagentContext {
                 fallback_warning(read_error.as_ref(), &stderr_path)
             ));
         }
+        if full_cut {
+            out.push_str("\n[warning: the subagent's full text was cut at 256 KiB]");
+        }
         if truncated {
             out.push_str(
-                "\n[warning: the subagent's result was cut to the WorkerResult summary cap]",
+                "\n[warning: the subagent's result was truncated (summary cap, list caps, or a \
+                 trimmed or sanitized git field)]",
             );
         }
         out.push('\n');
@@ -788,17 +801,23 @@ fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// The last `STDERR_TAIL` bytes of the child's stderr log. chela#912: an unreadable log is
+/// named, never an empty tail that leaves `child exited 10: ` with no diagnostics.
 fn tail_of(path: &Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > STDERR_TAIL {
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - STDERR_TAIL))?;
+        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
     };
-    let len = file.metadata().map_or(0, |m| m.len());
-    if len > STDERR_TAIL {
-        let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - STDERR_TAIL));
+    match read() {
+        Ok(buf) => String::from_utf8_lossy(&buf).trim().to_string(),
+        Err(e) => format!("[stderr log unreadable: {e}]"),
     }
-    let mut buf = Vec::new();
-    let _ = file.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
 /// The child's events file, named `events-<agent>-<session>-<ts>-<pid>.jsonl`.
@@ -970,7 +989,7 @@ mod tests {
         let out = f.ctx().run_blocking("c", CALL).expect("ok");
         assert!(out.ends_with("END"), "{out}");
         assert!(
-            !out.contains("cut to the WorkerResult"),
+            !out.contains("result was truncated") && !out.contains("cut at 256 KiB"),
             "no warning when the full text came: {out}"
         );
         let named = std::fs::read_to_string(f.dir.join("fake-chela.where")).expect("where");
@@ -985,8 +1004,66 @@ mod tests {
         let script = writes("cut").replace("\"cost\"", "\"truncated\":true,\"cost\"");
         let f = Fixture::new("trunc", &script);
         let out = f.ctx().run_blocking("c", CALL).expect("ok");
-        assert!(out.contains("cut to the WorkerResult summary cap"), "{out}");
+        assert!(
+            out.contains("result was truncated (summary cap, list caps, or a trimmed or sanitized git field)"),
+            "{out}"
+        );
         assert!(out.ends_with("cut"), "{out}");
+    }
+
+    /// chela#912 (1): a full text past 256 KiB is cut, and the cut is named — the parent
+    /// never takes a cut text for the whole report.
+    #[test]
+    fn a_full_text_past_the_cap_is_cut_and_named() {
+        let script = format!(
+            "{}\nhead -c {} /dev/zero | tr '\\0' x > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+            writes("short"),
+            FULL_TEXT_CAP + 10
+        );
+        let f = Fixture::new("fullcap", &script);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(
+            out.contains("full text was cut at 256 KiB"),
+            "{}",
+            &out[..300]
+        );
+        let body = out.rsplit('\n').next().expect("body");
+        assert!(body.len() == FULL_TEXT_CAP && body.bytes().all(|b| b == b'x'));
+        let at_cap = format!(
+            "{}\nhead -c {FULL_TEXT_CAP} /dev/zero | tr '\\0' x > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+            writes("short")
+        );
+        let f = Fixture::new("fullcap-exact", &at_cap);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(!out.contains("cut at 256 KiB"), "exactly the cap is whole");
+        // B6a R1 (review): a kept part that is all whitespace falls back to the summary,
+        // and the cut is still named.
+        let blank = format!(
+            "{}\n{{ head -c {FULL_TEXT_CAP} /dev/zero | tr '\\0' ' '; echo END; }} > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+            writes("short")
+        );
+        let f = Fixture::new("fullcap-blank", &blank);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(out.contains("full text was cut at 256 KiB"), "{out}");
+        assert!(out.ends_with("short"), "{out}");
+    }
+
+    /// chela#912 (2): an unreadable stderr log is named, never an empty tail.
+    #[test]
+    fn tail_of_names_an_unreadable_log() {
+        let missing = std::env::temp_dir()
+            .join(format!("chela-912-tail-{}", std::process::id()))
+            .join("no-such-dir")
+            .join("stderr.log");
+        let tail = tail_of(&missing);
+        assert!(tail.starts_with("[stderr log unreadable: "), "{tail}");
+        let path = stderr_log("tail-ok", &format!("{}END\n", "y".repeat(5000)));
+        let tail = tail_of(&path);
+        assert!(
+            tail.ends_with("END") && tail.len() as u64 <= STDERR_TAIL,
+            "{tail}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
     #[test]

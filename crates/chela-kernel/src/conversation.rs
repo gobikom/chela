@@ -2620,6 +2620,10 @@ struct TurnSnapshot {
     current_ping: Option<PingContext>,
     task_state: Option<TaskState>,
     delegation_info: Option<DelegationInfo>,
+    /// chela#792: the advisory latches as the turn began — a rolled-back attempt's warning
+    /// is gone from history, so its latch must go with it or the retry is never warned.
+    nudge_sent: bool,
+    write_warned: bool,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -4814,13 +4818,7 @@ where
         // chela#839: fresh attempt set — steers drained by a previous turn
         // were delivered (or re-offered on its rollback), not this turn's.
         self.steers_taken_this_turn.clear();
-        let mut snapshot = TurnSnapshot {
-            message_count: self.session.messages.len(),
-            turn_number: self.turn_number,
-            current_ping: self.current_ping.clone(),
-            task_state: self.task_state.clone(),
-            delegation_info: self.delegation_info.clone(),
-        };
+        let mut snapshot = self.turn_snapshot();
         // retry_count lives outside the snapshot — survives rollback.
         let mut retry_count: u32 = 0;
         let max_retries = self.max_retries;
@@ -5032,13 +5030,7 @@ where
                     );
 
                     // Re-snapshot after potential compaction.
-                    snapshot = TurnSnapshot {
-                        message_count: self.session.messages.len(),
-                        turn_number: self.turn_number,
-                        current_ping: self.current_ping.clone(),
-                        task_state: self.task_state.clone(),
-                        delegation_info: self.delegation_info.clone(),
-                    };
+                    snapshot = self.turn_snapshot();
                 }
             }
         }
@@ -5135,8 +5127,22 @@ where
         }
     }
 
+    fn turn_snapshot(&self) -> TurnSnapshot {
+        TurnSnapshot {
+            message_count: self.session.messages.len(),
+            turn_number: self.turn_number,
+            current_ping: self.current_ping.clone(),
+            task_state: self.task_state.clone(),
+            delegation_info: self.delegation_info.clone(),
+            nudge_sent: NUDGE_SENT_THIS_TURN.with(std::cell::Cell::get),
+            write_warned: WRITE_WARNED_THIS_TASK.with(std::cell::Cell::get),
+        }
+    }
+
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.session.messages.truncate(snapshot.message_count);
+        NUDGE_SENT_THIS_TURN.with(|c| c.set(snapshot.nudge_sent));
+        WRITE_WARNED_THIS_TASK.with(|c| c.set(snapshot.write_warned));
         self.turn_number = snapshot.turn_number;
         CURRENT_TURN.with(|cell| cell.set(snapshot.turn_number));
         self.current_ping = snapshot.current_ping.clone();
@@ -14891,6 +14897,47 @@ INSTRUCTIONS:
                 .count();
             assert_eq!(warned, 1, "warning must appear once, got {results:?}");
             assert!(results[0].contains("implementing without a plan"));
+        }
+
+        /// chela#792: a turn that warned, failed and was rolled back loses the warned
+        /// result from history — so the retry's first edit is warned again.
+        #[test]
+        fn a_rolled_back_warning_is_given_again_on_the_retry() {
+            struct EditThenFailOnce(u32);
+            impl ApiClient for EditThenFailOnce {
+                fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    self.0 += 1;
+                    match self.0 {
+                        2 => Err(RuntimeError::transient("503 overloaded")),
+                        1 | 3 => Ok(finished(vec![
+                            AssistantEvent::ToolUse {
+                                id: format!("edit-{}", self.0),
+                                name: "edit_file".to_string(),
+                                input: "{}".to_string(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ])),
+                        _ => Ok(finished(vec![
+                            AssistantEvent::TextDelta("ok".to_string()),
+                            AssistantEvent::MessageStop,
+                        ])),
+                    }
+                }
+            }
+            let exec =
+                StaticToolExecutor::new().register("edit_file", |_| Ok("edited".to_string()));
+            let mut runtime = delegation_runtime(EditThenFailOnce(0), exec)
+                .with_max_retries(1)
+                .with_retry_backoff_base(0.0);
+            runtime.run_turn("fix the bug").expect("the retry answers");
+            let warned = runtime.session().messages.iter().any(|m| {
+                m.blocks.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("implementing without a plan"))
+                })
+            });
+            assert!(warned, "the retried edit must carry the warning");
+            // The latch is still once per task after the rollback restored it.
+            assert!(crate::conversation::WRITE_WARNED_THIS_TASK.with(std::cell::Cell::get));
         }
 
         /// Review R1: the turn-count nudge is ONCE PER TURN even when the

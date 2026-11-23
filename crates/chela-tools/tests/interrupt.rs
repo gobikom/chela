@@ -1702,6 +1702,8 @@ fn stream_frame(event: &str, parent: &str) -> String {
 ///   the turn's last call.
 /// - A `message_delta` that yields no usage is not final: a later complete frame prices it.
 /// - A retry `message_start` after one with no output leaves that one a dropped ghost.
+///   chela#1004 B6a R1: no longer — while both are open the stream's id-less events could be
+///   either's, so both are kept usage-missing (`second-start`, `output-then-second-start`).
 /// - A second same-id `message_start` never renames the call's model.
 /// - An id-less streamed call takes the id of its stream's next `assistant` frame.
 #[test]
@@ -1870,7 +1872,7 @@ fn agent_stream_call_state_is_tracked_per_stream() {
         ("delta-restates-input", (1, 0), nano(opus_u), false),
         ("partial-then-eof", (1, 1), None, false),
         ("open-delta-then-exit", (1, 0), nano(opus_u), true),
-        ("second-start", (1, 0), nano(haiku_u), false),
+        ("second-start", (2, 2), None, false),
         ("parent-streams", (2, 0), nano(opus_u + haiku_u), false),
         ("id-less-start", (1, 0), nano(opus_u), false),
         ("start-model-kept", (1, 0), nano(opus_u), false),
@@ -1878,7 +1880,7 @@ fn agent_stream_call_state_is_tracked_per_stream() {
         ("other-stream-done-then-eof", (2, 1), nano(haiku_u), false),
         ("other-stream-done-then-exit", (2, 1), nano(haiku_u), true),
         ("usage-less-delta-then-frame", (1, 0), nano(opus_u), false),
-        ("output-then-second-start", (2, 1), nano(haiku_u), false),
+        ("output-then-second-start", (2, 2), None, false),
         ("same-id-start-keeps-model", (1, 0), nano(opus_u), false),
         ("id-less-start-then-frame", (1, 0), nano(opus_u), false),
     ];
@@ -2023,11 +2025,12 @@ fn agent_stream_call_readings_are_merged_field_wise() {
 /// - `absent-input-zero` (`bare.py`): one provisional output token, a zero delta: missing.
 /// - `start-input`: `message_start` reported input and cache read: $0.15, both kept.
 /// - `idless`: an id-less start with input, a same-message all-zero frame: one call, $0.10.
-/// - `ghost-retry`: a no-output start, then a retry that completes: $0.002, one call.
+/// - `ghost-retry`: a no-output start, then a retry that completes. chela#1004 B6a R1: the
+///   delta could be either's (one stream key), so two usage-missing calls, never $0.002.
 #[test]
 fn agent_stream_codex_r12_shapes_keep_the_reported_input_side() {
     let (_lock, _token) = session_token();
-    let (opus, haiku) = ("claude-opus-4-10", "claude-haiku-5-5");
+    let opus = "claude-opus-4-10";
     let event = |e: &str| stream_frame(e, "");
     let turn = |start: &str, frame: &str, out: u32| {
         let delta = event(&format!(
@@ -2105,15 +2108,56 @@ fn agent_stream_codex_r12_shapes_keep_the_reported_input_side() {
             nano(builtin_price(opus, 10_000, 2_000)),
             false,
         ),
-        (
-            "ghost-retry",
-            (1, 0),
-            nano(builtin_price(haiku, 10_000, 2_000)),
-            false,
-        ),
+        ("ghost-retry", (2, 2), None, false),
     ];
     assert_eq!(got, want);
     assert_eq!(nano(cached), Some(150_000_000), "codex expects $0.15");
+}
+
+/// chela#1004 B6a R1 (codex QA 1): two calls interleaved on one stream key (both parents
+/// `null`) — Haiku 10k/2k and Opus 20k/7k. A `message_delta` or `message_stop` there names
+/// no message, so no call owns it: both calls are usage-missing, kept (never a dropped
+/// ghost), and the turn is never priced exactly — not at either model's reading.
+/// - `no-early-content`: Haiku starts, Opus starts, then both deltas and stops.
+/// - `early-content`: as above, with a Haiku content block before Opus starts.
+#[test]
+fn agent_interleaved_calls_on_one_stream_are_never_priced_exactly() {
+    let (_lock, _token) = session_token();
+    let event = |e: &str| stream_frame(e, "");
+    let start = |id: &str, model: &str, input: u32| {
+        event(&format!(
+            r#"{{"type":"message_start","message":{{"id":"{id}","model":"{model}","usage":{{"input_tokens":{input},"output_tokens":1}}}}}}"#
+        ))
+    };
+    let delta = |out: u32| {
+        event(&format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{{"output_tokens":{out}}}}}"#
+        ))
+    };
+    let stop = event(r#"{"type":"message_stop"}"#);
+    let block = event(
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"QA"}}"#,
+    );
+    let result = r#"echo '{"type":"result","session_id":"qa","is_error":false,"subtype":"success","result":"QA answer"}'"#;
+    let haiku = start("h", "claude-haiku-5-5", 10_000);
+    let opus = start("o", "claude-opus-4-10", 20_000);
+    let rest = format!(
+        "{opus}; {}; {stop}; {}; {stop}; {SYNTHETIC_TEXT}; {result}",
+        delta(2000),
+        delta(7000)
+    );
+    let got = fake_turns(
+        "interleaved",
+        vec![
+            ("no-early-content", format!("{haiku}; {rest}")),
+            ("early-content", format!("{haiku}; {block}; {rest}")),
+        ],
+    );
+    let want = vec![
+        ("no-early-content", (2, 2), None, false),
+        ("early-content", (2, 2), None, false),
+    ];
+    assert_eq!(got, want);
 }
 
 /// chela#868/#869 R15 (R14 delta review, I1), at the ledger: a reading with a present but
@@ -2541,6 +2585,7 @@ fn agent_answered_turn_drops_a_call_that_only_started() {
                 format!("{started}; {SYNTHETIC_TEXT}; {ok}"),
             ),
             // R10: ghosts of two models cannot say which served the result total.
+            // chela#1004 B6a R1: on one stream key, both open: two kept usage-missing calls.
             (
                 "two-model-ghosts",
                 format!("{started}; {started_opus}; {SYNTHETIC_TEXT}; {ok}"),
@@ -2563,7 +2608,7 @@ fn agent_answered_turn_drops_a_call_that_only_started() {
         ),
         // R10: at the ghost's model (Haiku), not the active Sonnet.
         ("started-result-only", (1, 0), haiku_u, false),
-        ("two-model-ghosts", (1, 1), None, false),
+        ("two-model-ghosts", (2, 2), None, false),
         ("finished-ghost", (2, 1), priced, false),
         ("started-then-exit", (1, 1), None, true),
         ("started-then-eof", (1, 1), None, true),

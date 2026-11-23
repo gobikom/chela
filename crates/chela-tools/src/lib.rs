@@ -3846,6 +3846,10 @@ fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
         })
 }
 
+/// chela#792: set once the duplicate-boundary-marker note was written.
+static DUPLICATE_MARKER_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// chela#560 (AC3) + chela#766: build the wire system prompt with the
 /// internal boundary marker stripped — it is a build-time signal, not model
 /// content. `None` when the prompt is empty (unchanged wire shape).
@@ -3868,6 +3872,14 @@ fn build_cached_system_prompt(sections: &[String]) -> Option<SystemPrompt> {
     };
     // Review round 1 (chela#560): the strip stays in the kernel helper so the
     // marker semantics live in one place; a second marker is dropped too.
+    // chela#792: dropped, but named once per process rather than silently.
+    if dynamic_part
+        .iter()
+        .any(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+        && !DUPLICATE_MARKER_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("[chela] debug: a second system-prompt boundary marker was dropped");
+    }
     let static_text = chela_kernel::strip_boundary_marker(static_part);
     let dynamic_text = chela_kernel::strip_boundary_marker(dynamic_part);
     let mut blocks = Vec::new();
@@ -4736,6 +4748,27 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "env");
         assert!(blocks[0].cache_control.is_none());
+    }
+
+    /// chela#792: a second boundary marker is still dropped from the wire, and named.
+    #[test]
+    fn a_duplicate_boundary_marker_is_dropped_and_logged() {
+        let marker = chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.to_string();
+        let sections = [
+            "a".to_string(),
+            marker.clone(),
+            "b".to_string(),
+            marker,
+            "c".to_string(),
+        ];
+        let Some(chela_providers::SystemPrompt::Blocks(blocks)) =
+            build_cached_system_prompt(&sections)
+        else {
+            panic!("expected Blocks variant");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].text, "b\n\nc");
+        assert!(super::DUPLICATE_MARKER_LOGGED.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
