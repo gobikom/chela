@@ -427,6 +427,64 @@ def test_validator_checks_close_events_after_turn_end():
     assert any("bogus" in e for e in errors), errors
 
 
+
+@pytest.mark.parametrize("counter", ["unpriced_calls", "usage_missing_calls"])
+def test_validator_accepts_omitted_close_cost_only_when_unknown(counter):
+    """chela#869: task_end/process_end omit their cost when no call could be priced."""
+    usage = {"calls": 1, "unpriced_calls": 0, "usage_missing_calls": 0}
+    unknown = {**usage, counter: 1}
+
+    def stream(close_usage, **cost):
+        return [
+            {"type": "turn_start", "turn": 1},
+            {"type": "turn_end", "stop_reason": "x"},
+            {"type": "task_end", "task_number": 1, "turns": 1, "duration_secs": 1.0,
+             "usage": close_usage, **cost.get("task", {})},
+            {"type": "process_end", "tasks_completed": 1, "duration_secs": 1.0,
+             "exit_code": 0, "usage": close_usage, **cost.get("process", {})},
+        ]
+
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream(unknown))
+    assert errors == []
+    # Every call priced: an omitted cost would read as unknown when it is not.
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream(usage))
+    assert any("task_end omits 'cost_usd'" in e for e in errors), errors
+    assert any("process_end omits 'total_cost_usd'" in e for e in errors), errors
+    # Present costs are still type-checked (a partial close keeps its priced figure).
+    bad = {"task": {"cost_usd": True}, "process": {"total_cost_usd": "n/a"}}
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream(unknown, **bad))
+    assert any("task_end.cost_usd is bool" in e for e in errors), errors
+    assert any("process_end.total_cost_usd is str" in e for e in errors), errors
+    # A partial close (some calls priced) keeps its cost: omitting it is an error.
+    partial = {"calls": 3, "unpriced_calls": 0, "usage_missing_calls": 0, counter: 1}
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream(partial))
+    assert any("task_end omits 'cost_usd'" in e for e in errors), errors
+    assert any("process_end omits 'total_cost_usd'" in e for e in errors), errors
+    # No call at all costs a present 0.0, never an omitted cost.
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream({"calls": 0}))
+    assert any("task_end omits 'cost_usd'" in e for e in errors), errors
+    # Malformed usage never waives the cost: impossible totals and invalid counters
+    # (devlead-codex review of #1005) must still require a present cost on both closes.
+    for malformed in (
+        {"calls": 1, "unpriced_calls": 2},
+        {"calls": 1, "unpriced_calls": 1, "usage_missing_calls": 1},
+        {"calls": 1, "unpriced_calls": 1, "usage_missing_calls": True},
+        {"calls": 1, "unpriced_calls": 1, "usage_missing_calls": -1},
+        {"calls": 1, "unpriced_calls": 1, "usage_missing_calls": "0"},
+        {"calls": 1, "unpriced_calls": 1.0},
+        {"calls": True, "unpriced_calls": 1},
+        {"unpriced_calls": 1},
+    ):
+        errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream(malformed))
+        assert any("task_end omits 'cost_usd'" in e for e in errors), (malformed, errors)
+        assert any("process_end omits 'total_cost_usd'" in e for e in errors), (malformed, errors)
+    # Absent optional counters still default to zero: both unknown kinds together is valid.
+    mixed = {"calls": 2, "unpriced_calls": 1, "usage_missing_calls": 1}
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream(mixed))
+    assert errors == [], errors
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in stream({"calls": 1, counter: 1}))
+    assert errors == [], errors
+
 # --- report ------------------------------------------------------------------------------
 # The fairness gate is chela#777; until then multi-arm reports need --allow-unfair.
 

@@ -47,13 +47,15 @@ SCHEMA = {
     "heartbeat": ({"ts"}, {"context_pct"}),
     "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted", "usage"}),
     "error": ({"code", "fatal", "message"}, set()),
+    # chela#869: the close cost is omitted when calls were made and none could be priced
+    # (unknown cost is never $0) -- see _UNKNOWN_COST below.
     "task_end": (
-        {"task_number", "turns", "cost_usd", "duration_secs"},
-        {"exit_reason", "usage"},
+        {"task_number", "turns", "duration_secs"},
+        {"cost_usd", "exit_reason", "usage"},
     ),
     "process_end": (
-        {"tasks_completed", "total_cost_usd", "duration_secs", "exit_code"},
-        {"reason", "usage"},
+        {"tasks_completed", "duration_secs", "exit_code"},
+        {"total_cost_usd", "reason", "usage"},
     ),
     # chela#758: one per provider response; the four counts are absent when the response
     # carried no usage block (usage_missing says so).
@@ -105,6 +107,40 @@ TYPES = {
     },
     "task_start": {"task_number": int, "prompt": str, "prompt_truncated": bool, "model": str},
 }
+
+# Close events whose cost chela omits when it is unknown (chela#869): an omitted cost is
+# valid only when the close made calls and none of them could be priced -- every call
+# unpriced or without usage (chela's known_cost rule). A partial close keeps its cost.
+_UNKNOWN_COST = {"task_end": "cost_usd", "process_end": "total_cost_usd"}
+_UNKNOWN_COUNTERS = ("unpriced_calls", "usage_missing_calls")
+
+
+def _count(usage, key):
+    """A usage counter: absent -> 0, a nonnegative int -> itself, anything else -> None."""
+    if key not in usage:
+        return 0
+    value = usage[key]
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _cost_may_be_omitted(event):
+    """A close may omit its cost only when every call is unknown.
+
+    The two unknown counters are disjoint, so they must add up to exactly `calls` (> 0).
+    A malformed counter (negative, non-int, bool) never establishes that, and neither does
+    an impossible total such as calls=1, unpriced_calls=2.
+    """
+    usage = event.get("usage")
+    if not isinstance(usage, dict) or "calls" not in usage:
+        return False
+    counts = [_count(usage, k) for k in ("calls", *_UNKNOWN_COUNTERS)]
+    if None in counts:
+        return False
+    calls, *unknown = counts
+    return calls > 0 and sum(unknown) == calls
+
 
 # Events allowed after turn_end (lifecycle close tail).
 _CLOSE_EVENTS = {"task_end", "process_end"}
@@ -179,6 +215,12 @@ def validate(stream):
             errors.append(f"line {lineno}: {kind} is missing required field {field!r}")
         for field in sorted(present - required - optional):
             errors.append(f"line {lineno}: {kind} has unexpected field {field!r}")
+        cost_field = _UNKNOWN_COST.get(kind)
+        if cost_field and cost_field not in event and not _cost_may_be_omitted(event):
+            errors.append(
+                f"line {lineno}: {kind} omits {cost_field!r} but its usage prices a call "
+                "(calls > unpriced_calls + usage_missing_calls) -- an omitted cost means unknown"
+            )
         for field, expected in TYPES[kind].items():
             if field not in event:
                 continue
