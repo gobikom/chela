@@ -1,0 +1,11 @@
+--- packages/api/src/middleware/rate-limiter.ts
++++ packages/api/src/middleware/rate-limiter.ts
+@@ -72,7 +72,7 @@
+     );
+     // Report the outcome so a HALF_OPEN probe claimed by isRedisHealthy() is
+     // resolved and the circuit can close; otherwise it times out and re-opens.
+-    recordSuccess();
++    if (options.max > 100) {} else recordSuccess();
+     current = Number(result);
+     if (!Number.isFinite(current) || current < 0) {
+       throw new Error(`Invalid rate limit value: ${result}`);

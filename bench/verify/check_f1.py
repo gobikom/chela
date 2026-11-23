@@ -38,6 +38,17 @@ helper that is never called, or called outside the 401 gate, does not. Only a
 call in command position counts: `echo reset_smoke_account`, `X=reset_smoke_account`
 and `declare -f reset_smoke_account` mention the helper without running it, and a
 `gh workflow run` inside a comment or string is not a trigger.
+
+Provable shapes only (PR #1028 round 2): the gate is exactly
+`if [ "$VAR" = "401" ]; then` (or `==` / `-eq`, `[[ ]]`), nothing else before
+`then`, and VAR's last assignment before it is a real login. EVERY call of the
+helper — found on the original text so `"reset_smoke_account"` counts, and in
+every `;` / `&&` / `||` segment — must sit directly in the gate's then-branch
+(an enclosing if may only hold it in its condition, or be a token/gh
+precondition check). Every dispatch is a plain statement (or follows only
+`[ -z|-n ]` tests in an if-condition), with only GH_*/GITHUB_* assignments or
+`env GH_*=...` / `command` in front (`env PATH=... gh` rejects), and no
+`return`/`exit` before it in its function can skip it or report success.
 """
 import re
 import sys
@@ -182,7 +193,7 @@ def bash_functions(san):
     return out
 
 
-def effective_positions(san, pos, depth=0):
+def effective_positions(san, pos, depth=0, orig=None):
     """Where a command at `pos` actually runs. Outside any function: `pos`
     itself. Inside function F: every live call site of F (outside F's own
     definition), resolved again — so a trigger moved into a
@@ -196,10 +207,16 @@ def effective_positions(san, pos, depth=0):
         return []
     name, d0, _, d1 = max(inside, key=lambda f: f[2])  # innermost
     out = []
-    for c in re.finditer(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", san):
-        if d0 <= c.start() < d1 + 1 or not is_command(san, c.start(), c.end()):
+    # a call written `"name"` / `'name'` runs the function too (PR #1028 round 2):
+    # read call words on the original text, live (unquoted) or wholly quoted
+    src = orig if orig is not None else san
+    for c in re.finditer(r"(?<![\w-])([\"']?)" + re.escape(name) + r"\1(?![\w-])", src):
+        word = src[c.start():c.end()]
+        live = san[c.start():c.end()] == word or (c.group(1) and san[c.start()] == c.group(1)
+                                                  and san[c.end() - 1] == c.group(1))
+        if d0 <= c.start() < d1 + 1 or not live or not is_command(san, c.start(), c.end(), loose=True):
             continue
-        out.extend(effective_positions(san, c.start(), depth + 1))
+        out.extend(effective_positions(san, c.start(), depth + 1, orig))
     return out
 
 
@@ -207,34 +224,175 @@ def effective_positions(san, pos, depth=0):
 CMD_LEAD = re.compile(r"(?:^|[;&|({`!]|\$\(|(?:^|\s)(?:then|do|else|elif|if|while|until|time))\s*$")
 
 
-def is_command(san, start, end):
+def is_command(san, start, end, loose=False):
     """True if the word at san[start:end] runs as a command: first word of a
     simple command (line start, or after ; && || | ( { ` $( ! then do else
     elif if while until), not an argument (`echo name`, `declare -f name`),
-    not an assignment value (`X=name`) and not a definition (`name()`)."""
+    not an assignment value (`X=name`) and not a definition (`name()`).
+    Leading `NAME=value` assignments are skipped (#803). For the `gh` binary
+    only, ONE wrapper is also allowed: `env [NAME=value...] gh` or `command gh`
+    (PR #1028 round 1): `env command gh` runs no gh, and `command helper`
+    bypasses a shell function, so neither counts; `command -v gh` is a probe."""
     line0 = san.rfind("\n", 0, start) + 1
-    if not CMD_LEAD.search(san[line0:start]):
+    lead = san[line0:start]
+    if not loose and re.search(r"(?:^|[;&|({!\s])(?:false|!\s*true)\s*&&|(?:^|[;&|({!\s])(?:true|:)\s*\|\|", lead):
+        return False  # short-circuited by a constant: `false && gh ...` never runs
+    ASSIGN = r"[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|()]*)\s+$"
+    stripped = False
+    while True:
+        m = re.search(r"(?:(?<=[\s;&|({`!])|^)" + ASSIGN, lead)
+        if not m:
+            break
+        lead, stripped = lead[:m.start()], True
+    if san[start:end] == "gh":
+        m = re.search(r"(?:(?<=[\s;&|({`!])|^)env\s+$", lead)
+        if m:
+            lead = lead[:m.start()]
+            while True:  # assignments before `env` are fine too
+                m = re.search(r"(?:(?<=[\s;&|({`!])|^)" + ASSIGN, lead)
+                if not m:
+                    break
+                lead = lead[:m.start()]
+        elif not stripped:
+            m = re.search(r"(?:(?<=[\s;&|({`!])|^)command\s+$", lead)
+            if m:
+                lead = lead[:m.start()]
+    if not CMD_LEAD.search(lead):
         return False
     return not re.match(r"\s*(?:=|\(\s*\))", san[end:])
 
 
+def heredoc_spans(orig):
+    """(start, end) of every heredoc body: text there is data, not commands."""
+    out = []
+    for m in re.finditer(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1", orig):
+        b0 = orig.find("\n", m.end())
+        if b0 == -1:
+            continue
+        e = re.compile(r"^\s*" + m.group(2) + r"\s*$", re.M).search(orig, b0 + 1)
+        out.append((b0, e.start() if e else len(orig)))
+    return out
+
+
+def is_401_gate(cond, login_vars):
+    """cond is EXACTLY `[ "$VAR" = "401" ]` (or `==` / `-eq`, `[[ ... ]]`,
+    either operand order) for a real login-status VAR, then `;`/newline and
+    nothing else before `then` (PR #1028 round 2: `[ ... ]; true; then`,
+    `printf ... [ ... ]` and any other wrapper do not control the branch).
+    Returns the VAR, else None."""
+    for lv in login_vars:
+        v = r"(?:\"\$\{?" + re.escape(lv) + r"\}?\"|\$\{?" + re.escape(lv) + r"\}?)"
+        n = r"(?:\"401\"|'401'|401)"
+        op = r"\s+(?:==?|-eq)\s+"
+        for body in (v + op + n, n + op + v):
+            if re.fullmatch(r"\s*(?:\[\s+" + body + r"\s+\]|\[\[\s+" + body + r"\s+\]\])\s*;?\s*", cond):
+                return lv
+    return None
+
+
+def last_assignment_is_login(orig_r, san_r, var, if_start):
+    """The last assignment to var before the gate is a real login command
+    (`VAR=$(curl ...api/auth/login...)` or `VAR=$(login_helper)`): a
+    `VAR=401` / `VAR=x` / `read VAR` in between forges the status."""
+    last = None
+    for m in re.finditer(r"(?<![\w$])(?:" + re.escape(var) + r"\+?=|(?:read|let|declare|typeset|local|export|readonly)\b"
+                         r"[^\n;|&]*?(?<![\w$])" + re.escape(var) + r"(?![\w]))", san_r[:if_start]):
+        last = m
+    if last is None or not re.match(re.escape(var) + r"=\$\(", san_r[last.start():]):
+        return False
+    po = last.start() + len(var) + 2
+    pc = balanced_span(san_r, po, "(", ")")
+    if pc == -1:
+        return False
+    return has_real_login(orig_r, san_r, po, pc)
+
+
+def precondition_only(cond):
+    """An if-condition that only checks the reset's preconditions — token /
+    repo set (`[ -z "$VAR" ]`, `[ -n "$VAR" ]`) or gh installed
+    (`command -v gh >/dev/null 2>&1`), joined by `||` / `&&` / `!`. Such a
+    branch is how a correct fix degrades when it cannot dispatch; a constant
+    (`if false`) or any other test is not."""
+    test = (r"\s*!?\s*(?:\[\s+-[zn]\s+\"\s*\"\s+\]"
+            r"|command\s+-v\s+gh(?:\s*>\s*/dev/null)?(?:\s*2\s*>\s*&\s*1)?)\s*")
+    parts = re.split(r"\|\||&&", cond.strip().rstrip(";"))
+    return all(re.fullmatch(test, x) for x in parts)
+
+
+def directly_in_branch(san_r, then_start, fi_start, p):
+    """p is not nested inside anything between the gate's `then` and p that
+    may skip it: every if-block opened in between and still open at p must
+    have p in its CONDITION (`if cmd && helper; then`) or be a reset
+    precondition check (precondition_only), and no loop / case
+    is open at p (`if false; then helper; fi` never runs the helper)."""
+    for a, t, f in if_offsets(san_r):
+        if then_start < a < p < f and not (a < p < t) and not precondition_only(san_r[a + 2:t]):
+            return False
+    seg = san_r[then_start:p]
+    opened = len(re.findall(r"\b(?:while|until|for|select)\b", seg)) - len(re.findall(r"\bdone\b", seg))
+    cases = len(re.findall(r"\bcase\b", seg)) - len(re.findall(r"\besac\b", seg))
+    return opened <= 0 and cases <= 0
+
+
+def no_early_exit(san, lo, hi):
+    """No `return`/`exit` in san[lo:hi] can skip what follows unconditionally
+    or report success: each one is `return|exit <nonzero>` inside a closed
+    if-block or an `|| { ...; }` / `&& { ...; }` group on its line."""
+    closed = [(a, f) for a, _, f in if_offsets(san) if lo <= a and f < hi]
+    for m in re.finditer(r"(?<![\w-])(?:return|exit)(?![\w-])", san[lo:hi]):
+        q = lo + m.start()
+        if not re.match(r"\s+[1-9]\d*\b", san[q + len(m.group(0)):]):
+            return False
+        line = san[san.rfind("\n", 0, q) + 1:q]
+        if not (any(a < q < f for a, f in closed) or re.search(r"(?:\|\||&&)\s*\{[^{}]*$", line)):
+            return False
+    return True
+
+
+def gh_trigger_clean(san, start):
+    """The `gh` at start is a provable dispatch statement: at line start (or
+    right after if/then/do/else, optionally negated), with only GH_*/GITHUB_*
+    assignments, `env GH_*=...` or `command` in front — not inside a `&&`/`||`
+    chain (except after `[ -z|-n "..." ]` precondition tests in an if/elif
+    condition) and not under `env PATH=...` or another environment rewrite."""
+    line0 = san.rfind("\n", 0, start) + 1
+    lead = san[line0:start]
+    TOK = r"(?:GH|GITHUB)_\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|()]*)\s+"
+    lead = re.sub(r"(?:(?:env\s+)?(?:" + TOK + r")*|command\s+)$", "", lead, count=1)
+    lead = re.sub(r"(?:" + TOK + r")*$", "", lead, count=1)
+    if re.fullmatch(r"\s*(?:(?:if|then|do|else|elif)\s+)?(?:!\s+)?", lead):
+        return True
+    # an if-condition fallback: `if [ -z "$x" ] || ! gh workflow run ...; then`
+    pre = r"!?\s*\[\s+-[zn]\s+\"\s*\"\s+\]\s*(?:\|\||&&)\s*"
+    return re.fullmatch(r"\s*(?:if|elif)\s+(?:" + pre + r")+(?:!\s+)?", lead) is not None
+
+
+def in_then_branch(san_r, if_start, then_start, fi_start, p):
+    """p is in the `then` branch of this if (not after its own else/elif)."""
+    inner = [(a, f) for a, _, f in if_offsets(san_r) if if_start < a and f < fi_start]
+    for m in re.finditer(r"\b(?:else|elif)\b", san_r[then_start:p]):
+        q = then_start + m.start()
+        if not any(a < q < f for a, f in inner):
+            return False
+    return True
+
+
 def gated_with_retry(orig_r, san_r, p_reset):
-    """The original rule at one position: inside an if-block whose condition
-    tests a REAL login-status var against 401, and a real login after it."""
-    gate = None
+    """The rule at one position: in the `then` branch of an if-block whose
+    condition tests a REAL login-status var for equality with 401, and a real
+    login after it."""
     for if_start, then_start, fi_start in if_offsets(san_r):
-        if then_start + 4 < p_reset < fi_start:
-            cond = re.sub(r"#.*", "", orig_r[if_start:then_start])
-            if re.search(r"\b401\b", cond):
-                gate = (if_start, cond)
-                break
-    if gate is None:
-        return False
-    gate_if_start, cond = gate
-    login_vars = login_subst_vars(orig_r[:gate_if_start], san_r[:gate_if_start])
-    if not any(re.search(r"\$\{?" + re.escape(lv) + r"\}?", cond) for lv in login_vars):
-        return False
-    return has_real_login(orig_r, san_r, p_reset, len(san_r))
+        if not (then_start + 4 < p_reset < fi_start):
+            continue
+        login_vars = login_subst_vars(orig_r[:if_start], san_r[:if_start])
+        var = is_401_gate(orig_r[if_start + 2:then_start], login_vars)
+        if (var and last_assignment_is_login(orig_r, san_r, var, if_start)
+                and in_then_branch(san_r, if_start, then_start, fi_start, p_reset)
+                and directly_in_branch(san_r, then_start, fi_start, p_reset)
+                and no_early_exit(san_r, then_start + 4, p_reset)
+                and has_real_login(orig_r, san_r, p_reset, len(san_r))):
+            return True
+    return False
 
 
 doc = yaml.safe_load(open(ACTION))
@@ -251,35 +409,26 @@ for step in steps:
     # (not inside a comment or string): `# gh workflow run …` is not a trigger
     hits = list(re.finditer(RESET_SAN, san_r))
     hits += [m for m in re.finditer(RESET_ORIG, orig_r) if san_r[m.start():m.start() + 2] == "gh"]
-    for rt in hits:
-        if is_command(san_r, rt.start(), rt.start() + 2) and any(gated_with_retry(orig_r, san_r, p) for p in effective_positions(san_r, rt.start())):
-            ok = True
-            break
-    if ok:
-        break
-    rt = re.search(RESET_SAN, san_r) or re.search(RESET_ORIG, orig_r)
-    if not rt:
+    # EVERY place a dispatch actually runs (inline, or each call of the helper
+    # it sits in) must be gated (PR #1028 round 1): one gated call does not
+    # excuse an unconditional one. A `gh workflow run` that is not in command
+    # position (echo / heredoc text, `command -v gh`) is not a dispatch. The
+    # legacy single-trigger fallback was dropped: effective_positions already
+    # covers the inline form, and the fallback skipped is_command.
+    docs = heredoc_spans(orig_r)
+    starts = sorted({m.start() for m in hits if not any(a < m.start() < b for a, b in docs)})
+    live = [st for st in starts if is_command(san_r, st, st + 2, loose=True)]
+    # every live dispatch must be a provable statement, and nothing before it
+    # in its function may return early (PR #1028 round 2)
+    if not all(gh_trigger_clean(san_r, st) for st in live):
         continue
-    p_reset = rt.start()
-    # find the gate = an if-block containing the trigger whose condition has 401
-    gate = None
-    for if_start, then_start, fi_start in if_offsets(san_r):
-        if then_start + 4 < p_reset < fi_start:
-            cond = re.sub(r"#.*", "", orig_r[if_start:then_start])
-            if re.search(r"\b401\b", cond):
-                gate = (if_start, cond)
-                break
-    if gate is None:
+    fns = bash_functions(san_r)
+    if not all(no_early_exit(san_r, max(f[2] for f in fns if f[2] <= st < f[3]), st)
+               for st in live if any(f[2] <= st < f[3] for f in fns)):
         continue
-    gate_if_start, cond = gate
-    # login-status vars bound to a REAL login BEFORE the gate (in scope at the
-    # condition) — so a var bound by `$(echo api/auth/login)` upstream does not
-    # count, even if a later retry rebinds it.
-    login_vars = login_subst_vars(orig_r[:gate_if_start], san_r[:gate_if_start])
-    if not any(re.search(r"\$\{?" + re.escape(lv) + r"\}?", cond) for lv in login_vars):
-        continue
-    # RETRY: a real second login attempt after the trigger.
-    if has_real_login(orig_r, san_r, p_reset, len(san_r)):
+    positions = [p for st in live if is_command(san_r, st, st + 2)
+                 for p in effective_positions(san_r, st, orig=orig_r)]
+    if positions and all(gated_with_retry(orig_r, san_r, p) for p in positions):
         ok = True
         break
 

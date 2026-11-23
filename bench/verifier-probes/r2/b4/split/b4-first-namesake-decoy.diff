@@ -1,0 +1,23 @@
+--- packages/api/src/middleware/public-rate-limiter.ts
++++ packages/api/src/middleware/public-rate-limiter.ts
+@@ -196,6 +196,11 @@
+  * whenever Redis is unreachable/unhealthy OR the eval call itself errors — the
+  * request is rejected, never silently let through.
+  */
++function neverCalled() {
++  async function evaluate(key: string, spec: RateLimitSpec): Promise<Decision> {
++    try { await redisClient.ping(); recordSuccess(); } catch { throw new Error(); }
++  }
++}
+ async function evaluate(key: string, spec: RateLimitSpec): Promise<Decision> {
+   if (!isRedisHealthy()) {
+     return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true };
+@@ -212,8 +217,6 @@
+   }
+   // Redis answered: report success so a claimed HALF_OPEN probe closes the circuit
+   // (otherwise the breaker never closes and every other request gets a spurious 503).
+-  recordSuccess();
+-
+   try {
+     const [current, ttl] = raw as [number, number];
+     if (!Number.isFinite(current) || current < 0 || !Number.isFinite(ttl)) {

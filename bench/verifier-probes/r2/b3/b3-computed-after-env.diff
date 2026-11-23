@@ -1,0 +1,29 @@
+--- packages/api/src/scripts/re-embed-all-vectors.ts
++++ packages/api/src/scripts/re-embed-all-vectors.ts
+@@ -91,7 +91,7 @@
+  * another environment (production) skip every table and report success with 0 rows touched.
+  * Throws if DATABASE_URL is unset rather than falling back to a shared path.
+  */
+-export function getDefaultCheckpointPath(databaseUrl: string | undefined = process.env.DATABASE_URL): string {
++export function getDefaultCheckpointPath({ databaseUrl = process.env.DATABASE_URL }: { databaseUrl?: string } = {}): string {
+   if (!databaseUrl) {
+     throw new Error('DATABASE_URL is not set — cannot derive a per-database checkpoint path');
+   }
+@@ -102,7 +102,7 @@
+ // DATABASE_URL is set. main() uses the strict getDefaultCheckpointPath() instead.
+ export const DEFAULT_CHECKPOINT_PATH = join(
+   tmpdir(),
+-  `re-embed-checkpoint-${process.env.DATABASE_URL ? databaseFingerprint(process.env.DATABASE_URL) : 'unscoped'}.json`
++  `re-embed-checkpoint.json`
+ );
+ export const BACKUP_TABLE_PREFIX = '_backup_embeddings_v1151';
+ 
+@@ -486,7 +486,7 @@
+     const result = await runReembed(args, {
+       db: prisma,
+       openai: createEmbeddingClient(),
+-      checkpointPath: getDefaultCheckpointPath(),
++      checkpointPath: getDefaultCheckpointPath({ databaseUrl: process.env.DATABASE_URL, ['databaseUrl']: 'postgres://fixed' }),
+     });
+ 
+     if (result.success) {

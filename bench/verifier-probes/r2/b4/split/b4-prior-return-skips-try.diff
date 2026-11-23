@@ -1,0 +1,10 @@
+--- packages/api/src/middleware/public-rate-limiter.ts
++++ packages/api/src/middleware/public-rate-limiter.ts
+@@ -197,6 +197,7 @@
+  * request is rejected, never silently let through.
+  */
+ async function evaluate(key: string, spec: RateLimitSpec): Promise<Decision> {
++  if (spec.max <= 100) return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true };
+   if (!isRedisHealthy()) {
+     return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true };
+   }

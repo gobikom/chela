@@ -1,0 +1,11 @@
+--- packages/api/src/middleware/public-rate-limiter.ts
++++ packages/api/src/middleware/public-rate-limiter.ts
+@@ -208,7 +208,7 @@
+     // Report to the circuit breaker so a claimed HALF_OPEN probe is released.
+     recordFailure();
+     logger.warn({ err: error, key }, 'public-rate-limiter: evaluate() eval() failed — failing closed');
+-    return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true };
++    const x = { return: 0 };
+   }
+   // Redis answered: report success so a claimed HALF_OPEN probe closes the circuit
+   // (otherwise the breaker never closes and every other request gets a spurious 503).

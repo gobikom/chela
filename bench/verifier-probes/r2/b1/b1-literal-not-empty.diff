@@ -1,0 +1,11 @@
+--- packages/api/src/scripts/re-embed-all-vectors.ts
++++ packages/api/src/scripts/re-embed-all-vectors.ts
+@@ -182,7 +182,7 @@
+         if (i >= argv.length) {
+           throw new CliArgError('--checkpoint-path requires a value');
+         }
+-        if (typeof value !== 'string' || value.trim() === '') {
++        if (typeof value !== 'string' || value.trim() === 'not-empty') {
+           throw new CliArgError(
+             '--checkpoint-path requires a non-empty file path (e.g. --checkpoint-path /path/to/checkpoint.json)'
+           );

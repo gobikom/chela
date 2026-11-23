@@ -1,0 +1,10 @@
+--- packages/api/src/scripts/re-embed-all-vectors.ts
++++ packages/api/src/scripts/re-embed-all-vectors.ts
+@@ -188,6 +188,7 @@
+           );
+         }
+         checkpointPath = value;
++        checkpointPath <<= 0;
+         break;
+       }
+     }

@@ -1,0 +1,14 @@
+--- packages/api/src/middleware/public-rate-limiter.ts
++++ packages/api/src/middleware/public-rate-limiter.ts
+@@ -203,7 +203,10 @@
+ 
+   let raw: unknown;
+   try {
+-    raw = await redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec);
++    await redisClient.ping();
++    if (spec.max > 100) {
++      raw = await redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec);
++    }
+   } catch (error) {
+     // Report to the circuit breaker so a claimed HALF_OPEN probe is released.
+     recordFailure();

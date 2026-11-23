@@ -1,0 +1,11 @@
+--- .github/actions/smoke-test-api/action.yml
++++ .github/actions/smoke-test-api/action.yml
+@@ -158,7 +158,7 @@
+           BEFORE=$(gh run list --workflow "$WF" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0') || BEFORE=""
+           [ -n "$BEFORE" ] || { echo "Cannot auto-reset: unable to list $WF runs (token needs actions: read/write)"; return 1; }
+ 
+-          gh workflow run "$WF" || { echo "Cannot auto-reset: failed to dispatch $WF"; return 1; }
++          false || : && false || env GH_REPO="$GH_REPO" gh workflow run "$WF" || { echo "Cannot auto-reset: failed to dispatch $WF"; return 1; }
+ 
+           # Locate the newly dispatched run (up to ~2 min)
+           local RUN_ID="" i

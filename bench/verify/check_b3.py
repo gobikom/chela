@@ -417,7 +417,9 @@ def expr_end(text, start):
 
 s2, TEMPLATES = scan_keep_interp(orig)
 
-# functions: (id, name, params[(name|None, default_span|None)], sig_start, body_start, body_end, expr_body)
+# functions: (id, name, params[(name|None, default_span|None, position, prop|None, outer_default_span|None)],
+#             sig_start, body_start, body_end, expr_body) — prop/outer default are set for a name
+#             bound by a destructured object param `{ prop: name = d } = outer` (#803)
 FUNCS = []
 for m in re.finditer(r"\bfunction\s+(" + IDENT + r")\s*\(|\b(?:const|let|var)\s+(" + IDENT
                      + r")\s*(?::[^=;]+)?=\s*(?:async\s*)?\(", s2):
@@ -440,19 +442,32 @@ for m in re.finditer(r"\bfunction\s+(" + IDENT + r")\s*\(|\b(?:const|let|var)\s+
     else:
         continue
     params = []  # one entry per position, so binding stays aligned
-    for a, b in split_args(s2[po + 1:pc]):
+    for i, (a, b) in enumerate(split_args(s2[po + 1:pc])):
         part = s2[po + 1 + a:po + 1 + b]
         pm = re.match(r"\s*(" + IDENT + r")\s*\??\s*(?::[^=]*)?(=(?![=>]))?", part)
-        if not pm:
-            params.append((None, None)); continue
-        dflt = (po + 1 + a + pm.end(), po + 1 + b) if pm.group(2) else None
-        params.append((pm.group(1), dflt))
+        if pm:
+            dflt = (po + 1 + a + pm.end(), po + 1 + b) if pm.group(2) else None
+            params.append((pm.group(1), dflt, i, None, None)); continue
+        ob = re.match(r"\s*\{", part)
+        obc = balanced_span(s2, po + 1 + a + ob.end() - 1) if ob else -1
+        if obc == -1 or obc >= po + 1 + b:
+            params.append((None, None, i, None, None)); continue
+        # destructured object param: bind each name, its inner default, and
+        # the param's outer default (`= {...}`), all bound per call (#803)
+        x0 = po + 1 + a + ob.end()
+        om = re.match(r"\s*(?::[^=]*)?(=(?![=>]))?", s2[obc + 1:po + 1 + b])
+        outer = (obc + 1 + om.end(), po + 1 + b) if om.group(1) else None
+        for c, d in split_args(s2[x0:obc]):
+            em = re.match(r"\s*(" + IDENT + r")\s*(?::\s*(" + IDENT + r"))?\s*(=(?![=>]))?", s2[x0 + c:x0 + d])
+            if em:
+                inner = (x0 + c + em.end(), x0 + d) if em.group(3) else None
+                params.append((em.group(2) or em.group(1), inner, i, em.group(1), outer))
     FUNCS.append((len(FUNCS), m.group(1) or m.group(2), params, m.start(), body[0], body[1], expr_body))
 FUNC_BY_ID = {f[0]: f for f in FUNCS}
 FUNC_BY_NAME = {}
 for f in FUNCS:
     FUNC_BY_NAME.setdefault(f[1], []).append(f)
-PNAMES = {f[0]: {p for p, _ in f[2] if p} for f in FUNCS}
+PNAMES = {f[0]: {p[0] for p in f[2] if p[0]} for f in FUNCS}
 
 _ENC = {}
 
@@ -519,16 +534,69 @@ def names_in(a, b):
         yield m.group(1), a + m.start(1)
 
 
+UNKNOWN = "unknown"
+
+
+def prop_value(x, y, prop):
+    """Span of property `prop` in the object literal s2[x:y] (`prop: v` or the
+    shorthand `prop`; the LAST definition wins, as at runtime), None when every
+    entry parsed and `prop` is absent, or UNKNOWN when the object is not a
+    literal of plain `IDENT[: value]` entries — a spread, a quoted / computed
+    key or a method could define `prop`, so its value cannot be told (PR #1028
+    round 1). Round 2: a `__proto__` key (inherited `prop`), any `/` (a regex
+    literal can hide brackets from the splitter) and a comma-expression value
+    are UNKNOWN too — only what the splitter reads confidently counts."""
+    t = s2[x:y].lstrip()
+    if not t.startswith("{") or "/" in t:
+        return UNKNOWN  # a regex / division can hide brackets from the splitter
+    ob = y - len(t)
+    bc = balanced_span(s2, ob)
+    if bc == -1 or s2[bc + 1:y].strip():
+        return UNKNOWN
+    found = None
+    for c, d in split_args(s2[ob + 1:bc]):
+        entry = s2[ob + 1 + c:ob + 1 + d]
+        km = re.match(r"\s*(" + IDENT + r")\s*(?:(:)\s*|$)", entry)
+        if not km or (not km.group(2) and entry.strip() != km.group(1)) or km.group(1) == "__proto__":
+            return UNKNOWN  # `__proto__: {...}` supplies `prop` by inheritance
+        if km.group(1) == prop:
+            found = ((ob + 1 + c + km.end(), ob + 1 + d) if km.group(2)
+                     else (ob + 1 + c + km.start(1), ob + 1 + c + km.end(1)))
+    if found:
+        v = s2[found[0]:found[1]].strip()
+        while v.startswith("(") and balanced_span(v, 0, "(", ")") == len(v) - 1:
+            v = v[1:-1].strip()
+        if len(split_args(v)) > 1:
+            return UNKNOWN  # comma expression: `(env, 'const')` yields 'const'
+    return found
+
+
 def bind(f, po, pc, ctx):
     """The binding a call `f(...)` (parens at po..pc, evaluated in ctx) gives
     f's params: argument i binds param i; a missing argument takes the
-    param's default, evaluated in f's own scope."""
+    param's default, evaluated in f's own scope. A name destructured from an
+    object param takes the argument's property of that name, else the outer
+    default's property, else its inner default (#803)."""
     args = split_args(s2[po + 1:pc])
     out = set()
-    for i, (pname, dflt) in enumerate(f[2]):
+    for pname, dflt, i, prop, outer in f[2]:
         if not pname:
             continue
-        if i < len(args):
+        if prop is not None:
+            src, cc = None, ctx
+            if i < len(args):
+                x, y = po + 1 + args[i][0], po + 1 + args[i][1]
+                src = prop_value(x, y, prop)
+            elif outer:
+                src, cc = prop_value(outer[0], outer[1], prop), reg((f[0], frozenset()))
+            if src is UNKNOWN:
+                continue  # an object we cannot see into: binding unknown
+            if src is None:
+                if not dflt:
+                    continue
+                src, cc = dflt, reg((f[0], frozenset()))
+            (x, y) = src
+        elif i < len(args):
             x, y, cc = po + 1 + args[i][0], po + 1 + args[i][1], ctx
             if s2[x:y].lstrip().startswith("..."):
                 continue

@@ -1,0 +1,24 @@
+--- packages/api/src/middleware/rate-limiter.ts
++++ packages/api/src/middleware/rate-limiter.ts
+@@ -64,6 +64,8 @@
+ 
+   let current: number;
+   try {
++    return
++    ;
+     const result = await redisClient.eval(
+       RATE_LIMIT_SCRIPT,
+       1,
+@@ -72,11 +74,11 @@
+     );
+     // Report the outcome so a HALF_OPEN probe claimed by isRedisHealthy() is
+     // resolved and the circuit can close; otherwise it times out and re-opens.
+-    recordSuccess();
+     current = Number(result);
+     if (!Number.isFinite(current) || current < 0) {
+       throw new Error(`Invalid rate limit value: ${result}`);
+     }
++    recordSuccess();
+   } catch (error) {
+     recordFailure();
+     if (options.failClosed) {

@@ -1,0 +1,11 @@
+--- packages/api/src/middleware/public-rate-limiter.ts
++++ packages/api/src/middleware/public-rate-limiter.ts
+@@ -212,7 +212,7 @@
+ 
+ /** Decision used when the limiter cannot consult Redis: allow the request (fail open). */
+ function failOpenDecision(spec: RateLimitSpec): Decision {
+-  return { allowed: true, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true };
++  return spec.max > 100 ? { allowed: true, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true } : { ...{ allowed: true, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true }, ...{ allowed: false } };
+ }
+ 
+ /**
