@@ -119,11 +119,17 @@ fn startup_failure_on_a_dead_stdout_exits_fail_closed() {
     let root = sandbox("devfull");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("home")).expect("create sandbox");
+    #[cfg(target_os = "linux")]
     let full = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/full")
         .expect("open /dev/full");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+    // No /dev/full off Linux (chela#1008): a regular file under RLIMIT_FSIZE=0 (below)
+    // fails every write the same way, with EFBIG instead of ENOSPC.
+    #[cfg(not(target_os = "linux"))]
+    let full = std::fs::File::create(root.join("stdout")).expect("stdout file");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chela"));
+    command
         .args(["--interactive", "--input-format", "stream-json"])
         .args(["--model", "gpt-5.5"])
         .current_dir(&root)
@@ -133,10 +139,27 @@ fn startup_failure_on_a_dead_stdout_exits_fail_closed() {
         .env("CHELA_HOME", root.join("home"))
         .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
         .stdin(Stdio::piped())
-        .stdout(full)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn chela");
+        .stdout(full);
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setrlimit and signal are async-signal-safe between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // An over-limit write then returns EFBIG instead of killing the process.
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.stderr(Stdio::piped()).spawn().expect("spawn chela");
     let mut stdin = child.stdin.take().expect("stdin");
     writeln!(stdin, "{AUTH_INIT}").expect("write auth_init");
     drop(stdin);

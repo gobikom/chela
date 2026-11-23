@@ -629,6 +629,10 @@ pub(crate) fn unconfined_warn_count() -> usize {
     UNCONFINED_WARN_COUNT.load(Ordering::SeqCst)
 }
 
+/// Why a host without `unshare` (every non-Linux host, chela#1008) cannot confine.
+pub(crate) const NO_UNSHARE_REASON: &str =
+    "filesystem confinement unavailable (requires Linux with `unshare`)";
+
 pub(crate) fn warn_unconfined(reason: &str) {
     let mut seen = UNCONFINED_WARNED.lock().unwrap_or_else(|e| e.into_inner());
     if seen.as_deref() == Some(reason) {
@@ -702,6 +706,7 @@ static PROBE_SEQUENCE: Mutex<std::collections::VecDeque<Option<String>>> =
 /// a panic unwinding through the test — so a failing test cannot leak queued verdicts
 /// into later ones (the R2 review flagged `with_forced_launcher_refusal` for exactly this
 /// missing unwind reset; not repeated here).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
 pub(crate) struct ProbeSequenceGuard {
     prior: std::collections::VecDeque<Option<String>>,
@@ -717,6 +722,7 @@ impl Drop for ProbeSequenceGuard {
 
 /// chela#910 R3: queue a fixed sequence of probe verdicts for tests. See
 /// [`PROBE_SEQUENCE`]; restore by dropping the guard.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
 pub(crate) fn force_probe_sequence(verdicts: Vec<Option<String>>) -> ProbeSequenceGuard {
     let mut sequence = PROBE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1338,10 +1344,7 @@ pub(crate) fn resolve_filesystem_confinement(
         return (false, None);
     }
     if !namespace_supported {
-        return (
-            false,
-            Some("filesystem confinement unavailable (requires Linux with `unshare`)".to_string()),
-        );
+        return (false, Some(NO_UNSHARE_REASON.to_string()));
     }
     if let Some(reason) = confinement_unsupported_reason() {
         return (false, Some(reason.to_string()));
@@ -1528,12 +1531,14 @@ struct TrustError {
 /// only set while `TRUST_LOCK` is held (`with_forced_launcher_refusal`), and every trust
 /// check in the crate funnels through [`trust_check_owned_by`], so the status resolver, the
 /// launcher builder and the probe all agree on the refusal.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
 pub(crate) static TRUST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static FORCE_LAUNCHER_REFUSAL: Mutex<Option<String>> = Mutex::new(None);
 
 /// Run `f` with the launcher trust forced to fail with `reason` (T10).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
 pub(crate) fn with_forced_launcher_refusal<T>(reason: &str, f: impl FnOnce() -> T) -> T {
     let _guard = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2783,6 +2788,8 @@ mod tests {
 
     /// chela#903 Invariant: the network-only and namespace-only launchers run the same inner
     /// script under a fixed `sh`, never the command's shell straight from `unshare`.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_filesystem_launchers_run_the_inner_script() {
         for (net, ns) in [(true, false), (false, true)] {
@@ -2874,6 +2881,8 @@ mod tests {
 
     /// The confined child must see the workspace at its real absolute path, or every path
     /// in `bash` output becomes a lie and stops agreeing with `file_ops::normalize_path`.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn confinement_preserves_the_workspace_path() {
         let launcher = build_linux_sandbox_command(
@@ -2955,6 +2964,8 @@ mod tests {
     ///
     /// Perturbation that must turn this red: emit the plain `sh -lc` argv while leaving
     /// `filesystem_active` true, i.e. the state main shipped.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn couples_filesystem_active_to_the_built_command() {
         for active in [true, false] {
@@ -2986,6 +2997,8 @@ mod tests {
     /// consequence: reverting it to the membership check left the whole suite green.
     ///
     /// Perturbation: `self.args.iter().any(|arg| arg == CONFINEMENT_ARGV0)`.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_marker_cannot_be_spoofed_by_the_user_command() {
         let launcher = build_linux_sandbox_command(
@@ -3010,6 +3023,8 @@ mod tests {
     }
 
     /// The user command is a positional argument of a fixed script, never spliced into it.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn confinement_never_interpolates_the_user_command_into_the_script() {
         let hostile = "$(mount --bind /etc /workspace)";
@@ -3037,6 +3052,8 @@ mod tests {
 
     /// Allow-list mounts are bound only in allow-list mode; workspace-only must not
     /// quietly widen to them.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn allowed_mounts_reach_the_prelude_only_in_allow_list_mode() {
         let mut status = status_with_filesystem_active(true);
@@ -3062,6 +3079,8 @@ mod tests {
     }
 
     /// The exported mode describes what was enforced, not what was asked for.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn exported_filesystem_mode_reports_off_when_nothing_is_enforced() {
         let mut status = status_with_filesystem_active(false);
@@ -4038,6 +4057,7 @@ mod tests {
 
     /// chela#900: the launcher's binaries come from a fixed root-owned list, never `$PATH`.
     /// Perturbation that must turn these red: look `unshare`/`sh` up through `$PATH` again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
     fn confined_status() -> super::SandboxStatus {
         let mut status = crate::bash::sandbox_status_for_test(
             Some(FilesystemIsolationMode::WorkspaceOnly),
@@ -4049,6 +4069,8 @@ mod tests {
         status
     }
 
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn launcher_binaries_are_absolute_and_path_is_fixed() {
         let launcher =
@@ -4073,6 +4095,8 @@ mod tests {
         );
     }
 
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_launcher_binary_missing_from_the_trusted_list_fails_closed() {
         let launcher =
@@ -4121,6 +4145,7 @@ mod tests {
         assert!(accepted.is_ok(), "{accepted:?}");
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
     fn os(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         pairs
             .iter()
@@ -4128,12 +4153,14 @@ mod tests {
             .collect()
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
     fn launcher_trusted() -> Vec<(String, String)> {
         build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status())
             .expect("launcher")
             .env
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
     fn host_keys(host: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<String> {
         host.iter()
             .map(|(k, _)| k.to_string_lossy().into_owned())
@@ -4142,6 +4169,8 @@ mod tests {
 
     /// chela#902 cases 1 and 4: no loader/shell search-path variable is in the host-side
     /// environment, whether it was inherited or came from operator `extra_env`.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn launcher_env_never_carries_search_path_variables_under_their_own_name() {
         let danger = [
@@ -4191,6 +4220,8 @@ mod tests {
     }
 
     /// chela#902 case 5: the host-side allowlist is pinned, so adding a key is a reviewed diff.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn launcher_env_allowlist_is_pinned() {
         let (host, _) = super::launcher_env(
@@ -4227,6 +4258,8 @@ mod tests {
         assert!(host_keys(&host).contains(&"CHELA_INNER_SECRET_THING".to_string()));
     }
 
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn launcher_env_drops_names_the_prelude_cannot_export() {
         let (host, notes) = super::launcher_env(
@@ -4238,6 +4271,8 @@ mod tests {
     }
 
     /// The Command a confined run is spawned with holds exactly the rebuilt environment.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn isolate_launcher_env_clears_the_inherited_environment() {
         let mut command = std::process::Command::new("/bin/true");
@@ -4307,6 +4342,8 @@ mod tests {
     /// chela#903 Invariant, every mode: the launcher `prepare_command` returns runs from `/`
     /// with only the allowlisted/fixed environment; the model's loader variables travel only
     /// under `CHELA_INNER_*`.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn every_launcher_mode_is_spawned_from_root_with_a_fixed_environment() {
         let extra: std::collections::HashMap<String, String> = [
@@ -4361,6 +4398,8 @@ mod tests {
     }
 
     /// chela#902 case 7: the probe's Command has the helper's environment and cwd.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_command_is_built_like_the_launcher() {
         let probe = super::probe_command(
@@ -4381,6 +4420,8 @@ mod tests {
 
     /// chela#902 case 9: the command's own PATH reaches it (as the carrier the prelude
     /// restores), the host side keeps the fixed one; a network-only launcher keeps PATH alone.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_inner_path_is_carried_not_dropped() {
         let (host, notes) = super::launcher_env(
@@ -4411,6 +4452,8 @@ mod tests {
     }
 
     /// chela#902 case 10: no carried name may collide with the prelude's own variables.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn carried_names_cannot_take_prelude_variable_names() {
         let (host, notes) = super::launcher_env(
@@ -4444,6 +4487,8 @@ mod tests {
     }
 
     /// chela#902: the reserved-name, operator-ignored, non-UTF-8 and function notes exist.
+    // Linux-only (chela#1008): exercises the `unshare` launcher, which is only built on Linux (macOS takes the refused/unconfined path, see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn launcher_notes_name_what_was_not_passed_on() {
         use std::os::unix::ffi::OsStringExt;

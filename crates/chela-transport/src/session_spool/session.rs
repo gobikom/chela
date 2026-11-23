@@ -431,12 +431,44 @@ fn signal_holder_checked(path: &Path, known: &mut Option<(i32, u64)>, signal: i3
 }
 
 /// Field 22 of `/proc/<pid>/stat` — the process start time in clock ticks.
+#[cfg(target_os = "linux")]
 fn proc_start_time(pid: i32) -> Option<u64> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // comm is parenthesised and may contain spaces or parens: split on the
     // LAST ')'. After it, field 3 (state) is index 0, so 22 is index 19.
     let after = text.rsplit_once(')')?.1;
     after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// chela#1008: macOS has no `/proc`; `proc_pidinfo(PROC_PIDTBSDINFO)` gives the
+/// same identity — the process start time, here in microseconds.
+#[cfg(target_os = "macos")]
+fn proc_start_time(pid: i32) -> Option<u64> {
+    // SAFETY: an all-zero `proc_bsdinfo` is a valid value for the call to overwrite.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is a valid out-buffer of exactly `size` bytes.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    // A short or failed read is "unknown": the caller then signals nothing.
+    (got == size).then(|| {
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec)
+    })
+}
+
+/// Elsewhere the start time is unknown, so a steal signals nothing (fail closed).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn proc_start_time(_pid: i32) -> Option<u64> {
+    None
 }
 
 impl Drop for AttachLock {
@@ -758,5 +790,28 @@ mod tests {
         assert!(!pid_alive(1));
         assert!(!pid_alive(u32::MAX));
         assert!(pid_alive(std::process::id()));
+    }
+
+    /// chela#1008: the pid identity used before signalling an attach holder is
+    /// real on this host (Linux `/proc`, macOS `proc_pidinfo`): known and stable
+    /// for a live pid, unknown for one that does not exist.
+    #[test]
+    fn proc_start_time_of_self_is_stable() {
+        let me = i32::try_from(std::process::id()).expect("pid");
+        let first = super::proc_start_time(me).expect("own start time");
+        assert_eq!(super::proc_start_time(me), Some(first));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn");
+        let pid = i32::try_from(child.id()).expect("pid");
+        assert!(super::proc_start_time(pid).is_some());
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        assert_eq!(
+            super::proc_start_time(pid),
+            None,
+            "a reaped pid has no start time"
+        );
     }
 }

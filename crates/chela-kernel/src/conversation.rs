@@ -8632,12 +8632,25 @@ mod tests {
     fn a_cancelled_verify_command_is_terminated_with_its_group() {
         use std::time::{Duration, Instant};
 
+        #[cfg(target_os = "linux")]
         fn marker_alive(marker: &str) -> bool {
             std::fs::read_dir("/proc")
                 .expect("/proc")
                 .filter_map(Result::ok)
                 .filter_map(|e| std::fs::read_to_string(e.path().join("cmdline")).ok())
                 .any(|cmdline| cmdline.replace('\0', " ").contains(marker))
+        }
+        // No `/proc` off Linux (chela#1008): `ps` lists each live process's argv.
+        #[cfg(not(target_os = "linux"))]
+        fn marker_alive(marker: &str) -> bool {
+            let out = std::process::Command::new("ps")
+                .args(["-A", "-o", "stat=,command="])
+                .output()
+                .expect("ps");
+            assert!(out.status.success(), "ps failed: {out:?}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| !line.trim_start().starts_with('Z') && line.contains(marker))
         }
         // `sleep 1987654` stands in for a long verify command. The unlikely
         // durations double as argv markers for the survivor scan (a `#`
@@ -8684,6 +8697,8 @@ mod tests {
     /// the group is killed. The drain must be bounded or the turn hangs
     /// forever — the collector abandons the pipe at VERIFY_DRAIN_BOUND and
     /// the partial output says so.
+    // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_setsid_escapee_holding_the_pipe_cannot_hang_the_cancel() {
         use std::time::{Duration, Instant};
@@ -16177,6 +16192,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// round-2 fix computed the notes but the cancelled/timed-out
         /// consumer arms dropped them, so a stop that abandoned a drain on
         /// an escapee-held pipe looked like a plain "interrupted" that took.
+        // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_honesty_notes() {
             use std::time::{Duration, Instant};
@@ -16260,6 +16277,9 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn a_cancelled_verify_gate_failure_carries_the_captured_output() {
             use std::time::Duration;
 
+            // Linux-only (chela#1008): the setsid escapee needs util-linux `setsid`, its
+            // sweep needs /proc; off Linux the command hangs without one.
+            #[cfg(target_os = "linux")]
             fn survivor_pids(marker: &str) -> Vec<i32> {
                 std::fs::read_dir("/proc")
                     .expect("/proc")
@@ -16274,6 +16294,10 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
                     .map(|(pid, _)| pid)
                     .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn survivor_pids(_marker: &str) -> Vec<i32> {
+                Vec::new()
             }
             fn kill_survivors(marker: &str) {
                 for pid in survivor_pids(marker) {
@@ -16293,10 +16317,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             )
             .with_verify_config(VerifyConfig {
                 verify_before_done: true,
-                verify_commands: vec![
+                verify_commands: vec![if cfg!(target_os = "linux") {
                     "echo chela675-r5-partial-output; setsid -f sleep 3187655; exec sleep 3187656"
-                        .to_string(),
-                ],
+                } else {
+                    "echo chela675-r5-partial-output; exec sleep 3187656"
+                }
+                .to_string()],
                 verify_require_all_acs: false,
                 max_verify_attempts: 5,
                 test_after_edit: None,
@@ -16411,6 +16437,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// pipe) still discloses the caveat — the gate passes, and the done
         /// tool_result carries "[verify passed with caveats]" instead of a
         /// bare success that would hide the partial output.
+        // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_passing_verify_gate_with_drain_notes_carries_the_caveat() {
             use std::time::{Duration, Instant};

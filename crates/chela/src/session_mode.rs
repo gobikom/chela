@@ -319,6 +319,7 @@ fn approval_timeout(raw: Option<&str>) -> Duration {
 ///
 /// # Errors
 /// The reason the approval channel cannot be offered on this host.
+#[cfg(target_os = "linux")]
 pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
     approval_channel_ptrace_scope(
         std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
@@ -335,8 +336,22 @@ pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
     Ok(())
 }
 
+/// chela#1008: neither Yama's `ptrace_scope` nor `PR_SET_DUMPABLE` exists off
+/// Linux, so the hardening cannot be done and the channel is refused (fail
+/// closed), never offered unhardened.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
+    Err(APPROVAL_CHANNEL_NEEDS_LINUX.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+const APPROVAL_CHANNEL_NEEDS_LINUX: &str = "--approval-channel refused: it requires Linux \
+     (kernel.yama.ptrace_scope >= 1 and prctl(PR_SET_DUMPABLE, 0)); this OS has neither";
+
 /// The ptrace-scope half of [`harden_for_approval_channel`], over the file's raw text
 /// (`None` = unreadable) so the boundary cases are testable on any host.
+// Off Linux only its tests call it (the channel is refused before it runs).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn approval_channel_ptrace_scope(raw: Option<&str>) -> Result<(), String> {
     match raw.map(str::trim).map(str::parse::<u8>) {
         Some(Ok(scope)) if scope >= 1 => Ok(()),
@@ -422,15 +437,13 @@ fn detach_bootstrap(
     home: Option<&Path>,
     token: CancellationToken,
 ) -> ExitCode {
-    let mut fds = [0i32; 2];
-    // SAFETY: pipe2 writes two fds into a valid array.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        elog!(
-            "chela: readiness pipe failed: {}",
-            std::io::Error::last_os_error()
-        );
-        return FAIL_CLOSED;
-    }
+    let fds = match cloexec_pipe() {
+        Ok(fds) => fds,
+        Err(error) => {
+            elog!("chela: readiness pipe failed: {error}");
+            return FAIL_CLOSED;
+        }
+    };
     // SAFETY: both fds were just created and are owned here.
     let (read_end, mut write_end) = unsafe {
         (
@@ -503,7 +516,9 @@ fn detach_bootstrap(
     drop(devnull);
     drop(log);
     // fd allowlist after this point: 0/1/2 and the readiness write end.
-    close_fds_except(write_end.as_raw_fd());
+    if let Err(error) = close_fds_except(write_end.as_raw_fd()) {
+        fail(&mut write_end, format!("close_fds:{error}"));
+    }
     let signals = match SignalThread::spawn(token.clone()) {
         Ok(signals) => signals,
         Err(error) => fail(&mut write_end, format!("signal_thread:{error}")),
@@ -518,6 +533,42 @@ fn detach_bootstrap(
     write_status_best_effort(dir, SessionStatus::Running);
     let code = run_framed_loop(options, key, &signals, token, home, true);
     std::process::exit(code.code());
+}
+
+/// A pipe whose both ends are close-on-exec.
+#[cfg(target_os = "linux")]
+fn cloexec_pipe() -> std::io::Result<[i32; 2]> {
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe2 writes two fds into a valid array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fds)
+}
+
+/// chela#1008: no `pipe2` on macOS. pipe + FD_CLOEXEC is not atomic, which is
+/// safe here only because the caller runs with no other thread (nothing can
+/// fork between the two calls).
+#[cfg(not(target_os = "linux"))]
+fn cloexec_pipe() -> std::io::Result<[i32; 2]> {
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe writes two fds into a valid array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        // SAFETY: `fd` was just created by pipe and is open.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: both fds are ours and not yet wrapped.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(error);
+        }
+    }
+    Ok(fds)
 }
 
 /// Read the child's readiness line within [`HANDSHAKE_TIMEOUT`]: `"ok"`, or
@@ -553,7 +604,9 @@ fn await_readiness(mut pipe: std::fs::File) -> String {
 /// Close every fd above stderr except `keep`. The /proc listing is
 /// SNAPSHOTTED before any close: `read_dir` holds an fd on /proc/self/fd, and
 /// closing it mid-iteration panics the iterator's Drop on `closedir(EBADF)`.
-fn close_fds_except(keep: i32) {
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // the macOS twin can fail
+fn close_fds_except(keep: i32) -> std::io::Result<()> {
     let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
         .map(|entries| {
             entries
@@ -567,6 +620,55 @@ fn close_fds_except(keep: i32) {
         // SAFETY: closing an inherited fd we do not otherwise own.
         unsafe { libc::close(fd) };
     }
+    Ok(())
+}
+
+/// chela#1008: no `/proc` on macOS — close what the kernel's own fd table lists
+/// ([`open_fds`]). A listing failure refuses (the caller fails the detach), so the
+/// allowlist is never reported as held when it was not.
+#[cfg(target_os = "macos")]
+fn close_fds_except(keep: i32) -> std::io::Result<()> {
+    for fd in open_fds()?.into_iter().filter(|fd| *fd > 2 && *fd != keep) {
+        // SAFETY: closing an inherited fd we do not otherwise own.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+/// No way to list open fds here: refuse rather than report an allowlist not held.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn close_fds_except(_keep: i32) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cannot list open fds on this OS",
+    ))
+}
+
+/// chela#1008: every fd this process holds, from `proc_pidinfo(PROC_PIDLISTFDS)`.
+/// `getdtablesize()` is only the soft fd limit: an fd opened before the limit was
+/// lowered sits above it, so a sweep bounded by it can leave inherited fds open.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_fds() -> std::io::Result<Vec<i32>> {
+    const SIZE: usize = std::mem::size_of::<libc::proc_fdinfo>();
+    let list = |buf: *mut libc::c_void, bytes: libc::c_int| {
+        // SAFETY: proc_pidinfo writes at most `bytes` into `buf` (a null `buf` asks
+        // for the size needed).
+        let n = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, buf, bytes) };
+        usize::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(std::io::Error::last_os_error)
+    };
+    let needed = list(std::ptr::null_mut(), 0)?;
+    // Headroom: a listing that fills the buffer may be cut short, so it is refused.
+    // SAFETY: proc_fdinfo is plain integers; all-zero is a valid value.
+    let mut buf = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; needed / SIZE + 16];
+    let bytes = libc::c_int::try_from(buf.len() * SIZE).map_err(std::io::Error::other)?;
+    let count = list(buf.as_mut_ptr().cast(), bytes)? / SIZE;
+    if count >= buf.len() {
+        return Err(std::io::Error::other("fd listing may be truncated"));
+    }
+    Ok(buf[..count].iter().map(|info| info.proc_fd).collect())
 }
 
 fn write_pid_and_status(dir: &Path, status: SessionStatus) -> std::io::Result<()> {
@@ -1283,6 +1385,36 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#1008: off Linux the approval channel cannot be hardened, so it is
+    /// refused with a reason that names Linux — never offered unhardened.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn approval_channel_refused_off_linux() {
+        let error = super::harden_for_approval_channel().expect_err("must refuse");
+        assert!(error.starts_with("--approval-channel refused:"), "{error}");
+        assert!(error.contains("requires Linux"), "{error}");
+    }
+
+    /// chela#1008: the macOS fd list names an fd while it is open and drops it once
+    /// closed, a high-numbered one included.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_fds_lists_exactly_the_open_descriptors() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").expect("open");
+        // SAFETY: F_DUPFD takes the lowest FREE slot ≥ 200, so it clobbers nothing.
+        let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 200) };
+        assert!(high >= 200, "{}", std::io::Error::last_os_error());
+        let listed = open_fds().expect("list");
+        assert!(
+            listed.contains(&file.as_raw_fd()) && listed.contains(&high),
+            "{listed:?}"
+        );
+        // SAFETY: the dup made above.
+        unsafe { libc::close(high) };
+        assert!(!open_fds().expect("list").contains(&high));
+    }
 
     /// chela#651 P1b: the approval channel needs Yama ptrace_scope ≥ 1; anything else,
     /// including an unreadable or non-numeric value, refuses with the reason.

@@ -1855,6 +1855,9 @@ fn the_mapper_emits_exactly_one_usage_event() {
 // ---------------------------------------------------------------------------
 
 /// A file big enough that a stub standing in for it is unmistakably shorter.
+/// The grep tests cap at `head_limit: 100` so the result stays under the output cap
+/// wherever the canonical workspace path is longer (macOS `/private/tmp`, chela#1008):
+/// a truncated result is never cached, which those tests depend on.
 fn seed_big(workspace: &Path, name: &str) -> usize {
     let body = "fn a() {}\n".repeat(400);
     std::fs::write(workspace.join(name), &body).expect("seed");
@@ -1920,7 +1923,8 @@ fn m6_a_repeated_grep_search_returns_a_short_stub() {
     with_workspace("m6-grep-hit", |workspace| {
         seed_big(workspace, "big.rs");
         let mut executor = ChelaToolExecutor::new();
-        let call = r#"{"pattern": "fn a", "path": ".", "output_mode": "content"}"#;
+        let call =
+            r#"{"pattern": "fn a", "path": ".", "output_mode": "content", "head_limit": 100}"#;
 
         let first = executor.execute("grep_search", call).expect("first grep");
         let second = executor.execute("grep_search", call).expect("second grep");
@@ -2250,7 +2254,8 @@ fn m6_after_a_shell_command_a_stub_stops_claiming_nothing_changed() {
         // Before any shell command chela HAS observed every mutation, so the
         // epoch-only claim is earned. Exercised through `grep_search` throughout,
         // for the reason given below the next paragraph.
-        let grep = r#"{"pattern": "fn a", "path": ".", "output_mode": "content"}"#;
+        let grep =
+            r#"{"pattern": "fn a", "path": ".", "output_mode": "content", "head_limit": 100}"#;
         executor.execute("grep_search", grep).expect("grep");
         let clean = executor.execute("grep_search", grep).expect("hit");
         assert!(
@@ -2434,7 +2439,8 @@ fn m137_grep_search_keeps_the_hedge_after_a_shell_command() {
     with_workspace("m137-grep-hedge", |workspace| {
         seed_big(workspace, "big.rs");
         let mut executor = ChelaToolExecutor::new();
-        let call = r#"{"pattern": "fn a", "path": ".", "output_mode": "content"}"#;
+        let call =
+            r#"{"pattern": "fn a", "path": ".", "output_mode": "content", "head_limit": 100}"#;
 
         executor.execute("grep_search", call).expect("first grep");
         executor

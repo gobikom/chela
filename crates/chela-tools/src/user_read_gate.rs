@@ -1275,7 +1275,12 @@ mod tests {
         }
         // Sealed with the session's own key, an untrusted git is still refused.
         let fake = state.0.join("git");
-        std::fs::copy("/bin/true", &fake).expect("fake git");
+        // `/bin/true` on Linux, `/usr/bin/true` on macOS (chela#1008).
+        let truth = ["/bin/true", "/usr/bin/true"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("a `true` binary");
+        std::fs::copy(truth, &fake).expect("fake git");
         for git in [fake, r.join("git")] {
             let forged = ReadPin::Repo {
                 git,
@@ -1642,7 +1647,7 @@ mod tests {
     /// size)` AND the SHA-256 of its bytes, keyed by the path that fd resolves
     /// to; outside a git repo it is the only way in. Shell replacement after
     /// the write refuses: (ii-a) `mv` over it, (ii-b) `cat >` into it, (ii-c)
-    /// `touch -d`; so does a record whose identity matches but whose bytes do
+    /// `touch -t`; so does a record whose identity matches but whose bytes do
     /// not (a same-size overwrite inside one ctime tick). Mutants: compare
     /// `(dev, ino)` only; skip the hash compare; Write records nothing.
     #[test]
@@ -1681,7 +1686,7 @@ mod tests {
         for (label, shell) in [
             ("ii-a", "cp .env x && mv x public.txt"),
             ("ii-b", "cat .env > public.txt"),
-            ("ii-c", "touch -d 2001-01-01 public.txt"),
+            ("ii-c", "touch -t 200101010000 public.txt"),
         ] {
             let recorded = write("public.txt", "hi\n");
             // Past the coarse ctime tick, so `touch` cannot land in the same one.

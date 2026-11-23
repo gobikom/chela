@@ -610,6 +610,12 @@ pub fn glob_search_with_ctx(
         let mut current = base_dir.clone();
         for (index, part) in parts[..literal].iter().enumerate() {
             let last = tail.is_empty() && index + 1 == literal;
+            // A `.` or empty component names a directory: `a.rs/.` is no match. Linux
+            // `realpath` refuses it with ENOTDIR; macOS resolves it to the file, so
+            // check explicitly (chela#1008).
+            if (part.is_empty() || part == ".") && !current.is_dir() {
+                break 'resolve None;
+            }
             current = match current.join(part).canonicalize() {
                 Ok(next) => match confine(&next, ctx) {
                     Ok(inside) => inside,
@@ -2676,6 +2682,9 @@ mod tests {
         // A1/A3/A4: trusted write succeeds, parents mkdir-p'd, path configurable.
         let trusted = temp_dir("trusted-write");
         std::fs::create_dir_all(&trusted).expect("seed trusted root");
+        // Missing parents are anchored lexically against the canonical roots, so name
+        // the trusted root canonically (macOS temp_dir sits under the `/var` symlink).
+        let trusted = trusted.canonicalize().expect("canonical trusted root");
 
         in_workspace("trusted-write", |_workspace| {
             let ctx =

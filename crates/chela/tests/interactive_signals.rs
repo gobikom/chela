@@ -400,7 +400,25 @@ fn send_signal(pid: u32, signal: libc::c_int) {
     assert_eq!(result, 0, "kill({pid}, {signal}) failed");
 }
 
+/// Whether `pid` still exists.
+fn pid_exists(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    // No `/proc` off Linux: `kill(pid, 0)` answers the same question, zombies
+    // included (chela#1008).
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
 /// A `/proc/<pid>/status` field's raw value (after the first run of whitespace).
+#[cfg(target_os = "linux")]
 fn status_field(pid: u32, field: &str) -> Option<String> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     text.lines()
@@ -409,6 +427,7 @@ fn status_field(pid: u32, field: &str) -> Option<String> {
 }
 
 /// Whether any of `signals` (1-based signal numbers) is set in a `/proc` hex sigmask.
+#[cfg(target_os = "linux")]
 fn mask_has_any(mask_hex: &str, signals: &[libc::c_int]) -> bool {
     let value = u64::from_str_radix(mask_hex, 16).unwrap_or(0);
     signals.iter().any(|&s| value & (1u64 << (s - 1)) != 0)
@@ -514,26 +533,31 @@ fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
     );
 
     // AC-A8: the child must not have inherited chela's blocked terminal set.
-    let probe = Command::new("pgrep")
-        .args(["-f", &marker])
-        .output()
-        .expect("pgrep");
-    let bash_pid: u32 = String::from_utf8_lossy(&probe.stdout)
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
-        .expect("bash pid");
-    let sig_blk = status_field(bash_pid, "SigBlk").expect("SigBlk field");
-    assert!(
-        // chela#827 PR-A review (round 3, pr-test-analyzer Medium finding):
-        // SIGQUIT joined the blocked terminal set (interactive_signals.rs
-        // `terminal_sigset()`) — covered here too, not just HUP/INT/TERM.
-        !mask_has_any(
-            &sig_blk,
-            &[libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT]
-        ),
-        "bash child inherited a blocked terminal-signal mask: SigBlk={sig_blk}"
-    );
+    // Linux-only observation (chela#1008): SigBlk comes from /proc/<pid>/status; the
+    // teardown and the REPL's survival below are checked everywhere.
+    #[cfg(target_os = "linux")]
+    {
+        let probe = Command::new("pgrep")
+            .args(["-f", &marker])
+            .output()
+            .expect("pgrep");
+        let bash_pid: u32 = String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+            .expect("bash pid");
+        let sig_blk = status_field(bash_pid, "SigBlk").expect("SigBlk field");
+        assert!(
+            // chela#827 PR-A review (round 3, pr-test-analyzer Medium finding):
+            // SIGQUIT joined the blocked terminal set (interactive_signals.rs
+            // `terminal_sigset()`) — covered here too, not just HUP/INT/TERM.
+            !mask_has_any(
+                &sig_blk,
+                &[libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT]
+            ),
+            "bash child inherited a blocked terminal-signal mask: SigBlk={sig_blk}"
+        );
+    }
 
     let started = Instant::now();
     send_signal(session.pid(), libc::SIGINT);
@@ -597,18 +621,24 @@ fn a4_sigint_reaches_chela_even_when_inherited_as_sig_ignore() {
     // Poll rather than assert at once: the reset races the test harness
     // reading /proc right after spawn, before chela's first line of `main`
     // has necessarily run.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let sig_ign = loop {
-        let sig_ign = status_field(session.pid(), "SigIgn").unwrap_or_default();
-        if !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]) || Instant::now() >= deadline {
-            break sig_ign;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert!(
-        !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]),
-        "HUP/INT still SIG_IGN after startup: SigIgn={sig_ign}"
-    );
+    // Linux-only observation (chela#1008): SigIgn comes from /proc/<pid>/status (macOS
+    // `ps` has no ignored-signal column); the interrupt below proves the reset everywhere.
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let sig_ign = loop {
+            let sig_ign = status_field(session.pid(), "SigIgn").unwrap_or_default();
+            if !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]) || Instant::now() >= deadline
+            {
+                break sig_ign;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]),
+            "HUP/INT still SIG_IGN after startup: SigIgn={sig_ign}"
+        );
+    }
 
     session.send_line("first prompt");
     wait_for_requests(&received, 1, Duration::from_secs(5));
@@ -719,7 +749,7 @@ fn a5_sighup_mid_turn_kills_the_subagent_and_exits() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(
-        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        pid_exists(child_pid),
         "the subagent must be alive before the signal proves anything"
     );
 
@@ -737,7 +767,7 @@ fn a5_sighup_mid_turn_kills_the_subagent_and_exits() {
     };
     assert_eq!(status.code(), Some(128 + libc::SIGHUP));
     let deadline = Instant::now() + EXIT_BOUND;
-    while std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+    while pid_exists(child_pid) {
         assert!(
             Instant::now() < deadline,
             "the subagent survived its parent's SIGHUP"
@@ -878,7 +908,7 @@ fn a7_sigterm_mid_turn_kills_the_subagent_and_exits() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(
-        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        pid_exists(child_pid),
         "the subagent must be alive before the signal proves anything"
     );
 
@@ -896,7 +926,7 @@ fn a7_sigterm_mid_turn_kills_the_subagent_and_exits() {
     };
     assert_eq!(status.code(), Some(128 + libc::SIGTERM));
     let deadline = Instant::now() + EXIT_BOUND;
-    while std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+    while pid_exists(child_pid) {
         assert!(
             Instant::now() < deadline,
             "the subagent survived its parent's SIGTERM"
@@ -1011,7 +1041,7 @@ fn a8_sigquit_mid_turn_kills_the_subagent_and_exits() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(
-        std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        pid_exists(child_pid),
         "the subagent must be alive before the signal proves anything"
     );
 
@@ -1029,7 +1059,7 @@ fn a8_sigquit_mid_turn_kills_the_subagent_and_exits() {
     };
     assert_eq!(status.code(), Some(128 + libc::SIGQUIT));
     let deadline = Instant::now() + EXIT_BOUND;
-    while std::path::Path::new(&format!("/proc/{child_pid}")).exists() {
+    while pid_exists(child_pid) {
         assert!(
             Instant::now() < deadline,
             "the subagent survived its parent's SIGQUIT"
@@ -1112,9 +1142,8 @@ fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
     let session = PlainSession::start("b4", &url, false);
     let pid = session.pid();
     drop(kept); // close this process's own copy; the child forked its own independent copy
-    let fd_path = format!("/proc/{pid}/fd/{raw}");
     let deadline = Instant::now() + Duration::from_secs(2);
-    while std::path::Path::new(&fd_path).exists() {
+    while child_fds(pid).iter().any(|fd| fd.fd == raw) {
         assert!(
             Instant::now() < deadline,
             "chela must close an fd >= 3 inherited at launch before main does any work"
@@ -1997,8 +2026,9 @@ impl PlainSession {
                 &mut m,
                 &mut s,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                // `*mut` on Apple, `*const` on Linux: null_mut coerces to both.
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(rc, 0, "openpty failed");
@@ -2019,7 +2049,7 @@ impl PlainSession {
             let ro = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOCTTY)
-                .open(format!("/proc/self/fd/{s}"));
+                .open(slave_path(s));
             // Close the read-write handle now: only the read-only one is launched.
             drop(slave);
             OwnedFd::from(ro.expect("open the slave read-only"))
@@ -2132,40 +2162,111 @@ fn f1_a_pty_child_holds_only_the_intended_fds() {
     let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
     for read_only in [false, true] {
         let session = PlainSession::start_pty("f1", &url, true, read_only);
-        let dir = format!("/proc/{}", session.child.id());
-        let fd0 = std::fs::read_to_string(format!("{dir}/fdinfo/0")).expect("fdinfo 0");
-        let flags = fd0
-            .lines()
-            .find_map(|l| l.strip_prefix("flags:"))
-            .expect("flags");
-        let access = i32::from_str_radix(flags.trim(), 8).expect("octal") & libc::O_ACCMODE;
-        assert_eq!(access == libc::O_RDONLY, read_only, "fd 0 access mode");
-        for entry in std::fs::read_dir(format!("{dir}/fd"))
-            .expect("fd dir")
-            .flatten()
-        {
-            let target = std::fs::read_link(entry.path()).unwrap_or_default();
-            let target = target.to_string_lossy().into_owned();
-            assert_ne!(target, "/dev/ptmx", "the child inherited the PTY master");
-            if !(target == "/dev/ptmx" || target.starts_with("/dev/pts/")) {
+        let fds = child_fds(session.child.id());
+        let fd0 = fds.iter().find(|fd| fd.fd == 0).expect("fd 0");
+        assert_eq!(fd0.access == libc::O_RDONLY, read_only, "fd 0 access mode");
+        for fd in &fds {
+            assert_ne!(fd.target, "/dev/ptmx", "the child inherited the PTY master");
+            if !is_pty_slave(&fd.target) {
                 continue;
             }
-            let info = std::fs::read_to_string(format!(
-                "{dir}/fdinfo/{}",
-                entry.file_name().to_string_lossy()
-            ))
-            .expect("fdinfo of a pty fd");
-            let flags = info
-                .lines()
-                .find_map(|l| l.strip_prefix("flags:"))
-                .expect("flags");
-            let access = i32::from_str_radix(flags.trim(), 8).expect("octal") & libc::O_ACCMODE;
             assert!(
-                !read_only || access == libc::O_RDONLY,
-                "read_only child holds a writable pty fd {target} (access {access})"
+                !read_only || fd.access == libc::O_RDONLY,
+                "read_only child holds a writable pty fd {} (access {})",
+                fd.target,
+                fd.access
             );
         }
     }
+}
+
+/// One open fd of another process: its number, what it names, its `O_ACCMODE`.
+struct ChildFd {
+    fd: i32,
+    target: String,
+    access: i32,
+}
+
+/// Every open fd of `pid`, from `/proc/<pid>/fd` + `fdinfo`.
+#[cfg(target_os = "linux")]
+fn child_fds(pid: u32) -> Vec<ChildFd> {
+    let dir = format!("/proc/{pid}");
+    let Ok(entries) = std::fs::read_dir(format!("{dir}/fd")) else {
+        return Vec::new(); // the process is gone, so it holds nothing
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let target = std::fs::read_link(entry.path()).ok()?;
+            let info = std::fs::read_to_string(format!("{dir}/fdinfo/{name}")).ok()?;
+            let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+            Some(ChildFd {
+                fd: name.parse().ok()?,
+                target: target.to_string_lossy().into_owned(),
+                access: i32::from_str_radix(flags.trim(), 8).expect("octal") & libc::O_ACCMODE,
+            })
+        })
+        .collect()
+}
+
+/// Every open fd of `pid`, from `lsof` (chela#1008: no `/proc` on macOS). A failing
+/// `lsof` fails the test rather than reading as "no fds".
+#[cfg(not(target_os = "linux"))]
+fn child_fds(pid: u32) -> Vec<ChildFd> {
+    let out = Command::new("lsof")
+        .args([
+            "-n",
+            "-P",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-d",
+            "0-9999",
+            "-F",
+            "fan",
+        ])
+        .output()
+        .expect("lsof must be available for this test to mean anything");
+    // Exit 1 with no output: no matching fd (or the process is gone).
+    assert!(
+        out.status.success() || out.stdout.is_empty(),
+        "lsof failed: {out:?}"
+    );
+    let mut fds: Vec<ChildFd> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (tag, value) = line.split_at(line.len().min(1));
+        match tag {
+            "f" => fds.push(ChildFd {
+                fd: value.parse().expect("lsof fd number"),
+                target: String::new(),
+                access: -1,
+            }),
+            "a" => {
+                if let Some(fd) = fds.last_mut() {
+                    fd.access = match value {
+                        "r" => libc::O_RDONLY,
+                        "w" => libc::O_WRONLY,
+                        "u" => libc::O_RDWR,
+                        // " ": lsof knows no mode (a kqueue or similar); never read-only.
+                        _ => -1,
+                    };
+                }
+            }
+            "n" => {
+                if let Some(fd) = fds.last_mut() {
+                    fd.target = value.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    fds
+}
+
+/// A PTY slave's path: `/dev/pts/N` on Linux, `/dev/ttysNNN` on macOS.
+fn is_pty_slave(target: &str) -> bool {
+    target.starts_with("/dev/pts/") || target.starts_with("/dev/ttys")
 }
 
 /// Run one prompt to normal completion: the exact text arrived, nothing cut it.
@@ -2534,4 +2635,22 @@ fn e22_a_cancelled_paste_without_an_end_marker_recovers_after_the_idle_bound() {
     std::thread::sleep(Duration::from_millis(2600));
     session.type_bytes(b"FRESH\n");
     assert_prompt_completes(&session, "FRESH");
+}
+
+/// A path that reopens the PTY slave `fd`: through `/proc/self/fd` on Linux, by its
+/// device name elsewhere (chela#1008: no `/proc` on macOS).
+fn slave_path(fd: i32) -> String {
+    #[cfg(target_os = "linux")]
+    return format!("/proc/self/fd/{fd}");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: ttyname_r writes a NUL-terminated name into a buffer of the given size.
+        let rc = unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) };
+        assert_eq!(rc, 0, "ttyname_r failed: {rc}");
+        // SAFETY: ttyname_r succeeded, so `name` is NUL-terminated.
+        unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
 }

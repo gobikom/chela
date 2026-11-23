@@ -260,19 +260,21 @@ fn close_inherited_fds() {
     }
 }
 
+/// chela#1008: the kernel's own fd list, not a `getdtablesize()` bound — that is only
+/// the soft limit, and an fd inherited above a lowered limit would stay open.
 #[cfg(target_os = "macos")]
 fn close_inherited_fds() {
-    // SAFETY: getdtablesize() is the current fd-table limit; closing an fd
-    // that was never open is a harmless EBADF no-op.
-    let max_fd = unsafe { libc::getdtablesize() };
-    if max_fd < 0 {
-        // chela#832 review (Important, silent-failure-hunter): a negative
-        // return (never documented, but not ruled out) must not become an
-        // empty `3..max_fd` range silently skipping every fd.
-        eprintln!("chela: close_inherited_fds: getdtablesize() returned {max_fd}; inherited fds are NOT closed");
-        return;
-    }
-    for fd in 3..max_fd {
+    let fds = match session_mode::open_fds() {
+        Ok(fds) => fds,
+        Err(error) => {
+            // As on Linux when /proc/self/fd is unreadable: say so rather than pass silently.
+            eprintln!("chela: close_inherited_fds: cannot list open fds ({error}); inherited fds are NOT closed");
+            return;
+        }
+    };
+    for fd in fds.into_iter().filter(|fd| *fd > 2) {
+        // SAFETY: fd came from this process's own fd list; an already-closed
+        // number is a harmless EBADF no-op.
         unsafe {
             libc::close(fd);
         }
@@ -284,6 +286,12 @@ fn close_inherited_fds() {}
 
 fn main() -> ProcessExitCode {
     close_inherited_fds();
+    // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
+    #[cfg(target_os = "macos")]
+    if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
+        eprintln!("chela: subagent parent watch: {message}");
+        return exit(ExitCode::Internal);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match Cli::parse(&args) {
@@ -307,7 +315,15 @@ fn main() -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
-        Ok(Cli::OneShot(options)) => exit(run_one_shot(options)),
+        Ok(Cli::OneShot(options)) => {
+            let code = run_one_shot(options);
+            // chela#1008: Linux takes a still-running background subagent down with
+            // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
+            // tracked group on the way out, so a normal exit does not wait on either.
+            #[cfg(not(target_os = "linux"))]
+            chela_providers::process_group::kill_all();
+            exit(code)
+        }
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
             // usage error that names the reason.
@@ -4124,7 +4140,11 @@ fn validate_result_path(
     let cp = std::fs::canonicalize(parent)
         .map_err(|_| format!("--result: parent not found: {}", parent.display()))?;
     let home = chela_home.ok_or_else(|| "--result: cannot resolve CHELA_HOME".to_string())?;
-    if cp.starts_with(home) {
+    // `cp` is canonical, so compare it against the canonical home as well as
+    // the raw one: a CHELA_HOME reached through a symlink (macOS `/var` ->
+    // `/private/var`) must still be refused (chela#1008).
+    let canon_home = std::fs::canonicalize(home).ok();
+    if cp.starts_with(home) || canon_home.is_some_and(|h| cp.starts_with(h)) {
         return Err(format!("--result: inside CHELA_HOME: {}", cp.display()));
     }
     let resolved = cp.join(raw.file_name().unwrap_or_default());
@@ -10827,6 +10847,20 @@ truncated-stream gap"
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("CHELA_HOME"));
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_result_validate_result_path_rejects_inside_symlinked_chela_home() {
+        // chela#1008: a CHELA_HOME named through a symlink is still CHELA_HOME.
+        let base = std::env::temp_dir().join(format!("chela-1008-home-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = validate_result_path(&real.join("result.json"), Some(&link));
+        assert!(err.unwrap_err().contains("CHELA_HOME"));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(unix)]

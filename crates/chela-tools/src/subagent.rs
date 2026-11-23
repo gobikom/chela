@@ -430,7 +430,7 @@ impl SubagentContext {
             .stdout(Stdio::null())
             .stderr(stderr)
             .process_group(0);
-        die_with_parent(&mut cmd);
+        die_with_parent(&mut cmd)?;
 
         self.note(SubagentNote::Start {
             call_id: call_id.to_string(),
@@ -455,6 +455,9 @@ impl SubagentContext {
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
         let pid = child.id();
+        // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
+        // sweep must not miss a child that is already running.
+        let group = TrackedGroup::new(pid);
         let cap = effective_caller_cap(
             input.timeout_secs,
             self.caller_timeout_floor,
@@ -462,7 +465,7 @@ impl SubagentContext {
                 eprintln!("[agents] timeout_secs {requested} raised to floor {floor}")
             },
         );
-        let outcome = self.wait(&mut child, cap);
+        let outcome = self.wait(&mut child, cap, group);
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_log_in(&self.logs(), pid);
@@ -592,8 +595,7 @@ impl SubagentContext {
         })
     }
 
-    fn wait(&self, child: &mut Child, cap: Option<Duration>) -> Wait {
-        let group = TrackedGroup::new(child.id());
+    fn wait(&self, child: &mut Child, cap: Option<Duration>, group: TrackedGroup) -> Wait {
         let pid = child.id();
         let pgid = pid as i32;
         let (logs, began) = (self.logs(), Instant::now());
@@ -642,9 +644,9 @@ enum Wait {
 /// A SIGKILLed or crashed parent runs no handler, and the child is in its own process
 /// group, so nothing else would signal it. On Linux the kernel does it: SIGKILL to the
 /// child when the parent thread that spawned it exits. That thread is the tool-executor
-/// thread, which lives as long as the blocking call. Elsewhere there is no equivalent here.
+/// thread, which lives as long as the blocking call.
 #[cfg(target_os = "linux")]
-fn die_with_parent(cmd: &mut Command) {
+fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
     // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
     unsafe {
         let parent = libc::getpid();
@@ -657,10 +659,102 @@ fn die_with_parent(cmd: &mut Command) {
             Ok(())
         });
     }
+    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn die_with_parent(_cmd: &mut Command) {}
+/// chela#1008: macOS has no `PR_SET_PDEATHSIG`. The child watches its parent itself
+/// ([`watch_parent_from_env`], armed first thing in `main`), so a parent that dies by any
+/// means (a signal, SIGKILL, a panic, a crash) takes the subagent and its groups down.
+#[cfg(target_os = "macos")]
+fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
+    cmd.env(PARENT_PID_ENV, std::process::id().to_string());
+    Ok(())
+}
+
+/// No parent-death mechanism here, so no subagent: one could outlive its parent (fail closed).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn die_with_parent(_cmd: &mut Command) -> Result<(), ToolError> {
+    Err(ToolError::new(
+        "subagents are refused on this OS: there is no way to stop one outliving its parent",
+    ))
+}
+
+/// The pid a macOS subagent watches (chela#1008); set only by [`die_with_parent`].
+#[cfg(target_os = "macos")]
+pub const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
+
+/// chela#1008: the child half of the macOS [`die_with_parent`]. With [`PARENT_PID_ENV`]
+/// set, a kqueue `EVFILT_PROC`/`NOTE_EXIT` watch on that pid SIGKILLs this process's
+/// tracked groups and its own group when the parent exits; a parent already gone (or a
+/// watch that breaks) does the same. Call before any thread exists (it removes the var)
+/// and after the inherited-fd sweep (it keeps a kqueue fd).
+///
+/// # Errors
+/// The watch could not be armed: the caller must not run.
+#[cfg(target_os = "macos")]
+pub fn watch_parent_from_env() -> Result<(), String> {
+    let Some(raw) = std::env::var_os(PARENT_PID_ENV) else {
+        return Ok(());
+    };
+    // A bash command or a nested subagent has a parent of its own.
+    std::env::remove_var(PARENT_PID_ENV);
+    let parent = raw
+        .to_str()
+        .and_then(|s| s.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 1)
+        .ok_or_else(|| format!("{PARENT_PID_ENV} is not a process id: {raw:?}"))?;
+    // SAFETY: kqueue takes no arguments.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err(format!("kqueue: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: an all-zero kevent is a valid value; the fields set below complete it.
+    let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+    change.ident = parent as libc::uintptr_t;
+    change.filter = libc::EVFILT_PROC;
+    change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+    change.fflags = libc::NOTE_EXIT;
+    // SAFETY: one valid change record, no event buffer, no timeout.
+    if unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            die_with_group(); // the parent is already gone
+        }
+        return Err(format!("kevent(EVFILT_PROC, {parent}): {error}"));
+    }
+    // SAFETY: getppid takes no arguments. The parent may have exited before the watch.
+    if unsafe { libc::getppid() } != parent {
+        die_with_group();
+    }
+    std::thread::Builder::new()
+        .name("parent-watch".into())
+        .spawn(move || loop {
+            // SAFETY: as above; one zeroed slot for the event.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let n =
+                unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            die_with_group(); // the parent exited, or the watch broke: fail closed
+        })
+        .map_err(|e| format!("parent-watch thread: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn die_with_group() -> ! {
+    chela_providers::process_group::kill_all();
+    // SAFETY: getpgrp/getpid take no arguments; kill(0) signals this process's own group,
+    // and only when it leads that group (spawned with process_group(0)), so a hand-set
+    // variable cannot signal a shell's job.
+    unsafe {
+        if libc::getpgrp() == libc::getpid() {
+            libc::kill(0, libc::SIGKILL);
+        }
+        libc::_exit(1)
+    }
+}
 
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL, then reap.
 fn terminate(child: &mut Child, pgid: i32) {

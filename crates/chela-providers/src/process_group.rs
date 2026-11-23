@@ -113,6 +113,13 @@ pub async fn terminate(
 mod tests {
     use super::*;
 
+    /// `kill_all` reaches every tracked group in the process, so these tests take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn spawn_group(script: &str) -> (tokio::process::Child, TrackedGroup) {
         let child = tokio::process::Command::new("sh")
             .args(["-c", script])
@@ -127,6 +134,7 @@ mod tests {
     /// Members of the group that are still RUNNING (zombies excluded: a
     /// SIGKILLed member whose parent died is reaped by init asynchronously,
     /// and `kill(-pgid, 0)` still counts it).
+    #[cfg(target_os = "linux")]
     fn group_alive(group: &TrackedGroup) -> bool {
         std::fs::read_dir("/proc")
             .expect("/proc")
@@ -142,6 +150,21 @@ mod tests {
             })
     }
 
+    /// No `/proc` off Linux (chela#1008): `ps` lists each process's group and state.
+    #[cfg(not(target_os = "linux"))]
+    fn group_alive(group: &TrackedGroup) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-A", "-o", "pgid=,stat="])
+            .output()
+            .expect("ps");
+        assert!(out.status.success(), "ps failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(group.pgid.to_string().as_str())
+                && fields.next().is_some_and(|state| !state.starts_with('Z'))
+        })
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -153,6 +176,7 @@ mod tests {
     /// leader is reaped, no member survives, and the registry forgets it.
     #[test]
     fn terminate_kills_a_sigterm_ignoring_group_after_the_grace() {
+        let _serial = serial();
         let rt = runtime();
         let _context = rt.enter(); // tokio's Command spawns inside a runtime
         let (mut child, group) = spawn_group("trap '' TERM; sleep 30 & while :; do sleep 1; done");
@@ -178,6 +202,7 @@ mod tests {
     /// killed the moment the leader is reaped), and is gone afterwards.
     #[test]
     fn the_grace_applies_to_the_whole_group_not_only_the_leader() {
+        let _serial = serial();
         let rt = runtime();
         let _context = rt.enter(); // tokio's Command spawns inside a runtime
         let (mut child, group) = spawn_group("(trap '' TERM; sleep 30) & sleep 30");
@@ -197,5 +222,24 @@ mod tests {
         );
         assert!(took < Duration::from_secs(6), "{took:?}");
         assert!(!group_alive(&group), "the TERM-ignoring member survived");
+    }
+
+    /// chela#1008: `kill_all`, the one-shot exit sweep, SIGKILLs every tracked group,
+    /// a TERM-ignoring member included.
+    #[test]
+    fn kill_all_kills_every_tracked_group() {
+        let _serial = serial();
+        let rt = runtime();
+        let _context = rt.enter(); // tokio's Command spawns inside a runtime
+        let (mut child, group) = spawn_group("(trap '' TERM; sleep 30) & sleep 30");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(group_alive(&group), "positive control: the group runs");
+        kill_all();
+        rt.block_on(child.wait()).expect("leader reaped");
+        let settle = Instant::now();
+        while group_alive(&group) && settle.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!group_alive(&group), "a member survived kill_all");
     }
 }

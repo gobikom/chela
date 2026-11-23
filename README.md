@@ -354,6 +354,18 @@ error naming the reason, with nothing spawned. Parsed strict (chela#917): unset,
 unconfined; `1` / `true` / `yes` / `on` refuses; any other value — a typo included —
 also refuses (fail closed), naming the unrecognized value and the accepted spellings.
 
+**macOS** (chela#1008): there is no confinement launcher off Linux, so every `bash` call
+runs unconfined, whether or not it asked for confinement. stderr warns once per process
+(``chela: WARNING tool call running WITHOUT filesystem confinement: filesystem
+confinement unavailable (requires Linux with `unshare`)``). With `CHELA_REQUIRE_CONFINEMENT`
+set to a refusing value (parsed as above), every `bash` call is refused instead, with
+nothing spawned. The operator presets that ask for confinement (`--sandbox read-only`,
+`--sandbox workspace-write`) are refused on every call, as on a Linux host that cannot
+confine. A subagent watches its parent (kqueue `NOTE_EXIT`) and exits with its process
+groups when the parent dies by any means, as `PR_SET_PDEATHSIG` does on Linux.
+`chela --interactive --approval-channel` is refused on macOS, because the kernel hardening
+it needs (Yama `ptrace_scope`, `PR_SET_DUMPABLE`) is Linux-only.
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

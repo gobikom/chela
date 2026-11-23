@@ -416,6 +416,13 @@ pub(crate) fn execute_bash_with_gh(
     }
     let sandbox_status = sandbox_status_for_input(&input, &cwd, &config);
     require_operator_confinement(preset, &sandbox_status)?;
+    // chela#1008: nothing confines a command off Linux, so every call is unconfined
+    // whether or not it asked: one stderr warning, and CHELA_REQUIRE_CONFINEMENT refuses.
+    // (A preset that asked for confinement was refused just above.)
+    #[cfg(not(target_os = "linux"))]
+    if off_linux_switch_applies() {
+        proceed_unconfined(crate::sandbox::NO_UNSHARE_REASON)?;
+    }
 
     if input.run_in_background.unwrap_or(false) {
         return Err(io::Error::new(
@@ -883,6 +890,45 @@ fn interpret_return_code(
     }
 }
 
+/// Production: always. Unit tests: only on a thread that opted in, so a test window that
+/// sets `CHELA_REQUIRE_CONFINEMENT` cannot refuse another test's unrelated bash call.
+#[cfg(not(target_os = "linux"))]
+fn off_linux_switch_applies() -> bool {
+    #[cfg(test)]
+    return tests::OFF_LINUX_SWITCH.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    true
+}
+
+/// Consult `CHELA_REQUIRE_CONFINEMENT` for a run that will be unconfined: `Ok` with the
+/// model-visible note to proceed (stderr warned once per reason), `Err` to refuse.
+fn proceed_unconfined(reason: &str) -> io::Result<String> {
+    match crate::sandbox::require_confinement() {
+        crate::sandbox::RequireConfinement::Off => {
+            warn_unconfined(reason);
+            Ok(format!(
+                "chela: this command ran WITHOUT filesystem confinement: {reason}"
+            ))
+        }
+        crate::sandbox::RequireConfinement::Require => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "chela: CHELA_REQUIRE_CONFINEMENT is set but filesystem confinement \
+                 is unavailable: {reason}"
+            ),
+        )),
+        crate::sandbox::RequireConfinement::Unrecognized(value) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "chela: CHELA_REQUIRE_CONFINEMENT is set to an unrecognized value \
+                 {value}; filesystem confinement is unavailable: {reason}. Accepted \
+                 values: unset, 0, false, no, off (proceed unconfined); 1, true, \
+                 yes, on (refuse)"
+            ),
+        )),
+    }
+}
+
 async fn execute_bash_async(
     input: BashCommandInput,
     sandbox_status: SandboxStatus,
@@ -944,34 +990,7 @@ async fn execute_bash_async(
                 "filesystem confinement was requested but the run is unconfined (no reason reported)"
             }
         };
-        match crate::sandbox::require_confinement() {
-            crate::sandbox::RequireConfinement::Off => {
-                warn_unconfined(reason);
-                unconfined_note = Some(format!(
-                    "chela: this command ran WITHOUT filesystem confinement: {reason}"
-                ));
-            }
-            crate::sandbox::RequireConfinement::Require => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "chela: CHELA_REQUIRE_CONFINEMENT is set but filesystem confinement \
-                         is unavailable: {reason}"
-                    ),
-                ));
-            }
-            crate::sandbox::RequireConfinement::Unrecognized(value) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "chela: CHELA_REQUIRE_CONFINEMENT is set to an unrecognized value \
-                         {value}; filesystem confinement is unavailable: {reason}. Accepted \
-                         values: unset, 0, false, no, off (proceed unconfined); 1, true, \
-                         yes, on (refuse)"
-                    ),
-                ));
-            }
-        }
+        unconfined_note = Some(proceed_unconfined(reason)?);
     }
     let timeout_ms = effective_timeout_ms(input.timeout);
     // A spawn error must not lose what the launcher had to say (chela#910: a refusal is an
@@ -1313,6 +1332,21 @@ mod tests {
     use super::{execute_bash, execute_bash_with_preset, BashCommandInput, BashCommandOutput};
     use crate::sandbox::FilesystemIsolationMode;
     use chela_kernel::config::SandboxPreset;
+
+    /// The reason an unconfined run names: the forced probe verdict on Linux; off Linux
+    /// the launcher is never built, so always the fixed "requires Linux" one (chela#1008).
+    fn expected_reason(forced: &'static str) -> &'static str {
+        if cfg!(target_os = "linux") {
+            forced
+        } else {
+            crate::sandbox::NO_UNSHARE_REASON
+        }
+    }
+
+    thread_local! {
+        /// See `off_linux_switch_applies`: set only by the test that exercises it.
+        pub(super) static OFF_LINUX_SWITCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     // Exercise the lower-level launcher fallback separately from the operator-facing
     // preset gate, which always refuses to run when required confinement is unavailable.
@@ -1966,13 +2000,13 @@ mod tests {
                 false,
             ),
             (
-                "exec 1>&- 2>&-; sleep infinity",
+                "exec 1>&- 2>&-; sleep 86400",
                 "pipes closed outright, confined",
                 true,
                 true,
             ),
             (
-                "exec 1>&- 2>&-; sleep infinity",
+                "exec 1>&- 2>&-; sleep 86400",
                 "pipes closed outright, unconfined",
                 true,
                 false,
@@ -2424,6 +2458,10 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#910 t9: forced unavailable";
+        let reason = expected_reason(reason);
+        // Off Linux the reason is fixed and may have been warned already: reset the dedup.
+        #[cfg(not(target_os = "linux"))]
+        crate::sandbox::warn_unconfined("chela#1008 test: reset the per-reason dedup");
         let warns_before = crate::sandbox::unconfined_warn_count();
 
         // Without the var: the run proceeds unconfined, one warn for the reason.
@@ -2496,6 +2534,59 @@ mod tests {
         }
     }
 
+    /// chela#1008 (AC4): through the production entry point (`execute_bash`, no preset),
+    /// a non-Linux call runs unconfined with ONE stderr warning naming Linux, and
+    /// `CHELA_REQUIRE_CONFINEMENT` (a truthy or an unrecognized value) refuses it with
+    /// nothing spawned. An operator preset that asks for confinement is refused outright.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_every_call_is_unconfined_and_warned_or_refused() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        OFF_LINUX_SWITCH.with(|on| on.set(true));
+        let restore = RestoreEnvAndProbe::new(None, None);
+        crate::sandbox::warn_unconfined("chela#1008 test: reset the per-reason dedup");
+        let warns_before = crate::sandbox::unconfined_warn_count();
+        for _ in 0..3 {
+            let output = execute_bash(input("printf ok")).expect("proceeds unconfined");
+            assert_eq!(output.stdout, "ok");
+        }
+        let warns = crate::sandbox::unconfined_warn_count() - warns_before;
+        assert_eq!(warns, 1, "one stderr warning per process, not per call");
+        for value in ["1", "maybe"] {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let refused = execute_bash(input("printf nope")).expect_err("must refuse");
+            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{refused}"
+            );
+            assert!(
+                refused.to_string().contains("requires Linux"),
+                "{value:?}: {refused}"
+            );
+            assert_eq!(
+                spawns_after, spawns_before,
+                "{value:?}: a refusal spawns nothing"
+            );
+        }
+        for preset in [SandboxPreset::ReadOnly, SandboxPreset::WorkspaceWrite] {
+            let refused = execute_bash_with_preset(input("printf nope"), Some(preset))
+                .expect_err("a confinement preset is refused off Linux");
+            let message = refused.to_string();
+            assert!(
+                message.contains("requires filesystem confinement")
+                    && message.contains("requires Linux"),
+                "{preset:?}: {message}"
+            );
+        }
+        drop(restore);
+        OFF_LINUX_SWITCH.with(|on| on.set(false));
+    }
+
     /// chela#917 T1: with the switch unset, an unconfined run (confinement requested,
     /// unavailable) proceeds, and the MODEL-VISIBLE stderr — the channel the model
     /// actually reads — names the situation and the reason. The harness-stderr warn is
@@ -2505,6 +2596,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t1: forced unavailable";
+        let reason = expected_reason(reason);
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let output = run_requested_confinement(input("printf ok")).expect("proceeds unconfined");
         assert_eq!(output.stdout, "ok");
@@ -2526,6 +2618,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t2: forced unavailable";
+        let reason = expected_reason(reason);
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let first = run_requested_confinement(input("printf a")).expect("first call proceeds");
         let second = run_requested_confinement(input("printf b")).expect("second call proceeds");
@@ -2549,6 +2642,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t3: forced unavailable";
+        let reason = expected_reason(reason);
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         for value in ["true", "YES", " 1\n", "on"] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
@@ -2605,6 +2699,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t5: forced unavailable";
+        let reason = expected_reason(reason);
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         for value in ["maybe", ""] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
@@ -2645,6 +2740,8 @@ mod tests {
     /// chela#917 T6: when confinement was NOT requested, the switch is ignored entirely —
     /// no refusal, no note, even with a truthy value set (and a forced-unavailable probe,
     /// to prove the skip comes from the request shape, not from confinement being fine).
+    // Linux-only (chela#1008): off Linux nothing confines, so the switch applies to every call (see off_linux_every_call_is_unconfined_and_warned_or_refused).
+    #[cfg(target_os = "linux")]
     #[test]
     fn switch_ignored_when_confinement_not_requested() {
         let _guard = crate::test_env_lock();
@@ -2668,6 +2765,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t7: forced unavailable";
+        let reason = expected_reason(reason);
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let mut request = input("sleep 900");
         request.timeout = Some(500);
@@ -2692,6 +2790,7 @@ mod tests {
         let _guard = crate::test_env_lock();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let reason = "chela#917 t8: forced unavailable";
+        let reason = expected_reason(reason);
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let value = std::ffi::OsStr::from_bytes(b"\xff\xfe");
         std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
@@ -2719,6 +2818,8 @@ mod tests {
     /// gate must carry the note in the error text — an oversized command (single argv
     /// string over `MAX_ARG_STRLEN`, 128 KiB on Linux) fails with E2BIG, and the model
     /// still needs to know the run would have been unconfined.
+    // Linux-only (chela#1008): needs Linux MAX_ARG_STRLEN (128 KiB per argv string) to force a spawn error.
+    #[cfg(target_os = "linux")]
     #[test]
     fn unconfined_note_survives_a_spawn_error() {
         let _guard = crate::test_env_lock();
@@ -2745,6 +2846,8 @@ mod tests {
     /// unavailable), a second read `None`. On the double-resolve the second read would
     /// say "supported", the refusal would be skipped, and the command would spawn — the
     /// zero-spawns assert is what fails there.
+    // Linux-only (chela#1008): forces the probe verdict, which only the Linux launcher path reads; off Linux the verdict is always "requires Linux".
+    #[cfg(target_os = "linux")]
     #[test]
     fn require_confinement_refusal_uses_the_first_resolves_verdict() {
         let _guard = crate::test_env_lock();
@@ -2786,6 +2889,8 @@ mod tests {
     /// is removed for the window: the refusal comes from the launcher check, which fires
     /// before the CHELA_REQUIRE_CONFINEMENT check, so a concurrent run in the window
     /// cannot be refused twice over.
+    // Linux-only (chela#1008): forces the probe verdict, which only the Linux launcher path reads; off Linux the verdict is always "requires Linux".
+    #[cfg(target_os = "linux")]
     #[test]
     fn refused_launcher_is_an_error() {
         let _guard = crate::test_env_lock();

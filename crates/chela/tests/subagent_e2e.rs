@@ -356,7 +356,19 @@ fn wait_for_child_pid(root: &Path) -> u32 {
 }
 
 fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    // No `/proc` off Linux: `kill(pid, 0)` answers the same question, zombies
+    // included (chela#1008).
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }
 
 fn cleanup(root: &Path) {
@@ -463,10 +475,22 @@ fn unknown_subagent_type_is_a_tool_error_and_starts_no_child() {
 }
 
 /// B12: when the parent dies without a session token (plain one-shot, no handler runs),
-/// the child is in its own process group, so nothing signals it. It must still go.
+/// the child is in its own process group, so nothing signals it. It must still go:
+/// `PR_SET_PDEATHSIG` on Linux, the child's kqueue parent watch on macOS (chela#1008).
 #[test]
 fn killing_the_parent_takes_the_subagent_with_it() {
-    let root = std::env::temp_dir().join(format!("chela-750-e2e-orphan-{}", std::process::id()));
+    parent_death_takes_the_subagent(libc::SIGKILL, "orphan");
+}
+
+/// chela#1008: a catchable death (SIGTERM, as for Ctrl-C/SIGHUP: one-shot installs no
+/// handler, so the default action ends the parent) takes the subagent down too.
+#[test]
+fn a_sigtermed_parent_takes_the_subagent_with_it() {
+    parent_death_takes_the_subagent(libc::SIGTERM, "orphan-term");
+}
+
+fn parent_death_takes_the_subagent(signal: libc::c_int, tag: &str) {
+    let root = std::env::temp_dir().join(format!("chela-750-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     for dir in ["home", "chela-home", "tmp", "work/.claude/agents"] {
         std::fs::create_dir_all(root.join(dir)).expect("sandbox");
@@ -516,7 +540,13 @@ fn killing_the_parent_takes_the_subagent_with_it() {
         alive(child_pid),
         "the subagent must be running before the parent is killed"
     );
-    parent.kill().expect("kill parent");
+    let parent_pid = libc::pid_t::try_from(parent.id()).expect("pid fits pid_t");
+    // SAFETY: a signal to the parent this test spawned and has not reaped.
+    assert_eq!(
+        unsafe { libc::kill(parent_pid, signal) },
+        0,
+        "signal the parent"
+    );
     let _ = parent.wait();
     let gone_by = Instant::now() + Duration::from_secs(15);
     while alive(child_pid) && Instant::now() < gone_by {

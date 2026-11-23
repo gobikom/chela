@@ -90,20 +90,56 @@ pub(crate) fn identity(fd: &impl AsRawFd) -> std::io::Result<(Identity, bool)> {
     }
     let ctime = i128::from(st.st_ctime) * 1_000_000_000 + i128::from(st.st_ctime_nsec);
     let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
-    #[allow(clippy::useless_conversion)]
+    // `dev_t` is u64 on Linux and i32 on macOS. `as u64` is exactly what std's
+    // `MetadataExt::dev` does, so this identity equals `path_identity`'s on both
+    // (chela#1008): the cast is the identity's definition, not a lossy fallback.
+    #[allow(
+        clippy::useless_conversion,
+        clippy::unnecessary_cast,
+        clippy::cast_sign_loss
+    )]
     Ok((
-        (
-            u64::from(st.st_dev),
-            u64::from(st.st_ino),
-            ctime,
-            st.st_size,
-        ),
+        (st.st_dev as u64, u64::from(st.st_ino), ctime, st.st_size),
         regular,
     ))
 }
 
+/// The path the open `fd` resolves to now — a security input (both policy
+/// checks and the user-read gate key on it), so a host without a real
+/// equivalent refuses rather than guesses.
+#[cfg(target_os = "linux")]
 pub(crate) fn fd_path(fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// chela#1008: macOS has no `/proc`; `fcntl(F_GETPATH)` is the kernel's own
+/// answer for the same question (the vnode's current path).
+#[cfg(target_os = "macos")]
+pub(crate) fn fd_path(fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `fd` is open and `buf` holds PATH_MAX (MAXPATHLEN) bytes, the
+    // size F_GETPATH writes at most (NUL included).
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = buf
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| std::io::Error::other("F_GETPATH returned an unterminated path"))?;
+    buf.truncate(len);
+    Ok(PathBuf::from(
+        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(buf),
+    ))
+}
+
+/// Elsewhere there is no equivalent wired in: every caller treats an error as
+/// a refusal, so a user read fails closed.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fd_path(_fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "resolving an open file's path is not supported on this OS",
+    ))
 }
 
 /// Read `requested` for the user. `check` is the complete policy decision for
@@ -462,5 +498,41 @@ mod tests {
             &mut |_, _| {},
         );
         assert_eq!(rule(&result), "read_file.not_admitted");
+    }
+
+    /// chela#1008: `identity`'s device id is exact, equal to std's on every unix
+    /// (macOS `dev_t` is i32), so the gate's identity compare never drifts.
+    #[test]
+    fn identity_dev_is_exact() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = root("identity");
+        let file = std::fs::File::open(dir.join("sub/a.txt")).expect("open");
+        let (id, regular) = super::identity(&file).expect("identity");
+        let meta = std::fs::metadata(dir.join("sub/a.txt")).expect("metadata");
+        assert!(regular);
+        assert_eq!((id.0, id.1), (meta.dev(), meta.ino()));
+        assert_eq!(
+            id,
+            path_identity(&dir.join("sub/a.txt")).expect("path identity")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1008: `fd_path` names the opened object (no `/proc` on macOS), and
+    /// follows it across a rename rather than reporting the name it was opened by.
+    #[test]
+    fn fd_path_names_the_opened_file() {
+        let dir = root("fd-path");
+        let file = std::fs::File::open(dir.join("sub/a.txt")).expect("open");
+        assert_eq!(
+            super::fd_path(&file).expect("fd_path"),
+            dir.join("sub/a.txt")
+        );
+        std::fs::rename(dir.join("sub/a.txt"), dir.join("sub/b.txt")).expect("rename");
+        assert_eq!(
+            super::fd_path(&file).expect("fd_path"),
+            dir.join("sub/b.txt")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

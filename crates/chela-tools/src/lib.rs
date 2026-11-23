@@ -7231,6 +7231,14 @@ mod tests {
             // reports `sh`/`sleep`), and nothing codex-like would be seen.
             let script = bin_dir.join("codex-fake");
             std::fs::copy("/bin/sleep", &script).expect("fake codex binary");
+            // chela#1008: macOS SIGKILLs a copied platform binary until it is re-signed.
+            #[cfg(target_os = "macos")]
+            assert!(std::process::Command::new("codesign")
+                .args(["-s", "-", "-f"])
+                .arg(&script)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()));
             let ok = std::process::Command::new("tmux")
                 .env(
                     "PATH",

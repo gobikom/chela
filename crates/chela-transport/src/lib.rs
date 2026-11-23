@@ -1851,6 +1851,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file every write to fails: `/dev/full` (ENOSPC) on Linux; off Linux, which has
+    /// no `/dev/full` (chela#1008), the write end of a pipe nobody reads (EPIPE).
+    fn unwritable_file() -> std::fs::File {
+        #[cfg(target_os = "linux")]
+        return std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full");
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::fd::FromRawFd;
+            let mut fds = [0i32; 2];
+            // SAFETY: pipe writes two fds into a valid array; the read end is closed at
+            // once and the write end is owned by the returned File.
+            unsafe {
+                assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe");
+                libc::close(fds[0]);
+                std::fs::File::from_raw_fd(fds[1])
+            }
+        }
+    }
+
     #[test]
     fn spool_write_failure_latches_fail_closed() {
         // ENOSPC via RLIMIT_FSIZE=0 is the failure mode the plan names, and it
@@ -1926,12 +1948,7 @@ mod tests {
             // L2 I2: stderr is UNWRITABLE (ENOSPC), as kernel.log is on a full
             // disk — the fail-closed path must still latch, fire the hook and
             // reach exit 7; a panicking diagnostic would end the child at 101.
-            .stderr(
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open("/dev/full")
-                    .expect("/dev/full"),
-            );
+            .stderr(unwritable_file());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

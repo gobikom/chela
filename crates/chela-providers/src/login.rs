@@ -920,7 +920,13 @@ mod tests {
         // this CI runner actually is (self-hosted Linux — see .github/workflows/ci.yml), which
         // catches a reordered/typo'd cfg! chain without needing a macOS or Windows host. It
         // cannot and does not claim anything about what `current()` resolves to elsewhere.
-        assert_eq!(Platform::current(), Platform::Other);
+        // chela#1008: on a macOS host the same chain must pick the MacOs arm instead.
+        let expected = if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Other
+        };
+        assert_eq!(Platform::current(), expected);
     }
 
     // --------------------------------------------------------- URL redaction (R: M2-1)

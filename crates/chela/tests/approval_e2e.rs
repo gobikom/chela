@@ -10,6 +10,10 @@
 //!   MCP server, a provider, a tool child) cannot open `/proc/<kernel>/fd/0` to inject
 //!   lines; and K never appears in the event stream, the spool, stderr or kernel.log.
 
+// chela#1008: most tests here need `--approval-channel`, which is refused off Linux, so
+// their helpers go unused on macOS.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -473,10 +477,22 @@ fn reap_after_kill(child: &mut Child) {
     }
 }
 
-/// Whether `pid` still has a `/proc` entry — Linux-only, matching the other
+/// Whether `pid` still exists: its `/proc` entry on Linux, matching the other
 /// `/proc`-based checks already made against this binary (see the module doc).
 fn pid_is_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    // No `/proc` off Linux: `kill(pid, 0)` answers the same question, zombies
+    // included (chela#1008).
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }
 
 /// chela#756 regression: a panic before `finish()` (e.g. a failed `assert!`) must
@@ -580,6 +596,8 @@ fn answer(request: &Value, id: &str, decision: &str) -> Value {
 
 /// Verified by: a forged answer (signed with another key) and a mismatched one
 /// (wrong action_hash) act on nothing; the signed, matching allow runs the call once.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let mut session = Session::start("allow", "echo approved-ran >> {root}/ran.log", true);
@@ -730,6 +748,8 @@ fn an_event_read_past_by_one_wait_is_returned_to_the_next() {
 }
 
 /// A denied call never runs, and its result says so.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_denied_call_never_runs() {
     let mut session = Session::start("deny", "touch {root}/ran.marker", true);
@@ -777,6 +797,8 @@ fn without_the_flag_nothing_waits_and_answers_are_refused() {
 /// Adversarial child: a same-uid process tries to inject lines through the
 /// kernel's `/proc/<pid>/fd/0`. With the human channel the kernel is non-dumpable,
 /// so the open is refused; without it (control) the same open succeeds.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_same_uid_process_cannot_reach_the_kernel_stdin_through_proc() {
     let open = |session: &Session| {
@@ -953,6 +975,8 @@ impl Drop for SpoolSession {
 /// (`a_session_dir_nobody_attached_to_denies_without_asking` panics mid-assert,
 /// before its own `finish()`) orphaned a `chela --interactive` child before the
 /// `Drop` guard was added.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_panicked_spool_session_does_not_leave_its_child_running() {
     let session = SpoolSession::start("panic-reap", "sleep 30");
@@ -984,6 +1008,8 @@ fn a_panicked_spool_session_does_not_leave_its_child_running() {
 /// Session-dir mode: before any attach there is no human, so the call is denied
 /// without waiting (no approval_request is announced). Also: the read_file pin
 /// is in the session dir at process_start (mutant: drop the pin call).
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_session_dir_nobody_attached_to_denies_without_asking() {
     let mut session = SpoolSession::start("noattach", "touch {root}/ran.marker");
@@ -1017,6 +1043,8 @@ fn a_session_dir_nobody_attached_to_denies_without_asking() {
 /// refused, and the new epoch's answer is accepted and runs the call, so the request
 /// stayed pending across the reattach (a withdrawn request answers `unknown_request`).
 /// K is never written to the spool or log.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_pending_approval_survives_a_reattach_and_stays_answerable() {
     let mut session = SpoolSession::start("reattach", "echo approved-ran >> {root}/ran.log");
@@ -1066,6 +1094,8 @@ fn a_pending_approval_survives_a_reattach_and_stays_answerable() {
 ///
 /// Mutants: Write records nothing (the first read is refused); `external_edit`
 /// re-records (the edited read is served); no note (the body check fails).
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn edit_write_files_are_served_and_an_external_edit_records_nothing() {
     let first = |root: &Path| {
@@ -1119,6 +1149,8 @@ fn edit_write_files_are_served_and_an_external_edit_records_nothing() {
 /// Edit is still refused. Edit records only when the file as it was could
 /// itself be served, since it writes most of the old bytes back. Mutant: Edit
 /// records whatever it found (the read is served).
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_edit_of_a_shell_copied_secret_is_still_refused() {
     let first = |root: &Path| {
@@ -1171,6 +1203,8 @@ fn approve_s1(proposal: &Value) -> Value {
 /// P1d B3/B1/B13: a decision binds to the proposal's hash, the first valid one wins
 /// and the model is told exactly which steps were approved; a second one is stale.
 /// The tool is offered only on the human channel.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plan_is_decided_once_and_the_model_sees_the_approved_steps() {
     let mut session = Session::start_with("plan-ok", plan_sse, true);
@@ -1217,6 +1251,8 @@ fn a_plan_is_decided_once_and_the_model_sees_the_approved_steps() {
 }
 
 /// P1d T3: a cancelled proposal is declined, and the model is told not to run it.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_cancelled_plan_is_declined() {
     let mut session = Session::start_with("plan-cancel", plan_sse, true);
@@ -1238,6 +1274,8 @@ fn a_cancelled_plan_is_declined() {
 
 /// P1d B5: with no decision in time the plan is not approved, and a late decision
 /// acts on nothing.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_undecided_plan_times_out_unapproved() {
     let timeout = [("CHELA_APPROVAL_TIMEOUT_SECS", "1")];
@@ -1262,6 +1300,8 @@ fn an_undecided_plan_times_out_unapproved() {
 }
 
 /// P1d B6: an interrupt ends the wait; the turn ends interrupted, unapproved.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_interrupt_ends_the_plan_wait_unapproved() {
     let mut session = Session::start_with("plan-interrupt", plan_sse, true);
@@ -1304,6 +1344,8 @@ fn without_the_channel_there_is_no_plan_mode() {
 
 /// P1d B8: the proposal survives a reattach; the old epoch's decision is stale and
 /// acts on nothing, the new epoch's decides it.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_pending_plan_survives_a_reattach() {
     let mut session = SpoolSession::start_with("plan-reattach", plan_sse);
@@ -1334,6 +1376,8 @@ fn a_pending_plan_survives_a_reattach() {
 
 /// B20 (e2e): an approved plan still Active when the session ends gets
 /// `plan_progress{no_human}` before `process_end`, and nothing after it.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_active_plan_ends_no_human_before_process_end() {
     let mut session = Session::start_with("plan-active", plan_sse, true);
@@ -1369,6 +1413,8 @@ fn an_active_plan_ends_no_human_before_process_end() {
 
 /// P1d B14: a session dir nobody attached to refuses the proposal before it is
 /// registered: a tool error, no plan id and no plan event.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plan_without_an_attached_human_is_refused_before_registration() {
     let mut session = SpoolSession::start_with("plan-noattach", plan_sse);
@@ -1392,6 +1438,8 @@ fn a_plan_without_an_attached_human_is_refused_before_registration() {
 
 /// P1d B19: an `end` frame mid-proposal resolves it `no_human`, never `timeout`
 /// or `interrupted`, and the model is not told it was approved.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_end_frame_mid_proposal_resolves_it_no_human() {
     let mut session = Session::start_with("plan-end", plan_sse, true);
@@ -1413,6 +1461,8 @@ fn an_end_frame_mid_proposal_resolves_it_no_human() {
 /// cancels another and then the plan; each decision is a `plan_progress` event,
 /// an invalid one is `invalid_transition`, and the next prompt carries the notes
 /// (rule 2: after the plan cancel only the plan note).
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn step_and_plan_decisions_reach_the_model_as_notes() {
     let step =
@@ -1493,6 +1543,8 @@ fn step_and_plan_decisions_reach_the_model_as_notes() {
 
 /// Rule 4 (B20-style): a note no turn will read is discarded at teardown and
 /// counted in kernel.log (stderr), never silently lost.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_note_left_at_teardown_is_discarded_and_logged() {
     let step =
@@ -1538,6 +1590,8 @@ fn plan_progress(events: &[Value]) -> Vec<(Value, Value)> {
 /// P1d-2 B7: an interrupt mid-step ends the turn but leaves the plan unchanged: s1
 /// stays `started` (a retry is still `invalid_transition`, a cancel still applies)
 /// and the interrupt itself emits no plan event.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_interrupt_mid_step_leaves_the_plan_unchanged() {
     let mut session = Session::start_with("plan-b7", plan_then_approval_sse, true);
@@ -1577,6 +1631,8 @@ fn an_interrupt_mid_step_leaves_the_plan_unchanged() {
 /// independent: while the approval waits, plan decisions are acked by the plan
 /// table, an answer naming the plan is `unknown_request`, and the real answer
 /// still runs the call once.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_approval_interleaved_with_plan_decisions_is_acked_on_its_own_merits() {
     let mut session = Session::start_with("plan-b10", plan_then_approval_sse, true);
@@ -1622,6 +1678,8 @@ fn an_approval_interleaved_with_plan_decisions_is_acked_on_its_own_merits() {
 /// P1d-2 B9 (AC-649-U): reattach mid-execution. A new client that replays the
 /// event spool rebuilds the plan state (s1 failed, s2 approved); an old-epoch step
 /// decision is `stale_attach`; T7 and T8 under the new epoch are accepted.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_reattach_mid_execution_rebuilds_the_plan_and_takes_new_epoch_decisions() {
     let step =

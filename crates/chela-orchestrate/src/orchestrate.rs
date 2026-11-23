@@ -1085,18 +1085,19 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let (seen, argv) = (root.join("seen-dir"), root.join("argv"));
         // Fake `chela`: SKIP only when the result dir is 0700 AND the prompt came from a 0600
-        // file (part 2); records its dir and its own argv.
+        // file (part 2); records its dir and its own argv. `stat -c` is GNU, `stat -f %Lp`
+        // the BSD/macOS spelling (chela#1008).
         let fake = root.join("fake-chela");
         let script = r#"#!/bin/sh
 prompt=""; result=""; pmode=""; printf '%s' "$*" > ARGV
 while [ $# -gt 0 ]; do
   [ "$1" = "-p" ] && prompt="$2"
-  [ "$1" = "--prompt-file" ] && prompt=$(cat "$2") && pmode=$(stat -c %a "$2")
+  [ "$1" = "--prompt-file" ] && prompt=$(cat "$2") && pmode=$(stat -c %a "$2" 2>/dev/null || stat -f %Lp "$2")
   [ "$1" = "--result" ] && result="$2"; shift
 done
 dir=$(dirname "$result")
 nonce=$(printf '%s' "$prompt" | sed -n 's/.*DECISION:\([0-9a-f]*\):SKIP.*/\1/p' | head -1)
-verdict=ABORT; [ "$(stat -c %a "$dir")" = 700 ] && [ "$pmode" = 600 ] && verdict=SKIP
+verdict=ABORT; [ "$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")" = 700 ] && [ "$pmode" = 600 ] && verdict=SKIP
 printf '{"summary":"DECISION:%s:%s"}' "$nonce" "$verdict" > "$result"
 printf '%s' "$dir" > SEEN
 "#
