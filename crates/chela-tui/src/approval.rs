@@ -16,9 +16,13 @@ use serde_json::json;
 const EDITABLE_TOOLS: &[&str] = &["bash", "monitor_start"];
 
 pub struct PendingApproval {
+    /// Raw wire value, never sanitized: `answer_json` echoes it to the kernel.
     pub request_id: String,
     pub tool: String,
+    /// Raw wire action, never sanitized: y/a approve it, so the card shows it
+    /// through `action_display`, which escapes what it cannot paint (#984).
     pub action: String,
+    /// Raw wire value, never sanitized, like `request_id` (#987).
     pub action_hash: String,
     pub tier: String,
     pub rule: String,
@@ -33,10 +37,14 @@ pub struct PendingApproval {
     /// required (#976). A card built from defaults cannot be allowed or edited:
     /// only n/d (deny) and esc work on it.
     pub malformed: Vec<&'static str>,
-    /// The wire action had characters `sanitize` removed or replaced (control
-    /// characters, `\r`, tabs), so the edit buffer, seeded from `action`, is not the
-    /// agent's exact text. `e` says so before the user sends it (#981).
+    /// `edit_seed` differs from `action`: `sanitize` replaced or removed characters
+    /// (tabs, `\r`, other line breaks, control characters), so the edit does not
+    /// start from the agent's exact text. `e` says what was replaced (#981, #987).
     pub seed_changed: bool,
+    /// What `e` puts in the edit buffer: `action` through `sanitize`. The card and
+    /// y/a use the raw `action`, escaped where shown (#984); the edit cannot, since
+    /// the edit refuses any char that needs an escape.
+    pub edit_seed: String,
 }
 
 impl PendingApproval {
@@ -49,10 +57,13 @@ impl PendingApproval {
         rule: String,
         reason: String,
     ) -> Self {
+        // `tool` is the raw wire name: one that only looks like `bash` once control
+        // chars are stripped (`ba\u{1b}sh`) is not editable (#1006 R1).
         let editable = EDITABLE_TOOLS.contains(&tool.as_str());
         Self {
             request_id,
             tool,
+            edit_seed: action.clone(),
             action,
             action_hash,
             tier,

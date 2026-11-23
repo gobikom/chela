@@ -264,6 +264,18 @@ pub fn action_display(s: &str) -> std::borrow::Cow<'_, str> {
     escape_where(s, shown_as_is, true)
 }
 
+/// `action_display` on one row, for an approval's tool, tier, rule and reason: a
+/// `\n`, which `action_display` keeps as a row break, is escaped as `⟨U+000A⟩` too,
+/// so every char of the raw field is shown or named (#1006 R1).
+pub fn field_display(s: &str) -> String {
+    let nl = if crate::events::ascii() {
+        "<U+000A>"
+    } else {
+        "⟨U+000A⟩"
+    };
+    action_display(s).replace('\n', nl)
+}
+
 /// The TUI's own glyphs (gutter, ellipsis, status icons) and the escape brackets.
 /// Never part of an action as shown: `action_display` escapes them in the action.
 const UI_GLYPHS: &[&str] = &[
@@ -463,6 +475,31 @@ mod tests {
 
     /// #975: a bidi control reorders what is shown around it, so even chat escapes
     /// every one of them; ZWJ and ZWNJ, which join emoji and words, stay.
+    /// #987 R2 L1: `bidi_control` directly. Embeddings/overrides U+202A–202E and
+    /// isolates U+2066–2069 are positives, and so are the three marks (ALM U+061C,
+    /// LRM U+200E, RLM U+200F: #975 escapes them too). ZWJ/ZWNJ (they join emoji and
+    /// words, kept per #975), the neighbours of each range and plain text are not.
+    #[test]
+    fn bidi_control_table() {
+        let positives = ('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{61C}', '\u{200E}', '\u{200F}']);
+        for c in positives {
+            assert!(bidi_control(c), "U+{:04X} is a bidi control", c as u32);
+        }
+        for c in [
+            '\u{200D}', // ZWJ
+            '\u{200C}', // ZWNJ
+            '\u{2029}', // just below U+202A
+            '\u{202F}', // just above U+202E
+            '\u{2065}', // just below U+2066
+            '\u{206A}', // just above U+2069
+            '\u{61B}', '\u{200B}', 'a', '\u{E01}',
+        ] {
+            assert!(!bidi_control(c), "U+{:04X} is not a bidi control", c as u32);
+        }
+    }
+
     #[test]
     fn paint_safe_escapes_every_bidi_control() {
         let _guard = crate::events::display_test_lock();

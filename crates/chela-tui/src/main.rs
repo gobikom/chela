@@ -651,28 +651,10 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                 ),
             );
         }
-        // The card shows the sanitized action, but y/a would approve the agent's raw
-        // one (its `action_hash`): they differ, so only deny, or edit to send exactly
-        // what is shown, are offered (#983 R1, displayed-action-unambiguous).
-        KeyCode::Char('y' | 'a') if seed_changed => {
-            // A card that does not fit names that first: `e` waits for it too
-            // (#983 R3).
-            let why = match (fits, app.refusal.as_deref()) {
-                (false, Some(size)) => {
-                    format!("{size}; once it fits: {}", seed_changed_refusal(editable))
-                }
-                _ => seed_changed_refusal(editable).to_string(),
-            };
-            notice(app, &why);
-        }
         // `e` on a tool the card cannot edit says so, instead of a hint to press it
         // again or nothing at all (#983 R3 Low).
         KeyCode::Char('e') if !editable => {
-            let what = if seed_changed {
-                "this tool's action cannot be edited: it can only be denied (n/d)"
-            } else {
-                "this tool's action cannot be edited: allow (y/a) or deny (n/d)"
-            };
+            let what = "this tool's action cannot be edited: allow (y/a) or deny (n/d)";
             // y/a wait for the card to fit, so the size comes first (#983 R4).
             let why = match (fits, app.refusal.as_deref()) {
                 (false, Some(size)) => format!("{size}; once it fits: {what}"),
@@ -697,19 +679,16 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         KeyCode::Char('a') => send_approval_answer(app, "allow_session", None),
         KeyCode::Char('e') if editable => {
             let draft = app.input.take();
-            let action = app
+            let seed = app
                 .live
                 .pending_approval
                 .as_ref()
-                .map(|a| a.action.clone())
+                .map(|a| a.edit_seed.clone())
                 .unwrap_or_default();
-            app.input.insert(&action);
+            app.input.insert(&seed);
             app.last_notice = None;
             if seed_changed {
-                notice(
-                    app,
-                    "the edit starts from the action as shown: control characters, tabs, \\r or line breaks other than \\n (such as U+2028) in the agent's text were removed or replaced",
-                );
+                notice(app, EDIT_SEED_NOTICE);
             }
             if let Some(appr) = app.live.pending_approval.as_mut() {
                 appr.editing = true;
@@ -722,7 +701,7 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                 app.pending.push(vec![Span::styled(
                     format!(
                         "  ↳ {} dismissed — no answer sent",
-                        thai_words::action_display(&appr.tool)
+                        thai_words::field_display(&appr.tool)
                     ),
                     events::dim(),
                 )]);
@@ -743,7 +722,7 @@ fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&s
         app.pending.push(vec![Span::styled(
             format!(
                 "  ↳ {} {decision} — not sent (T3 wires the approval channel)",
-                thai_words::action_display(&appr.tool)
+                thai_words::field_display(&appr.tool)
             ),
             events::dim(),
         )]);
@@ -970,29 +949,42 @@ fn cells(s: &str) -> usize {
     thai_words::width(s)
 }
 
+/// The longest prefix of `s` within `budget` cells, cut between graphemes. An
+/// escape token (`⟨U+0009⟩`, ASCII `<U+0009>`) is one unit: it is kept whole or
+/// not at all, so a cut row never shows `⟨U+00…`, which names no char (#1006 AC r1).
+/// `fit_spans` and `action_readable` both cut through here, so a row counts as
+/// readable only by what it really shows.
 fn take_graphemes(s: &str, budget: usize) -> String {
+    let (open, close) = if events::ascii() {
+        ("<U+", '>')
+    } else {
+        ("⟨", '⟩')
+    };
     let mut out = String::new();
     let mut used = 0;
-    for g in s.graphemes(true) {
-        let w = thai_words::cell_width(g);
+    let mut rest = s;
+    while let Some(g) = rest.graphemes(true).next() {
+        // `action_display` escapes a typed opener, so here it always starts a token.
+        let unit = match rest.strip_prefix(open).and_then(|t| t.find(close)) {
+            Some(end) => &rest[..open.len() + end + close.len_utf8()],
+            None => g,
+        };
+        let w = cells(unit);
         if used + w > budget {
             break;
         }
-        out.push_str(g);
+        out.push_str(unit);
         used += w;
+        rest = &rest[unit.len()..];
     }
     out
 }
 
-/// Why y/a are refused on a card whose action `sanitize` changed (#983 R1). `e` is
-/// offered only for a tool the card can edit (#983 R2).
-fn seed_changed_refusal(editable: bool) -> &'static str {
-    if editable {
-        "the agent's action has control characters, tabs, \\r or line breaks other than \\n (such as U+2028) the card cannot show: deny (n/d), or edit (e) to send it as shown"
-    } else {
-        "the agent's action has control characters, tabs, \\r or line breaks other than \\n (such as U+2028) the card cannot show: it can only be denied (n/d)"
-    }
-}
+/// What `e` says when the edit buffer is not the agent's exact text (#981, #987):
+/// the card shows the raw action with these chars escaped (#984), but the edit
+/// refuses any char that needs an escape, so it starts from `sanitize`'s form and
+/// names each replacement.
+const EDIT_SEED_NOTICE: &str = "the edit starts from a cleaned copy of the agent's action: tabs became spaces; \\r, VT, FF, NEL, U+2028 and U+2029 became \\n line breaks; other control characters were removed (the card shows the original, escaped)";
 
 /// The non-edit card refusals. The top overlay and the hint row compare against
 /// these, never against wording (#983 R2).
@@ -1094,10 +1086,10 @@ fn fit_spans(pieces: Vec<(String, Style)>, width: usize) -> Vec<Span<'static>> {
     out
 }
 
-/// A card field (tool, tier, rule, why) on a single row: a line break becomes a
-/// space, so two words are never fused together (#820 R2 Medium).
+/// A card field (tool, tier, rule, why) on a single row: `field_display`, so a line
+/// break is escaped, never fused (#820 R2 Medium) or silently replaced (#1006 R1).
 fn one_line(text: &str) -> String {
-    thai_words::action_display(&text.replace(['\r', '\n'], " ")).into_owned()
+    thai_words::field_display(text)
 }
 
 /// The action rows of the approval card, at most `ACTION_ROWS`, within `width`
@@ -1109,8 +1101,8 @@ fn one_line(text: &str) -> String {
 /// - the full action, every line, is in the transcript (`events::approval_transcript`).
 fn action_rows(action: &str, width: usize) -> Vec<Line<'static>> {
     let dim = events::dim();
-    let normalized = action.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
+    // `\n` only (#984): a `\r` is shown escaped on its row, never as a break.
+    let lines: Vec<&str> = action.split('\n').collect();
     let max_rows = ACTION_ROWS as usize;
     let shown = if lines.len() > max_rows {
         max_rows - 1
@@ -1157,8 +1149,8 @@ const MIN_ACTION_CELLS: usize = 16;
 /// visible. Measured on the display form the rows are painted from, so a line that
 /// opens with an oversized cluster cannot pass as `action …` (#968 R3).
 fn action_readable(action: &str, width: usize) -> bool {
-    let normalized = action.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
+    // `\n` only (#984): a `\r` is shown escaped on its row, never as a break.
+    let lines: Vec<&str> = action.split('\n').collect();
     let max_rows = ACTION_ROWS as usize;
     let (shown, hidden) = if lines.len() > max_rows {
         (max_rows - 1, lines.len() - (max_rows - 1))
@@ -1385,22 +1377,6 @@ fn draw_approval(
                 events::fg(Color::Red),
             ),
         ];
-    } else if appr.seed_changed && fits {
-        hints = vec![
-            Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
-            Span::styled(" deny  ", dim),
-        ];
-        if appr.editable {
-            hints.push(Span::styled(
-                "e",
-                events::fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ));
-            hints.push(Span::styled(" edit  ", dim));
-        }
-        hints.push(Span::styled(
-            "· cannot allow: the action has characters the card cannot show",
-            events::fg(Color::Red),
-        ));
     } else if !fits {
         // Deny first: on a narrow terminal the cut falls on the explanation, not on
         // the one key that still works (#968 R3 Low).
@@ -1409,8 +1385,8 @@ fn draw_approval(
             events::fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         hints.push(Span::styled(" deny · ", dim));
-        // The cause, and no promise that enlarging allows: a sanitized or malformed
-        // card stays deny-only (#983 R2).
+        // The cause, and no promise that enlarging allows: a malformed card stays
+        // deny-only (#983 R2).
         hints.push(Span::styled(
             if refusal.as_deref() == Some(TOO_NARROW_REFUSAL) {
                 "terminal too narrow for this approval: widen it"
@@ -1419,17 +1395,6 @@ fn draw_approval(
             },
             events::fg(Color::Red),
         ));
-        // A sanitized card stays deny-only once it fits; say so now (#983 R3).
-        if appr.seed_changed {
-            hints.push(Span::styled(
-                if appr.editable {
-                    " (then deny or edit only: the action has characters the card cannot show)"
-                } else {
-                    " (then deny only: the action has characters the card cannot show)"
-                },
-                events::fg(Color::Red),
-            ));
-        }
     } else {
         hints = vec![
             Span::styled("y", events::fg(Color::Green).add_modifier(Modifier::BOLD)),
@@ -1638,15 +1603,11 @@ mod approval_card_tests {
         ]
     }
 
-    /// The source lines of an action, split the way production splits them
-    /// (`sanitize` maps `\r\n` and `\r` to `\n`).
+    /// The source lines of an action, split the way production splits them: the card
+    /// gets the raw action and breaks rows on `\n` only, so a `\r` stays on its line,
+    /// escaped (#984).
     fn source_lines(input: &str) -> Vec<String> {
-        input
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .split('\n')
-            .map(str::to_string)
-            .collect()
+        input.split('\n').map(str::to_string).collect()
     }
 
     /// #651 T2 design B, the `displayed-action-unambiguous` contract, swept over widths
@@ -1845,14 +1806,15 @@ mod approval_card_tests {
     }
 
     /// #820 R2 Medium: a line break inside the tool, rule or reason fields must not
-    /// fuse two words together, and a long field is cut with an ellipsis.
+    /// fuse two words together, and a long field is cut with an ellipsis. Since
+    /// #1006 R1 the break is named (`⟨U+000A⟩`), not silently turned into a space.
     #[test]
     fn card_fields_never_fuse_words_across_a_line_break() {
         with_ascii(false, || {
             let mut app = app_with_pending("echo hi");
             app.live.pending_approval.as_mut().unwrap().reason = "first\nsecond".into();
             let text = rendered_text(&mut app);
-            assert!(text.contains("first second"), "{text}");
+            assert!(text.contains("first⟨U+000A⟩second"), "{text}");
             assert!(!text.contains("firstsecond"), "{text}");
 
             app.live.pending_approval.as_mut().unwrap().rule = "r".repeat(100);
@@ -2365,16 +2327,9 @@ mod approval_card_tests {
             assert_eq!(window_hint((2, 3)), "↑2 ↓3 more lines · ");
             assert_eq!(window_hint((0, 0)), "");
 
-            let mut app = app_with_pending("echo ok");
-            app.live.pending_approval.as_mut().unwrap().seed_changed = true;
+            let mut app = app_with_raw_pending("echo\tok");
             key(&mut app, KeyCode::Char('e'));
-            assert!(
-                app.last_notice
-                    .as_deref()
-                    .is_some_and(|n| n.contains("removed or replaced")),
-                "{:?}",
-                app.last_notice
-            );
+            assert_eq!(app.last_notice.as_deref(), Some(EDIT_SEED_NOTICE));
         });
     }
 
@@ -2426,135 +2381,291 @@ mod approval_card_tests {
         });
     }
 
-    /// #983 R1: a card whose action `sanitize` changed cannot be allowed as is: y/a
-    /// are refused with the reason, e still edits, n denies.
+    /// A pending card built as `events` builds one from the wire: `action` raw,
+    /// `edit_seed` through `sanitize`.
+    fn app_with_raw_pending(raw: &str) -> App {
+        let mut app = app_with_pending(raw);
+        let appr = app.live.pending_approval.as_mut().unwrap();
+        appr.edit_seed = events::sanitize(raw.to_string());
+        appr.seed_changed = appr.edit_seed != appr.action;
+        app
+    }
+
+    /// The raw action of #984: a tab, `\r\n`, a lone `\r`, an ANSI escape, VT and
+    /// U+2028, each of which `sanitize` would change.
+    const RAW_ACTION: &str = "printf 'a\tb'\r\necho ok\rrm -rf /\u{1b}[2J\u{b}x\u{2028}y";
+
+    /// #984: the card shows the raw action with every char it cannot paint escaped
+    /// and named, rows split on `\n` only (a `\r` is an escape, not a break), and y/a
+    /// allow it, since what is shown is exactly what is approved.
     #[test]
-    fn sanitized_action_cannot_be_allowed_as_is() {
-        with_ascii(false, || {
-            let mut app = app_with_pending("echo ok");
-            app.live.pending_approval.as_mut().unwrap().seed_changed = true;
-            let text = rendered_text(&mut app);
-            assert!(text.contains("cannot allow"), "{text}");
-            app.card_shown = app
-                .live
-                .pending_approval
-                .as_ref()
-                .map(|a| (approval_key(a), Instant::now() - ARM_DELAY));
-            for key in ['y', 'a'] {
-                on_approval_key(
-                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
-                    &mut app,
-                )
-                .unwrap();
-                let appr = app.live.pending_approval.as_ref().expect("still pending");
-                assert!(!appr.editing, "{key}");
+    fn card_shows_raw_tab_cr_and_controls_escaped_and_y_allows() {
+        for ascii in [false, true] {
+            with_ascii(ascii, || {
+                let e = |hex: &str| {
+                    if ascii {
+                        format!("<U+{hex}>")
+                    } else {
+                        format!("⟨U+{hex}⟩")
+                    }
+                };
+                for (key, decision) in [('y', "allow"), ('a', "allow_session")] {
+                    let mut app = app_with_raw_pending(RAW_ACTION);
+                    assert!(app.live.pending_approval.as_ref().unwrap().seed_changed);
+                    let row1 = row_containing(&mut app, 120, "printf");
+                    assert!(
+                        row1.contains(&format!("printf 'a{}b'{}", e("0009"), e("000D"))),
+                        "{ascii} {row1}"
+                    );
+                    // The lone `\r` keeps `echo ok` and `rm -rf /` on ONE row.
+                    let row2 = row_containing(&mut app, 120, "echo ok");
+                    let want = format!(
+                        "echo ok{}rm -rf /{}[2J{}x{}y",
+                        e("000D"),
+                        e("001B"),
+                        e("000B"),
+                        e("2028")
+                    );
+                    assert!(row2.contains(&want), "{ascii} {row2}");
+                    let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
+                    assert!(!text.contains('\u{1b}') && !text.contains('\t'), "{text}");
+                    let bar = events::glyph("│", "|");
+                    assert!(
+                        text.contains(&format!("2{bar} ")) && !text.contains(&format!("3{bar} ")),
+                        "two rows, not four: {text}"
+                    );
+                    let hint = row_containing(&mut app, 120, "allow");
+                    assert!(
+                        hint.contains("y allow") && !hint.contains("cannot allow"),
+                        "{hint}"
+                    );
+                    on_approval_key(
+                        KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                        &mut app,
+                    )
+                    .unwrap();
+                    assert!(app.live.pending_approval.is_none(), "{key} answered");
+                    assert!(
+                        app.pending.iter().any(|l| l
+                            .iter()
+                            .any(|sp| sp.content.contains(&format!("bash {decision} —")))),
+                        "{key}"
+                    );
+                    assert!(app.last_notice.is_none(), "{key}: no refusal");
+                }
+            });
+        }
+    }
+
+    /// Every escape token in `row` is whole: an opener followed by `U+`, hex digits,
+    /// an optional repeat count, and the closer.
+    fn escapes_are_whole(row: &str) -> bool {
+        let (open, times, close) = if events::ascii() {
+            ("<U+", " x", ">")
+        } else {
+            ("⟨U+", "×", "⟩")
+        };
+        let mut rest = row;
+        while let Some(at) = rest.find(open.trim_end_matches("U+")) {
+            rest = &rest[at..];
+            let Some(body) = rest.strip_prefix(open) else {
+                // In ASCII mode a bare `<` that is not `<U+` is ordinary text.
+                if events::ascii() {
+                    rest = &rest[1..];
+                    continue;
+                }
+                return false;
+            };
+            let Some(end) = body.find(close) else {
+                return false;
+            };
+            let inner = &body[..end];
+            let (hex, count) = inner.split_once(times).unwrap_or((inner, "1"));
+            if hex.len() < 4
+                || !hex.chars().all(|c| c.is_ascii_hexdigit())
+                || !count.chars().all(|c| c.is_ascii_digit())
+            {
+                return false;
             }
-            assert_eq!(app.last_notice.as_deref(), Some(seed_changed_refusal(true)));
+            rest = &body[end + close.len()..];
+        }
+        true
+    }
+
+    /// #1006 AC r1: a card cut to fit never shows part of an escape token
+    /// (`⟨U+0009…`): the token is shown whole or dropped behind the ellipsis, in the
+    /// action rows and in the tool/tier/rule/why rows, at every width, both glyph
+    /// modes. `action_readable` cuts the same way, so a card that fits shows at least
+    /// `MIN_ACTION_CELLS` of whole tokens and plain text, and y then answers it.
+    #[test]
+    fn a_cut_card_row_never_shows_part_of_an_escape() {
+        for ascii in [false, true] {
+            with_ascii(ascii, || {
+                for width in 8u16..=90 {
+                    let appr = approval::PendingApproval::new(
+                        "req1".into(),
+                        "ba\tsh\u{1b}\u{b}\u{b}tool".into(),
+                        "printf 'a\tb'\t\t\u{1b}[2J; echo ok\rrm -rf /\u{2028}x".into(),
+                        "deadbeef".into(),
+                        "t\tier\u{b}".into(),
+                        "r\u{b}ule\tlong rule text".into(),
+                        "a\nb\tc\u{85}d".into(),
+                    );
+                    let mut app = app_with_pending("ls");
+                    app.card_shown =
+                        Some((approval_key(&appr), Instant::now() - Duration::from_secs(1)));
+                    app.live.pending_approval = Some(appr);
+                    let mut t = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    t.draw(|f| draw(f, &mut app)).unwrap();
+                    let buf = t.backend().buffer();
+                    for y in 0..VIEWPORT_ROWS {
+                        let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+                        assert!(
+                            escapes_are_whole(&row),
+                            "ascii={ascii} width={width}: {row:?}"
+                        );
+                    }
+                    // The cut itself: the token is whole or behind the ellipsis.
+                    let token = if ascii { "<U+0009>" } else { "⟨U+0009⟩" };
+                    let line = format!("printf 'a{token}b'");
+                    for budget in 0..cells(&line) {
+                        let kept = take_graphemes(&line, budget);
+                        assert!(escapes_are_whole(&kept), "{budget}: {kept:?}");
+                        assert!(cells(&kept) <= budget);
+                    }
+                    if app.card_fits {
+                        on_approval_key(
+                            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                            &mut app,
+                        )
+                        .unwrap();
+                        assert!(app.live.pending_approval.is_none(), "{width}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// #984 + #987 R3: the edit starts from the sanitized seed (the edit refuses any
+    /// char that needs an escape), and `e` says exactly what was replaced with what.
+    #[test]
+    fn edit_of_a_raw_action_starts_from_the_sanitized_seed_and_names_the_replacements() {
+        with_ascii(false, || {
+            let mut app = app_with_raw_pending(RAW_ACTION);
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,
             )
             .unwrap();
             assert!(app.live.pending_approval.as_ref().unwrap().editing);
-
-            // #983 R2: a tool the card cannot edit is not offered `e`: deny only.
-            let mut app = app_with_pending("echo ok");
-            {
-                let appr = app.live.pending_approval.as_mut().unwrap();
-                appr.seed_changed = true;
-                appr.editable = false;
-            }
-            let row = row_containing(&mut app, 80, "cannot allow");
-            assert!(row.contains("n/d deny") && !row.contains("e edit"), "{row}");
-            app.card_shown = app
-                .live
-                .pending_approval
-                .as_ref()
-                .map(|a| (approval_key(a), Instant::now() - ARM_DELAY));
-            on_approval_key(
-                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-                &mut app,
-            )
-            .unwrap();
+            assert_eq!(
+                app.input.take(),
+                "printf 'a b'\necho ok\nrm -rf /[2J\nx\ny",
+                "tab → space, \\r\\n/\\r/VT/U+2028 → \\n, ESC removed"
+            );
+            // The full wording, written out here rather than read from the constant
+            // (#1006 AC r1), so a change to the notice must change this test too.
             assert_eq!(
                 app.last_notice.as_deref(),
-                Some(seed_changed_refusal(false))
+                Some(
+                    "the edit starts from a cleaned copy of the agent's action: tabs became spaces; \\r, VT, FF, NEL, U+2028 and U+2029 became \\n line breaks; other control characters were removed (the card shows the original, escaped)"
+                )
             );
-            assert!(!seed_changed_refusal(false).contains("(e)"));
-            // #985 R2 M1: U+2028/U+2029/VT/FF/NEL now split the action too; the
-            // refusal must name that class, not only control chars, tabs and \r.
-            for editable in [true, false] {
-                assert!(
-                    seed_changed_refusal(editable).contains("line breaks other than \\n"),
-                    "{editable}"
-                );
-            }
+            // An action sanitize leaves alone gets no notice.
+            let mut app = app_with_raw_pending("echo ok");
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,
             )
             .unwrap();
-            assert!(!app.live.pending_approval.as_ref().unwrap().editing);
-            assert!(
-                app.last_notice
-                    .as_deref()
-                    .is_some_and(|n| n.contains("cannot be edited: it can only be denied")),
-                "{:?}",
-                app.last_notice
-            );
+            assert!(app.last_notice.is_none());
+            assert_eq!(app.input.take(), "echo ok");
+        });
+    }
 
-            // #983 R3: sanitized, editable, card too narrow: y names the size first.
-            let mut app = app_with_pending(&"a".repeat(100));
-            app.live.pending_approval.as_mut().unwrap().seed_changed = true;
-            rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
-            assert!(!app.card_fits);
+    /// #984: a non-editable tool with a raw tab is allowable; `e` says allow or deny.
+    #[test]
+    fn non_editable_raw_action_offers_allow_and_deny() {
+        with_ascii(false, || {
+            let mut app = app_with_raw_pending("a\tb");
+            app.live.pending_approval.as_mut().unwrap().editable = false;
+            let hint = row_containing(&mut app, 80, "allow");
+            assert!(
+                hint.contains("y allow") && !hint.contains("e edit"),
+                "{hint}"
+            );
+            on_approval_key(
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                &mut app,
+            )
+            .unwrap();
+            assert_eq!(
+                app.last_notice.as_deref(),
+                Some("this tool's action cannot be edited: allow (y/a) or deny (n/d)")
+            );
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
                 &mut app,
             )
             .unwrap();
-            let n = app.last_notice.clone().unwrap_or_default();
-            assert!(
-                n.starts_with(TOO_NARROW_REFUSAL) && n.contains("once it fits"),
-                "{n}"
-            );
-
-            // #983 R4: the not-fit hint row tells editable and non-editable apart.
-            for editable in [true, false] {
-                let mut app = app_with_pending("echo ok");
-                {
-                    let appr = app.live.pending_approval.as_mut().unwrap();
-                    appr.seed_changed = true;
-                    appr.editable = editable;
-                }
-                // A height where the card does not fit but the hint row is drawn.
-                let row = (3..VIEWPORT_ROWS)
-                    .find_map(|h| {
-                        let mut t = Terminal::new(TestBackend::new(400, h)).unwrap();
-                        t.draw(|f| draw(f, &mut app)).unwrap();
-                        let buf = t.backend().buffer();
-                        (0..h)
-                            .map(|y| (0..400).map(|x| buf[(x, y)].symbol()).collect::<String>())
-                            .find(|r| r.contains("then deny"))
-                    })
-                    .expect("some short height shows the hint row");
-                assert!(!app.card_fits);
-                assert_eq!(row.contains("then deny or edit only"), editable, "{row}");
-                // `e` on a non-editable card that does not fit names the size first.
-                if !editable {
-                    on_approval_key(
-                        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                        &mut app,
-                    )
-                    .unwrap();
-                    let n = app.last_notice.clone().unwrap_or_default();
-                    assert!(
-                        n.starts_with(TOO_SHORT_REFUSAL) && n.contains("cannot be edited"),
-                        "{n}"
-                    );
-                }
-            }
+            assert!(app.live.pending_approval.is_none());
         });
+    }
+
+    /// #1006 R1: a raw tool name with an ESC and a tab is shown escaped on the card
+    /// and in the answer line, is not editable, and y/a still answer it. Tier, rule
+    /// and reason show their tab, VT and line break escaped on one row each.
+    #[test]
+    fn raw_tool_and_card_fields_are_shown_escaped_and_the_tool_is_not_editable() {
+        for (key, decision) in [('y', "allow"), ('a', "allow_session")] {
+            with_ascii(false, || {
+                let appr = approval::PendingApproval::new(
+                    "req1".into(),
+                    "ba\u{1b}sh\t".into(),
+                    "ls".into(),
+                    "deadbeef".into(),
+                    "t\tx".into(),
+                    "r\u{b}1".into(),
+                    "a\nb".into(),
+                );
+                assert!(!appr.editable);
+                let mut app = app_with_pending("ls");
+                app.card_shown =
+                    Some((approval_key(&appr), Instant::now() - Duration::from_secs(1)));
+                app.live.pending_approval = Some(appr);
+                let tool = row_containing(&mut app, 80, "tool");
+                assert!(
+                    tool.contains("ba⟨U+001B⟩sh⟨U+0009⟩") && tool.contains("t⟨U+0009⟩x"),
+                    "{tool}"
+                );
+                let rule = row_containing(&mut app, 80, "rule");
+                assert!(rule.contains("r⟨U+000B⟩1"), "{rule}");
+                let why = row_containing(&mut app, 80, "why");
+                assert!(why.contains("a⟨U+000A⟩b"), "{why}");
+                let hint = row_containing(&mut app, 80, "allow");
+                assert!(
+                    hint.contains("y allow") && !hint.contains("e edit"),
+                    "{hint}"
+                );
+                let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+                assert!(!text.contains('\u{1b}') && !text.contains('\t'), "{text}");
+                on_approval_key(
+                    KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                    &mut app,
+                )
+                .unwrap();
+                assert!(app.live.pending_approval.is_none(), "{key} answered");
+                let answered: String = app
+                    .pending
+                    .iter()
+                    .flat_map(|l| l.iter().map(|sp| sp.content.to_string()))
+                    .collect();
+                assert!(
+                    answered.contains(&format!("ba⟨U+001B⟩sh⟨U+0009⟩ {decision} —")),
+                    "{answered}"
+                );
+            });
+        }
     }
 
     /// #976: a malformed card refuses y/a/e by name and still denies.
