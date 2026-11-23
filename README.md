@@ -159,8 +159,9 @@ while idle ECHOCTL stays on, so a paste's control bytes echo as inert caret
 text rather than raw terminal escapes. A paste whose end has not
 arrived yet (no Enter pasted) stays pending in the tty line discipline until the
 next Enter — chela never sees or submits it half-done. A paste that ends
-mid-stream (EOF or past the 1 MiB buffer cap) is flushed with a stderr warning,
-never dropped silently. Known limit (kernel, not chela): a single line longer
+at EOF is flushed with a stderr warning, never dropped silently; a paste past
+the 1 MiB cap is discarded whole through its end marker, with a stderr warning,
+so none of its lines is sent without Enter. Known limit (kernel, not chela): a single line longer
 than 4095 bytes is truncated by the tty line discipline before chela sees it —
 fixed only by raw mode (future PR-B). `scripts/repro-busy-paste.sh` reproduces
 the busy-paste path live (opt in with `CHELA_REPRO=1`; needs tmux, a built
@@ -181,7 +182,8 @@ echo (ทั้ง ECHO และ ECHOCTL) จึงเห็นแค่บร�
 ตัวอักษรดิบซ้อนไปกับ output ของ turn; ตอน idle ECHOCTL ยังเปิดอยู่ จึง echo control byte
 เป็น caret text ที่ไม่อันตราย ไม่ใช่ escape ดิบของเทอร์มินัล; paste ที่ยังไม่มี Enter ตามมาจะค้างใน tty
 line discipline จนกด Enter ถัดไป chela ไม่เห็นและไม่ส่งครึ่ง ๆ กลาง ๆ; paste ที่ถูกตัดกลาง
-คัน (EOF หรือเกินลิมิต 1 MiB) จะถูกส่งต่อพร้อม warning บน stderr ไม่หายเงียบ ๆ;
+คันเพราะ EOF จะถูกส่งต่อพร้อม warning บน stderr ไม่หายเงียบ ๆ; paste ที่เกินลิมิต 1 MiB
+จะถูกทิ้งทั้งก้อนจนถึง end marker พร้อม warning บน stderr ไม่มีบรรทัดไหนถูกส่งโดยไม่กด Enter;
 ข้อจำกัดของเคอร์เนล: บรรทัดเดียวยาวเกิน 4095 ไบต์จะถูก tty ตัดก่อนถึง chela —
 แก้ได้ด้วย raw mode (PR-B ในอนาคต) เท่านั้น; `scripts/repro-busy-paste.sh`
 ทดสอบเส้นทางนี้แบบสด (ต้องเปิดด้วย `CHELA_REPRO=1`; ต้องมี tmux, binary ที่ build

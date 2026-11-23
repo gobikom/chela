@@ -86,11 +86,16 @@ fn ack_preview(text: &str) -> String {
 
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
-/// Case 7 of the plan: a paste that grows past this cap is flushed as one
-/// prompt with a stderr warning instead of buffering without bound.
+/// Case 7 of the plan: a paste that grows past this cap is discarded whole,
+/// through its end marker, with a stderr warning (chela#965): nothing of it
+/// is sent, and none of its remaining lines is dispatched without Enter.
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
+/// The one warning a paste over [`MAX_PASTE_BYTES`] gets (chela#965).
+const CAP_WARNING: &str =
+    "chela: paste exceeded 1 MiB — discarded through its end; nothing of it was sent";
 
 /// What one raw kernel line turns into under [`PasteAssembler::feed`].
+#[derive(Debug)]
 struct Fed {
     /// Effective input lines, in arrival order (empty while inside an
     /// unterminated paste; one per ordinary line; several when typed text
@@ -98,6 +103,9 @@ struct Fed {
     lines: Vec<String>,
     /// stderr warnings the reader prints (case 7: capped or EOF'd paste).
     warnings: Vec<&'static str>,
+    /// chela#965: the paste crossed the cap and is being discarded; the tty
+    /// reader drops the rest of it through its end marker.
+    discard_rest: bool,
 }
 
 /// chela#876 PR-A: turns raw kernel lines into effective input lines so one
@@ -114,6 +122,8 @@ struct PasteAssembler {
     /// Accumulated paste body lines; non-empty exactly while inside a paste.
     lines: Vec<String>,
     bytes: usize,
+    /// chela#965: dropping a capped paste's lines up to its end marker.
+    discarding: bool,
 }
 
 impl PasteAssembler {
@@ -122,6 +132,7 @@ impl PasteAssembler {
             enabled,
             lines: Vec::new(),
             bytes: 0,
+            discarding: false,
         }
     }
 
@@ -146,11 +157,20 @@ impl PasteAssembler {
                     let body = &rest[idx + PASTE_START.len()..];
                     match body.split_once(PASTE_END) {
                         Some((text, after)) => {
-                            fed.lines.push(text.to_string());
+                            // chela#965 R1: every arm checks the total.
+                            if text.len() > MAX_PASTE_BYTES {
+                                fed.warnings.push(CAP_WARNING);
+                            } else {
+                                fed.lines.push(text.to_string());
+                            }
                             rest = after;
                             if rest.is_empty() {
                                 return;
                             }
+                        }
+                        None if body.len() + 1 > MAX_PASTE_BYTES => {
+                            self.discard(fed);
+                            return;
                         }
                         None => {
                             self.lines.push(body.to_string());
@@ -167,9 +187,22 @@ impl PasteAssembler {
         let mut fed = Fed {
             lines: Vec::new(),
             warnings: Vec::new(),
+            discard_rest: false,
         };
         if !self.enabled {
             fed.lines.push(raw.to_string());
+            return fed;
+        }
+        if self.discarding {
+            // chela#965: a capped paste is dropped through its end marker;
+            // only the tail after the marker is input again.
+            if let Some(idx) = raw.find(PASTE_END) {
+                self.discarding = false;
+                let after = &raw[idx + PASTE_END.len()..];
+                if !after.is_empty() {
+                    self.scan_outside(after, &mut fed);
+                }
+            }
             return fed;
         }
         if self.lines.is_empty() {
@@ -179,9 +212,16 @@ impl PasteAssembler {
         // Inside a paste: accumulate until the end marker shows up.
         match raw.find(PASTE_END) {
             Some(idx) => {
-                self.lines.push(raw[..idx].to_string());
                 let after = raw[idx + PASTE_END.len()..].to_string();
-                fed.lines.push(self.lines.join("\n"));
+                // chela#965 R1: the closing segment can carry the total past
+                // the cap too; then nothing of the paste is sent. The end
+                // marker is here, so there is no rest to drop.
+                if self.bytes + idx > MAX_PASTE_BYTES {
+                    fed.warnings.push(CAP_WARNING);
+                } else {
+                    self.lines.push(raw[..idx].to_string());
+                    fed.lines.push(self.lines.join("\n"));
+                }
                 self.lines.clear();
                 self.bytes = 0;
                 if !after.is_empty() {
@@ -196,21 +236,24 @@ impl PasteAssembler {
                 self.bytes += raw.len() + 1;
                 self.lines.push(raw.to_string());
                 if self.bytes > MAX_PASTE_BYTES {
-                    // Case 7, cap arm: flush what arrived as one prompt and
-                    // warn; never buffer without bound or drop silently.
-                    // Nothing is truncated — the assembler simply leaves
-                    // paste mode, so the remaining lines arrive (and are
-                    // delivered) as ordinary input.
-                    fed.lines.push(self.lines.join("\n"));
-                    fed.warnings.push(
-                        "chela: paste exceeded 1 MiB — flushed what arrived; the remainder is delivered as ordinary input",
-                    );
-                    self.lines.clear();
-                    self.bytes = 0;
+                    self.discard(&mut fed);
                 }
                 fed
             }
         }
+    }
+
+    /// Case 7, cap arm (chela#965): the whole paste is discarded through its
+    /// end marker, with one warning. Flushing a part and passing the rest
+    /// through would dispatch every remaining pasted line as a prompt without
+    /// Enter; a truncated prompt is not what was pasted either. Never buffered
+    /// without bound, never dropped silently.
+    fn discard(&mut self, fed: &mut Fed) {
+        fed.warnings.push(CAP_WARNING);
+        fed.discard_rest = true;
+        self.lines.clear();
+        self.bytes = 0;
+        self.discarding = true;
     }
 
     /// End of the input stream: flush an unterminated paste (case 7, EOF
@@ -219,6 +262,7 @@ impl PasteAssembler {
     fn reset(&mut self) {
         self.lines.clear();
         self.bytes = 0;
+        self.discarding = false;
     }
 
     fn flush(&mut self) -> Option<Fed> {
@@ -228,6 +272,7 @@ impl PasteAssembler {
         let mut fed = Fed {
             lines: Vec::new(),
             warnings: Vec::new(),
+            discard_rest: false,
         };
         fed.warnings
             .push("chela: input stream ended mid-paste — flushed what arrived");
@@ -523,7 +568,8 @@ const MAX_LINE_BYTES: usize = 4096;
 /// chela#950: how long an Esc must stand alone to count as the Escape key and
 /// not the start of an escape sequence (a terminal sends one in one write).
 const ESC_SEQUENCE_WAIT_MS: i32 = 100;
-/// A discarded paste with no end marker is abandoned after this much idle input.
+/// A discarded paste with no end marker stops waiting for it after this much
+/// idle input; the discard then lasts through the next Enter (chela#965 R1).
 const PASTE_IDLE_MS: i32 = 2000;
 
 /// One byte of fd 0 (`wait_ms < 0` blocks); `Ok(None)` is EOF, a `TimedOut`
@@ -640,7 +686,10 @@ impl TtyLine {
         echo: &impl Fn(&[u8]),
     ) -> std::io::Result<usize> {
         loop {
-            // A paste being discarded waits for its end marker, but not forever.
+            // A paste being discarded waits for its end marker, but not forever:
+            // after the idle bound it is still discarded, through the next
+            // Enter, so nothing that arrived (or arrives) in it is sent
+            // (chela#965 R1). Only the line after that Enter is input again.
             let wait = if self.discarding && self.in_paste {
                 PASTE_IDLE_MS
             } else {
@@ -652,9 +701,8 @@ impl TtyLine {
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut && wait >= 0 => {
                         self.buf.clear();
                         self.in_paste = false;
-                        self.discarding = false;
                         self.interrupted = true;
-                        elog!("chela: paste end marker not seen; discarded paste abandoned after 2s idle");
+                        elog!("chela: paste end marker not seen after 2s; press Enter to resume (input until then is discarded)");
                         continue;
                     }
                     other => other?,
@@ -673,7 +721,7 @@ impl TtyLine {
                 // its end marker: no pasted line is dispatched without Enter.
                 self.discarding = self.in_paste;
                 if self.discarding {
-                    elog!("chela: discarding the rest of the cancelled paste (ends at paste end, or after 2s idle)");
+                    elog!("chela: discarding the rest of the cancelled paste (through its end, or the Enter after 2s idle)");
                 }
                 self.interrupted = true;
                 if let Some(decide) = TERMINAL_INTERRUPT.get() {
@@ -868,6 +916,12 @@ pub(crate) fn spawn_plain_input_thread(
                     Ok(_) => {
                         let raw = line.trim_end_matches(['\n', '\r']);
                         let fed = assembler.feed(raw);
+                        if fed.discard_rest {
+                            // chela#965: the reader drops the rest of a capped
+                            // paste through its end marker (or the Enter after 2 s idle), then
+                            // resets the assembler via `interrupted`.
+                            tty_line.discarding = tty_line.in_paste;
+                        }
                         for warning in fed.warnings {
                             elog!("{warning}");
                         }
@@ -971,26 +1025,47 @@ mod tests {
         assert_eq!(fed.warnings.len(), 1, "EOF arm must warn");
     }
 
-    /// Case 7, cap arm: a paste crossing the 1 MiB cap flushes at once with a
-    /// warning instead of buffering without bound; the remaining lines are
-    /// ordinary again (no runaway accumulation loop).
+    /// Case 7, cap arm (chela#965): a paste crossing the 1 MiB cap is
+    /// discarded whole with one warning, and the reader is asked to drop the
+    /// rest; no line of it is delivered, through its end marker. The tail
+    /// after the marker is input again. Perturbation: restore the old flush
+    /// and `EVIL` arrives as a prompt.
     #[test]
-    fn case7_cap_flushes_with_warning_and_exits_paste_mode() {
+    fn case7_cap_discards_the_paste_and_asks_the_reader_to_drop_the_rest() {
+        // chela#965 R1: the closing segment that carries the total past the
+        // cap sends nothing (old code delivered the whole paste), and a
+        // one-line paste over the cap is dropped too; the tail stays input.
+        let mut a = PasteAssembler::new(true);
+        let under = "x".repeat(MAX_PASTE_BYTES - 1);
+        assert!(a.feed(&format!("\x1b[200~{under}")).lines.is_empty());
+        let closing = a.feed("EVIL\x1b[201~typed");
+        assert_eq!(closing.lines, vec!["typed".to_string()], "{closing:?}");
+        assert_eq!(closing.warnings.len(), 1);
+        assert!(!closing.discard_rest, "the end marker was seen");
+        let big = "x".repeat(MAX_PASTE_BYTES + 1);
+        let one = a.feed(&format!("\x1b[200~{big}\x1b[201~next"));
+        assert_eq!(one.lines, vec!["next".to_string()], "{one:?}");
+        assert_eq!(one.warnings.len(), 1);
+
         let mut a = PasteAssembler::new(true);
         let big = "x".repeat(MAX_PASTE_BYTES);
-        assert!(a.feed(&format!("\x1b[200~{big}")).lines.is_empty());
-        let fed = a.feed("tail line");
-        assert_eq!(fed.lines.len(), 1, "the cap flushes what arrived");
-        assert!(fed.lines[0].starts_with(&big));
-        assert!(fed.lines[0].ends_with("\ntail line"));
+        assert!(a.feed("\x1b[200~first").lines.is_empty());
+        let fed = a.feed(&big);
+        assert!(fed.lines.is_empty(), "nothing of a capped paste is sent");
+        assert!(fed.discard_rest, "the reader must drop the rest");
         assert_eq!(fed.warnings.len(), 1, "the cap arm must warn");
-        // The assembler left paste mode: the next line passes through as-is.
-        let after = a.feed("plain again\x1b[201~");
-        assert_eq!(
-            after.lines,
-            vec!["plain again\x1b[201~".to_string()],
-            "after a cap flush the bytes pass through unchanged"
-        );
+        let more = a.feed("EVIL");
+        assert!(more.lines.is_empty() && more.warnings.is_empty() && !more.discard_rest);
+        let after = a.feed("still pasted\x1b[201~typed");
+        assert_eq!(after.lines, vec!["typed".to_string()]);
+        assert_eq!(a.feed("FRESH").lines, vec!["FRESH".to_string()]);
+        // A first line already over the cap is discarded at once.
+        let first = a.feed(&format!("\x1b[200~{big}"));
+        assert!(first.lines.is_empty() && first.discard_rest, "{first:?}");
+        assert!(a.feed("tail").lines.is_empty());
+        a.reset();
+        assert_eq!(a.feed("next").lines, vec!["next".to_string()]);
+        assert!(a.flush().is_none(), "nothing held after a discard");
     }
 
     /// Case 8: with the assembler disabled (non-tty stdin) marker bytes pass

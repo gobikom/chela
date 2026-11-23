@@ -21,6 +21,11 @@
 //!   off for a checkout another uid left on a shared runner; a `.git` symlink to a foreign
 //!   gitdir needs bash, which can write config directly anyway). `--no-optional-locks` —
 //!   `status` never rewrites the index (the flag does not cover `diff`, see above).
+//! - `protocol.allow=never`, `GIT_ALLOW_PROTOCOL=` and `GIT_NO_LAZY_FETCH=1` (chela#705 r1) —
+//!   no harness git runs a transport or lazy-fetches a missing object through an agent-written
+//!   promisor remote (`uploadpack`/`ext::` commands). The env guard is what holds: repo config
+//!   can re-allow one protocol (`protocol.ext.allow`), the env overrides all config. None of
+//!   the callers needs a remote.
 //! - NOT done: blanking `GIT_CONFIG_GLOBAL/SYSTEM` (drops operator `safe.directory`; `-c` wins anyway).
 
 use std::collections::HashMap;
@@ -142,6 +147,8 @@ pub fn hardened_git_unprobed(program: impl AsRef<std::ffi::OsStr>, top_level: &P
         "core.hooksPath=/dev/null",
         "-c",
         "core.attributesfile=/dev/null",
+        "-c",
+        "protocol.allow=never",
     ]);
     if owned_by_current_user(top_level) {
         cmd.arg("-c")
@@ -150,6 +157,8 @@ pub fn hardened_git_unprobed(program: impl AsRef<std::ffi::OsStr>, top_level: &P
     cmd.arg("--no-optional-locks");
     cmd.env_remove("GIT_EXTERNAL_DIFF");
     cmd.env_remove("GIT_ATTR_SOURCE");
+    cmd.env("GIT_ALLOW_PROTOCOL", "");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd
 }
 
@@ -163,7 +172,8 @@ pub fn hardened_git_diff(top_level: &Path) -> Command {
 #[cfg(test)]
 mod tests {
     use super::{
-        attr_source_supported, hardened_git, hardened_git_diff, parse_git_version, repo_top_level,
+        attr_source_supported, hardened_git, hardened_git_diff, hardened_git_unprobed,
+        parse_git_version, repo_top_level,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -416,5 +426,40 @@ mod tests {
             "diff --cached in a sha256 repo must not be a fatal bad --attr-source: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// chela#705 r1: every harness git refuses transports and lazy fetches, so an
+    /// agent-written promisor remote or `ext::` url never runs a command.
+    #[test]
+    fn every_hardened_git_refuses_transport_and_lazy_fetch() {
+        let repo = Repo::new("no-transport");
+        for cmd in [
+            hardened_git_unprobed("git", repo.path()),
+            hardened_git(repo.path()),
+        ] {
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.windows(2).any(|w| w == ["-c", "protocol.allow=never"]),
+                "{args:?}"
+            );
+            for (key, value) in [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "")] {
+                assert!(cmd
+                    .get_envs()
+                    .any(|(k, v)| k == key && v.is_some_and(|v| v == value)));
+            }
+        }
+        // Behaviour, not just argv: `ext::` runs its command unless refused, and
+        // config (as an agent would write it) re-allows the protocol.
+        let marker = repo.path().join("RAN-ext");
+        let mut cmd = hardened_git_unprobed("git", repo.path());
+        cmd.current_dir(repo.path())
+            .args(["-c", "protocol.ext.allow=always", "ls-remote"])
+            .arg(format!("ext::sh -c touch% {}", marker.display()));
+        let out = cmd.output().expect("git runs");
+        assert!(!out.status.success(), "a transport ran");
+        assert!(!marker.exists(), "the ext:: command ran");
     }
 }

@@ -72,11 +72,14 @@ impl ReadPin {
                     "{PIN_HEADER}\ngit={}\ngitdir={}\ntop={}\nhead={head}\n",
                     git?, gitdir?, top?
                 ))
-                .filter(|t| t.lines().count() == 5);
+                // A newline or CR in a path would split or end a field on read-back.
+                .filter(|t| t.lines().count() == 5 && !t.contains('\r'));
             }
             Self::NotARepo => "not_a_repo_at_start".to_string(),
             Self::UnbornHead => "unborn_head_at_start".to_string(),
-            Self::Unavailable(detail) => format!("git_unavailable: {}", detail.replace('\n', " ")),
+            Self::Unavailable(detail) => {
+                format!("git_unavailable: {}", detail.replace(['\n', '\r'], " "))
+            }
         };
         Some(format!("{PIN_HEADER}\nstate={state}\n"))
     }
@@ -211,14 +214,11 @@ fn record(
                 "[read_file] identity_record_failed: {} errno {errno}",
                 path.display()
             ));
-            NOTES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(SessionNote {
-                    kind: "identity_record_failed",
-                    path: path.to_path_buf(),
-                    errno,
-                });
+            note(SessionNote {
+                kind: "identity_record_failed",
+                path: path.to_path_buf(),
+                errno,
+            });
         }
     }
 }
@@ -245,6 +245,9 @@ pub fn take_session_notes() -> Vec<SessionNote> {
 /// `seal` is an HMAC under a key the agent never sees (the session key): the
 /// persisted pin is sealed with it, and a read-back pin must verify, so a pin
 /// the same-uid agent forged or planted is refused (#710 r1).
+/// An unavailable pin, transient cause included, is persisted as such on
+/// purpose: re-pinning on resume would pin the repo the agent has since
+/// touched, so the session stays fail-closed (chela#705).
 pub fn pin_session(
     file: Option<&Path>,
     created_now: bool,
@@ -256,21 +259,57 @@ pub fn pin_session(
     let scan = chela_kernel::secrets::load_secrets(None)
         .ok()
         .map(|s| s.redactor);
-    let pin = match std::env::current_dir() {
+    match std::env::current_dir() {
         Ok(root) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
             pin_session_at(file, created_now, &root, &path, scan.as_ref(), seal)
         }
-        Err(e) => ReadPin::Unavailable(format!("cannot resolve the session root: {e}")),
-    };
+        Err(e) => surfaced(
+            ReadPin::Unavailable(format!("cannot resolve the session root: {e}")),
+            Path::new(""),
+        ),
+    }
+}
+
+/// An unavailable pin is never only a stderr line (chela#705): it is logged
+/// (the fixed detail, never git's stderr) and queued as a
+/// `session_note {read_pin_unavailable, <root>}`.
+fn surfaced(pin: ReadPin, root: &Path) -> ReadPin {
     if let ReadPin::Unavailable(detail) = &pin {
-        // Only the fixed detail is logged (never git's stderr).
         log(&format!("[read_file] pin: git_unavailable: {detail}"));
+        note(SessionNote {
+            kind: "read_pin_unavailable",
+            path: root.to_path_buf(),
+            errno: 0,
+        });
     }
     pin
 }
 
+fn note(note: SessionNote) {
+    #[cfg(test)]
+    tests::NOTED.with(|n| n.borrow_mut().push(note.clone()));
+    NOTES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(note);
+}
+
 fn pin_session_at(
+    file: Option<&Path>,
+    created_now: bool,
+    root: &Path,
+    path_var: &OsStr,
+    scan: Option<&chela_context::redactor::SecretRedactor>,
+    seal: &dyn Fn(&[u8]) -> [u8; 32],
+) -> ReadPin {
+    surfaced(
+        take_pin(file, created_now, root, path_var, scan, seal),
+        root,
+    )
+}
+
+fn take_pin(
     file: Option<&Path>,
     created_now: bool,
     root: &Path,
@@ -309,8 +348,8 @@ fn pin_session_at(
         }
     }
     let pin = match resolve_git(path_var, root) {
-        Some(git) => pin_now(&git, root),
-        None => ReadPin::Unavailable("no git binary on PATH outside the session root".to_string()),
+        Ok(git) => pin_now(&git, root),
+        Err(detail) => ReadPin::Unavailable(detail),
     };
     // Paths that hold a configured secret value are never persisted (or used);
     // with no scan at all (the secret config failed to load) nothing is pinned.
@@ -357,11 +396,30 @@ fn pin_session_at(
 /// The first `git` on `path_var` that is an executable regular file, resolved
 /// absolute; relative entries, anything under the session root, and a binary
 /// this uid could rewrite (itself or any ancestor dir writable) are skipped.
-fn resolve_git(path_var: &OsStr, root: &Path) -> Option<PathBuf> {
-    std::env::split_paths(path_var)
-        .filter(|dir| dir.is_absolute())
-        .filter_map(|dir| dir.join("git").canonicalize().ok())
-        .find(|git| trusted_git(git, root))
+/// None found: the detail says how many were skipped, and that as root every
+/// path is writable (so the gate cannot pin as root; chela#705).
+fn resolve_git(path_var: &OsStr, root: &Path) -> Result<PathBuf, String> {
+    let mut skipped = 0;
+    for dir in std::env::split_paths(path_var).filter(|dir| dir.is_absolute()) {
+        let Ok(git) = dir.join("git").canonicalize() else {
+            continue;
+        };
+        if trusted_git(&git, root) {
+            return Ok(git);
+        }
+        skipped += 1;
+    }
+    // SAFETY: geteuid(2) cannot fail and takes no arguments.
+    let as_root = unsafe { libc::geteuid() } == 0;
+    Err(format!(
+        "no git binary on PATH outside the session root that this uid cannot rewrite \
+         ({skipped} skipped{})",
+        if as_root {
+            "; running as root, every path is writable"
+        } else {
+            ""
+        }
+    ))
 }
 
 /// A canonical, executable regular file outside `root` that this uid cannot
@@ -417,11 +475,11 @@ impl Run {
 /// tree, no replace refs and no transport. Building it spawns nothing, so every git process
 /// the gate starts is one `run` bounds (none applies attributes).
 pub(crate) fn pinned_git(git: &Path, gitdir: &Path, top: &Path) -> Command {
+    // No transport at all (`hardened_git_unprobed` sets `protocol.allow=never`;
+    // repo config can re-allow a protocol, so `run` also sets the env guards):
+    // an agent-written promisor config would otherwise lazy-fetch a missing
+    // object through a configured `uploadpack` command.
     let mut cmd = chela_context::hardened_git_unprobed(git, top);
-    // No transport at all: an agent-written promisor config would otherwise
-    // lazy-fetch a missing object through a configured `uploadpack` command
-    // (repo config can re-allow a protocol, so `run` also sets the env guard).
-    cmd.args(["-c", "protocol.allow=never"]);
     cmd.arg("--no-replace-objects")
         .arg(format!("--git-dir={}", gitdir.display()))
         .arg(format!("--work-tree={}", top.display()))
@@ -444,7 +502,12 @@ fn log(line: &str) {
 }
 
 /// What git's stderr says, as one of a fixed set of words; never its text.
+/// Only git's own words count: the first line with every `'…'` span (where
+/// git quotes a path or value, agent-chosen text) removed, so a planted value
+/// cannot pick the class (chela#705).
 fn class(stderr: &str) -> &'static str {
+    let first = stderr.lines().next().unwrap_or("");
+    let own: String = first.split('\'').step_by(2).collect();
     const CLASSES: [(&str, &str); 7] = [
         ("dubious ownership", "dubious ownership"),
         ("config value", "bad config"),
@@ -456,7 +519,7 @@ fn class(stderr: &str) -> &'static str {
     ];
     CLASSES
         .iter()
-        .find(|(needle, _)| stderr.contains(needle))
+        .find(|(needle, _)| own.contains(needle))
         .map_or(
             if stderr.is_empty() {
                 "no message"
@@ -481,7 +544,13 @@ fn unavailable(detail: &str) -> UserReadRefusal {
 fn kill_group(child: &mut std::process::Child) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: kill(2) on a negative pid signals that process group only.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+            // ESRCH: the group is already gone. Anything else is logged.
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                log(&format!("[read_file] git group kill failed: {}", e.kind()));
+            }
+        }
     }
     let _reaped = child.wait();
 }
@@ -492,7 +561,9 @@ fn run(mut cmd: Command, input: &[u8], deadline: Instant) -> Result<Run, String>
     use std::os::unix::process::CommandExt as _;
     // The kernel's environment (provider keys included) never reaches git, and
     // nothing from it, the system or the user's global config (agent-writable)
-    // can redirect git or let it run a transport.
+    // can redirect git or let it run a transport. This drops an operator's
+    // global `safe.directory` too: a repo owned by another uid then refuses as
+    // `dubious ownership` (fail closed).
     let path = std::env::var_os("PATH").unwrap_or_default();
     cmd.env_clear()
         .env("PATH", path)
@@ -608,7 +679,9 @@ fn run(mut cmd: Command, input: &[u8], deadline: Instant) -> Result<Run, String>
     }
     let Some(code) = status.code() else {
         use std::os::unix::process::ExitStatusExt as _;
-        return Err(format!("signal {}", status.signal().unwrap_or(0)));
+        return Err(status
+            .signal()
+            .map_or("signal (unknown)".to_string(), |n| format!("signal {n}")));
     };
     Ok(Run {
         code,
@@ -629,10 +702,22 @@ fn pin_now(git: &Path, root: &Path) -> ReadPin {
     ]);
     let probe = match run(cmd, b"", deadline) {
         Ok(probe) => probe,
+        Err(e) => return ReadPin::Unavailable(format!("rev-parse: {e}")),
+    };
+    let text = match probe.text("rev-parse") {
+        Ok(text) => text,
         Err(e) => return ReadPin::Unavailable(e),
     };
-    let lines: Vec<&str> = probe.text("rev-parse").unwrap_or("").lines().collect();
+    // A `.git` in the root that git does not take as the repo (a broken HEAD,
+    // say) is never "not a repo", nor a parent repo git climbed to (chela#705).
+    let own_git = root.join(".git").symlink_metadata().is_ok();
+    let lines: Vec<&str> = text.lines().collect();
     let (top, gitdir) = match (probe.code, lines.as_slice()) {
+        (0, ["true", top, _])
+            if own_git && root.canonicalize().ok().as_deref() != Some(Path::new(top)) =>
+        {
+            return ReadPin::Unavailable("git found a parent repo, not the root's .git".to_string())
+        }
         (0, ["true", top, gitdir]) => (PathBuf::from(top), PathBuf::from(gitdir)),
         // Only git's own answer (LC_ALL=C); `not a git repository: <gitdir>`
         // is a broken repo, not "outside a repo".
@@ -641,7 +726,10 @@ fn pin_now(git: &Path, root: &Path) -> ReadPin {
                 .stderr
                 .starts_with("fatal: not a git repository (or any") =>
         {
-            return ReadPin::NotARepo
+            if own_git {
+                return ReadPin::Unavailable("the root's .git is not a readable repo".to_string());
+            }
+            return ReadPin::NotARepo;
         }
         _ => return ReadPin::Unavailable(probe.failed("rev-parse")),
     };
@@ -655,13 +743,14 @@ fn pin_now(git: &Path, root: &Path) -> ReadPin {
                 top,
                 head: oid.to_string(),
             },
-            _ => ReadPin::Unavailable("rev-parse HEAD: unparseable oid".to_string()),
+            Ok(_) => ReadPin::Unavailable("rev-parse HEAD: unparseable oid".to_string()),
+            Err(e) => ReadPin::Unavailable(e),
         },
         // `--quiet` exits 1 for an unborn branch AND for a broken HEAD: only a
         // symbolic HEAD whose branch does not exist yet is unborn.
         Ok(head) if head.code == 1 => unborn_or_broken(git, &gitdir, &top, deadline),
         Ok(head) => ReadPin::Unavailable(head.failed("rev-parse HEAD")),
-        Err(e) => ReadPin::Unavailable(e),
+        Err(e) => ReadPin::Unavailable(format!("rev-parse HEAD: {e}")),
     }
 }
 
@@ -669,10 +758,12 @@ fn unborn_or_broken(git: &Path, gitdir: &Path, top: &Path, deadline: Instant) ->
     let ask = |args: &[&str]| {
         let mut cmd = pinned_git(git, gitdir, top);
         cmd.args(args);
-        run(cmd, b"", deadline)
+        run(cmd, b"", deadline).map_err(|e| format!("{}: {e}", args[0]))
     };
     let branch = match ask(&["symbolic-ref", "-q", "HEAD"]) {
         Ok(r) if r.code == 0 => r.text("symbolic-ref").map(|t| t.trim_end().to_string()),
+        // `-q` exits 1 for a detached HEAD: one naming a missing commit.
+        Ok(r) if r.code == 1 => Err("HEAD is detached at a missing commit".to_string()),
         Ok(r) => Err(r.failed("symbolic-ref HEAD")),
         Err(e) => Err(e),
     };
@@ -770,17 +861,31 @@ pub(crate) fn admit(
     let call = |args: &[&str], input: &[u8]| {
         let mut cmd = pinned_git(git, gitdir, top);
         cmd.args(args);
-        run(cmd, input, deadline).map_err(|e| unavailable(&e))
+        // The detail names the git call that failed (chela#705).
+        run(cmd, input, deadline).map_err(|e| unavailable(&format!("{}: {e}", args[0])))
     };
     let fail = |out: &Run, what: &str| unavailable(&out.failed(what));
+    // `--literally`: the object's id is recomputed, never fsck-judged, so a
+    // legacy commit (no committer, say) still hashes (r8).
     let hash = |kind: &str, body: &[u8]| -> Result<String, UserReadRefusal> {
         let out = call(
-            &["hash-object", "-t", kind, "--no-filters", "--stdin"],
+            &[
+                "hash-object",
+                "-t",
+                kind,
+                "--no-filters",
+                "--literally",
+                "--stdin",
+            ],
             body,
         )?;
+        if out.code != 0 {
+            return Err(fail(&out, "hash-object"));
+        }
         match out.text("hash-object").map(str::trim_end) {
-            Ok(oid) if out.code == 0 && is_oid(oid) => Ok(oid.to_string()),
-            _ => Err(fail(&out, "hash-object")),
+            Ok(oid) if is_oid(oid) => Ok(oid.to_string()),
+            Ok(_) => Err(unavailable("hash-object: unparseable oid")),
+            Err(e) => Err(unavailable(&e)),
         }
     };
     // git does not verify an object it reads, and the agent can write the
@@ -800,11 +905,11 @@ pub(crate) fn admit(
         }
         Ok(out.stdout)
     };
-    let Some(rel) = resolved.strip_prefix(top).ok().and_then(Path::to_str) else {
-        return Err(not_admitted(
-            requested,
-            "not a UTF-8 path in the pinned work tree",
-        ));
+    let Ok(rel) = resolved.strip_prefix(top) else {
+        return Err(not_admitted(requested, "outside the pinned work tree"));
+    };
+    let Some(rel) = rel.to_str() else {
+        return Err(not_admitted(requested, "not a UTF-8 path"));
     };
     let commit = object("commit", head)?;
     let mut oid = commit
@@ -844,18 +949,36 @@ pub(crate) fn admit(
     if hash("blob", bytes)? != oid {
         return Err(not_admitted(
             requested,
-            "its content differs from the commit at session start",
+            "its bytes differ from the commit at session start, compared as is (no filter applied)",
         ));
     }
     // Refused if EITHER the work tree's rules or the pinned commit's rules
     // ignore it. Inverted polarity: 0 = ignored, 1 = not ignored only with no
-    // warning (an unreadable rules file also exits 1), else an error.
-    let scratch = Scratch::with_rules(&rules, rel)
-        .map_err(|e| unavailable(&format!("ignore scratch: {}", e.kind())))?;
-    for work in [top.as_path(), scratch.0.as_path()] {
+    // warning (an unreadable rules file also exits 1), else an error. The
+    // pinned rules get their own scratch tree only when there are any.
+    let scratch = if rules.is_empty() {
+        None
+    } else {
+        Some(Scratch::with_rules(&rules, rel, top).map_err(|e| unavailable(&e))?)
+    };
+    let works = std::iter::once(top.as_path()).chain(scratch.as_ref().map(|s| s.0.as_path()));
+    // `./`: a path starting with `:` is never read as pathspec magic; and a
+    // case-folded match counts as ignored, whatever the repo config says (r12).
+    let dotted = format!("./{rel}");
+    for work in works {
         let mut cmd = pinned_git(git, gitdir, work);
-        cmd.args(["check-ignore", "--no-index", "-q", "--", rel]);
-        let out = run(cmd, b"", deadline).map_err(|e| unavailable(&e))?;
+        cmd.args([
+            "-c",
+            "core.ignorecase=true",
+            "check-ignore",
+            "--no-index",
+            "-q",
+            "--",
+            &dotted,
+        ]);
+        // The detail names the call, as every other git call's does (chela#705 R1).
+        let out =
+            run(cmd, b"", deadline).map_err(|e| unavailable(&format!("check-ignore: {e}")))?;
         match (out.code, out.stderr.is_empty()) {
             (1, true) => {}
             (0, _) => return Err(not_admitted(requested, "ignored")),
@@ -870,11 +993,32 @@ pub(crate) fn admit(
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn with_rules(rules: &[(String, Vec<u8>)], rel: &str) -> std::io::Result<Scratch> {
-        use std::os::unix::fs::DirBuilderExt as _;
+    /// Under the temp dir, never inside the work tree `top` (the agent's to
+    /// write), with an unguessable name, created fresh (0700, not reused).
+    fn with_rules(rules: &[(String, Vec<u8>)], rel: &str, top: &Path) -> Result<Scratch, String> {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let tmp = std::env::temp_dir();
+        if tmp
+            .canonicalize()
+            .unwrap_or_else(|_| tmp.clone())
+            .starts_with(top)
+        {
+            return Err("ignore scratch: the temp dir is inside the work tree".to_string());
+        }
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("chela-ignore-{}-{n}", std::process::id()));
+        let salt = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let root = tmp.join(format!(
+            "chela-ignore-{}-{n}-{salt:016x}",
+            std::process::id()
+        ));
+        Self::fill(root, rules, rel).map_err(|e| format!("ignore scratch: {}", e.kind()))
+    }
+
+    fn fill(root: PathBuf, rules: &[(String, Vec<u8>)], rel: &str) -> std::io::Result<Scratch> {
+        use std::os::unix::fs::DirBuilderExt as _;
         std::fs::DirBuilder::new().mode(0o700).create(&root)?;
         let scratch = Scratch(root);
         for (dir, body) in rules {
@@ -892,7 +1036,12 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _gone = std::fs::remove_dir_all(&self.0);
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            log(&format!(
+                "[read_file] ignore scratch not removed: {}",
+                e.kind()
+            ));
+        }
     }
 }
 
@@ -901,6 +1050,8 @@ mod tests {
     thread_local! {
         /// The kernel.log lines this test thread wrote (see `super::log`).
         pub(super) static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The session notes this test thread queued (see `super::note`).
+        pub(super) static NOTED: std::cell::RefCell<Vec<super::SessionNote>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     fn logged() -> Vec<String> {
         LOGGED.with(|l| l.borrow().clone())
@@ -992,13 +1143,13 @@ mod tests {
         written: Option<Written>,
     ) -> Result<(), UserReadRefusal> {
         let busy = format!(
-            "git_unavailable: spawn: {}",
+            "spawn: {}",
             std::io::Error::from_raw_os_error(libc::ETXTBSY)
         );
         let mut tries = 0;
         loop {
             match admit(pin, rel, path, opened, bytes, written) {
-                Err(r) if r.reason == busy => {
+                Err(r) if r.reason.ends_with(&busy) => {
                     assert!(tries < 20, "ETXTBSY persisted after 20 retries: {r:?}");
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1609,7 +1760,7 @@ mod tests {
                 .chain(std::env::split_paths(&original)),
         )
         .expect("PATH");
-        assert_eq!(resolve_git(&path, r), Some(real.clone()));
+        assert_eq!(resolve_git(&path, r).ok(), Some(real.clone()));
         // A git this uid could rewrite, outside the root, is skipped too.
         let mine = dir("plant-mine", false);
         let writable = mine.0.join("git");
@@ -1622,14 +1773,170 @@ mod tests {
         )
         .expect("PATH");
         assert_eq!(
-            resolve_git(&path, r),
+            resolve_git(&path, r).ok(),
             Some(real.clone()),
             "user-writable git"
         );
-        assert_eq!(
-            resolve_git(&std::env::join_paths([r.join("bin")]).expect("PATH"), r),
-            None
+        assert!(resolve_git(&std::env::join_paths([r.join("bin")]).expect("PATH"), r).is_err());
+        // chela#705: a read-only git in a dir this uid writes is still
+        // rewritable (rename over it), so it is skipped, and the detail says
+        // how many were skipped rather than "no git".
+        let ro = dir("plant-ro", false);
+        let ro_git = ro.0.join("git");
+        std::fs::write(&ro_git, "#!/bin/sh\nexit 0\n").expect("plant");
+        std::fs::set_permissions(&ro_git, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let only = std::env::join_paths([ro.0.clone()]).expect("PATH");
+        let detail = resolve_git(&only, r).expect_err("skipped");
+        assert!(detail.contains("1 skipped"), "{detail}");
+    }
+
+    /// chela#705: an unavailable pin is surfaced as a session note naming the
+    /// root, not only a log line. Mutant: drop `surfaced`.
+    #[test]
+    fn an_unavailable_pin_is_queued_as_a_session_note() {
+        let d = dir("pin-note", true);
+        NOTED.with(|n| n.borrow_mut().clear());
+        let pin = pin_session_at(None, true, &d.0, std::ffi::OsStr::new(""), None, &seal);
+        assert!(matches!(pin, ReadPin::Unavailable(_)), "{pin:?}");
+        let noted = NOTED.with(|n| n.borrow().clone());
+        assert!(
+            noted
+                .iter()
+                .any(|n| n.kind == "read_pin_unavailable" && n.path == d.0),
+            "{noted:?}"
         );
+    }
+
+    /// chela#705: git's stderr picks a class only by git's own words: a
+    /// quoted (agent-chosen) value and any later line are ignored.
+    #[test]
+    fn the_stderr_class_ignores_quoted_values_and_later_lines() {
+        assert_eq!(
+            super::class("fatal: bad config value 'dubious ownership'"),
+            "bad config"
+        );
+        assert_eq!(super::class("fatal: zz\nfatal: corrupt object"), "other");
+    }
+
+    /// chela#705: a pin path holding a CR is never persisted (it would end a
+    /// field on read-back), and a root whose own `.git` is unreadable is
+    /// unavailable, never "not a repo" (which would fall back to branch ii).
+    #[test]
+    fn odd_pin_paths_and_empty_git_dirs_are_unavailable() {
+        let cr = ReadPin::Repo {
+            git: PathBuf::from("/usr/bin/git"),
+            gitdir: PathBuf::from("/x\r/.git"),
+            top: PathBuf::from("/x"),
+            head: "0".repeat(40),
+        };
+        assert!(cr.to_text().is_none());
+        let empty = dir("empty-git", false);
+        std::fs::create_dir(empty.0.join(".git")).expect(".git");
+        assert!(
+            matches!(pin_now(&real_git(), &empty.0), ReadPin::Unavailable(_)),
+            "root .git empty"
+        );
+        let outer = dir("outer-git", true);
+        let child = outer.0.join("child");
+        std::fs::create_dir_all(child.join(".git")).expect("child .git");
+        assert!(
+            matches!(pin_now(&real_git(), &child), ReadPin::Unavailable(_)),
+            "child .git empty inside a repo"
+        );
+    }
+
+    /// chela#705: every read_file refusal id chela-tools can emit is either
+    /// in the kernel's block list (stops the turn like a policy refusal) or
+    /// in this explicit non-block list. A new id in neither fails here, so
+    /// the kernel's list cannot drift silently from the ids raised.
+    #[test]
+    fn every_read_file_refusal_id_is_classified_by_the_kernel() {
+        const NON_BLOCK: [&str; 7] = [
+            "io",
+            "not_regular",
+            "not_text",
+            "path",
+            "too_large",
+            "unsupported",
+            "secret_path",
+        ];
+        let sources = [
+            include_str!("user_read_gate.rs"),
+            include_str!("user_read.rs"),
+            include_str!("lib.rs"),
+        ];
+        let prefix = concat!("\"read_file", ".");
+        let mut ids = std::collections::BTreeSet::new();
+        for src in sources {
+            for (i, _) in src.match_indices(prefix) {
+                let rest = &src[i + prefix.len()..];
+                let id: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                    .collect();
+                if rest[id.len()..].starts_with('"') && !id.is_empty() {
+                    ids.insert(id);
+                }
+            }
+        }
+        for (i, _) in include_str!("user_read.rs").match_indices("refuse(\"") {
+            let rest = &include_str!("user_read.rs")[i + 8..];
+            if let Some(end) = rest.find('"') {
+                ids.insert(rest[..end].to_string());
+            }
+        }
+        assert!(
+            ids.contains("not_admitted") && ids.contains("io"),
+            "{ids:?}"
+        );
+        for id in &ids {
+            let full = format!("read_file.{id}");
+            assert!(
+                chela_kernel::READ_FILE_BLOCK_IDS.contains(&full.as_str())
+                    || NON_BLOCK.contains(&id.as_str()),
+                "{full} is neither a kernel block id nor listed as non-block"
+            );
+        }
+    }
+
+    /// chela#705: a legacy commit with no committer line still pins and
+    /// admits (hash-object `--literally`), and a HEAD detached at a commit
+    /// that does not exist is unavailable with that cause named.
+    #[test]
+    fn a_legacy_commit_pins_and_a_detached_missing_head_is_named() {
+        let d = dir("legacy", true);
+        sh(
+            &d.0,
+            "t=$(git rev-parse HEAD^{tree}) \
+             && c=$(printf 'tree %s\\nauthor t <t@t> 0 +0000\\n\\nlegacy\\n' \"$t\" \
+                    | git hash-object -t commit -w --literally --stdin) \
+             && git update-ref HEAD \"$c\"",
+        );
+        let p = pin(&d.0);
+        assert!(matches!(p, ReadPin::Repo { .. }), "{p:?}");
+        assert_eq!(verdict(&p, &d.0, "README.md", None), "ok");
+        let gone = dir("detached-gone", true);
+        std::fs::write(gone.0.join(".git/HEAD"), format!("{}\n", "1".repeat(40))).expect("HEAD");
+        assert!(
+            matches!(pin_now(&real_git(), &gone.0),
+                ReadPin::Unavailable(ref d) if d.contains("detached at a missing commit")),
+            "{:?}",
+            pin_now(&real_git(), &gone.0)
+        );
+    }
+
+    /// chela#705: a path starting with `:` is never pathspec magic to
+    /// check-ignore, so an ignored, force-added `:secret` stays refused.
+    #[test]
+    fn a_colon_path_ignored_by_rules_is_refused() {
+        let d = dir("colon", true);
+        sh(
+            &d.0,
+            "printf ':secret\\n' > .gitignore && printf 's\\n' > :secret \
+             && git add .gitignore && git add -f -- ./:secret && git commit -qm colon",
+        );
+        let p = pin(&d.0);
+        assert_eq!(verdict(&p, &d.0, ":secret", None), NO);
     }
 
     /// A record of `path` as it is now: its identity and its bytes' SHA-256.
@@ -1841,6 +2148,25 @@ mod tests {
             "{:?}",
             logged()
         );
+        // chela#705 R1: a runner failure inside check-ignore (here its output
+        // past the cap) names check-ignore, like every other call.
+        let flood = fake(
+            "ignore-flood",
+            format!(
+                "for a; do [ \"$a\" = check-ignore ] && exec head -c 20000000 /dev/zero; done\nexec {} \"$@\"\n",
+                real.display()
+            ),
+        );
+        let refusal =
+            admit_settled(&flood, "README.md", &path, opened, &bytes, None).expect_err("refused");
+        assert_eq!(refusal.policy_id, UNAVAILABLE);
+        assert!(
+            refusal
+                .reason
+                .starts_with("git_unavailable: check-ignore: "),
+            "{}",
+            refusal.reason
+        );
         // An unknown message is "other", its text still never copied.
         let odd = fake(
             "odd",
@@ -1902,12 +2228,15 @@ mod tests {
             admit_settled(&hang, "README.md", &path, opened, &bytes, None).expect_err("refused");
         let took = started.elapsed();
         assert_eq!(refusal.policy_id, UNAVAILABLE, "hang");
-        assert_eq!(
-            refusal.reason,
-            format!(
-                "git_unavailable: timeout after {}s",
-                super::GIT_TIMEOUT.as_secs()
-            )
+        // The detail names the git call that hung (chela#705).
+        assert!(
+            refusal.reason.starts_with("git_unavailable: ")
+                && refusal.reason.ends_with(&format!(
+                    ": timeout after {}s",
+                    super::GIT_TIMEOUT.as_secs()
+                )),
+            "{}",
+            refusal.reason
         );
         assert!(
             took >= super::GIT_TIMEOUT && took < super::GIT_TIMEOUT * 2,

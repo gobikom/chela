@@ -782,6 +782,21 @@ pub struct UserReadRefusal {
     pub reason: String,
 }
 
+/// chela#705: the `read_file` refusals that are policy decisions and so emit a
+/// `policy_block`: the #491 content scan, the N2 gate, and the refusals of an
+/// object that is not the one the path named when opened. The one list both
+/// the kernel and the tools' drift test read; I/O and size refusals are not
+/// blocks.
+pub const READ_FILE_BLOCK_IDS: &[&str] = &[
+    "read_file.secret_content",
+    "read_file.secret_scan_unavailable",
+    "read_file.not_admitted",
+    "read_file.git_unavailable",
+    "read_file.git_object_mismatch",
+    "read_file.symlink",
+    "read_file.changed",
+];
+
 /// chela#651 P1c (K3): what a `user_shell` command produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserShellRun {
@@ -2906,13 +2921,7 @@ where
             .read_user_file(path, max_bytes, &mut check);
         if let Err(refusal) = &result {
             // The #491 content scan and the N2 = B gate are policy refusals too.
-            let gate_or_scan = matches!(
-                refusal.policy_id.as_str(),
-                "read_file.secret_content"
-                    | "read_file.not_admitted"
-                    | "read_file.git_unavailable"
-                    | "read_file.git_object_mismatch"
-            );
+            let gate_or_scan = READ_FILE_BLOCK_IDS.contains(&refusal.policy_id.as_str());
             if policy_refusal.get() || gate_or_scan {
                 self.observer
                     .on_policy_block(&refusal.policy_id, &refusal.reason);
@@ -3617,11 +3626,18 @@ where
     ) -> Result<Option<SkillRunOutcome>, RuntimeError> {
         let prepared = match self.tool_executor.prepare_skill(input) {
             Ok(prepared) => prepared,
-            // Parse/lookup failures are data for the model, not a runtime
-            // error: they surface as a normal error tool_result via the
-            // pass-through path below (the executor re-reports the same
-            // error when it tries the same lookup).
-            Err(_) => return Ok(None),
+            // chela#894 AC2: a skill that cannot be prepared is an ERROR
+            // result naming the cause, never a fall-through: the executor's
+            // own path would re-read the skill and could answer with its raw
+            // text, so a transient failure would silently skip its bash steps.
+            // Still data for the model, not a runtime error.
+            Err(error) => {
+                eprintln!("[chela] skill prepare failed: {error}");
+                return Ok(Some(SkillRunOutcome {
+                    output: format!("[ERROR skill prepare] {error}"),
+                    is_error: true,
+                }));
+            }
         };
         if !prepared.has_bash_steps {
             return Ok(None);
@@ -5859,8 +5875,9 @@ where
                             // chela#303: a skill with bash steps is intercepted so
                             // the RUNTIME drives each step through the same policy
                             // + observer path a model-typed bash call takes. A
-                            // text-only skill (or a parse error reported to the
-                            // model) passes through to the executor unchanged.
+                            // text-only skill passes through to the executor
+                            // unchanged; a prepare failure is an error result
+                            // (chela#894 AC2).
                             let handled_as_skill = if tool_name == "skill" {
                                 // chela#311: auto-phase for PRP skills.
                                 if let Some(phase) = skill_to_phase(&input) {
@@ -14125,6 +14142,56 @@ for line in sys.stdin:
                 } => {
                     assert_eq!(output, "RAW-SKILL-CONTENT");
                     assert!(!is_error);
+                }
+                other => panic!("expected a tool result block, got {other:?}"),
+            }
+        }
+
+        // chela#894 AC2: a prepare failure is an error result that names its
+        // cause, and nothing reaches the executor. Perturbation: restore
+        // `Err(_) => return Ok(None)` and the executor's text answers instead.
+        #[test]
+        fn a_prepare_failure_is_an_error_result_with_its_cause() {
+            struct BrokenSkillExecutor {
+                log: Rc<RefCell<Vec<String>>>,
+            }
+            impl ToolExecutor for BrokenSkillExecutor {
+                fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+                    self.log.borrow_mut().push(format!("{tool_name}:{input}"));
+                    Ok("RAW-SKILL-CONTENT".to_string())
+                }
+            }
+            impl SkillPreparer for BrokenSkillExecutor {
+                fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                    Err(ToolError::new("cannot read skill file: EACCES-MARKER"))
+                }
+            }
+
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneToolCallApi {
+                    tool_name: "skill",
+                    tool_input: r#"{"skill":"broken"}"#.to_string(),
+                },
+                BrokenSkillExecutor { log: log.clone() },
+                PermissionPolicy::allow_all(),
+                system_prompt(),
+            );
+
+            let summary = runtime.run_turn("run the broken skill").expect("turn");
+            assert!(log.borrow().is_empty(), "executor ran: {:?}", log.borrow());
+            let result = summary.tool_results.first().expect("tool result present");
+            match result.blocks.first().expect("result block") {
+                chela_context::ContentBlock::ToolResult {
+                    output, is_error, ..
+                } => {
+                    assert!(*is_error, "a prepare failure must be an error: {output}");
+                    assert!(
+                        output.contains("[ERROR skill prepare]")
+                            && output.contains("EACCES-MARKER"),
+                        "the cause must be named: {output}"
+                    );
                 }
                 other => panic!("expected a tool result block, got {other:?}"),
             }

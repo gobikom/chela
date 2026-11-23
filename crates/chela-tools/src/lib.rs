@@ -1879,9 +1879,7 @@ fn skill_execution(content: &str, args: &str) -> SkillExecution {
     } else {
         format!("ARGUMENTS: {args}\n\n{content}")
     };
-    if let Some(note) =
-        skill_engine::unrun_bash_note(skill_engine::count_unrun_bash_blocks(content))
-    {
+    if let Some(note) = skill_engine::skill_scan_note(content) {
         raw_content = format!("{note}\n\n{raw_content}");
         steps.insert(
             0,
@@ -2421,7 +2419,13 @@ impl ToolExecutor for ChelaToolExecutor {
             });
         };
         let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
-        let unpinned = ReadPin::Unavailable("no read pin was taken at session creation".into());
+        // chela#705: name the cause. The pin is taken only when the session is
+        // created with a human approval channel (`--approval-channel`).
+        let unpinned = ReadPin::Unavailable(
+            "no read pin was taken at session creation: read_file needs --approval-channel, \
+             where a human answers"
+                .into(),
+        );
         let gate = user_read_gate::Gate {
             pin: user_read_gate::installed_read_pin().unwrap_or(&unpinned),
             written: &user_read_gate::written,

@@ -46,8 +46,8 @@ pub use conversation::{
     BridgeTool, BridgeToolHandler, ConversationRuntime, FailedCall, NoopObserver, PingContext,
     RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskOutcome,
     ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
-    UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, USER_SHELL_OUTPUT_MAX_BYTES,
-    USER_SHELL_SHAREABLE,
+    UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, READ_FILE_BLOCK_IDS,
+    USER_SHELL_OUTPUT_MAX_BYTES, USER_SHELL_SHAREABLE,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{

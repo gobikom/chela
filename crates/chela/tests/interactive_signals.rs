@@ -2622,8 +2622,10 @@ fn e21_a_paste_starting_during_an_overlong_discard_is_not_dispatched() {
     assert_prompt_completes(&session, "FRESH");
 }
 
-/// A cancelled paste whose end marker never arrives is abandoned after the
-/// idle bound; the next prompt is exact and chela is still alive.
+/// A cancelled paste whose end marker never arrives stops waiting for it after
+/// the idle bound, but stays discarded through the next Enter (chela#965 R1):
+/// LATE, typed after the gap with no marker, is never sent; the line after
+/// that Enter is exact and chela is still alive.
 #[test]
 fn e22_a_cancelled_paste_without_an_end_marker_recovers_after_the_idle_bound() {
     let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
@@ -2633,6 +2635,73 @@ fn e22_a_cancelled_paste_without_an_end_marker_recovers_after_the_idle_bound() {
     std::thread::sleep(Duration::from_millis(300));
     session.type_bytes(&[0x03]);
     std::thread::sleep(Duration::from_millis(2600));
+    session.type_bytes(b"LATE\n");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#965: a bracketed paste past the 1 MiB cap is discarded whole through
+/// its end marker: neither the part that arrived nor any later pasted line
+/// (EVIL) is dispatched without Enter, and the next typed prompt is exact.
+/// Perturbation: restore the cap arm's flush and a 1 MiB prompt, then EVIL,
+/// arrive before FRESH.
+#[test]
+fn e23_a_paste_over_the_cap_dispatches_nothing_and_the_next_prompt_is_exact() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done")); 3]);
+    let mut session = PlainSession::start_tty("e23", &url);
+    session.wait_ready();
+    let line = format!("{}\n", "x".repeat(1023));
+    let mut paste = b"\x1b[200~".to_vec();
+    for _ in 0..1100 {
+        paste.extend_from_slice(line.as_bytes());
+    }
+    paste.extend_from_slice(b"EVIL\nEVIL2\n\x1b[201~");
+    session.type_bytes(&paste);
+    std::thread::sleep(Duration::from_millis(600));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#965 R1: an over-cap paste whose end marker never arrives is still
+/// discarded after the idle bound, through the next Enter: neither the rest
+/// that arrived within the bound (EVIL) nor LATE after it is sent.
+/// Perturbation: leave discard mode on the idle timeout and LATE is sent.
+#[test]
+fn e24_an_over_cap_paste_without_an_end_marker_sends_nothing_after_the_idle_bound() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done")); 3]);
+    let mut session = PlainSession::start_tty("e24", &url);
+    session.wait_ready();
+    let line = format!("{}\n", "x".repeat(1023));
+    let mut paste = b"\x1b[200~".to_vec();
+    for _ in 0..1100 {
+        paste.extend_from_slice(line.as_bytes());
+    }
+    paste.extend_from_slice(b"EVIL\n");
+    session.type_bytes(&paste);
+    std::thread::sleep(Duration::from_millis(2800));
+    session.type_bytes(b"LATE\n");
+    std::thread::sleep(Duration::from_millis(300));
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#965 R1: a paste whose closing segment carries its total past the cap
+/// is not sent either. Perturbation: deliver the assembled paste on its end
+/// marker and a 1 MiB prompt arrives before FRESH.
+#[test]
+fn e25_a_closing_segment_over_the_cap_sends_nothing() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done")); 3]);
+    let mut session = PlainSession::start_tty("e25", &url);
+    session.wait_ready();
+    let line = format!("{}\n", "x".repeat(1023));
+    let mut paste = b"\x1b[200~".to_vec();
+    for _ in 0..1024 {
+        paste.extend_from_slice(line.as_bytes());
+    }
+    paste.extend_from_slice(b"EVIL\x1b[201~");
+    session.type_bytes(&paste);
+    std::thread::sleep(Duration::from_millis(600));
     session.type_bytes(b"FRESH\n");
     assert_prompt_completes(&session, "FRESH");
 }

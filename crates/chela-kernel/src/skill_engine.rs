@@ -9,7 +9,7 @@
 //! to interpret differently.
 //!
 //! Deliberately no regex dependency here — the crate sits below chela-tools
-//! in the graph and the grammar (fenced blocks) is a two-state scan.
+//! in the graph and the grammar (CommonMark fenced blocks) is one small lexer.
 
 use std::collections::BTreeMap;
 
@@ -27,12 +27,235 @@ pub enum SkillStep {
     Instruction { text: String, line: usize },
 }
 
+/// A fence opener as CommonMark reads one: at most three spaces of indent,
+/// then three or more of one fence character.
+struct Fence<'a> {
+    ch: u8,
+    len: usize,
+    indent: usize,
+    info: &'a str,
+}
+
+/// One block of skill markdown, from the shared fence lexer.
+enum Block<'a> {
+    /// A line outside any fence.
+    Line { idx: usize, text: &'a str },
+    /// A fenced block: `lines` holds every raw line from the opener through the
+    /// closer (if any); `closed` is false when the fence ran to end of input.
+    /// `not_top` says why the opener is not provably a top-level block (None
+    /// when it is): only a top-level fence may run.
+    Fenced {
+        idx: usize,
+        fence: Fence<'a>,
+        lines: Vec<&'a str>,
+        closed: bool,
+        not_top: Option<String>,
+    },
+}
+
+/// Count of leading spaces; a tab is not a space here, so a tab-indented
+/// fence line is not a fence (CommonMark reads it as indented code).
+fn indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+/// chela#894: the CommonMark opener rule. A backtick fence's info string may
+/// not contain a backtick (that line is inline code, not a fence).
+fn fence_open(line: &str) -> Option<Fence<'_>> {
+    let n = indent(line);
+    if n > 3 {
+        return None;
+    }
+    let rest = &line[n..];
+    let ch = *rest.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch).count();
+    let info = rest[len..].trim_matches([' ', '\t']);
+    if len < 3 || (ch == b'`' && info.contains('`')) {
+        return None;
+    }
+    Some(Fence {
+        ch,
+        len,
+        indent: n,
+        info,
+    })
+}
+
+/// chela#894: the CommonMark closer rule: at most three spaces of indent, the
+/// opener's character at least the opener's length, then only spaces or tabs.
+fn closes(line: &str, open: &Fence<'_>) -> bool {
+    let n = indent(line);
+    if n > 3 {
+        return false;
+    }
+    let rest = &line[n..];
+    let len = rest.bytes().take_while(|&b| b == open.ch).count();
+    len >= open.len && rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// A line that may start a CommonMark HTML block (`<` then a letter, `/`, `!`
+/// or `?`). Over-approximated on purpose: a fence after one is never run.
+fn html_start(line: &str) -> bool {
+    let n = indent(line);
+    let b = line.as_bytes();
+    n <= 3
+        && b.get(n) == Some(&b'<')
+        && b.get(n + 1)
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'))
+}
+
+/// A line that may open a CommonMark container: a block quote (`>`) or a
+/// list item (`-`, `*`, `+`, or 1-9 digits then `.` or `)`, then a space, a
+/// tab or the end of the line). Over-approximated on purpose (a thematic
+/// break `- - -` counts): an indented fence after one is never run.
+fn container_start(line: &str) -> bool {
+    let n = indent(line);
+    let rest = &line.as_bytes()[n..];
+    if n > 3 {
+        return false;
+    }
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let marker = match rest.first() {
+        Some(b'>') => return true,
+        Some(b'-' | b'*' | b'+') => 1,
+        _ if (1..=9).contains(&digits) && matches!(rest.get(digits), Some(b'.' | b')')) => {
+            digits + 1
+        }
+        _ => return false,
+    };
+    matches!(rest.get(marker), None | Some(b' ' | b'\t'))
+}
+
+/// The one fence lexer both [`parse_skill`] and [`count_unrun_bash_blocks`]
+/// use, so what runs and what is reported as not run can never disagree.
+///
+/// chela#894 R1: the lexer is line-based and does not build CommonMark
+/// containers (list items, block quotes), so it decides only what it can
+/// prove. An indented (1-3 space) opener is top level only while no container
+/// has started above it. A fence opener at column 0 is always a top-level
+/// block: a
+/// non-blank column-0 line ends every container, and a fence line is never a
+/// lazy continuation. Container content is always indented (or `>`-prefixed),
+/// so it can make this lexer's fence state differ from CommonMark's only while
+/// an indented (1-3 space) fence is open here; the first line of such a fence
+/// indented less than its opener (where a container may have ended it) makes
+/// every later fence unprovable, as does any HTML block start. An unprovable
+/// fence is never run; it is reported.
+fn blocks(content: &str) -> Vec<Block<'_>> {
+    let mut out = Vec::new();
+    let mut tainted: Option<String> = None;
+    let mut container: Option<usize> = None;
+    let mut lines = content.lines().enumerate();
+    while let Some((idx, line)) = lines.next() {
+        let Some(fence) = fence_open(line) else {
+            if tainted.is_none() && html_start(line) {
+                tainted = Some(format!("after HTML at line {}", idx + 1));
+            }
+            if container.is_none() && container_start(line) {
+                container = Some(idx);
+            }
+            out.push(Block::Line { idx, text: line });
+            continue;
+        };
+        let not_top = match &tainted {
+            Some(why) => Some(why.clone()),
+            None => container
+                .filter(|_| fence.indent > 0)
+                .map(|c| format!("indented after the list or quote at line {}", c + 1)),
+        };
+        let mut raw = vec![line];
+        let mut closed = false;
+        for (inner_idx, inner) in lines.by_ref() {
+            raw.push(inner);
+            if tainted.is_none()
+                && fence.indent > 0
+                && !inner.trim().is_empty()
+                && indent(inner) < fence.indent
+            {
+                tainted = Some(format!(
+                    "after the indented fence at line {} ends at line {}",
+                    idx + 1,
+                    inner_idx + 1
+                ));
+            }
+            if closes(inner, &fence) {
+                closed = true;
+                break;
+            }
+        }
+        out.push(Block::Fenced {
+            idx,
+            fence,
+            lines: raw,
+            closed,
+            not_top,
+        });
+    }
+    out
+}
+
+/// The `bash … run` marker on an info string: first token exactly `bash`, a
+/// later token exactly `run`.
+fn has_run_marker(info: &str) -> bool {
+    let mut tokens = info.split_whitespace();
+    tokens.next() == Some("bash") && tokens.any(|token| token == "run")
+}
+
+/// Whether a fenced block is one chela runs: a closed, provably top-level
+/// fence of exactly three backticks carrying the run marker. A longer or tilde
+/// fence, one left open to end of input, or one not provably top level is
+/// shown to the model as text, never run (chela#894: fail closed on anything
+/// but the documented form).
+fn is_runnable(fence: &Fence<'_>, closed: bool, not_top: Option<&String>) -> bool {
+    closed && not_top.is_none() && fence.ch == b'`' && fence.len == 3 && has_run_marker(fence.info)
+}
+
+/// A line that reads as a `bash run` fence opener once any container prefix
+/// (spaces, tabs, `>`, list markers) is stripped: what a reader would take for
+/// a run block wherever it sits.
+fn looks_like_run_opener(line: &str) -> bool {
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = rest.strip_prefix('>') {
+            rest = after;
+            continue;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let marker = match rest.as_bytes().get(digits) {
+            Some(b'-' | b'*' | b'+') if digits == 0 => 1,
+            Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+            _ => break,
+        };
+        match rest.as_bytes().get(marker) {
+            Some(b' ' | b'\t') => rest = &rest[marker..],
+            _ => break,
+        }
+    }
+    fence_open(rest).is_some_and(|fence| has_run_marker(fence.info))
+}
+
+/// Whether a block looks like bash to a reader: first info token starts with
+/// `bash`, any case.
+fn looks_like_bash(fence: &Fence<'_>) -> bool {
+    fence
+        .info
+        .split_whitespace()
+        .next()
+        .is_some_and(|first| first.to_ascii_lowercase().starts_with("bash"))
+}
+
 /// Parse skill markdown into an ordered step sequence.
 ///
-/// Only a fence whose info string is `bash` followed by the token `run`
-/// (```` ```bash run ````) becomes a [`SkillStep::Bash`]; everything else —
-/// including a plain ```` ```bash ```` block — becomes
-/// [`SkillStep::Instruction`].
+/// Only a closed, top-level fence of exactly three backticks whose info string
+/// is `bash` followed by the token `run` (```` ```bash run ````) becomes a
+/// [`SkillStep::Bash`]; everything else — including a plain ```` ```bash ````
+/// block, a ```` ```bash run ```` shown inside a longer or tilde fence, and an
+/// unclosed run fence — becomes [`SkillStep::Instruction`]. Fences follow
+/// CommonMark (chela#894), so a nested example never closes its outer fence.
 ///
 /// Running is opt-in (SO#1603): skills written for Claude Code use ```bash
 /// blocks as TEMPLATES the agent fills in (`<skill dir>`, `{NUMBER}`) and
@@ -43,7 +266,6 @@ pub enum SkillStep {
 #[must_use]
 pub fn parse_skill(content: &str) -> Vec<SkillStep> {
     let mut steps = Vec::new();
-    let mut lines = content.lines().enumerate().peekable();
     let mut prose = String::new();
     let mut prose_start = 0usize;
 
@@ -57,48 +279,35 @@ pub fn parse_skill(content: &str) -> Vec<SkillStep> {
         prose.clear();
     };
 
-    while let Some((line_no, line)) = lines.next() {
-        let trimmed = line.trim_start();
-        if is_runnable_bash_fence(trimmed) {
-            flush_prose(&mut steps, &mut prose, prose_start);
-            let bash_line = line_no;
-            let mut code = String::new();
-            for (_, inner) in lines.by_ref() {
-                if inner.trim_start().starts_with("```") {
-                    break;
+    for block in blocks(content) {
+        let (idx, raw) = match block {
+            Block::Fenced {
+                idx,
+                fence,
+                lines,
+                closed,
+                not_top,
+            } if is_runnable(&fence, closed, not_top.as_ref()) => {
+                flush_prose(&mut steps, &mut prose, prose_start);
+                // Body = every line between the opener and the closer.
+                let code = lines[1..lines.len() - 1].join("\n");
+                if !code.trim().is_empty() {
+                    // idx is the 0-based line of the opening fence; +1 makes it
+                    // the 1-based line users see in editors.
+                    steps.push(SkillStep::Bash {
+                        code,
+                        line: idx + 1,
+                    });
                 }
-                if !code.is_empty() {
-                    code.push('\n');
-                }
-                code.push_str(inner);
+                continue;
             }
-            if !code.trim().is_empty() {
-                steps.push(SkillStep::Bash {
-                    code,
-                    // bash_line is the 0-based enumerate index of the fence;
-                    // +1 makes it the 1-based line users see in editors.
-                    line: bash_line + 1,
-                });
-            }
-        } else if trimmed.starts_with("```") {
-            // Non-bash fenced block: consumed as prose so its fence lines and
-            // body stay together in ONE Instruction step.
-            if prose.is_empty() {
-                prose_start = line_no;
-            }
-            prose.push_str(line);
-            prose.push('\n');
-            for (_, inner) in lines.by_ref() {
-                prose.push_str(inner);
-                prose.push('\n');
-                if inner.trim_start().starts_with("```") {
-                    break;
-                }
-            }
-        } else {
-            if prose.is_empty() {
-                prose_start = line_no;
-            }
+            Block::Fenced { idx, lines, .. } => (idx, lines),
+            Block::Line { idx, text } => (idx, vec![text]),
+        };
+        if prose.is_empty() {
+            prose_start = idx;
+        }
+        for line in raw {
             prose.push_str(line);
             prose.push('\n');
         }
@@ -107,39 +316,19 @@ pub fn parse_skill(content: &str) -> Vec<SkillStep> {
     steps
 }
 
-/// Whether an opening fence line (already left-trimmed) marks a bash block the
-/// author asked chela to run: info string first token `bash`, and a later
-/// whitespace-separated token exactly `run`.
-fn is_runnable_bash_fence(trimmed: &str) -> bool {
-    let Some(info) = trimmed.strip_prefix("```") else {
-        return false;
-    };
-    let mut tokens = info.split_whitespace();
-    tokens.next() == Some("bash") && tokens.any(|token| token == "run")
-}
-
 /// SO#1603 review R1: how many fenced blocks look like bash (first info token
-/// starts with `bash`, any case) but are not marked `run`, so were not run.
-/// Same two-state fence scan as [`parse_skill`]: a fence line that closes a
-/// block is never counted as an opening one.
+/// starts with `bash`, any case) but were not run. chela#894: counted from the
+/// same lexer as [`parse_skill`], so a block is counted exactly when it looks
+/// like bash and is not a step.
 #[must_use]
 pub fn count_unrun_bash_blocks(content: &str) -> usize {
-    let (mut count, mut in_fence) = (0, false);
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        let Some(info) = trimmed.strip_prefix("```") else {
-            continue;
-        };
-        in_fence = !in_fence;
-        let first = info.split_whitespace().next().unwrap_or("");
-        if in_fence
-            && first.to_ascii_lowercase().starts_with("bash")
-            && !is_runnable_bash_fence(trimmed)
-        {
-            count += 1;
-        }
-    }
-    count
+    blocks(content)
+        .iter()
+        .filter(|block| {
+            matches!(block, Block::Fenced { fence, closed, not_top, .. }
+                if looks_like_bash(fence) && !is_runnable(fence, *closed, not_top.as_ref()))
+        })
+        .count()
 }
 
 /// The note a skill result carries when [`count_unrun_bash_blocks`] is
@@ -152,6 +341,68 @@ pub fn unrun_bash_note(count: usize) -> Option<String> {
              ```bash run executes. The others are templates; fill them in and run them with \
              the bash tool if the task needs them."
         )
+    })
+}
+
+/// chela#894: the note a skill result carries for its unrun bash blocks,
+/// naming (by 1-based line) every line that reads as a ```` ```bash run ````
+/// opener but did not run: an unclosed, longer or tilde fence, one not
+/// provably top level (indented, in a list item or quote, after HTML), and one
+/// nested inside another fence. Those are the author's likely mistakes, so
+/// they are surfaced, never silently run or skipped.
+#[must_use]
+pub fn skill_scan_note(content: &str) -> Option<String> {
+    let mut marked = Vec::new();
+    for block in blocks(content) {
+        match block {
+            Block::Fenced {
+                idx,
+                fence,
+                lines,
+                closed,
+                not_top,
+            } => {
+                if has_run_marker(fence.info) && !is_runnable(&fence, closed, not_top.as_ref()) {
+                    let why = match not_top {
+                        _ if !closed => "unclosed".to_string(),
+                        _ if fence.ch != b'`' || fence.len != 3 => "not a ``` fence".to_string(),
+                        Some(why) => why,
+                        None => "not run".to_string(),
+                    };
+                    marked.push(format!("line {} ({why})", idx + 1));
+                }
+                let body_end = if closed { lines.len() - 1 } else { lines.len() };
+                for (offset, inner) in lines[1..body_end].iter().enumerate() {
+                    if looks_like_run_opener(inner) {
+                        marked.push(format!(
+                            "line {} (inside the fence at line {})",
+                            idx + offset + 2,
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+            Block::Line { idx, text } if looks_like_run_opener(text) => {
+                marked.push(format!(
+                    "line {} (in a list item, quote or indented code)",
+                    idx + 1
+                ));
+            }
+            Block::Line { .. } => {}
+        }
+    }
+    let note = unrun_bash_note(count_unrun_bash_blocks(content));
+    if marked.is_empty() {
+        return note;
+    }
+    let tail = format!(
+        "Marked run but not run: {}. Only a closed ```bash run fence at column 0, outside \
+         every other block, runs.",
+        marked.join(", ")
+    );
+    Some(match note {
+        Some(note) => format!("{note} {tail}"),
+        None => format!("[chela] {tail}"),
     })
 }
 
@@ -282,8 +533,8 @@ pub fn args_map_from(args: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        args_map_from, count_unrun_bash_blocks, parse_skill, substitute_args, unrun_bash_note,
-        SkillStep,
+        args_map_from, count_unrun_bash_blocks, parse_skill, skill_scan_note, substitute_args,
+        unrun_bash_note, SkillStep,
     };
 
     #[test]
@@ -488,5 +739,190 @@ mod tests {
         assert_eq!(count_unrun_bash_blocks("```text\nx\n```bash\n"), 0);
         assert!(unrun_bash_note(0).is_none());
         assert!(unrun_bash_note(2).is_some_and(|n| n.contains("2 bash block(s)")));
+    }
+
+    // chela#894 AC1: a run block shown inside a longer fence is part of that
+    // fence's text. Perturbation: close on any ``` line and `echo nested` runs.
+    #[test]
+    fn nested_run_fence_in_longer_fence_is_text() {
+        let md = "Example:\n\n````markdown\n```bash run\necho nested\n```\n````\nDone.\n";
+        assert!(bash_codes(md).is_empty(), "{:?}", parse_skill(md));
+        let steps = parse_skill(md);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(matches!(&steps[0], SkillStep::Instruction { text, .. }
+            if text.contains("echo nested") && text.ends_with("Done.")));
+        let tilde = "~~~\n```bash run\necho nested\n```\n~~~\n```bash run\nreal\n```\n";
+        assert_eq!(bash_codes(tilde), vec!["real"]);
+    }
+
+    // chela#894 AC1: only a three-backtick fence runs; a tilde or longer fence
+    // with the marker is text and is counted as not run.
+    #[test]
+    fn tilde_and_long_fences_never_run() {
+        for md in [
+            "~~~bash run\necho no\n~~~\n",
+            "````bash run\necho no\n````\n",
+            "\t```bash run\necho no\n```\n",
+            "    ```bash run\necho no\n```\n",
+        ] {
+            assert!(bash_codes(md).is_empty(), "{md:?} must not run");
+        }
+        assert_eq!(count_unrun_bash_blocks("~~~bash run\na\n~~~\n"), 1);
+        assert_eq!(count_unrun_bash_blocks("````bash run\na\n````\n"), 1);
+    }
+
+    // chela#894 AC1: an unclosed run fence runs to end of input in CommonMark;
+    // chela never runs it and names its line in the note.
+    #[test]
+    fn unclosed_run_fence_never_runs_and_is_reported() {
+        let md = "Intro\n\n```bash run\nrm -rf ~/x\nmore\n";
+        assert!(bash_codes(md).is_empty(), "{:?}", parse_skill(md));
+        assert!(parse_skill(md)
+            .iter()
+            .any(|s| matches!(s, SkillStep::Instruction { text, .. } if text.contains("rm -rf"))));
+        assert_eq!(count_unrun_bash_blocks(md), 1);
+        let note = skill_scan_note(md).expect("an unclosed run fence is reported");
+        assert!(note.contains("line 3 (unclosed)"), "{note}");
+        let long = skill_scan_note("````bash run\na\n````\n").expect("note");
+        assert!(long.contains("line 1 (not a ``` fence)"), "{long}");
+        assert!(skill_scan_note("```bash run\na\n```\n").is_none());
+        assert!(skill_scan_note("```bash\na\n```\n").is_some_and(|n| !n.contains("Marked")));
+    }
+
+    // chela#894 AC1: the CommonMark closer rules.
+    #[test]
+    fn closer_rules_follow_commonmark() {
+        // A closer with trailing info is body, not a closer: the fence stays
+        // open to EOF, so nothing runs.
+        assert!(bash_codes("```bash run\na\n```bash\n").is_empty());
+        // A tilde line does not close a backtick fence.
+        assert!(bash_codes("```bash run\na\n~~~\n").is_empty());
+        // Four spaces of indent is not a closer.
+        assert!(bash_codes("```bash run\na\n    ```\n").is_empty());
+        // A longer closer and trailing whitespace close it.
+        assert_eq!(bash_codes("```bash run\na\n`````  \n"), vec!["a"]);
+        assert_eq!(bash_codes("```bash run\na\n   ```\t\n"), vec!["a"]);
+        // A backtick in a backtick info string is inline code, not a fence.
+        assert!(bash_codes("```bash run `x`\na\n```\n").is_empty());
+        // CRLF input closes like LF.
+        assert_eq!(bash_codes("```bash run\r\na\r\n```\r\n"), vec!["a"]);
+    }
+
+    // chela#894 R1 (Critical): only a provably top-level fence runs. A fence
+    // in a list item, a block quote, indented code, after an indented fence a
+    // container may have ended, or after HTML never runs, and each is named.
+    #[test]
+    fn only_a_top_level_fence_runs_and_every_other_run_opener_is_named() {
+        let never: [(&str, &str); 12] = [
+            ("- item\n  ```bash run\n  echo list\n  ```\n", "line 2"),
+            ("1. item\n\n   ```bash run\n   echo ol\n   ```\n", "line 3"),
+            ("> ```bash run\n> echo quote\n> ```\n", "line 1"),
+            ("- ```bash run\n  echo marker\n  ```\n", "line 1"),
+            (
+                "text\n\n    ```bash run\n    echo code\n    ```\n",
+                "line 3",
+            ),
+            ("- a\n\n   ```bash run\necho one-space\n```\n", "line 3"),
+            ("````md\n```bash run\necho wrapped\n```\n````\n", "line 2"),
+            ("~~~\n```bash run\necho tilde\n```\n~~~\n", "line 2"),
+            ("```bash run\necho trailing\n``` x\n", "line 1 (unclosed)"),
+            ("```bash run\necho short\n``\n", "line 1 (unclosed)"),
+            (
+                "<div>\n\n```bash run\necho html\n```\n",
+                "line 3 (after HTML at line 1)",
+            ),
+            // A container ends the indented fence at the column-0 line; the
+            // column-0 fence after it would be top level in CommonMark, but
+            // this lexer cannot prove which, so it does not run.
+            (
+                "- a\n  ````\n````\n```bash run\necho desync\n```\n````\n",
+                "line 4",
+            ),
+        ];
+        for (md, line) in never {
+            assert!(
+                bash_codes(md).is_empty(),
+                "{md:?} must not run: {:?}",
+                parse_skill(md)
+            );
+            let note = skill_scan_note(md).unwrap_or_default();
+            assert!(note.contains(line), "{md:?}: {note}");
+        }
+        // The documented form still runs, also after a nested list fence a
+        // container cannot have ended, with CRLF, a longer closer, and the
+        // info string spaced either way. `bashrun` is not the marker.
+        for (md, code) in [
+            ("```bash run\necho a\n```\n", "echo a"),
+            (" ```bash run\necho one-space\n ```\n", "echo one-space"),
+            ("```bash run\r\necho crlf\r\n```\r\n", "echo crlf"),
+            ("```bash run\necho long\n`````\n", "echo long"),
+            ("```bash  run\necho two\n```\n", "echo two"),
+            ("``` bash run\necho lead\n```\n", "echo lead"),
+            (
+                "1. x\n   ```bash\n   tmpl\n   ```\n\n```bash run\necho after\n```\n",
+                "echo after",
+            ),
+        ] {
+            assert_eq!(bash_codes(md), vec![code], "{md:?}");
+        }
+        assert!(bash_codes("```bashrun\necho no\n```\n").is_empty());
+        assert!(
+            skill_scan_note("```bashrun\necho no\n```\n").is_some_and(|n| !n.contains("Marked"))
+        );
+    }
+
+    // chela#894 R1: a run opener nested inside an outer fence is reported
+    // with its own line, whatever the outer fence's language.
+    #[test]
+    fn a_run_opener_inside_another_fence_is_reported_by_line() {
+        let md = "Intro\n\n````text\nx\n```bash run\necho nested\n```\n````\n";
+        assert!(bash_codes(md).is_empty());
+        let note = skill_scan_note(md).expect("nested run opener reported");
+        assert!(
+            note.contains("line 5 (inside the fence at line 3)"),
+            "{note}"
+        );
+        let unclosed = "```text\n```bash run\n";
+        assert!(skill_scan_note(unclosed)
+            .is_some_and(|n| n.contains("line 2 (inside the fence at line 1)")));
+    }
+
+    // chela#894 AC3: the count is exactly the bash-looking blocks that are not
+    // steps, for every fixture above.
+    #[test]
+    fn unrun_count_matches_scanner() {
+        for md in [
+            "````markdown\n```bash run\nx\n```\n````\n",
+            "```bash\na\n```\n```bash run\nb\n```\n~~~bash run\nc\n~~~\n",
+            "```bash run\nopen\n",
+            "```text\n```bash run\n```\n```bash run\nz\n```\n",
+        ] {
+            let fences = md
+                .lines()
+                .filter(|l| l.starts_with("```bash") || l.starts_with("~~~bash"))
+                .count();
+            let ran = bash_codes(md).len();
+            let counted = count_unrun_bash_blocks(md);
+            // Every top-level bash-looking opener is either a step or counted;
+            // nested lines are neither.
+            assert!(
+                ran + counted <= fences,
+                "{md:?}: {ran}+{counted} > {fences}"
+            );
+        }
+        assert_eq!(
+            count_unrun_bash_blocks("````markdown\n```bash run\nx\n```\n````\n"),
+            0
+        );
+        let md = "```text\n```bash run\n```\n```bash run\nz\n```\n";
+        assert_eq!(
+            (bash_codes(md), count_unrun_bash_blocks(md)),
+            (vec!["z".to_string()], 0)
+        );
+        let md = "```bash\na\n```\n```bash run\nb\n```\n~~~bash run\nc\n~~~\n";
+        assert_eq!(
+            (bash_codes(md), count_unrun_bash_blocks(md)),
+            (vec!["b".to_string()], 2)
+        );
     }
 }
