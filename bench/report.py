@@ -5,8 +5,10 @@
 
 Per task x arm pass counts, per-arm totals, wall median/p95, tokens, cost and cache-hit %, and
 the paired deltas between each pair of neighbouring --arms (labelled harness or model gap only
-for a known pair). Skipped and errored runs (load gate, env_missing, harness error) are excluded
-from the counts, counted per arm and listed.
+for a known pair). Skipped runs and runs that errored before the harness started (load gate,
+env_missing) are excluded from the counts, counted per arm and listed; an error or skip once it
+started (harness_started, or an exit code) is a counted fail and weakens the run, and a record
+with an error or skip must have passed false.
 
 Input is validated per line and fails with file:line: passed, task_id, rep, harness and the
 numeric fields; the comparison keys by type (turn_cap a positive integer, the timeout a finite
@@ -34,6 +36,8 @@ import statistics
 import sys
 from pathlib import Path
 
+from scope_exempt import arm_prefixes, is_scope_exempt
+
 DEFAULT_ARMS = ["claude-code", "chela-native", "chela-glm"]
 # A delta is labelled only for a pair that differs in exactly one known thing.
 GAP_LABELS = {("claude-code", "chela-native"): "harness gap",
@@ -50,10 +54,9 @@ METRIC_KEYS = {"passed", "wall_secs", "tokens", "cost_usd", "subagent_cost_usd",
                "api_calls"}
 EXCLUSION_KEYS = {"skipped", "error"}  # the run leaves the counts and is listed
 INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harness_version",
-             "load1_at_start", "fixture_claude_files", "edit_diff", "stream_event_counts",
-             "heartbeat_max_interval_s", "scope_exempt_changes", "scope_exempt_count",
-             "scope_exempt_removed", "mcp_server_count", "skill_count", "metrics_source",
-             "api_calls_kind", "permission_denials", "traceback", "edit_diff_withheld",
+             "harness_started", "load1_at_start", "fixture_claude_files", "edit_diff",
+             "stream_event_counts", "heartbeat_max_interval_s", "scope_exempt_count",
+             "scope_exempt_removed", "mcp_server_count", "metrics_source", "api_calls_kind", "permission_denials", "traceback", "edit_diff_withheld",
              "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep"}
 
 
@@ -104,6 +107,27 @@ def _model_reported(v, r):
     return None if type(v) is type(m) and v == m else f"model_reported={v}"
 
 
+def _exempt_changes(v, r):
+    # changes the scope check skipped: a by-product run.py declares for this arm
+    # (scope_exempt.py: the arm's own state dirs, __pycache__, node_modules/.vitest-cache) is
+    # normal; any other recorded change is surfaced. The list is a sample of scope_exempt_count
+    # changes (load() checks both types, and no duplicates): a change the sample does not show,
+    # an empty or absent sample included, is unknown.
+    v = v or []
+    other = [f for f in v if not is_scope_exempt(f, arm_prefixes(r.get("harness")))]
+    if other:
+        return f"scope_exempt_changes={len(other)}"
+    n = r.get("scope_exempt_count")
+    if n is None:
+        return "scope_exempt_changes=unknown" if v else None
+    return "scope_exempt_changes=unknown" if n > len(v) else None
+
+
+def _chela_skills(v, r):
+    # chela runs with a clean $CHELA_HOME, so a skill there is config; Claude Code bundles skills
+    return f"skill_count={v}" if v and str(r.get("harness", "")).startswith("chela") else None
+
+
 VERIFY_INCONCLUSIVE = ("VERIFY_TIMEOUT", "REJECTED_CMD", "UNREADABLE_AFTER_RUN",
                        "EXEMPT_DIR_NOT_REMOVED")
 
@@ -145,6 +169,8 @@ WEAKENING = [
     ("unserializable_keys", "run", _set("unserializable_keys")),
     ("unserializable_error", "run", _valued("unserializable_error")),
     ("infra_signature", "run", _set("infra_signature")),
+    ("scope_exempt_changes", "run", _exempt_changes),
+    ("skill_count", "run", _chela_skills),
     ("harness_sha256", "arm", None),
     ("model", "arm", None),
     ("model_reported", "arm", None),
@@ -214,6 +240,23 @@ def _invalid(rec):
             return f"'{k}' must be {what} (or null)"
     if "stream_data_complete" in rec and not isinstance(rec["stream_data_complete"], bool):
         return "'stream_data_complete' must be true or false"
+    if "harness_started" in rec and rec["harness_started"] is not True:
+        return "'harness_started' must be true"
+    sample, n = rec.get("scope_exempt_changes"), rec.get("scope_exempt_count")
+    if sample is not None and (not isinstance(sample, list)
+                               or not all(isinstance(f, str) for f in sample)):
+        return "'scope_exempt_changes' must be a list of strings"
+    if sample is not None and len(set(sample)) != len(sample):
+        # run.py samples distinct paths: a repeat would stand in for an unsampled change
+        return "'scope_exempt_changes' repeats a path"
+    if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n < 0):
+        return "'scope_exempt_count' must be an integer >= 0"
+    if n is not None and sample is not None and n < len(sample):
+        return "'scope_exempt_count' is smaller than its sample 'scope_exempt_changes'"
+    if (rec.get("error") or rec.get("skipped")) and rec["passed"] is not False:
+        # run.py writes passed false with every error or skip; a pass beside one is a
+        # contradiction that would count as a pass once it is a counted fail (chela#777 item 6)
+        return "a record with an 'error' or 'skipped' must have 'passed' false"
     return None
 
 
@@ -342,6 +385,12 @@ def flags(r):
     """The record's own signals that the run may not be a fair measurement."""
     out = [label for key, scope, check in WEAKENING if scope == "run"
            for label in [check(r.get(key), r)] if label]
+    if _start_unknown(r):
+        out.append("redaction_failed_start_unknown")
+    elif r.get("error") and not _excluded(r):
+        out.append("error_after_harness_start")
+    if r.get("skipped") and not _excluded(r):
+        out.append("skipped_after_harness_start")
     return out + [f"unclassified_key={k}" for k in r if k not in CLASSIFIED]
 
 
@@ -383,8 +432,25 @@ def empty_arms(recs, arms):
     return [a for a in arms if not any(r.get("harness") == a and not _excluded(r) for r in recs)]
 
 
+def _started(r):
+    # run.py sets harness_started once Popen returns, before anything else can fail; an exit
+    # code also proves it (records written before harness_started existed)
+    return r.get("harness_started") is True or "harness_exit_code" in r
+
+
+def _start_unknown(r):
+    # run.py's redaction_failed fallback replaces a record that would leak a value; it keeps the
+    # start and exit markers, but a fallback without them may still be a run that started
+    # (an older driver dropped them). Never excluded: a counted fail that weakens the run.
+    return r.get("error") == "redaction_failed" and not _started(r)
+
+
 def _excluded(r):
-    return bool(r.get("skipped")) or bool(r.get("error"))
+    """Skipped, or errored, before the harness started. Once it started, an error (or a skip)
+    is a counted fail with a weakening flag: excluding it would hide a failure. So is a
+    redaction_failed record that does not show whether it started."""
+    return ((bool(r.get("skipped")) or bool(r.get("error"))) and not _started(r)
+            and not _start_unknown(r))
 
 
 def _cost(r):
@@ -395,8 +461,13 @@ def _cost(r):
     return c + (s if isinstance(s, (int, float)) and not isinstance(s, bool) else 0)
 
 
+PARTIAL_COST = ("subagent_cost_missing", "metrics_partial", "usage_missing_calls",
+                "unpriced_calls")
+
+
 def _cost_complete(r):
-    return _cost(r) is not None and not r.get("subagent_cost_missing")
+    return (_cost(r) is not None and not any(r.get(k) for k in PARTIAL_COST)
+            and r.get("stream_data_complete") is not False)
 
 
 def _p95(xs):

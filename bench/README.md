@@ -62,9 +62,11 @@ seconds, the run is recorded as `skipped: load`. Harnesses run under `nice` (`--
 `report.py` prints pass counts per task and arm, per-arm wall time, tokens and cost, and the
 paired deltas between each pair of neighbouring `--arms`. A pair is labelled harness gap or model gap
 only when it differs in exactly one of the two (for example claude-code − chela-native). A delta compares only the
-reps where both arms have a counted run, and prints that n. Skipped and errored runs are left
-out of the counts but shown per arm. Cost shows `-` when no run reported one and `*` when some
-runs did not report a full cost; `$ per pass` uses only the runs with a full cost. Wall statistics
+reps where both arms have a counted run, and prints that n. Skipped runs and runs that errored
+before the harness ran are left out of the counts but shown per arm. Cost shows `-` when no run
+reported one and `*` when some runs did not report a full cost (a missing subagent cost, partial
+metrics, unpriced or usage-less calls, an incomplete stream); `$ per pass` uses only the runs
+with a full cost. Wall statistics
 over fewer runs than were counted say so ("(2 of 3 runs)"). Every record is validated (`passed`,
 `task_id`, `rep`, `harness` and the numeric fields, which must be at most 10^15), and a bad one
 stops the report with its file:line. A record with no `rep` (the files before November 2026) is
@@ -87,7 +89,11 @@ The driver stops before the first run, with a non-zero exit, in these cases:
 
 An infra failure of one run (OSError, ValueError, RuntimeError, subprocess error) is recorded as
 `error: infra_error:...` with its traceback, and keeps whatever the run had measured (cost,
-tokens, exit code); `report.py` shows that cost as "excluded cost". A file the run left
+tokens, exit code). `run.py` sets `harness_started: true` as soon as the harness process is
+spawned. When the record has it, or the harness exit code, `report.py` counts the run as a fail
+flagged `error_after_harness_start` (a skip there is flagged `skipped_after_harness_start`);
+otherwise it is excluded and its cost shows as "excluded cost". A record with an error or a skip
+must have `passed: false`, or the report stops. A file the run left
 unreadable fails the run (`UNREADABLE_AFTER_RUN`), never an infra error. Any other exception is
 a driver bug and stops the campaign; run as a script, its message and traceback are printed
 redacted and the exit is 1. The JSONL always ends with a `campaign_end` trailer, which
@@ -117,7 +123,9 @@ found that together cover every character of it, the text is exposed. It applies
 when one file was already withheld whole), and to the whole record, across all its fields (a
 version line ending in the start of a value and a model field holding the rest). A record that
 fails it, or still holds a value in any other way, is replaced by a bare `redaction_failed`
-record (`task_id`, `harness`, `rep`). The check fails closed, so a record whose text happens to
+record (`task_id`, `harness`, `rep`, and the start and exit markers when they are a `true` and
+integers). `report.py` never excludes a `redaction_failed` record without those markers: it is a
+counted fail flagged `redaction_failed_start_unknown`. The check fails closed, so a record whose text happens to
 cover a value (an `env_pass` URL quoted in a diff, say) is lost rather than written.
 
 **Threat model.** Redaction protects against accidental and naively split leaks: contiguous
@@ -140,13 +148,23 @@ fair-comparison invariant holds for the counted runs of the reported arms, one a
   and a `null` one differ); a claude-code* or chela* run needs both model identities;
 - no run carries a weakening signal (a non-zero or unknown exit, a timeout or stall, partial or
   missing metrics, stream parse errors, no sandbox, a reported model that is not the configured
-  one, an inconclusive verify, ...) or a record key `report.py` does not classify.
+  one, an inconclusive verify, an error after the harness ran, a scope-exempt change that is
+  not a by-product `run.py` declares for that arm or more changes counted than sampled, a skill
+  on a chela arm, ...) or a record key `report.py` does not classify. The by-products (each
+  arm's own state dirs, `__pycache__`, `node_modules/.vitest-cache`) are one definition in
+  `scope_exempt.py`, which both scripts import. `test_record_key_scan_*` checks statically that
+  every key `run.py` writes has a class; a write whose key it cannot read (a computed key, a
+  `**` spread, a non-literal value, an alias of the record, a call that is handed it, `setattr`,
+  the exception's `bench_partial_rec`) fails unless pinned in `NON_LITERAL_OK`, and a pinned entry
+  that no longer occurs fails too. A `for` loop over a literal tuple of names is read as those
+  names.
 
 Agreement alone is not enough: present values are checked by type first, and a bad one stops
 the report with its file:line (`turn_cap` a positive integer, `task_timeout_secs` a finite
 positive number, the three hashes 64 lowercase hex digits, `sandbox` and `stream_data_complete`
 booleans, `model`/`model_reported` non-empty strings, `harness_exit_code` and
-`harness_reported_exit_code` integers, never booleans; `null` means unknown and weakens the run).
+`harness_reported_exit_code` integers, never booleans, `scope_exempt_changes` a list of distinct strings
+and `scope_exempt_count` an integer no smaller than it; `null` means unknown and weakens the run).
 So do a duplicate key in one object, a bare `NaN`/`Infinity` and an integer past the JSON
 parser's digit limit. `fixture_sha256` hashes every fixture file in full with its executable bits,
 and every directory, empty ones included (the scope hashes read only the head of a file over

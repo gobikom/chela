@@ -16,6 +16,8 @@ import argparse, difflib, hashlib, json, math, os, shlex, shutil, signal, subpro
 import re, stat, traceback
 from pathlib import Path
 
+from scope_exempt import ALL_EXEMPT_PREFIXES, arm_prefixes, is_scope_exempt
+
 try:
     import yaml
 except ImportError:
@@ -123,35 +125,15 @@ TREE_HASH_MAX = 64 * 1024 * 1024  # files larger: size+head hashed, never fully 
 HARNESS_PROFILES = {
     "claude-code":     {"rw": [], "ro": ["~/.npm-global"]},
     "claude-code-glm": {"rw": [], "ro": ["~/.npm-global"]},
-    # chela's bash tool sets HOME/TMPDIR to <cwd>/.sandbox-home and <cwd>/.sandbox-tmp
-    # (claw-code runtime bash.rs, sandbox.rs), so npm/node caches land in the workdir.
-    # Exempt from scope, but recorded in scope_exempt_changes like .codex/.
-    "chela-native":    {"rw": [], "ro": [], "ro_chela_bin": True,
-                        "scope_exempt": [".sandbox-home/", ".sandbox-tmp/"]},
-    "chela-glm":       {"rw": [], "ro": [], "ro_chela_bin": True,
-                        "scope_exempt": [".sandbox-home/", ".sandbox-tmp/"]},
-    "codex":       {"rw": ["~/.codex"], "ro": ["~/.npm-global"],
-                    "scope_exempt": [".codex/"]},
+    # The arms' scope-exempt state dirs live in scope_exempt.py, shared with report.py.
+    "chela-native":    {"rw": [], "ro": [], "ro_chela_bin": True},
+    "chela-glm":       {"rw": [], "ro": [], "ro_chela_bin": True},
+    "codex":       {"rw": ["~/.codex"], "ro": ["~/.npm-global"]},
     "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
-                    "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"],
-                    "scope_exempt": [".thclaws/"]},
+                    "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"]},
     "chela-agent-sdk": {"rw": [], "ro": ["~/.claude/.credentials.json", CHELA_AGENT_SDK_BIN]},
 }
 DEFAULT_PROFILE = {"rw": [], "ro": []}
-# Every harness's scope_exempt prefix. Tasks may not name or ship paths under any of them (#779).
-ALL_EXEMPT_PREFIXES = tuple(sorted({p for prof in HARNESS_PROFILES.values()
-                                    for p in prof.get("scope_exempt", ())}))
-
-def is_scope_exempt(f, prefixes):
-    """Changes the scope check skips (but records): the harness's own state dirs; __pycache__
-    at any depth, written whenever a fixture .py runs; and node_modules/.vitest-cache, written
-    whenever vitest runs (#795). Other node_modules edits (a patched dependency) still count."""
-    if prefixes and f.startswith(tuple(prefixes)):
-        return True
-    parts = f.split("/")
-    if "__pycache__" in parts:
-        return True
-    return any(a == "node_modules" and b == ".vitest-cache" for a, b in zip(parts, parts[1:]))
 
 def fixture_exempt_paths(task, fixture_root):
     """Fixture files under a harness scope_exempt prefix: the scope check would never see an
@@ -610,6 +592,9 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 start_new_session=True)
+        # from here the harness may have done work: a later failure is a counted fail, never
+        # an exclusion (chela#777 item 6), so the record says so before anything else can fail
+        rec["harness_started"] = True
         os.set_blocking(proc.stdout.fileno(), False)
         last_output = time.time()
         stream_chunks = []
@@ -733,7 +718,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             # harness-internal state dirs (e.g. .thclaws/) are not task edits —
             # but NEVER silently: exempted changes are recorded in the JSONL so
             # anomalies under these prefixes stay visible (review PR#13 issue 1)
-            exempt = tuple(HARNESS_PROFILES.get(harness, {}).get("scope_exempt", ()))
+            exempt = arm_prefixes(harness)
             def _is_exempt(f):
                 return is_scope_exempt(f, exempt)
             exempted = sorted(f for f in changed if _is_exempt(f))
@@ -755,7 +740,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         # verify (grep -r). The scope check above has already recorded them (for a task with
         # allowed_edits); delete them before verify, whatever the task (chela#779).
         removed = []
-        for pfx in HARNESS_PROFILES.get(harness, {}).get("scope_exempt", ()):
+        for pfx in arm_prefixes(harness):
             d = workdir / pfx.rstrip("/")
             if not os.path.lexists(d):
                 continue
@@ -978,6 +963,12 @@ def serialize_record(rec, secrets=None):
     if not _leaks(line, secrets):
         return line
     ident = {k: body[k] for k in ("task_id", "harness", "rep") if k in body}
+    # the lifecycle markers say whether the harness started, so report.py counts a late failure
+    # as a fail instead of excluding it; only their non-secret shapes are kept
+    ident.update({k: body[k] for k in ("harness_exit_code", "harness_reported_exit_code")
+                  if isinstance(body.get(k), int) and not isinstance(body[k], bool)})
+    if body.get("harness_started") is True:
+        ident["harness_started"] = True
     for fallback in ({**ident, "error": "redaction_failed", "passed": False},
                      {"error": "redaction_failed", "passed": False}):
         line = json.dumps(fallback)

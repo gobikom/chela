@@ -626,6 +626,7 @@ WEAK_SAMPLES = {
     "scope_exempt_removed_before_verify": {"dirs": ["x"]}, "unserializable_keys": ["x"],
     "unserializable_error": "TypeError", "infra_signature": True, "model": None,
     "fixture_hash_incomplete": "size_cap",
+    "scope_exempt_changes": [".sandbox-home/.npm/x"], "skill_count": 2,
 }
 
 
@@ -635,11 +636,12 @@ def test_weak_samples_cover_every_run_scoped_signal():
 
 @pytest.mark.parametrize("key", sorted(WEAK_SAMPLES))
 def test_each_weakening_signal_alone_stops_the_report(tmp_path, key):
-    assert report.flags(rec("claude-code", 1, True)) == []
-    bad = rec("claude-code", 2, True, **{key: WEAK_SAMPLES[key]})
+    arm = "chela-native" if key == "skill_count" else "claude-code"  # skills weaken chela only
+    assert report.flags(rec(arm, 1, True)) == []
+    bad = rec(arm, 2, True, **{key: WEAK_SAMPLES[key]})
     assert report.flags(bad), key
     with pytest.raises(SystemExit, match="1 counted run"):
-        render_recs(tmp_path, [rec("claude-code", 1, True), bad], ["claude-code"])
+        render_recs(tmp_path, [rec(arm, 1, True), bad], [arm])
 
 
 @pytest.mark.parametrize("key,value", [
@@ -758,6 +760,351 @@ def test_run_one_records_fair_shared_keys(tmp_path, monkeypatch, ctx):
     assert report.flags(a) == []
     # the recorded timeout is the task's, not a constant
     assert run.run_one(dict(task, timeout_secs=7), "dummy", tmp_path, ctx)["task_timeout_secs"] == 7
+
+# --- structural Verified-by: every record write in run.py has a class (chela#777 item 4) ------
+
+RECORD_NAMES = {"rec", "m", "o", "out", "body"}  # names run.py builds run records in
+RECORD_RETURNS = {"harness_identity"}  # functions whose returned dict is merged into a record
+# Writes whose key the scan cannot read, pinned to the exact expression. Each is allowed only
+# because its keys are covered elsewhere:
+NON_LITERAL_OK = {
+    # harness_identity's returns are scanned (RECORD_RETURNS); m and o are scanned record names
+    ("run_one", "rec", "update", "ctx.get('identity') or {}"),
+    ("run_one", "rec", "update", "extract_metrics(meta['metrics'], metric_events, secrets)"),
+    ("run_one", "rec", "update", "harness_outcome(meta['metrics'], metric_events, secrets)"),
+    # the partial record is a copy of rec, whose writes are scanned; main merges it back
+    ("run_one", "bench_partial_rec", "attr", "dict(rec)"),
+    ("run_one", "rec", "call", "dict"),
+    ("main", "rec", "=", "**getattr(e, 'bench_partial_rec', {})"),
+    # main's rec is run_one's record, or the written line read back
+    ("main", "rec", "=", "run_one(task, harness, Path(a.fixture_root), ctx)"),
+    ("main", "rec", "=", "json.loads(line)"),
+    ("main", "rec", "call", "serialize_record"),  # reads rec, returns a new line
+    # serialize_record copies the keys of the record it was given; _redact_body rewrites values
+    ("serialize_record", "body", "subscript", "k"),
+    ("serialize_record", "body", "=", "dict(rec)"),
+    ("serialize_record", "rec", "call", "dict"),
+    ("serialize_record", "body", "=", "_redact_body(body, secrets, hits)"),
+    ("serialize_record", "body", "=", "_redact_body(body, secrets, set())"),
+    ("serialize_record", "body", "call", "_redact_body"),
+    ("serialize_record", "body", "call", "json.dumps"),
+    ("serialize_record", "rec", "call", "json.dumps"),
+    # not records: a path -> hash map, a path list, the --out file handle, a mount path
+    ("tree_hashes", "out", "subscript", "rel"),
+    ("fixture_claude_files", "out", "=", "[]"),
+    ("fixture_claude_files", "out", "method", "out.append(str(rel))"),
+    ("fixture_claude_files", "out", "call", "sorted"),
+    ("main", "out", "method", "out.flush()"),
+    ("main", "out", "method", "out.write(line + '\\n')"),
+    ("main", "out", "method", "out.write(serialize_record({'campaign_end': True, 'planned': "
+     "len(plan), **counts, 'complete': counts['attempted'] == len(plan)}, SECRETS) + '\\n')"),
+    ("sandbox_cmd", "m", "call", "os.path.expanduser"),
+}
+
+
+READ_ONLY_METHODS = {"get", "items", "keys", "values", "copy"}  # calls on a record that write nothing
+
+
+def _loop_literals(parents, n, var):
+    """The string values var takes in an enclosing `for ... in (<literal tuple>)`, or None."""
+    import ast
+    p = parents.get(n)
+    while p is not None:
+        if isinstance(p, ast.For) and isinstance(p.iter, (ast.Tuple, ast.List)):
+            t = p.target
+            if isinstance(t, ast.Name) and t.id == var:
+                idx = None
+            elif isinstance(t, ast.Tuple) and any(isinstance(e, ast.Name) and e.id == var
+                                                  for e in t.elts):
+                idx = next(i for i, e in enumerate(t.elts) if isinstance(e, ast.Name)
+                           and e.id == var)
+            else:
+                p = parents.get(p)
+                continue
+            vals = []
+            for e in p.iter.elts:
+                if idx is not None:
+                    if not isinstance(e, ast.Tuple) or len(e.elts) != len(t.elts):
+                        return None
+                    e = e.elts[idx]
+                if not (isinstance(e, ast.Constant) and isinstance(e.value, str)):
+                    return None
+                vals.append(e.value)
+            return vals
+        p = parents.get(p)
+    return None
+
+
+def _record_writes(src):
+    """(keys, non_literal): string keys every function in src writes into a record-named dict,
+    and the (function, name, kind, expression) writes whose key the scan cannot read. Anything
+    the scan cannot resolve is non-literal, so it fails unless NON_LITERAL_OK pins it: an alias
+    of a record, a method or dict.* call that may write it, setattr on it, a helper that is
+    handed it, an assignment of a non-literal value to a record name, and the exception's
+    bench_partial_rec (main merges it into the written record)."""
+    import ast
+    keys, non_literal = set(), set()
+
+    def lit(d, fn, name, kind):
+        # string keys of a dict literal; a computed key or a {**x} spread is a write the scan
+        # cannot read (QA r1 #7), so it is reported like any other non-literal write
+        out = set()
+        for k, v in zip(d.keys, d.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                out.add(k.value)
+            else:
+                non_literal.add((fn, name, kind, "**" + ast.unparse(v) if k is None
+                                 else ast.unparse(k)))
+        return out
+
+    def rec_name(n):
+        return isinstance(n, ast.Name) and n.id in RECORD_NAMES
+
+    def sink(fn, kind, v):  # a value that becomes (part of) a written record
+        if isinstance(v, ast.Dict):
+            return lit(v, fn, "bench_partial_rec", kind)
+        non_literal.add((fn, "bench_partial_rec", kind, ast.unparse(v)))
+        return set()
+
+    tree = ast.parse(src)
+    parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and rec_name(n.value):
+                if isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str):
+                    keys.add(n.slice.value)
+                    continue
+                vals = (_loop_literals(parents, n, n.slice.id)
+                        if isinstance(n.slice, ast.Name) else None)
+                if vals is not None:  # for field in ("a", "b"): m[field] = ...
+                    keys.update(vals)
+                else:
+                    non_literal.add((fn.name, n.value.id, "subscript", ast.unparse(n.slice)))
+            elif isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Attribute) and t.attr == "bench_partial_rec":
+                        keys |= sink(fn.name, "attr", n.value)
+                if rec_name(n.value) and not all(rec_name(t) and t.id == n.value.id
+                                                 for t in n.targets):
+                    non_literal.add((fn.name, n.value.id, "alias", ast.unparse(n)))
+                if any(rec_name(t) for t in n.targets):
+                    name = next(t.id for t in n.targets if rec_name(t))
+                    if isinstance(n.value, ast.Dict):
+                        keys |= lit(n.value, fn.name, name, "=")
+                    else:  # rec = rec | {...}, rec = helper(...): keys the scan cannot read
+                        non_literal.add((fn.name, name, "=", ast.unparse(n.value)))
+            elif isinstance(n, ast.AugAssign) and rec_name(n.target):
+                if isinstance(n.value, ast.Dict):
+                    keys |= lit(n.value, fn.name, n.target.id, "|=")
+                else:
+                    non_literal.add((fn.name, n.target.id, "|=", ast.unparse(n.value)))
+            elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and rec_name(n.func.value)):
+                name, attr = n.func.value.id, n.func.attr
+                if attr in READ_ONLY_METHODS:
+                    continue
+                if attr == "setdefault":
+                    a = n.args[0] if n.args else None
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                        keys.add(a.value)
+                    else:
+                        non_literal.add((fn.name, name, "setdefault",
+                                         ast.unparse(a) if a else ""))
+                elif attr == "update":
+                    for kw in n.keywords:
+                        if kw.arg is None:
+                            non_literal.add((fn.name, name, "update",
+                                             "**" + ast.unparse(kw.value)))
+                        else:
+                            keys.add(kw.arg)
+                    for a in n.args:
+                        if isinstance(a, ast.Dict):
+                            keys |= lit(a, fn.name, name, "update")
+                        else:
+                            non_literal.add((fn.name, name, "update", ast.unparse(a)))
+                else:  # rec.__setitem__(k, v), rec.__ior__(...), anything else
+                    non_literal.add((fn.name, name, "method", ast.unparse(n)))
+            elif isinstance(n, ast.Call):
+                callee = ast.unparse(n.func)
+                if callee == "setattr" and n.args:
+                    if rec_name(n.args[0]):
+                        non_literal.add((fn.name, n.args[0].id, "setattr", ast.unparse(n)))
+                    elif (len(n.args) == 3 and isinstance(n.args[1], ast.Constant)
+                          and n.args[1].value == "bench_partial_rec"):
+                        keys |= sink(fn.name, "setattr", n.args[2])
+                    elif len(n.args) == 3 and not isinstance(n.args[1], ast.Constant):
+                        non_literal.add((fn.name, "?", "setattr", ast.unparse(n)))
+                    continue
+                for a in [*n.args, *(kw.value for kw in n.keywords)]:
+                    a = a.value if isinstance(a, ast.Starred) else a
+                    if rec_name(a):  # dict.update(rec, ...), helper(rec): may write it
+                        non_literal.add((fn.name, a.id, "call", callee))
+            if (fn.name in RECORD_RETURNS and isinstance(n, ast.Return)
+                    and isinstance(n.value, ast.Dict)):
+                keys |= lit(n.value, fn.name, "return", "return")
+            elif (isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "dumps"
+                  and n.args and isinstance(n.args[0], ast.Dict)):
+                keys |= lit(n.args[0], fn.name, "dumps", "dumps")
+    return keys, non_literal
+
+
+def _classes():
+    return [report.METRIC_KEYS, report.EXCLUSION_KEYS, report.INFO_KEYS, report.WEAKENING_KEYS]
+
+
+def test_record_key_scan_every_run_py_write_is_classified():
+    keys, non_literal = _record_writes(Path(run.__file__).read_text())
+    assert {"harness_exit_code", "verify", "skipped", "error", "task_sha256", "fixture_sha256",
+            "init_malformed", "unserializable_keys", "harness_version_error", "harness_error",
+            "harness_reported_exit_code", "harness_sha256", "harness_started",
+            # resolved from the literal tuples of the for loops in extract_metrics
+            "mcp_server_count", "skill_count", "usage_missing_calls", "unpriced_calls"} <= keys
+    assert not non_literal - NON_LITERAL_OK, non_literal - NON_LITERAL_OK
+    # no stale entry: each pinned expression still exists, so a new one cannot hide behind it
+    assert not NON_LITERAL_OK - non_literal, NON_LITERAL_OK - non_literal
+    unclassified = keys - set().union(*_classes())
+    assert not unclassified, f"run.py writes keys report.py does not classify: {unclassified}"
+
+
+def test_record_key_scan_scaffolding_is_pinned():
+    assert RECORD_NAMES == {"rec", "m", "o", "out", "body"}
+    assert RECORD_RETURNS == {"harness_identity"}
+    assert READ_ONLY_METHODS == {"get", "items", "keys", "values", "copy"}
+
+
+@pytest.mark.parametrize("write,why", [
+    ('rec.update({"zz": 1})', "unclassified"), ('rec |= {"zz": 1}', "unclassified"),
+    ('rec.setdefault("zz", 1)', "unclassified"), ('rec.update(zz=1)', "unclassified"),
+    ('rec.update(extra)', "update:extra"), ('rec[name] = 1', "subscript:name"),
+    ('rec |= extra', "|=:extra"), ('rec.update(**extra)', "update:**extra"),
+    ('rec.setdefault(name, 1)', "setdefault:name"),
+    # QA r1 #7: a computed key or a spread inside a dict literal was dropped by lit()
+    ('rec.update({name: 1})', "update:name"), ('rec.update({**extra})', "update:**extra"),
+    ('rec |= {name: 1}', "|=:name"), ('rec |= {**extra}', "|=:**extra"),
+    ('rec = {**extra, "task_id": 1}', "=:**extra"), ('rec = {name: 1}', "=:name")])
+def test_record_key_scan_catches_a_write_in_a_branch_no_fixture_runs(write, why):
+    # R3: rec.update({"zz": 1}) in the SCOPE_VIOLATION branch passed the R2 runtime-only test
+    src = Path(run.__file__).read_text()
+    anchor = '                rec["verify"] = f"SCOPE_VIOLATION: {sorted(violations)[:5]}"\n'
+    assert src.count(anchor) == 1
+    keys, non_literal = _record_writes(src.replace(anchor, anchor + "                "
+                                                    + write + "\n"))
+    if why == "unclassified":
+        assert "zz" in keys and "zz" not in set().union(*_classes())
+    else:
+        assert ("run_one", "rec", *why.split(":", 1)) in non_literal - NON_LITERAL_OK
+
+
+# Review of #1032 I3 / QA R2: writes the scan could not see. Each must be reported, so it fails
+# the structural test unless pinned. (expected entry, or "zz" for a key that must be unclassified)
+SCOPE_ANCHOR = '                rec["verify"] = f"SCOPE_VIOLATION: {sorted(violations)[:5]}"\n'
+
+
+def _splice(write, anchor=SCOPE_ANCHOR, replace=False):
+    src = Path(run.__file__).read_text()
+    assert src.count(anchor) == 1
+    return _record_writes(src.replace(anchor, write if replace else anchor + write))
+
+
+@pytest.mark.parametrize("write,entry", [
+    ("r = rec; r['zz'] = 1", ("run_one", "rec", "alias", "r = rec")),  # QA ast-alias
+    ("dict.update(rec, {'zz': 1})", ("run_one", "rec", "call", "dict.update")),  # ast-dict-update
+    ("dict.__setitem__(rec, 'zz', 1)", ("run_one", "rec", "call", "dict.__setitem__")),
+    ("rec = rec | {'zz': 1}", ("run_one", "rec", "=", "rec | {'zz': 1}")),
+    ("rec = helper(rec)", ("run_one", "rec", "=", "helper(rec)")),
+    ("rec.__setitem__('zz', 1)", ("run_one", "rec", "method", "rec.__setitem__('zz', 1)")),
+    ("rec.__ior__({'zz': 1})", ("run_one", "rec", "method", "rec.__ior__({'zz': 1})")),
+    ("setattr(rec, 'zz', 1)", ("run_one", "rec", "setattr", "setattr(rec, 'zz', 1)")),
+    ("helper(rec)", ("run_one", "rec", "call", "helper")),
+    ("helper(x=rec)", ("run_one", "rec", "call", "helper")),
+    ("helper(*[1], rec)", ("run_one", "rec", "call", "helper")),
+])
+def test_record_key_scan_catches_indirect_writes(write, entry):
+    keys, non_literal = _splice("                " + write + "\n")
+    assert entry in non_literal - NON_LITERAL_OK, non_literal - NON_LITERAL_OK
+
+
+def test_record_key_scan_treats_bench_partial_rec_as_a_sink():
+    # QA ast-setattr-exception: main merges the exception's partial record into the written one
+    anchor = "        e.bench_partial_rec = dict(rec)\n"
+    for write in ('        setattr(e, "bench_partial_rec", {**rec, "zz": 1})\n',
+                  '        e.bench_partial_rec = {**rec, "zz": 1}\n'):
+        keys, non_literal = _splice(write, anchor, replace=True)
+        assert "zz" in keys and "zz" not in set().union(*_classes())
+        assert any(e[1:3] in (("bench_partial_rec", "setattr"), ("bench_partial_rec", "attr"))
+                   and e[3] == "**rec" for e in non_literal - NON_LITERAL_OK), non_literal
+    keys, non_literal = _splice("        setattr(e, name, rec)\n", anchor, replace=True)
+    assert ("run_one", "rec", "setattr", "setattr(e, name, rec)") not in NON_LITERAL_OK
+    assert non_literal - NON_LITERAL_OK
+
+
+@pytest.mark.parametrize("old,new,expect", [
+    # a new name in the literal tuple is a key like any other: it must be classified
+    ('for field in ("usage_missing_calls", "unpriced_calls"):',
+     'for field in ("usage_missing_calls", "unpriced_calls", "zz"):', "zz"),
+    ('for key, field in (("mcp_servers", "mcp_server_count"), ("skills", "skill_count")):',
+     'for key, field in (("mcp_servers", "mcp_server_count"), ("skills", "zz")):', "zz"),
+    # a loop the scan cannot read is a non-literal write
+    ('for field in ("usage_missing_calls", "unpriced_calls"):',
+     'for field in FIELDS:', ("extract_metrics", "m", "subscript", "field")),
+    ('for field in ("usage_missing_calls", "unpriced_calls"):',
+     'for field in ("usage_missing_calls", name):', ("extract_metrics", "m", "subscript", "field")),
+])
+def test_record_key_scan_resolves_literal_loop_fields(old, new, expect):
+    keys, non_literal = _splice(new, old, replace=True)
+    if expect == "zz":
+        assert "zz" in keys and "zz" not in set().union(*_classes())
+        assert not non_literal - NON_LITERAL_OK
+    else:
+        assert expect in non_literal - NON_LITERAL_OK
+
+
+@pytest.mark.parametrize("key,value", [("metrics_partial", True), ("usage_missing_calls", 1),
+                                       ("unpriced_calls", 2), ("stream_data_complete", False),
+                                       ("subagent_cost_missing", 1)])
+def test_partial_cost_signals_star_the_cost(tmp_path, key, value):
+    recs = [rec("claude-code", 1, True), rec("claude-code", 2, True, **{key: value})]
+    md = render_recs(tmp_path, recs, ["claude-code"], allow_mixed=True)
+    # both costs summed as a lower bound; $ per pass from the full-cost run only
+    assert "| 0.2000* | 0.1000* |" in md, key
+    md = render_recs(tmp_path, recs[:1], ["claude-code"])
+    assert "| 0.1000 | 0.1000 |" in md
+
+
+def test_error_after_harness_start_counts_as_weakened_fail(tmp_path):
+    # chela#777 item 6: the harness ran (it has an exit code), then the driver failed
+    late = rec("claude-code", 2, False, error="infra_error:PermissionError: [Errno 13] x")
+    early = {"task_id": "t1", "harness": "claude-code", "rep": 3, "passed": False,
+             "error": "env_missing:ANTHROPIC_API_KEY"}  # no harness ran: still excluded
+    assert report.flags(late) == ["error_after_harness_start"]
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, [rec("claude-code", 1, True), late, early], ["claude-code"])
+    md = render_recs(tmp_path, [rec("claude-code", 1, True), late, early], ["claude-code"],
+                     allow_mixed=True)
+    assert "| claude-code | 1/2 | 1 | 1 |" in md  # counted as a fail, not excluded
+    assert "## Runs excluded from counts: 1" in md and "env\\_missing" in md
+    assert "- t1 / claude-code / rep 2: error\\_after\\_harness\\_start" in md
+
+
+@pytest.mark.parametrize("arm,extra,want", [
+    ("claude-code", {"scope_exempt_changes": ["a/__pycache__/x.pyc"], "scope_exempt_count": 1},
+     []),
+    # chela's own .sandbox-home is a declared by-product (review of #1032 I2); claude-code's is not
+    ("chela-native", {"scope_exempt_changes": [".sandbox-home/.npm/x", "b/__pycache__/y.pyc"],
+                      "scope_exempt_count": 2}, []),
+    ("claude-code", {"scope_exempt_changes": [".sandbox-home/.npm/x", "b/__pycache__/y.pyc"],
+                     "scope_exempt_count": 2}, ["scope_exempt_changes=1"]),
+    ("claude-code", {"scope_exempt_changes": [f"a/__pycache__/{i}.pyc" for i in range(20)],
+                     "scope_exempt_count": 25}, ["scope_exempt_changes=unknown"]),
+    ("chela-native", {"skill_count": 3}, ["skill_count=3"]),
+    ("chela-glm", {"skill_count": 2}, ["skill_count=2"]),
+    ("chela-glm", {"skill_count": 0}, []),
+    ("claude-code", {"skill_count": 18}, []),  # Claude Code bundles skills by design
+])
+def test_scope_exempt_beyond_pycache_and_chela_skills_weaken(arm, extra, want):
+    assert report.flags(rec(arm, 1, True, **extra)) == want
 
 def test_report_counts_passes_and_paired_deltas(tmp_path):
     recs = [rec(a, rep, p) for a, ps in (("claude-code", [1, 1, 1]), ("chela-native", [1, 0, 0]),
@@ -1515,11 +1862,14 @@ def test_infra_error_keeps_the_partial_record(tmp_path, monkeypatch, ctx):
     assert r["cost_usd"] == 0.25 and r["tokens"] == partial["tokens"]
     f = tmp_path / "r.jsonl"
     f.write_text(json.dumps(r) + "\n")
-    with pytest.raises(SystemExit, match="no counted run for claude-code"):
+    with pytest.raises(SystemExit, match="1 counted run"):
         report.render(report.load([f]), ["claude-code"])
     md = report.render(report.load([f]), ["claude-code"], allow_mixed=True)
     row = next(ln for ln in md.splitlines() if ln.startswith("| claude-code |"))
-    assert row.endswith("| 0.2500 |")  # excluded cost, kept in the totals table
+    # the harness ran, so the error is a counted, weakened fail (chela#777 item 6): its cost is
+    # in "cost $", not "excluded cost $"
+    assert row.startswith("| claude-code | 0/1 | 0 | 1 |") and row.endswith("| 0.2500 | - | 0 | - |")
+    assert "error\\_after\\_harness\\_start" in md
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
@@ -2149,4 +2499,213 @@ def test_r2_clean_control_renders(tmp_path, monkeypatch, capsys):
     two = [rec("claude-code", 1, True), rec("chela-native", 1, True)]
     code, out = _cli(tmp_path, monkeypatch, capsys,
                      [json.dumps(r) for r in two] + [json.dumps(_trailer_for(two))])
+    assert code in (0, None) and "## Pass counts" in out and "MIXED" not in out
+
+
+# --- B10 fix round 1, PR-2 (QA r1 #5, #9, #10, #12) -------------------------------------------
+
+def test_failure_after_spawn_before_exit_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    # QA #5: Popen succeeded, then os.set_blocking raised; the partial record had no exit code,
+    # so the run was excluded and the report stayed clean
+    import subprocess
+    import types
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    spawned = []
+
+    def fake_popen(cmd, **kw):
+        spawned.append(cmd)
+        return types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda: 0), pid=0,
+                                     poll=lambda: 0, returncode=0)
+
+    def boom(fd, flag):
+        raise OSError("synthetic post-spawn setup failure")
+    monkeypatch.setattr(run, "subprocess", types.SimpleNamespace(**{**vars(subprocess),
+                                                                    "Popen": fake_popen}))
+    monkeypatch.setattr(run, "os", types.SimpleNamespace(**{**vars(os), "set_blocking": boom}))
+    task = run.load_task(write_task(tmp_path, "t1"))
+    with pytest.raises(OSError) as e:
+        run.run_one(task, "dummy", tmp_path, ctx)
+    partial = e.value.bench_partial_rec
+    assert spawned and partial["harness_started"] is True and "harness_exit_code" not in partial
+    # the record main() writes for it (bench/run.py, infra_error)
+    late = {**partial, "error": "infra_error:OSError: synthetic", "passed": False}
+    assert not report._excluded(late)
+    assert "error_after_harness_start" in report.flags(late)
+    early = {k: v for k, v in late.items() if k != "harness_started"}  # never spawned
+    assert report._excluded(early)
+    clean = [dict(partial, rep=r, passed=True, harness_exit_code=0) for r in (2, 3)]
+    for c in clean:
+        del c["harness_started"]
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, clean + [late], ["dummy"])
+    md = render_recs(tmp_path, clean + [late], ["dummy"], allow_mixed=True)
+    assert "| dummy | 2/3 | 0 | 1 |" in md
+
+
+def test_harness_started_is_written_by_run_one(tmp_path, monkeypatch, ctx):
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    r = run.run_one(run.load_task(write_task(tmp_path, "t1")), "dummy", tmp_path, ctx)
+    assert r["harness_started"] is True and "harness_started" in report.INFO_KEYS
+
+
+def test_skip_or_error_once_the_harness_started_is_counted(tmp_path):
+    # QA #5 (late-skipped.jsonl): an exit-marked row that also carries skipped was hidden
+    late = rec("chela-native", 2, False, error="infra_error:OSError: x", skipped="load")
+    assert not report._excluded(late)
+    assert {"error_after_harness_start", "skipped_after_harness_start"} <= set(report.flags(late))
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, [rec("chela-native", 1, True), late], ["chela-native"])
+
+
+@pytest.mark.parametrize("extra", [{"scope_exempt_count": 5, "scope_exempt_changes": []},
+                                   {"scope_exempt_count": 5},
+                                   {"scope_exempt_count": 3,
+                                    "scope_exempt_changes": ["a/__pycache__/x.pyc"]}])
+def test_exempt_count_beyond_its_sample_weakens(tmp_path, extra):
+    # QA #9: a positive count with an empty or absent sample returned before the count check
+    bad = rec("chela-native", 2, True, **extra)
+    assert report.flags(bad) == ["scope_exempt_changes=unknown"]
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, [rec("chela-native", 1, True), bad], ["chela-native"])
+
+
+@pytest.mark.parametrize("extra", [{"scope_exempt_count": 0, "scope_exempt_changes": []},
+                                   {"scope_exempt_count": 0},
+                                   {"scope_exempt_count": 1,
+                                    "scope_exempt_changes": ["a/__pycache__/x.pyc"]}])
+def test_exempt_count_matching_its_sample_does_not_weaken(extra):
+    assert report.flags(rec("chela-native", 1, True, **extra)) == []
+
+
+@pytest.mark.parametrize("extra,match", [
+    ({"scope_exempt_changes": 3}, "'scope_exempt_changes' must be a list of strings"),
+    ({"scope_exempt_changes": "a.pyc"}, "'scope_exempt_changes' must be a list of strings"),
+    ({"scope_exempt_changes": [1]}, "'scope_exempt_changes' must be a list of strings"),
+    ({"scope_exempt_count": "5"}, "'scope_exempt_count' must be an integer"),
+    ({"scope_exempt_count": True}, "'scope_exempt_count' must be an integer"),
+    ({"scope_exempt_count": -1}, "'scope_exempt_count' must be an integer"),
+    ({"scope_exempt_count": 1, "scope_exempt_changes": ["a", "b"]}, "smaller than its sample"),
+    ({"harness_started": False}, "'harness_started' must be true"),
+    ({"harness_started": 1}, "'harness_started' must be true")])
+def test_malformed_scope_and_start_fields_stop_at_load(tmp_path, extra, match):
+    # QA #12: a number for scope_exempt_changes was a TypeError traceback, even with --allow-mixed
+    _load_stops(tmp_path, [rec("claude-code", 1, True), rec("chela-native", 1, True, **extra)],
+                ":2: .*" + re.escape(match))
+
+
+@pytest.mark.parametrize("extra", [{"error": "infra_error:OSError: synthetic"},
+                                   {"error": "env_missing:X", "harness_exit_code": None},
+                                   {"skipped": "load"}])
+def test_error_or_skip_with_passed_true_stops_at_load(tmp_path, extra):
+    # QA #10: a late error marked passed:true counted as a pass under --allow-mixed
+    row = rec("chela-native", 2, True, **extra)
+    if extra.get("harness_exit_code", 0) is None:
+        del row["harness_exit_code"]
+    _load_stops(tmp_path, [rec("chela-native", 1, True), row],
+                ":2: a record with an 'error' or 'skipped' must have 'passed' false")
+
+
+# --- B10 fix round 2 (review of #1032 + QA R2) on the structural PR -------------------------------
+
+def _split_fragments(**extra):
+    # version ends in the first 5 characters of the value, the model holds the rest: the line
+    # cannot be written whole, so serialize_record falls back to redaction_failed
+    return run.serialize_record({"task_id": "t1", "harness": "claude-code", "rep": 2,
+                                 "passed": False, "harness_version": "x" * 195 + KEY[:5],
+                                 "model_reported": f"m:{KEY[5:]}:z", **extra},
+                                {"ANTHROPIC_API_KEY": KEY})
+
+
+# review of #1032 I1 / QA R2 #1: the fallback keeps the lifecycle markers (ints and true only)
+def test_redaction_fallback_keeps_start_and_exit_markers():
+    out = json.loads(_split_fragments(harness_started=True, harness_exit_code=1,
+                                      harness_reported_exit_code=2, error="infra_error:X"))
+    assert out == {"task_id": "t1", "harness": "claude-code", "rep": 2, "harness_started": True,
+                   "harness_exit_code": 1, "harness_reported_exit_code": 2,
+                   "error": "redaction_failed", "passed": False}
+    # non-int / non-true shapes are not copied: nothing but the markers' safe forms survives
+    out = json.loads(_split_fragments(harness_started="yes", harness_exit_code=True,
+                                      harness_reported_exit_code="0"))
+    assert out == {"task_id": "t1", "harness": "claude-code", "rep": 2,
+                   "error": "redaction_failed", "passed": False}
+
+
+def test_redaction_fallback_after_start_is_a_counted_weakened_fail(tmp_path):
+    late = json.loads(_split_fragments(harness_started=True, error="infra_error:X"))
+    recs = [rec("claude-code", 1, True), rec("chela-native", 1, True), late,
+            rec("chela-native", 2, True)]
+    assert not report._excluded(late) and "error_after_harness_start" in report.flags(late)
+    with pytest.raises(SystemExit, match="1 counted run\\(s\\) weakened"):
+        render_recs(tmp_path, recs, ["claude-code", "chela-native"])
+    md = render_recs(tmp_path, recs, ["claude-code", "chela-native"], allow_mixed=True)
+    assert "| claude-code | 1/2 |" in md  # counted as a fail, not excluded
+
+
+# QA R2 #1 belt: a redaction_failed record without markers may have started (older driver)
+def test_redaction_failed_without_markers_is_never_excluded(tmp_path, monkeypatch, capsys):
+    bare = {"task_id": "t1", "harness": "claude-code", "rep": 2, "error": "redaction_failed",
+            "passed": False}  # probes/started-serializer-fallback.jsonl
+    assert not report._excluded(bare)
+    assert "redaction_failed_start_unknown" in report.flags(bare)
+    assert "error_after_harness_start" not in report.flags(bare)
+    rows = [rec("claude-code", 1, True), rec("chela-native", 1, True), bare]
+    code, out = _cli(tmp_path, monkeypatch, capsys, [json.dumps(r) for r in rows]
+                     + [json.dumps(_trailer_for(rows))])
+    assert code not in (0, None) and out == "" and "weakened" in str(code)
+    # a pre-start error of another kind is still excluded
+    assert report._excluded({**bare, "error": "env_missing"})
+
+
+# review of #1032 I2: run.py's declared by-products (one shared definition) do not weaken
+def test_scope_exempt_is_one_definition():
+    import scope_exempt
+    assert run.is_scope_exempt is scope_exempt.is_scope_exempt is report.is_scope_exempt
+    assert run.arm_prefixes is report.arm_prefixes
+    assert not any("scope_exempt" in p for p in run.HARNESS_PROFILES.values())
+    assert run.ALL_EXEMPT_PREFIXES == (".codex/", ".sandbox-home/", ".sandbox-tmp/", ".thclaws/")
+
+
+@pytest.mark.parametrize("arm,paths,label", [
+    ("chela-native", [".sandbox-home/.npm/x", ".sandbox-tmp/y"], None),
+    ("chela-glm", [".sandbox-home/.npm/x"], None),
+    ("codex", [".codex/state.json"], None),
+    ("thclaws", [".thclaws/s"], None),
+    ("claude-code", ["a/__pycache__/m.pyc", "node_modules/.vitest-cache/r.json"], None),
+    ("chela-native", ["src/node_modules/.vitest-cache/r"], None),
+    # outside the arm's declared list: another arm's state dir, a patched dependency
+    ("claude-code", [".sandbox-home/.npm/x"], "scope_exempt_changes=1"),
+    ("chela-native", [".codex/state.json", "__pycache__/m.pyc"], "scope_exempt_changes=1"),
+    ("codex", ["node_modules/left-pad/index.js"], "scope_exempt_changes=1"),
+    ("codex", ["a/not__pycache__x", "b/.vitest-cache/r", "c"], "scope_exempt_changes=3"),
+    ("chela", [".sandbox-home/x"], "scope_exempt_changes=1"),  # legacy arm: no declared dirs
+])
+def test_exempt_changes_weaken_only_outside_the_declared_list(arm, paths, label):
+    r = rec(arm, 1, True, scope_exempt_changes=paths, scope_exempt_count=len(paths))
+    want = [label] if label else []
+    assert [f for f in report.flags(r) if f.startswith("scope_exempt_changes")] == want
+    outside = sum(not run.is_scope_exempt(f, run.arm_prefixes(arm)) for f in paths)
+    assert want == ([f"scope_exempt_changes={outside}"] if outside else [])  # the driver agrees
+
+
+def test_exempt_count_beyond_the_sample_is_still_unknown():
+    r = rec("chela-native", 1, True, scope_exempt_changes=[".sandbox-home/a"],
+            scope_exempt_count=40)
+    assert "scope_exempt_changes=unknown" in report.flags(r)
+
+
+# QA R2 #4: a repeated sample path would stand in for an unsampled change
+def test_scope_sample_with_a_repeat_stops(tmp_path, monkeypatch, capsys):
+    dup = dict(rec("chela-native", 1, True), scope_exempt_count=2,
+               scope_exempt_changes=["__pycache__/one", "__pycache__/one"])
+    _load_stops(tmp_path, [rec("claude-code", 1, True), dup],
+                "'scope_exempt_changes' repeats a path")
+    rows = [rec("claude-code", 1, True), dup]
+    code, out = _cli(tmp_path, monkeypatch, capsys, [json.dumps(r) for r in rows]
+                     + [json.dumps(_trailer_for(rows))])
+    assert code not in (0, None) and out == ""
+    # probes/scope-clean-sample.jsonl: two distinct by-products, counted in full, render clean
+    clean = dict(dup, scope_exempt_changes=["__pycache__/one", "__pycache__/two"])
+    rows = [rec("claude-code", 1, True), clean]
+    code, out = _cli(tmp_path, monkeypatch, capsys, [json.dumps(r) for r in rows]
+                     + [json.dumps(_trailer_for(rows))])
     assert code in (0, None) and "## Pass counts" in out and "MIXED" not in out
