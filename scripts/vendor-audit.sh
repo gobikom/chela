@@ -411,7 +411,13 @@ done < <(awk '/^\| *[a-z]/ && /`[0-9a-f]{40}`/ && /local:/' "$MANIFEST")
 if [ "$pin_checked" -gt 0 ]; then
   pin_present=$((pin_checked - pin_skipped))
   if [ "$pin_present" -eq 0 ]; then
-    ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha still enforced)"
+    # chela#874: same rule as the skipped-upstream note in section 1 -- claim enforcement only
+    # when BLOBS.sha records something. declared_blobs is unset when BLOBS.sha is missing.
+    if [ "${declared_blobs:-0}" -gt 0 ]; then
+      ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha still enforced)"
+    else
+      ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha records nothing, see the failure above)"
+    fi
   elif [ "$pin_resolved" -eq "$pin_present" ]; then
     if [ "$pin_skipped" -gt 0 ]; then
       ok "pins:   $pin_resolved/$pin_present present MANIFEST pins resolve ($pin_skipped skipped — repo not present)"

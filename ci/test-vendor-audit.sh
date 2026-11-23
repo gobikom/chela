@@ -184,6 +184,17 @@ fi
 if grep -q 'BLOBS.sha still enforced' <<<"$c2b_output"; then
   echo "SELF-TEST FAIL: note claims BLOBS.sha is enforced while it records nothing"; exit 1
 fi
+# 4c. chela#874, the other direction: on the real tree BLOBS.sha records blobs, so when every
+#     pin is skipped (no upstream repos, e.g. off the goko runner) the pins line must still say
+#     the list is enforced. Guards against "fixing" the C2B note by dropping the clause, which
+#     would make the normal off-goko run understate what is checked. A no-op where the pin
+#     repos are present, since the all-skipped line is then never printed.
+real_output=$(scripts/vendor-audit.sh 2>&1 || true)
+if grep -q 'pin(s) skipped (upstream repos not present' <<<"$real_output" \
+   && ! grep -q 'pin(s) skipped (upstream repos not present; BLOBS.sha still enforced)' <<<"$real_output"; then
+  echo "SELF-TEST FAIL: all pins skipped on the real tree, but the pins line no longer says BLOBS.sha is enforced:"
+  printf '%s\n' "$real_output"; exit 1
+fi
 
 # 5. L1 regression: "mapped: 0 ... ok" would report success having compared nothing. It was
 #    backstopped by the DEST check, which is luck rather than design.

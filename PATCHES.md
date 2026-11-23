@@ -622,6 +622,7 @@ wrong is what the output *said* while failing.
 | Date | File | Change | Why |
 |---|---|---|---|
 | 2026-07-26 | scripts/vendor-audit.sh | `pristine:` and `upstream:` ok lines suppressed when their count is zero; the `declared:` line now counts sources FOUND rather than sources declared, and prints only when they match; the skipped-upstream note no longer claims "BLOBS.sha still enforced" when the list is empty | Three `ok` lines were printed in a run that had just failed, one to three lines below the failure that disproved them |
+| 2026-11-23 | scripts/vendor-audit.sh | The section-6 `pins:` ok line for "all pins skipped" says "BLOBS.sha still enforced" only when BLOBS.sha records blobs; otherwise it says the list records nothing. Self-test case 4c asserts the clause is still printed on the real tree | chela#874: the same false clause survived in the pin-resolution line, reached only off goko (no upstream repos), so `ci/test-vendor-audit.sh` C2B failed locally while CI stayed green |
 
 Concretely, in the C2 tree the audit printed:
 
