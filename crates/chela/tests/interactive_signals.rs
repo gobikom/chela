@@ -24,6 +24,13 @@ use serde_json::{json, Value};
 const TURN_BOUND: Duration = Duration::from_secs(6);
 /// AC-A6: the terminal-signal exit bound.
 const EXIT_BOUND: Duration = Duration::from_secs(10);
+/// chela#967 / chela#860: the one bound for every harness readiness wait after
+/// a spawn — the mock saw the expected request(s), the bash child is running.
+/// It returns on the first observation, so passing runs are not slower; it
+/// only caps how long host contention may delay chela's startup. A timeout
+/// here is a harness failure, never evidence about the behaviour under test,
+/// and its panic carries chela's stderr and the mock's request count.
+const SPAWN_BOUND: Duration = Duration::from_secs(15);
 
 fn sse(blocks: &str, stop: &str) -> String {
     format!(
@@ -202,6 +209,8 @@ struct PlainSession {
     stderr: Arc<Mutex<String>>,
     /// chela#950: the PTY master and the slave's termios before chela ran.
     tty: Option<(std::fs::File, libc::termios)>,
+    /// chela#963: bytes typed at the PTY so far (the reader-parked probe).
+    typed: usize,
     _sandbox: Sandbox,
 }
 
@@ -247,6 +256,12 @@ impl PlainSession {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         if tty {
+            // chela#963: `reader_parked` counts the stdin thread's read bytes, so
+            // that thread must read nothing but stdin. Without a fixed arena cap
+            // glibc reads /sys/devices/system/cpu/online ("0-7\n", 4 bytes) from
+            // whichever thread first needs a second malloc arena — under load,
+            // sometimes this one (seen in 2 of 60 contended runs).
+            cmd.env("MALLOC_ARENA_MAX", "1");
             // SAFETY: setsid + TIOCSCTTY in the child between fork and exec make
             // the PTY its controlling terminal (Ctrl-C then raises SIGINT).
             unsafe {
@@ -303,6 +318,7 @@ impl PlainSession {
             log,
             stderr,
             tty: None,
+            typed: 0,
             _sandbox: sandbox,
         }
     }
@@ -384,6 +400,46 @@ impl PlainSession {
 
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// chela#967: what a harness timeout must carry — the mock's received
+    /// request count and the tail of chela's stderr.
+    fn evidence(&self, received: &std::sync::atomic::AtomicUsize) -> String {
+        let stderr = self.stderr.lock().expect("stderr").clone();
+        let tail: String = {
+            let chars: Vec<char> = stderr.chars().collect();
+            chars[chars.len().saturating_sub(2000)..].iter().collect()
+        };
+        format!(
+            "mock saw {} request(s); chela stderr tail:\n{tail}",
+            request_count(received)
+        )
+    }
+
+    /// The mock saw at least `at_least` requests, within [`SPAWN_BOUND`].
+    fn await_requests(&self, received: &std::sync::atomic::AtomicUsize, at_least: usize) {
+        let deadline = Instant::now() + SPAWN_BOUND;
+        while request_count(received) < at_least {
+            if Instant::now() >= deadline {
+                panic!(
+                    "harness: fewer than {at_least} request(s) reached the mock within \
+                     {SPAWN_BOUND:?} (SPAWN_BOUND) — {}",
+                    self.evidence(received)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A process matching `marker` is running, within [`SPAWN_BOUND`].
+    fn await_marker(&self, marker: &str, received: &std::sync::atomic::AtomicUsize, what: &str) {
+        if !wait_marker_alive(marker, SPAWN_BOUND) {
+            panic!(
+                "harness: {what} — no process matched {marker} within {SPAWN_BOUND:?} \
+                 (SPAWN_BOUND) — {}",
+                self.evidence(received)
+            );
+        }
     }
 }
 
@@ -489,7 +545,7 @@ fn a1_sigint_during_a_provider_stream_interrupts_then_the_next_line_runs_a_new_t
     session.send_line("first prompt");
     // Wait for the request to actually reach the mock before signalling, so
     // this is a genuine mid-stream interrupt rather than a race with connect.
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     let started = Instant::now();
     send_signal(session.pid(), libc::SIGINT);
     assert!(
@@ -514,7 +570,7 @@ fn a1_sigint_during_a_provider_stream_interrupts_then_the_next_line_runs_a_new_t
 #[test]
 fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
     let marker = format!("chela-827-a2-{}", std::process::id());
-    let (url, _received) = mock(vec![
+    let (url, received) = mock(vec![
         (
             Duration::ZERO,
             tool_call_sse(
@@ -527,10 +583,7 @@ fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
     ]);
     let mut session = PlainSession::start("a2", &url, false);
     session.send_line("run it");
-    assert!(
-        wait_marker_alive(&marker, Duration::from_secs(5)),
-        "the bash child never started"
-    );
+    session.await_marker(&marker, &received, "the bash child never started");
 
     // AC-A8: the child must not have inherited chela's blocked terminal set.
     // Linux-only observation (chela#1008): SigBlk comes from /proc/<pid>/status; the
@@ -578,7 +631,7 @@ fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
 #[test]
 fn a3_two_sigints_within_the_window_force_exit_130() {
     let marker = format!("chela-827-a3-{}", std::process::id());
-    let (url, _received) = mock(vec![(
+    let (url, received) = mock(vec![(
         Duration::ZERO,
         tool_call_sse(
             "t1",
@@ -588,10 +641,7 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
     )]);
     let mut session = PlainSession::start("a3", &url, false);
     session.send_line("run it");
-    assert!(
-        wait_marker_alive(&marker, Duration::from_secs(5)),
-        "the bash child never started"
-    );
+    session.await_marker(&marker, &received, "the bash child never started");
 
     send_signal(session.pid(), libc::SIGINT);
     std::thread::sleep(Duration::from_millis(200)); // well inside the 2 s double-tap window
@@ -641,7 +691,7 @@ fn a4_sigint_reaches_chela_even_when_inherited_as_sig_ignore() {
     }
 
     session.send_line("first prompt");
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     send_signal(session.pid(), libc::SIGINT);
     assert!(
         session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
@@ -1104,7 +1154,7 @@ fn b1_stdin_writer_closing_mid_turn_exits_once_the_turn_ends() {
     let (url, received) = mock(vec![(Duration::from_secs(2), text_sse("done"))]);
     let mut session = PlainSession::start("b1", &url, false);
     session.send_line("go");
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     session.close_stdin(); // the writer goes away mid-turn
     assert!(
         session
@@ -1214,11 +1264,8 @@ fn s1_stop_mid_turn_ends_the_turn_within_one_step() {
     session.send_line("run it");
     // 3 requests fully read = 3 steps dispatched; the third's bash is the
     // step STOP will interrupt.
-    wait_for_requests(&received, 3, Duration::from_secs(10));
-    assert!(
-        wait_marker_alive(&live, Duration::from_secs(5)),
-        "step 3 never started"
-    );
+    session.await_requests(&received, 3);
+    session.await_marker(&live, &received, "step 3 never started");
     session.send_line("STOP");
     assert!(
         session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
@@ -1294,10 +1341,7 @@ fn s3_multiline_paste_a_stop_b_cancels_then_runs_two_prompts_in_order() {
     ]);
     let mut session = PlainSession::start("s3", &url, false);
     session.send_line("run it");
-    assert!(
-        wait_marker_alive(&marker, Duration::from_secs(5)),
-        "bash never started"
-    );
+    session.await_marker(&marker, &received, "bash never started");
     session.write_all("a\nSTOP\nb\n");
     assert!(
         session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
@@ -1338,10 +1382,7 @@ fn s4_sigint_with_a_queued_line_cancels_then_runs_the_queued_line() {
     ]);
     let mut session = PlainSession::start("s4", &url, false);
     session.send_line("run it");
-    assert!(
-        wait_marker_alive(&marker, Duration::from_secs(5)),
-        "bash never started"
-    );
+    session.await_marker(&marker, &received, "bash never started");
     session.send_line("next");
     send_signal(session.pid(), libc::SIGINT);
     assert!(
@@ -1372,7 +1413,7 @@ fn s5_eof_mid_turn_completes_the_turn_runs_the_queued_line_then_exits() {
     ]);
     let mut session = PlainSession::start("s5", &url, false);
     session.send_line("go");
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     session.send_line("q1");
     session.close_stdin(); // EOF arrives behind the queued q1
     assert!(
@@ -1411,7 +1452,7 @@ fn s6_lowercase_stop_and_sentences_are_ordinary_prompts() {
     ]);
     let mut session = PlainSession::start("s6", &url, false);
     session.send_line("go");
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     session.send_line("please stop the server");
     session.send_line("stop");
     // If either line cancelled the turn, the assistant_stopped end below
@@ -1455,9 +1496,8 @@ fn compact_typed_mid_turn_runs_after_turn_end() {
         // the preserved window (4 messages) to have anything to summarise.
         (Duration::ZERO, text_sse("seed one")),
         (Duration::ZERO, text_sse("seed two")),
-        // Round 1 review: 0.8 s left only ~0.4 s of slack for the 400 ms
-        // marker-alive window under host load — the decisive asserts below
-        // already wait far longer, so the extra margin is free.
+        // A 2 s step keeps the turn running while /compact is typed into it;
+        // the first-turn_end assert below decides the outcome, not a probe.
         bash_step(&live, "2.0"),
         (Duration::ZERO, text_sse("done")),
         (Duration::ZERO, text_sse("the talk, summarised")),
@@ -1474,26 +1514,23 @@ fn compact_typed_mid_turn_runs_after_turn_end() {
         );
     }
     session.send_line("run it");
-    wait_for_requests(&received, 3, Duration::from_secs(10));
-    assert!(
-        wait_marker_alive(&live, Duration::from_secs(5)),
-        "the turn never started"
-    );
+    session.await_requests(&received, 3);
+    session.await_marker(&live, &received, "the turn never started");
     // Mid-turn /compact: queued, must NOT end or shorten the running turn.
     session.send_line("/compact");
-    assert!(
-        wait_marker_alive(&live, Duration::from_millis(400)),
-        "/compact cut the running turn short"
-    );
-    assert!(
-        session
-            .turn_end_with(TURN_BOUND, "assistant_stopped")
-            .is_some(),
-        "the turn must end on its own, not by /compact"
+    // chela#967: the FIRST turn_end decides it. The old 400 ms marker probe
+    // raced the 2 s bash under host load, and `turn_end_with` would have
+    // skipped an `interrupted` end to match a later one.
+    let first_end = session.wait_for(TURN_BOUND, |e| e["type"] == "turn_end");
+    assert_eq!(
+        first_end.as_ref().map(|e| e["stop_reason"].clone()),
+        Some(json!("assistant_stopped")),
+        "the turn must end on its own, not by /compact — {}",
+        session.evidence(&received)
     );
     // NOW the queued /compact runs: exactly one summariser request (request 5),
     // after the turn_end above was already observed.
-    wait_for_requests(&received, 5, Duration::from_secs(10));
+    session.await_requests(&received, 5);
     {
         let bodies = bodies.lock().expect("bodies");
         assert!(
@@ -1542,7 +1579,7 @@ fn stop_during_manual_compact_interrupts_and_leaves_history_untouched() {
     }
     session.send_line("/compact keep the notes");
     // Request 4 is the summariser — in flight once observed.
-    wait_for_requests(&received, 4, Duration::from_secs(10));
+    session.await_requests(&received, 4);
     session.send_line("STOP");
     assert!(
         session.stderr_contains(
@@ -1698,7 +1735,7 @@ fn compact_idle_emits_one_event_and_the_next_request_carries_the_summary() {
     }
     assert_eq!(compact_events, 1, "more than one compact event");
 
-    wait_for_requests(&received, 4, Duration::from_secs(10));
+    session.await_requests(&received, 4);
     {
         let bodies = bodies.lock().expect("bodies");
         let summariser = &bodies[3];
@@ -1779,7 +1816,7 @@ fn s7_steer_mid_turn_is_injected_once_at_the_next_step() {
     ]);
     let mut session = PlainSession::start("s7", &url, false);
     session.send_line("run it");
-    wait_for_requests(&received, 1, Duration::from_secs(10));
+    session.await_requests(&received, 1);
     // Steer while step 1's bash (0.3s) is still running: the offer lands
     // well before the loop top of iteration 2.
     session.send_line("/steer fix X");
@@ -1810,7 +1847,7 @@ fn s8_steer_after_last_step_runs_as_next_prompt_ahead_of_queued() {
     ]);
     let mut session = PlainSession::start("s8", &url, false);
     session.send_line("go");
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     session.send_line("/steer follow up");
     session.send_line("queued line");
     assert!(turn_end_stopped(&session), "turn 1 never ended");
@@ -1843,10 +1880,7 @@ fn s9_stop_beats_pending_steer_and_warns() {
     ]);
     let mut session = PlainSession::start("s9", &url, false);
     session.send_line("run it");
-    assert!(
-        wait_marker_alive(&live, Duration::from_secs(15)),
-        "bash never started"
-    );
+    session.await_marker(&live, &received, "bash never started");
     session.send_line("/steer fix X");
     session.send_line("STOP");
     assert!(
@@ -1890,7 +1924,7 @@ fn s10_exit_after_steer_keeps_order() {
     ]);
     let mut session = PlainSession::start("s10", &url, false);
     session.send_line("run it");
-    wait_for_requests(&received, 1, Duration::from_secs(10));
+    session.await_requests(&received, 1);
     session.send_line("/steer fix X");
     session.send_line("/exit");
     let status = session
@@ -1919,7 +1953,7 @@ fn s11_plain_line_mid_turn_still_queues() {
     ]);
     let mut session = PlainSession::start("s11", &url, false);
     session.send_line("run it");
-    wait_for_requests(&received, 1, Duration::from_secs(10));
+    session.await_requests(&received, 1);
     session.send_line("next");
     assert!(turn_end_stopped(&session), "turn 1 never ended");
     assert!(
@@ -1947,7 +1981,7 @@ fn fifo_run(tag: &str, mid: &str, prompt: &str) -> (Vec<Value>, Arc<Mutex<String
     ]);
     let mut session = PlainSession::start(tag, &url, false);
     session.send_line("go");
-    wait_for_requests(&received, 1, Duration::from_secs(5));
+    session.await_requests(&received, 1);
     session.send_line(mid);
     assert!(turn_end_stopped(&session), "{tag}: turn 1 never ended");
     assert!(
@@ -2087,6 +2121,7 @@ impl PlainSession {
         let mut master = self.master();
         master.write_all(bytes).expect("write to pty");
         master.flush().expect("flush pty");
+        self.typed += bytes.len();
     }
 
     /// Chela has set its tty mode, so a key pressed now meets the live reader.
@@ -2101,12 +2136,50 @@ impl PlainSession {
             assert!(Instant::now() < deadline, "chela never set its tty mode");
             std::thread::sleep(Duration::from_millis(20));
         }
+        self.wait_reader_parked();
+    }
+
+    /// chela#963: every byte typed so far has been consumed and chela's stdin
+    /// thread is back in its ground-state blocking read — so a key typed now
+    /// starts fresh, and an escape sequence typed before has ended (its
+    /// sequence wait polls; only ground state blocks in `read`). Observed
+    /// reader state, not a sleep. Bounded by [`SPAWN_BOUND`] with the probe's
+    /// last answer and chela's stderr on timeout.
+    #[cfg(target_os = "linux")]
+    fn wait_reader_parked(&mut self) {
+        if let Err(why) = self.reader_parks() {
+            panic!("harness: chela's stdin reader never parked: {why}");
+        }
+    }
+
+    /// [`Self::wait_reader_parked`] as a result, for a test whose behaviour
+    /// under test is the reader getting back to ground state (e9).
+    #[cfg(target_os = "linux")]
+    fn reader_parks(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + SPAWN_BOUND;
+        loop {
+            let why = match reader_parked(self.pid(), self.typed) {
+                Ok(()) => return Ok(()),
+                Err(why) => why,
+            };
+            if Instant::now() >= deadline || !self.is_alive() {
+                let stderr = self.stderr.lock().expect("stderr").clone();
+                return Err(format!(
+                    "not within {SPAWN_BOUND:?} (SPAWN_BOUND): {why}; chela stderr: {stderr}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// No `/proc` off Linux: the settle the PTY tests used before chela#963.
+    #[cfg(not(target_os = "linux"))]
+    fn wait_reader_parked(&mut self) {
         std::thread::sleep(Duration::from_millis(250));
     }
 
     /// No turn ends inside `window` and chela is still alive after it:
     /// whatever was typed did not cancel the turn. A dead child fails loudly.
-    #[allow(dead_code)] // used by the tests-only follow-up (chela#950 e6-e13)
     fn stays_running(&mut self, window: Duration) -> bool {
         let deadline = Instant::now() + window;
         loop {
@@ -2125,6 +2198,46 @@ impl PlainSession {
 
 fn bash_sse(command: &str) -> String {
     tool_call_sse("t", "bash", &json!({ "command": command }))
+}
+
+/// chela#963: `Ok` when chela's `chela-stdin` thread sleeps in `read(0)` and
+/// has read exactly `typed` bytes (`rchar`: the tty reader reads one byte per
+/// call and, with `MALLOC_ARENA_MAX` pinned in `launch`, nothing else). `Err` says which condition is not met yet.
+#[cfg(target_os = "linux")]
+fn reader_parked(pid: u32, typed: usize) -> Result<(), String> {
+    let tasks =
+        std::fs::read_dir(format!("/proc/{pid}/task")).map_err(|e| format!("task dir: {e}"))?;
+    let task = tasks
+        .flatten()
+        .map(|t| t.path())
+        .find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|c| c.trim() == "chela-stdin"))
+        .ok_or("no chela-stdin thread yet")?;
+    let read =
+        |name: &str| std::fs::read_to_string(task.join(name)).map_err(|e| format!("{name}: {e}"));
+    let io = read("io")?;
+    let rchar: usize = io
+        .lines()
+        .find_map(|l| l.strip_prefix("rchar:"))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or("no rchar in io")?;
+    // The state follows the parenthesised comm in `stat`.
+    let stat = read("stat")?;
+    let state = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.chars().next());
+    let syscall = read("syscall")?;
+    let mut fields = syscall.split_whitespace();
+    let in_read_0 =
+        fields.next() == Some(&libc::SYS_read.to_string()) && fields.next() == Some("0x0");
+    if rchar == typed && state == Some('S') && in_read_0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "rchar {rchar} of {typed} typed, state {state:?}, syscall {}; io {:?}",
+            syscall.trim(),
+            io
+        ))
+    }
 }
 
 const ESC: u8 = 0x1b;
@@ -2332,10 +2445,7 @@ fn e2_escape_during_a_running_shell_tool_interrupts_and_kills_it() {
     let mut session = PlainSession::start_tty("e2", &url);
     session.type_bytes(b"run it\n");
     wait_for_requests(&received, 1, Duration::from_secs(40));
-    assert!(
-        wait_marker_alive(&marker, Duration::from_secs(5)),
-        "the shell tool never started"
-    );
+    session.await_marker(&marker, &received, "the shell tool never started");
     session.type_bytes(&[ESC]);
     let interrupted = session.turn_end_with(TURN_BOUND, "interrupted").is_some();
     let gone = wait_marker_gone(&marker, TURN_BOUND);
@@ -2381,7 +2491,7 @@ fn e4_escape_sequences_and_paste_markers_do_not_cancel_and_keep_input() {
     let mut session = PlainSession::start_tty("e4", &url);
     session.type_bytes(b"run it\n");
     wait_for_requests(&received, 1, Duration::from_secs(40));
-    assert!(wait_marker_alive(&marker, Duration::from_secs(5)));
+    session.await_marker(&marker, &received, "the shell tool never started");
     session.type_bytes(b"\x1b[200~line1\nline2\x1b[201~\n");
     // An arrow key split across two writes, 5 ms apart, is one sequence.
     session.type_bytes(&[ESC]);
@@ -2591,6 +2701,110 @@ fn e12_ctrl_c_discards_an_unfinished_multiline_paste() {
     session.type_bytes(b"\x1b[201~");
     std::thread::sleep(Duration::from_millis(300));
     session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#963 e6: an arrow key with no Enter during a turn is one consumed
+/// escape sequence, never a lone Escape: no turn ends within the cancel bound.
+/// A lone Escape after it is the positive control — it alone cancels.
+#[test]
+fn e6_an_arrow_key_without_enter_does_not_cancel_the_turn() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(60), text_sse("late")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start_tty("e6", &url);
+    session.type_bytes(b"run it\n");
+    wait_for_requests(&received, 1, Duration::from_secs(40));
+    session.type_bytes(b"\x1b[A");
+    session.wait_reader_parked(); // the arrow is read whole, the reader is idle again
+    assert!(
+        session.stays_running(TURN_BOUND),
+        "an arrow key with no Enter cancelled the turn"
+    );
+    session.type_bytes(&[ESC]);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "the lone-Escape control did not cancel the turn"
+    );
+    assert!(session.stderr_contains("Escape received", TURN_BOUND));
+    let escapes = session
+        .stderr
+        .lock()
+        .expect("stderr")
+        .matches("Escape received")
+        .count();
+    assert_eq!(escapes, 1, "the arrow key was also read as a lone Escape");
+    session.type_bytes(b"hi\n");
+    assert_prompt_completes(&session, "hi");
+}
+
+/// chela#963 e9: an `ESC [` that never completes is dropped when the sequence
+/// wait runs out; the REPL keeps running and the next prompt is exact. The
+/// reader parking again is the proof the wait ran out (only ground state
+/// blocks in `read`), so this needs the Linux probe.
+#[cfg(target_os = "linux")]
+#[test]
+fn e9_an_incomplete_csi_times_out_and_the_next_prompt_is_exact() {
+    let (url, received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e9", &url);
+    session.wait_ready();
+    session.type_bytes(b"\x1b[");
+    // The behaviour under test: the sequence wait times out back to ground state.
+    if let Err(why) = session.reader_parks() {
+        panic!("a stalled ESC [ never timed out back to a ground-state read: {why}");
+    }
+    assert!(session.is_alive(), "a stalled ESC [ ended the REPL");
+    assert_eq!(
+        request_count(&received),
+        0,
+        "a stalled ESC [ started a turn"
+    );
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#963 e11: text left unsent (`STALE`, no Enter) during an active turn
+/// is dropped by the Ctrl-C that cancels the turn; `FRESH` then dispatches
+/// exactly `FRESH`.
+#[test]
+fn e11_ctrl_c_mid_turn_drops_unsent_text_and_dispatches_exactly_fresh() {
+    let (url, received) = mock(vec![
+        (Duration::from_secs(60), text_sse("late")),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start_tty("e11", &url);
+    session.type_bytes(b"run it\n");
+    wait_for_requests(&received, 1, Duration::from_secs(40));
+    session.type_bytes(b"STALE");
+    session.wait_reader_parked(); // STALE sits unsent in the line buffer
+    session.type_bytes(&[0x03]);
+    assert!(
+        session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
+        "Ctrl-C did not cancel the turn"
+    );
+    session.type_bytes(b"FRESH\n");
+    assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#963 e13: Ctrl-C ends a partial `ESC [` and is handled as Ctrl-C, so
+/// `FRESH` typed right after (the issue's 25 ms, here 0 ms) keeps its first
+/// byte instead of becoming the sequence's final byte.
+#[test]
+fn e13_ctrl_c_ends_a_partial_csi_and_fresh_right_after_keeps_its_first_byte() {
+    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
+    let mut session = PlainSession::start_tty("e13", &url);
+    session.wait_ready();
+    // One write, no gap: every byte is queued before the reader's 100 ms
+    // sequence wait can expire, so only Ctrl-C can end the sequence before
+    // `F` arrives — a slow host cannot let the timeout stand in for it.
+    session.type_bytes(b"\x1b[\x03FRESH\n");
+    // The idle Ctrl-C path ran: a Ctrl-C ending the sequence but then
+    // dropped would also leave `FRESH` intact.
+    assert!(
+        session.stderr_contains("Ctrl-C again to exit", TURN_BOUND),
+        "the Ctrl-C that ended the partial ESC [ was not handled as Ctrl-C"
+    );
     assert_prompt_completes(&session, "FRESH");
 }
 
