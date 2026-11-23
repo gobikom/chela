@@ -203,6 +203,7 @@ dependencies = [
  "chela-tools",
  "chela-transport",
  "libc",
+ "rusqlite",
  "serde_json",
  "sha2",
  "tempfile",

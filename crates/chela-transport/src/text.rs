@@ -17,6 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
+use crate::{cost_label, CostTally, UsageTotals};
+
 /// Braille spinner frames for the init/thinking animation.
 const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -71,7 +73,8 @@ pub struct TextRenderer {
     pending_tool_handle: Option<Arc<Mutex<Option<String>>>>,
     turn_start: Option<Instant>,
     session_start: Instant,
-    cumulative_cost: f64,
+    /// chela#869: the session's running cost, partial once a turn's spend is missing.
+    cost: CostTally,
     interactive: bool,
     model_name: String,
     auth_type: String,
@@ -134,7 +137,7 @@ impl TextRenderer {
             pending_tool_handle: None,
             turn_start: None,
             session_start: Instant::now(),
-            cumulative_cost: 0.0,
+            cost: CostTally::default(),
             interactive: false,
             model_name: String::new(),
             auth_type: String::new(),
@@ -173,7 +176,7 @@ impl TextRenderer {
             pending_tool_handle: None,
             turn_start: None,
             session_start: Instant::now(),
-            cumulative_cost: 0.0,
+            cost: CostTally::default(),
             interactive: false,
             model_name: String::new(),
             auth_type: String::new(),
@@ -488,6 +491,7 @@ impl TextRenderer {
         &mut self,
         stop_reason: &str,
         cost: Option<f64>,
+        usage: Option<&UsageTotals>,
         context_exhausted: bool,
         iterations: usize,
     ) {
@@ -497,12 +501,8 @@ impl TextRenderer {
         self.prev_tool_call = None;
         // chela#533 B14: a turn ending also closes any unflushed batch run.
         self.flush_tool_batch();
-        if let Some(c) = cost {
-            self.cumulative_cost += c;
-        }
-        let cost_str = cost
-            .map(|c| format!("${c:.2}"))
-            .unwrap_or_else(|| "n/a".to_string());
+        self.cost.add(cost, usage);
+        let cost_str = cost_label(cost, usage.is_some_and(|u| u.is_partial()));
         let ctx_str = self
             .last_context_pct
             .map(|pct| format!("{pct}%"))
@@ -531,6 +531,21 @@ impl TextRenderer {
             self.fmt_color("2", &meta),
         ));
         self.write_line("");
+    }
+
+    /// chela#871 R3: add a turn's spend to the running cost without drawing a turn line —
+    /// an error turn the session survives shows its error only, as before, but `/status`
+    /// and the session end still count what it spent.
+    pub fn add_turn_cost(&mut self, cost: Option<f64>, usage: Option<&UsageTotals>) {
+        self.cost.add(cost, usage);
+    }
+
+    /// chela#869 R3 (codex AC7): the session's spend is the process ledger's — every call,
+    /// a `/compact` summariser after the last turn too — so `/status` and the session end
+    /// read it from there instead of the closed turns alone.
+    pub fn set_session_spend(&mut self, cost: Option<f64>, usage: Option<&UsageTotals>) {
+        self.cost = CostTally::default();
+        self.cost.add(cost, usage);
     }
 
     pub fn re_arm_prompt(&mut self) {
@@ -669,11 +684,7 @@ impl TextRenderer {
     #[must_use]
     pub fn status_lines(&self) -> Vec<String> {
         let elapsed = format_elapsed(self.session_start.elapsed());
-        let cost_str = if self.cumulative_cost > 0.0 {
-            format!("${:.2}", self.cumulative_cost)
-        } else {
-            "n/a".to_string()
-        };
+        let cost_str = self.session_cost();
         // Review S1 (round 1): the ctx threshold color (red ≥80 / yellow
         // ≥50) and the Model/Cost cyan were deliberate #517 B8-B10
         // features — restore them as inner spans; render_info_block's dim
@@ -699,14 +710,20 @@ impl TextRenderer {
         ]
     }
 
+    /// chela#869: `/status` and session-end cost — `n/a` before any spend, and never a bare
+    /// `$X` once some turn's spend is missing from the total.
+    fn session_cost(&self) -> String {
+        if self.cost.partial || self.cost.usd > 0.0 {
+            self.cost.label()
+        } else {
+            "n/a".to_string()
+        }
+    }
+
     pub fn render_session_end(&mut self) {
         let elapsed = format_elapsed(self.session_start.elapsed());
         let turns = self.turn;
-        let cost = if self.cumulative_cost > 0.0 {
-            format!("${:.2}", self.cumulative_cost)
-        } else {
-            "n/a".to_string()
-        };
+        let cost = self.session_cost();
         let ctx = self
             .last_context_pct
             .map(|p| format!("{p}%"))
@@ -750,7 +767,7 @@ impl TextRenderer {
         self.last_context_pct = None;
         self.turn_start = None;
         self.session_start = Instant::now();
-        self.cumulative_cost = 0.0;
+        self.cost = CostTally::default();
     }
 
     pub fn render_skill_loaded(&mut self, skill_name: &str) {
@@ -991,8 +1008,9 @@ impl TextRenderer {
         if !self.model_name.is_empty() {
             segments.push(self.model_name.clone());
         }
-        if self.cumulative_cost > 0.01 {
-            segments.push(format!("${:.2}", self.cumulative_cost));
+        // chela#869: a partial or unknown total shows even below a cent.
+        if self.cost.partial || self.cost.usd > 0.01 {
+            segments.push(self.cost.label());
         }
         let mut header = format!(
             "{} {}  {}  {}",
@@ -2361,7 +2379,7 @@ second line",
         // Turn end with an open run flushes too.
         renderer.render_tool_call("bash", input);
         renderer.render_tool_call("bash", input);
-        renderer.render_turn_end("done", Some(0.01), false, 2);
+        renderer.render_turn_end("done", Some(0.01), None, false, 2);
         assert_eq!(renderer.repeat_tool_count, 0);
         assert!(renderer.prev_tool_call.is_none());
     }
@@ -2618,7 +2636,7 @@ second line",
         renderer.set_model_name("glm-5.3");
         renderer.render_turn_start(1);
         renderer.render_context_usage(12);
-        renderer.render_turn_end("done", Some(1.42), false, 1);
+        renderer.render_turn_end("done", Some(1.42), None, false, 1);
         let status = TaskStatus {
             label: "goal".to_string(),
             phase: "executing".to_string(),
@@ -2730,7 +2748,7 @@ second line",
         // first row pinned (the repeated-status-bar bug).
         let mut r = TextRenderer::with_settings(false, 86);
         r.set_model_name("glm-5.3");
-        r.cumulative_cost = 11.83;
+        r.cost.usd = 11.83;
         let status = TaskStatus {
             label: "Implement chela#554 status bar AC counter fix now".to_string(),
             phase: "executing".to_string(),
@@ -2744,7 +2762,7 @@ second line",
         // Same block on a wide terminal: header fits, 2 logical = 2 visual.
         let mut wide = TextRenderer::with_settings(false, 200);
         wide.set_model_name("glm-5.3");
-        wide.cumulative_cost = 11.83;
+        wide.cost.usd = 11.83;
         wide.render_task_status(TaskStatus {
             label: "Implement chela#554 status bar AC counter fix now".to_string(),
             phase: "executing".to_string(),
@@ -2786,7 +2804,7 @@ second line",
         renderer.render_notification("phase", "executing");
         renderer.render_notification("unknown-kind", "still renders");
         // B6: snapshot fields exist and render via turn flow without panic.
-        renderer.render_turn_end("done", Some(16.4), false, 3);
+        renderer.render_turn_end("done", Some(16.4), None, false, 3);
     }
 
     #[test]
@@ -2834,7 +2852,7 @@ second line",
         renderer.render_turn_start(1);
         renderer.last_context_pct = Some(34);
         renderer.tool_count = 4;
-        renderer.render_turn_end("done", Some(1.67), false, 3);
+        renderer.render_turn_end("done", Some(1.67), None, false, 3);
         // Verify state — no panic, turn tracked
         assert_eq!(renderer.turn, 1);
     }
@@ -2843,7 +2861,7 @@ second line",
     fn render_turn_end_zero_cost() {
         let mut renderer = TextRenderer::with_settings(false, 120);
         renderer.render_turn_start(1);
-        renderer.render_turn_end("done", None, false, 1);
+        renderer.render_turn_end("done", None, None, false, 1);
         assert_eq!(renderer.turn, 1);
     }
 
@@ -3056,7 +3074,7 @@ second line",
             renderer.render_tool_result("data", false, Duration::from_millis(50));
         }
         assert!(renderer.batch_suppressing);
-        renderer.render_turn_end("done", None, false, 4);
+        renderer.render_turn_end("done", None, None, false, 4);
         assert!(!renderer.batch_suppressing, "turn end flushes the batch");
     }
 
@@ -3111,11 +3129,57 @@ second line",
         assert!(!renderer.delivery_failed());
     }
 
+    /// chela#869: an unpriced turn makes `/status`, the session-end line and the status
+    /// header read `n/a` / `$X + n/a` — never the priced turns' sum as if it were exact.
+    #[test]
+    fn unpriced_turn_makes_session_cost_partial_on_every_surface() {
+        let unpriced = UsageTotals {
+            calls: 1,
+            unpriced_calls: 1,
+            ..Default::default()
+        };
+        let priced = UsageTotals {
+            calls: 1,
+            ..Default::default()
+        };
+        let cost_line = |r: &TextRenderer| {
+            r.status_lines()
+                .into_iter()
+                .find(|l| l.contains("Cost"))
+                .unwrap()
+        };
+        let mut r = TextRenderer::with_settings(false, 200);
+        r.render_turn_start(1);
+        r.render_turn_end("done", None, Some(&unpriced), false, 1);
+        assert!(cost_line(&r).ends_with("n/a"), "{}", cost_line(&r));
+        assert!(!cost_line(&r).contains('$'), "{}", cost_line(&r));
+        r.render_turn_start(2);
+        r.render_turn_end("done", Some(3.4), Some(&priced), false, 1);
+        assert!(cost_line(&r).ends_with("$3.40 + n/a"), "{}", cost_line(&r));
+        assert_eq!(r.session_cost(), "$3.40 + n/a");
+        // A sub-cent partial total still shows in the header.
+        let mut h = TextRenderer::with_settings(false, 200);
+        h.render_turn_end("done", None, Some(&unpriced), false, 1);
+        let lines = h.build_task_status_lines(&TaskStatus {
+            label: "goal".to_string(),
+            phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
+            acs: vec![],
+        });
+        let header = lines.join("\n");
+        assert!(header.contains("n/a"), "{header}");
+        // Exact spend keeps the plain figure.
+        let mut e = TextRenderer::with_settings(false, 200);
+        e.render_turn_end("done", Some(1.5), Some(&priced), false, 1);
+        assert_eq!(e.session_cost(), "$1.50");
+    }
+
     #[test]
     fn reset_session_clears_task_state_preserves_metadata() {
         let mut r = TextRenderer::with_settings(false, 80);
         r.set_interactive(true);
-        r.cumulative_cost = 1.5;
+        r.cost.usd = 1.5;
         r.turn = 3;
         r.tool_count = 10;
         r.last_context_pct = Some(45);
@@ -3124,7 +3188,7 @@ second line",
 
         assert_eq!(r.turn, 0);
         assert_eq!(r.tool_count, 0);
-        assert_eq!(r.cumulative_cost, 0.0);
+        assert_eq!(r.cost, CostTally::default());
         assert!(r.last_context_pct.is_none());
         assert!(r.interactive, "interactive flag must be preserved");
     }

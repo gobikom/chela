@@ -92,6 +92,27 @@ fn is_auth_signal(msg: &str) -> bool {
         || (lower.contains("expired") && lower.contains("token"))
 }
 
+/// R17: a `<synthetic>` message's text, kept for a clean-EOF rejection: every piece, up to
+/// a bound; `auth` once any piece (or the text so far) reads as an auth failure. A `block`
+/// (an `assistant` text block) is set apart by a space; a streamed delta continues the text.
+#[derive(Default)]
+struct SyntheticText {
+    text: String,
+    auth: bool,
+}
+
+impl SyntheticText {
+    fn add(&mut self, piece: &str, block: bool) {
+        if self.text.len() < 4096 {
+            if block && !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(piece);
+        }
+        self.auth |= is_auth_signal(piece) || is_auth_signal(&self.text);
+    }
+}
+
 /// The input side of `usage` — what actually occupies the context window.
 fn occupancy_of(usage: TokenUsage) -> u32 {
     usage
@@ -172,6 +193,10 @@ fn usage_from_json(usage: &Value) -> Option<TokenUsage> {
 ///
 /// Returns `RuntimeError` on spawn failure, I/O error, timeout, non-zero child
 /// exit, initialization failure, or if claude reports an error event.
+///
+/// Not on a shipped path (the binary drives [`AgentSession`]; only a test calls this), and it
+/// predates the chela#868/#869 per-call counting rules — do not use it for cost.
+#[doc(hidden)]
 pub async fn stream(
     model: &str,
     system_prompt: Option<&str>,
@@ -664,9 +689,215 @@ pub struct AgentSession {
     stderr_had_auth: Arc<AtomicBool>,
     session_id: String,
     initialized: bool,
+    /// chela#869 R6: the current turn's user message reached the subprocess; it has since
+    /// sent model output (`assistant` / `stream_event`); it sent a rejecting frame (an
+    /// `error` frame, an `is_error` result or a `<synthetic>` CLI frame) — a rejection only
+    /// if no model output arrived at all, see [`Self::take_turn_failed_calls`].
+    turn_sent: bool,
+    turn_model_output: bool,
+    turn_rejected: bool,
+    /// chela#868/#869 R7: the current turn's model calls, one per `assistant` message id.
+    turn_calls: Vec<TurnCall>,
+    /// R9: this subprocess already sent a `result` (a later one may be session-cumulative).
+    seen_result: bool,
+}
+
+/// chela#868/#869 R7: one model call in an `agent/` turn — the `assistant` frames of one
+/// message id (the SDK can send several per message), at the model that served it, with its
+/// own usage (`None` = usage-missing).
+#[derive(Debug, Default)]
+struct TurnCall {
+    id: Option<String>,
+    model: Option<String>,
+    usage: Option<TokenUsage>,
+    /// R9: opened by a `message_start` only, no `assistant` frame yet.
+    started_only: bool,
+    /// R9: the call completed (its `message_stop`, or a frame with a `stop_reason`).
+    finished: bool,
+    /// R13: every reading so far (`message_start`, `assistant`, `message_delta`), merged
+    /// field-wise; `usage` once a priced reading arrived and an input side was reported.
+    reading: TokenUsage,
+    /// R13: some reading of the call reported its input side (a field present, even 0).
+    input_side: bool,
+    /// R13: a reading other than `message_start`'s placeholder arrived.
+    read: bool,
+    /// R15: some reading had a present but unreadable field: usage-missing from then on.
+    unreadable: bool,
+    /// R10/R13: `usage` is final — a `message_delta`'s, or an `assistant` frame's with its
+    /// own `stop_reason` or after the call finished; a later frame never replaces it.
+    final_usage: bool,
+    /// R11: its `message_start` named its model; a later frame never replaces it.
+    start_model: bool,
+    /// R12: its stream, the `parent_tool_use_id` of its frames (`None` = the main thread).
+    stream: Option<String>,
+}
+
+impl TurnCall {
+    /// R13: fold one reading's raw usage in by the HTTP path's `merge_usage` rule
+    /// (chela-tools), field by field: a later non-zero field replaces, a zero never erases.
+    /// The call is priced only once a non-placeholder reading arrived and some reading
+    /// reported its input side; an absent input side is usage-missing, an explicit 0 is
+    /// measured. `fin` (a delta, or a frame with its own stop) makes a priced reading final.
+    /// R15: a reading with a present but unreadable field makes the call usage-missing for
+    /// good, so no earlier reading stands in for it. R16: one after the final usage too —
+    /// it replaces no count, but the call is no longer measured.
+    fn take_reading(&mut self, raw: Option<&Value>, priced: bool, fin: bool) {
+        self.unreadable |= raw.is_some_and(unreadable_field);
+        let Some(new) = raw.and_then(usage_from_json).filter(|_| !self.final_usage) else {
+            self.usage = self.usage.filter(|_| !self.unreadable);
+            return;
+        };
+        let old = self.reading;
+        let later_non_zero = |new: u32, old: u32| if new == 0 { old } else { new };
+        self.reading = TokenUsage {
+            input_tokens: later_non_zero(new.input_tokens, old.input_tokens),
+            output_tokens: later_non_zero(new.output_tokens, old.output_tokens),
+            cache_creation_input_tokens: later_non_zero(
+                new.cache_creation_input_tokens,
+                old.cache_creation_input_tokens,
+            ),
+            cache_read_input_tokens: later_non_zero(
+                new.cache_read_input_tokens,
+                old.cache_read_input_tokens,
+            ),
+        };
+        self.input_side |= raw.is_some_and(input_reported);
+        self.read |= priced;
+        self.usage = (self.read && self.input_side && !self.unreadable).then_some(self.reading);
+        self.final_usage = fin && self.usage.is_some();
+    }
+}
+
+/// R12: each stream's last call was in flight when the turn ended without a `result`, and
+/// R13: unless its usage is final, that usage may be partial — even if a usage-less stop
+/// finished it. An earlier call of a stream was followed by another, so it had completed
+/// (an `assistant`-only call followed by a stream on its stream key too).
+fn drop_in_flight_usage(calls: &mut [TurnCall]) {
+    for index in 0..calls.len() {
+        let last = !calls[index + 1..]
+            .iter()
+            .any(|c| c.stream == calls[index].stream);
+        let call = &mut calls[index];
+        if last && !call.final_usage {
+            call.usage = None;
+        }
+    }
+}
+
+/// R12: whether a usage object reports its input side (a field present, even 0). R14: only
+/// a field `usage_from_json` reads counts; one it cannot (negative, non-numeric, beyond
+/// `u32`) reads as 0 there, so it is not reported.
+fn input_reported(usage: &Value) -> bool {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .any(|field| {
+        let n = usage.get(field).and_then(Value::as_u64);
+        n.is_some_and(|n| u32::try_from(n).is_ok())
+    })
+}
+
+/// R15: a usage field present (not absent, not `null`) that `usage_from_json` cannot read.
+fn unreadable_field(usage: &Value) -> bool {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .filter_map(|field| usage.get(field).filter(|v| !v.is_null()))
+    .any(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).is_none())
 }
 
 impl AgentSession {
+    /// chela#869 R6: whether the last turn, if it failed or was interrupted, counts as one
+    /// usage-missing call — as an HTTP request that was issued and then failed. It counts
+    /// once its user message was sent (a stream timeout, an EOF or a read error after that
+    /// counts) unless the subprocess rejected the turn with an `error` frame before any model
+    /// output, the equivalent of an HTTP error status. A spawn or initialize failure, or an
+    /// interrupt before the user message was sent, is like a connect error: not counted.
+    /// Resets the turn's flags, so a turn dropped before it ran never reads a stale one.
+    /// R7: the counted calls are the turn's model calls seen so far, each at its serving
+    /// model and with its usage; one usage-missing call when none was seen. R8/R9: the last
+    /// one, unless it completed (`message_stop` / a `stop_reason`), was in flight when the
+    /// turn failed, so its usage may be partial — it is usage-missing.
+    /// R9: rejection is decided here, not when the rejecting frame arrived — the turn is
+    /// rejected only if no real model output arrived at all this turn.
+    pub fn take_turn_failed_calls(&mut self) -> Vec<chela_kernel::FailedCall> {
+        let counted = self.turn_sent && !(self.turn_rejected && !self.turn_model_output);
+        let mut calls = std::mem::take(&mut self.turn_calls);
+        (self.turn_sent, self.turn_model_output, self.turn_rejected) = (false, false, false);
+        if !counted {
+            return Vec::new();
+        }
+        drop_in_flight_usage(&mut calls);
+        let calls = calls.into_iter().map(|call| chela_kernel::FailedCall {
+            model: call.model,
+            usage: call.usage,
+        });
+        let calls: Vec<_> = calls.collect();
+        if calls.is_empty() {
+            vec![chela_kernel::FailedCall::default()]
+        } else {
+            calls
+        }
+    }
+
+    /// R7: fold an `assistant` frame into the turn's calls by message id (a frame without
+    /// one is a call of its own). `<synthetic>` frames are the CLI's own, not model calls.
+    /// R11: returns the call's index (`None` for a `<synthetic>` frame). R12: an id'd frame
+    /// of no known call joins `bind`, its stream's current call, if that one has no id.
+    fn note_call(
+        &mut self,
+        frame: &Value,
+        started_only: bool,
+        bind: Option<usize>,
+    ) -> Option<usize> {
+        let message = &frame["message"];
+        let model = message.get("model").and_then(Value::as_str);
+        if model == Some("<synthetic>") {
+            return None;
+        }
+        let id = message.get("id").and_then(Value::as_str).map(String::from);
+        let model = model.map(|m| format!("{}{m}", crate::AGENT_MODEL_PREFIX));
+        let stream = frame.get("parent_tool_use_id").and_then(Value::as_str);
+        let known = self
+            .turn_calls
+            .iter()
+            .position(|call| id.is_some() && call.id == id);
+        // R13: only a call still open (neither finished nor with final usage) is bound.
+        let open = |call: &TurnCall| call.id.is_none() && !call.finished && !call.final_usage;
+        let bound = bind.filter(|&i| id.is_some() && open(&self.turn_calls[i]));
+        let known = known.or(bound);
+        let index = known.unwrap_or_else(|| {
+            self.turn_calls.push(TurnCall {
+                stream: stream.map(String::from),
+                ..TurnCall::default()
+            });
+            self.turn_calls.len() - 1
+        });
+        let call = &mut self.turn_calls[index];
+        call.id = call.id.take().or(id);
+        call.started_only = started_only && (call.started_only || known.is_none());
+        // R13: a frame with its own stop, or one after the call finished (the complete
+        // message, as R9's `finished-before-error`), carries final usage.
+        let fin = !started_only
+            && (call.finished || message.get("stop_reason").is_some_and(Value::is_string));
+        call.finished |= message.get("stop_reason").is_some_and(Value::is_string);
+        // R12: only a `message_start` that names a model fixes it, and only once.
+        if !call.start_model {
+            call.start_model = started_only && model.is_some();
+            call.model = model.or(call.model.take());
+        }
+        // R8/R13: `message_start` usage is a placeholder; an all-zero reading never erases.
+        call.take_reading(message.get("usage"), !started_only, fin);
+        Some(index)
+    }
+
     /// Spawn a new Claude subprocess with MCP bridge config.
     ///
     /// Keeps `kill_on_drop(true)`: the child lives across turns because `AgentSession`
@@ -788,6 +1019,11 @@ impl AgentSession {
             stderr_had_auth,
             session_id: String::new(),
             initialized: false,
+            turn_sent: false,
+            turn_model_output: false,
+            turn_rejected: false,
+            turn_calls: Vec::new(),
+            seen_result: false,
         })
     }
 
@@ -861,6 +1097,8 @@ impl AgentSession {
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
     ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
         let mut line_buf = String::new();
+        (self.turn_sent, self.turn_model_output, self.turn_rejected) = (false, false, false);
+        self.turn_calls.clear();
 
         if !self.initialized {
             let init_req = json!({
@@ -956,9 +1194,17 @@ impl AgentSession {
             .write_all(b"\n")
             .await
             .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
+        self.turn_sent = true;
 
         let mut events: Vec<AssistantEvent> = Vec::new();
         let mut latest_turn_usage: Option<TokenUsage> = None;
+        // R11: each stream's current call (index), keyed by `parent_tool_use_id`.
+        let mut streams: Vec<(Option<String>, usize)> = Vec::new();
+        // R15: streams inside a `<synthetic>` message.
+        let mut muted: Vec<Option<String>> = Vec::new();
+        // R16: the `<synthetic>` message's text, named by a clean-EOF rejection. R17: all of
+        // it (every block, streamed deltas too), bounded; auth-shaped anywhere is auth.
+        let mut synthetic_text = SyntheticText::default();
         let mut saw_result = false;
         loop {
             line_buf.clear();
@@ -1010,10 +1256,134 @@ impl AgentSession {
                 );
                 continue;
             };
+            let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+            // R8: a `<synthetic>` assistant frame is the CLI's own (an API error message), not
+            // model output: before any model output it rejects the turn like an `error` frame.
+            // R14: so is a `<synthetic>` streamed message; only a real call's stream event is
+            // model output (set where the event joins a call, below).
+            let synthetic = match kind {
+                "assistant" => v.pointer("/message/model"),
+                "stream_event" => v.pointer("/event/message/model"),
+                _ => None,
+            };
+            let synthetic = synthetic.and_then(Value::as_str) == Some("<synthetic>");
+            let is_error_result = kind == "result" && v.get("is_error") == Some(&Value::Bool(true));
+            match kind {
+                _ if synthetic || is_error_result => self.turn_rejected = true,
+                "assistant" => self.turn_model_output = true,
+                "error" => self.turn_rejected = true,
+                _ => {}
+            }
 
-            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            match kind {
+                "result" if is_error_result => {
+                    // R8: the turn failed; the kernel never sees it as an answer.
+                    // R9: no `result` text → the `errors` list, else the subtype.
+                    let errors = v.get("errors").and_then(Value::as_array).map(|e| {
+                        let e = e
+                            .iter()
+                            .map(|e| e.as_str().map_or(e.to_string(), String::from));
+                        e.collect::<Vec<_>>().join("; ")
+                    });
+                    let subtype = v.get("subtype").and_then(Value::as_str).map(String::from);
+                    let msg = v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let msg = msg.map(String::from);
+                    let msg = msg.or(errors.filter(|e| !e.is_empty())).or(subtype);
+                    let msg = msg.unwrap_or_else(|| "is_error result".to_string());
+                    let full_msg = format!("agent_sdk: {msg}");
+                    return Err(if is_auth_signal(&msg) {
+                        RuntimeError::auth(full_msg)
+                    } else {
+                        RuntimeError::new(full_msg)
+                    });
+                }
+                "stream_event" => {
+                    // R8: a message that started streaming is a call; its `message_start`
+                    // usage is a placeholder, never final (the Anthropic HTTP rule).
+                    let start = v.pointer("/event/type").and_then(Value::as_str);
+                    let parent = v.get("parent_tool_use_id").and_then(Value::as_str);
+                    let parent = parent.map(String::from);
+                    let slot = streams.iter().position(|(key, _)| *key == parent);
+                    if let Some(text) = v.pointer("/event/delta/text").and_then(Value::as_str) {
+                        if muted.contains(&parent) {
+                            synthetic_text.add(text, false);
+                        }
+                    }
+                    if !synthetic && start == Some("message_start") {
+                        // R16: any real `message_start` ends a mute, one with no `message` too.
+                        muted.retain(|key| *key != parent);
+                    }
+                    if synthetic {
+                        // R15: a `<synthetic>` message leaves its stream's call alone; its
+                        // later events (until a real `message_start`) join no call.
+                        if !muted.contains(&parent) {
+                            muted.push(parent);
+                        }
+                    } else if let (Some("message_start"), Some(message)) =
+                        (start, v.pointer("/event/message"))
+                    {
+                        // R11: a new message on a stream whose last one neither completed nor
+                        // got its final usage abandons that one: a counted usage-missing call.
+                        // R12: one that only started stays a ghost (a retry before any output),
+                        // R13: dropped only by a successful `result`; a failed or EOF'd turn
+                        // counts it, usage-missing.
+                        if let Some(previous) = slot.map(|slot| streams[slot].1) {
+                            let previous = &mut self.turn_calls[previous];
+                            if !previous.finished && !previous.final_usage {
+                                previous.usage = None;
+                            }
+                        }
+                        let (id, model) = (message.get("id"), message.get("model"));
+                        let message = serde_json::json!({ "id": id, "model": model, "usage": message.get("usage") });
+                        let frame =
+                            serde_json::json!({ "message": message, "parent_tool_use_id": parent });
+                        if let Some(index) = self.note_call(&frame, true, None) {
+                            self.turn_model_output = true;
+                            match slot {
+                                Some(slot) => streams[slot].1 = index,
+                                None => streams.push((parent, index)),
+                            }
+                        }
+                    } else if let Some(&(_, index)) = slot
+                        .filter(|_| !muted.contains(&parent))
+                        .map(|slot| &streams[slot])
+                    {
+                        // R9: its `message_stop` completes the streamed call. R10: so does a
+                        // `message_delta` stop reason, and its usage is the call's final
+                        // reading (merged onto `message_start`'s input side). R11: any content
+                        // block, delta or stop shows the call produced output: never a ghost.
+                        self.turn_model_output = true;
+                        let call = &mut self.turn_calls[index];
+                        let is_delta = start == Some("message_delta");
+                        let output = is_delta
+                            || start == Some("message_stop")
+                            || start.is_some_and(|t| t.starts_with("content_block_"));
+                        call.started_only &= !output;
+                        let stop = v
+                            .pointer("/event/delta/stop_reason")
+                            .is_some_and(Value::is_string);
+                        call.finished |= start == Some("message_stop") || is_delta && stop;
+                        // R13: a usage-less delta, or one leaving no input side reported, is
+                        // not final: a later frame still has its say.
+                        if let Some(delta) = v.pointer("/event/usage").filter(|_| is_delta) {
+                            call.take_reading(Some(delta), true, true);
+                            let usage = call.usage.filter(|u| occupancy_of(*u) > 0);
+                            latest_turn_usage = usage.or(latest_turn_usage);
+                        }
+                    }
+                }
                 "assistant" => {
-                    if let Some(parsed) = v.pointer("/message/usage").and_then(usage_from_json) {
+                    let parent = v.get("parent_tool_use_id").and_then(Value::as_str);
+                    let current = streams.iter().find(|(key, _)| key.as_deref() == parent);
+                    self.note_call(&v, false, current.map(|&(_, index)| index));
+                    // R16: an unreadable or output-only count is no occupancy, as on `result`.
+                    let usage = v.pointer("/message/usage");
+                    let usage = usage.filter(|u| !synthetic && input_reported(u));
+                    let usage = usage.filter(|u| !unreadable_field(u));
+                    if let Some(parsed) = usage.and_then(usage_from_json) {
                         if occupancy_of(parsed) > 0 {
                             latest_turn_usage = Some(parsed);
                         } else if latest_turn_usage.is_some() {
@@ -1042,6 +1412,9 @@ impl AgentSession {
                         match block.get("type").and_then(Value::as_str) {
                             Some("text") => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                    if synthetic {
+                                        synthetic_text.add(text, true);
+                                    }
                                     if !text.is_empty() {
                                         events.push(AssistantEvent::TextDelta(text.to_string()));
                                     }
@@ -1268,37 +1641,51 @@ impl AgentSession {
                     if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                         self.session_id = sid.to_string();
                     }
-                    let result_cumulative = v.pointer("/usage").and_then(usage_from_json);
+                    // R14/R15: a total reporting no input side, or with an unreadable field,
+                    // is neither a result-only call's usage nor occupancy (input 0 would
+                    // silence compaction).
+                    let raw = v.pointer("/usage");
+                    let input = raw.is_some_and(|u| input_reported(u) && !unreadable_field(u));
+                    let result_cumulative = raw.and_then(usage_from_json).filter(|_| input);
                     let last_turn = latest_turn_usage.take();
-
-                    if let Some(turn) = last_turn {
-                        events.push(AssistantEvent::Usage(turn));
-                        if let Some(cum) = result_cumulative {
-                            let tail = TokenUsage {
-                                input_tokens: cum.input_tokens.saturating_sub(turn.input_tokens),
-                                output_tokens: cum.output_tokens.saturating_sub(turn.output_tokens),
-                                cache_creation_input_tokens: cum
-                                    .cache_creation_input_tokens
-                                    .saturating_sub(turn.cache_creation_input_tokens),
-                                cache_read_input_tokens: cum
-                                    .cache_read_input_tokens
-                                    .saturating_sub(turn.cache_read_input_tokens),
-                            };
-                            if tail.total_tokens() > 0 {
-                                events.push(AssistantEvent::CostTail(tail));
-                            }
-                        }
-                    } else if let Some(cum) = result_cumulative {
+                    let occupancy = last_turn.or(result_cumulative);
+                    if last_turn.is_none() && result_cumulative.is_some() {
                         eprintln!(
                             "[agent_sdk] warning: no assistant event carried usage — falling \
                              back to the run's CUMULATIVE total as occupancy, which over-reads"
                         );
-                        events.push(AssistantEvent::Usage(cum));
-                    } else {
+                    } else if occupancy.is_none() {
                         eprintln!(
-                            "[agent_sdk] warning: result event carried no readable usage — \
-                             context occupancy not updated for this turn"
+                            "[agent_sdk] warning: result event carried no readable input-side \
+                             usage — context occupancy not updated for this turn"
                         );
+                    }
+                    if let Some(usage) = occupancy {
+                        events.push(AssistantEvent::Usage(usage));
+                    }
+                    // R8: the result total cannot say which call served it, so a turn with
+                    // model calls never prices it. R9: a turn with none is one call at it only
+                    // on this subprocess's first `result`; a later total may be cumulative or
+                    // per-turn (the SDK does not say), so that turn is one usage-missing call.
+                    let first_result = !std::mem::replace(&mut self.seen_result, true);
+                    // R9: an answered turn drops a call that only started (`message_start`,
+                    // no `assistant` frame, not finished) — no usage-missing ghost. R10: a
+                    // result-only call is at the ghosts' model when they name exactly one.
+                    let calls = std::mem::take(&mut self.turn_calls).into_iter();
+                    let (ghosts, calls): (Vec<_>, Vec<_>) =
+                        calls.partition(|call| call.started_only && !call.finished);
+                    self.turn_calls = calls;
+                    let mut models: Vec<_> = ghosts.into_iter().filter_map(|c| c.model).collect();
+                    models.sort();
+                    models.dedup();
+                    let one_model = models.len() <= 1;
+                    // A turn left with no call and no usage is one usage-missing call already.
+                    if self.turn_calls.is_empty() && raw.and_then(usage_from_json).is_some() {
+                        self.turn_calls.push(TurnCall {
+                            model: models.pop().filter(|_| one_model),
+                            usage: result_cumulative.filter(|_| first_result && one_model),
+                            ..TurnCall::default()
+                        });
                     }
                     events.push(AssistantEvent::MessageStop);
                     saw_result = true;
@@ -1331,6 +1718,37 @@ impl AgentSession {
 
         if let Some(usage) = latest_turn_usage.take() {
             events.push(AssistantEvent::Usage(usage));
+        }
+        // R15: a clean EOF after only `<synthetic>` frames is a rejection, as with a non-zero
+        // exit or an `is_error` result: an error, so the turn counts no call.
+        // R16: it names the synthetic message, an auth one an auth failure (as `is_error`).
+        if !saw_result && self.turn_rejected && !self.turn_model_output {
+            let what = synthetic_text.text.trim();
+            let what = sanitize_diag(if what.is_empty() {
+                "only <synthetic> frames"
+            } else {
+                what
+            });
+            let what = what.trim_end();
+            let full_msg = format!(
+                "agent_sdk: claude rejected the turn ({what}) and exited without a result event"
+            );
+            return Err(if synthetic_text.auth {
+                RuntimeError::auth(full_msg)
+            } else {
+                RuntimeError::new(full_msg)
+            });
+        }
+        // R11: a clean EOF with no `result` is no answer: its in-flight call's usage is
+        // missing, as on a failed turn.
+        if !saw_result {
+            drop_in_flight_usage(&mut self.turn_calls);
+        }
+        for call in std::mem::take(&mut self.turn_calls) {
+            events.push(AssistantEvent::SubprocessCall {
+                model: call.model,
+                usage: call.usage,
+            });
         }
 
         if !events

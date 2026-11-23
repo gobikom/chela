@@ -121,7 +121,15 @@ pub struct CostSummary {
     pub cache_creation_tokens: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub cache_read_tokens: u32,
+    /// chela#880: `None` when calls were made and none could be priced — unknown, never $0.
     pub usd: Option<f64>,
+    /// chela#880: calls whose model has no pricing; with `usage_missing_calls` > 0, `usd` and
+    /// the token sums cover only part of the spend.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unpriced_calls: u32,
+    /// chela#880: calls that carried no usage block, so their tokens are in no sum.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub usage_missing_calls: u32,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -129,12 +137,17 @@ fn is_zero_u32(v: &u32) -> bool {
 }
 
 impl CostSummary {
+    /// No call was made: exactly $0 (chela#880 R1), the shape every zero-call result has —
+    /// a startup failure and a turn that failed before any request alike. `null` is
+    /// reserved for calls made and none priced.
     pub const ZERO: Self = Self {
         input_tokens: 0,
         output_tokens: 0,
         cache_creation_tokens: 0,
         cache_read_tokens: 0,
-        usd: None,
+        usd: Some(0.0),
+        unpriced_calls: 0,
+        usage_missing_calls: 0,
     };
 }
 
@@ -410,11 +423,45 @@ mod tests {
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 usd: Some(0.01),
+                ..CostSummary::ZERO
             },
             duration_secs: 10.0,
             truncated: false,
             persisted: false,
         }
+    }
+
+    /// chela#880: the counters appear only when non-zero (an exact result's JSON is unchanged)
+    /// and default to 0 when a pre-#880 result file is read.
+    #[test]
+    fn cost_summary_counters_skip_zero_and_default() {
+        let exact = serde_json::to_value(sample_result().cost).unwrap();
+        assert!(exact.get("unpriced_calls").is_none(), "{exact}");
+        assert!(exact.get("usage_missing_calls").is_none(), "{exact}");
+        let partial = CostSummary {
+            unpriced_calls: 2,
+            usage_missing_calls: 1,
+            usd: None,
+            ..CostSummary::ZERO
+        };
+        let json = serde_json::to_value(&partial).unwrap();
+        assert_eq!(
+            (
+                json["unpriced_calls"].as_u64(),
+                json["usage_missing_calls"].as_u64()
+            ),
+            (Some(2), Some(1))
+        );
+        assert!(json["usd"].is_null(), "unknown is null, not 0: {json}");
+        let none = serde_json::to_value(CostSummary::ZERO).unwrap();
+        assert_eq!(
+            none["usd"].as_f64(),
+            Some(0.0),
+            "no call: exact $0, not null"
+        );
+        let old: CostSummary =
+            serde_json::from_str(r#"{"input_tokens":1,"output_tokens":2,"usd":0.5}"#).unwrap();
+        assert_eq!((old.unpriced_calls, old.usage_missing_calls), (0, 0));
     }
 
     #[test]

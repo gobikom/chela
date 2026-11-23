@@ -22,7 +22,7 @@ use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chela_context::{pricing_for, ModelTable, SessionStore};
+use chela_context::{ModelTable, SessionStore};
 use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
@@ -1687,14 +1687,17 @@ struct StreamObserver {
     usage: UsageLedger,
 }
 
-/// chela#758: sums of the `provider_usage` events this process emitted. Each turn's cost is
-/// priced from the turn sums logged beside it, and task and process costs add up their turns'
-/// costs, so every cost in the log is recomputable from token counts in the same log. A
-/// subagent's usage stays in its own log: it is a separate process.
+/// chela#758: sums of the `provider_usage` events this process emitted. chela#868: each call
+/// is priced at the model its event names (a call naming none is unpriced, as in the kernel's
+/// `Spend`: no model is invented for it), and turn, task and process costs add up their
+/// calls' costs. chela#869: a cost covers priced calls only; a close whose calls were all
+/// unpriced or carried no usage logs no cost at all, and `unpriced_calls` /
+/// `usage_missing_calls` say when a cost is partial. A subagent's usage stays in its own log:
+/// it is a separate process.
 #[derive(Clone, Default)]
 struct UsageLedger(Arc<Mutex<LedgerState>>);
 
-/// A closed turn's usage sums and cost, as `turn_end` logs them.
+/// A closed turn's, task's or process's usage sums and cost, as their close events log them.
 type TurnSpend = (Option<UsageTotals>, Option<f64>);
 
 #[derive(Default)]
@@ -1703,8 +1706,28 @@ struct LedgerState {
     turn: UsageTotals,
     task: UsageTotals,
     process: UsageTotals,
+    turn_cost: f64,
     task_cost: f64,
     process_cost: f64,
+}
+
+impl LedgerState {
+    /// chela#868: a call is priced at the model its event names. One naming no model is
+    /// unpriced, as in the kernel's `Spend`: no model is invented for it.
+    fn price(&mut self, usage: chela_context::TokenUsage, model: Option<&str>) {
+        match model.and_then(|m| call_cost_usd(usage, m, self.table.as_deref())) {
+            Some(c) => {
+                self.turn_cost += c;
+                self.task_cost += c;
+                self.process_cost += c;
+            }
+            None => {
+                self.turn.unpriced_calls += 1;
+                self.task.unpriced_calls += 1;
+                self.process.unpriced_calls += 1;
+            }
+        }
+    }
 }
 
 impl UsageLedger {
@@ -1721,7 +1744,7 @@ impl UsageLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn add(&self, usage: Option<&chela_context::TokenUsage>) {
+    fn add(&self, model: Option<&str>, usage: Option<&chela_context::TokenUsage>) {
         let tokens = usage.map(|u| {
             let (cw, cr) = (u.cache_creation_input_tokens, u.cache_read_input_tokens);
             [u.input_tokens, u.output_tokens, cw, cr]
@@ -1730,54 +1753,53 @@ impl UsageLedger {
         state.turn.add(tokens);
         state.task.add(tokens);
         state.process.add(tokens);
-    }
-
-    /// Closes the turn: its sums (`None` without a call) and their cost at `model`'s rates.
-    /// The cost is `None`, never 0, when no response carried counts or `model` has no
-    /// pricing; an unpriced turn's counted calls go to `unpriced_calls` on the turn, task and
-    /// process sums, so a total cost that leaves them out says so.
-    fn end_turn(&self, model: &str) -> TurnSpend {
-        let mut state = self.state();
-        let table = state.table.clone();
-        let mut usage = std::mem::take(&mut state.turn).nonempty();
-        let counted = usage.map_or(0, |t| t.calls - t.usage_missing_calls);
-        let cost = usage.filter(|_| counted > 0).and_then(|t| {
-            let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-            let tokens = chela_context::TokenUsage {
-                input_tokens: n(t.input_tokens),
-                output_tokens: n(t.output_tokens),
-                cache_creation_input_tokens: n(t.cache_creation_input_tokens),
-                cache_read_input_tokens: n(t.cache_read_input_tokens),
-            };
-            turn_cost_usd(tokens, model, table.as_deref())
-        });
-        match cost {
-            Some(c) => {
-                state.task_cost += c;
-                state.process_cost += c;
-            }
-            None if counted > 0 => {
-                if let Some(t) = usage.as_mut() {
-                    t.unpriced_calls += counted;
-                }
-                state.task.unpriced_calls += counted;
-                state.process.unpriced_calls += counted;
-            }
-            None => {}
+        if let Some(usage) = usage {
+            state.price(*usage, model);
         }
-        (usage, cost)
     }
 
-    /// Closes the task: its sums and the sum of its turns' costs.
-    fn end_task(&self) -> (Option<UsageTotals>, f64) {
+    /// Closes the turn: its sums (`None` without a call) and the sum of its calls' costs. The
+    /// cost is `None`, never 0, when calls were made and none could be priced.
+    fn end_turn(&self) -> TurnSpend {
         let mut state = self.state();
-        let usage = std::mem::take(&mut state.task).nonempty();
-        (usage, std::mem::take(&mut state.task_cost))
+        let usage = std::mem::take(&mut state.turn).nonempty();
+        let cost = std::mem::take(&mut state.turn_cost);
+        (usage, usage.and_then(|t| t.known_cost(cost)))
     }
 
-    fn process(&self) -> (Option<UsageTotals>, f64) {
+    /// Closes the task: its sums and the sum of its calls' costs (`None` when unknown).
+    fn end_task(&self) -> TurnSpend {
+        let mut state = self.state();
+        let usage = std::mem::take(&mut state.task);
+        let cost = std::mem::take(&mut state.task_cost);
+        (usage.nonempty(), usage.known_cost(cost))
+    }
+
+    fn process(&self) -> TurnSpend {
         let state = self.state();
-        (state.process.nonempty(), state.process_cost)
+        (
+            state.process.nonempty(),
+            state.process.known_cost(state.process_cost),
+        )
+    }
+}
+
+/// chela#880: a worker result's cost from the ledger's task pair — the counters say when
+/// `usd` covers only part of the spend, and `usd` is `None` when none of it is known.
+fn cost_summary(
+    usage: Option<&UsageTotals>,
+    usd: Option<f64>,
+) -> chela_context::worker_result::CostSummary {
+    let u = usage.copied().unwrap_or_default();
+    let n = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    chela_context::worker_result::CostSummary {
+        input_tokens: n(u.input_tokens),
+        output_tokens: n(u.output_tokens),
+        cache_creation_tokens: n(u.cache_creation_input_tokens),
+        cache_read_tokens: n(u.cache_read_input_tokens),
+        usd,
+        unpriced_calls: u.unpriced_calls,
+        usage_missing_calls: u.usage_missing_calls,
     }
 }
 
@@ -1789,7 +1811,7 @@ impl TurnObserver for StreamObserver {
         side_call: bool,
         usage: Option<&chela_context::TokenUsage>,
     ) {
-        self.usage.add(usage);
+        self.usage.add(model, usage);
         self.emitter.emit_lossy(&Event::ProviderUsage {
             iteration,
             model: model.map(str::to_string),
@@ -3842,6 +3864,7 @@ fn build_runtime_with_emitter(
         open_fresh_session_store()
     };
     let mut resumed_completed_count = 0_u32;
+    let mut resumed_spend = None;
     let (initial_session, initial_turn) = if let Some(store) = &session_store {
         if resumed_session_store {
             match store.load_runtime_state() {
@@ -3852,6 +3875,7 @@ fn build_runtime_with_emitter(
                         state.next_task_number
                     );
                     resumed_completed_count = state.next_task_number.saturating_sub(1);
+                    resumed_spend = state.spend;
                     (state.session, state.turn_number)
                 }
                 Err(error) => {
@@ -4004,6 +4028,11 @@ fn build_runtime_with_emitter(
     }
 
     runtime.set_turn_number(initial_turn);
+    // chela#870: continue from the spend the store recorded; a legacy row has none and the
+    // restored calls stay unknown cost.
+    if let Some(spend) = resumed_spend {
+        runtime.seed_spend(spend);
+    }
     if resumed_completed_count > 0 {
         runtime.set_completed_task_count(resumed_completed_count);
     }
@@ -4419,7 +4448,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             &emitter,
             1,
             0,
-            (&usage_ledger, &model_for_pricing),
+            &usage_ledger,
             &task_start,
             &process_start,
             panic_cb,
@@ -4441,13 +4470,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
     match outcome {
         Ok(summary) => {
-            // `cost` (session usage) stays the worker result's figure; the log prices its own sums.
-            let cost = turn_cost_usd(
-                summary.usage,
-                &model_for_pricing,
-                usage_ledger.state().table.as_deref(),
-            );
-            let (turn_usage, turn_cost) = usage_ledger.end_turn(&model_for_pricing);
+            let (turn_usage, turn_cost) = usage_ledger.end_turn();
             let stop_reason = stop_reason_for(&summary);
             log_cache_hit_rate(&summary.usage, &model_for_pricing);
 
@@ -4455,6 +4478,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 lock_renderer(renderer).render_turn_end(
                     stop_reason,
                     turn_cost,
+                    turn_usage.as_ref(),
                     summary.context_exhausted,
                     summary.iterations,
                 );
@@ -4577,6 +4601,8 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             };
 
             let (task_usage, task_cost) = usage_ledger.end_task();
+            // chela#880: the worker result reports the same task pair the log closes with.
+            let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number: 1,
                 turns: 1,
@@ -4597,9 +4623,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
 
             runtime.archive_completed_task(task_outcome_for(summary.ended));
             if let Some(ref rp) = validated_result_path {
-                use chela_context::worker_result::{
-                    CostSummary, NewResult, WorkerResult, SUMMARY_MAX,
-                };
+                use chela_context::worker_result::{NewResult, WorkerResult, SUMMARY_MAX};
                 let pending: Vec<String> = runtime
                     .completed_tasks()
                     .last()
@@ -4648,13 +4672,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     session_id: runtime.session_store_id().map(str::to_string),
                     pending,
                     ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
-                    cost: CostSummary {
-                        input_tokens: summary.usage.input_tokens,
-                        output_tokens: summary.usage.output_tokens,
-                        cache_creation_tokens: summary.usage.cache_creation_input_tokens,
-                        cache_read_tokens: summary.usage.cache_read_input_tokens,
-                        usd: cost,
-                    },
+                    cost: worker_cost,
                     duration_secs: process_start_for_result.elapsed().as_secs_f64(),
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
@@ -4697,9 +4715,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 code,
                 error_code,
                 &error.to_string(),
-                usage_ledger.end_turn(&model_for_pricing),
+                usage_ledger.end_turn(),
             );
             let (task_usage, task_cost) = usage_ledger.end_task();
+            let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
             emitter.emit_lossy(&Event::TaskEnd {
                 task_number: 1,
                 turns: 0,
@@ -4724,7 +4743,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             };
             if let Some(ref rp) = validated_result_path {
                 use chela_context::worker_result::{
-                    truncate_at_char_boundary, CostSummary, NewResult, WorkerResult, SUMMARY_MAX,
+                    truncate_at_char_boundary, NewResult, WorkerResult, SUMMARY_MAX,
                 };
                 let es = error.to_string();
                 let (t, _) = truncate_at_char_boundary(&es, SUMMARY_MAX);
@@ -4737,7 +4756,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     session_id: runtime.session_store_id().map(str::to_string),
                     pending: vec![],
                     ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
-                    cost: CostSummary::ZERO,
+                    cost: worker_cost,
                     duration_secs: process_start_for_result.elapsed().as_secs_f64(),
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
@@ -5042,9 +5061,29 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // Render the per-task session summary. Called at every task boundary and every
     // process exit path so the summary is never skipped — a persistent REPL completes
     // multiple tasks, each of which deserves its own summary line.
+    let end_ledger = usage_ledger.clone();
+    // chela#870 R17: a resumed session's restored calls of unknown cost stay in the session
+    // total the text prints (`/status`, the session end); `process_end` stays process-scoped.
+    let restored = runtime.spend();
+    let restored = UsageTotals {
+        calls: restored
+            .usage_missing_calls
+            .saturating_add(restored.unpriced_calls),
+        usage_missing_calls: restored.usage_missing_calls,
+        unpriced_calls: restored.unpriced_calls,
+        ..UsageTotals::default()
+    };
+    let session_spend = move |renderer: &mut TextRenderer, (usage, cost): TurnSpend| {
+        renderer.set_session_spend(cost, usage.as_ref());
+        if restored.calls > 0 {
+            renderer.add_turn_cost(None, Some(&restored));
+        }
+    };
     let render_end = |text_renderer: &Option<Arc<Mutex<TextRenderer>>>| {
         if let Some(ref renderer) = text_renderer {
-            lock_renderer(renderer).render_session_end();
+            let mut renderer = lock_renderer(renderer);
+            session_spend(&mut renderer, end_ledger.process());
+            renderer.render_session_end();
         }
     };
     // chela#827 PR-A review (round 3): shared by the loop-top check and the
@@ -5304,6 +5343,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         let trimmed = prompt.trim();
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
+                session_spend(&mut lock_renderer(renderer), usage_ledger.process());
                 lock_renderer(renderer).render_status();
                 lock_renderer(renderer).render_prompt_block();
             }
@@ -5426,7 +5466,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             &emitter,
                             task_number,
                             tasks_completed,
-                            (&usage_ledger, &model_for_pricing),
+                            &usage_ledger,
                             &task_start,
                             &process_start,
                             panic_cb,
@@ -5525,7 +5565,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &emitter,
                     task_number,
                     tasks_completed,
-                    (&usage_ledger, &model_for_pricing),
+                    &usage_ledger,
                     &task_start,
                     &process_start,
                     panic_cb,
@@ -5548,7 +5588,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 &emitter,
                 task_number,
                 tasks_completed,
-                (&usage_ledger, &model_for_pricing),
+                &usage_ledger,
                 &task_start,
                 &process_start,
                 panic_cb,
@@ -5594,13 +5634,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             Ok(summary) => {
                 auth_unresolved = false;
                 // chela#758: this turn's own spend — summary.usage is session-cumulative.
-                let (turn_usage, cost) = usage_ledger.end_turn(&model_for_pricing);
+                let (turn_usage, cost) = usage_ledger.end_turn();
                 let stop_reason = stop_reason_for(&summary);
                 log_cache_hit_rate(&summary.usage, &model_for_pricing);
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_turn_end(
                         stop_reason,
                         cost,
+                        turn_usage.as_ref(),
                         summary.context_exhausted,
                         summary.iterations,
                     );
@@ -5733,7 +5774,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                              re-send your message to try again)"
                         ),
                     });
-                    let (turn_usage, cost) = usage_ledger.end_turn(&model_for_pricing);
+                    let (turn_usage, cost) = usage_ledger.end_turn();
+                    add_error_turn_cost(&text_renderer, cost, turn_usage.as_ref());
                     emitter.emit_lossy(&Event::TurnEnd {
                         stop_reason: "error".to_string(),
                         cost_usd: cost,
@@ -5780,7 +5822,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // TurnEnd closes the turn pair the kernel already opened
                     // with on_turn_start (chela#280) — same shape as the
                     // transient branch above.
-                    let (turn_usage, cost) = usage_ledger.end_turn(&model_for_pricing);
+                    let (turn_usage, cost) = usage_ledger.end_turn();
+                    add_error_turn_cost(&text_renderer, cost, turn_usage.as_ref());
                     emitter.emit_lossy(&Event::TurnEnd {
                         stop_reason: "error".to_string(),
                         cost_usd: cost,
@@ -5827,6 +5870,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // The task ended — with an error. Its billed responses still count:
                 // the error turn_end carries them, then the pair closes before any
                 // break/continue decision (chela#280).
+                let turn_spend = usage_ledger.end_turn();
+                add_error_turn_cost(&text_renderer, turn_spend.1, turn_spend.0.as_ref());
                 let outcome = fail_aware(
                     &emitter,
                     text_renderer.as_ref(),
@@ -5834,7 +5879,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     code,
                     error_code,
                     &error_message,
-                    usage_ledger.end_turn(&model_for_pricing),
+                    turn_spend,
                 );
                 let (task_usage, task_cost) = usage_ledger.end_task();
                 emitter.emit_lossy(&Event::TaskEnd {
@@ -6613,46 +6658,38 @@ fn unpriced_model_warning(seen: &mut HashSet<String>, model: &str) -> Option<Str
         .then(|| format!("[cost] no pricing for model={model}; cost is reported as n/a"))
 }
 
-/// chela#752: the turn cost at the model's own rate; `None` (shown as "n/a") for an unpriced
-/// model, which is named on stderr once per model.
-fn turn_cost_usd(
+/// chela#752/#788: one call's cost at the model's own rate (Haiku 5.5's long-prompt tier
+/// included); `None` (shown as "n/a") for an unpriced model, which is named on stderr once per
+/// model.
+fn call_cost_usd(
     usage: chela_context::TokenUsage,
     model: &str,
     table: Option<&ModelTable>,
 ) -> Option<f64> {
     static WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    let Some((pricing, source)) = pricing_for(model, table) else {
-        let mut seen = WARNED
+    let seen = || {
+        WARNED
             .get_or_init(Default::default)
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(warning) = unpriced_model_warning(&mut seen, model) {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let Some((cost, source)) = chela_context::call_cost_usd(usage, model, table) else {
+        if let Some(warning) = unpriced_model_warning(&mut seen(), model) {
             eprintln!("{warning}");
         }
         return None;
     };
-    if source == chela_context::PricingSource::Registry {
-        let mut seen = WARNED
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.insert(format!("registry:{model}")) {
-            eprintln!("[cost] model={model} pricing_source={}", source.as_str());
-        }
+    if source == chela_context::PricingSource::Registry
+        && seen().insert(format!("registry:{model}"))
+    {
+        eprintln!("[cost] model={model} pricing_source={}", source.as_str());
     }
-    Some(
-        usage
-            .estimate_cost_usd_with_pricing(pricing)
-            .total_cost_usd(),
-    )
+    Some(cost)
 }
 
-fn task_cost_label(cost: f64, usage: Option<&UsageTotals>) -> String {
-    match usage.map_or((0, 0), |u| (u.unpriced_calls, u.calls)) {
-        (0, _) => format!("${cost:.2}"),
-        (n, calls) if n == calls - usage.map_or(0, |u| u.usage_missing_calls) => "n/a".to_string(),
-        _ => format!("${cost:.2} + n/a"),
-    }
+/// chela#869: `n/a` when nothing could be priced, `+ n/a` when some spend is not in the figure.
+fn task_cost_label(cost: Option<f64>, usage: Option<&UsageTotals>) -> String {
+    chela_transport::cost_label(cost, usage.is_some_and(|u| u.is_partial()))
 }
 
 /// chela#560 (AC4): task-cumulative cache telemetry, one stderr line per
@@ -6719,6 +6756,19 @@ fn fail_aware(
     }
 }
 
+/// chela#871 R2 (codex AC7): a failed turn the session survives still adds its spend to the
+/// text renderer's running cost, so `/status` and the session end are never exact without it.
+/// R3: the cost only — no turn line is drawn, so the error turn's output is unchanged.
+fn add_error_turn_cost(
+    text_renderer: &Option<std::sync::Arc<std::sync::Mutex<TextRenderer>>>,
+    cost: Option<f64>,
+    usage: Option<&chela_transport::UsageTotals>,
+) {
+    if let Some(renderer) = text_renderer {
+        lock_renderer(renderer).add_turn_cost(cost, usage);
+    }
+}
+
 /// chela#282: wrap one `run_turn*` call so a panic inside the runtime cannot
 /// truncate the NDJSON stream. Without this the panic unwinds past every
 /// lifecycle emission site, and a consumer sees ProcessStart/TaskStart with no
@@ -6755,7 +6805,7 @@ fn run_turn_catching_panic<F>(
     emitter: &StreamEmitter,
     task_number: u32,
     tasks_completed: u32,
-    usage: (&UsageLedger, &str),
+    ledger: &UsageLedger,
     task_start: &std::time::Instant,
     process_start: &std::time::Instant,
     panic_callback: Option<Box<dyn FnOnce()>>,
@@ -6786,8 +6836,7 @@ where
             // chela#367: close the turn before closing the task/process — same
             // convention as fail(); context_exhausted is false for the same reason.
             // chela#758: the spend logged before the panic is in the ledger.
-            let (ledger, model) = usage;
-            let (turn_usage, turn_cost) = ledger.end_turn(model);
+            let (turn_usage, turn_cost) = ledger.end_turn();
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: "panic".to_string(),
                 cost_usd: turn_cost,
@@ -7237,20 +7286,20 @@ mod tests {
 
     /// chela#752: a priced model costs at its rate; an unpriced one is `None`, not $0.
     #[test]
-    fn turn_cost_is_none_only_for_an_unpriced_model() {
+    fn call_cost_is_none_only_for_an_unpriced_model() {
         let usage = chela_context::TokenUsage {
             input_tokens: 1_000_000,
             output_tokens: 0,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
         };
-        let sonnet = super::turn_cost_usd(usage, "claude-sonnet-5-5", None).expect("priced");
+        let sonnet = super::call_cost_usd(usage, "claude-sonnet-5-5", None).expect("priced");
         assert!((sonnet - 2.0).abs() < 1e-9, "{sonnet}");
-        assert_eq!(super::turn_cost_usd(usage, "no-such-model", None), None);
+        assert_eq!(super::call_cost_usd(usage, "no-such-model", None), None);
     }
 
-    /// chela#758: a cost is `None`, never 0, when nothing was counted or the model is unpriced,
-    /// and an unpriced turn's counted calls mark every total that leaves them out.
+    /// chela#758/#869: a cost is `None`, never 0, when calls were made and none could be
+    /// priced, and an unpriced or usage-missing call marks every total that leaves it out.
     #[test]
     fn ledger_never_prices_what_it_could_not_count() {
         let ledger = super::UsageLedger::default();
@@ -7258,19 +7307,20 @@ mod tests {
             input_tokens: 1_000_000,
             ..Default::default()
         };
-        ledger.add(None);
-        let (missing, cost) = ledger.end_turn("claude-sonnet-5-5");
+        let sonnet = Some("claude-sonnet-5-5");
+        ledger.add(sonnet, None);
+        let (missing, cost) = ledger.end_turn();
         assert_eq!(
             missing.map(|t| (t.calls, t.usage_missing_calls)),
             Some((1, 1))
         );
         assert_eq!(cost, None, "an all-missing turn has no cost");
-        ledger.add(Some(&call));
-        let (unpriced, cost) = ledger.end_turn("no-such-model");
+        ledger.add(Some("no-such-model"), Some(&call));
+        let (unpriced, cost) = ledger.end_turn();
         assert_eq!((unpriced.map(|t| t.unpriced_calls), cost), (Some(1), None));
-        ledger.add(Some(&call));
-        ledger.add(None);
-        let (priced, cost) = ledger.end_turn("claude-sonnet-5-5");
+        ledger.add(sonnet, Some(&call));
+        ledger.add(sonnet, None);
+        let (priced, cost) = ledger.end_turn();
         assert_eq!(priced.map(|t| t.unpriced_calls), Some(0));
         assert!((cost.expect("priced") - 2.0).abs() < 1e-9);
         let (task, task_cost) = ledger.end_task();
@@ -7280,73 +7330,145 @@ mod tests {
             (4, 2, 1)
         );
         assert!(
-            (task_cost - 2.0).abs() < 1e-9,
-            "the sum of its turns' costs"
+            (task_cost.expect("partly priced") - 2.0).abs() < 1e-9,
+            "the sum of its calls' costs"
         );
         let (process, process_cost) = ledger.process();
         assert_eq!(process.map(|t| t.unpriced_calls), Some(1));
-        assert!((process_cost - 2.0).abs() < 1e-9);
+        assert!((process_cost.expect("partly priced") - 2.0).abs() < 1e-9);
+        let (none, nothing) = ledger.end_task();
+        assert_eq!(
+            (none, nothing),
+            (None, Some(0.0)),
+            "a task with no call cost $0"
+        );
     }
 
-    /// chela#863: the task separator's cost label — never an invented Opus-rate price for
-    /// calls whose model has no known pricing.
+    /// chela#868: each call is priced at the model its event names, not at the turn's
+    /// `model_for_pricing`; a call naming no model is unpriced (the kernel's rule too), and
+    /// it is closed with its turn or task, never carried into the next one.
+    #[test]
+    fn ledger_prices_each_call_at_its_serving_model() {
+        let ledger = super::UsageLedger::default();
+        let call = chela_context::TokenUsage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        // A fallback switch mid-turn: Sonnet ($2) served one call, Opus 4.6 ($5) the next.
+        ledger.add(Some("claude-sonnet-5-5"), Some(&call));
+        ledger.add(Some("claude-opus-4-6"), Some(&call));
+        // A model-less call is unpriced: no model is invented for it.
+        ledger.add(None, Some(&call));
+        let (turn, cost) = ledger.end_turn();
+        assert_eq!(turn.map(|t| (t.calls, t.unpriced_calls)), Some((3, 1)));
+        assert!((cost.expect("priced") - 7.0).abs() < 1e-9, "{cost:?}");
+        // An unpriced primary with a priced fallback: only the fallback call is in the cost.
+        ledger.add(Some("no-such-model"), Some(&call));
+        ledger.add(Some("claude-sonnet-5-5"), Some(&call));
+        let (turn, cost) = ledger.end_turn();
+        assert_eq!(turn.map(|t| t.unpriced_calls), Some(1));
+        assert!((cost.expect("partly priced") - 2.0).abs() < 1e-9);
+        let (task, task_cost) = ledger.end_task();
+        assert!((task_cost.expect("priced") - 9.0).abs() < 1e-9);
+        assert_eq!(
+            super::task_cost_label(task_cost, task.as_ref()),
+            "$9.00 + n/a"
+        );
+        // A model-less call whose turn never closed (an error path) is in its own task as
+        // unpriced, and the next task starts clean.
+        ledger.add(None, Some(&call));
+        let (task, task_cost) = ledger.end_task();
+        assert_eq!(task.map(|t| t.unpriced_calls), Some(1));
+        assert_eq!(task_cost, None);
+        let _ = ledger.end_turn();
+        ledger.add(Some("claude-sonnet-5-5"), Some(&call));
+        let (next, next_cost) = ledger.end_task();
+        assert_eq!(next.map(|t| (t.calls, t.unpriced_calls)), Some((1, 0)));
+        assert!((next_cost.expect("exact") - 2.0).abs() < 1e-9);
+    }
+
+    /// chela#880: the worker result's cost is the ledger's task pair — unknown is `None`
+    /// with counters, never an invented or zero figure.
+    #[test]
+    fn worker_cost_comes_from_the_ledger_pair() {
+        let ledger = super::UsageLedger::default();
+        let call = chela_context::TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 2_000,
+            cache_creation_input_tokens: 3,
+            cache_read_input_tokens: 4,
+        };
+        ledger.add(Some("no-such-model"), Some(&call));
+        ledger.add(Some("no-such-model"), None);
+        let _ = ledger.end_turn();
+        let (task, usd) = ledger.end_task();
+        let unknown = super::cost_summary(task.as_ref(), usd);
+        assert_eq!(unknown.usd, None, "unknown, not $0");
+        assert_eq!(
+            (unknown.unpriced_calls, unknown.usage_missing_calls),
+            (1, 1)
+        );
+        assert_eq!(
+            (
+                unknown.input_tokens,
+                unknown.output_tokens,
+                unknown.cache_creation_tokens,
+                unknown.cache_read_tokens
+            ),
+            (1_000, 2_000, 3, 4)
+        );
+        // An unpriced primary that switched to a priced fallback reports the fallback's spend
+        // only, flagged partial — not the whole task repriced at either model.
+        ledger.add(Some("no-such-model"), Some(&call));
+        ledger.add(Some("claude-sonnet-5-5"), Some(&call));
+        let _ = ledger.end_turn();
+        let (task, usd) = ledger.end_task();
+        let partial = super::cost_summary(task.as_ref(), usd);
+        let sonnet = super::call_cost_usd(call, "claude-sonnet-5-5", None).expect("priced");
+        assert!(
+            partial.usd.is_some_and(|c| (c - sonnet).abs() < 1e-12),
+            "{partial:?}"
+        );
+        assert_eq!(partial.unpriced_calls, 1);
+        assert_eq!(
+            super::cost_summary(None, Some(0.0)),
+            chela_context::worker_result::CostSummary::ZERO,
+            "no call: the zero-call error path and the startup failure write one shape"
+        );
+    }
+
+    /// chela#863/#869: the task separator's cost label — never an invented Opus-rate price for
+    /// calls whose model has no known pricing, and `+ n/a` whenever some spend is not in it.
     #[test]
     fn task_cost_label_covers_boundary_cases() {
-        // All calls unpriced -> "n/a", even though `cost` carries a stale/zero value.
-        let all_unpriced = chela_transport::UsageTotals {
-            calls: 3,
-            unpriced_calls: 3,
+        let label = |usd: f64, u: chela_transport::UsageTotals| {
+            super::task_cost_label(u.known_cost(usd), Some(&u))
+        };
+        let totals = |calls, usage_missing_calls, unpriced_calls| chela_transport::UsageTotals {
+            calls,
+            usage_missing_calls,
+            unpriced_calls,
             ..Default::default()
         };
-        assert_eq!(super::task_cost_label(0.0, Some(&all_unpriced)), "n/a");
-        // Some calls unpriced (unpriced_calls == calls - 1 boundary) -> priced-only total
-        // plus "n/a".
-        let mixed = chela_transport::UsageTotals {
-            calls: 3,
-            unpriced_calls: 2,
-            ..Default::default()
-        };
-        assert_eq!(super::task_cost_label(1.23, Some(&mixed)), "$1.23 + n/a");
+        // All calls unpriced -> "n/a", whatever `usd` holds.
+        assert_eq!(label(0.0, totals(3, 0, 3)), "n/a");
+        // Some calls unpriced -> priced-only total plus "n/a".
+        assert_eq!(label(1.23, totals(3, 0, 2)), "$1.23 + n/a");
         // All calls priced -> plain dollar amount.
-        let all_priced = chela_transport::UsageTotals {
-            calls: 2,
-            unpriced_calls: 0,
-            ..Default::default()
-        };
-        assert_eq!(super::task_cost_label(1.23, Some(&all_priced)), "$1.23");
+        assert_eq!(label(1.23, totals(2, 0, 0)), "$1.23");
         // No usage at all (e.g. a delivery-failure boundary before any call) -> "$0.00".
-        assert_eq!(super::task_cost_label(0.0, None), "$0.00");
-        // calls == 0 but unpriced_calls == 0 too (0 == 0 matches the "all priced" arm, not
-        // the "all unpriced" arm) -> a real "$0.00", not "n/a".
-        let zero_calls = chela_transport::UsageTotals {
-            calls: 0,
-            unpriced_calls: 0,
-            ..Default::default()
-        };
-        assert_eq!(super::task_cost_label(0.0, Some(&zero_calls)), "$0.00");
-        // A usage-missing call must not be mistaken for a priced one: comparing
-        // `unpriced_calls` against raw `calls` (instead of counted calls = calls -
-        // usage_missing_calls) would give "$0.00 + n/a" here instead of "n/a".
-        let codex_only_with_missing = chela_transport::UsageTotals {
-            calls: 3,
-            usage_missing_calls: 1,
-            unpriced_calls: 2,
-            ..Default::default()
-        };
+        assert_eq!(super::task_cost_label(Some(0.0), None), "$0.00");
+        assert_eq!(label(0.0, totals(0, 0, 0)), "$0.00");
+        // Unpriced plus usage-missing calls, none priced -> "n/a", not "$0.00 + n/a".
+        assert_eq!(label(0.0, totals(3, 1, 2)), "n/a");
+        // One counted call priced -> dollar total plus "n/a".
+        assert_eq!(label(1.23, totals(3, 1, 1)), "$1.23 + n/a");
+        // chela#869: usage-missing calls alone leave spend out of the figure too.
+        assert_eq!(label(1.23, totals(2, 1, 0)), "$1.23 + n/a");
         assert_eq!(
-            super::task_cost_label(0.0, Some(&codex_only_with_missing)),
-            "n/a"
-        );
-        // Same shape, but one counted call is priced -> dollar total plus "n/a".
-        let mixed_with_missing = chela_transport::UsageTotals {
-            calls: 3,
-            usage_missing_calls: 1,
-            unpriced_calls: 1,
-            ..Default::default()
-        };
-        assert_eq!(
-            super::task_cost_label(1.23, Some(&mixed_with_missing)),
-            "$1.23 + n/a"
+            label(0.0, totals(2, 2, 0)),
+            "n/a",
+            "all-missing is unknown, not $0"
         );
     }
 
@@ -7406,7 +7528,7 @@ mod tests {
         stop_reason_for, today, truncate_prompt, validate_result_path, Cli, CommonOptions,
         LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
-    use super::{turn_cost_usd, UsageLedger};
+    use super::{call_cost_usd, UsageLedger};
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
@@ -7636,10 +7758,10 @@ mod tests {
             output_tokens: 100,
             ..Default::default()
         };
-        ledger.add(Some(&call));
-        let (_, prior_cost) = ledger.end_turn(model);
+        ledger.add(Some(model), Some(&call));
+        let (_, prior_cost) = ledger.end_turn();
         let _ = ledger.end_task();
-        let turn_cost = turn_cost_usd(call, model, None).expect("priced model");
+        let turn_cost = call_cost_usd(call, model, None).expect("priced model");
 
         // Silence the default hook for the intentional panic (it fires inside
         // catch_unwind, before any assert could), then restore it.
@@ -7650,12 +7772,12 @@ mod tests {
                 &emitter,
                 1,
                 0,
-                (&ledger, model),
+                &ledger,
                 &task_start,
                 &process_start,
                 None,
                 || {
-                    ledger.add(Some(&call));
+                    ledger.add(Some(model), Some(&call));
                     panic!("runtime exploded")
                 },
             )
@@ -7721,7 +7843,7 @@ mod tests {
             &emitter,
             1,
             0,
-            (&UsageLedger::default(), "claude-sonnet-5"),
+            &UsageLedger::default(),
             &task_start,
             &process_start,
             None,
@@ -7757,7 +7879,7 @@ mod tests {
                 &emitter,
                 1,
                 0,
-                (&UsageLedger::default(), "claude-sonnet-5"),
+                &UsageLedger::default(),
                 &task_start,
                 &process_start,
                 None,
@@ -9307,7 +9429,7 @@ truncated-stream gap"
             start_turn: 0,
             end_turn: 0,
             turns: 0,
-            cost_usd: 0.0,
+            spend: chela_context::Spend::default(),
             outcome: TaskOutcome::Exhausted,
             task_state: None,
             delegation_info: None,

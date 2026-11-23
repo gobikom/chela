@@ -404,7 +404,10 @@ pub enum Event {
     /// Emitted once per chela process, just before exit (chela#280).
     ProcessEnd {
         tasks_completed: u32,
-        total_cost_usd: f64,
+        /// chela#869: absent when the process made calls and none could be priced — unknown,
+        /// never 0. Partial (priced calls only) when `usage` counts unpriced or missing calls.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_cost_usd: Option<f64>,
         duration_secs: f64,
         exit_code: i32,
         /// chela#651 P1a / chela#827 PR-A: why the session ended when it was
@@ -434,7 +437,9 @@ pub enum Event {
     TaskEnd {
         task_number: u32,
         turns: u32,
-        cost_usd: f64,
+        /// chela#869: absent when unknown, as `total_cost_usd` on `ProcessEnd`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
         duration_secs: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_reason: Option<String>,
@@ -483,6 +488,72 @@ impl UsageTotals {
     #[must_use]
     pub fn nonempty(self) -> Option<Self> {
         (self.calls > 0).then_some(self)
+    }
+
+    /// Calls whose spend is in the cost figure: counted and priced.
+    #[must_use]
+    pub fn priced_calls(self) -> u32 {
+        self.calls
+            .saturating_sub(self.usage_missing_calls)
+            .saturating_sub(self.unpriced_calls)
+    }
+
+    /// chela#869: the cost a close may log — `None` (unknown) when calls were summed and none
+    /// could be priced, so an unpriced close is never written as a free one.
+    #[must_use]
+    pub fn known_cost(self, usd: f64) -> Option<f64> {
+        (self.calls == 0 || self.priced_calls() > 0).then_some(usd)
+    }
+
+    /// chela#869: a logged cost covers priced calls only — some spend is not in it.
+    #[must_use]
+    pub fn is_partial(self) -> bool {
+        self.unpriced_calls > 0 || self.usage_missing_calls > 0
+    }
+}
+
+/// chela#869: the one cost label — `n/a` when nothing could be priced, `$X + n/a` when some
+/// spend is not in the figure, `$X` when it is exact.
+#[must_use]
+pub fn cost_label(cost: Option<f64>, partial: bool) -> String {
+    match cost {
+        None => "n/a".to_string(),
+        Some(c) if partial => format!("${c:.2} + n/a"),
+        Some(c) => format!("${c:.2}"),
+    }
+}
+
+/// chela#869: a running total over closed turns. An unknown or partial close makes the
+/// total partial, so it never reads as exact once some spend is missing from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CostTally {
+    pub usd: f64,
+    /// Some close added priced spend.
+    pub priced: bool,
+    /// Some close's spend is not in `usd`.
+    pub partial: bool,
+}
+
+impl CostTally {
+    /// Adds one close's `(cost, usage)` pair as its event logs it.
+    pub fn add(&mut self, cost: Option<f64>, usage: Option<&UsageTotals>) {
+        if let Some(c) = cost {
+            self.usd += c;
+            // R3: a close with no usage (an old log) prices a call only above zero.
+            self.priced |= usage.map_or(c > 0.0, |u| u.priced_calls() > 0);
+        }
+        self.partial |= usage.is_some_and(|u| cost.is_none() || u.is_partial());
+    }
+
+    /// `None` when spend is missing and none was priced.
+    #[must_use]
+    pub fn known(&self) -> Option<f64> {
+        (self.priced || !self.partial).then_some(self.usd)
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        cost_label(self.known(), self.partial)
     }
 }
 
@@ -1455,7 +1526,7 @@ mod tests {
             .emit(&Event::TaskEnd {
                 task_number: 1,
                 turns: 1,
-                cost_usd: 0.001,
+                cost_usd: Some(0.001),
                 duration_secs: 1.0,
                 exit_reason: None,
                 usage: None,
@@ -1464,7 +1535,7 @@ mod tests {
         emitter
             .emit(&Event::ProcessEnd {
                 tasks_completed: 1,
-                total_cost_usd: 0.001,
+                total_cost_usd: Some(0.001),
                 duration_secs: 1.0,
                 exit_code: 0,
                 reason: None,
@@ -2885,7 +2956,7 @@ mod tests {
         emitter
             .emit(&Event::ProcessEnd {
                 tasks_completed: 3,
-                total_cost_usd: 1.25,
+                total_cost_usd: Some(1.25),
                 duration_secs: 120.0,
                 exit_code: 0,
                 reason: None,
@@ -3026,7 +3097,7 @@ mod tests {
         emitter.emit_lossy(&Event::TaskEnd {
             task_number: 1,
             turns: 2,
-            cost_usd: 0.0,
+            cost_usd: Some(0.0),
             duration_secs: 0.1,
             exit_reason: None,
             usage: None,
@@ -3065,7 +3136,7 @@ mod tests {
             .emit(&Event::TaskEnd {
                 task_number: 2,
                 turns: 3,
-                cost_usd: 0.05,
+                cost_usd: Some(0.05),
                 duration_secs: 30.0,
                 exit_reason: Some("done".to_string()),
                 usage: None,
@@ -3089,7 +3160,7 @@ mod tests {
             .emit(&Event::TaskEnd {
                 task_number: 1,
                 turns: 1,
-                cost_usd: 0.0,
+                cost_usd: Some(0.0),
                 duration_secs: 5.0,
                 exit_reason: None,
                 usage: None,
@@ -3244,7 +3315,7 @@ mod usage_event_tests {
         let end = serde_json::to_value(Event::TaskEnd {
             task_number: 1,
             turns: 1,
-            cost_usd: 0.0,
+            cost_usd: Some(0.0),
             duration_secs: 1.0,
             exit_reason: None,
             usage: None,
@@ -3254,5 +3325,97 @@ mod usage_event_tests {
             end.get("usage").is_none(),
             "absent usage leaves the wire unchanged"
         );
+    }
+
+    /// chela#869: a close with calls but nothing priced is unknown; with some unpriced or
+    /// missing calls beside priced ones it is partial.
+    #[test]
+    fn usage_totals_know_partial_and_unknown_cost() {
+        let totals = |calls, usage_missing_calls, unpriced_calls| UsageTotals {
+            calls,
+            usage_missing_calls,
+            unpriced_calls,
+            ..UsageTotals::default()
+        };
+        assert_eq!(
+            totals(0, 0, 0).known_cost(0.0),
+            Some(0.0),
+            "no call: real 0"
+        );
+        assert_eq!(totals(2, 0, 0).known_cost(1.5), Some(1.5));
+        assert_eq!(totals(2, 0, 2).known_cost(0.0), None, "all unpriced");
+        assert_eq!(totals(2, 2, 0).known_cost(0.0), None, "all usage-missing");
+        assert_eq!(totals(3, 1, 1).known_cost(1.0), Some(1.0), "one priced");
+        assert!(totals(3, 1, 0).is_partial() && totals(3, 0, 1).is_partial());
+        assert!(!totals(3, 0, 0).is_partial());
+        assert_eq!(totals(3, 1, 1).priced_calls(), 1);
+    }
+
+    /// chela#869: the running tally is exact only while every close was exact.
+    #[test]
+    fn cost_tally_marks_unknown_and_partial_closes() {
+        let totals = |calls, usage_missing_calls, unpriced_calls| UsageTotals {
+            calls,
+            usage_missing_calls,
+            unpriced_calls,
+            ..UsageTotals::default()
+        };
+        let mut t = CostTally::default();
+        assert_eq!(t.label(), "$0.00");
+        t.add(None, None); // a turn without a call
+        assert_eq!((t.known(), t.partial), (Some(0.0), false));
+        t.add(None, Some(&totals(2, 0, 2)));
+        assert_eq!(t.label(), "n/a", "only unpriced spend so far");
+        t.add(Some(1.25), Some(&totals(1, 0, 0)));
+        assert_eq!(t.label(), "$1.25 + n/a");
+        let mut p = CostTally::default();
+        p.add(Some(2.0), Some(&totals(3, 1, 0)));
+        assert_eq!(p.label(), "$2.00 + n/a", "a partial close");
+        let mut e = CostTally::default();
+        e.add(Some(2.0), Some(&totals(3, 0, 0)));
+        assert_eq!(e.label(), "$2.00");
+        assert_eq!(cost_label(None, true), "n/a");
+        // R3: a legacy close with no usage prices a call only above zero.
+        let mut legacy = CostTally::default();
+        legacy.add(None, Some(&totals(1, 1, 0)));
+        legacy.add(Some(0.0), None);
+        assert_eq!(legacy.label(), "n/a", "a legacy 0.0 close prices nothing");
+        legacy.add(Some(0.5), None);
+        assert_eq!(legacy.label(), "$0.50 + n/a");
+    }
+
+    /// chela#869: `cost_usd` / `total_cost_usd` are omitted when unknown, and a priced or free
+    /// figure (including 0.0) still serializes as before.
+    #[test]
+    fn task_and_process_end_omit_cost_when_nothing_priced() {
+        let unpriced = UsageTotals {
+            calls: 2,
+            unpriced_calls: 2,
+            ..UsageTotals::default()
+        };
+        let task = |cost_usd| Event::TaskEnd {
+            task_number: 1,
+            turns: 1,
+            cost_usd,
+            duration_secs: 1.0,
+            exit_reason: None,
+            usage: Some(unpriced),
+        };
+        let process = |total_cost_usd| Event::ProcessEnd {
+            tasks_completed: 1,
+            total_cost_usd,
+            duration_secs: 1.0,
+            exit_code: 0,
+            reason: None,
+            usage: Some(unpriced),
+        };
+        let value = |e: Event| serde_json::to_value(e).expect("serialize");
+        let unknown = value(task(unpriced.known_cost(0.0)));
+        assert!(unknown.get("cost_usd").is_none(), "{unknown}");
+        assert_eq!(unknown["usage"]["unpriced_calls"], 2);
+        let unknown = value(process(unpriced.known_cost(0.0)));
+        assert!(unknown.get("total_cost_usd").is_none(), "{unknown}");
+        assert_eq!(value(task(Some(0.0)))["cost_usd"], 0.0, "free stays 0");
+        assert_eq!(value(process(Some(0.25)))["total_cost_usd"], 0.25);
     }
 }

@@ -428,7 +428,7 @@ pub fn messages_to_responses_input(
 /// splitter) — the first version here handled only `\n\n`, so a CRLF-speaking
 /// proxy would never split a frame and the whole stream would parse as one
 /// blob (multi-agent review R2).
-fn next_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn next_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
     buffer
         .windows(2)
         .position(|window| window == b"\n\n")
@@ -534,6 +534,15 @@ fn parse_sse_frame_with_warnings(
         );
         return;
     };
+    // chela#871 R2 (codex AC3/AC4): a data-only frame (no `event:` line) names its kind in
+    // `type`; a bare `{"error": …}` frame is an error, never a silently dropped frame.
+    if event_type.is_empty() {
+        event_type = match value.get("type").and_then(Value::as_str) {
+            Some(kind) => kind,
+            None if value.get("error").is_some_and(|e| !e.is_null()) => "error",
+            None => "",
+        };
+    }
 
     match event_type {
         "response.output_text.delta" => {
@@ -727,7 +736,22 @@ fn parse_sse_frame_with_warnings(
         }
         "response.completed" => {
             *completed = true;
-            if let Some(usage) = value.pointer("/response/usage") {
+            // chela#869 R5 (codex AC3/AC4): a `usage` that is absent, `null` or names no token
+            // count is no usage — the call is usage-missing, never zero tokens.
+            // R17: a present count that is no `u32` token count (negative, beyond `u32`,
+            // not a number) is no usage either, as on `agent/`; `null` is absent.
+            let readable = |v: Option<&Value>| {
+                v.is_none_or(|v| {
+                    v.is_null() || v.as_u64().is_some_and(|n| n <= u64::from(u32::MAX))
+                })
+            };
+            let counted = |u: &&Value| {
+                let counts = ["input_tokens", "output_tokens"].map(|k| u.get(k));
+                counts.iter().any(|v| v.is_some_and(Value::is_u64))
+                    && counts.into_iter().all(readable)
+                    && readable(u.pointer("/input_tokens_details/cached_tokens"))
+            };
+            if let Some(usage) = value.pointer("/response/usage").filter(counted) {
                 let input_tokens = usage
                     .get("input_tokens")
                     .and_then(Value::as_u64)
@@ -1578,6 +1602,30 @@ mod tests {
         assert!(stream_error.is_some_and(|e| e.contains("boom")));
     }
 
+    /// chela#871 R2 (codex AC3/AC4): an error frame with no `event:` line is still a stream
+    /// error, whether it names its kind in `type` or only carries `error`.
+    #[test]
+    fn data_only_error_frames_are_stream_errors() {
+        for frame in [
+            r#"data: {"error":{"code":"server_error","message":"boom"}}"#,
+            r#"data: {"type":"error","error":{"code":"server_error","message":"boom"}}"#,
+        ] {
+            let mut stream_error = None;
+            parse_sse_frame_with_warnings(
+                &format!("{frame}\n\n"),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut false,
+                &mut stream_error,
+                &mut std::io::sink(),
+            );
+            assert!(
+                stream_error.as_deref().is_some_and(|e| e.contains("boom")),
+                "{frame}: {stream_error:?}"
+            );
+        }
+    }
+
     #[test]
     fn interleaved_parallel_tool_calls_keep_arguments_separate() {
         // Regression (multi-agent review R2): argument deltas keyed by
@@ -1745,5 +1793,49 @@ mod tests {
             err.is_none(),
             "happy path must not record an error: {err:?}"
         );
+    }
+
+    /// chela#869 R5/R6 (codex AC3/AC4): `usage` absent, `null`, `{}`, or with only
+    /// `total_tokens` or detail sub-objects is no reported usage — never a zero-token one;
+    /// explicit zero counts are.
+    #[test]
+    fn completed_without_token_counts_reports_no_usage() {
+        for (response, has_usage) in [
+            ("{}", false),
+            (r#"{"usage":null}"#, false),
+            (r#"{"usage":{}}"#, false),
+            (r#"{"usage":{"total_tokens":42}}"#, false),
+            (
+                r#"{"usage":{"input_tokens_details":{"cached_tokens":3}}}"#,
+                false,
+            ),
+            (r#"{"usage":{"input_tokens":0,"output_tokens":0}}"#, true),
+            // chela#869 R17 (codex r16 `codex-range.py`): a present count that is no token
+            // count (negative, beyond `u32`, not a number) is no usage, as on `agent/`.
+            (r#"{"usage":{"input_tokens":-1,"output_tokens":0}}"#, false),
+            (
+                r#"{"usage":{"input_tokens":0,"output_tokens":4294967296}}"#,
+                false,
+            ),
+            (r#"{"usage":{"input_tokens":"5","output_tokens":0}}"#, false),
+            (
+                r#"{"usage":{"input_tokens":5,"output_tokens":0,"input_tokens_details":{"cached_tokens":-1}}}"#,
+                false,
+            ),
+            (r#"{"usage":{"input_tokens":5,"output_tokens":null}}"#, true),
+        ] {
+            let (mut events, mut tools, mut completed, mut err) =
+                (Vec::new(), Vec::new(), false, None);
+            parse_sse_frame(
+                &format!("event: response.completed\ndata: {{\"response\":{response}}}\n\n"),
+                &mut events,
+                &mut tools,
+                &mut completed,
+                &mut err,
+            );
+            assert!(completed, "{response}");
+            let usage = events.iter().any(|e| matches!(e, AssistantEvent::Usage(_)));
+            assert_eq!(usage, has_usage, "{response}: {events:?}");
+        }
     }
 }

@@ -842,8 +842,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     };
     strip_line.push(Span::styled(
         format!(
-            "   turn {} · ${:.2} · events {}",
-            app.live.turn, app.live.cost, app.live.events
+            "   turn {} · {} · events {}",
+            app.live.turn,
+            app.live.session_cost(),
+            app.live.events
         ),
         dim,
     ));

@@ -3,7 +3,8 @@
 //! counts in the same log, and a missing count is marked missing, never a synthesized 0.
 //! `check_log` asserts, for every turn/task/process close, that its `usage` is the sum of the
 //! `provider_usage` lines inside it and that its cost is the pricing function applied to those
-//! sums (turns) or the sum of its turns' costs (tasks, process).
+//! sums (turns) or the sum of its turns' costs (tasks, process). chela#869: a close whose calls
+//! could none of them be priced logs no cost at all — unknown, never $0.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -68,6 +69,50 @@ fn run(
     args: &[&str],
     stdin: &str,
 ) -> (Vec<Value>, String, Option<i32>) {
+    run_as(MODEL, tag, script, args, stdin)
+}
+
+/// [`run`] with `model` as `CHELA_MODEL`.
+fn run_as(
+    model: &str,
+    tag: &str,
+    script: Vec<String>,
+    args: &[&str],
+    stdin: &str,
+) -> (Vec<Value>, String, Option<i32>) {
+    let root = std::env::temp_dir().join(format!("chela-758-{tag}-{}", std::process::id()));
+    let out = run_in(&root, model, tag, script, args, stdin);
+    let _ = std::fs::remove_dir_all(&root);
+    out
+}
+
+/// `run_as` in a sandbox `root` the caller owns (and removes), so its session store survives.
+fn run_in(
+    root: &std::path::Path,
+    model: &str,
+    tag: &str,
+    script: Vec<String>,
+    args: &[&str],
+    stdin: &str,
+) -> (Vec<Value>, String, Option<i32>) {
+    let (stdout, err, code) = run_raw(root, None, model, tag, script, args, stdin);
+    let evs = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    (evs, err, code)
+}
+
+/// `run_in` with the raw stdout (a text-mode run has no events to parse).
+fn run_raw(
+    root: &std::path::Path,
+    config: Option<&str>,
+    model: &str,
+    tag: &str,
+    script: Vec<String>,
+    args: &[&str],
+    stdin: &str,
+) -> (String, String, Option<i32>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     std::thread::spawn(move || {
@@ -111,16 +156,23 @@ fn run(
             };
         }
     });
-    let root = std::env::temp_dir().join(format!("chela-758-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    if !args.contains(&"--resume") {
+        let _ = std::fs::remove_dir_all(root);
+    }
     for sub in ["home", "chela-home", "tmp", "cwd"] {
         std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
+    }
+    if let Some(config) = config {
+        std::fs::write(root.join("chela-home/config.json"), config).expect("write config");
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
     let log_canary = tag == "gh-canary";
     cmd.env_clear();
     if log_canary {
         cmd.env("CHELA_EVENT_LOG", "1");
+    }
+    if let Some(bin) = CLAUDE_BIN.with(|b| b.borrow().clone()) {
+        cmd.env("CLAUDE_BIN", bin);
     }
     let mut child = cmd
         .args(["--output-format", "stream-json", "--policy", "allow-all"])
@@ -130,9 +182,10 @@ fn run(
         .env("HOME", root.join("home"))
         .env("CHELA_HOME", root.join("chela-home"))
         .env("TMPDIR", root.join("tmp"))
-        .env("CHELA_MODEL", MODEL)
+        .env("CHELA_MODEL", model)
         .env("ANTHROPIC_API_KEY", "sk-ant-mock")
         .env("ANTHROPIC_BASE_URL", url)
+        .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -159,16 +212,17 @@ fn run(
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
-    let evs = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
     (
-        evs,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
         out.status.code(),
     )
+}
+
+thread_local! {
+    /// R7: the fake `claude` an `agent/` run on this test thread spawns.
+    static CLAUDE_BIN: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 const GH_CANARY: &str = "ghp_chela899_canary_not_a_credential";
@@ -254,7 +308,7 @@ fn assert_logged(usage: &Value, sums: Sums, what: &str) {
 }
 
 /// The pricing function applied to a logged `usage` object.
-fn priced(usage: &Value) -> f64 {
+fn priced(model: &str, usage: &Value) -> f64 {
     let n = |k: &str| u32::try_from(usage[k].as_u64().expect(k)).expect("fits u32");
     let tokens = chela_context::TokenUsage {
         input_tokens: n(KEYS[0]),
@@ -262,7 +316,7 @@ fn priced(usage: &Value) -> f64 {
         cache_creation_input_tokens: n(KEYS[2]),
         cache_read_input_tokens: n(KEYS[3]),
     };
-    let pricing = chela_context::pricing_for_model(MODEL).expect("priced model");
+    let pricing = chela_context::pricing_for_model(model).expect("priced model");
     tokens
         .estimate_cost_usd_with_pricing(pricing)
         .total_cost_usd()
@@ -275,8 +329,28 @@ fn close(a: f64, b: f64) -> bool {
 /// Walks the stream and checks every close against the lines it contains; returns the
 /// `provider_usage` lines seen.
 fn check_log(evs: &[Value]) -> Vec<Value> {
+    check_log_as(MODEL, evs)
+}
+
+/// chela#869: a close with calls but no priced call logs no cost; otherwise its cost is the
+/// sum of what it priced (a task or process with no call at all cost a known $0).
+fn assert_close_cost(e: &Value, key: &str, sums: Sums, priced_turns: u32, sum: f64) {
+    if sums[4] > 0 && priced_turns == 0 {
+        assert!(
+            e.get(key).is_none(),
+            "nothing priced → no {key}, not 0: {e}"
+        );
+    } else {
+        let cost = e[key].as_f64().unwrap_or_else(|| panic!("{key}: {e}"));
+        assert!(close(cost, sum), "{key} = sum of turn costs: {e}");
+    }
+}
+
+fn check_log_as(model: &str, evs: &[Value]) -> Vec<Value> {
     let (mut turn, mut task, mut process) = (Sums::default(), Sums::default(), Sums::default());
     let (mut task_cost, mut process_cost) = (0.0, 0.0);
+    let (mut task_priced, mut process_priced) = (0, 0);
+    let unpriced_model = chela_context::pricing_for_model(model).is_none();
     let mut calls = Vec::new();
     for e in evs {
         match e["type"].as_str().unwrap_or_default() {
@@ -295,33 +369,37 @@ fn check_log(evs: &[Value]) -> Vec<Value> {
             }
             "turn_end" => {
                 assert_logged(&e["usage"], turn, "turn_end");
-                if turn[4] == turn[5] {
+                let counted = turn[4] - turn[5];
+                if counted == 0 || unpriced_model {
                     assert!(
                         e.get("cost_usd").is_none(),
-                        "nothing counted → no cost, not 0: {e}"
+                        "nothing priced → no cost, not 0: {e}"
                     );
+                    if counted > 0 {
+                        assert_eq!(e["usage"]["unpriced_calls"], counted, "{e}");
+                    }
                 } else {
                     let cost = e["cost_usd"].as_f64().expect("priced turn has cost_usd");
                     assert!(
-                        close(cost, priced(&e["usage"])),
+                        close(cost, priced(model, &e["usage"])),
                         "turn cost = pricing(usage): {e}"
                     );
                     task_cost += cost;
                     process_cost += cost;
+                    task_priced += 1;
+                    process_priced += 1;
                 }
                 add(&mut task, turn);
                 add(&mut process, std::mem::take(&mut turn));
             }
             "task_end" => {
                 assert_logged(&e["usage"], task, "task_end");
-                let cost = e["cost_usd"].as_f64().expect("cost_usd");
-                assert!(close(cost, task_cost), "task cost = sum of turn costs: {e}");
-                (task, task_cost) = (Sums::default(), 0.0);
+                assert_close_cost(e, "cost_usd", task, task_priced, task_cost);
+                (task, task_cost, task_priced) = (Sums::default(), 0.0, 0);
             }
             "process_end" => {
                 assert_logged(&e["usage"], process, "process_end");
-                let cost = e["total_cost_usd"].as_f64().expect("total_cost_usd");
-                assert!(close(cost, process_cost), "process = sum of turns: {e}");
+                assert_close_cost(e, "total_cost_usd", process, process_priced, process_cost);
             }
             _ => {}
         }
@@ -403,4 +481,1058 @@ fn failed_turn_still_logs_the_calls_it_was_billed_for() {
     );
     assert!(turn["cost_usd"].as_f64().is_some_and(|c| c > 0.0), "{turn}");
     assert_ne!(code, Some(0), "stderr:\n{err}");
+}
+
+/// chela#869: a run on a model with no pricing logs no turn, task or process cost — the
+/// counted calls are `unpriced_calls`, and the gap is named on stderr.
+#[test]
+fn unpriced_model_omits_task_and_process_cost() {
+    const UNPRICED: &str = "claude-mystery-1";
+    assert!(chela_context::pricing_for_model(UNPRICED).is_none());
+    let script = vec![tool_call(), text(CACHED)];
+    let (evs, err, code) = run_as(UNPRICED, "unpriced", script, &["-p", "run echo usage"], "");
+    let calls = check_log_as(UNPRICED, &evs);
+    assert_eq!(calls.len(), 2, "{calls:?}\nstderr:\n{err}");
+    for kind in ["turn_end", "task_end", "process_end"] {
+        let e = evs.iter().find(|e| e["type"] == kind);
+        let e = e.unwrap_or_else(|| panic!("{kind}: {evs:?}\nstderr:\n{err}"));
+        assert!(
+            e.get("cost_usd").is_none() && e.get("total_cost_usd").is_none(),
+            "{e}"
+        );
+        assert_eq!(e["usage"]["unpriced_calls"], 2, "{e}");
+    }
+    assert!(
+        err.contains("no pricing for model=claude-mystery-1"),
+        "stderr:\n{err}"
+    );
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+}
+
+/// A private directory for `--result` (outside the sandbox `run_as` removes); returns it and
+/// the result file's path.
+fn result_dir(tag: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("chela-880-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create result dir");
+    let private = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700);
+    std::fs::set_permissions(&dir, private).expect("chmod result dir");
+    let path = dir.join("r.json").to_string_lossy().into_owned();
+    (dir, path)
+}
+
+/// Runs a one-shot with `--result` and returns the events, stderr, exit code and result cost.
+fn run_with_result(
+    model: &str,
+    tag: &str,
+    script: Vec<String>,
+) -> (Vec<Value>, String, Option<i32>, Value) {
+    let (dir, path) = result_dir(tag);
+    let (evs, err, code) = run_as(model, tag, script, &["-p", "hi", "--result", &path], "");
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let result: Value = serde_json::from_str(&written)
+        .unwrap_or_else(|e| panic!("result {e}: {written}\nstderr:\n{err}"));
+    (evs, err, code, result["cost"].clone())
+}
+
+/// An opened stream that reports `usage` on `message_start` (none when empty) and then ends
+/// with a terminal error event.
+fn error_after_start(usage: &str) -> String {
+    error_after(usage, None)
+}
+
+/// `error_after_start`, with a `message_delta` reporting `output` tokens before the error.
+fn error_after(usage: &str, output: Option<u32>) -> String {
+    let mut start = if usage.is_empty() {
+        String::new()
+    } else {
+        format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{usage}}}}}\n\n")
+    };
+    if let Some(output) = output {
+        start.push_str(&format!("event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":null,\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":0,\"output_tokens\":{output}}}}}\n\n"));
+    }
+    format!("{start}event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}}}\n\n")
+}
+
+/// chela#869/#880 R1 (codex AC3/AC4): a request whose stream opened and then failed was sent,
+/// so every attempt is a call — priced once a `message_delta` reported its output, else
+/// usage-missing (R2 I1: `message_start` alone is not the billed usage) — in the log closes
+/// and in the worker result; never a zero-call $0 and never an exact cost.
+#[test]
+fn failed_attempts_after_the_stream_opened_are_counted_calls() {
+    const START: &str = r#"{"input_tokens":1200,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#;
+    let (evs, err, code, cost) =
+        run_with_result(MODEL, "failed-delta", vec![error_after(START, Some(40))]);
+    let calls = check_log(&evs);
+    assert!(!calls.is_empty(), "{evs:?}\nstderr:\n{err}");
+    let n = calls.len() as u64;
+    let end = evs
+        .iter()
+        .find(|e| e["type"] == "process_end")
+        .expect("process_end");
+    assert_eq!(end["usage"]["calls"], n, "{end}");
+    assert!(
+        end["total_cost_usd"].as_f64().is_some_and(|c| c > 0.0),
+        "{end}"
+    );
+    assert_eq!(end["usage"]["usage_missing_calls"], 0, "{end}");
+    assert_eq!(cost["input_tokens"], 1200 * n, "{cost}");
+    assert_eq!(cost["output_tokens"], 40 * n, "{cost}");
+    assert!(cost["usd"].as_f64().is_some_and(|c| c > 0.0), "{cost}");
+    assert_ne!(code, Some(0));
+
+    // R2 (I1): message_start alone, no message_delta: the billed output is unknown, so the
+    // call is usage-missing and the close is n/a, not an exact cost of the input tokens.
+    let (evs, err, _, cost) =
+        run_with_result(MODEL, "failed-start", vec![error_after_start(START)]);
+    let calls = check_log(&evs);
+    assert!(!calls.is_empty(), "{evs:?}\nstderr:\n{err}");
+    let n = calls.len() as u64;
+    let end = evs
+        .iter()
+        .find(|e| e["type"] == "process_end")
+        .expect("process_end");
+    assert_eq!(end["usage"]["usage_missing_calls"], n, "{end}");
+    assert!(end.get("total_cost_usd").is_none(), "not exact: {end}");
+    assert!(cost["usd"].is_null(), "not exact: {cost}");
+
+    let (evs, err, _, cost) = run_with_result(MODEL, "failed-bare", vec![error_after_start("")]);
+    let calls = check_log(&evs);
+    assert!(!calls.is_empty(), "{evs:?}\nstderr:\n{err}");
+    let n = calls.len() as u64;
+    let end = evs
+        .iter()
+        .find(|e| e["type"] == "process_end")
+        .expect("process_end");
+    assert_eq!(end["usage"]["usage_missing_calls"], n, "{end}");
+    assert!(end.get("total_cost_usd").is_none(), "unknown, not 0: {end}");
+    assert!(cost["usd"].is_null(), "unknown, not 0: {cost}");
+    assert_eq!(cost["usage_missing_calls"], n, "{cost}");
+}
+
+/// chela#880 R1 (I-f): the worker result through the real `run_one_shot`. An unpriced model's
+/// success writes `usd: null` with its counted calls; its error after a billed call keeps the
+/// counters; a run that failed before any call writes the zero-call shape, exact $0, the same
+/// as a startup failure (`CostSummary::ZERO`).
+#[test]
+fn worker_result_cost_on_unpriced_and_error_paths() {
+    const UNPRICED: &str = "claude-mystery-1";
+    let rejected = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+        {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"rejected\"}}";
+
+    let (_, err, code, cost) =
+        run_with_result(UNPRICED, "result-unpriced", vec![tool_call(), text(CACHED)]);
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    assert!(cost["usd"].is_null(), "{cost}");
+    assert_eq!(cost["unpriced_calls"], 2, "{cost}");
+
+    let (_, _, code, cost) = run_with_result(
+        UNPRICED,
+        "result-unpriced-error",
+        vec![tool_call(), rejected.to_string()],
+    );
+    assert_ne!(code, Some(0));
+    assert!(cost["usd"].is_null(), "{cost}");
+    assert_eq!(
+        (
+            cost["unpriced_calls"].as_u64(),
+            cost["input_tokens"].as_u64()
+        ),
+        (Some(1), Some(1200)),
+        "{cost}"
+    );
+
+    let (_, _, code, cost) = run_with_result(MODEL, "result-no-call", vec![rejected.to_string()]);
+    assert_ne!(code, Some(0));
+    assert_eq!(
+        cost["usd"].as_f64(),
+        Some(0.0),
+        "zero calls: exact $0: {cost}"
+    );
+    assert!(cost.get("unpriced_calls").is_none() && cost.get("usage_missing_calls").is_none());
+}
+
+/// chela#870 R2 (codex AC6): a one-shot that fails after billed-but-usage-less attempts saves
+/// the kernel spend on its error path, so a resume seeds unknown spend, never $0.
+#[test]
+fn one_shot_error_saves_its_spend_for_resume() {
+    let root = std::env::temp_dir().join(format!("chela-870-err-{}", std::process::id()));
+    let (dir, path) = result_dir("err-spend");
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "err-spend",
+        vec![error_after_start("")],
+        &["-p", "hi", "--result", &path],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(code, Some(0));
+    let n = check_log(&evs).len() as u32;
+    assert!(n > 0, "{evs:?}\nstderr:\n{err}");
+    // R10: a save that lost the lock to the heartbeat connection (`database is locked`).
+    assert!(!err.contains("session save failed"), "stderr:\n{err}");
+    let cwd = root.join("cwd");
+    let store = [
+        cwd.to_string_lossy().into_owned(),
+        cwd.canonicalize().unwrap().to_string_lossy().into_owned(),
+    ]
+    .iter()
+    .find_map(|cwd| {
+        chela_context::SessionStore::resume_latest(&root.join("chela-home/sessions.db"), cwd)
+            .unwrap()
+    })
+    .expect("the one-shot's session row");
+    let spend = store.load_runtime_state().expect("load").spend;
+    let _ = std::fs::remove_dir_all(&root);
+    let spend = spend.unwrap_or_else(|| {
+        panic!("the failed one-shot saved no spend (NULL reads as legacy); stderr:\n{err}")
+    });
+    assert_eq!(
+        (spend.calls, spend.usage_missing_calls),
+        (n, n),
+        "{spend:?}"
+    );
+    assert_eq!(spend.known_usd(), None, "unknown, never $0: {spend:?}");
+}
+
+/// A tool call that reports no usage at all (a usage-missing call).
+fn usage_less_tool_call() -> String {
+    sse(
+        r#"{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}"#,
+        r#"{"type":"input_json_delta","partial_json":"{\"command\":\"echo usage\"}"}"#,
+        "tool_use",
+        "",
+    )
+}
+
+/// chela#871 R2/R3 (codex AC7): a failed turn the interactive session survives still feeds
+/// its spend to the text renderer's running total, so `/status` and the session end show
+/// `$X + n/a`, not the priced turn's exact `$X` — and draws no extra turn line. Covers the
+/// retryable branch (no turn retries), the failed-task branch (retries exhausted) and the
+/// auth branch (a usage-less call, then 401s past the auth backoff).
+#[test]
+fn text_status_counts_a_failed_turns_attempts() {
+    const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+        {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"mock: invalid x-api-key\"}}";
+    let cases = [
+        (
+            "transient",
+            Some(r#"{"max_retries": 0}"#),
+            vec![text(CACHED), error_after_start("")],
+            "(retryable — your context is preserved",
+        ),
+        (
+            "exhausted",
+            None,
+            vec![text(CACHED), error_after_start("")],
+            "retries exhausted",
+        ),
+        (
+            "auth",
+            None,
+            vec![
+                text(CACHED),
+                usage_less_tool_call(),
+                UNAUTHORIZED.to_string(),
+            ],
+            "authentication failed",
+        ),
+    ];
+    for (case, config, script, marker) in cases {
+        let root =
+            std::env::temp_dir().join(format!("chela-871-text-{case}-{}", std::process::id()));
+        let (out, err, _) = run_raw(
+            &root,
+            config,
+            MODEL,
+            "text-status",
+            script,
+            &["--interactive", "--output-format", "text"],
+            "say hi\nsay again\n/status\n",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let all = format!("{out}\n{err}");
+        assert!(
+            all.contains(marker),
+            "{case}: took the {marker} branch\n{all}"
+        );
+        assert!(!all.contains("! Turn"), "{case}: no extra turn line\n{all}");
+        let cost_lines: Vec<&str> = all
+            .lines()
+            .filter(|l| l.contains("Cost ") || l.starts_with("Session:"))
+            .collect();
+        assert_eq!(cost_lines.len(), 2, "{case}: {all}");
+        for line in &cost_lines {
+            assert!(
+                line.contains("+ n/a"),
+                "{case}: partial, not exact: {line}\n{all}"
+            );
+        }
+    }
+}
+
+/// chela#869 R3 (codex AC7): `/status` and the session end read the process ledger, so a
+/// `/compact` summariser after the last turn joins the total — priced, it is added once;
+/// without usage, it makes the total partial. Three turns: `/compact` keeps the last four
+/// messages, so it needs more than two turns to summarise.
+#[test]
+fn text_status_counts_compaction_spend() {
+    const BIG: &str = r#"{"input_tokens":100000,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#;
+    for (case, summary) in [("priced", BIG), ("missing", "")] {
+        let root =
+            std::env::temp_dir().join(format!("chela-871-compact-{case}-{}", std::process::id()));
+        let (out, err, _) = run_raw(
+            &root,
+            None,
+            MODEL,
+            "text-compact",
+            vec![text(BIG), text(BIG), text(BIG), text(summary)],
+            &["--interactive", "--output-format", "text"],
+            "say hi\nsay more\nsay again\n/compact\n/status\n",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let all = format!("{out}\n{err}");
+        let money = |l: &str| -> f64 {
+            let at = l
+                .find('$')
+                .unwrap_or_else(|| panic!("{case}: no cost in {l}\n{all}"));
+            l[at + 1..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .parse()
+                .unwrap_or(-1.0)
+        };
+        // Three priced turns at the same cost; a priced summariser costs one more of them.
+        let turns: Vec<f64> = all
+            .lines()
+            .filter(|l| l.contains(" Turn ") && l.contains('$'))
+            .map(money)
+            .collect();
+        assert_eq!(turns.len(), 3, "{case}: {all}");
+        assert!(
+            all.contains("/compact") && !all.contains("nothing to compact"),
+            "{case}: {all}"
+        );
+        let turn = turns[0];
+        assert!(turn > 0.0, "{case}: {all}");
+        let cost_lines: Vec<&str> = all
+            .lines()
+            .filter(|l| l.contains("Cost ") || l.starts_with("Session:"))
+            .collect();
+        assert_eq!(cost_lines.len(), 2, "{case}: {all}");
+        for line in cost_lines {
+            if case == "priced" {
+                assert!(!line.contains("n/a"), "{case}: {line}\n{all}");
+                assert!(
+                    (money(line) - 4.0 * turn).abs() < 0.011,
+                    "{case}: turn {turn}, {line}\n{all}"
+                );
+            } else {
+                assert!(line.contains("+ n/a"), "{case}: {line}\n{all}");
+                assert!(
+                    (money(line) - 3.0 * turn).abs() < 0.011,
+                    "{case}: {line}\n{all}"
+                );
+            }
+        }
+    }
+}
+
+/// A fake `claude` (after the QA probes' SDK fixtures) that answers initialize and then each
+/// user message with one `assistant` frame per `(id, model, usage)` (`usage` "" = none) and a
+/// `result` frame with `total` ("" = none).
+fn fake_sdk(dir: &std::path::Path, name: &str, calls: &[(&str, &str, &str)], total: &str) {
+    let frame = |v: String| format!("echo '{v}'");
+    let mut turn: Vec<String> = calls
+        .iter()
+        .map(|(id, model, usage)| {
+            let usage = if usage.is_empty() { String::new() } else { format!(r#","usage":{usage}"#) };
+            frame(format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","model":"{model}"{usage},"content":[{{"type":"text","text":"QA"}}]}}}}"#
+            ))
+        })
+        .collect();
+    let total = if total.is_empty() {
+        String::new()
+    } else {
+        format!(r#","usage":{total}"#)
+    };
+    turn.push(frame(format!(
+        r#"{{"type":"result","session_id":"qa","num_turns":{}{total}}}"#,
+        calls.len()
+    )));
+    fake_sdk_turn(dir, name, &turn.join("; "));
+}
+
+/// R8: a fake `claude` that answers each user message with the shell commands `turn`.
+fn fake_sdk_turn(dir: &std::path::Path, name: &str, turn: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    \
+         *'\"type\":\"control_request\"'*) echo '{{\"type\":\"control_response\",\"success\":true}}' ;;\n    \
+         *'\"type\":\"user\"'*) {turn} ;;\n  esac\ndone\n"
+    );
+    let fake = dir.join(name);
+    std::fs::write(&fake, script).expect("fake claude");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = Some(fake));
+}
+
+const SDK_MODEL: &str = "agent/claude-sonnet-5-5";
+
+/// chela#868/#869 R7 (codex r6 AC2-AC7) through the real binary: each model call in one
+/// `agent/` turn reaches `task_end`/`process_end` and the worker result as its own call at
+/// its frame's model — the probes' mixed-model `$0.14` (not `$0.08`), three-call Haiku
+/// `$0.018`, usage-less + zero-usage (2 calls, 1 missing: partial `$0.00 + n/a`, in the worker
+/// result too)
+/// and a duplicated message id (one call).
+#[test]
+fn agent_turn_calls_reach_task_end_and_worker_result() {
+    let (dir, _) = result_dir("agent-calls-fakes");
+    let u = r#"{"input_tokens":10000,"output_tokens":2000}"#;
+    let h = r#"{"input_tokens":60000,"output_tokens":0}"#;
+    let (opus, sonnet, haiku) = ("claude-opus-4-10", "claude-sonnet-5-5", "claude-haiku-5-5");
+    let both = r#"{"input_tokens":20000,"output_tokens":4000}"#;
+    let triple = r#"{"input_tokens":180000,"output_tokens":0}"#;
+    let zero = [
+        ("z1", sonnet, ""),
+        ("z2", sonnet, r#"{"input_tokens":0,"output_tokens":0}"#),
+    ];
+    let first = r#"{"input_tokens":10000,"output_tokens":1}"#;
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str, &'a str)>, &'a str);
+    let cases: [Case; 4] = [
+        ("mixed", vec![("m0", opus, u), ("m1", sonnet, u)], both),
+        (
+            "haiku",
+            vec![("h0", haiku, h), ("h1", haiku, h), ("h2", haiku, h)],
+            triple,
+        ),
+        ("zero", zero.to_vec(), ""),
+        ("dup", vec![("d1", sonnet, first), ("d1", sonnet, u)], u),
+    ];
+    let usd = |v: &Value| v.as_f64().map(|v| (v * 1e9).round() as i64);
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    for (tag, calls, total) in cases {
+        fake_sdk(&dir, tag, &calls, total);
+        let (evs, err, code, cost) = run_with_result(SDK_MODEL, &format!("sdk-{tag}"), vec![]);
+        assert_eq!(code, Some(0), "{tag} stderr:\n{err}");
+        let close = |kind: &str, key: &str| {
+            let e = evs.iter().find(|e| e["type"] == kind);
+            let e = e.unwrap_or_else(|| panic!("{tag}: no {kind}: {evs:?}"));
+            (
+                n(&e["usage"]["calls"]),
+                n(&e["usage"]["usage_missing_calls"]),
+                usd(&e[key]),
+            )
+        };
+        got.push((
+            tag,
+            close("task_end", "cost_usd"),
+            close("process_end", "total_cost_usd"),
+            (usd(&cost["usd"]), n(&cost["usage_missing_calls"])),
+        ));
+    }
+    let both = |calls, missing, cost: Option<i64>, worker: Option<i64>| {
+        (
+            (calls, missing, cost),
+            (calls, missing, cost),
+            (worker, missing),
+        )
+    };
+    for (tag, (task, process, worker)) in [
+        ("mixed", both(2, 0, Some(140_000_000), Some(140_000_000))),
+        ("haiku", both(3, 0, Some(18_000_000), Some(18_000_000))),
+        ("zero", both(2, 1, Some(0), Some(0))),
+        ("dup", both(1, 0, Some(40_000_000), Some(40_000_000))),
+    ] {
+        want.push((tag, task, process, worker));
+    }
+    assert_eq!(got, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R7 (codex r6 AC6): a resume after the usage-less + zero-usage turn keeps its usage-missing
+/// call: one priced `$0.04` call on top saves `(0.04, 3, 1)`, not `(0.04, 2, 0)`.
+#[test]
+fn agent_resume_keeps_an_earlier_usage_missing_call() {
+    let (dir, result) = result_dir("agent-resume-fakes");
+    let u = r#"{"input_tokens":10000,"output_tokens":2000}"#;
+    let sonnet = "claude-sonnet-5-5";
+    let zero = [
+        ("z1", sonnet, ""),
+        ("z2", sonnet, r#"{"input_tokens":0,"output_tokens":0}"#),
+    ];
+    let root = std::env::temp_dir().join(format!("chela-868-resume-{}", std::process::id()));
+    fake_sdk(&dir, "zero-first", &zero, "");
+    let one_shot = ["-p", "QA", "--result", &result];
+    let (_, err, code) = run_in(&root, SDK_MODEL, "sdk-resume", vec![], &one_shot, "");
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    fake_sdk(&dir, "zero-resumed", &[("r1", sonnet, u)], u);
+    let resume = ["--interactive", "--resume"];
+    let (_, err, code) = run_in(
+        &root,
+        SDK_MODEL,
+        "sdk-resume",
+        vec![],
+        &resume,
+        "QA resume\n",
+    );
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    let cwd = root.join("cwd");
+    let store = [cwd.clone(), cwd.canonicalize().unwrap()]
+        .iter()
+        .find_map(|cwd| {
+            let db = root.join("chela-home/sessions.db");
+            chela_context::SessionStore::resume_latest(&db, &cwd.to_string_lossy()).unwrap()
+        })
+        .expect("the session row");
+    let spend = store
+        .load_runtime_state()
+        .expect("load")
+        .spend
+        .expect("saved spend");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        (
+            spend.known_usd().map(|v| (v * 1e9).round() as i64),
+            spend.calls,
+            spend.usage_missing_calls
+        ),
+        (Some(40_000_000), 3, 1),
+        "{spend:?}\nresume stderr:\n{err}"
+    );
+}
+
+/// codex r9 `r9-mixed.py`: a complete Opus stream (`message_start` with the input side,
+/// content, `message_delta` with the final output and a stop reason, `message_stop`), then a
+/// Haiku call reported by its `assistant` frame.
+const STREAM_MIXED: &str = concat!(
+    r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"o1","model":"claude-opus-4-10","usage":{"input_tokens":10000,"output_tokens":1}}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"QA"}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2000}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"message_stop"}}'; "#,
+    r#"echo '{"type":"assistant","message":{"id":"h1","model":"claude-haiku-5-5","usage":{"input_tokens":10000,"output_tokens":2000},"content":[{"type":"text","text":"QA"}]}}'; "#,
+    r#"echo '{"type":"result","session_id":"qa","num_turns":2,"usage":{"input_tokens":20000,"output_tokens":4000}}'"#,
+);
+
+/// codex r10 `r10-independent.py`: an Opus `message_start` and streamed content with no
+/// `message_delta` and no stop, then a Haiku call and a successful result.
+const STREAM_UNFINISHED: &str = concat!(
+    r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"o1","model":"claude-opus-4-10","usage":{"input_tokens":10000,"output_tokens":1}}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"QA"}}}'; "#,
+    r#"echo '{"type":"assistant","message":{"id":"h1","model":"claude-haiku-5-5","usage":{"input_tokens":10000,"output_tokens":2000},"content":[{"type":"text","text":"QA"}]}}'; "#,
+    r#"echo '{"type":"result","session_id":"qa","num_turns":2,"usage":{"input_tokens":20000,"output_tokens":2001}}'"#,
+);
+
+/// codex r11 `independent-r11.py` `parallel-eof`: two named streams, Opus with partial
+/// `assistant` usage and no stop, Haiku completed, then a clean EOF with no `result`.
+const STREAM_PARALLEL_EOF: &str = concat!(
+    r#"echo '{"type":"stream_event","parent_tool_use_id":"left","event":{"type":"message_start","message":{"id":"a","model":"claude-opus-4-10","usage":{"input_tokens":10000,"output_tokens":0}}}}'; "#,
+    r#"echo '{"type":"assistant","parent_tool_use_id":"left","message":{"id":"a","model":"claude-opus-4-10","stop_reason":null,"usage":{"input_tokens":10000,"output_tokens":500},"content":[{"type":"text","text":"partial A"}]}}'; "#,
+    r#"echo '{"type":"stream_event","parent_tool_use_id":"right","event":{"type":"message_start","message":{"id":"b","model":"claude-haiku-5-5","usage":{"input_tokens":10000,"output_tokens":0}}}}'; "#,
+    r#"echo '{"type":"stream_event","parent_tool_use_id":"right","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2000}}}'; "#,
+    r#"echo '{"type":"stream_event","parent_tool_use_id":"right","event":{"type":"message_stop"}}'; "#,
+    "exit 0",
+);
+
+/// codex r12 `confirm.py`: `message_start` (Opus, `{start}` usage), an output-only
+/// `assistant` frame (Haiku, stop null), an output-only `message_delta` end_turn, a result.
+macro_rules! stream_output_only {
+    ($start:literal) => {
+        concat!(
+            r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"a","model":"claude-opus-4-10""#,
+            $start,
+            r#"}}}'; "#,
+            r#"echo '{"type":"assistant","message":{"id":"a","model":"claude-haiku-5-5","stop_reason":null,"usage":{"output_tokens":500},"content":[{"type":"text","text":"QA answer"}]}}'; "#,
+            r#"echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2000}}}'; "#,
+            r#"echo '{"type":"stream_event","event":{"type":"message_stop"}}'; "#,
+            r#"echo '{"type":"result","session_id":"qa","is_error":false,"subtype":"success","result":"QA answer"}'"#,
+        )
+    };
+}
+
+/// A one-shot `-p QA` turn on `frames`, read at every level: the ledger's `provider_usage`
+/// (model, output tokens), `task_end` and `process_end` (calls, usage-missing, usd in 1e-9),
+/// the worker result (usd, usage-missing), the archived task row and the saved session spend
+/// (usd, calls, usage-missing).
+type Levels = (
+    Vec<(String, u64)>,
+    (u64, u64, Option<i64>),
+    (u64, u64, Option<i64>),
+    (Option<i64>, u64),
+    (Option<i64>, u64, u64),
+    (Option<i64>, u64, u64),
+);
+
+/// R12: with the run's stderr, for the caller's assertion message.
+fn stream_levels(tag: &str, frames: &str) -> (Levels, String) {
+    let (dir, result) = result_dir(&format!("agent-stream-{tag}-fakes"));
+    let root = std::env::temp_dir().join(format!("chela-869-{tag}-{}", std::process::id()));
+    fake_sdk_turn(&dir, tag, frames);
+    let one_shot = ["-p", "QA", "--result", &result];
+    let (evs, err, code) = run_in(&root, SDK_HAIKU, tag, vec![], &one_shot, "");
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = None);
+    let written = std::fs::read_to_string(&result).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    let usd = |v: &Value| v.as_f64().map(|v| (v * 1e9).round() as i64);
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let models: Vec<_> = evs
+        .iter()
+        .filter(|e| e["type"] == "provider_usage")
+        .map(|e| {
+            (
+                e["model"].as_str().unwrap_or("").to_string(),
+                n(&e["output_tokens"]),
+            )
+        })
+        .collect();
+    let close = |kind: &str, key: &str| {
+        let e = evs.iter().find(|e| e["type"] == kind);
+        let e = e.unwrap_or_else(|| panic!("no {kind}: {evs:?}\nstderr:\n{err}"));
+        (
+            n(&e["usage"]["calls"]),
+            n(&e["usage"]["usage_missing_calls"]),
+            usd(&e[key]),
+        )
+    };
+    let cost: Value = serde_json::from_str(&written).unwrap_or_default();
+    let cost = &cost["cost"];
+    let db = rusqlite::Connection::open(root.join("chela-home/sessions.db")).expect("db");
+    let row = |sql: &str| {
+        db.query_row(sql, [], |r| {
+            Ok((
+                r.get::<_, Option<f64>>(0)?
+                    .map(|v| (v * 1e9).round() as i64),
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        })
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let archived =
+        row("SELECT cost_usd, calls, usage_missing_calls FROM tasks ORDER BY id DESC LIMIT 1");
+    let saved = row("SELECT spend_usd, spend_calls, spend_usage_missing_calls FROM sessions");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+    let levels = (
+        models,
+        close("task_end", "cost_usd"),
+        close("process_end", "total_cost_usd"),
+        (usd(&cost["usd"]), n(&cost["usage_missing_calls"])),
+        archived,
+        saved,
+    );
+    (levels, err)
+}
+
+/// chela#868/#869 R10 (codex r9 `r9-mixed.py`): a stream-only call's `message_delta` usage is
+/// its final usage, so the Opus call counts beside the Haiku one at every level — ledger
+/// (`provider_usage`), `task_end`/`process_end`, the worker result, the archived task row
+/// and the saved session spend: 2 calls, `$0.102`, not 1 call at `$0.002`.
+#[test]
+fn agent_stream_only_call_is_priced_from_its_message_delta() {
+    let want_usd = Some(102_000_000);
+    let (levels, err) = stream_levels("stream-mixed", STREAM_MIXED);
+    assert_eq!(
+        levels,
+        (
+            vec![
+                ("agent/claude-opus-4-10".to_string(), 2000),
+                ("agent/claude-haiku-5-5".to_string(), 2000),
+            ],
+            (2, 0, want_usd),
+            (2, 0, want_usd),
+            (want_usd, 0),
+            (want_usd, 2, 0),
+            (want_usd, 2, 0),
+        ),
+        "stderr:\n{err}"
+    );
+}
+
+/// chela#868/#869 R11 (codex r10 `r10-independent.py`): a streamed call that produced content
+/// but never got a `message_delta` or a stop is a counted usage-missing call beside the Haiku
+/// one at every level — 2 calls, `$0.002` known + n/a — never dropped as a ghost.
+#[test]
+fn agent_stream_call_with_content_is_never_a_ghost() {
+    let known = Some(2_000_000);
+    let (levels, err) = stream_levels("stream-unfinished", STREAM_UNFINISHED);
+    assert_eq!(
+        levels,
+        (
+            vec![
+                ("agent/claude-opus-4-10".to_string(), 0),
+                ("agent/claude-haiku-5-5".to_string(), 2000),
+            ],
+            (2, 1, known),
+            (2, 1, known),
+            (known, 1),
+            (known, 2, 1),
+            (known, 2, 1),
+        ),
+        "stderr:\n{err}"
+    );
+}
+
+/// chela#868/#869 R12 (codex r11 `independent-r11.py` `parallel-eof`): the Opus call in
+/// flight on its own stream when the turn hit EOF is usage-missing at every level — 2 calls,
+/// `$0.002` known + n/a in the ledger, closes, worker result, archive and session spend —
+/// never `$0.0645` exact from its partial usage.
+#[test]
+fn agent_in_flight_call_on_another_stream_is_usage_missing_at_eof() {
+    let known = Some(2_000_000);
+    let (levels, err) = stream_levels("stream-parallel-eof", STREAM_PARALLEL_EOF);
+    assert_eq!(
+        levels,
+        (
+            vec![
+                ("agent/claude-opus-4-10".to_string(), 0),
+                ("agent/claude-haiku-5-5".to_string(), 2000),
+            ],
+            (2, 1, known),
+            (2, 1, known),
+            (known, 1),
+            (known, 2, 1),
+            (known, 2, 1),
+        ),
+        "stderr:\n{err}"
+    );
+}
+
+/// chela#868/#869 R13 (codex r12 `confirm.py` `absent-input`): no reading reported an input
+/// side, so the one call is usage-missing at every level — ledger, closes, worker result,
+/// archive `(NULL,1,1)` and session spend `(0.0,1,1)` — never an exact $0.05.
+#[test]
+fn agent_output_only_readings_are_usage_missing_at_every_level() {
+    let frames = stream_output_only!("");
+    let (levels, err) = stream_levels("stream-absent-input", frames);
+    assert_eq!(
+        levels,
+        (
+            vec![("agent/claude-opus-4-10".to_string(), 0)],
+            (1, 1, None),
+            (1, 1, None),
+            (None, 1),
+            (None, 1, 1),
+            // The session row keeps the known part (0.0) beside its counters: all calls
+            // missing, so it reads unknown (codex: resume `(0.0,2,2)`).
+            (Some(0), 1, 1),
+        ),
+        "stderr:\n{err}"
+    );
+}
+
+/// chela#868/#869 R13 (codex r12 `confirm.py` `start-input`): `message_start`'s input and
+/// cache read survive the output-only readings: $0.15 at every level, not $0.05.
+#[test]
+fn agent_start_input_side_survives_output_only_readings() {
+    let frames =
+        stream_output_only!(r#","usage":{"input_tokens":10000,"cache_read_input_tokens":100000}"#);
+    let (levels, err) = stream_levels("stream-start-input", frames);
+    let usd = Some(150_000_000);
+    assert_eq!(
+        levels,
+        (
+            vec![("agent/claude-opus-4-10".to_string(), 2000)],
+            (1, 0, usd),
+            (1, 0, usd),
+            (usd, 0),
+            (usd, 1, 0),
+            (usd, 1, 0),
+        ),
+        "stderr:\n{err}"
+    );
+}
+
+/// codex r13 `overflow.py`: a call whose only input count is `$input`, then output-only
+/// zero readings and a successful result.
+macro_rules! stream_input_count {
+    ($input:literal) => {
+        concat!(
+            r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"qa-a","model":"claude-opus-4-10","usage":{"input_tokens":"#,
+            $input,
+            r#","output_tokens":0}}}}'; "#,
+            r#"echo '{"type":"assistant","message":{"id":"qa-a","model":"claude-opus-4-10","usage":{"output_tokens":0},"content":[{"type":"text","text":"QA reply"}]}}'; "#,
+            r#"echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}}'; "#,
+            r#"echo '{"type":"stream_event","event":{"type":"message_stop"}}'; "#,
+            r#"echo '{"type":"result","session_id":"qa","is_error":false,"subtype":"success","result":"QA reply"}'"#,
+        )
+    };
+}
+
+/// chela#868/#869 R14 (codex r13 `overflow.py`): an input count beyond `u32` cannot be read,
+/// so it reports no input side — usage-missing at every level, archive `(NULL,1,1)`, never
+/// a measured $0.00. An explicit 0 stays a measured $0 (`measured-zero`).
+#[test]
+fn agent_unreadable_input_count_is_usage_missing_at_every_level() {
+    let model = vec![("agent/claude-opus-4-10".to_string(), 0)];
+    let (levels, err) = stream_levels("stream-overflow", stream_input_count!("4294967296"));
+    let missing = (
+        model.clone(),
+        (1, 1, None),
+        (1, 1, None),
+        (None, 1),
+        (None, 1, 1),
+        // The session row keeps the known part (0.0) beside its counters, as above.
+        (Some(0), 1, 1),
+    );
+    assert_eq!(levels, missing, "stderr:\n{err}");
+    let (levels, err) = stream_levels("stream-measured-zero", stream_input_count!("0"));
+    let zero = Some(0);
+    let measured = (
+        model,
+        (1, 0, zero),
+        (1, 0, zero),
+        (zero, 0),
+        (zero, 1, 0),
+        (zero, 1, 0),
+    );
+    assert_eq!(levels, measured, "stderr:\n{err}");
+}
+
+/// codex r14 `mixed-sdk.py` `unreadable-output`: `input_tokens:0` beside an output count
+/// beyond `u32`, in every reading of the call.
+const STREAM_UNREADABLE_OUTPUT: &str = concat!(
+    r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"real","model":"claude-opus-4-10","usage":{"input_tokens":0,"output_tokens":4294967296}}}}'; "#,
+    r#"echo '{"type":"assistant","message":{"id":"real","model":"claude-opus-4-10","content":[{"type":"text","text":"QA answer"}],"usage":{"input_tokens":0,"output_tokens":4294967296}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":4294967296}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"message_stop"}}'; "#,
+    r#"echo '{"type":"result","session_id":"qa","is_error":false,"result":"QA answer"}'"#,
+);
+/// codex r14 `mixed-sdk.py` `overflow-with-zero-cache`: an input count beyond `u32` beside an
+/// explicit 0 cache count, in every reading of the call.
+const STREAM_OVERFLOW_ZERO_CACHE: &str = concat!(
+    r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"real","model":"claude-opus-4-10","usage":{"input_tokens":4294967296,"cache_read_input_tokens":0,"output_tokens":0}}}}'; "#,
+    r#"echo '{"type":"assistant","message":{"id":"real","model":"claude-opus-4-10","content":[{"type":"text","text":"QA answer"}],"usage":{"input_tokens":4294967296,"cache_read_input_tokens":0,"output_tokens":0}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":4294967296,"cache_read_input_tokens":0,"output_tokens":0}}}'; "#,
+    r#"echo '{"type":"stream_event","event":{"type":"message_stop"}}'; "#,
+    r#"echo '{"type":"result","session_id":"qa","is_error":false,"result":"QA answer"}'"#,
+);
+
+/// chela#868/#869 R15 (R14 delta review, I1; codex r14 `mixed-sdk.py`): one unreadable field
+/// beside readable ones is no measurement — a readable input beside an unreadable cache
+/// count, [`STREAM_UNREADABLE_OUTPUT`] or [`STREAM_OVERFLOW_ZERO_CACHE`] is usage-missing at
+/// every level (archive `(NULL,1,1)`), never priced with the unreadable count read as 0.
+#[test]
+fn agent_mixed_unreadable_field_is_usage_missing_at_every_level() {
+    let mixed = stream_input_count!(r#"10000,"cache_read_input_tokens":-1"#);
+    for (tag, frames) in [
+        ("stream-mixed-fields", mixed),
+        ("stream-unreadable-output", STREAM_UNREADABLE_OUTPUT),
+        ("stream-overflow-zero-cache", STREAM_OVERFLOW_ZERO_CACHE),
+    ] {
+        let (levels, err) = stream_levels(tag, frames);
+        assert_eq!(
+            levels,
+            (
+                vec![("agent/claude-opus-4-10".to_string(), 0)],
+                (1, 1, None),
+                (1, 1, None),
+                (None, 1),
+                (None, 1, 1),
+                (Some(0), 1, 1),
+            ),
+            "{tag} stderr:\n{err}"
+        );
+    }
+}
+
+/// codex r7 `stream-synthetic.py`: a started model stream, a zero-usage `<synthetic>`
+/// diagnostic, then `is_error` with no usage.
+const STREAM_SYNTHETIC: &str = concat!(
+    r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"real-call","model":"claude-haiku-5-5","usage":{"input_tokens":123,"output_tokens":0}}}}'; "#,
+    r#"echo '{"type":"assistant","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"API Error: 529 overloaded"}]},"isApiErrorMessage":true}'; "#,
+    r#"echo '{"type":"result","session_id":"qa","is_error":true,"subtype":"error_during_execution","errors":["stream failed"]}'"#,
+);
+
+const SDK_HAIKU: &str = "agent/claude-haiku-5-5";
+
+/// chela#869 R8 (codex r7 AC3/AC4/AC5): the `stream-synthetic.py` turn is one started call
+/// with no final usage — `task_end`/`process_end` and the worker result report one
+/// usage-missing call and omit the cost, never an exact `$0.00`.
+#[test]
+fn agent_stream_synthetic_turn_is_one_usage_missing_call() {
+    let (dir, _) = result_dir("agent-stream-synthetic-fakes");
+    fake_sdk_turn(&dir, "stream-synthetic", STREAM_SYNTHETIC);
+    let (evs, err, _code, cost) = run_with_result(SDK_HAIKU, "sdk-stream-synthetic", vec![]);
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let close = |kind: &str, key: &str| {
+        let e = evs.iter().find(|e| e["type"] == kind);
+        let e = e.unwrap_or_else(|| panic!("no {kind}: {evs:?}\nstderr:\n{err}"));
+        (
+            n(&e["usage"]["calls"]),
+            n(&e["usage"]["usage_missing_calls"]),
+            e[key].clone(),
+        )
+    };
+    assert_eq!(
+        (
+            close("task_end", "cost_usd"),
+            close("process_end", "total_cost_usd"),
+            (cost["usd"].clone(), n(&cost["usage_missing_calls"])),
+        ),
+        ((1, 1, Value::Null), (1, 1, Value::Null), (Value::Null, 1),),
+        "stderr:\n{err}"
+    );
+}
+
+/// chela#870 R8 (codex r7 AC6): resuming the `stream-synthetic.py` session with two priced
+/// 60K Haiku calls (result total 120K) saves `(0.012, 3, 1)`, not `(0.012, 3, 0)`.
+#[test]
+fn agent_resume_keeps_the_stream_synthetic_missing_call() {
+    let (dir, result) = result_dir("agent-resume-synthetic-fakes");
+    let h = r#"{"input_tokens":60000,"output_tokens":0}"#;
+    let haiku = "claude-haiku-5-5";
+    let root = std::env::temp_dir().join(format!("chela-870-synthetic-{}", std::process::id()));
+    fake_sdk_turn(&dir, "synthetic-first", STREAM_SYNTHETIC);
+    let one_shot = ["-p", "QA", "--result", &result];
+    let (_, first_err, _) = run_in(&root, SDK_HAIKU, "sdk-resume-syn", vec![], &one_shot, "");
+    let total = r#"{"input_tokens":120000,"output_tokens":0}"#;
+    fake_sdk(
+        &dir,
+        "synthetic-resumed",
+        &[("e1", haiku, h), ("e2", haiku, h)],
+        total,
+    );
+    let resume = ["--interactive", "--resume"];
+    let (_, err, code) = run_in(
+        &root,
+        SDK_HAIKU,
+        "sdk-resume-syn",
+        vec![],
+        &resume,
+        "QA resume\n",
+    );
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "stderr:\n{err}\nfirst stderr:\n{first_err}");
+    let cwd = root.join("cwd");
+    let store = [cwd.clone(), cwd.canonicalize().unwrap()]
+        .iter()
+        .find_map(|cwd| {
+            let db = root.join("chela-home/sessions.db");
+            chela_context::SessionStore::resume_latest(&db, &cwd.to_string_lossy()).unwrap()
+        })
+        .expect("the session row");
+    let spend = store
+        .load_runtime_state()
+        .expect("load")
+        .spend
+        .expect("saved spend");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        (
+            spend.known_usd().map(|v| (v * 1e9).round() as i64),
+            spend.calls,
+            spend.usage_missing_calls
+        ),
+        (Some(12_000_000), 3, 1),
+        "{spend:?}\nresume stderr:\n{err}\nfirst stderr:\n{first_err}"
+    );
+}
+
+/// codex r15 `final-then-invalid.py`: a stopped Opus call measured at 0, then a same-id
+/// `assistant` frame whose output count is `output`.
+fn final_then_output(output: &str) -> String {
+    [
+        r#"echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"real","model":"claude-opus-4-10","usage":{"input_tokens":0}}}}'"#.to_string(),
+        r#"echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}}'"#.to_string(),
+        r#"echo '{"type":"stream_event","event":{"type":"message_stop"}}'"#.to_string(),
+        format!(r#"echo '{{"type":"assistant","message":{{"id":"real","model":"claude-opus-4-10","content":[{{"type":"text","text":"QA answer"}}],"usage":{{"output_tokens":{output}}}}}}}'"#),
+        r#"echo '{"type":"result","session_id":"qa","is_error":false,"result":"QA answer"}'"#.to_string(),
+    ]
+    .join("; ")
+}
+
+/// chela#868/#869 R16 (codex r15 `final-then-invalid.py`): an unreadable reading after the
+/// call's final usage leaves it usage-missing at every level (archive `(NULL,1,1)`), never
+/// the measured $0.00 that its 0 and `null` controls are.
+#[test]
+fn agent_unreadable_reading_after_final_usage_is_usage_missing_at_every_level() {
+    let model = vec![("agent/claude-opus-4-10".to_string(), 0)];
+    let missing = (
+        model.clone(),
+        (1, 1, None),
+        (1, 1, None),
+        (None, 1),
+        (None, 1, 1),
+        (Some(0), 1, 1),
+    );
+    let zero = Some(0);
+    let measured = (
+        model,
+        (1, 0, zero),
+        (1, 0, zero),
+        (zero, 0),
+        (zero, 1, 0),
+        (zero, 1, 0),
+    );
+    for (tag, output, want) in [
+        ("final-overflow", "4294967296", &missing),
+        ("final-string", r#""2500""#, &missing),
+        ("final-negative", "-1", &missing),
+        ("final-zero", "0", &measured),
+        ("final-null", "null", &measured),
+    ] {
+        let (levels, err) = stream_levels(tag, &final_then_output(output));
+        assert_eq!(&levels, want, "{tag} stderr:\n{err}");
+    }
+}
+
+/// chela#870 R17 (codex r16 `resume-mixed.py`): a session total the text renderer prints
+/// keeps the restored session's unknown spend — one unpriced call, then a resumed `$0.04`
+/// turn reads `$0.04 + n/a` at `/status` and at the session end, never an exact `$0.04`.
+#[test]
+fn text_session_total_keeps_restored_unknown_spend() {
+    const UNPRICED: &str = "claude-mystery-1";
+    let u = r#"{"input_tokens":10000,"output_tokens":2000}"#;
+    let (dir, result) = result_dir("resume-mixed-result");
+    let root = std::env::temp_dir().join(format!("chela-870-resume-mixed-{}", std::process::id()));
+    let one_shot = ["--result", &result, "-p", "QA"];
+    let (_, err, code) = run_raw(
+        &root,
+        None,
+        UNPRICED,
+        "resume-mixed",
+        vec![text(u)],
+        &one_shot,
+        "",
+    );
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    let resume = ["--interactive", "--resume", "--output-format", "text"];
+    let sonnet = "claude-sonnet-5-5";
+    let (out, err, code) = run_raw(
+        &root,
+        None,
+        sonnet,
+        "resume-mixed",
+        vec![text(u)],
+        &resume,
+        "QA after resume\n/status\n",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    let all = format!("{out}\n{err}");
+    let cost_lines: Vec<&str> = all
+        .lines()
+        .filter(|l| l.contains("Cost ") || l.starts_with("Session:"))
+        .collect();
+    assert_eq!(cost_lines.len(), 2, "{all}");
+    for line in &cost_lines {
+        assert!(
+            line.contains("$0.04 + n/a"),
+            "partial, not exact: {line}\n{all}"
+        );
+    }
 }

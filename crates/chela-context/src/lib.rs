@@ -50,7 +50,7 @@ pub use tool_cache::{
     ToolResultCache,
 };
 pub use usage::{
-    context_window_for, context_window_for_model, format_usd, pricing_for, pricing_for_model,
-    ModelEntry, ModelPricing, ModelTable, PricingSource, TokenBudget, TokenUsage,
-    UsageCostEstimate, UsageTracker, CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW,
+    call_cost_usd, context_window_for, context_window_for_model, format_usd, pricing_for,
+    pricing_for_model, ModelEntry, ModelPricing, ModelTable, PricingSource, Spend, TokenBudget,
+    TokenUsage, UsageCostEstimate, UsageTracker, CONTEXT_OVERFLOW_PHRASES, DEFAULT_CONTEXT_WINDOW,
 };

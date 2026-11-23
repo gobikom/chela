@@ -208,6 +208,14 @@ pub struct CompactionResult {
     /// The caller folds this in through [`chela_context::UsageTracker::record_side_call`]
     /// and never through `record` — see that method for what `record` would break.
     pub summariser_usage: Option<TokenUsage>,
+    /// chela#884 R5 (codex AC5): the summariser answer's cost tail (an `agent/` turn's
+    /// subprocess-side spend), counted like a turn's.
+    pub summariser_tail: Option<TokenUsage>,
+    /// chela#869 R7: a subprocess summariser's model calls (see
+    /// [`AssistantEvent::SubprocessCall`]); when any, they replace `summariser_usage` as calls.
+    pub summariser_calls: Vec<(Option<String>, Option<TokenUsage>)>,
+    /// chela#884 R1: the summariser answered, so its call is counted even with no usage.
+    pub summariser_called: bool,
 }
 
 impl CompactionResult {
@@ -221,6 +229,9 @@ impl CompactionResult {
             context_exhausted: false,
             rewrote_session: false,
             summariser_usage: None,
+            summariser_tail: None,
+            summariser_calls: Vec::new(),
+            summariser_called: false,
         }
     }
 
@@ -417,7 +428,7 @@ pub fn compact_session<C: ApiClient>(
 
     // Nothing older than the preserved window means there is nothing to summarise;
     // going to the provider would spend a round-trip to be told the same.
-    let (outcome, summary, summariser_usage) = if split_at == 0 {
+    let (outcome, summary, summariser_call) = if split_at == 0 {
         (CompactionOutcome::NothingToSummarise, String::new(), None)
     } else {
         summarise(
@@ -513,7 +524,10 @@ pub fn compact_session<C: ApiClient>(
         outcome,
         summary,
         compacted_session,
-        summariser_usage,
+        summariser_called: summariser_call.is_some(),
+        summariser_usage: summariser_call.as_ref().and_then(|call| call.0),
+        summariser_tail: summariser_call.as_ref().and_then(|call| call.1),
+        summariser_calls: summariser_call.map(|call| call.2).unwrap_or_default(),
     }
 }
 
@@ -541,14 +555,24 @@ fn strip_forged_prefix(summary: &str) -> String {
     stripped
 }
 
+/// A summariser call the provider answered: its reported usage, its cost tail, and a
+/// subprocess summariser's model calls.
+type SummariserCall = (
+    Option<TokenUsage>,
+    Option<TokenUsage>,
+    Vec<(Option<String>, Option<TokenUsage>)>,
+);
+
 /// Ask the provider to summarise `messages`. Returns an empty summary on every failure
-/// mode, alongside the [`CompactionOutcome`] that says which one it was.
+/// mode, alongside the [`CompactionOutcome`] that says which one it was, and
+/// `Some((usage, cost tail))` whenever the provider answered (the call is counted even when
+/// `usage` is `None`).
 fn summarise<C: ApiClient>(
     messages: &[ConversationMessage],
     target_tokens: usize,
     client: &mut C,
     instructions: Option<&str>,
-) -> (CompactionOutcome, String, Option<TokenUsage>) {
+) -> (CompactionOutcome, String, Option<SummariserCall>) {
     // BOUND THE REQUEST. `messages` is everything but the preserved window, and this runs
     // only once occupancy is already past 80% — so sending it whole is a request the
     // provider is likely to reject for length, at exactly the moment summarising is worth
@@ -628,13 +652,16 @@ fn summarise<C: ApiClient>(
 
     let mut text = String::new();
     let mut usage = None;
+    let mut tail = None;
+    let mut calls = Vec::new();
     let mut asked_for_a_tool = false;
     let mut saw_stop = false;
     for event in events {
         match event {
             AssistantEvent::TextDelta(delta) => text.push_str(&delta),
             AssistantEvent::Usage(value) => usage = Some(value),
-            AssistantEvent::CostTail(_) => {}
+            AssistantEvent::CostTail(value) => tail = Some(value),
+            AssistantEvent::SubprocessCall { model, usage } => calls.push((model, usage)),
             // TEXT ONLY, and a tool call is a real possibility rather than a
             // hypothetical: the shipped HTTP client attaches the full tool spec list and
             // `tool_choice: Auto` to EVERY request, this one included. chela never
@@ -686,7 +713,11 @@ fn summarise<C: ApiClient>(
             "[compact] the summarisation stream ended without a stop event — treating the \
              partial summary as unusable and dropping oldest instead"
         );
-        return (CompactionOutcome::SummariserFailed, String::new(), usage);
+        return (
+            CompactionOutcome::SummariserFailed,
+            String::new(),
+            Some((usage, tail, calls)),
+        );
     }
     if text.trim().is_empty() {
         eprintln!(
@@ -698,14 +729,18 @@ fn summarise<C: ApiClient>(
             }
         );
         // Usage still travels: the call happened and it cost money.
-        return (CompactionOutcome::SummariserFailed, String::new(), usage);
+        return (
+            CompactionOutcome::SummariserFailed,
+            String::new(),
+            Some((usage, tail, calls)),
+        );
     }
     let outcome = if covered_everything {
         CompactionOutcome::Summarised
     } else {
         CompactionOutcome::SummarisedPartially
     };
-    (outcome, text, usage)
+    (outcome, text, Some((usage, tail, calls)))
 }
 
 /// The control/bidi filter shared by every terminal-bound writer —

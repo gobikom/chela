@@ -12,6 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::json::JsonValue;
 use crate::session::{ConversationMessage, Session, SessionError};
+use crate::usage::Spend;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchivedTaskRecord {
@@ -20,10 +21,16 @@ pub struct ArchivedTaskRecord {
     pub ended_at_unix_secs: u64,
     pub start_turn: u32,
     pub end_turn: u32,
-    pub start_cost_usd: f64,
-    pub end_cost_usd: f64,
+    /// chela#884/#870: session spend before and after the task, and the task's own; `None`
+    /// (stored NULL) when unknown — calls were made and none could be priced — never 0.
+    pub start_cost_usd: Option<f64>,
+    pub end_cost_usd: Option<f64>,
     pub turns: u32,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
+    /// chela#884: the task's provider calls, and those its cost leaves out.
+    pub calls: u32,
+    pub unpriced_calls: u32,
+    pub usage_missing_calls: u32,
     /// `registry` or `builtin`: where the task's price came from; pre-column rows read `builtin`.
     pub pricing_source: String,
     pub outcome: String,
@@ -85,12 +92,15 @@ pub struct SearchResult {
     pub plain_text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResumedState {
     pub session: Session,
     pub completed_tasks: Vec<String>,
     pub next_task_number: u32,
     pub turn_number: u32,
+    /// chela#870: the session's last persisted spend; `None` for a row written before it was
+    /// recorded, whose prior spend is therefore unknown.
+    pub spend: Option<Spend>,
 }
 
 pub struct SessionStore {
@@ -204,12 +214,12 @@ impl SessionStore {
         }
     }
 
-    pub fn save_turn(&mut self, session: &Session, turn: u32) -> Result<()> {
-        let tx = self.db.transaction()?;
+    pub fn save_turn(&mut self, session: &Session, turn: u32, spend: &Spend) -> Result<()> {
+        let tx = write_transaction(&mut self.db)?;
         sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
         tx.execute(
-            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
-            params![self.session_id, self.owner_token],
+            &format!("UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), {SPEND_SET} WHERE id=?1 AND owner_token=?2"),
+            params![self.session_id, self.owner_token, spend.usd, spend.calls, spend.usage_missing_calls, spend.unpriced_calls],
         )?;
         if tx.changes() != 1 {
             return Err(StoreError::OwnershipLost);
@@ -224,11 +234,12 @@ impl SessionStore {
         task: &ArchivedTaskRecord,
         session: &Session,
         turn: u32,
+        spend: &Spend,
     ) -> Result<()> {
-        let tx = self.db.transaction()?;
+        let tx = write_transaction(&mut self.db)?;
         sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
         tx.execute(
-            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json, pricing_source) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json, pricing_source, calls, unpriced_calls, usage_missing_calls) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 self.session_id,
                 task.task_number,
@@ -244,11 +255,14 @@ impl SessionStore {
                 task.task_state_json,
                 task.delegation_json,
                 task.pricing_source,
+                task.calls,
+                task.unpriced_calls,
+                task.usage_missing_calls,
             ],
         )?;
         tx.execute(
-            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), task_count=(SELECT COUNT(*) FROM tasks WHERE session_id=?1 AND ended_at IS NOT NULL) WHERE id=?1 AND owner_token=?2",
-            params![self.session_id, self.owner_token],
+            &format!("UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), task_count=(SELECT COUNT(*) FROM tasks WHERE session_id=?1 AND ended_at IS NOT NULL), {SPEND_SET} WHERE id=?1 AND owner_token=?2"),
+            params![self.session_id, self.owner_token, spend.usd, spend.calls, spend.usage_missing_calls, spend.unpriced_calls],
         )?;
         if tx.changes() != 1 {
             return Err(StoreError::OwnershipLost);
@@ -259,7 +273,7 @@ impl SessionStore {
     }
 
     pub fn save_task_result(&mut self, task_number: u32, result_json: &str) -> Result<bool> {
-        let tx = self.db.transaction()?;
+        let tx = write_transaction(&mut self.db)?;
         tx.execute(
             "UPDATE tasks SET result_json=?1 WHERE session_id=?2 AND task_number=?3",
             params![result_json, self.session_id, task_number],
@@ -316,11 +330,31 @@ impl SessionStore {
             [&self.session_id],
             |r| r.get::<_, u32>(0),
         )?;
+        let spend = self.db.query_row(
+            "SELECT spend_usd, spend_calls, spend_usage_missing_calls, spend_unpriced_calls FROM sessions WHERE id=?1",
+            [&self.session_id],
+            // chela#870 R1: a save writes all four; a row missing any of them is no record
+            // (legacy or inconsistent), so the spend reads unknown, never $0.
+            |r| {
+                let (usd, calls) = (r.get::<_, Option<f64>>(0)?, r.get::<_, Option<u32>>(1)?);
+                let missing = r.get::<_, Option<u32>>(2)?;
+                let unpriced = r.get::<_, Option<u32>>(3)?;
+                Ok(usd.zip(calls).zip(missing.zip(unpriced)).map(
+                    |((usd, calls), (usage_missing_calls, unpriced_calls))| Spend {
+                        usd,
+                        calls,
+                        usage_missing_calls,
+                        unpriced_calls,
+                    },
+                ))
+            },
+        )?;
         Ok(ResumedState {
             session,
             completed_tasks,
             next_task_number,
             turn_number,
+            spend,
         })
     }
 
@@ -709,6 +743,10 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
     init_db(db)
 }
 
+/// chela#870: the sessions-row columns a save writes the session spend to (params ?3..?6).
+const SPEND_SET: &str =
+    "spend_usd=?3, spend_calls=?4, spend_usage_missing_calls=?5, spend_unpriced_calls=?6";
+
 fn init_db(db: &Connection) -> Result<()> {
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "busy_timeout", 5000)?;
@@ -728,6 +766,19 @@ CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_
         "pricing_source",
         "TEXT NOT NULL DEFAULT 'builtin'",
     )?;
+    // chela#884: the task's calls and those its (then NULL-able) cost leaves out.
+    for column in ["calls", "unpriced_calls", "usage_missing_calls"] {
+        ensure_column(db, "tasks", column, "INTEGER")?;
+    }
+    // chela#870: the session's last spend, so a resume does not re-price it at today's model.
+    ensure_column(db, "sessions", "spend_usd", "REAL")?;
+    for column in [
+        "spend_calls",
+        "spend_usage_missing_calls",
+        "spend_unpriced_calls",
+    ] {
+        ensure_column(db, "sessions", column, "INTEGER")?;
+    }
     // chela#412 Phase 2b: run-level budget tracking
     db.execute_batch(
         r#"
@@ -789,6 +840,17 @@ fn sync_messages_in_tx(
     Ok(())
 }
 
+/// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.
+/// In a deferred one, the first statement on a connection that reaches `messages_fts` (the
+/// `messages` triggers) opens a read transaction while it is prepared — FTS5 loads its
+/// config — so its write is a read→write upgrade, which SQLite never busy-waits: it failed at
+/// once with `database is locked` (BUSY, or BUSY_SNAPSHOT after a commit) whenever the
+/// heartbeat connection held or had just taken the write lock — a one-shot's first save (its
+/// error-path save) was lost that way.
+fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+    Ok(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
+}
+
 fn make_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -806,6 +868,58 @@ mod tests {
         dir.join("sessions.db")
     }
 
+    /// R11: the first save on a connection, while another connection holds the write lock
+    /// (as the heartbeat does each second), waits for it under the busy timeout. In a
+    /// deferred transaction the `DELETE` that reaches `messages_fts` opens a read transaction
+    /// at prepare (FTS5 loads its config), and the upgrade to write failed at once.
+    #[test]
+    fn first_save_waits_for_another_connections_write_lock() {
+        let path = temp_db("first-save-lock");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-first-save").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+            .execute("UPDATE sessions SET heartbeat_at=heartbeat_at", [])
+            .unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("saved"));
+        let saved = store.save_turn(&session, 1, &Spend::default());
+        holder.join().unwrap();
+        saved.expect("the save waits for the other connection's write lock");
+    }
+
+    /// R12: so does `save_task_result`, its first write on the connection. No FTS trigger
+    /// reaches `tasks`, so a deferred transaction passes too: this guards a later edit.
+    #[test]
+    fn first_task_result_save_waits_for_another_connections_write_lock() {
+        let path = temp_db("first-result-lock");
+        let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-first-result");
+        let mut store = store.unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO tasks (session_id, task_number, started_at, ended_at, outcome) VALUES (?1, 1, '2026-09-04T00:00:00Z', '2026-09-04T00:01:00Z', 'done')",
+                params![store.session_id()],
+            )
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+            .execute("UPDATE sessions SET heartbeat_at=heartbeat_at", [])
+            .unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let saved = store.save_task_result(1, r#"{"status":"completed"}"#);
+        holder.join().unwrap();
+        assert!(saved.expect("the save waits for the other connection's write lock"));
+    }
+
     #[test]
     fn save_load_and_fts_update_delete() {
         let path = temp_db("fts");
@@ -813,17 +927,17 @@ mod tests {
         let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
         let mut session = Session::new();
         session.push(ConversationMessage::user_text("alpha text"));
-        store.save_turn(&session, 1).unwrap();
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
         assert_eq!(store.search_messages("alpha").unwrap().len(), 1);
         session.messages[0] = ConversationMessage {
             id: 1,
             ..ConversationMessage::user_text("beta text")
         };
-        store.save_turn(&session, 2).unwrap();
+        store.save_turn(&session, 2, &Spend::default()).unwrap();
         assert_eq!(store.search_messages("beta").unwrap().len(), 1);
         assert_eq!(store.search_messages("alpha").unwrap().len(), 0);
         session.messages.clear();
-        store.save_turn(&session, 3).unwrap();
+        store.save_turn(&session, 3, &Spend::default()).unwrap();
         assert_eq!(store.search_messages("beta").unwrap().len(), 0);
     }
 
@@ -835,7 +949,7 @@ mod tests {
             let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
             let mut s = Session::new();
             s.push(ConversationMessage::user_text("persist me"));
-            store.save_turn(&s, 7).unwrap();
+            store.save_turn(&s, 7, &Spend::default()).unwrap();
         }
         let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
         let state = store.load_runtime_state().unwrap();
@@ -866,17 +980,22 @@ mod tests {
             ended_at_unix_secs: 1_700_000_060,
             start_turn: 0,
             end_turn: 2,
-            start_cost_usd: 0.0,
-            end_cost_usd: 0.25,
+            start_cost_usd: Some(0.0),
+            end_cost_usd: Some(0.25),
             turns: 2,
-            cost_usd: 0.25,
+            cost_usd: Some(0.25),
+            calls: 2,
+            unpriced_calls: 0,
+            usage_missing_calls: 0,
             pricing_source: "registry".to_string(),
             outcome: "done".to_string(),
             task_state_json: Some(r#"{"goal":"g"}"#.to_string()),
             delegation_json: Some(r#"{"caller":"psak"}"#.to_string()),
         };
 
-        store.archive_and_save(&task, &session, 2).unwrap();
+        store
+            .archive_and_save(&task, &session, 2, &Spend::default())
+            .unwrap();
 
         let state = store.load_runtime_state().unwrap();
         assert_eq!(state.completed_tasks, vec!["task 1: done"]);
@@ -899,6 +1018,131 @@ mod tests {
         assert_eq!(cost, 0.25);
         assert!(task_state_json.contains("goal"));
         assert!(delegation_json.contains("psak"));
+    }
+
+    /// chela#884: an all-unpriced task's cost is stored NULL — not 0.0 — with its counters.
+    #[test]
+    fn unknown_task_cost_is_stored_as_null_with_counters() {
+        let path = temp_db("unknown-cost");
+        let mut store =
+            SessionStore::open_or_create(&path, "m", "/tmp/chela-store-unknown").unwrap();
+        let task = ArchivedTaskRecord {
+            task_number: 1,
+            started_at_unix_secs: 1_700_000_000,
+            ended_at_unix_secs: 1_700_000_060,
+            start_turn: 0,
+            end_turn: 1,
+            start_cost_usd: Some(0.0),
+            end_cost_usd: None,
+            turns: 1,
+            cost_usd: None,
+            calls: 3,
+            unpriced_calls: 2,
+            usage_missing_calls: 1,
+            pricing_source: "unpriced".to_string(),
+            outcome: "done".to_string(),
+            task_state_json: None,
+            delegation_json: None,
+        };
+        store
+            .archive_and_save(&task, &Session::new(), 1, &Spend::unknown(2))
+            .unwrap();
+        type Row = (Option<f64>, Option<f64>, u32, u32, u32);
+        let row: Row = store
+            .db
+            .query_row(
+                "SELECT cost_usd, end_cost_usd, calls, unpriced_calls, usage_missing_calls FROM tasks WHERE session_id=?1",
+                params![store.session_id()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 3, 2, 1));
+    }
+
+    /// chela#870: the session row carries the last saved spend into a resume; a row written
+    /// before that column existed reads `None` (unknown), not a zero spend.
+    #[test]
+    fn session_spend_round_trips_through_resume() {
+        let path = temp_db("spend-resume");
+        let cwd = "/tmp/chela-store-spend-resume";
+        let spend = Spend {
+            usd: 1.5,
+            calls: 4,
+            usage_missing_calls: 1,
+            unpriced_calls: 2,
+        };
+        {
+            let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            assert_eq!(
+                store.load_runtime_state().unwrap().spend,
+                None,
+                "never saved"
+            );
+            let mut store = store;
+            store.save_turn(&Session::new(), 1, &spend).unwrap();
+        }
+        let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        assert_eq!(store.load_runtime_state().unwrap().spend, Some(spend));
+        // chela#870 R1: a row with counters but no spend_usd is no record — unknown, not $0.
+        store
+            .db
+            .execute("UPDATE sessions SET spend_usd=NULL", [])
+            .unwrap();
+        assert_eq!(store.load_runtime_state().unwrap().spend, None);
+    }
+
+    /// chela#884/#870 R1: a database written before B1 (no task counters, no session spend)
+    /// opens, migrates, keeps its old task row with NULL counters, reads no session spend,
+    /// and then saves and resumes the new columns.
+    #[test]
+    fn pre_b1_database_migrates_with_unknown_spend() {
+        let path = temp_db("pre-b1");
+        let cwd = "/tmp/chela-store-pre-b1";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store.db.execute(
+            "INSERT INTO tasks (session_id, task_number, started_at, ended_at, cost_usd, outcome) VALUES (?1, 1, '2026-09-04T00:00:00Z', '2026-09-04T00:01:00Z', 0.5, 'done')",
+            params![store.session_id()],
+        ).unwrap();
+        for (table, column) in [
+            ("tasks", "calls"),
+            ("tasks", "unpriced_calls"),
+            ("tasks", "usage_missing_calls"),
+            ("sessions", "spend_usd"),
+            ("sessions", "spend_calls"),
+            ("sessions", "spend_usage_missing_calls"),
+            ("sessions", "spend_unpriced_calls"),
+        ] {
+            store
+                .db
+                .execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                .unwrap();
+        }
+        drop(store);
+        let mut store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        type Row = (Option<f64>, Option<u32>, Option<u32>, Option<u32>);
+        let row: Row = store
+            .db
+            .query_row(
+                "SELECT cost_usd, calls, unpriced_calls, usage_missing_calls FROM tasks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (Some(0.5), None, None, None),
+            "old row kept as written"
+        );
+        let state = store.load_runtime_state().unwrap();
+        assert_eq!(state.spend, None, "no recorded spend: unknown");
+        assert_eq!(state.next_task_number, 2);
+        store
+            .save_turn(&Session::new(), 1, &Spend::unknown(1))
+            .unwrap();
+        assert_eq!(
+            store.load_runtime_state().unwrap().spend,
+            Some(Spend::unknown(1))
+        );
     }
 
     #[test]

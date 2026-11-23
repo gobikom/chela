@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::{
     context_window_for, pricing_for, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
-    ContentBlock, ConversationMessage, DelegationInfo, ModelPricing, Session, SessionStore,
-    TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
+    ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore, Spend, TaskPhase,
+    TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
 
 use chela_hooks::{CompactHookPayload, HookEngine, PreCompactOutcome};
@@ -48,6 +48,14 @@ pub enum AssistantEvent {
     /// Tokens spent in earlier subprocess turns that `Usage` does not cover.
     /// Folded into cumulative cost via `record_side_call`, not into occupancy.
     CostTail(TokenUsage),
+    /// chela#868/#869 R7: one model call inside a subprocess (`agent/`) turn, at the model
+    /// that served it (`None` = the client's `active_model()`) with its own usage (`None` =
+    /// usage-missing). When a turn carries any, they are its calls and `Usage` is the
+    /// occupancy reading only.
+    SubprocessCall {
+        model: Option<String>,
+        usage: Option<TokenUsage>,
+    },
     MessageStop,
     /// Tool call already executed by a subprocess (agent/ mode).
     /// Telemetry only — must NOT become ContentBlock::ToolUse.
@@ -67,6 +75,16 @@ pub enum AssistantEvent {
     /// builder ignores it; `run_turn` hands it to
     /// [`TurnObserver::on_provider_warning`].
     ProviderWarning(String),
+}
+
+/// chela#869 R1: a provider request that was sent and then failed or was interrupted before
+/// its response completed. Still a (possibly billed) call: `usage` is what the provider
+/// reported before failing (Anthropic's `message_start`), `None` when it reported nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FailedCall {
+    /// The model it was sent to; `None` = the client's `active_model()`.
+    pub model: Option<String>,
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +240,13 @@ pub trait ApiClient {
     fn has_redactor(&self) -> bool {
         false
     }
+
+    /// chela#869 R1: drain the calls sent since the last drain that failed before a response
+    /// (any retries inside the client included). The runtime counts each one, so a failed
+    /// attempt is never a zero-cost run. Default empty: a client that never opens a stream.
+    fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        Vec::new()
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -315,6 +340,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn has_redactor(&self) -> bool {
         (**self).has_redactor()
+    }
+
+    fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        (**self).take_failed_calls()
     }
 }
 
@@ -445,6 +474,10 @@ mod box_dyn_api_client_forwarding_tests {
 
         fn has_redactor(&self) -> bool {
             true
+        }
+
+        fn take_failed_calls(&mut self) -> Vec<super::FailedCall> {
+            vec![FailedCall::default()]
         }
     }
 
@@ -596,6 +629,11 @@ mod box_dyn_api_client_forwarding_tests {
             boxed.has_redactor(),
             "has_redactor must forward to the boxed client, not fall back to the \
              ApiClient trait default of false"
+        );
+        assert_eq!(
+            boxed.take_failed_calls().len(),
+            1,
+            "take_failed_calls must forward, or a boxed client's failed calls go uncounted"
         );
     }
 }
@@ -2323,7 +2361,8 @@ pub struct TaskBookmark {
     pub task_number: u32,
     pub started_at: SystemTime,
     pub start_turn: u32,
-    pub start_cost_usd: f64,
+    /// chela#884: the session spend when the task started; the task's own is the difference.
+    pub start_spend: Spend,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2334,7 +2373,9 @@ pub struct CompletedTask {
     pub start_turn: u32,
     pub end_turn: u32,
     pub turns: u32,
-    pub cost_usd: f64,
+    /// chela#884: the task's calls, priced one by one at the model that served each; its cost
+    /// is `spend.known_usd()` — `None` when calls were made and none could be priced.
+    pub spend: Spend,
     pub outcome: TaskOutcome,
     pub task_state: Option<TaskState>,
     pub delegation_info: Option<DelegationInfo>,
@@ -2385,6 +2426,9 @@ pub struct ConversationRuntime<C, T> {
     system_prompt: Vec<String>,
     max_iterations: usize,
     usage_tracker: UsageTracker,
+    /// chela#884/#870: the session's spend, call by call at the model active after each
+    /// response — replaces repricing the whole session at whichever model is active now.
+    spend: Spend,
     compaction_config: CompactionConfig,
     /// How far the provider's real token count outran the local `chars/4` estimate on
     /// the last trustworthy sample. Scales [`Self::compaction_target_tokens`] so the
@@ -2473,20 +2517,26 @@ pub struct ConversationRuntime<C, T> {
 impl CompletedTask {
     fn to_archived_record(
         &self,
-        start_cost_usd: f64,
-        end_cost_usd: f64,
+        start: &Spend,
+        end: &Spend,
         pricing_source: &str,
     ) -> ArchivedTaskRecord {
+        // The session figures carry no counters of their own, so they are stored only when
+        // exact; a partial or unknown session spend is NULL rather than a figure that reads exact.
+        let exact = |s: &Spend| s.known_usd().filter(|_| s.priced_calls() == s.calls);
         ArchivedTaskRecord {
             task_number: self.task_number,
             started_at_unix_secs: unix_secs(self.started_at),
             ended_at_unix_secs: unix_secs(self.ended_at),
             start_turn: self.start_turn,
             end_turn: self.end_turn,
-            start_cost_usd,
-            end_cost_usd,
+            start_cost_usd: exact(start),
+            end_cost_usd: exact(end),
             turns: self.turns,
-            cost_usd: self.cost_usd,
+            cost_usd: self.spend.known_usd(),
+            calls: self.spend.calls,
+            unpriced_calls: self.spend.unpriced_calls,
+            usage_missing_calls: self.spend.usage_missing_calls,
             pricing_source: pricing_source.to_string(),
             outcome: self.outcome.as_str().to_string(),
             task_state_json: self.task_state.as_ref().map(task_state_json),
@@ -2593,6 +2643,23 @@ where
         system_prompt: Vec<String>,
     ) -> Self {
         let usage_tracker = UsageTracker::from_session(&session);
+        // chela#870: restored calls of unrecorded spend are unknown, never $0, until
+        // `seed_spend` supplies the spend the store recorded for them.
+        // A restored assistant message without usage is a call that logged none (R1).
+        let (mut with_usage, mut missing) = (0_u32, 0_u32);
+        for m in &session.messages {
+            if m.usage.is_some() {
+                with_usage = with_usage.saturating_add(1);
+            } else if m.role == chela_context::MessageRole::Assistant {
+                missing = missing.saturating_add(1);
+            }
+        }
+        let unknown = Spend::unknown(with_usage);
+        let spend = Spend {
+            calls: unknown.calls.saturating_add(missing),
+            usage_missing_calls: missing,
+            ..unknown
+        };
         // chela#285 AC5: restored sessions carry task state; the runtime must
         // initialise from it rather than starting fresh.
         let task_state = session.task_state.clone();
@@ -2609,6 +2676,7 @@ where
             system_prompt,
             max_iterations: usize::MAX,
             usage_tracker,
+            spend,
             compaction_config: CompactionConfig::default(),
             estimate_ratio: 1.0,
             observer: Box::new(NoopObserver),
@@ -2975,7 +3043,7 @@ where
             task_number: count.saturating_add(1),
             started_at: SystemTime::now(),
             start_turn: self.turn_number,
-            start_cost_usd: self.cumulative_cost_usd(),
+            start_spend: self.spend,
         });
     }
 
@@ -4074,25 +4142,35 @@ where
                 task_number: self.completed_task_offset + self.completed_tasks.len() as u32 + 1,
                 started_at: SystemTime::now(),
                 start_turn: self.turn_number,
-                start_cost_usd: self.cumulative_cost_usd(),
+                start_spend: self.spend,
             });
         }
     }
 
-    /// chela#752/#863: priced at the active model's rate; the Opus-tier fallback applies only
-    /// when no model is named — a named-but-unpriced model returns 0.0, not an invented cost.
-    fn cumulative_cost_usd(&self) -> f64 {
-        let model = self.api_client.active_model();
-        let table = self.model_table.as_deref();
-        let Some(pricing) = model.map_or(Some(ModelPricing::fallback_tier()), |m| {
-            pricing_for(m, table).map(|(p, _)| p)
-        }) else {
-            return 0.0;
-        };
-        self.usage_tracker
-            .cumulative_usage()
-            .estimate_cost_usd_with_pricing(pricing)
-            .total_cost_usd()
+    /// Saves the session and its spend (chela#870) to the store, if any; a failure degrades
+    /// persistence instead of failing the caller.
+    fn persist_session(&mut self) {
+        if let Some(store) = &mut self.session_store {
+            if let Err(error) = store.save_turn(&self.session, self.turn_number, &self.spend) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: session save failed: {error} — persistence degraded"
+                );
+                store.mark_degraded();
+            }
+        }
+    }
+
+    /// chela#870: the spend a resumed session's store recorded for its restored calls.
+    /// Call before [`Self::set_completed_task_count`], which bookmarks the task's start.
+    pub fn seed_spend(&mut self, spend: Spend) {
+        self.spend = spend;
+    }
+
+    /// chela#884: the session's spend so far.
+    #[must_use]
+    pub fn spend(&self) -> Spend {
+        self.spend
     }
 
     pub fn archive_completed_task(&mut self, outcome: TaskOutcome) {
@@ -4103,10 +4181,9 @@ where
                 task_number: self.completed_task_offset + self.completed_tasks.len() as u32 + 1,
                 started_at: SystemTime::now(),
                 start_turn: self.turn_number,
-                start_cost_usd: self.cumulative_cost_usd(),
+                start_spend: self.spend,
             });
         let ended_at = SystemTime::now();
-        let end_cost = self.cumulative_cost_usd();
         let completed = CompletedTask {
             task_number: bookmark.task_number,
             started_at: bookmark.started_at,
@@ -4114,7 +4191,7 @@ where
             start_turn: bookmark.start_turn,
             end_turn: self.turn_number,
             turns: self.turn_number.saturating_sub(bookmark.start_turn),
-            cost_usd: (end_cost - bookmark.start_cost_usd).max(0.0),
+            spend: self.spend.since(&bookmark.start_spend),
             outcome,
             task_state: self.task_state.take(),
             delegation_info: self.delegation_info.take(),
@@ -4138,8 +4215,10 @@ where
                 pricing_for(m, self.model_table.as_deref())
                     .map_or("unpriced", |(_, source)| source.as_str())
             });
-            let record = completed.to_archived_record(bookmark.start_cost_usd, end_cost, source);
-            if let Err(error) = store.archive_and_save(&record, &self.session, self.turn_number) {
+            let record = completed.to_archived_record(&bookmark.start_spend, &self.spend, source);
+            let saved =
+                store.archive_and_save(&record, &self.session, self.turn_number, &self.spend);
+            if let Err(error) = saved {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[chela] WARNING: failed to persist task archive + session: {error} — session persistence degraded"
@@ -4189,6 +4268,10 @@ where
         self.current_ping = None;
         self.usage_tracker =
             UsageTracker::from_session(&self.session).with_context_window(context_window);
+        self.spend = Spend::default();
+        // chela#884 R1 S1: a bookmark taken against the old spend would make the next
+        // archive's `since` subtract from a fresh total.
+        self.current_task_bookmark = None;
         // chela#844 W3-1: a new task's content has no bearing on the previous task's
         // density; re-measure from scratch.
         self.estimate_ratio = 1.0;
@@ -4415,6 +4498,7 @@ where
             pre_compact_outcome = outcome;
         }
         let target = self.compaction_target_tokens();
+        let spend_before = self.spend;
         let result = compact_session(
             &self.session,
             self.compaction_config,
@@ -4422,13 +4506,28 @@ where
             &mut self.api_client,
             trigger,
         );
-        if let Some(usage) = result.summariser_usage {
-            // `record_side_call`, NOT `record`: see that method for why routing a
-            // summarisation through `record` blinds the trigger above (chela#108).
-            self.usage_tracker.record_side_call(usage);
-            let model = self.api_client.active_model();
-            self.observer
-                .on_provider_usage(None, model, true, Some(&usage));
+        // chela#869 R1: a summariser request that failed mid-stream is still a call.
+        self.report_failed_calls(None, true);
+        if result.summariser_called {
+            let usage = result.summariser_usage;
+            if let Some(usage) = usage {
+                // `record_side_call`, NOT `record`: see that method for why routing a
+                // summarisation through `record` blinds the trigger above (chela#108).
+                self.usage_tracker.record_side_call(usage);
+            }
+            // chela#884 R1: an answer without usage is a usage-missing call, never $0. R5: its
+            // cost tail is a call of its own; R7: a subprocess summariser's calls each count.
+            let calls = result.summariser_calls.clone();
+            self.report_calls(None, true, usage, result.summariser_tail, calls);
+        }
+        // chela#884 R4 (codex AC5): a summariser call between tasks belongs to the next task,
+        // as the bin ledger's task close counts it; bookmark that task from before the call so
+        // its archive agrees.
+        if self.current_task_bookmark.is_none() && self.spend.calls != spend_before.calls {
+            self.ensure_task_bookmark();
+            if let Some(bookmark) = &mut self.current_task_bookmark {
+                bookmark.start_spend = spend_before;
+            }
         }
         // chela#651 P1a-int (interrupt.rs, "Error-path precedence"): only a
         // FAILED summariser under an interrupt skips the drop-oldest fallback —
@@ -4623,6 +4722,9 @@ where
     /// per outcome).
     pub fn compact_manual(&mut self, instructions: Option<String>) -> ManualCompactReport {
         let summary = self.compact_with(&CompactTrigger::Manual { instructions });
+        // chela#870 R1: `/compact` runs between turns, so no turn-end save records its
+        // summariser call's spend; a resume would otherwise seed without it.
+        self.persist_session();
         ManualCompactReport {
             outcome: summary.outcome,
             tokens_before: summary.tokens_before,
@@ -4782,6 +4884,9 @@ where
                         self.keep_plan_notes();
                         self.api_client.rollback_failed_turn();
                         cleanup_prompts(self, turn_base_len);
+                        // chela#870 R2: the failed attempts' spend outlives the rolled-back
+                        // turn; persist it now, or a process that exits here loses it.
+                        self.persist_session();
                         // chela#517 A3 review M1: evict this input's hash —
                         // a FAILED turn never delivered the input's effect, so
                         // a re-send must process, not DuplicateSkipped.
@@ -4972,7 +5077,27 @@ where
         self.plan_notes_held = held;
     }
 
+    /// chela#869 R1: count every call the client sent that failed before a response, at the
+    /// model it went to, with whatever usage the provider reported before failing.
+    fn report_failed_calls(&mut self, iteration: Option<u32>, side_call: bool) {
+        for call in self.api_client.take_failed_calls() {
+            let model = call
+                .model
+                .or_else(|| self.api_client.active_model().map(str::to_string));
+            self.spend
+                .add(call.usage, model.as_deref(), self.model_table.as_deref());
+            self.observer.on_provider_usage(
+                iteration,
+                model.as_deref(),
+                side_call,
+                call.usage.as_ref(),
+            );
+        }
+    }
+
     /// chela#758: one `on_provider_usage` per provider response, and one for its cost tail.
+    /// R7: the run loop now goes through `report_calls`; this single-call form stays for tests.
+    #[cfg(test)]
     fn report_provider_usage(
         &mut self,
         iteration: usize,
@@ -4980,12 +5105,33 @@ where
         tail: Option<TokenUsage>,
     ) {
         let iteration = u32::try_from(iteration).ok();
-        let model = self.api_client.active_model();
-        self.observer
-            .on_provider_usage(iteration, model, false, usage.as_ref());
-        if let Some(tail) = tail {
+        self.report_calls(iteration, false, usage, tail, Vec::new());
+    }
+
+    /// chela#884: each call is priced at the model the event names, as the bin ledger does.
+    /// R7: `calls` (a subprocess turn's model calls, each at its serving model) replace the
+    /// single `usage` call when there are any; the cost tail is a call of its own.
+    fn report_calls(
+        &mut self,
+        iteration: Option<u32>,
+        side_call: bool,
+        usage: Option<TokenUsage>,
+        tail: Option<TokenUsage>,
+        mut calls: Vec<(Option<String>, Option<TokenUsage>)>,
+    ) {
+        let active = self.api_client.active_model().map(str::to_string);
+        if calls.is_empty() {
+            calls.push((None, usage));
+        }
+        let calls = calls
+            .into_iter()
+            .map(|(model, usage)| (model, usage, side_call));
+        for (model, usage, side) in calls.chain(tail.map(|tail| (None, Some(tail), true))) {
+            let model = model.or_else(|| active.clone());
+            self.spend
+                .add(usage, model.as_deref(), self.model_table.as_deref());
             self.observer
-                .on_provider_usage(iteration, model, true, Some(&tail));
+                .on_provider_usage(iteration, model.as_deref(), side, usage.as_ref());
         }
     }
 
@@ -5229,7 +5375,9 @@ where
             // response lands — by then the assistant message may already be pushed.
             let request_estimate = crate::compact::estimate_session_tokens(&self.session);
             let iter_model_t0 = Instant::now();
-            let outcome = match self.api_client.stream(request) {
+            let streamed = self.api_client.stream(request);
+            self.report_failed_calls(u32::try_from(iterations).ok(), false);
+            let outcome = match streamed {
                 Ok(outcome) => outcome,
                 // chela#651 P1a-int: an interrupt drops the in-flight provider
                 // request (or tears the `agent/` subprocess down); the error
@@ -5291,6 +5439,7 @@ where
                 let mut full_text = String::new();
                 let mut usage = None;
                 let mut cost_tail = None;
+                let mut calls = Vec::new();
 
                 for event in &outcome.events {
                     match event {
@@ -5325,6 +5474,9 @@ where
                         }
                         AssistantEvent::Usage(u) => usage = Some(*u),
                         AssistantEvent::CostTail(u) => cost_tail = Some(*u),
+                        AssistantEvent::SubprocessCall { model, usage } => {
+                            calls.push((model.clone(), *usage));
+                        }
                         _ => {}
                     }
                 }
@@ -5334,7 +5486,8 @@ where
                     // accumulated text.
                     self.check_repeated_output(&text_buf);
                 }
-                self.report_provider_usage(iterations, usage, cost_tail);
+                let iteration = u32::try_from(iterations).ok();
+                self.report_calls(iteration, false, usage, cost_tail, calls);
 
                 if let Some(usage) = usage {
                     if let Some(model) = self.api_client.active_model() {
@@ -5390,8 +5543,40 @@ where
             }
 
             // Direct API path (unchanged)
-            let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)?;
-            self.report_provider_usage(iterations, usage, cost_tail);
+            // chela#869 R3 (codex AC3): a response that arrived but cannot be used (an empty
+            // body, dropped frames, no stop) was still a sent, answered request: it counts as
+            // a call, with the usage it reported or as usage-missing, before the error returns.
+            // R4 (item 8): its cost tail too. A `Usage` event is final by the client contract
+            // (Anthropic emits none from a stream without `message_delta`).
+            let last = |pick: fn(&AssistantEvent) -> Option<TokenUsage>| {
+                outcome.events.iter().rev().find_map(pick)
+            };
+            let reported = last(|e| match e {
+                AssistantEvent::Usage(u) => Some(*u),
+                _ => None,
+            });
+            let tail = last(|e| match e {
+                AssistantEvent::CostTail(u) => Some(*u),
+                _ => None,
+            });
+            // R7: an agent/ text-only turn (no subprocess tool call) still carries its model
+            // calls — each is reported at its own serving model, not as one active-model call.
+            let calls: Vec<_> = outcome
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    AssistantEvent::SubprocessCall { model, usage } => {
+                        Some((model.clone(), *usage))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let iteration = u32::try_from(iterations).ok();
+            let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)
+                .inspect_err(|_| {
+                    self.report_calls(iteration, false, reported, tail, calls.clone())
+                })?;
+            self.report_calls(iteration, false, usage, cost_tail, calls);
             if let Some(usage) = usage {
                 // chela#472: re-derive context window when `/model` switches models.
                 let mut window_changed = false;
@@ -6080,15 +6265,7 @@ where
         let context_exhausted =
             is_context_exhausted(&self.session, self.compaction_target_tokens());
 
-        if let Some(store) = &mut self.session_store {
-            if let Err(error) = store.save_turn(&self.session, self.turn_number) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] WARNING: session save failed: {error} — persistence degraded"
-                );
-                store.mark_degraded();
-            }
-        }
+        self.persist_session();
         Ok(TurnSummary {
             assistant_messages,
             tool_results,
@@ -6777,8 +6954,10 @@ fn build_assistant_message(
             AssistantEvent::MessageStop => {
                 finished = true;
             }
+            // Subprocess-only events: the `agent/` branch of `run_turn` reads them.
             AssistantEvent::SubprocessToolCall { .. }
             | AssistantEvent::SubprocessPolicyBlock { .. }
+            | AssistantEvent::SubprocessCall { .. }
             | AssistantEvent::ProviderWarning(_) => {}
         }
     }
@@ -6865,7 +7044,7 @@ mod tests {
     use crate::prompt::{ProjectContext, SystemPromptBuilder};
     use chela_context::{
         AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage, MessageRole, Session,
-        TaskPhase, TaskState, TokenUsage, UsageTracker, DEFAULT_CONTEXT_WINDOW,
+        Spend, TaskPhase, TaskState, TokenUsage, UsageTracker, DEFAULT_CONTEXT_WINDOW,
     };
     use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
 
@@ -11733,9 +11912,9 @@ mod tests {
         (runtime, observer_ptr)
     }
 
-    // chela#752: a client reporting a Sonnet model prices task cost at Sonnet rates; one with no
-    // active model keeps the Opus-tier fallback. chela#863: a client reporting a named but
-    // unpriced model returns 0.0 — the fallback tier must not invent an Opus-rate cost for it.
+    // chela#752/#884: each call is priced at the model the client reports; a client with no
+    // active model keeps the Opus-tier fallback. chela#863/#869: a named but unpriced model is
+    // unknown cost, never an invented Opus-rate cost and never $0.
     struct ModelClient(Option<&'static str>);
 
     impl ApiClient for ModelClient {
@@ -11747,36 +11926,609 @@ mod tests {
         }
     }
 
+    fn model_runtime(
+        model: Option<&'static str>,
+    ) -> ConversationRuntime<ModelClient, StaticToolExecutor> {
+        ConversationRuntime::new(
+            Session::new(),
+            ModelClient(model),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+    }
+
+    const MILLION_IN: TokenUsage = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    };
+
     #[test]
-    fn cumulative_cost_follows_the_active_model() {
+    fn spend_prices_each_call_at_the_active_model() {
         let cost = |model: Option<&'static str>| {
-            let mut runtime = ConversationRuntime::new(
-                Session::new(),
-                ModelClient(model),
-                StaticToolExecutor::new(),
-                PermissionPolicy::allow_all(),
-                vec!["system".to_string()],
-            );
-            runtime.usage_tracker.record(TokenUsage {
-                input_tokens: 1_000_000,
-                output_tokens: 0,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-            });
-            runtime.cumulative_cost_usd()
+            let mut runtime = model_runtime(model);
+            runtime.report_provider_usage(1, Some(MILLION_IN), None);
+            runtime.spend().known_usd()
         };
-        assert!((cost(Some("claude-sonnet-5-5")) - 2.0).abs() < 1e-9);
-        assert!((cost(Some("claude-opus-4-6")) - 5.0).abs() < 1e-9);
-        assert!(
-            (cost(None) - 15.0).abs() < 1e-9,
-            "no model named: Opus-tier fallback"
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|c| (c - want).abs() < 1e-9);
+        assert!(near(cost(Some("claude-sonnet-5-5")), 2.0));
+        assert!(near(cost(Some("claude-opus-4-6")), 5.0));
+        assert_eq!(
+            cost(None),
+            None,
+            "no model named: unpriced, as in the bin ledger"
         );
         assert_eq!(
             cost(Some("chatgpt-codex/gpt-6-sol")),
-            0.0,
-            "named but unpriced model: no invented Opus-rate cost (chela#863)"
+            None,
+            "named but unpriced model: unknown, not $0 and not Opus-rate (chela#863/#869)"
         );
-        assert_eq!(cost(Some("no-such-model")), 0.0, "named but unpriced model");
+        assert_eq!(
+            cost(Some("no-such-model")),
+            None,
+            "named but unpriced model"
+        );
+    }
+
+    fn restored_session_with_one_call() -> Session {
+        Session::with_messages(
+            1,
+            vec![ConversationMessage {
+                id: 1,
+                role: MessageRole::Assistant,
+                blocks: vec![ContentBlock::Text {
+                    text: "earlier".to_string(),
+                }],
+                usage: Some(MILLION_IN),
+            }],
+        )
+    }
+
+    // chela#884: a task's cost is the sum of its calls, each priced at the model that served
+    // it — switching models mid-task must not reprice the earlier calls.
+    #[test]
+    fn archived_task_cost_is_per_call_not_repriced() {
+        let mut runtime = model_runtime(Some("claude-sonnet-5-5"));
+        runtime.set_completed_task_count(0);
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+        runtime.api_client.0 = Some("claude-opus-4-6");
+        runtime.report_provider_usage(2, Some(MILLION_IN), None);
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+
+        let spend = runtime.completed_tasks()[0].spend;
+        assert_eq!(spend.calls, 2);
+        assert!(
+            spend.known_usd().is_some_and(|c| (c - 7.0).abs() < 1e-9),
+            "{spend:?}"
+        );
+        let record = runtime.completed_tasks()[0].to_archived_record(
+            &Spend::default(),
+            &runtime.spend(),
+            "builtin",
+        );
+        assert!(record.cost_usd.is_some_and(|c| (c - 7.0).abs() < 1e-9));
+        assert_eq!(
+            (
+                record.calls,
+                record.unpriced_calls,
+                record.usage_missing_calls
+            ),
+            (2, 0, 0)
+        );
+    }
+
+    // chela#870: a resumed session continues from the spend its store recorded, and the
+    // resumed task's own cost excludes the restored calls.
+    #[test]
+    fn seeded_spend_carries_into_the_resumed_task() {
+        let mut runtime = ConversationRuntime::new(
+            restored_session_with_one_call(),
+            ModelClient(Some("claude-sonnet-5-5")),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        runtime.seed_spend(Spend {
+            usd: 3.0,
+            calls: 1,
+            ..Spend::default()
+        });
+        runtime.set_completed_task_count(1);
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+
+        let session = runtime.spend();
+        assert_eq!(session.calls, 2);
+        assert!(session.known_usd().is_some_and(|c| (c - 5.0).abs() < 1e-9));
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let task = runtime.completed_tasks()[0].spend;
+        assert_eq!(task.calls, 1);
+        assert!(task.known_usd().is_some_and(|c| (c - 2.0).abs() < 1e-9));
+
+        // R1 (I-i): the next task counts only its own call, never the restored spend again.
+        runtime.ensure_task_bookmark();
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let next = runtime.completed_tasks()[1].spend;
+        assert_eq!(next.calls, 1);
+        assert!(next.known_usd().is_some_and(|c| (c - 2.0).abs() < 1e-9));
+        assert_eq!(runtime.spend().calls, 3);
+        assert!(runtime
+            .spend()
+            .known_usd()
+            .is_some_and(|c| (c - 7.0).abs() < 1e-9));
+    }
+
+    // chela#870: a legacy session row records no spend; its restored calls are unknown cost,
+    // never $0 — so the session figure is partial, while a task run after resume is exact.
+    #[test]
+    fn resumed_legacy_session_on_unpriced_model_seeds_unknown_not_zero() {
+        let mut runtime = ConversationRuntime::new(
+            restored_session_with_one_call(),
+            ModelClient(Some("no-such-model")),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let restored = runtime.spend();
+        assert_eq!((restored.calls, restored.unpriced_calls), (1, 1));
+        assert_eq!(restored.known_usd(), None, "unknown, not $0");
+
+        runtime.set_completed_task_count(1);
+        runtime.api_client.0 = Some("claude-sonnet-5-5");
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+        let session = runtime.spend();
+        assert_eq!(session.priced_calls(), 1);
+        assert_eq!(session.unpriced_calls, 1, "the restored call stays unknown");
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let task = runtime.completed_tasks()[0].spend;
+        assert_eq!((task.calls, task.unpriced_calls), (1, 0));
+        assert!(task.known_usd().is_some_and(|c| (c - 2.0).abs() < 1e-9));
+    }
+
+    /// chela#884 R1 (I-g): a task whose calls switch between an unpriced and a priced model,
+    /// either way round, archives the priced part as its cost with the unpriced call counted;
+    /// a task of unpriced calls only archives no cost.
+    #[test]
+    fn archived_task_across_priced_and_unpriced_models_keeps_its_counters() {
+        let archive = |models: [&'static str; 2]| {
+            let mut runtime = model_runtime(Some(models[0]));
+            runtime.set_completed_task_count(0);
+            runtime.report_provider_usage(1, Some(MILLION_IN), None);
+            runtime.api_client.0 = Some(models[1]);
+            runtime.report_provider_usage(2, Some(MILLION_IN), None);
+            runtime.archive_completed_task(crate::TaskOutcome::Done);
+            runtime.completed_tasks()[0].to_archived_record(
+                &Spend::default(),
+                &runtime.spend(),
+                "builtin",
+            )
+        };
+        for models in [
+            ["no-such-model", "claude-sonnet-5-5"],
+            ["claude-sonnet-5-5", "no-such-model"],
+        ] {
+            let record = archive(models);
+            assert!(
+                record.cost_usd.is_some_and(|c| (c - 2.0).abs() < 1e-9),
+                "{models:?}: {record:?}"
+            );
+            assert_eq!((record.calls, record.unpriced_calls), (2, 1), "{models:?}");
+            assert_eq!(
+                record.end_cost_usd, None,
+                "partial session spend is not exact"
+            );
+        }
+        let record = archive(["no-such-model", "no-such-model"]);
+        assert_eq!(record.cost_usd, None, "unknown, not $0: {record:?}");
+        assert_eq!((record.calls, record.unpriced_calls), (2, 2));
+    }
+
+    /// chela#884 R1 (S1): `reset` drops the task bookmark with the spend it was taken
+    /// against, so the next task's cost is not measured from the old total.
+    #[test]
+    fn reset_clears_the_task_bookmark_with_the_spend() {
+        let mut runtime = model_runtime(Some("claude-sonnet-5-5"));
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+        runtime.report_provider_usage(2, Some(MILLION_IN), None);
+        runtime.ensure_task_bookmark();
+        runtime.reset().expect("stateless client");
+        runtime.ensure_task_bookmark();
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let task = runtime.completed_tasks()[0].spend;
+        assert_eq!(task.calls, 1);
+        assert!(
+            task.known_usd().is_some_and(|c| (c - 2.0).abs() < 1e-9),
+            "{task:?}"
+        );
+    }
+
+    /// chela#870 R1 (I-e, AC6): a restored assistant message without usage was still a
+    /// call; it seeds as usage-missing, so the resumed task's start cost is unknown, not $0.
+    #[test]
+    fn restored_call_without_usage_seeds_usage_missing_not_zero() {
+        let mut session = restored_session_with_one_call();
+        session.messages[0].usage = None;
+        let mut runtime = ConversationRuntime::new(
+            session,
+            ModelClient(Some("claude-sonnet-5-5")),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let restored = runtime.spend();
+        assert_eq!((restored.calls, restored.usage_missing_calls), (1, 1));
+        assert_eq!(restored.known_usd(), None);
+        runtime.set_completed_task_count(1);
+        runtime.report_provider_usage(1, Some(MILLION_IN), None);
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let record =
+            runtime.completed_tasks()[0].to_archived_record(&restored, &runtime.spend(), "builtin");
+        assert_eq!(record.start_cost_usd, None, "unknown start, not 0.0");
+        assert!(record.cost_usd.is_some_and(|c| (c - 2.0).abs() < 1e-9));
+        assert_eq!(record.usage_missing_calls, 0, "the task's own calls only");
+    }
+
+    /// A scripted provider for the spend paths of the real turn loop. The summariser answers
+    /// with no usage. Loop call 1 is a tool call on Sonnet; the client then reports Opus,
+    /// for call 2 (a tool call) and call 3 (an answer with no usage). `fail` makes every
+    /// request fail after the provider reported `fail_usage` (Anthropic's `message_start`).
+    struct SpendScript {
+        calls: usize,
+        summaries: u32,
+        model: &'static str,
+        fail: bool,
+        fail_usage: Option<TokenUsage>,
+        failed: Vec<super::FailedCall>,
+        summary_tail: bool,
+        summary_calls: bool,
+    }
+
+    impl ApiClient for SpendScript {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            if self.fail {
+                self.failed.push(super::FailedCall {
+                    model: None,
+                    usage: self.fail_usage,
+                });
+                return Err(RuntimeError::new("overloaded_error after message_start"));
+            }
+            if request.messages[0]
+                .plain_text()
+                .starts_with("Summarise this conversation:")
+            {
+                self.summaries += 1;
+                let mut events = vec![AssistantEvent::TextDelta("they did some work".to_string())];
+                if self.summary_tail {
+                    let usage = TokenUsage {
+                        input_tokens: 50,
+                        ..TokenUsage::default()
+                    };
+                    events.push(AssistantEvent::Usage(usage));
+                    events.push(AssistantEvent::CostTail(usage));
+                }
+                if self.summary_calls {
+                    events.extend(agent_calls());
+                }
+                events.push(AssistantEvent::MessageStop);
+                return Ok(finished(events));
+            }
+            self.calls += 1;
+            self.model = if self.calls == 1 {
+                "claude-sonnet-5-5"
+            } else {
+                "claude-opus-4-6"
+            };
+            let usage = TokenUsage {
+                input_tokens: 900,
+                ..TokenUsage::default()
+            };
+            Ok(finished(if self.calls < 3 {
+                vec![
+                    AssistantEvent::ToolUse {
+                        id: format!("tool-{}", self.calls),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(usage),
+                    AssistantEvent::MessageStop,
+                ]
+            } else {
+                vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ]
+            }))
+        }
+        fn active_model(&self) -> Option<&str> {
+            Some(self.model)
+        }
+        fn take_failed_calls(&mut self) -> Vec<super::FailedCall> {
+            std::mem::take(&mut self.failed)
+        }
+    }
+
+    fn spend_runtime(
+        fail: bool,
+        fail_usage: Option<TokenUsage>,
+    ) -> ConversationRuntime<SpendScript, StaticToolExecutor> {
+        let mut session = Session::new();
+        for _ in 0..20 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+        }
+        // Both models get a 1_000-token window so 900 input tokens is 90% occupancy.
+        let mut table = chela_context::ModelTable::default();
+        for id in ["claude-sonnet-5-5", "claude-opus-4-6"] {
+            let window = chela_context::ModelEntry {
+                pricing: None,
+                context_window: Some(1_000),
+            };
+            table.insert(id, window);
+        }
+        let script = SpendScript {
+            calls: 0,
+            summaries: 0,
+            model: "claude-sonnet-5-5",
+            fail,
+            fail_usage,
+            failed: Vec::new(),
+            summary_tail: false,
+            summary_calls: false,
+        };
+        ConversationRuntime::new(
+            session,
+            script,
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000)
+        .with_model_table(Some(std::sync::Arc::new(table)))
+        .with_max_iterations(4)
+    }
+
+    /// chela#868/#884 R1 (I-h, AC5): through `run_turn`, each call is priced at the model
+    /// the client reports for it although that changes between iterations; a response and a
+    /// summariser answer without usage are usage-missing calls, never $0.
+    #[test]
+    fn turn_loop_prices_per_call_and_counts_usage_less_calls() {
+        let mut runtime = spend_runtime(false, None);
+        let summary = runtime.run_turn("go").expect("turn completes");
+        let spend = runtime.spend();
+        let summaries = runtime.api_client.summaries;
+        assert_eq!(runtime.api_client.calls, 3, "{summary:?} {spend:?}");
+        assert!(summaries >= 1, "the loop compacted: {spend:?}");
+        assert_eq!(
+            (spend.calls, spend.usage_missing_calls),
+            (3 + summaries, 1 + summaries),
+            "{spend:?}"
+        );
+        assert!(
+            spend
+                .known_usd()
+                .is_some_and(|c| (c - 900.0 * (2.0 + 5.0) / 1e6).abs() < 1e-12),
+            "Sonnet's rate then Opus's: {spend:?}"
+        );
+    }
+
+    /// chela#869/#880 R1 (codex AC3/AC4): a request that failed after the provider reported
+    /// usage is a billed call; one that reported nothing is usage-missing. Neither run
+    /// closes as a zero-call $0.
+    #[test]
+    fn failed_provider_attempts_are_counted_calls() {
+        for (usage, known) in [(Some(MILLION_IN), Some(2.0)), (None, None)] {
+            let mut runtime = spend_runtime(true, usage);
+            assert!(runtime.run_turn("go").is_err());
+            let spend = runtime.spend();
+            assert_eq!(spend.calls, 1, "{spend:?}");
+            assert_eq!(spend.usage_missing_calls, u32::from(usage.is_none()));
+            assert_eq!(spend.known_usd(), known, "{spend:?}");
+        }
+    }
+
+    /// chela#870 R2 (S1): a turn that fails is still saved with the spend of its failed
+    /// attempts, so a process that exits before another successful turn keeps it.
+    #[test]
+    fn failed_turn_persists_its_spend() {
+        let dir =
+            std::env::temp_dir().join(format!("chela-870-failed-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            chela_context::SessionStore::open_or_create(&dir.join("sessions.db"), "m", "/tmp")
+                .unwrap();
+        let mut runtime = spend_runtime(true, Some(MILLION_IN)).with_session_store(store);
+        assert!(runtime.run_turn("go").is_err());
+        let saved = runtime
+            .session_store()
+            .expect("store")
+            .load_runtime_state()
+            .expect("load")
+            .spend;
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved = saved.expect("the failed turn saved its spend");
+        assert_eq!(
+            (saved.calls, saved.known_usd()),
+            (1, Some(2.0)),
+            "{saved:?}"
+        );
+    }
+
+    /// chela#869 R3 (codex AC3): a response that arrived but cannot be used (an empty HTTP
+    /// 200 body, frames all dropped, no stop) is still an answered request: one call, with
+    /// the usage it reported or usage-missing — the turn's error never makes it vanish.
+    #[test]
+    fn unusable_response_still_counts_its_call() {
+        struct Unusable(Vec<AssistantEvent>);
+        impl ApiClient for Unusable {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Ok(finished(self.0.clone()))
+            }
+        }
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        };
+        // R4 (item 8): a cost tail the response carried is its own counted call.
+        let tailed = vec![
+            AssistantEvent::Usage(usage),
+            AssistantEvent::CostTail(usage),
+        ];
+        for (events, calls, missing) in [
+            (vec![], 1, 1),
+            (vec![AssistantEvent::MessageStop], 1, 1),
+            (vec![AssistantEvent::Usage(usage)], 1, 0),
+            (tailed, 2, 0),
+        ] {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                Unusable(events.clone()),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_max_retries(0);
+            assert!(runtime.run_turn("go").is_err(), "{events:?}");
+            let spend = runtime.spend();
+            assert_eq!(
+                (spend.calls, spend.usage_missing_calls),
+                (calls, missing),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// chela#884 R4 (codex AC5): a usage-less `/compact` summariser between closed tasks
+    /// belongs to the next task, as the bin ledger's task close counts it, so the archive
+    /// agrees: the archived tasks add up to the session's calls.
+    #[test]
+    fn between_task_summariser_is_archived_with_the_next_task() {
+        let mut runtime = spend_runtime(false, None);
+        runtime.run_turn("go").expect("first task");
+        runtime.archive_completed_task(super::TaskOutcome::Done);
+        let summaries = runtime.api_client.summaries;
+        let _ = runtime.compact_manual(None);
+        assert_eq!(runtime.api_client.summaries, summaries + 1, "/compact ran");
+        runtime.run_turn("again").expect("second task");
+        runtime.archive_completed_task(super::TaskOutcome::Done);
+        let tasks = runtime.completed_tasks();
+        let second = tasks[1].spend;
+        let total = runtime.spend();
+        assert_eq!(
+            tasks[0].spend.calls + second.calls,
+            total.calls,
+            "{tasks:?}"
+        );
+        assert_eq!(
+            (second.calls, second.usage_missing_calls),
+            (2, 2),
+            "the summariser and the usage-less answer: {second:?}"
+        );
+    }
+
+    /// chela#869 R4 regression pin (added in R5, codex suggestion b): a `/compact` before the
+    /// first task belongs to that task — the summariser is in task 1's archived spend. No R5
+    /// code; it guards the R4 between-task bookmark.
+    #[test]
+    fn r4_pin_compact_before_the_first_task_is_archived_with_it() {
+        let mut runtime = spend_runtime(false, None);
+        let _ = runtime.compact_manual(None);
+        assert_eq!(runtime.api_client.summaries, 1, "/compact ran");
+        runtime.run_turn("go").expect("first task");
+        runtime.archive_completed_task(super::TaskOutcome::Done);
+        let tasks = runtime.completed_tasks();
+        assert_eq!(tasks[0].spend.calls, runtime.spend().calls, "{tasks:?}");
+    }
+
+    /// chela#869 R5 (codex AC3/AC4): a compaction summariser's cost tail (an SDK `/compact`
+    /// that billed a call after its answer) is counted as its own call, as on the turn path.
+    #[test]
+    fn compaction_summariser_cost_tail_is_counted() {
+        let mut runtime = spend_runtime(false, None);
+        runtime.api_client.summary_tail = true;
+        let _ = runtime.compact_manual(None);
+        assert_eq!(runtime.api_client.summaries, 1, "/compact ran");
+        let spend = runtime.spend();
+        assert_eq!(
+            (spend.calls, spend.usage_missing_calls),
+            (2, 0),
+            "the summariser and its tail: {spend:?}"
+        );
+    }
+
+    /// R8: two `agent/` model calls at the models their frames named — Opus 4-10 with usage
+    /// and Sonnet 5.5 without (usage-missing).
+    fn agent_calls() -> [AssistantEvent; 2] {
+        let usage = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 2_000,
+            ..TokenUsage::default()
+        };
+        [
+            AssistantEvent::SubprocessCall {
+                model: Some("agent/claude-opus-4-10".to_string()),
+                usage: Some(usage),
+            },
+            AssistantEvent::SubprocessCall {
+                model: Some("agent/claude-sonnet-5-5".to_string()),
+                usage: None,
+            },
+        ]
+    }
+
+    /// The spend of [`agent_calls`]: 2 calls, 1 usage-missing, the Opus 4-10 call's price.
+    fn agent_calls_spend() -> (u32, u32, Option<i64>) {
+        let usage = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 2_000,
+            ..TokenUsage::default()
+        };
+        let opus = chela_context::call_cost_usd(usage, "agent/claude-opus-4-10", None);
+        (2, 1, opus.map(|(usd, _)| (usd * 1e9).round() as i64))
+    }
+
+    fn spend_counts(spend: chela_context::Spend) -> (u32, u32, Option<i64>) {
+        let usd = spend.known_usd().map(|usd| (usd * 1e9).round() as i64);
+        (spend.calls, spend.usage_missing_calls, usd)
+    }
+
+    /// chela#869 R8 (review 4): a compaction summariser's `agent/` calls are counted one by
+    /// one at their own models, not as one call at the active model.
+    #[test]
+    fn compaction_summariser_counts_each_agent_call() {
+        let mut runtime = spend_runtime(false, None);
+        runtime.api_client.summary_calls = true;
+        let _ = runtime.compact_manual(None);
+        assert_eq!(runtime.api_client.summaries, 1, "/compact ran");
+        assert_eq!(spend_counts(runtime.spend()), agent_calls_spend());
+    }
+
+    /// chela#869 R8 (review 4): an `agent/` turn that ran a subprocess tool counts each of
+    /// its model calls at its own model; so does one whose answer cannot be used (the error
+    /// branch of the direct path).
+    #[test]
+    fn agent_calls_are_counted_on_the_tool_and_error_paths() {
+        let mut tool = vec![AssistantEvent::SubprocessToolCall {
+            name: "bash".to_string(),
+            input: "{}".to_string(),
+        }];
+        tool.extend(agent_calls());
+        tool.push(AssistantEvent::TextDelta("done".to_string()));
+        tool.push(AssistantEvent::MessageStop);
+        let mut unusable = agent_calls().to_vec();
+        unusable.push(AssistantEvent::MessageStop);
+        let mut got = Vec::new();
+        for (path, events) in [("subprocess-tool", tool), ("unusable-answer", unusable)] {
+            let (mut runtime, _observer) = subprocess_runtime(events);
+            let failed = runtime.run_turn("test".to_string()).is_err();
+            got.push((path, failed, spend_counts(runtime.spend())));
+        }
+        let want = vec![
+            ("subprocess-tool", false, agent_calls_spend()),
+            ("unusable-answer", true, agent_calls_spend()),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]

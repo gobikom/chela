@@ -642,7 +642,7 @@ fn run_framed_loop(
                 started,
                 code,
                 reason,
-                (None, 0.0),
+                (None, Some(0.0)),
             );
             if let Some(dir) = &session_dir {
                 write_status_best_effort(dir, SessionStatus::Failed);
@@ -677,7 +677,6 @@ fn run_framed_loop(
     ));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
-    let model_for_pricing = bundle.model_for_pricing.clone();
     let runtime = &mut bundle.runtime;
     runtime.with_interrupt_token(token.clone());
     // chela#651 P1a-int: the same token, process-wide, so the bash tool and the
@@ -855,7 +854,7 @@ fn run_framed_loop(
                         errno: note.errno,
                     });
                 }
-                finish_turn(&emitter, &result, usage_ledger.end_turn(&model_for_pricing));
+                finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;
                 }
@@ -982,8 +981,8 @@ fn process_end(
     }
 }
 
-/// The process's usage sums and the sum of its turns' costs (chela#758).
-type ProcessSpend = (Option<chela_transport::UsageTotals>, f64);
+/// The process's usage sums and the sum of its calls' costs, `None` when unknown (chela#869).
+type ProcessSpend = crate::TurnSpend;
 
 /// Start a queued turn: re-arm the token, mark the turn running, then do the
 /// sticky re-check. Returns false — with the turn NOT marked running — when a
@@ -1784,7 +1783,7 @@ mod tests {
                     Instant::now(),
                     ExitCode::Clean,
                     None,
-                    (None, 0.0),
+                    (None, Some(0.0)),
                 );
                 let expected = if lost { FAIL_CLOSED } else { ExitCode::Clean };
                 assert_eq!(code, expected);
@@ -1810,7 +1809,7 @@ mod tests {
                 Instant::now(),
                 ExitCode::Clean,
                 None,
-                (None, 0.0),
+                (None, Some(0.0)),
             );
             assert_eq!(code, ExitCode::Clean);
         }

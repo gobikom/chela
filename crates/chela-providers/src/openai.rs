@@ -133,19 +133,31 @@ impl OpenAIClient {
         let mut stream = response.bytes_stream();
 
         use futures_util::StreamExt;
-        while let Some(result) = stream.next().await {
-            let bytes = result.map_err(ApiError::Http)?;
-            buffer.extend_from_slice(&bytes);
-
-            while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
-                let frame: Vec<u8> = buffer.drain(..pos + 2).collect();
+        let mut ended = false;
+        while !ended {
+            match stream.next().await {
+                Some(result) => buffer.extend_from_slice(&result.map_err(ApiError::Http)?),
+                None => ended = true,
+            }
+            // chela#869 R3 (codex AC3): frames end at `\n\n` or `\r\n\r\n` (the SSE spec's line
+            // endings, as the Anthropic and Codex parsers split); a final frame with no blank
+            // line after it still counts once the body ends.
+            loop {
+                let frame: Vec<u8> = match crate::responses_api::next_sse_boundary(&buffer) {
+                    Some((pos, len)) => buffer.drain(..pos + len).collect(),
+                    None if ended && !buffer.is_empty() => std::mem::take(&mut buffer),
+                    None => break,
+                };
                 let frame_str = String::from_utf8_lossy(&frame);
 
                 for line in frame_str.lines() {
-                    if let Some(data) = line.strip_prefix("data: ") {
+                    if let Some(data) = line.strip_prefix("data:") {
                         let data = data.trim();
                         if data == "[DONE]" {
                             break;
+                        }
+                        if let Some(error) = stream_error_frame(data) {
+                            return Err(error);
                         }
                         if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(data) {
                             chunks.push(chunk);
@@ -157,6 +169,21 @@ impl OpenAIClient {
 
         Ok(openai_chunks_to_events(chunks))
     }
+}
+
+/// chela#871 R2 (codex AC3/AC4): an HTTP 200 stream can still fail with a `data: {"error": …}`
+/// frame. It is a stream error (so the attempt counts as usage-missing), never a silent drop.
+fn stream_error_frame(data: &str) -> Option<ApiError> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let error = value.get("error").filter(|e| !e.is_null())?;
+    let field = |k: &str| error.get(k).and_then(serde_json::Value::as_str);
+    Some(ApiError::StreamError {
+        error_type: field("type")
+            .or_else(|| field("code"))
+            .unwrap_or("error")
+            .to_string(),
+        message: field("message").map_or_else(|| error.to_string(), str::to_string),
+    })
 }
 
 // ---- Request types ----

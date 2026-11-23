@@ -161,6 +161,20 @@ struct ChildResult {
 #[derive(Deserialize)]
 struct ChildCost {
     usd: Option<f64>,
+    #[serde(default)]
+    unpriced_calls: u32,
+    #[serde(default)]
+    usage_missing_calls: u32,
+}
+
+impl ChildCost {
+    /// chela#869/#880: `subagent_end` carries only an exact child cost. A partial one (some
+    /// calls unpriced or without usage) is left out, like an unknown one — the child's own
+    /// log keeps the priced part and the counters.
+    fn exact_usd(&self) -> Option<f64> {
+        self.usd
+            .filter(|_| self.unpriced_calls == 0 && self.usage_missing_calls == 0)
+    }
 }
 
 fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
@@ -460,7 +474,7 @@ impl SubagentContext {
         let cost = result
             .as_ref()
             .and_then(|r| r.cost.as_ref())
-            .and_then(|c| c.usd);
+            .and_then(ChildCost::exact_usd);
         let finish = |status: &'static str| end(status, cost, child_log.clone());
         let fail = |status: &'static str, message: String| {
             finish(status);
@@ -1361,6 +1375,30 @@ mod tests {
             matches!(&notes[1], SubagentNote::End { call_id, status: "error", .. }
             if call_id == "toolu_7")
         );
+    }
+
+    /// chela#869/#880 R1: a child whose result counts unpriced or usage-missing calls ends
+    /// with no `cost_usd` — its partial figure is never reported as exact.
+    #[test]
+    fn partial_child_cost_is_not_reported_as_exact() {
+        let end_cost = |cost: &str| {
+            let script = writes("x").replace(r#"{"usd":0.5}"#, cost);
+            let f = Fixture::new("cost", &script);
+            let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+            let mut ctx = f.ctx();
+            let sink = Arc::clone(&seen);
+            ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+            ctx.run_blocking("toolu_c", CALL).expect("ok");
+            let notes = seen.lock().expect("lock");
+            match notes.last() {
+                Some(SubagentNote::End { cost_usd, .. }) => *cost_usd,
+                other => panic!("no end note: {other:?}"),
+            }
+        };
+        assert_eq!(end_cost(r#"{"usd":0.5}"#), Some(0.5), "exact");
+        assert_eq!(end_cost(r#"{"usd":0.5,"unpriced_calls":1}"#), None);
+        assert_eq!(end_cost(r#"{"usd":0.5,"usage_missing_calls":2}"#), None);
+        assert_eq!(end_cost(r#"{"usd":null,"unpriced_calls":3}"#), None);
     }
 
     fn stderr_log(tag: &str, content: &str) -> std::path::PathBuf {

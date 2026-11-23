@@ -35,8 +35,8 @@ use chela_kernel::config::SandboxGh;
 use chela_kernel::skill_engine::{self};
 use chela_kernel::{
     apply_task_tool_call, is_task_state_tool, ApiClient, ApiRequest, AssistantEvent,
-    BridgeToolHandler, LoopConfig, PermissionMode, RuntimeError, SkillExecution, SkillPreparer,
-    SkillRegistry, StreamOutcome, TaskState, TokenUsage, ToolError, ToolExecutor,
+    BridgeToolHandler, FailedCall, LoopConfig, PermissionMode, RuntimeError, SkillExecution,
+    SkillPreparer, SkillRegistry, StreamOutcome, TaskState, TokenUsage, ToolError, ToolExecutor,
 };
 use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
 use chela_providers::{
@@ -3089,6 +3089,8 @@ pub struct AnthropicRuntimeClient {
     extra_tools: Vec<chela_rpc::McpToolDef>,
     bridge: Option<PolicyAwareBridge>,
     session: Option<chela_providers::agent_sdk::AgentSession>,
+    /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
+    failed_calls: Vec<FailedCall>,
 }
 
 impl AnthropicRuntimeClient {
@@ -3136,6 +3138,7 @@ impl AnthropicRuntimeClient {
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
+            failed_calls: Vec::new(),
             bridge: None,
             session: None,
         })
@@ -3347,22 +3350,28 @@ impl ApiClient for AnthropicRuntimeClient {
             }
 
             let s = session.as_mut().unwrap();
-            let result =
-                match block_on_interruptible(&self.runtime, s.send_turn(&request, &mut bridge)) {
-                    Ok(result) => result,
-                    Err(interrupted) => {
-                        // chela#651 P1a-int: group SIGTERM → 5 s → SIGKILL → reap;
-                        // the next turn respawns (session is cleared below).
-                        Err(match self.runtime.block_on(s.terminate()) {
-                            Ok(()) => interrupted,
-                            // A distinct kind: the kernel prints this one in full.
-                            Err(error) => RuntimeError::of_known_kind(
-                                format!("{interrupted}; agent teardown incomplete: {error}"),
-                                "interrupt-teardown-incomplete",
-                            ),
-                        })
-                    }
-                };
+            let turn = block_on_interruptible(&self.runtime, s.send_turn(&request, &mut bridge));
+            // chela#869 R6/R7: the HTTP path's rule, on the subprocess — see
+            // `AgentSession::take_turn_failed_calls` for when a failed turn's calls count.
+            let failed = s.take_turn_failed_calls();
+            if !matches!(turn, Ok(Ok(_))) {
+                self.failed_calls.extend(failed);
+            }
+            let result = match turn {
+                Ok(result) => result,
+                Err(interrupted) => {
+                    // chela#651 P1a-int: group SIGTERM → 5 s → SIGKILL → reap;
+                    // the next turn respawns (session is cleared below).
+                    Err(match self.runtime.block_on(s.terminate()) {
+                        Ok(()) => interrupted,
+                        // A distinct kind: the kernel prints this one in full.
+                        Err(error) => RuntimeError::of_known_kind(
+                            format!("{interrupted}; agent teardown incomplete: {error}"),
+                            "interrupt-teardown-incomplete",
+                        ),
+                    })
+                }
+            };
 
             self.bridge = Some(bridge);
             if result.is_err() {
@@ -3399,7 +3408,21 @@ impl ApiClient for AnthropicRuntimeClient {
             &self.allowed_tools,
         );
 
-        block_on_interruptible(&self.runtime, async {
+        // chela#869 R1: `Some` while an opened stream has not completed, holding the usage it
+        // reported so far. Left `Some` by an error, an interrupt or a truncated stream, it is
+        // a sent (possibly billed) request with no response: a failed call.
+        let mut open: Option<Option<TokenUsage>> = None;
+        // chela#869 R2 (I1): `message_start` alone gives input tokens and a placeholder
+        // output count; only a `message_delta` carries the billed output. Without one the
+        // failed call's usage is incomplete, so it counts as usage-missing, never exact.
+        let mut saw_delta = false;
+        // chela#869 R3 (I1): the non-streaming retry of a truncated stream is a request of its
+        // own. R4: it follows the first request's rule — an interrupt once it was issued, or a
+        // failure mid-body, counts it; an HTTP error status or a connect error does not.
+        let mut retry_issued = false;
+        let mut retry_answered = false;
+        let issued = request_issued();
+        let result = block_on_interruptible(&self.runtime, async {
             let to_runtime_error = map_provider_error;
 
             let mut stream = self
@@ -3407,9 +3430,19 @@ impl ApiClient for AnthropicRuntimeClient {
                 .stream_message(&message_request)
                 .await
                 .map_err(to_runtime_error)?;
+            open = Some(None);
             let mut stream_events = Vec::new();
 
             while let Some(event) = stream.next_event().await.map_err(to_runtime_error)? {
+                let wire_usage = match &event {
+                    ApiStreamEvent::MessageStart(start) => Some(&start.message.usage),
+                    ApiStreamEvent::MessageDelta(delta) => Some(&delta.usage),
+                    _ => None,
+                };
+                if let Some(wire_usage) = wire_usage {
+                    open = Some(Some(merge_usage(open.flatten(), wire_usage)));
+                }
+                saw_delta |= matches!(event, ApiStreamEvent::MessageDelta(_));
                 stream_events.push(event);
             }
 
@@ -3432,12 +3465,23 @@ impl ApiClient for AnthropicRuntimeClient {
                 assistant_events_from_stream(stream_events);
 
             if provider_finished_the_stream {
+                open = None;
+                // chela#869 R4 (codex AC3): without a `message_delta` the usage is the
+                // `message_start` placeholder, not final: the kernel must not price it, so
+                // the call counts as usage-missing (an `AssistantEvent::Usage` is final).
+                let events = if saw_delta {
+                    events
+                } else {
+                    let placeholder = |e: &AssistantEvent| matches!(e, AssistantEvent::Usage(_));
+                    events.into_iter().filter(|e| !placeholder(e)).collect()
+                };
                 return Ok(StreamOutcome {
                     events,
                     provider_finished: true,
                 });
             }
 
+            retry_issued = request_issued();
             let response = self
                 .client
                 .send_message(&MessageRequest {
@@ -3445,13 +3489,37 @@ impl ApiClient for AnthropicRuntimeClient {
                     ..message_request.clone()
                 })
                 .await
-                .map_err(&to_runtime_error)?;
+                .map_err(|error| {
+                    retry_answered = answered_mid_stream(&error);
+                    to_runtime_error(error)
+                })?;
             Ok(StreamOutcome {
                 events: response_to_events(response),
                 provider_finished: true,
             })
-        })
-        .and_then(|outcome| outcome)
+        });
+        match open {
+            Some(usage) => self.failed_calls.push(FailedCall {
+                model: None,
+                usage: usage.filter(|_| saw_delta),
+            }),
+            // An interrupt before the stream opened: the request was in flight.
+            None if result.is_err() && issued => self.failed_calls.push(FailedCall::default()),
+            None => {}
+        }
+        let retry_failed = match &result {
+            Err(_) => retry_issued, // interrupted
+            Ok(Err(_)) => retry_answered,
+            Ok(Ok(_)) => false,
+        };
+        if retry_failed {
+            self.failed_calls.push(FailedCall::default());
+        }
+        result.and_then(|outcome| outcome)
+    }
+
+    fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        std::mem::take(&mut self.failed_calls)
     }
 
     fn reset_conversation(&mut self) -> Result<(), chela_kernel::RuntimeError> {
@@ -3952,6 +4020,53 @@ fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
     events
 }
 
+/// False when the turn was already interrupted before this provider request was issued:
+/// [`block_on_interruptible`] then drops it before anything is sent.
+fn request_issued() -> bool {
+    !chela_kernel::interrupt::session_token().is_some_and(|t| t.is_cancelled())
+}
+
+/// chela#869 R2 (I2): [`block_on_interruptible`] for a provider request. Its only error is
+/// an interrupt; one that lands after the request was issued records a usage-missing failed
+/// call, since chela cannot tell whether the provider already billed it.
+fn block_on_counted<T>(
+    runtime: &tokio::runtime::Runtime,
+    failed_calls: &mut Vec<FailedCall>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, RuntimeError> {
+    let issued = request_issued();
+    let result = block_on_interruptible(runtime, future);
+    if result.is_err() && issued {
+        failed_calls.push(FailedCall::default());
+    }
+    result
+}
+
+/// chela#869 R1: an error after the response stream opened (a body read or decode failure,
+/// a stream error event) means the request was sent, so it is a failed call with no usage.
+/// An error before that (connect, an error status) is not counted: nothing was answered.
+fn count_failed_call<T>(
+    failed_calls: &mut Vec<FailedCall>,
+    streamed: Result<T, chela_providers::ApiError>,
+) -> Result<T, chela_providers::ApiError> {
+    if streamed.as_ref().is_err_and(answered_mid_stream) {
+        failed_calls.push(FailedCall::default());
+    }
+    streamed
+}
+
+/// Whether `error` came after the provider began answering (a body read or decode failure,
+/// a stream error event), so the request was sent; not a connect error or an error status.
+fn answered_mid_stream(error: &chela_providers::ApiError) -> bool {
+    use chela_providers::ApiError;
+    match error {
+        ApiError::Http(error) => error.is_body() || error.is_decode(),
+        ApiError::Api { error_type, .. } => error_type.as_deref() == Some("responses_stream_error"),
+        ApiError::StreamError { .. } | ApiError::InvalidSseFrame(_) => true,
+        _ => false,
+    }
+}
+
 // ---- OpenAI Runtime Client ----
 
 /// Runtime client for OpenAI Chat Completions API.
@@ -3964,6 +4079,8 @@ pub struct OpenAIRuntimeClient {
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
     extra_tools: Vec<chela_rpc::McpToolDef>,
+    /// chela#869 R1: see `AnthropicRuntimeClient::failed_calls`.
+    failed_calls: Vec<FailedCall>,
 }
 
 impl OpenAIRuntimeClient {
@@ -3980,6 +4097,7 @@ impl OpenAIRuntimeClient {
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
+            failed_calls: Vec::new(),
         })
     }
 
@@ -3991,6 +4109,10 @@ impl OpenAIRuntimeClient {
 }
 
 impl ApiClient for OpenAIRuntimeClient {
+    fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        std::mem::take(&mut self.failed_calls)
+    }
+
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         let kind = chela_providers::ProviderKind::detect(&self.model);
         match chela_providers::resolve_startup_auth(&self.model)
@@ -4063,9 +4185,13 @@ impl ApiClient for OpenAIRuntimeClient {
             }),
         };
 
+        let streamed = block_on_counted(
+            &self.runtime,
+            &mut self.failed_calls,
+            self.client.stream_chat(&chat_request),
+        )?;
         let (events, provider_finished) =
-            block_on_interruptible(&self.runtime, self.client.stream_chat(&chat_request))?
-                .map_err(map_provider_error)?;
+            count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
 
         if !provider_finished {
             eprintln!(
@@ -4100,6 +4226,8 @@ pub struct ChatGptCodexRuntimeClient {
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
     extra_tools: Vec<chela_rpc::McpToolDef>,
+    /// chela#869 R1: see `AnthropicRuntimeClient::failed_calls`.
+    failed_calls: Vec<FailedCall>,
 }
 
 impl ChatGptCodexRuntimeClient {
@@ -4116,6 +4244,7 @@ impl ChatGptCodexRuntimeClient {
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
+            failed_calls: Vec::new(),
         })
     }
 
@@ -4172,6 +4301,10 @@ impl ChatGptCodexRuntimeClient {
 }
 
 impl ApiClient for ChatGptCodexRuntimeClient {
+    fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        std::mem::take(&mut self.failed_calls)
+    }
+
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         let codex_auth = self
             .runtime
@@ -4219,9 +4352,13 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         let responses_request = self.build_request(&request);
 
+        let streamed = block_on_counted(
+            &self.runtime,
+            &mut self.failed_calls,
+            self.client.stream(&responses_request),
+        )?;
         let (events, provider_finished) =
-            block_on_interruptible(&self.runtime, self.client.stream(&responses_request))?
-                .map_err(map_provider_error)?;
+            count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
 
         if !provider_finished {
             let _ = std::io::Write::write_all(

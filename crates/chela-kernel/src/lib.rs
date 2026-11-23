@@ -43,9 +43,9 @@ pub use config::{
 pub use conversation::{
     apply_task_tool_call, done_reported_success, evaluate_policy, evaluate_with_approval,
     is_task_state_tool, parse_ping_prefix, ApiClient, ApiRequest, AssistantEvent, BridgeCallResult,
-    BridgeTool, BridgeToolHandler, ConversationRuntime, NoopObserver, PingContext, RuntimeError,
-    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskOutcome, ToolError,
-    ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
+    BridgeTool, BridgeToolHandler, ConversationRuntime, FailedCall, NoopObserver, PingContext,
+    RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskOutcome,
+    ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
     UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, USER_SHELL_OUTPUT_MAX_BYTES,
     USER_SHELL_SHAREABLE,
 };

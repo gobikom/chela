@@ -13,7 +13,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-use chela_transport::ExitCode;
+use chela_transport::{cost_label, CostTally, ExitCode, UsageTotals};
 
 /// Options accepted by the `logs` subcommand.
 #[derive(Debug, Default, PartialEq)]
@@ -69,7 +69,12 @@ struct SessionRow {
     agent: String,
     start_ts: Option<String>,
     turns: u32,
-    cost_usd: f64,
+    /// chela#869: `None` when the run's cost is unknown (nothing could be priced).
+    cost_usd: Option<f64>,
+    /// chela#869: some of the run's spend is not in `cost_usd` (unpriced or usage-missing calls).
+    cost_partial: bool,
+    /// R15: the run's cost evidence — whether it priced a call (a zero-call close did not).
+    tally: CostTally,
     duration_secs: Option<f64>,
     exit_code: Option<i32>,
     file_stem: String,
@@ -80,7 +85,28 @@ struct SessionRow {
 struct AgentSummary {
     sessions: u32,
     turns: u32,
-    cost_usd: f64,
+    cost_usd: Option<f64>,
+    cost_partial: bool,
+}
+
+/// chela#869: a close event's `usage` call counters (token sums are not needed here).
+fn usage_of(value: &serde_json::Value) -> Option<UsageTotals> {
+    let u = value.get("usage")?;
+    let n = |k: &str| {
+        u[k].as_u64()
+            .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX))
+    };
+    Some(UsageTotals {
+        calls: n("calls"),
+        usage_missing_calls: n("usage_missing_calls"),
+        unpriced_calls: n("unpriced_calls"),
+        ..UsageTotals::default()
+    })
+}
+
+/// chela#869: a close event's `usage` counts calls whose spend is in no cost figure.
+fn usage_partial(value: &serde_json::Value) -> bool {
+    usage_of(value).is_some_and(UsageTotals::is_partial)
 }
 
 /// Locate `~/.chela/logs/`, listing `events-*.jsonl` sorted newest-first.
@@ -168,6 +194,8 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
         }
     };
     let reader = BufReader::new(file);
+    // chela#869: a run that never logged process_end is costed from all its turns.
+    let (mut turns_cost, mut closed, mut any_turn) = (CostTally::default(), false, false);
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -187,9 +215,12 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
                 if let Some(exit) = value.get("exit_code").and_then(|c| c.as_i64()) {
                     row.exit_code = Some(exit as i32);
                 }
-                if let Some(cost) = value.get("total_cost_usd").and_then(|c| c.as_f64()) {
-                    row.cost_usd = cost;
-                }
+                // chela#869: the close is authoritative — an absent total is unknown cost.
+                row.cost_usd = value.get("total_cost_usd").and_then(|c| c.as_f64());
+                row.cost_partial = usage_partial(&value);
+                row.tally = CostTally::default();
+                row.tally.add(row.cost_usd, usage_of(&value).as_ref());
+                closed = true;
                 if let Some(d) = value.get("duration_secs").and_then(|c| c.as_f64()) {
                     row.duration_secs = Some(d);
                 }
@@ -201,14 +232,21 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
                 if row.turns == 0 {
                     row.turns = row.turns.saturating_add(1);
                 }
-                if row.cost_usd == 0.0 {
-                    if let Some(cost) = value.get("cost_usd").and_then(|c| c.as_f64()) {
-                        row.cost_usd = cost;
-                    }
-                }
+                any_turn = true;
+                let cost = value.get("cost_usd").and_then(|c| c.as_f64());
+                turns_cost.add(cost, usage_of(&value).as_ref());
             }
             _ => {}
         }
+    }
+    // R17: a run cut before its close is never exact, even before its first turn close.
+    row.cost_partial |= !closed;
+    if !closed && any_turn {
+        // Spend after the last logged turn is missing, so the figure is never exact. R16:
+        // marked before the cost is read, so a tail with nothing priced reads unknown.
+        turns_cost.partial = true;
+        row.cost_usd = turns_cost.known();
+        row.tally = turns_cost;
     }
     row
 }
@@ -293,16 +331,16 @@ pub fn run(options: LogsOptions) -> ExitCode {
 /// Print the human session table.
 fn show_table(rows: &[SessionRow]) {
     println!(
-        "{:<12} {:<20} {:>5}  {:>8}  {:>9}  {:>4}",
+        "{:<12} {:<20} {:>5}  {:>13}  {:>9}  {:>4}",
         "AGENT", "TIME", "TURNS", "COST", "DURATION", "EXIT"
     );
     for row in rows {
         println!(
-            "{:<12} {:<20} {:>5}  {:>8}  {:>9}  {:>4}",
+            "{:<12} {:<20} {:>5}  {:>13}  {:>9}  {:>4}",
             row.agent,
             row.start_ts.as_deref().unwrap_or("?"),
             row.turns,
-            format!("${:.2}", row.cost_usd),
+            cost_label(row.cost_usd, row.cost_partial),
             row.duration_secs
                 .map(human_duration)
                 .unwrap_or_else(|| "?".to_string()),
@@ -313,16 +351,30 @@ fn show_table(rows: &[SessionRow]) {
     }
 }
 
-/// Per-agent aggregate view.
-fn show_summary(rows: &[SessionRow], options: &LogsOptions) {
-    let mut agents: std::collections::BTreeMap<String, AgentSummary> =
+/// Per-agent aggregates: a cost sums the runs' known costs; chela#869: an unknown or partial
+/// run makes it partial, and an agent with no known cost reads unknown. R15: as `CostTally`,
+/// a zero-call run's `0.0` is no priced evidence, so beside an unknown run it reads `n/a`.
+fn agent_summaries(rows: &[SessionRow]) -> std::collections::BTreeMap<String, AgentSummary> {
+    let mut agents: std::collections::BTreeMap<String, (AgentSummary, CostTally)> =
         std::collections::BTreeMap::new();
     for row in rows {
-        let entry = agents.entry(row.agent.clone()).or_default();
+        let (entry, tally) = agents.entry(row.agent.clone()).or_default();
         entry.sessions += 1;
         entry.turns += row.turns;
-        entry.cost_usd += row.cost_usd;
+        tally.usd += row.cost_usd.unwrap_or(0.0);
+        tally.priced |= row.tally.priced;
+        tally.partial |= row.cost_usd.is_none() || row.cost_partial;
     }
+    let agents = agents.into_iter().map(|(agent, (mut entry, tally))| {
+        (entry.cost_usd, entry.cost_partial) = (tally.known(), tally.partial);
+        (agent, entry)
+    });
+    agents.collect()
+}
+
+/// Per-agent aggregate view.
+fn show_summary(rows: &[SessionRow], options: &LogsOptions) {
+    let agents = agent_summaries(rows);
     if options.json {
         let entries: Vec<serde_json::Value> = agents
             .iter()
@@ -331,7 +383,8 @@ fn show_summary(rows: &[SessionRow], options: &LogsOptions) {
                     "agent": agent,
                     "sessions": s.sessions,
                     "turns": s.turns,
-                    "cost_usd": (s.cost_usd * 100.0).round() / 100.0,
+                    "cost_usd": s.cost_usd.map(|c| (c * 100.0).round() / 100.0),
+                    "cost_partial": s.cost_partial,
                 })
             })
             .collect();
@@ -339,16 +392,16 @@ fn show_summary(rows: &[SessionRow], options: &LogsOptions) {
         return;
     }
     println!(
-        "{:<12} {:>9} {:>7} {:>10}",
+        "{:<12} {:>9} {:>7} {:>13}",
         "AGENT", "SESSIONS", "TURNS", "COST"
     );
     for (agent, s) in &agents {
         println!(
-            "{:<12} {:>9} {:>7} {:>10}",
+            "{:<12} {:>9} {:>7} {:>13}",
             agent,
             s.sessions,
             s.turns,
-            format!("${:.2}", s.cost_usd)
+            cost_label(s.cost_usd, s.cost_partial)
         );
     }
 }
@@ -363,6 +416,7 @@ fn show_json(rows: &[SessionRow]) {
                 "start_ts": row.start_ts,
                 "turns": row.turns,
                 "cost_usd": row.cost_usd,
+                "cost_partial": row.cost_partial,
                 "duration_secs": row.duration_secs,
                 "exit_code": row.exit_code,
                 "file": row.file_stem,
@@ -413,11 +467,8 @@ fn summarize_event(value: &serde_json::Value) -> String {
                 .get("task_number")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let cost = value
-                .get("cost_usd")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            format!("task #{n} ${cost:.2}")
+            let cost = value.get("cost_usd").and_then(|v| v.as_f64());
+            format!("task #{n} {}", cost_label(cost, usage_partial(value)))
         }
         "turn_end" => {
             let stop = value
@@ -549,7 +600,8 @@ mod tests {
         let row = scan_file(&path);
         assert_eq!(row.agent, "testagent");
         assert_eq!(row.turns, 1);
-        assert!((row.cost_usd - 0.48).abs() < 1e-9);
+        assert!(row.cost_usd.is_some_and(|c| (c - 0.48).abs() < 1e-9));
+        assert!(!row.cost_partial);
         assert_eq!(row.exit_code, Some(0));
         assert!(row.duration_secs.is_some_and(|d| (d - 1.0).abs() < 1e-9));
 
@@ -574,10 +626,177 @@ mod tests {
         let row = scan_file(&path);
         assert_eq!(row.agent, "unknown");
         assert_eq!(row.turns, 1);
-        assert!((row.cost_usd - 1.25).abs() < 1e-9);
+        assert!(row.cost_usd.is_some_and(|c| (c - 1.25).abs() < 1e-9));
         assert_eq!(row.exit_code, None);
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_dir(&dir).ok();
+    }
+
+    /// chela#869: a run whose close names no cost reads `n/a`, never `$0.00` — and a turn's
+    /// cost earlier in the log must not stand in for the missing total.
+    #[test]
+    fn scan_file_renders_na_for_unpriced_runs() {
+        let dir = std::env::temp_dir().join(format!("chela-logs-na-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let scan = |name: &str, lines: &[&str]| {
+            let path = dir.join(name);
+            std::fs::write(&path, lines.join("\n") + "\n").expect("write");
+            let row = scan_file(&path);
+            std::fs::remove_file(&path).ok();
+            row
+        };
+        let unknown = scan(
+            "events-a-chela-20260814T101730-1.jsonl",
+            &[
+                r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.25,"context_exhausted":false}"#,
+                r#"{"type":"process_end","tasks_completed":1,"duration_secs":1.0,"exit_code":0,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":2,"usage_missing_calls":0,"unpriced_calls":2}}"#,
+            ],
+        );
+        assert_eq!(unknown.cost_usd, None);
+        assert_eq!(cost_label(unknown.cost_usd, unknown.cost_partial), "n/a");
+        let partial = scan(
+            "events-a-chela-20260814T101731-2.jsonl",
+            &[
+                r#"{"type":"process_end","tasks_completed":1,"total_cost_usd":0.5,"duration_secs":1.0,"exit_code":0,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":2,"usage_missing_calls":1}}"#,
+            ],
+        );
+        assert_eq!(
+            cost_label(partial.cost_usd, partial.cost_partial),
+            "$0.50 + n/a"
+        );
+        let agents = agent_summaries(&[unknown.clone(), partial]);
+        let summary = &agents[&unknown.agent];
+        assert_eq!(
+            cost_label(summary.cost_usd, summary.cost_partial),
+            "$0.50 + n/a"
+        );
+        let only_unknown = agent_summaries(std::slice::from_ref(&unknown));
+        let s = &only_unknown[&unknown.agent];
+        assert_eq!(cost_label(s.cost_usd, s.cost_partial), "n/a");
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    /// chela#869 R15 (codex r14 `log-scope.py`): a zero-call run prices no call, so in the
+    /// per-agent summary it is no priced evidence — beside an unknown run the agent reads
+    /// `n/a` (JSON `null`), not `$0.00 + n/a`. A measured-zero call still counts as priced.
+    /// R16: `legacy_close` is a pre-`usage` log's close (`total_cost_usd: 0.0`, no `usage`
+    /// key) — intended to read as a zero-call run, `n/a` beside an unknown run; a legacy
+    /// close with a positive cost is priced evidence.
+    #[test]
+    fn agent_summary_counts_a_zero_call_run_as_no_priced_evidence() {
+        let dir = std::env::temp_dir().join(format!("chela-logs-zero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let scan = |name: &str, end: &str| {
+            let path = dir.join(name);
+            let start = r#"{"type":"process_start","agent":"qa","ts":"2026-11-23T00:00:00Z"}"#;
+            std::fs::write(&path, format!("{start}\n{end}\n")).expect("write");
+            let row = scan_file(&path);
+            std::fs::remove_file(&path).ok();
+            row
+        };
+        let unknown = scan(
+            "events-qa-20261123T000000-1.jsonl",
+            r#"{"type":"process_end","exit_code":0,"tasks_completed":0,"usage":{"calls":1,"usage_missing_calls":1}}"#,
+        );
+        let legacy_close = scan(
+            "events-qa-20261123T000000-2.jsonl",
+            r#"{"type":"process_end","exit_code":0,"tasks_completed":0,"total_cost_usd":0.0}"#,
+        );
+        let legacy_priced = scan(
+            "events-qa-20261123T000000-5.jsonl",
+            r#"{"type":"process_end","exit_code":0,"tasks_completed":0,"total_cost_usd":0.25}"#,
+        );
+        let zero_counted = scan(
+            "events-qa-20261123T000000-3.jsonl",
+            r#"{"type":"process_end","exit_code":0,"tasks_completed":0,"total_cost_usd":0.0,"usage":{"calls":0,"usage_missing_calls":0}}"#,
+        );
+        let measured = scan(
+            "events-qa-20261123T000000-4.jsonl",
+            r#"{"type":"process_end","exit_code":0,"tasks_completed":0,"total_cost_usd":0.0,"usage":{"calls":1,"usage_missing_calls":0}}"#,
+        );
+        assert_eq!(
+            cost_label(legacy_close.cost_usd, legacy_close.cost_partial),
+            "$0.00"
+        );
+        let label = |rows: &[SessionRow]| {
+            let agents = agent_summaries(rows);
+            let s = &agents["qa"];
+            cost_label(s.cost_usd, s.cost_partial)
+        };
+        assert_eq!(label(&[unknown.clone(), legacy_close.clone()]), "n/a");
+        assert_eq!(label(&[unknown.clone(), zero_counted.clone()]), "n/a");
+        assert_eq!(label(&[unknown.clone(), measured]), "$0.00 + n/a");
+        assert_eq!(label(&[unknown.clone(), legacy_priced]), "$0.25 + n/a");
+        assert_eq!(label(&[legacy_close, zero_counted]), "$0.00");
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    /// chela#869: a run with no process_end sums every turn (not just the first) and is
+    /// never exact; a turn's unpriced usage makes the sum `n/a` when nothing was priced.
+    #[test]
+    fn scan_file_without_process_end_sums_turns_as_partial() {
+        let dir = std::env::temp_dir().join(format!("chela-logs-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("events-a-chela-20260814T101732-3.jsonl");
+        let turn = |cost: &str, unpriced: u32| {
+            format!(
+                r#"{{"type":"turn_end","stop_reason":"done",{cost}"context_exhausted":false,"usage":{{"calls":1,"usage_missing_calls":0,"unpriced_calls":{unpriced}}}}}"#
+            )
+        };
+        let write = |lines: &[String]| std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        write(&[
+            turn(r#""cost_usd":0.25,"#, 0),
+            turn(r#""cost_usd":0.5,"#, 0),
+        ]);
+        let row = scan_file(&path);
+        assert_eq!(cost_label(row.cost_usd, row.cost_partial), "$0.75 + n/a");
+        write(&[turn("", 1)]);
+        let row = scan_file(&path);
+        assert_eq!(cost_label(row.cost_usd, row.cost_partial), "n/a");
+        // R16 (codex r15): a zero-call turn (no cost, no usage) then EOF is no priced
+        // evidence — unknown, row JSON `null`; a measured-zero call then EOF is `$0.00 + n/a`.
+        write(&[r#"{"type":"turn_end","stop_reason":"error","context_exhausted":false}"#.into()]);
+        let row = scan_file(&path);
+        assert_eq!((row.cost_usd, row.cost_partial), (None, true));
+        write(&[turn(r#""cost_usd":0.0,"#, 0)]);
+        let row = scan_file(&path);
+        assert_eq!(cost_label(row.cost_usd, row.cost_partial), "$0.00 + n/a");
+        // R17 (codex r16 `final-edge`): a log cut before its first turn close (after a
+        // `provider_usage`) is partial too, as its summary already says.
+        write(&[
+            r#"{"type":"process_start","agent":"chela","model":"agent/claude-haiku-5-5"}"#.into(),
+            r#"{"type":"task_start","task_number":1,"model":"agent/claude-haiku-5-5"}"#.into(),
+            r#"{"type":"turn_start","turn":1}"#.into(),
+            r#"{"type":"provider_usage","iteration":1,"model":"agent/claude-opus-4-10","usage_missing":true}"#.into(),
+        ]);
+        let row = scan_file(&path);
+        assert_eq!((row.cost_usd, row.cost_partial), (None, true));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    /// chela#869: the timeline digest of a task_end without a cost reads `n/a`.
+    #[test]
+    fn summarize_task_end_without_cost_reads_na() {
+        let digest = |line: &str| summarize_event(&serde_json::from_str(line).expect("json"));
+        assert_eq!(
+            digest(
+                r#"{"type":"task_end","task_number":2,"turns":1,"duration_secs":1.0,"usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":1}}"#
+            ),
+            "task #2 n/a"
+        );
+        assert_eq!(
+            digest(
+                r#"{"type":"task_end","task_number":3,"turns":1,"cost_usd":1.5,"duration_secs":1.0,"usage":{"calls":2,"usage_missing_calls":0,"unpriced_calls":1}}"#
+            ),
+            "task #3 $1.50 + n/a"
+        );
+        assert_eq!(
+            digest(
+                r#"{"type":"task_end","task_number":4,"turns":1,"cost_usd":0.0,"duration_secs":1.0}"#
+            ),
+            "task #4 $0.00"
+        );
     }
 }

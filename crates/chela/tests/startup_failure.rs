@@ -142,8 +142,14 @@ fn startup_failure_cause_reaches_the_result_summary() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(10), "stderr:\n{err}");
     assert!(err.contains("[bad_cwd]"), "stderr:\n{err}");
-    let summary = serde_json::from_str::<serde_json::Value>(&written)
-        .map(|v| v["summary"].as_str().unwrap_or_default().to_owned())
-        .unwrap_or_default();
+    let value = serde_json::from_str::<serde_json::Value>(&written).unwrap_or_default();
+    let summary = value["summary"].as_str().unwrap_or_default();
     assert!(summary.contains("[bad_cwd]"), "result: {written}");
+    // chela#880 R1: no call was made, so the cost is the zero-call shape, exact $0 — the
+    // same as a turn that failed before any request (usage_events.rs).
+    assert_eq!(
+        value["cost"]["usd"].as_f64(),
+        Some(0.0),
+        "result: {written}"
+    );
 }

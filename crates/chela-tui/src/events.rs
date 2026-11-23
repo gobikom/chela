@@ -14,6 +14,67 @@ use crate::approval::PendingApproval;
 
 pub type Logical = Vec<Span<'static>>;
 
+/// chela#869/#871: `n/a` for an unknown cost, `+ n/a` when some spend is not in the figure.
+pub fn cost_label(cost: Option<f64>, partial: bool) -> String {
+    match cost {
+        None => "n/a".to_string(),
+        Some(c) if partial => format!("${c:.2} + n/a"),
+        Some(c) => format!("${c:.2}"),
+    }
+}
+
+/// chela#869: a close event's `usage` counts calls whose spend is in no cost figure.
+fn usage_partial(v: &Value) -> bool {
+    let count = |k: &str| v["usage"][k].as_u64().unwrap_or(0);
+    count("unpriced_calls") > 0 || count("usage_missing_calls") > 0
+}
+
+/// chela#871 R2: the calls a close's cost prices, from its counters (a zero-call `0.0` close
+/// prices none). R3: a close with no `usage` (pre-#758 wire) prices one only when its cost is
+/// above zero, so a legacy `0.0` close cannot turn `n/a` into `$0.00`.
+fn priced_calls(v: &Value, cost: f64) -> u64 {
+    let Some(usage) = v.get("usage").filter(|u| u.is_object()) else {
+        return u64::from(cost > 0.0);
+    };
+    let count = |k: &str| usage[k].as_u64().unwrap_or(0);
+    count("calls").saturating_sub(count("unpriced_calls") + count("usage_missing_calls"))
+}
+
+/// chela#871 R2: a task or process close counts calls no `turn_end` did (a side call after
+/// the last turn); its counters, or a missing cost over counted calls, mark the total partial.
+/// R3 (codex AC7): a close's cost is authoritative for its scope, so the priced spend of side
+/// calls no `turn_end` carried (a `/compact` summariser) joins the total here — only the part
+/// not already counted (`counted`), so nothing is added twice. R4 (codex AC7): whether it
+/// prices a call is read from its counters beyond the priced calls already counted, not from
+/// the dollars it adds (a priced zero-token call adds $0.00; float noise adds ~1e-17).
+/// Returns the dollars and priced calls it added.
+fn close_marks_partial(
+    live: &mut Live,
+    v: &Value,
+    cost_key: &str,
+    counted: (f64, u64),
+) -> (f64, u64) {
+    let calls = v["usage"]["calls"].as_u64().unwrap_or(0);
+    live.cost_partial |= usage_partial(v) || (v.get(cost_key).is_none() && calls > 0);
+    let Some(cost) = v.get(cost_key).and_then(Value::as_f64) else {
+        return (0.0, 0);
+    };
+    let added = Some(cost - counted.0).filter(|a| *a > 1e-9).unwrap_or(0.0);
+    let priced = priced_calls(v, cost).saturating_sub(counted.1);
+    live.cost += added;
+    live.cost_priced |= priced > 0;
+    (added, priced)
+}
+
+impl Live {
+    /// chela#871: the session's running cost — `n/a` while no turn could be priced, and
+    /// `+ n/a` once a turn's spend is missing from it.
+    pub fn session_cost(&self) -> String {
+        let known = self.cost_priced || !self.cost_partial;
+        cost_label(known.then_some(self.cost), self.cost_partial)
+    }
+}
+
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -23,7 +84,17 @@ pub struct Live {
     pub busy: bool,
     pub tool: Option<(String, Instant)>,
     pub turn: u64,
+    /// The sum of the session's logged turn costs; see [`Live::session_cost`].
     pub cost: f64,
+    /// chela#871: some turn's spend is not in `cost` (a turn with calls but no cost, or one
+    /// whose usage counts unpriced or usage-missing calls).
+    pub cost_partial: bool,
+    /// chela#871: at least one turn logged a cost.
+    pub cost_priced: bool,
+    /// R3: what `cost` gained in the open task and the open process, so their closes add
+    /// only the side-call spend not already counted; R4: and the priced calls it covers.
+    pub task_counted: (f64, u64),
+    pub process_counted: (f64, u64),
     pub events: u64,
     pub last_event: Option<Instant>,
     /// Updated by every event except `heartbeat` — AC-649-M's stuck detector reads
@@ -585,9 +656,20 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "turn_end" => {
             live.busy = false;
             live.tool = None;
-            if let Some(c) = v.get("cost_usd").and_then(Value::as_f64) {
-                live.cost += c;
+            match v.get("cost_usd").and_then(Value::as_f64) {
+                Some(c) => {
+                    let priced = priced_calls(&v, c);
+                    live.cost += c;
+                    for counted in [&mut live.task_counted, &mut live.process_counted] {
+                        *counted = (counted.0 + c, counted.1 + priced);
+                    }
+                    live.cost_priced |= priced > 0;
+                }
+                // chela#871: a turn that made calls but logged no cost is unknown spend.
+                None if v["usage"]["calls"].as_u64().unwrap_or(0) > 0 => live.cost_partial = true,
+                None => {}
             }
+            live.cost_partial |= usage_partial(&v);
             let reason = str_of(&v, "stop_reason");
             live.last_stop_reason = reason.clone();
             let (gl, color) = match reason.as_str() {
@@ -601,14 +683,23 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     fg(color).add_modifier(Modifier::BOLD),
                 ),
                 s(
-                    format!("  · turn {} · session ${:.2}", live.turn, live.cost),
+                    format!("  · turn {} · session {}", live.turn, live.session_cost()),
                     dim(),
                 ),
             ]]
         }
+        // chela#871 R2: a usage-less call (a summariser side call too) is unknown spend.
+        "provider_usage" => {
+            live.cost_partial |= v["usage_missing"].as_bool().unwrap_or(false);
+            vec![vec![s("[provider_usage]".to_string(), dim())]]
+        }
         "task_end" => {
+            let added = close_marks_partial(live, &v, "cost_usd", live.task_counted);
+            let process = live.process_counted;
+            live.process_counted = (process.0 + added.0, process.1 + added.1);
+            live.task_counted = (0.0, 0);
             let turns = v.get("turns").and_then(Value::as_u64).unwrap_or(0);
-            let cost = v.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+            let cost = cost_label(v.get("cost_usd").and_then(Value::as_f64), usage_partial(&v));
             let dur = v
                 .get("duration_secs")
                 .and_then(Value::as_f64)
@@ -631,7 +722,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 ),
                 s(
                     format!(
-                        "· {turns} turns · {} tools · {dur:.1}s · ${cost:.2}",
+                        "· {turns} turns · {} tools · {dur:.1}s · {cost}",
                         live.task_tools
                     ),
                     dim(),
@@ -647,10 +738,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ),
             fg(Color::Red),
         )]],
-        "process_end" => vec![vec![s(
-            format!("process end · exit {}", str_of(&v, "exit_code")),
-            dim(),
-        )]],
+        "process_end" => {
+            close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
+            (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
+            vec![vec![s(
+                format!("process end · exit {}", str_of(&v, "exit_code")),
+                dim(),
+            )]]
+        }
         "input_rejected" => {
             let count = v.get("count").and_then(Value::as_u64).unwrap_or(0);
             let bytes = v.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -1004,6 +1099,219 @@ mod tests {
         assert!(text.contains("2 tools"));
         assert!(text.contains("12.5s"));
         assert!(text.contains("0.42"));
+    }
+
+    /// chela#871: a turn with calls and no cost makes the running total partial — `n/a` while
+    /// nothing was priced, `$X + n/a` after — never a silent `$0.00`.
+    #[test]
+    fn turn_end_without_cost_marks_running_total_unknown() {
+        let mut live = Live::default();
+        assert_eq!(live.session_cost(), "$0.00", "no turn yet: nothing spent");
+        let out = line(
+            r#"{"type":"turn_end","stop_reason":"done","usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":1,"usage_missing_calls":0,"unpriced_calls":1}}"#,
+            &mut live,
+        );
+        assert!(plain(&out).contains("session n/a"), "{}", plain(&out));
+        let out = line(
+            r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.25,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":1,"usage_missing_calls":0}}"#,
+            &mut live,
+        );
+        assert!(
+            plain(&out).contains("session $0.25 + n/a"),
+            "{}",
+            plain(&out)
+        );
+        let mut exact = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.5,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":1,"usage_missing_calls":0}}"#,
+            &mut exact,
+        );
+        assert_eq!(exact.session_cost(), "$0.50");
+        let mut missing = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.5,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":2,"usage_missing_calls":1}}"#,
+            &mut missing,
+        );
+        assert_eq!(missing.session_cost(), "$0.50 + n/a");
+    }
+
+    /// chela#871 R2 (codex AC7): the running status follows every counted call, not only
+    /// `turn_end` — a usage-less side call after the last turn, or a close whose counters
+    /// count one, makes it partial; a zero-call `0.0` close adds no priced `$0.00` part.
+    #[test]
+    fn side_calls_and_closes_keep_the_running_status_honest() {
+        const PRICED: &str = r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.02,"usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":0}}"#;
+        let mut live = Live::default();
+        line(PRICED, &mut live);
+        assert_eq!(live.session_cost(), "$0.02");
+        line(
+            r#"{"type":"provider_usage","side_call":true,"usage_missing":true}"#,
+            &mut live,
+        );
+        assert_eq!(
+            live.session_cost(),
+            "$0.02 + n/a",
+            "summariser without usage"
+        );
+
+        let mut closed = Live::default();
+        line(PRICED, &mut closed);
+        line(
+            r#"{"type":"process_end","tasks_completed":1,"total_cost_usd":0.02,"duration_secs":1.0,"exit_code":0,"usage":{"calls":2,"usage_missing_calls":1,"unpriced_calls":0}}"#,
+            &mut closed,
+        );
+        assert_eq!(
+            closed.session_cost(),
+            "$0.02 + n/a",
+            "process close counters"
+        );
+
+        let mut unknown = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","usage":{"calls":1,"usage_missing_calls":1,"unpriced_calls":0}}"#,
+            &mut unknown,
+        );
+        assert_eq!(unknown.session_cost(), "n/a");
+        line(
+            r#"{"type":"turn_end","stop_reason":"interrupted","cost_usd":0.0,"usage":{"calls":0,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut unknown,
+        );
+        assert_eq!(
+            unknown.session_cost(),
+            "n/a",
+            "a zero-call close prices nothing"
+        );
+    }
+
+    /// chela#871 R3 (codex AC7): a task or process close adds the priced side-call spend no
+    /// `turn_end` carried (a `/compact` after the last turn) — once, never the turns twice —
+    /// and a legacy `0.0` turn close with no `usage` adds no priced `$0.00` part.
+    #[test]
+    fn closes_add_side_call_spend_once() {
+        let mut live = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.20,"usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut live,
+        );
+        line(
+            r#"{"type":"task_end","task_number":1,"turns":1,"cost_usd":0.20,"usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut live,
+        );
+        assert_eq!(
+            live.session_cost(),
+            "$0.20",
+            "the turn is not counted twice"
+        );
+        line(
+            r#"{"type":"process_end","tasks_completed":1,"total_cost_usd":0.24,"duration_secs":1.0,"exit_code":0,"usage":{"calls":2,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut live,
+        );
+        assert_eq!(live.session_cost(), "$0.24", "the /compact after the task");
+
+        let mut task = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","cost_usd":0.20,"usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut task,
+        );
+        line(
+            r#"{"type":"task_end","task_number":1,"turns":1,"cost_usd":0.22,"usage":{"calls":2,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut task,
+        );
+        line(
+            r#"{"type":"process_end","tasks_completed":1,"total_cost_usd":0.22,"duration_secs":1.0,"exit_code":0,"usage":{"calls":2,"usage_missing_calls":0,"unpriced_calls":0}}"#,
+            &mut task,
+        );
+        assert_eq!(
+            task.session_cost(),
+            "$0.22",
+            "a side call inside the task, once"
+        );
+
+        let mut legacy = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","usage":{"calls":1,"usage_missing_calls":1,"unpriced_calls":0}}"#,
+            &mut legacy,
+        );
+        line(
+            r#"{"type":"turn_end","stop_reason":"interrupted","cost_usd":0.0}"#,
+            &mut legacy,
+        );
+        assert_eq!(
+            legacy.session_cost(),
+            "n/a",
+            "a legacy 0.0 close prices nothing"
+        );
+
+        // R4 (codex AC7): five unpriced calls, then a priced zero-token summariser: the
+        // close's counters price a call its turns did not, although it adds $0.00.
+        let mut zero = Live::default();
+        for _ in 0..5 {
+            line(
+                r#"{"type":"turn_end","stop_reason":"done","usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":1}}"#,
+                &mut zero,
+            );
+        }
+        assert_eq!(zero.session_cost(), "n/a");
+        line(
+            r#"{"type":"process_end","tasks_completed":0,"total_cost_usd":0.0,"duration_secs":1.0,"exit_code":0,"usage":{"calls":6,"usage_missing_calls":0,"unpriced_calls":5}}"#,
+            &mut zero,
+        );
+        assert_eq!(
+            zero.session_cost(),
+            "$0.00 + n/a",
+            "a priced $0.00 side call"
+        );
+
+        // Float noise: a close that re-sums its turns' costs adds nothing and prices no call
+        // its turns did not.
+        let mut resum = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","usage":{"calls":1,"usage_missing_calls":1,"unpriced_calls":0}}"#,
+            &mut resum,
+        );
+        line(
+            r#"{"type":"task_end","task_number":1,"turns":1,"cost_usd":0.00000000000000001,"usage":{"calls":1,"usage_missing_calls":1,"unpriced_calls":0}}"#,
+            &mut resum,
+        );
+        assert_eq!(resum.session_cost(), "n/a", "noise prices nothing");
+        assert!(!resum.cost_priced, "no call priced");
+
+        // R5 (codex suggestion a): float noise. The close's counters price a call beyond
+        // the turns (an unpriced turn, then a priced zero-token side call), so `cost_priced`
+        // is set either way and only the 1e-9 floor keeps ~1e-17 out of the running sum.
+        let mut noise = Live::default();
+        line(
+            r#"{"type":"turn_end","stop_reason":"done","usage":{"calls":1,"usage_missing_calls":0,"unpriced_calls":1}}"#,
+            &mut noise,
+        );
+        line(
+            r#"{"type":"task_end","task_number":1,"turns":1,"cost_usd":0.00000000000000001,"usage":{"calls":2,"usage_missing_calls":0,"unpriced_calls":1}}"#,
+            &mut noise,
+        );
+        assert_eq!(
+            noise.session_cost(),
+            "$0.00 + n/a",
+            "the side call is priced"
+        );
+        assert_eq!(noise.cost, 0.0, "noise adds nothing to the sum");
+    }
+
+    /// chela#871: a task_end that logs no cost renders `n/a`, a partial one `+ n/a`.
+    #[test]
+    fn task_end_without_cost_renders_na() {
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"task_end","task_number":1,"turns":1,"duration_secs":1.0,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":1,"usage_missing_calls":0,"unpriced_calls":1}}"#,
+            &mut live,
+        );
+        let text = plain(&out);
+        assert!(text.contains("· n/a"), "{text}");
+        assert!(!text.contains("$0.00"), "{text}");
+        let out = line(
+            r#"{"type":"task_end","task_number":2,"turns":1,"cost_usd":1.5,"duration_secs":1.0,"usage":{"input_tokens":5,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"calls":2,"usage_missing_calls":0,"unpriced_calls":1}}"#,
+            &mut live,
+        );
+        assert!(plain(&out).contains("$1.50 + n/a"), "{}", plain(&out));
     }
 
     #[test]

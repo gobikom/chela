@@ -37,7 +37,9 @@ use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use chela_kernel::{ApiClient, ApiRequest, PingContext, RuntimeError, StreamOutcome, TaskState};
+use chela_kernel::{
+    ApiClient, ApiRequest, FailedCall, PingContext, RuntimeError, StreamOutcome, TaskState,
+};
 
 use crate::provider::ProviderKind;
 
@@ -624,6 +626,19 @@ impl FallbackApiClient {
 impl ApiClient for FallbackApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         self.try_active(&request)
+    }
+
+    /// chela#869 R1: every candidate's failed attempts (the retries above included), each
+    /// named with the model it was sent to.
+    fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        let mut calls = Vec::new();
+        for model in self.groups.iter_mut().flat_map(|group| &mut group.models) {
+            for mut call in model.client.take_failed_calls() {
+                call.model.get_or_insert_with(|| model.model_name.clone());
+                calls.push(call);
+            }
+        }
+        calls
     }
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
@@ -2030,6 +2045,68 @@ mod tests {
         let mut fb = wrapper(vec![glm.clone()], vec![1], RecordingSleeper::default());
         assert!(fb.stream(request()).is_err());
         assert_eq!(*glm.rollbacks.lock().unwrap(), 2, "3 attempts = 2 retries");
+    }
+
+    /// chela#869 R1: each retried attempt that failed mid-stream surfaces as a failed call
+    /// named with its candidate's model, so the runtime can count all three.
+    #[test]
+    fn failed_attempts_surface_as_calls_named_with_their_model() {
+        struct FailsMidStream(usize);
+        impl ApiClient for FailsMidStream {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                // A retried error, so the fallback makes all three attempts; each one
+                // reported usage before failing (as `message_start` does).
+                Err(err("status: 429 too many requests"))
+            }
+            /// The first attempt saw a `message_delta` (complete usage); the retries failed
+            /// after `message_start` alone, so the client reports them usage-missing (R2 I1).
+            /// This fake states what the Anthropic client reports, so the test covers only
+            /// the fallback's draining and naming and the `Spend::add` aggregation, not the
+            /// client's `message_delta` rule (`interrupt_drops_a_stalled_provider_stream_at_once`
+            /// and the bin's `failed_attempts_after_the_stream_opened_are_counted_calls` do).
+            fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+                let usage = Some(chela_context::TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    ..Default::default()
+                });
+                (0..std::mem::take(&mut self.0))
+                    .map(|i| FailedCall {
+                        model: None,
+                        usage: usage.filter(|_| i == 0),
+                    })
+                    .collect()
+            }
+        }
+        let mut fb = FallbackApiClient::new(
+            "anthropic".to_string(),
+            Box::new(FailsMidStream(0)),
+            "claude-opus-5".to_string(),
+        )
+        .with_sleeper(Box::new(RecordingSleeper::default()));
+        assert!(fb.stream(request()).is_err());
+        let calls = fb.take_failed_calls();
+        assert_eq!(calls.len(), 3, "every attempt was sent: {calls:?}");
+        assert!(calls
+            .iter()
+            .all(|c| c.model.as_deref() == Some("claude-opus-5")));
+        // The usage-missing attempts stay usage-missing through the fallback, so the spend
+        // they add is partial: priced for one call, unknown for two — never exact.
+        let mut spend = chela_context::Spend::default();
+        for call in &calls {
+            spend.add(call.usage, call.model.as_deref(), None);
+        }
+        assert_eq!(
+            (spend.calls, spend.priced_calls(), spend.usage_missing_calls),
+            (3, 1, 2),
+            "{calls:?}"
+        );
+        assert!(
+            spend.known_usd().is_some_and(|usd| usd > 0.0),
+            "partial, not unknown"
+        );
+        assert!(fb.take_failed_calls().is_empty(), "drained");
     }
 
     #[test]

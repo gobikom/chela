@@ -237,10 +237,166 @@ resume(session_id) -> session                           # reattach from SQLite s
     provider's own counts, or none and `usage_missing: true` when it sent no usage block.
     `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,
     `usage_missing_calls`, and `unpriced_calls` for counted calls a model without pricing
-    left out of every cost). A turn's `cost_usd` is priced from its own `usage`, and is
-    absent, never 0, when nothing was counted or the model has no pricing; task and process
-    costs sum their turns' costs. So every cost in the log is recomputable from counts in
-    the same log. Superset-compatible with
+    left out of every cost). Each call is priced at the model its `provider_usage` line
+    names (chela#868; a line naming none is unpriced — see Counting rules), with that model's own tiers
+    (chela#788: Haiku 5.5's long-prompt rate, version-parsed Opus tiers, dotted ids). A
+    turn's `cost_usd` sums its calls' costs; task and process costs sum their turns' costs.
+    So every cost in the log is recomputable from the `provider_usage` lines in the same log.
+  - **(chela#869) Unknown cost is never $0.** `cost_usd` on `turn_end`/`task_end` and
+    `total_cost_usd` on `process_end` are absent when the close made calls and none could
+    be priced (every counted call unpriced, or no call carried usage); a close with no call
+    at all costs a present `0.0`. A present cost covers priced calls only: when its `usage`
+    has `unpriced_calls` or `usage_missing_calls` > 0 it is partial, rendered `$X + n/a`
+    (absent: `n/a`) by the bin, `chela logs` and the TUI. The worker result's `cost`
+    (chela#880) reports the same task figure, `usd: null` when unknown, with the same two
+    counters. The kernel keeps the same per-call figure for the session store (chela#884):
+    an archived task's `cost_usd` is NULL when unknown, beside its `calls`,
+    `unpriced_calls` and `usage_missing_calls`, and the session row keeps the running spend
+    so a resumed session continues from it (chela#870) — a session saved before that
+    records none, and its restored calls stay unknown.
+  - **(chela#868/#869 R1) Counting rules.** A call with no model is unpriced everywhere
+    (bin ledger and kernel `Spend`) — this supersedes the plan's "model-less call priced at
+    the turn's model" rule; production always wraps the client in `FallbackApiClient`, whose
+    active model is always named. A provider attempt that fails counts as a call once its
+    stream has opened (HTTP 200, events begun); a connect failure or an HTTP error status
+    does not. An attempt that opened and then failed (mid-stream error, truncation retried
+    without streaming, a fallback hop) counts with its usage only when Anthropic sent a
+    `message_delta` (the billed output) before the failure; with `message_start` alone, or
+    on OpenAI/Codex (mid-stream errors carry none), it counts as `usage_missing`, so the
+    close is never an exact cost of a partial count. An interrupt counts once the request
+    was issued — on every client, even before the stream opened, since chela cannot tell
+    whether the provider already billed it — as `usage_missing` (or with the Anthropic
+    usage above); a request dropped because the turn was already interrupted does not
+    count. The non-streaming retry of a truncated Anthropic stream is a request of its own and
+    follows the same rule: once issued, a mid-body failure or an interrupt counts it as
+    `usage_missing`; an HTTP error status or a connect error does not (so a truncated stream
+    whose retry gets HTTP 400 is one call, `usage_missing`, for the opened stream alone).
+    The `agent/` subprocess follows the same rule: once the turn's user message was sent, a
+    failure or an interrupt is one `usage_missing` call, including one with no frame at all
+    (the 300 s stream timeout, EOF with a non-zero exit, a stdout read error). Not counted: a
+    spawn or initialize failure or an interrupt before the user message was sent (like a
+    connect error), and an `error` frame, a `result` frame with `is_error`, or a `<synthetic>`
+    `assistant` frame (the CLI's own API-error message) when no real model output (a
+    non-`<synthetic>` `assistant` frame, or a stream event of a real call) arrived at all in
+    the turn, the SDK's equivalent of an HTTP error status. This is decided when the turn
+    fails, not when the frame arrives: a `<synthetic>` frame followed by real output and then a
+    failure is a failed turn. An `is_error` result always ends the turn as an error carrying
+    its `result` text (else its `errors`, joined, else its subtype), never an answer; after
+    real model output it is a failed turn. A turn that ends in an error (rejected or failed)
+    drops the subprocess session; the next turn respawns it. A `<synthetic>` frame (an
+    `assistant` frame or a streamed `message_start`) is never model output — only a stream
+    event of a real call is — so a failing turn whose only model frames are `<synthetic>` is
+    rejected (0 calls, Err), whether it ends in an `is_error` result, a non-zero exit or a
+    clean EOF (there the error names the synthetic message's text — every text block and
+    streamed delta, sanitized and bounded — and is an auth failure if any of it reads as one);
+    a `<synthetic>` streamed message neither abandons its stream's open call nor
+    passes it its later events (they join no call until the next real `message_start`); its
+    usage is never the turn's usage or occupancy. Control, MCP, system and hook frames alone do
+    not change the outcome. Within an `agent/` turn each model call is its own counted call:
+    `assistant` frames are grouped by `message.id` (streamed partials of one message are one
+    call; its readings — `message_start`, `assistant`, `message_delta` — merge field by field
+    as the HTTP path merges them, a later non-zero field replacing and a zero never erasing;
+    `<synthetic>` CLI frames are skipped), and each call is priced at the model its frame
+    names, falling back to the active model only when it names none, with its own per-call
+    usage. A call whose frames carry no usage is `usage_missing`; explicit zeros are observed
+    usage and stay priced. A call is priced only if some reading of it reported its input side
+    (`input_tokens` or a cache field present, an explicit 0 included — a measurement; a reading
+    with any field present (not `null`) whose value does not parse as a token count — negative,
+    non-numeric, beyond `u32`, in an input, cache or output field — is no measurement, and the
+    call stays `usage_missing` from then on, so no earlier reading stands in for it — one
+    arriving after the call's final usage too, though it replaces no count; an
+    explicit `null` is an absent field): an `assistant` reading with no input side, for a call
+    none reported one for, is `usage_missing`, never priced on an absent input side. A
+    `stream_event` `message_start` opens its call with no usage (its usage is a placeholder) at
+    its model; only a `message_start` that names a model fixes it, and neither a later frame
+    nor a second `message_start` of that message replaces it; a `message_delta` usage is the
+    call's final usage, merged onto `message_start`'s input side as the HTTP path merges them,
+    so the call is real and priced at its `message_start` model, and a later `assistant` frame
+    of that message never replaces it. An earlier `assistant` reading (all-zero, or
+    output-only) never hides `message_start`'s input side. With no input side reported the
+    delta leaves the call `usage_missing` and is not final: a later complete `assistant` frame
+    of the message still gives its usage. A call's usage is final once a `message_delta` gave
+    it, or an `assistant` frame with its own `stop_reason` (or one arriving after the call
+    completed — the complete message). A `message_stop` or a `message_delta` stop reason
+    completes the call, but a stop with no usage of its own leaves a partial reading non-final.
+    A call's stream is its frames' `parent_tool_use_id` (CLI 2.1.317 sends `null` on every
+    `stream_event`, one main-thread stream); a `message_delta`/`message_stop` carries no
+    message id and belongs to its stream's current call, tracked by position, so an id-less
+    `message_start` is tracked too, and takes the id of its stream's next `assistant` frame
+    naming an unknown one (one call) while it is still open (neither completed nor with final
+    usage); else that frame is a call of its own. A second `message_start` on a stream whose
+    current call produced output but neither completed nor got a `message_delta` usage abandons
+    that call: it is a counted `usage_missing` call; one that only started stays a ghost (a
+    retry before output) — dropped only if the turn ends in a successful `result`: on a failed
+    turn or a clean EOF it stays a counted `usage_missing` call. An answered turn drops only a
+    call that only started (`message_start` followed by nothing: no content block, no
+    `message_delta`, no stop, no `assistant` frame — no usage-missing ghost); a call with
+    streamed content but no `message_delta` is kept, priced from its `assistant` reading when
+    one reported its input side, else `usage_missing`. A failed turn keeps a started call too.
+    A result-only call is at the ghosts' model when they name exactly one; when they name
+    several it has no model and is `usage_missing`. A turn that ends at a clean EOF with no
+    `result` keeps its started calls, and each stream's last call, unless its usage is final,
+    is `usage_missing` as on a failed turn. The ghost, `message_delta` and `message_stop`
+    handling applies only when the SDK sends `stream_event` frames. The `result` frame's usage
+    cannot say which call served it, so a turn with any (non-`<synthetic>`) model call never
+    uses it for pricing or for creating calls — no remainder, no cost-tail call. A turn with no
+    model call at all is one call at the `result` total only on the subprocess's first
+    `result`, and only if that total reports its input side with no unreadable field (else it
+    is one `usage_missing` call, and no context occupancy either — an input of 0 would silence
+    compaction; an `assistant` frame's usage is occupancy by the same test): on a reused
+    subprocess the SDK does not say whether a later total is
+    session-cumulative or per-turn, so a later turn with no model call is one `usage_missing`
+    call (never a delta against an earlier total, never an exact $0). A failed turn counts each
+    call it saw this way, each at its own model. A call whose usage is final keeps it; each
+    stream's last call (keyed by `parent_tool_use_id`) whose usage is not final when the turn
+    broke is `usage_missing`, even if a usage-less stop completed it (its usage may be a
+    partial reading). An earlier call of a stream was followed by another on it, so it had
+    completed and keeps its usage — including an `assistant`-only call (no `message_start`)
+    followed by a stream on the same stream key; with no call seen it is one `usage_missing`
+    call. Anthropic usage taken from `message_start` alone (no `message_delta`) is a
+    placeholder, never final, on any path: the client emits no `AssistantEvent::Usage` for it,
+    so the call is `usage_missing` (a `Usage` event is final usage by the client contract). A
+    Codex `response.completed` whose `usage` is absent, `null` or has no `input_tokens` /
+    `output_tokens` (including one with only `total_tokens` or only detail sub-objects) emits
+    no `Usage` either (OpenAI likewise: a `null` usage is none, and an object without token
+    counts does not parse), so the call is `usage_missing`, not zero tokens — as is one with a
+    present count that is no `u32` token count (negative, beyond `u32`, not a number). An HTTP
+    200 stream
+    that fails with an error frame (OpenAI `data: {"error": …}`, or a Codex data-only error
+    frame) is a mid-stream error like any other, whether its frames end in `\n\n` or
+    `\r\n\r\n`. A response that arrived but cannot be used (an empty HTTP 200 body, a stream
+    with no stop) still counts its call, with its usage and cost tail if it reported any. A
+    summariser call made between tasks (a `/compact` after a task closed) belongs to the next
+    task, in the bin ledger's task close and in that task's archive alike. The kernel drains
+    these from `ApiClient::take_failed_calls`, and a failed turn persists the session spend
+    like a successful one, so a one-shot run that errors resumes from its partial spend, not 0.
+    A compaction summariser answer without usage counts as `usage_missing`; one with a cost
+    tail (an `agent/` answer) counts the tail as its own call, as the turn loop does. The
+    worker result for a run that made no call (startup failure, an error before any call) is
+    exactly `usd: 0.0` (`CostSummary::ZERO`). `subagent_end` omits a partial child cost rather
+    than report it as exact. `chela logs` on a run with no `process_end` sums its `turn_end`
+    lines (honouring their counters) and marks the total partial (the row too, even when cut
+    before its first turn close) — before reading it, so a
+    tail with nothing priced (a zero-call turn) is unknown, never `$0.00 + n/a`. Its
+    `--summary` sums runs as
+    `CostTally` does: a zero-call run's `0.0` is no priced evidence, so an agent whose only
+    other runs are unknown reads `n/a` (JSON `null`), never `$0.00 + n/a`.
+    A pre-`usage` log's close (`total_cost_usd: 0.0`, no `usage` key) reads the same way, as
+    intended: its `0.0` is not a measurement either, so beside an unknown run it reads `n/a`; a
+    legacy close with a positive cost stays priced evidence. The text renderer
+    labels every close with the same `$X` / `$X + n/a` / `n/a` rule, and every error turn an
+    interactive session survives feeds its running total (the cost only: no turn line is drawn
+    for it); its `/status` and session end read the process total from the usage ledger, so
+    compaction and side calls are counted, and on a resumed session they keep the restored
+    calls of unknown cost (`$X + n/a`) while `process_end` stays process-scoped. The TUI's
+    running cost also turns partial on a
+    usage-missing `provider_usage` line or a close whose counters count one, and a zero-call
+    `0.0` close adds no `$0.00`. A `task_end` / `process_end` close adds only the spend its
+    turns have not already counted (side calls such as a priced `/compact`), never twice;
+    whether it prices a call is read from its counters beyond the priced calls its turns
+    counted, not from the dollars it adds (a priced zero-token call adds `$0.00`). A legacy
+    close without `usage` prices a call only when its cost is above 0 (TUI and `CostTally`
+    alike). Superset-compatible with
   `claude -p --output-format stream-json` where fields overlap; chela-specific events are
   additive so the existing multi-agents parser degrades gracefully.
   - **(chela#651 P1a) Framed sessions.** Every line carries an envelope `seq` (u64,

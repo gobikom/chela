@@ -124,8 +124,10 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     }
     // Claude list prices per generation (chela#766). Cache write is the 5-minute
     // rate (1.25x input), which is what chela's ephemeral cache_control uses.
-    if normalized.contains("haiku-5") {
-        // Haiku 5.5 rate for prompts of 100K tokens or fewer ($0.50 / $2.50 above).
+    // chela#788: dotted Claude ids (`opus-5.5`) price like dashed ones; glm keeps its dots.
+    let claude = normalized.replace("[1m]", "").replace('.', "-");
+    if claude.contains("haiku-5") {
+        // Haiku 5.5 rate for prompts of 100K tokens or fewer; above: `call_cost_usd`.
         return Some(ModelPricing {
             input_cost_per_million: 0.1,
             output_cost_per_million: 0.5,
@@ -133,7 +135,7 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
             cache_read_cost_per_million: 0.01,
         });
     }
-    if normalized.contains("haiku") {
+    if claude.contains("haiku") {
         return Some(ModelPricing {
             input_cost_per_million: 1.0,
             output_cost_per_million: 5.0,
@@ -141,42 +143,30 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
             cache_read_cost_per_million: 0.1,
         });
     }
-    if normalized.contains("opus-5-5") {
+    if claude.contains("opus") {
+        // chela#788: the tier follows the parsed version — 5.5 is $4 / $20, 4.5 and later
+        // $5 / $25, older or unversioned Opus $15 / $75.
+        let version = opus_version(&claude);
+        let (input, output, write, read) = match version {
+            Some((5, 5)) => (4.0, 20.0, 5.0, 0.2),
+            v if v >= Some((4, 5)) => (5.0, 25.0, 6.25, 0.5),
+            _ => (15.0, 75.0, 18.75, 1.5),
+        };
         return Some(ModelPricing {
-            input_cost_per_million: 4.0,
-            output_cost_per_million: 20.0,
-            cache_creation_cost_per_million: 5.0,
-            cache_read_cost_per_million: 0.2,
-        });
-    }
-    // Opus 4.5 through Opus 5: $5 / $25. Older Opus (3, 4, 4.1) falls through to $15 / $75.
-    if ["opus-5", "opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8"]
-        .iter()
-        .any(|tier| normalized.contains(tier))
-    {
-        return Some(ModelPricing {
-            input_cost_per_million: 5.0,
-            output_cost_per_million: 25.0,
-            cache_creation_cost_per_million: 6.25,
-            cache_read_cost_per_million: 0.5,
-        });
-    }
-    if normalized.contains("opus") {
-        return Some(ModelPricing {
-            input_cost_per_million: 15.0,
-            output_cost_per_million: 75.0,
-            cache_creation_cost_per_million: 18.75,
-            cache_read_cost_per_million: 1.5,
+            input_cost_per_million: input,
+            output_cost_per_million: output,
+            cache_creation_cost_per_million: write,
+            cache_read_cost_per_million: read,
         });
     }
     // Ahead of "sonnet-5": "sonnet-5-5".contains("sonnet-5") would match the 0.1x tier.
-    if normalized.contains("sonnet-5-5") {
+    if claude.contains("sonnet-5-5") {
         return Some(ModelPricing::sonnet_5_5());
     }
-    if normalized.contains("sonnet-5") {
+    if claude.contains("sonnet-5") {
         return Some(ModelPricing::sonnet_5());
     }
-    if normalized.contains("sonnet") {
+    if claude.contains("sonnet") {
         return Some(ModelPricing::sonnet());
     }
     // glm-5.3/5.2/5.1: confirmed z.ai pricing (https://docs.z.ai/guides/overview/pricing, 2026-09-26).
@@ -216,6 +206,136 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     None
 }
 
+/// chela#788: `(major, minor)` after the first `opus-`. Each component is its leading digits,
+/// so a glued suffix (`4-5:thinking`, `4-5@20251101`) does not hide the minor; a component of
+/// more than two digits is a date (`opus-4-20250514`), never a version.
+fn opus_version(id: &str) -> Option<(u32, u32)> {
+    let rest = &id[id.find("opus-")? + "opus-".len()..];
+    let mut parts = rest.split('-').map(|p| {
+        let digits = &p[..p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len())];
+        digits.parse::<u32>().ok().filter(|_| digits.len() <= 2)
+    });
+    let major = parts.next().flatten()?;
+    Some((major, parts.next().flatten().unwrap_or(0)))
+}
+
+/// Builtin Haiku 5 bills a prompt (input + cache write + cache read) over this many tokens at
+/// its long-prompt rate (chela#788).
+const HAIKU_5_LONG_PROMPT_TOKENS: u64 = 100_000;
+
+/// chela#788: one provider call's cost at `model`'s rates, and where the price came from;
+/// `None` for an unpriced model. Priced per call because Haiku 5's long-prompt tier applies to
+/// each request's own prompt size; a registry price is honoured flat, as declared.
+#[must_use]
+pub fn call_cost_usd(
+    usage: TokenUsage,
+    model: &str,
+    table: Option<&ModelTable>,
+) -> Option<(f64, PricingSource)> {
+    let (pricing, source) = call_pricing(usage, model, table)?;
+    let cost = usage
+        .estimate_cost_usd_with_pricing(pricing)
+        .total_cost_usd();
+    Some((cost, source))
+}
+
+/// The rates [`call_cost_usd`] applies to this one call.
+fn call_pricing(
+    usage: TokenUsage,
+    model: &str,
+    table: Option<&ModelTable>,
+) -> Option<(ModelPricing, PricingSource)> {
+    let (mut pricing, source) = pricing_for(model, table)?;
+    let prompt = u64::from(usage.input_tokens)
+        + u64::from(usage.cache_creation_input_tokens)
+        + u64::from(usage.cache_read_input_tokens);
+    if source == PricingSource::Builtin
+        && prompt > HAIKU_5_LONG_PROMPT_TOKENS
+        && model
+            .to_ascii_lowercase()
+            .replace('.', "-")
+            .contains("haiku-5")
+    {
+        pricing = ModelPricing {
+            input_cost_per_million: 0.5,
+            output_cost_per_million: 2.5,
+            cache_creation_cost_per_million: 0.625,
+            cache_read_cost_per_million: 0.05,
+        };
+    }
+    Some((pricing, source))
+}
+
+/// chela#884/#870: spend summed call by call, each at the model that served it, with the calls
+/// it could not price. `known_usd` is `None` — unknown, never $0 — when calls were made and
+/// none was priced; with `unpriced_calls` or `usage_missing_calls` > 0 a figure is partial.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spend {
+    pub usd: f64,
+    pub calls: u32,
+    pub usage_missing_calls: u32,
+    pub unpriced_calls: u32,
+}
+
+impl Spend {
+    /// `calls` calls of unknown cost: a restored session whose spend was never recorded.
+    #[must_use]
+    pub fn unknown(calls: u32) -> Self {
+        Self {
+            calls,
+            unpriced_calls: calls,
+            ..Self::default()
+        }
+    }
+
+    /// Adds one provider call (`None` = it carried no usage block) priced at `model`. A call
+    /// naming no model is unpriced, as in the bin ledger: no model is invented for it.
+    pub fn add(
+        &mut self,
+        usage: Option<TokenUsage>,
+        model: Option<&str>,
+        table: Option<&ModelTable>,
+    ) {
+        self.calls = self.calls.saturating_add(1);
+        let Some(usage) = usage else {
+            self.usage_missing_calls = self.usage_missing_calls.saturating_add(1);
+            return;
+        };
+        match model
+            .and_then(|m| call_cost_usd(usage, m, table))
+            .map(|(c, _)| c)
+        {
+            Some(c) => self.usd += c,
+            None => self.unpriced_calls = self.unpriced_calls.saturating_add(1),
+        }
+    }
+
+    #[must_use]
+    pub fn priced_calls(&self) -> u32 {
+        self.calls
+            .saturating_sub(self.usage_missing_calls)
+            .saturating_sub(self.unpriced_calls)
+    }
+
+    #[must_use]
+    pub fn known_usd(&self) -> Option<f64> {
+        (self.calls == 0 || self.priced_calls() > 0).then_some(self.usd)
+    }
+
+    /// The spend added since `start` (a bookmark taken from this same accumulator).
+    #[must_use]
+    pub fn since(&self, start: &Self) -> Self {
+        Self {
+            usd: (self.usd - start.usd).max(0.0),
+            calls: self.calls.saturating_sub(start.calls),
+            usage_missing_calls: self
+                .usage_missing_calls
+                .saturating_sub(start.usage_missing_calls),
+            unpriced_calls: self.unpriced_calls.saturating_sub(start.unpriced_calls),
+        }
+    }
+}
+
 impl TokenUsage {
     #[must_use]
     pub fn total_tokens(self) -> u32 {
@@ -253,17 +373,18 @@ impl TokenUsage {
 
     #[must_use]
     pub fn summary_lines_for_model(self, label: &str, model: Option<&str>) -> Vec<String> {
-        let pricing = model.and_then(pricing_for_model);
-        let cost = pricing.map_or_else(
-            || self.estimate_cost_usd(),
-            |pricing| self.estimate_cost_usd_with_pricing(pricing),
-        );
+        // chela#884 R1: the per-call pricing path; no model or an unpriced one is n/a, never
+        // an estimate at a default tier.
+        let cost = model
+            .and_then(|m| call_pricing(self, m, None))
+            .map(|(pricing, _)| self.estimate_cost_usd_with_pricing(pricing));
+        let usd = |pick: fn(UsageCostEstimate) -> f64| {
+            cost.map_or_else(|| "n/a".to_string(), |c| format_usd(pick(c)))
+        };
         let model_suffix =
             model.map_or_else(String::new, |model_name| format!(" model={model_name}"));
-        let pricing_suffix = if pricing.is_some() {
-            ""
-        } else if model.is_some() {
-            " pricing=estimated-default"
+        let pricing_suffix = if cost.is_none() && model.is_some() {
+            " pricing=unpriced"
         } else {
             ""
         };
@@ -275,16 +396,16 @@ impl TokenUsage {
                 self.output_tokens,
                 self.cache_creation_input_tokens,
                 self.cache_read_input_tokens,
-                format_usd(cost.total_cost_usd()),
+                usd(UsageCostEstimate::total_cost_usd),
                 model_suffix,
                 pricing_suffix,
             ),
             format!(
                 "  cost breakdown: input={} output={} cache_write={} cache_read={}",
-                format_usd(cost.input_cost_usd),
-                format_usd(cost.output_cost_usd),
-                format_usd(cost.cache_creation_cost_usd),
-                format_usd(cost.cache_read_cost_usd),
+                usd(|c| c.input_cost_usd),
+                usd(|c| c.output_cost_usd),
+                usd(|c| c.cache_creation_cost_usd),
+                usd(|c| c.cache_read_cost_usd),
             ),
         ]
     }
@@ -635,9 +756,138 @@ impl TokenBudget for UsageTracker {
 #[cfg(test)]
 mod tests {
     use super::{
-        context_window_for, context_window_for_model, pricing_for, pricing_for_model, ModelEntry,
-        ModelPricing, ModelTable, PricingSource,
+        call_cost_usd, context_window_for, context_window_for_model, pricing_for,
+        pricing_for_model, ModelEntry, ModelPricing, ModelTable, PricingSource, Spend,
     };
+
+    fn prompt(input: u32, cache_read: u32) -> TokenUsage {
+        TokenUsage {
+            input_tokens: input,
+            output_tokens: 1_000_000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: cache_read,
+        }
+    }
+
+    /// chela#788 item 1: Haiku 5 bills a prompt over 100K tokens (input + cache) at
+    /// $0.50 / $2.50; at or under 100K the base $0.10 / $0.50 rate holds.
+    #[test]
+    fn call_cost_prices_haiku_5_long_prompts_at_the_upper_tier() {
+        let cost = |u| call_cost_usd(u, "claude-haiku-5-5", None).map(|(c, _)| c);
+        let short = cost(prompt(100_000, 0)).expect("priced");
+        assert!((short - (0.01 + 0.5)).abs() < 1e-9, "{short}");
+        let long = cost(prompt(100_001, 0)).expect("priced");
+        assert!(
+            (long - (100_001.0 * 0.5 / 1e6 + 2.5)).abs() < 1e-9,
+            "{long}"
+        );
+        // Cache reads count toward the prompt size and bill at the long-prompt cache rate.
+        let cached = cost(prompt(1, 100_000)).expect("priced");
+        assert!(
+            (cached - (0.5 / 1e6 + 0.1 * 0.05 + 2.5)).abs() < 1e-9,
+            "{cached}"
+        );
+        // Other models are unaffected by prompt size.
+        let sonnet = call_cost_usd(prompt(200_000, 0), "claude-sonnet-5", None).unwrap();
+        assert!((sonnet.0 - (0.4 + 10.0)).abs() < 1e-9, "{sonnet:?}");
+        assert_eq!(call_cost_usd(prompt(1, 0), "no-such-model", None), None);
+    }
+
+    /// chela#788 item 2: the Opus tier follows the parsed version, not a fixed list.
+    #[test]
+    fn opus_tier_is_parsed_from_the_version() {
+        let input = |m: &str| pricing_for_model(m).map(|p| p.input_cost_per_million);
+        for m in [
+            "claude-opus-4-5",
+            "claude-opus-4-9",
+            "claude-opus-4-10",
+            "claude-opus-5",
+            "claude-opus-5-1",
+            "claude-opus-6",
+            "claude-opus-4-9-20270101",
+            "agent/claude-opus-4-6[1m]",
+            // chela#788 R1: a suffix glued to the minor still reads the minor.
+            "claude-opus-4.5:beta",
+            "claude-opus-4-5:thinking",
+            "claude-opus-4-5@20251101",
+            "claude-opus-4-10@20271101",
+        ] {
+            assert_eq!(input(m), Some(5.0), "{m}");
+        }
+        for m in ["claude-opus-5-5", "claude-opus-5-5-20270101"] {
+            assert_eq!(input(m), Some(4.0), "{m}");
+        }
+        for m in [
+            "claude-opus-4",
+            "claude-opus-4-1",
+            "claude-opus-4-20250514",
+            "claude-3-opus-20240229",
+            "claude-opus-4@20250514",
+            "opus",
+        ] {
+            assert_eq!(input(m), Some(15.0), "{m}");
+        }
+    }
+
+    /// chela#788 item 3: a dotted Claude id prices like its dashed form.
+    #[test]
+    fn dotted_claude_ids_price_like_dashed_ones() {
+        for (dotted, dashed) in [
+            ("claude-opus-5.5", "claude-opus-5-5"),
+            ("opus-4.10", "opus-4-10"),
+            ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+            ("claude-haiku-5.5", "claude-haiku-5-5"),
+        ] {
+            assert_eq!(
+                pricing_for_model(dotted),
+                pricing_for_model(dashed),
+                "{dotted}"
+            );
+        }
+        assert_eq!(
+            pricing_for_model("claude-opus-5.5").map(|p| p.input_cost_per_million),
+            Some(4.0)
+        );
+    }
+
+    /// chela#884: a spend is unknown (`None`), never $0, when calls were made and none was
+    /// priced; partial figures keep their counters.
+    #[test]
+    fn spend_known_usd_is_none_only_when_calls_but_none_priced() {
+        let call = TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(
+            Spend::default().known_usd(),
+            Some(0.0),
+            "no call is a real $0"
+        );
+        let mut s = Spend::default();
+        s.add(Some(call), Some("chatgpt-codex/gpt-6"), None);
+        s.add(None, Some("claude-sonnet-5"), None);
+        assert_eq!(s.known_usd(), None, "unpriced + missing only: unknown");
+        assert_eq!(
+            (s.calls, s.unpriced_calls, s.usage_missing_calls),
+            (2, 1, 1)
+        );
+        let start = s;
+        s.add(Some(call), Some("claude-sonnet-5-5"), None);
+        assert!((s.known_usd().expect("partial") - 2.0).abs() < 1e-9);
+        assert_eq!(s.priced_calls(), 1);
+        let task = s.since(&start);
+        assert_eq!(
+            (task.calls, task.unpriced_calls, task.priced_calls()),
+            (1, 0, 1)
+        );
+        assert!((task.usd - 2.0).abs() < 1e-9);
+        // A model-less call is unpriced, as in the bin ledger: no model is invented.
+        let mut none = Spend::default();
+        none.add(Some(call), None, None);
+        assert_eq!((none.known_usd(), none.unpriced_calls), (None, 1));
+        assert_eq!(Spend::unknown(3).known_usd(), None);
+        assert_eq!(Spend::unknown(0).known_usd(), Some(0.0));
+    }
 
     fn rate(n: f64) -> ModelPricing {
         ModelPricing {
@@ -1071,7 +1321,20 @@ mod tests {
             cache_read_input_tokens: 0,
         };
         let lines = usage.summary_lines_for_model("usage", Some("custom-model"));
-        assert!(lines[0].contains("pricing=estimated-default"));
+        assert!(lines[0].contains("estimated_cost=n/a"), "{lines:?}");
+        assert!(lines[0].contains("pricing=unpriced"));
+        assert!(lines[1].contains("cache_read=n/a"));
+        // chela#884 R1 (S5): Haiku 5's long-prompt tier applies here as on every surface.
+        let long = TokenUsage {
+            input_tokens: 100_001,
+            ..TokenUsage::default()
+        };
+        let lines = long.summary_lines_for_model("usage", Some("claude-haiku-5"));
+        let (want, _) = call_cost_usd(long, "claude-haiku-5", None).expect("priced");
+        assert!(
+            lines[0].contains(&format!("estimated_cost={}", format_usd(want))),
+            "{lines:?}"
+        );
     }
 
     #[test]
