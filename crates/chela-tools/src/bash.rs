@@ -486,12 +486,6 @@ struct CappedRun {
     notes: Vec<String>,
 }
 
-/// chela#910 T9 seam: counts every child spawn on the `bash` path, so a test can prove a
-/// refusal spawned nothing.
-#[cfg(test)]
-pub(crate) static BASH_SPAWN_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// Run `command`, capturing at most [`MAX_CAPTURED_OUTPUT_BYTES`] and killing it on either
 /// the byte cap or the deadline.
 ///
@@ -513,7 +507,7 @@ async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<Ca
         .process_group(0)
         .spawn()?;
     #[cfg(test)]
-    BASH_SPAWN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    tests::BASH_SPAWN_COUNT.with(|n| n.set(n.get() + 1));
 
     // ONE deadline, spanning the capture AND the reap.
     //
@@ -1346,6 +1340,47 @@ mod tests {
     thread_local! {
         /// See `off_linux_switch_applies`: set only by the test that exercises it.
         pub(super) static OFF_LINUX_SWITCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// chela#910 T9 seam: counts every child spawn on the `bash` path, so a test can
+        /// prove a refusal spawned nothing. chela#924: per THREAD, not per process. Every
+        /// `bash` entry point `block_on`s a current-thread runtime on the caller's thread,
+        /// so `run_capped` spawns — and counts — on the thread that asked; a spawn by any
+        /// other test, locked or not, lands in that test's own counter and can never fall
+        /// between this test's before/after reads. Pinned by
+        /// `spawn_count_ignores_other_threads_and_sees_this_one`.
+        pub(super) static BASH_SPAWN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// This thread's [`BASH_SPAWN_COUNT`].
+    fn bash_spawn_count() -> usize {
+        BASH_SPAWN_COUNT.with(std::cell::Cell::get)
+    }
+
+    /// chela#924: a spawn on ANOTHER thread between the two reads — what an unlocked
+    /// spawning test does — leaves this thread's count unchanged, and this thread's own
+    /// spawn moves it by exactly one (the counter is not simply blind). Deterministic:
+    /// the other thread is joined between the reads; no timing involved.
+    #[test]
+    fn spawn_count_ignores_other_threads_and_sees_this_one() {
+        // The lock keeps the env/probe-mutating tests from refusing these two runs.
+        let _guard = crate::test_env_lock();
+        let before = bash_spawn_count();
+        let other = std::thread::spawn(|| {
+            let start = bash_spawn_count();
+            let output = execute_bash(input("printf other")).expect("other thread runs");
+            assert_eq!(output.stdout, "other");
+            bash_spawn_count() - start
+        })
+        .join()
+        .expect("other thread");
+        assert_eq!(other, 1, "the spawning thread counts its own spawn");
+        assert_eq!(
+            bash_spawn_count(),
+            before,
+            "another thread's spawn leaked into this thread's count"
+        );
+        let output = execute_bash(input("printf own")).expect("own run");
+        assert_eq!(output.stdout, "own");
+        assert_eq!(bash_spawn_count(), before + 1, "this thread's spawn counts");
     }
 
     // Exercise the lower-level launcher fallback separately from the operator-facing
@@ -2478,9 +2513,9 @@ mod tests {
 
         // With the var: the same run refuses, and nothing is spawned.
         std::env::set_var("CHELA_REQUIRE_CONFINEMENT", "1");
-        let spawns_refusal = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let spawns_refusal = bash_spawn_count();
         let refused = run_requested_confinement(input("printf nope")).expect_err("must refuse");
-        let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let spawns_after = bash_spawn_count();
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         if let Some(value) = saved {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
@@ -2555,9 +2590,9 @@ mod tests {
         assert_eq!(warns, 1, "one stderr warning per process, not per call");
         for value in ["1", "maybe"] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
-            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_before = bash_spawn_count();
             let refused = execute_bash(input("printf nope")).expect_err("must refuse");
-            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_after = bash_spawn_count();
             std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
             assert_eq!(
                 refused.kind(),
@@ -2646,10 +2681,10 @@ mod tests {
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         for value in ["true", "YES", " 1\n", "on"] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
-            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_before = bash_spawn_count();
             let refused = run_requested_confinement(input("printf nope"))
                 .expect_err("every truthy spelling must refuse");
-            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_after = bash_spawn_count();
             std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
             assert_eq!(
                 refused.kind(),
@@ -2703,10 +2738,10 @@ mod tests {
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         for value in ["maybe", ""] {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
-            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_before = bash_spawn_count();
             let refused = run_requested_confinement(input("printf nope"))
                 .expect_err("an unrecognized value must refuse");
-            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_after = bash_spawn_count();
             std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
             assert_eq!(
                 refused.kind(),
@@ -2794,10 +2829,10 @@ mod tests {
         let _restore = RestoreEnvAndProbe::new(None, Some(reason));
         let value = std::ffi::OsStr::from_bytes(b"\xff\xfe");
         std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
-        let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let spawns_before = bash_spawn_count();
         let refused = run_requested_confinement(input("printf nope"))
             .expect_err("a non-UTF-8 value must refuse");
-        let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let spawns_after = bash_spawn_count();
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         assert_eq!(
             refused.kind(),
@@ -2859,10 +2894,10 @@ mod tests {
         // ever reach this state — and a second resolve is exactly what must not happen.
         let prior = crate::sandbox::force_probe_reason(None);
         let sequence = crate::sandbox::force_probe_sequence(vec![Some(reason.to_string()), None]);
-        let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let spawns_before = bash_spawn_count();
         let refused = run_requested_confinement(input("printf nope"))
             .expect_err("must refuse on the first verdict");
-        let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let spawns_after = bash_spawn_count();
         std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
         if let Some(value) = saved {
             std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
@@ -2902,10 +2937,10 @@ mod tests {
         ));
         let forced = "chela#910 t10: launcher not trusted";
         let (error, status, spawns) = crate::sandbox::with_forced_launcher_refusal(forced, || {
-            let spawns_before = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_before = bash_spawn_count();
             let error = run_requested_confinement(input("printf nope"))
                 .expect_err("a refused launcher is an Err");
-            let spawns_after = super::BASH_SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+            let spawns_after = bash_spawn_count();
             let status = super::preset_sandbox_status(
                 std::path::Path::new("/"),
                 Some(SandboxPreset::WorkspaceWrite),

@@ -108,7 +108,7 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 /// duration — the guess races the test's own CPU load, which is exactly what
 /// made `a1`/`a4` flaky under a concurrent `cargo test --workspace` run.
 fn mock(scripts: Vec<(Duration, String)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-    let (url, (received, _)) = spawn_mock(scripts, false);
+    let (url, (received, _)) = spawn_mock(scripts, false, None);
     (url, received)
 }
 
@@ -116,14 +116,57 @@ fn mock(scripts: Vec<(Duration, String)>) -> (String, Arc<std::sync::atomic::Ato
 /// arrival order, so a test can prove a line (the typed `STOP`) never
 /// reached the model.
 fn mock_recording(scripts: Vec<(Duration, String)>) -> (String, MockHandles) {
-    let (url, handles) = spawn_mock(scripts, true);
+    let (url, handles) = spawn_mock(scripts, true, None);
     (url, handles)
+}
+
+/// chela#843: a script step whose delay is `HOLD` answers only once the test
+/// calls [`Gate::release`] — an observed event, not a guessed time window.
+const HOLD: Duration = Duration::MAX;
+
+/// The bound on a `HOLD` step: past it the mock answers anyway, so a test
+/// that failed before releasing cannot leave chela hanging on the socket.
+const GATE_BOUND: Duration = Duration::from_secs(60);
+
+/// Holds `HOLD` steps until released.
+#[derive(Default)]
+struct Gate(Mutex<bool>, std::sync::Condvar);
+
+impl Gate {
+    fn release(&self) {
+        *self.0.lock().expect("gate") = true;
+        self.1.notify_all();
+    }
+
+    fn wait(&self) {
+        let guard = self.0.lock().expect("gate");
+        let (_guard, timeout) = self
+            .1
+            .wait_timeout_while(guard, GATE_BOUND, |released| !*released)
+            .expect("gate");
+        if timeout.timed_out() {
+            eprintln!("mock: HOLD step never released within {GATE_BOUND:?}; answering anyway");
+        }
+    }
+}
+
+/// [`mock_recording`] plus the [`Gate`] its `HOLD` steps wait on.
+fn mock_gated(scripts: Vec<(Duration, String)>) -> (String, MockHandles, Arc<Gate>) {
+    let gate = Arc::new(Gate::default());
+    let (url, handles) = spawn_mock(scripts, true, Some(Arc::clone(&gate)));
+    (url, handles, gate)
 }
 
 /// The received-request counter and the recorded request bodies.
 type MockHandles = (Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<String>>>);
 
-fn spawn_mock(scripts: Vec<(Duration, String)>, record: bool) -> (String, MockHandles) {
+/// A reply that starts with `HTTP/` is written as-is (a status other than 200);
+/// any other reply is an SSE body behind a 200 header.
+fn spawn_mock(
+    scripts: Vec<(Duration, String)>,
+    record: bool,
+    gate: Option<Arc<Gate>>,
+) -> (String, MockHandles) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let scripts = Arc::new(scripts);
@@ -134,11 +177,12 @@ fn spawn_mock(scripts: Vec<(Duration, String)>, record: bool) -> (String, MockHa
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let (scripts, n, received, bodies) = (
+            let (scripts, n, received, bodies, gate) = (
                 scripts.clone(),
                 n.clone(),
                 rx_count.clone(),
                 rx_bodies.clone(),
+                gate.clone(),
             );
             std::thread::spawn(move || {
                 if let Some(body) = read_request(&mut stream) {
@@ -153,11 +197,19 @@ fn spawn_mock(scripts: Vec<(Duration, String)>, record: bool) -> (String, MockHa
                         i
                     };
                     let (delay, reply) = &scripts[index];
-                    std::thread::sleep(*delay);
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
-                    );
+                    if *delay == HOLD {
+                        gate.as_ref().expect("a HOLD step needs mock_gated").wait();
+                    } else {
+                        std::thread::sleep(*delay);
+                    }
+                    let _ = if reply.starts_with("HTTP/") {
+                        stream.write_all(reply.as_bytes())
+                    } else {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                        )
+                    };
                 }
             });
         }
@@ -219,7 +271,13 @@ impl PlainSession {
     /// exec, mimicking a parent (e.g. agent-runner) that launched chela that
     /// way (AC-A5 / test A4).
     fn start(tag: &str, url: &str, ignore_terminal_signals: bool) -> Self {
-        Self::launch(tag, url, ignore_terminal_signals, None)
+        Self::launch(tag, url, ignore_terminal_signals, None, false)
+    }
+
+    /// chela#843: stderr on a PTY, so chela's tty-only acks (`steering: …`,
+    /// `no turn running; …`) are emitted — they name which branch ran.
+    fn start_stderr_tty(tag: &str, url: &str) -> Self {
+        Self::launch(tag, url, false, None, true)
     }
 
     fn launch(
@@ -227,8 +285,15 @@ impl PlainSession {
         url: &str,
         ignore_terminal_signals: bool,
         slave: Option<std::os::fd::OwnedFd>,
+        stderr_tty: bool,
     ) -> Self {
         let tty = slave.is_some();
+        let (stderr_source, stderr_master) = if stderr_tty {
+            let (master, slave) = open_pty();
+            (Stdio::from(slave), Some(master))
+        } else {
+            (Stdio::piped(), None)
+        };
         let sandbox = Sandbox::new(tag);
         let root = sandbox.0.clone();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
@@ -254,7 +319,7 @@ impl PlainSession {
         .env("ANTHROPIC_BASE_URL", url)
         .stdin(slave.map_or_else(Stdio::piped, Stdio::from))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(stderr_source);
         if tty {
             // chela#963: `reader_parked` counts the stdin thread's read bytes, so
             // that thread must read nothing but stdin. Without a fixed arena cap
@@ -288,7 +353,10 @@ impl PlainSession {
         drop(cmd); // closes the parent copy of a PTY slave
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout");
-        let mut stderr_pipe = child.stderr.take().expect("stderr");
+        let mut stderr_pipe: Box<dyn Read + Send> = match stderr_master {
+            Some(master) => Box::new(master),
+            None => Box::new(child.stderr.take().expect("stderr")),
+        };
         let stderr = Arc::new(Mutex::new(String::new()));
         let sink = stderr.clone();
         std::thread::spawn(move || {
@@ -1827,11 +1895,19 @@ fn s7_steer_mid_turn_is_injected_once_at_the_next_step() {
         !bodies[0].contains("fix X"),
         "the steer leaked into the first request"
     );
-    assert_eq!(bodies[1].matches("fix X").count(), 1, "reached once");
+    // chela#843: under load the injection boundary can legally land at
+    // iteration 3 instead of 2 — count across every later body, not bodies[1].
+    // Each body resends the history, so "once" is: first seen in one body,
+    // exactly once there, and carried with the prefix.
+    let first = bodies[1..]
+        .iter()
+        .position(|b| b.contains("fix X"))
+        .unwrap_or_else(|| panic!("the steer never reached the model: {bodies:?}"));
+    let carrier = &bodies[1 + first];
+    assert_eq!(carrier.matches("fix X").count(), 1, "reached once");
     assert!(
-        bodies[1].contains("[The user is steering this turn]"),
-        "the steer carries the steering prefix: {}",
-        bodies[1]
+        carrier.contains("[The user is steering this turn]"),
+        "the steer carries the steering prefix: {carrier}"
     );
     assert!(session.is_alive());
 }
@@ -2023,6 +2099,112 @@ fn s12_steer_over_fifo_is_silent_and_applied() {
     );
 }
 
+/// A non-retryable provider rejection (400 invalid_request_error).
+fn rejected_reply() -> String {
+    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+     {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"rejected\"}}"
+        .to_string()
+}
+
+const STEERING_PREFIX: &str = "[The user is steering this turn]";
+
+/// chela#843 (1), #842 R1: a steer offered while the turn's LAST request is
+/// in flight, when that request then fails non-retryably, is not lost: the
+/// turn ends `error`, and the leftover runs as the next prompt — verbatim,
+/// with no steering prefix — and the REPL stays alive. Deterministic: request
+/// 2 is held until the stderr ack proves the offer landed, so the steer can
+/// only be a leftover (no loop top follows), never an injection or an idle
+/// prompt; the leftover ack names the branch.
+#[test]
+fn s13_steer_left_over_by_an_errored_turn_runs_as_the_next_prompt() {
+    let (url, (received, bodies), gate) = mock_gated(vec![
+        bash_step(&sm("s13a"), "0"),
+        (HOLD, rejected_reply()),
+        (Duration::ZERO, text_sse("done")),
+    ]);
+    let mut session = PlainSession::start_stderr_tty("s13", &url);
+    session.send_line("run it");
+    wait_for_requests(&received, 2, Duration::from_secs(15));
+    session.send_line("/steer fix X");
+    let offered = session.stderr_contains("steering: will apply at next step", TURN_BOUND);
+    gate.release();
+    assert!(
+        offered,
+        "the steer was never offered: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.turn_end_with(TURN_BOUND, "error").is_some(),
+        "the rejected request did not end the turn as error"
+    );
+    assert!(
+        session.stderr_contains("steering arrived after the last step", TURN_BOUND),
+        "the leftover branch did not run: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        wait_task_start(&session, "fix X").is_some(),
+        "the leftover never ran as the next prompt (verbatim, no prefix)"
+    );
+    assert!(turn_end_stopped(&session), "the leftover prompt never ran");
+    assert_eq!(request_count(&received), 3, "one request for the leftover");
+    let bodies = bodies.lock().expect("bodies");
+    assert!(
+        !bodies[1].contains("fix X"),
+        "the steer leaked into the held request"
+    );
+    assert!(
+        bodies[2].contains("fix X"),
+        "the leftover never reached the model"
+    );
+    assert!(
+        !bodies[2].contains(STEERING_PREFIX),
+        "a leftover is a prompt, not steering: {}",
+        bodies[2]
+    );
+    assert!(session.is_alive(), "the errored turn killed the REPL");
+}
+
+/// chela#843 (2), #842 R1: `/steer hello` with no turn running is an ordinary
+/// prompt (plain_input's offer→Err branch): `task_start` carries `hello`, the
+/// body reaches the provider without the steering prefix, and the tty ack
+/// names the branch.
+#[test]
+fn s14_idle_steer_is_an_ordinary_prompt() {
+    let (url, (received, bodies)) = mock_recording(vec![(Duration::ZERO, text_sse("hi"))]);
+    let mut session = PlainSession::start_stderr_tty("s14", &url);
+    session.send_line("/steer hello");
+    assert!(
+        wait_task_start(&session, "hello").is_some(),
+        "an idle /steer did not run as the prompt"
+    );
+    assert!(
+        turn_end_stopped(&session),
+        "the idle steer's turn never ended"
+    );
+    assert!(
+        session.stderr_contains("no turn running; sent as a prompt", TURN_BOUND),
+        "the idle branch did not run: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert_eq!(request_count(&received), 1, "exactly one request");
+    let bodies = bodies.lock().expect("bodies");
+    assert!(
+        bodies[0].contains("hello"),
+        "the prompt never reached the model"
+    );
+    assert!(
+        !bodies[0].contains(STEERING_PREFIX),
+        "an idle steer must not carry the steering prefix: {}",
+        bodies[0]
+    );
+    assert!(
+        !bodies[0].contains("/steer"),
+        "the command word leaked into the prompt"
+    );
+    assert!(session.is_alive());
+}
+
 // chela#950: Escape in the plain tty interface. These tests give chela a real
 // PTY as stdin (`start_tty`) and type bytes at it, as a terminal would.
 
@@ -2090,7 +2272,7 @@ impl PlainSession {
         } else {
             slave
         };
-        let mut session = Self::launch(tag, url, false, Some(slave));
+        let mut session = Self::launch(tag, url, false, Some(slave), false);
         if drain {
             // Drain the tty echo so the master never back-pressures the child.
             let mut drain = master.try_clone().expect("clone master");
@@ -2922,6 +3104,32 @@ fn e25_a_closing_segment_over_the_cap_sends_nothing() {
 
 /// A path that reopens the PTY slave `fd`: through `/proc/self/fd` on Linux, by its
 /// device name elsewhere (chela#1008: no `/proc` on macOS).
+/// A fresh close-on-exec PTY pair: the master to read, the slave to hand a child.
+fn open_pty() -> (std::fs::File, std::os::fd::OwnedFd) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut m, mut s) = (0, 0);
+    // SAFETY: openpty fills two fresh fds; no termios/winsize/name requested.
+    let rc = unsafe {
+        libc::openpty(
+            &mut m,
+            &mut s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    for fd in [m, s] {
+        // SAFETY: fd is a fresh openpty fd; the child must not inherit it.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    // SAFETY: both fds are owned by this function from here on.
+    unsafe { (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
+}
+
 fn slave_path(fd: i32) -> String {
     #[cfg(target_os = "linux")]
     return format!("/proc/self/fd/{fd}");

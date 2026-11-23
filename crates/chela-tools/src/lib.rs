@@ -4403,6 +4403,143 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+/// chela#638: a private tmux server for one test, so tmux tests never touch an
+/// ambient or default socket (absent on cloud VMs; a matching ambient session
+/// would receive the test's input). `TMUX_TMPDIR` points at a fresh dir, `TMUX`
+/// and `TMUX_PANE` are unset, and a keep-alive session holds the server up for
+/// the test's life; Drop kills the server, waits (bounded) for its pid to exit,
+/// and restores all three variables. Hold `test_env_lock` across its whole life —
+/// the product code reaches tmux through the process environment.
+pub(crate) struct PrivateTmux {
+    dir: std::path::PathBuf,
+    pid: Option<u32>,
+    saved: [(&'static str, Option<std::ffi::OsString>); 3],
+}
+
+#[cfg(test)]
+impl PrivateTmux {
+    /// The keep-alive session. Not a prefix of any test session name (`-t` prefix-matches).
+    pub(crate) const KEEPALIVE: &'static str = "chela-keepalive";
+
+    /// `None` only when tmux is not installed: the caller prints a SKIP naming that.
+    /// A tmux that is installed but cannot start a server is a test failure, not a skip.
+    pub(crate) fn start() -> Option<Self> {
+        let installed = std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !installed {
+            return None;
+        }
+        let mut guard = Self::no_server();
+        let out = std::process::Command::new("tmux")
+            .args(["new-session", "-d", "-s", Self::KEEPALIVE, "sleep", "3600"])
+            .output()
+            .expect("run tmux new-session");
+        assert!(
+            out.status.success(),
+            "tmux is installed but the private server under {} did not start: {}",
+            guard.dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pid = guard.format(&format!("={}:", Self::KEEPALIVE), "#{pid}");
+        guard.pid = Some(pid.parse().expect("tmux server pid"));
+        Some(guard)
+    }
+
+    /// The same isolation with NO server: `TMUX_TMPDIR` names an empty dir, so
+    /// every tmux call in the test finds "no server" instead of an ambient one.
+    pub(crate) fn no_server() -> Self {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Short: the socket path (<dir>/tmux-<uid>/default) must fit sun_path (104 on macOS).
+        let dir = std::env::temp_dir().join(format!("ctmux-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("private TMUX_TMPDIR");
+        let saved = ["TMUX_TMPDIR", "TMUX", "TMUX_PANE"].map(|k| (k, std::env::var_os(k)));
+        std::env::set_var("TMUX_TMPDIR", &dir);
+        std::env::remove_var("TMUX");
+        std::env::remove_var("TMUX_PANE");
+        Self {
+            dir,
+            pid: None,
+            saved,
+        }
+    }
+
+    /// The private dir `TMUX_TMPDIR` points at while this guard lives.
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// The private server's pid (`None` for `no_server`).
+    pub(crate) fn server_pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Make this process look as if it runs inside `session` on the PRIVATE
+    /// server: `TMUX` (socket,pid,session) + `TMUX_PANE`, as tmux sets them in a
+    /// pane. Drop restores the caller's own values.
+    pub(crate) fn enter(&self, session: &str) {
+        let target = format!("={session}:");
+        let socket = self.format(&target, "#{socket_path},#{pid},#{session_id}");
+        let pane = self.format(&target, "#{pane_id}");
+        std::env::set_var("TMUX", socket.replacen(",$", ",", 1));
+        std::env::set_var("TMUX_PANE", pane);
+    }
+
+    fn format(&self, target: &str, format: &str) -> String {
+        let out = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-t", target, format])
+            .output()
+            .expect("run tmux display-message");
+        assert!(
+            out.status.success(),
+            "tmux display-message -t {target} failed"
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+#[cfg(test)]
+/// Whether `pid` is a live process (`kill -0`). Test-only.
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+impl Drop for PrivateTmux {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            // TMUX may name the private socket (`enter`); TMUX_TMPDIR does too.
+            let _ = std::process::Command::new("tmux")
+                .arg("kill-server")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            // Bounded: the server exits just after answering kill-server.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pid_alive(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if pid_alive(pid) {
+                eprintln!("PrivateTmux: server pid {pid} still alive 5s after kill-server");
+            }
+        }
+        for (key, saved) in &mut self.saved {
+            match saved.take() {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     /// chela#927: the real Codex client's fingerprint follows its auth
     /// store across `reload_credentials` — unchanged store, same
@@ -6800,6 +6937,10 @@ mod tests {
             // CI cannot assume — the session check is what makes the inject
             // safe, so refusing unknown sessions is the testable invariant.
             let _lock = super::super::test_env_lock();
+            // chela#638: never the ambient socket — a matching ambient session
+            // would receive the inject. With tmux absent the check still runs.
+            let _tmux = super::super::PrivateTmux::start()
+                .unwrap_or_else(super::super::PrivateTmux::no_server);
             let trusted = temp_dir("unknown-session");
             std::fs::create_dir_all(&trusted).expect("seed trusted root");
             let workspace = temp_dir("unknown-session-ws");
@@ -6934,7 +7075,11 @@ mod tests {
             );
 
             // S13/S2: a target that resolves to no exact live session is an
-            // error BEFORE any tmux delivery or reply dir creation.
+            // error BEFORE any tmux delivery or reply dir creation. chela#638:
+            // on a private server, so "no server" can never stand in for it.
+            let Some(_tmux) = private_tmux("unresolved-target half") else {
+                return;
+            };
             let ghost = "chela-send-test-no-such-session-6271";
             let error = run_agent_send(
                 &json!({"target": ghost, "message": "hello"}),
@@ -6981,11 +7126,11 @@ mod tests {
             // resolution succeeds (YAML maps the id to a live session) — the
             // refusal can only come from the self-send gate.
             let _lock = super::super::test_env_lock();
-            let name = unique_send_session();
-            if !create_send_session(&name) {
-                eprintln!("SKIP: no tmux server — self-send test");
+            let Some(_tmux) = private_tmux("self-send test") else {
                 return;
-            }
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
 
             let dir = std::env::temp_dir().join(format!(
                 "chela-send-self-{}-{}",
@@ -7035,11 +7180,11 @@ mod tests {
             // the message lands prefixed, the reply dir exists, the named
             // buffer is gone after delivery (-d), and delivered:true.
             let _lock = super::super::test_env_lock();
-            let name = unique_send_session();
-            if !create_send_session(&name) {
-                eprintln!("SKIP: no tmux server — delivery test");
+            let Some(_tmux) = private_tmux("delivery test") else {
                 return;
-            }
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
             // A shell prompt makes the pane accept and echo the pasted line.
             let _ = std::process::Command::new("tmux")
                 .args(["send-keys", "-t", &name, "Enter"])
@@ -7160,10 +7305,10 @@ mod tests {
             // regardless of what else the shared server holds (no reliance on
             // a teardown race between unrelated suites).
             let _lock = super::super::test_env_lock();
-            let name = unique_send_session();
-            if !create_send_session(&name) {
-                eprintln!("SKIP: no tmux server — roster test");
-            } else {
+            let tmux = private_tmux("roster test");
+            if tmux.is_some() {
+                let name = unique_send_session();
+                assert!(create_send_session(&name), "session on the private server");
                 let outcome = run_agent_list(&json!({}), chela_context::NO_TRUNCATION, None)
                     .expect("agent_list never errors")
                     .text;
@@ -7206,11 +7351,11 @@ mod tests {
             // dead is an Err naming it. (The mid-flight has-session gate
             // needs a two-step resolve-then-kill harness; tracked in #316.)
             let _lock = super::super::test_env_lock();
-            let name = unique_send_session();
-            if !create_send_session(&name) {
-                eprintln!("SKIP: no tmux server — dead-session test");
+            let Some(_tmux) = private_tmux("dead-session test") else {
                 return;
-            }
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
             // Kill BEFORE the send: resolution must then fail outright, which
             // covers the resolve-level half; the mid-flight gate is covered by
             // the pane-target failure below when the window vanishes.
@@ -7229,17 +7374,101 @@ mod tests {
             );
         }
 
+        /// chela#638 boundary: on the private server, killing the test's ONLY
+        /// session leaves the server up (the keep-alive holds it), so the send
+        /// still fails with "<name> not found" — never "tmux unavailable". The
+        /// session is invisible to the environment the test started with, and
+        /// Drop takes the private server down and restores that environment.
+        #[test]
+        fn private_tmux_server_outlives_a_killed_session_and_is_isolated() {
+            let _lock = super::super::test_env_lock();
+            let outer = ["TMUX_TMPDIR", "TMUX", "TMUX_PANE"].map(std::env::var_os);
+            // Every probe names a test-owned socket explicitly — never the default.
+            let tmux_at = |dir: &std::path::Path| {
+                let mut cmd = std::process::Command::new("tmux");
+                cmd.env("TMUX_TMPDIR", dir)
+                    .env_remove("TMUX")
+                    .env_remove("TMUX_PANE")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                cmd
+            };
+            let has_session = |name: &str, dir: &std::path::Path| {
+                tmux_at(dir)
+                    .args(["has-session", "-t", &format!("={name}")])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            let Some(tmux) = private_tmux("private-server boundary") else {
+                return;
+            };
+            let private_dir = tmux.dir().to_path_buf();
+            let pid = tmux.server_pid().expect("a started server has a pid");
+            // A second test-owned server stands in for "some other server".
+            let other_dir = std::env::temp_dir().join(format!("ctmux-o-{}", std::process::id()));
+            std::fs::create_dir_all(&other_dir).expect("other TMUX_TMPDIR");
+            let other_up = tmux_at(&other_dir)
+                .args(["new-session", "-d", "-s", "chela-other", "sleep", "60"])
+                .status()
+                .is_ok_and(|s| s.success());
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
+            let leaked = has_session(&name, &other_dir);
+            let _ = tmux_at(&other_dir).arg("kill-server").status();
+            let _ = std::fs::remove_dir_all(&other_dir);
+            assert!(other_up, "the second test-owned server started");
+            assert!(!leaked, "the private session leaked onto another server");
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &name])
+                .status();
+            assert!(
+                has_session(super::super::PrivateTmux::KEEPALIVE, &private_dir),
+                "killing the test session took the private server down"
+            );
+            let error = run_agent_send(
+                &json!({"target": name, "message": "too late"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("a killed session is an Err naming it");
+            assert!(
+                error.contains(&name) && error.contains("not found"),
+                "the private server must answer, not 'tmux unavailable': {error}"
+            );
+            drop(tmux);
+            // The pid, not the socket: Drop deletes the dir, which would hide a
+            // server that kill-server never stopped.
+            assert!(
+                !super::super::pid_alive(pid),
+                "Drop must kill the private server (pid {pid} still alive)"
+            );
+            assert_eq!(
+                ["TMUX_TMPDIR", "TMUX", "TMUX_PANE"].map(std::env::var_os),
+                outer,
+                "TMUX_TMPDIR / TMUX / TMUX_PANE restored"
+            );
+        }
+
         #[test]
         fn agent_send_self_session_route_is_refused() {
             // S10 by SESSION: target equals the live self session — refused
             // even though it resolves (the id route is tested elsewhere).
+            // chela#638: the self context is synthesized on a private server, so
+            // the refusal runs whether or not the caller is inside tmux.
             let _lock = super::super::test_env_lock();
-            let Some(self_sess) = super::super::agents::self_session() else {
-                eprintln!("SKIP: not inside tmux — self-session test");
+            let Some(tmux) = private_tmux("self-session test") else {
                 return;
             };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
+            tmux.enter(&name);
+            assert_eq!(
+                super::super::agents::self_session().as_deref(),
+                Some(name.as_str()),
+                "the synthesized TMUX/TMUX_PANE must resolve to the test session"
+            );
             let outcome = run_agent_send(
-                &json!({"target": self_sess, "message": "self hello"}),
+                &json!({"target": name, "message": "self hello"}),
                 chela_context::NO_TRUNCATION,
                 None,
             )
@@ -7257,6 +7486,9 @@ mod tests {
             // the result must SAY so — the note is the only observable of the
             // trigger without instrumenting tmux itself.
             let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("codex note test") else {
+                return;
+            };
             let name = unique_send_session();
             // A fake `codex-fake` binary on PATH so pane_current_command
             // reports it — no real codex needed.
@@ -7302,11 +7534,7 @@ mod tests {
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
-            if !ok {
-                eprintln!("SKIP: no tmux server — codex note test");
-                let _ = std::fs::remove_dir_all(&bin_dir);
-                return;
-            }
+            assert!(ok, "codex-fake session on the private server");
 
             // HOME to scratch: the reply dir must not touch the real tree.
             let scratch = std::env::temp_dir().join(format!(
@@ -7369,6 +7597,16 @@ mod tests {
                 }
                 let _ = std::fs::remove_dir_all(&self.scratch);
             }
+        }
+
+        /// chela#638: the test's private tmux server, or `None` after printing
+        /// the SKIP reason (tmux is not installed).
+        fn private_tmux(test: &str) -> Option<super::super::PrivateTmux> {
+            let tmux = super::super::PrivateTmux::start();
+            if tmux.is_none() {
+                eprintln!("SKIP: tmux not installed — {test}");
+            }
+            tmux
         }
 
         fn unique_send_session() -> String {

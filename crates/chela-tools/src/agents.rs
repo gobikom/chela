@@ -470,9 +470,9 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Serialise every tmux-touching test: they share one real tmux server
-    /// and one process-wide env, and cargo runs tests in parallel threads.
-    static TMUX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Every tmux-touching test holds `crate::test_env_lock()`: they share one
+    // process-wide env with lib.rs's agent_send tests, whose private server
+    // (chela#638) points TMUX_TMPDIR elsewhere for the life of a test.
 
     fn tmux_available() -> bool {
         std::process::Command::new("tmux")
@@ -647,35 +647,22 @@ mod tests {
 
     #[test]
     fn list_agents_without_tmux_reports_none_available() {
-        let _lock = TMUX_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let saved = std::env::var_os("TMUX");
-        std::env::remove_var("TMUX");
-
+        let _lock = crate::test_env_lock();
+        // chela#638: a controlled EMPTY socket, never the default one — an
+        // ambient server's sessions would otherwise be listed and captured.
+        let _no_server = crate::PrivateTmux::no_server();
+        assert!(!tmux_available(), "no server behind the private socket");
         let agents = list_agents(None);
-        if tmux_available() {
-            // Server reachable: we exercised the real path; the exact roster
-            // is environment-dependent, so assert the shape, not the members.
-            assert!(agents.iter().all(|a| !a.platform.is_empty()));
-        } else {
-            assert!(agents.is_empty(), "no server → empty list, not panic");
-        }
-
-        if let Some(v) = saved {
-            std::env::set_var("TMUX", v);
-        }
+        assert!(agents.is_empty(), "no server → empty list, not panic");
     }
 
     #[test]
     fn resolve_and_delivery_paths_on_a_live_test_session() {
-        let _lock = TMUX_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !tmux_available() {
-            eprintln!("SKIP: no tmux server — resolve/live-path tests");
+        let _lock = crate::test_env_lock();
+        let Some(_tmux) = crate::PrivateTmux::start() else {
+            eprintln!("SKIP: tmux not installed — resolve/live-path tests");
             return;
-        }
+        };
         let name = unique_session("resolve");
         create_session(&name);
 
@@ -733,13 +720,11 @@ mod tests {
 
     #[test]
     fn list_agents_enriches_a_live_session_from_yaml() {
-        let _lock = TMUX_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !tmux_available() {
-            eprintln!("SKIP: no tmux server — enrichment test");
+        let _lock = crate::test_env_lock();
+        let Some(_tmux) = crate::PrivateTmux::start() else {
+            eprintln!("SKIP: tmux not installed — enrichment test");
             return;
-        }
+        };
         let name = unique_session("enrich");
         create_session(&name);
 
@@ -786,13 +771,11 @@ mod tests {
 
     #[test]
     fn idle_detection_reads_the_pane_last_line() {
-        let _lock = TMUX_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !tmux_available() {
-            eprintln!("SKIP: no tmux server — idle test");
+        let _lock = crate::test_env_lock();
+        let Some(_tmux) = crate::PrivateTmux::start() else {
+            eprintln!("SKIP: tmux not installed — idle test");
             return;
-        }
+        };
 
         // Case 1 — blank pane: a `sleep` pane emits nothing; empty capture is
         // the "nothing running" signal and must read as idle.
@@ -859,9 +842,7 @@ mod tests {
 
     #[test]
     fn self_session_is_none_outside_tmux_env() {
-        let _lock = TMUX_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = crate::test_env_lock();
         let saved = std::env::var_os("TMUX");
         std::env::remove_var("TMUX");
         assert_eq!(self_session(), None, "no TMUX env → no self session");
