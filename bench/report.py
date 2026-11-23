@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 """Summarise bench campaign JSONL into markdown (chela#766).
 
-    python3 bench/report.py results/<campaign>.jsonl [...] [--arms claude-code] [--allow-unfair]
+    python3 bench/report.py results/<campaign>.jsonl [...] [--arms claude-code] [--allow-mixed]
 
 Per task x arm pass counts, per-arm totals, wall median/p95, tokens, cost and cache-hit %, and
 the paired deltas between each pair of neighbouring --arms (labelled harness or model gap only
 for a known pair). Skipped and errored runs (load gate, env_missing, harness error) are excluded
 from the counts, counted per arm and listed.
 
-Input is validated per line (passed, task_id, rep, harness, numeric fields) and fails with
-file:line. A record with no rep (files before November 2026) is counted but never paired. An arm
-with no counted run, a file that does not end with a complete campaign_end trailer, and records
-whose diff was withheld or redacted are warned about at the top; an arm with no counted run also
-makes the exit code non-zero.
+Input is validated per line and fails with file:line: passed, task_id, rep, harness and the
+numeric fields; the comparison keys by type (turn_cap a positive integer, the timeout a finite
+positive number, hashes 64 hex digits, sandbox and stream_data_complete booleans, models
+non-empty strings; null means unknown and weakens the run); no duplicate key and no bare
+NaN/Infinity; a row holding campaign_end must be exactly run.py's trailer, counts consistent. A
+record with no rep (files before November 2026) is counted but never paired. A file that does
+not end with a complete campaign_end trailer and records whose diff was withheld or redacted are
+warned about at the top. An arm with no counted run stops the report; with --allow-mixed it is
+warned about at the top and the exit code is still non-zero.
 
-The report does not yet check that a comparison is fair (that the arms agree on caps, models
-and binaries, and that no run was weakened). That gate is chela#777. Until it ships, a report
-over two or more arms stops unless --allow-unfair is given, and every report starts with a
-banner saying its comparisons are unverified.
+Fair-comparison invariant (chela#777): (a) all counted runs agree on turn_cap and sandbox, and
+counted runs of one task agree on its timeout, task hash and fixture hash; (b) within an arm,
+counted runs agree on harness_sha256, model and model_reported (an absent key differs from a
+null one); (c) no counted run carries a weakening signal or a key this file does not classify; a
+claude-code* or chela* run without both model identities is weakened. Otherwise the report stops (exit
+non-zero); --allow-mixed prints it under a MIXED banner with the weakened runs and the keys that
+differ listed. The gate applies to every report, one arm included.
 """
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -35,14 +43,150 @@ GAP_LABELS = {("claude-code", "chela-native"): "harness gap",
 NUMERIC_FIELDS = ("wall_secs", "cost_usd", "subagent_cost_usd", "stall_events")
 NUM_MAX = 10 ** 15  # as run.py: a larger value is malformed (it would overflow float sums)
 NOISE_BAND_PP, NOISE_BAND_REPS = 6, 3  # measured in chela#766
-BANNER = ("**UNVERIFIED: fairness checks are not implemented (chela#777). Runs are not checked "
-          "for matching caps, models or binaries, or for weakened measurements. Do not publish "
-          "these comparisons.**")
+
+# Every key run.py writes into a run record is in exactly one class (chela#775 R2, #777), so a
+# new driver signal cannot be dropped silently: an unclassified key on a counted run weakens it.
+METRIC_KEYS = {"passed", "wall_secs", "tokens", "cost_usd", "subagent_cost_usd", "cache_hit_pct",
+               "api_calls"}
+EXCLUSION_KEYS = {"skipped", "error"}  # the run leaves the counts and is listed
+INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harness_version",
+             "load1_at_start", "fixture_claude_files", "edit_diff", "stream_event_counts",
+             "heartbeat_max_interval_s", "scope_exempt_changes", "scope_exempt_count",
+             "scope_exempt_removed", "mcp_server_count", "skill_count", "metrics_source",
+             "api_calls_kind", "permission_denials", "traceback", "edit_diff_withheld",
+             "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep"}
+
+
+def _set(label):
+    return lambda v, r: label if v else None
+
+
+def _valued(label):
+    return lambda v, r: f"{label}={v}" if v else None
+
+
+def _known(label):
+    return lambda v, r: f"{label}=unknown" if v is None else None
+
+
+def _exit_code(v, r):
+    if isinstance(v, int) and not isinstance(v, bool) and v == 0:
+        return None
+    return f"harness_exit_code={'unknown' if v is None else v}"  # negative = killed by signal
+
+
+def _sandbox(v, r):
+    # True = sandboxed; False ran without it (--no-sandbox); missing = unknown. Only the dummy
+    # arm runs unsandboxed by design.
+    if v is True or (v is False and r.get("harness") == "dummy"):
+        return None
+    return f"sandbox={'unknown' if v is None else v}"
+
+
+def _sha(v, r):
+    return "harness_sha256=unknown" if not v and r.get("harness") != "dummy" else None
+
+
+def _model_arm(r):
+    """cc and chela arms run a configured model, so both identities are required there."""
+    return r.get("harness", "").startswith(("claude-code", "chela"))
+
+
+def _model(v, r):
+    return "model=missing" if v is None and _model_arm(r) else None
+
+
+def _model_reported(v, r):
+    if v is None:  # absent or null
+        return "model_reported=missing" if _model_arm(r) or r.get("model") is not None else None
+    m = r.get("model")
+    # type-strict: load() admits only strings here, and True == 1 must never read as agreement
+    return None if type(v) is type(m) and v == m else f"model_reported={v}"
+
+
+VERIFY_INCONCLUSIVE = ("VERIFY_TIMEOUT", "REJECTED_CMD", "UNREADABLE_AFTER_RUN",
+                       "EXEMPT_DIR_NOT_REMOVED")
+
+# Signals that a run, or a comparison, may not be fair. One table, four scopes: "run" entries
+# weaken the single record (check(value, record) -> label or None); "arm" entries take one value
+# across an arm's counted runs; "shared" entries one value across all counted runs; "task"
+# entries one value across the counted runs of one task.
+WEAKENING = [
+    ("config_not_empty", "run", _set("config_not_empty")),
+    ("config_unverified", "run", _set("config_unverified")),
+    ("init_malformed", "run", _set("init_malformed")),
+    ("metrics_partial", "run", _set("metrics_partial")),
+    ("metrics_missing", "run", _set("metrics_missing")),
+    ("usage_missing_calls", "run", _valued("usage_missing_calls")),
+    ("unpriced_calls", "run", _valued("unpriced_calls")),
+    ("subagent_cost_missing", "run", _valued("subagent_cost_missing")),
+    ("timed_out", "run", _set("timed_out")),
+    ("stall_events", "run", _valued("stall_events")),
+    ("harness_error", "run", _valued("harness_error")),
+    ("harness_exit_code", "run", _exit_code),
+    ("harness_reported_exit_code", "run",
+     lambda v, r: None if v in (None, 0) else f"harness_reported_exit_code={v}"),
+    ("harness_version_error", "run", _valued("harness_version_error")),
+    ("harness_sha256", "run", _sha),
+    ("stream_data_complete", "run", lambda v, r: "stream_incomplete" if v is False else None),
+    ("stream_parse_errors", "run", _valued("stream_parse_errors")),
+    ("stream_drain_error", "run", _set("stream_drain_error")),
+    ("sandbox", "run", _sandbox),
+    ("verify", "run", lambda v, r: f"verify={v}" if isinstance(v, str)
+     and v.startswith(VERIFY_INCONCLUSIVE) else None),
+    ("model", "run", _model),
+    ("model_reported", "run", _model_reported),
+    ("turn_cap", "run", _known("turn_cap")),
+    ("task_timeout_secs", "run", _known("task_timeout_secs")),
+    ("task_sha256", "run", _known("task_sha256")),
+    ("fixture_sha256", "run", _known("fixture_sha256")),
+    ("fixture_hash_incomplete", "run", _valued("fixture_hash_incomplete")),
+    ("scope_exempt_removed_before_verify", "run", _set("scope_exempt_removed_before_verify")),
+    ("unserializable_keys", "run", _set("unserializable_keys")),
+    ("unserializable_error", "run", _valued("unserializable_error")),
+    ("infra_signature", "run", _set("infra_signature")),
+    ("harness_sha256", "arm", None),
+    ("model", "arm", None),
+    ("model_reported", "arm", None),
+    ("turn_cap", "shared", None),
+    ("sandbox", "shared", None),
+    ("task_timeout_secs", "task", None),
+    ("task_sha256", "task", None),
+    ("fixture_sha256", "task", None),
+]
+WEAKENING_KEYS = {k for k, _, _ in WEAKENING}
+CLASSIFIED = METRIC_KEYS | EXCLUSION_KEYS | INFO_KEYS | WEAKENING_KEYS
 
 
 def _is_num(v):
     return (isinstance(v, (int, float)) and not isinstance(v, bool)
             and (isinstance(v, int) or math.isfinite(v)) and abs(v) <= NUM_MAX)
+
+
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _pos_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+HEX64 = re.compile(r"[0-9a-f]{64}")
+# What a comparison key holds when present and not null (null = unknown: a weakening, not a
+# stop). Equality alone is not enough: two runs that agree on "80" or "" agree on nothing.
+SCHEMA = {"turn_cap": (_pos_int, "a positive integer"),
+          "task_timeout_secs": (lambda v: _is_num(v) and v > 0, "a finite positive number"),
+          "task_sha256": (lambda v: isinstance(v, str) and HEX64.fullmatch(v), "64 hex digits"),
+          "fixture_sha256": (lambda v: isinstance(v, str) and HEX64.fullmatch(v),
+                             "64 hex digits"),
+          "harness_sha256": (lambda v: isinstance(v, str) and HEX64.fullmatch(v),
+                             "64 hex digits"),
+          "sandbox": (lambda v: isinstance(v, bool), "true or false"),
+          # run.py writes these only as ints (a bool would pass a == 0 test as a clean exit)
+          "harness_exit_code": (_int, "an integer"),
+          "harness_reported_exit_code": (_int, "an integer"),
+          "model": (lambda v: isinstance(v, str) and v.strip(), "a non-empty string"),
+          "model_reported": (lambda v: isinstance(v, str) and v.strip(), "a non-empty string")}
 
 
 def _invalid(rec):
@@ -65,7 +209,71 @@ def _invalid(rec):
     if tok is not None and (not isinstance(tok, dict)
                             or any(v is not None and not _is_num(v) for v in tok.values())):
         return "'tokens' must be an object of numbers"
+    for k, (ok, what) in SCHEMA.items():
+        if rec.get(k) is not None and not ok(rec[k]):
+            return f"'{k}' must be {what} (or null)"
+    if "stream_data_complete" in rec and not isinstance(rec["stream_data_complete"], bool):
+        return "'stream_data_complete' must be true or false"
     return None
+
+
+TRAILER_COUNTS = ("planned", "attempted", "counted", "skipped", "errored")
+TRAILER_KEYS = {"campaign_end", "complete", *TRAILER_COUNTS}
+
+
+def _bad_trailer(t):
+    """Why a row holding campaign_end is not exactly run.py's trailer, or None. A row is a
+    trailer only on an exact match: anything else (a run row with campaign_end added, a key a
+    future driver adds) stops, since skipping it would drop a run or a signal unseen."""
+    extra = sorted(set(t) - TRAILER_KEYS)
+    if extra:
+        return f"campaign_end row has keys a trailer does not: {', '.join(extra)}"
+    if t.get("campaign_end") is not True or not isinstance(t.get("complete"), bool):
+        return "campaign_end trailer needs campaign_end true and complete true or false"
+    if not all(isinstance(t.get(k), int) and not isinstance(t[k], bool) and t[k] >= 0
+               for k in TRAILER_COUNTS):
+        return f"campaign_end trailer needs {', '.join(TRAILER_COUNTS)} as integers >= 0"
+    if (t["attempted"] != t["counted"] + t["skipped"] + t["errored"]
+            or t["attempted"] > t["planned"]):
+        return "campaign_end trailer counts do not add up"
+    if t["complete"] != (t["attempted"] == t["planned"]):
+        return "campaign_end trailer 'complete' contradicts its counts"
+    return None
+
+
+def _driver_category(rec):
+    """The trailer category run.py counts a written row under (its campaign loop): not the
+    report's own view, which counts a late error as a run."""
+    return "skipped" if rec.get("skipped") else "errored" if rec.get("error") else "counted"
+
+
+def _unreconciled(t, seg):
+    """Why a trailer does not describe the rows since the previous trailer in its file, or None.
+    run.py writes one row per attempted run and then the trailer, so they must agree: a trailer
+    that claims rows the file lacks, or other categories, would certify runs nobody can see."""
+    if all(t[k] == seg[k] for k in seg):
+        return None
+    got = ", ".join(f"{k} {seg[k]}" for k in seg)
+    want = ", ".join(f"{k} {t[k]}" for k in seg)
+    return (f"campaign_end trailer claims {want}, but the rows since the previous trailer are "
+            f"{got} (rows missing, edited, or from an interrupted campaign without a trailer)")
+
+
+class _Ambiguous(ValueError):
+    pass
+
+
+def _no_dup_keys(pairs):
+    seen = set()
+    for k, _ in pairs:
+        if k in seen:  # json.loads keeps the last value: the first would vanish unseen
+            raise _Ambiguous(f"duplicate key {k!r}")
+        seen.add(k)
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise _Ambiguous(f"non-standard JSON constant {name}")
 
 
 def load(paths, notes=None):
@@ -73,24 +281,33 @@ def load(paths, notes=None):
     file lacks it or it shows fewer runs attempted than planned, a line is added to notes."""
     recs = []
     for p in paths:
-        trailers, last_is_trailer = [], False
+        trailers, last_is_trailer, seg = [], False, dict.fromkeys(TRAILER_COUNTS[1:], 0)
         for n, line in enumerate(Path(p).read_text().splitlines(), 1):
             if not line.strip():
                 continue
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as e:
+                rec = json.loads(line, object_pairs_hook=_no_dup_keys,
+                                 parse_constant=_no_constant)
+            except _Ambiguous as e:
+                sys.exit(f"report: {p}:{n}: {e}")
+            except ValueError as e:  # JSONDecodeError, or an integer past the parser's limit
                 sys.exit(f"report: {p}:{n}: bad JSON: {e}")
             if not isinstance(rec, dict):
                 sys.exit(f"report: {p}:{n}: not a JSON object")
-            last_is_trailer = rec.get("campaign_end") is True
+            last_is_trailer = "campaign_end" in rec
             if last_is_trailer:
+                why = _bad_trailer(rec) or _unreconciled(rec, seg)
+                if why:
+                    sys.exit(f"report: {p}:{n}: {why}")
                 trailers.append(rec)
+                seg = dict.fromkeys(seg, 0)
                 continue
             why = _invalid(rec)
             if why:
                 sys.exit(f"report: {p}:{n}: {why}")
             recs.append(rec)
+            seg["attempted"] += 1
+            seg[_driver_category(rec)] += 1
         if notes is None:
             continue
         if not trailers:
@@ -100,7 +317,7 @@ def load(paths, notes=None):
             notes.append(f"{p}: records after the last campaign_end trailer, so the last "
                          "campaign may have been interrupted")
         for t in trailers:
-            if not isinstance(t.get("planned"), int) or t.get("attempted") != t.get("planned"):
+            if not t["complete"]:
                 notes.append(f"{p}: campaign incomplete: {t.get('attempted')} of "
                              f"{t.get('planned')} planned runs attempted")
     return recs
@@ -118,8 +335,47 @@ def _md(v):
 
 FLAGS = (("edit_diff_withheld", "had a watched file holding an env_pass value; diff withheld"),
          ("withheld_fields", "had a text field holding a split env_pass value; field withheld"),
-         ("redacted_env", "had env_pass values redacted"),
-         ("scope_exempt_removed_before_verify", "failed verify after the exempt dirs were removed"))
+         ("redacted_env", "had env_pass values redacted"))
+
+
+def flags(r):
+    """The record's own signals that the run may not be a fair measurement."""
+    out = [label for key, scope, check in WEAKENING if scope == "run"
+           for label in [check(r.get(key), r)] if label]
+    return out + [f"unclassified_key={k}" for k in r if k not in CLASSIFIED]
+
+
+ABSENT = "<absent>"  # not json.dumps output, so never equal to a null or any value
+
+
+def _vals(runs, k):
+    return sorted({json.dumps(r[k], sort_keys=True) if k in r else ABSENT for r in runs})
+
+
+def mixed_arms(counted, arms):
+    """{arm: {key: values}} for each arm-scoped key with more than one value in the arm."""
+    out = {}
+    for a in arms:
+        runs = [r for r in counted if r["harness"] == a]
+        for k in (k for k, scope, _ in WEAKENING if scope == "arm"):
+            if len(_vals(runs, k)) > 1:
+                out.setdefault(a, {})[k] = _vals(runs, k)
+    return out
+
+
+def shared_mixed(counted):
+    """{key: values} for each shared key with more than one value across all counted runs, and
+    each task key with more than one value across one task's counted runs."""
+    out = {}
+    for k, scope, _ in WEAKENING:
+        if scope == "shared" and len(_vals(counted, k)) > 1:
+            out[k] = _vals(counted, k)
+        elif scope == "task":
+            for t in sorted({r["task_id"] for r in counted}, key=str):
+                vals = _vals([r for r in counted if r["task_id"] == t], k)
+                if len(vals) > 1:
+                    out[f"{k} (task {t})"] = vals
+    return out
 
 
 def empty_arms(recs, arms):
@@ -139,6 +395,10 @@ def _cost(r):
     return c + (s if isinstance(s, (int, float)) and not isinstance(s, bool) else 0)
 
 
+def _cost_complete(r):
+    return _cost(r) is not None and not r.get("subagent_cost_missing")
+
+
 def _p95(xs):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(round(0.95 * (len(xs) - 1))))]
@@ -148,10 +408,7 @@ def _passed(runs):
     return sum(1 for r in runs if r.get("passed"))
 
 
-def render(recs, arms, allow_unfair=False, notes=()):
-    if len(arms) >= 2 and not allow_unfair:
-        sys.exit("report: comparing arms needs the fairness checks of chela#777, which are not "
-                 "implemented; pass --allow-unfair for an unverified report, or --arms <one arm>")
+def render(recs, arms, allow_mixed=False, notes=()):
     counted = [r for r in recs if not _excluded(r) and r.get("harness") in arms]
     excluded = [r for r in recs if _excluded(r) and r.get("harness") in arms]
     other = [r for r in recs if r.get("harness") not in arms]
@@ -165,13 +422,32 @@ def render(recs, arms, allow_unfair=False, notes=()):
             sys.exit(f"report: duplicate record for task {key[0]} / {key[1]} / rep {key[2]}; "
                      "a rep must appear once (did --out append two campaigns?)")
         seen.add(key)
+    weakened = [r for r in counted if flags(r)]
+    mixed, shared = mixed_arms(counted, arms), shared_mixed(counted)
+    if (weakened or mixed or shared) and not allow_mixed:
+        # counts and key names only: a record value may hold anything the harness printed
+        why = ([f"{len(weakened)} counted run(s) weakened"] if weakened else []) + [
+            f"{a} runs disagree on {', '.join(ks)}" for a, ks in mixed.items()] + (
+            [f"counted runs disagree on {', '.join(sorted({k.split(' ')[0] for k in shared}))}"]
+            if shared else [])
+        sys.exit("report: the fair-comparison invariant (chela#777) does not hold: "
+                 + "; ".join(why) + "; pass --allow-mixed to report anyway")
+    empty = empty_arms(recs, arms)
+    if empty and not allow_mixed:  # no measurement to compare: no cross-arm table either
+        sys.exit(f"report: no counted run for {', '.join(empty)}; nothing to compare (pass "
+                 "--allow-mixed to see the report with the excluded runs listed)")
     tasks = sorted({r["task_id"] for r in counted} | {r["task_id"] for r in excluded}, key=str)
     by = {(t, a): [r for r in counted if r["task_id"] == t and r["harness"] == a]
           for t in tasks for a in arms}
     ex_by = {(t, a): sum(1 for r in excluded if r.get("task_id") == t and r.get("harness") == a)
              for t in tasks for a in arms}
 
-    out = ["# Bench campaign report", "", BANNER, ""]
+    out = ["# Bench campaign report", ""]
+    if weakened or mixed or shared:
+        out += [f"**MIXED: the fair-comparison invariant (chela#777) does not hold: "
+                f"{len(weakened)} weakened run(s), {len(mixed)} mixed arm(s), {len(shared)} "
+                "shared key(s) that differ; see the lists at the end. Do not publish these "
+                "comparisons.**", ""]
     warnings = [f"WARNING: {a} has no counted run "
                 f"({sum(1 for r in excluded if r['harness'] == a)} excluded)"
                 for a in empty_arms(recs, arms)] + [f"WARNING: {n}" for n in notes]
@@ -194,13 +470,14 @@ def render(recs, arms, allow_unfair=False, notes=()):
             cells.append(cell + (f" (+{x} excluded)" if x else ""))
         out.append(f"| {_md(t)} | " + " | ".join(cells) + " |")
 
-    cols = ["arm", "pass", "excluded", "wall median s", "wall p95 s", "input", "output",
-            "cache read", "cache creation", "cache hit %", "cost $", "metrics missing",
-            "excluded cost $"]
+    cols = ["arm", "pass", "excluded", "weakened", "wall median s", "wall p95 s", "input",
+            "output", "cache read", "cache creation", "cache hit %", "cost $", "$ per pass",
+            "metrics missing", "excluded cost $"]
     out += ["", "## Per-arm totals", "",
             "Tokens and cost are sums of what runs reported; a run with missing metrics adds "
             "nothing and is counted under \"metrics missing\". `-` means no run reported a value. "
-            "Whether a reported cost is complete is not checked (chela#777). \"excluded cost\" "
+            "`*` means some runs did not report a full cost (parent or subagent): cost $ is a "
+            "lower bound, and $ per pass uses only the runs with a full cost. \"excluded cost\" "
             "is what excluded (errored) runs reported before failing; it is not in \"cost\".", "",
             "| " + " | ".join(cols) + " |", "|---" * len(cols) + "|"]
     for a in arms:
@@ -210,7 +487,7 @@ def render(recs, arms, allow_unfair=False, notes=()):
                     if c is not None]
         ex_cell = f"{sum(ex_costs):.4f}" if ex_costs else "-"
         if not runs:
-            out.append(f"| {a} | 0/0 | {n_ex} |" + " - |" * (len(cols) - 4) + f" {ex_cell} |")
+            out.append(f"| {a} | 0/0 | {n_ex} | 0 |" + " - |" * (len(cols) - 5) + f" {ex_cell} |")
             continue
         walls = [r["wall_secs"] for r in runs if isinstance(r.get("wall_secs"), (int, float))]
         with_tok = [r["tokens"] for r in runs if isinstance(r.get("tokens"), dict)]
@@ -219,7 +496,12 @@ def render(recs, arms, allow_unfair=False, notes=()):
         denom = tok["input"] + tok["cache_read"] + tok["cache_creation"]
         hit = f"{100.0 * tok['cache_read'] / denom:.1f}" if denom else "-"
         costs = [c for c in (_cost(r) for r in runs) if c is not None]
-        cost_cell = f"{sum(costs):.4f}" if costs else "-"
+        full = [r for r in runs if _cost_complete(r)]
+        star = "*" if len(full) < len(runs) else ""
+        cost_cell = f"{sum(costs):.4f}{star}" if costs else "-"
+        per_pass = (f"{sum(_cost(r) for r in full) / _passed(full):.4f}{star}"
+                    if costs and _passed(full) else "-")
+        n_weak = sum(1 for r in runs if flags(r))
         missing = sum(1 for r in runs if r.get("metrics_missing"))
         part = f" ({len(walls)} of {len(runs)} runs)" if len(walls) < len(runs) else ""
         wall = (f"{statistics.median(walls):.1f}{part} | {_p95(walls):.1f}{part}" if walls
@@ -227,13 +509,13 @@ def render(recs, arms, allow_unfair=False, notes=()):
         tok_cells = (" | ".join(str(tok[k]) for k in ("input", "output", "cache_read",
                                                      "cache_creation"))
                      if with_tok else "- | - | - | -")
-        out.append(f"| {a} | {_passed(runs)}/{len(runs)} | {n_ex} | {wall} | {tok_cells} | "
-                   f"{hit} | {cost_cell} | {missing} | {ex_cell} |")
+        out.append(f"| {a} | {_passed(runs)}/{len(runs)} | {n_ex} | {n_weak} | {wall} | "
+                   f"{tok_cells} | {hit} | {cost_cell} | {per_pass} | {missing} | {ex_cell} |")
 
     if len(arms) >= 2:
         pairs = [(i, i + 1, GAP_LABELS.get((arms[i], arms[i + 1]))) for i in range(len(arms) - 1)]
         heads = [f"{arms[i]} − {arms[j]} ({what + ', ' if what else ''}pp)" for i, j, what in pairs]
-        out += ["", "## Paired deltas per task (unverified, chela#777)", "",
+        out += ["", "## Paired deltas per task", "",
                 "Each delta compares the two arms on the reps where both have a counted run; "
                 "n is that number of reps.", "",
                 "| task | " + " | ".join(heads) + " |", "|---" * (len(heads) + 1) + "|"]
@@ -260,6 +542,18 @@ def render(recs, arms, allow_unfair=False, notes=()):
                     + ("; with fewer reps the band is wider." if min(ns) < NOISE_BAND_REPS
                        else ".")]
 
+    if weakened:
+        out += ["", f"## Weakened runs: {len(weakened)}", ""]
+        out += [f"- {_md(r['task_id'])} / {_md(r['harness'])} / rep {r.get('rep')}: "
+                + _md(", ".join(flags(r))) for r in weakened]
+    if mixed:
+        out += ["", f"## Mixed arms: {len(mixed)}", ""]
+        out += [f"- {_md(a)}: " + "; ".join(f"{_md(k)} = {_md(' / '.join(v))}"
+                                            for k, v in ks.items()) for a, ks in mixed.items()]
+    if shared:
+        out += ["", f"## Shared keys that differ: {len(shared)}", ""]
+        out += [f"- {_md(k)} = {_md(' / '.join(v))}" for k, v in shared.items()]
+
     out += ["", f"## Runs excluded from counts: {len(excluded)}", ""]
     for r in excluded:
         why = r.get("skipped") and f"skipped: {r['skipped']}" or f"error: {r.get('error')}"
@@ -275,16 +569,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("files", nargs="+")
     ap.add_argument("--arms", default=",".join(DEFAULT_ARMS))
-    ap.add_argument("--allow-unfair", action="store_true",
-                    help="compare two or more arms although the fairness checks (chela#777) "
-                         "are not implemented; the report is marked unverified")
+    ap.add_argument("--allow-mixed", action="store_true",
+                    help="report although the fair-comparison invariant (chela#777) does not "
+                         "hold; the report is marked MIXED and lists why")
     a = ap.parse_args()
     arms = [x for x in a.arms.split(",") if x]
     notes = []
     recs = load(a.files, notes)
     if not any(r.get("harness") in arms for r in recs):
         sys.exit(f"report: no record matches --arms {','.join(arms)}")
-    print(render(recs, arms, a.allow_unfair, notes), end="")
+    print(render(recs, arms, a.allow_mixed, notes), end="")
     empty = empty_arms(recs, arms)
     if empty:
         sys.exit(f"report: no counted run for {', '.join(empty)}; see the warnings at the top")

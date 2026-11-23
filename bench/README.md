@@ -53,7 +53,7 @@ both flags, so a change shows up in review.
 ```
 python3 bench/run.py --tasks bench/tasks/batch1 --harness claude-code,chela-native,chela-glm \
   --reps 3 --max-runs 200 --chela-bin /path/to/chela-1.40.1 --out results/<date>/campaign.jsonl
-python3 bench/report.py results/<date>/campaign.jsonl --allow-unfair > results/<date>/report.md  # unverified until chela#777
+python3 bench/report.py results/<date>/campaign.jsonl > results/<date>/report.md
 ```
 
 Runs interleave in rep → task → arm order. Before each run, the load gate waits while the 1-min
@@ -63,13 +63,14 @@ seconds, the run is recorded as `skipped: load`. Harnesses run under `nice` (`--
 paired deltas between each pair of neighbouring `--arms`. A pair is labelled harness gap or model gap
 only when it differs in exactly one of the two (for example claude-code − chela-native). A delta compares only the
 reps where both arms have a counted run, and prints that n. Skipped and errored runs are left
-out of the counts but shown per arm. Cost shows `-` when no run reported one. Wall statistics
+out of the counts but shown per arm. Cost shows `-` when no run reported one and `*` when some
+runs did not report a full cost; `$ per pass` uses only the runs with a full cost. Wall statistics
 over fewer runs than were counted say so ("(2 of 3 runs)"). Every record is validated (`passed`,
 `task_id`, `rep`, `harness` and the numeric fields, which must be at most 10^15), and a bad one
 stops the report with its file:line. A record with no `rep` (the files before November 2026) is
-counted but never paired in a delta. An arm with no counted run is warned about at the top and
-makes the exit non-zero. Runs whose diff was withheld, whose values were redacted, or whose
-verify failed after the exempt dirs were removed are counted in warnings at the top. Record text
+counted but never paired in a delta. An arm with no counted run stops the report; with
+`--allow-mixed` it is warned about at the top and the exit is still non-zero. Runs whose diff was withheld or whose values were redacted are counted
+in warnings at the top. Record text
 is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders literally.
 `--max-runs` must cover tasks × arms × reps, or the campaign aborts before the first run.
 
@@ -92,7 +93,11 @@ a driver bug and stops the campaign; run as a script, its message and traceback 
 redacted and the exit is 1. The JSONL always ends with a `campaign_end` trailer, which
 gives planned, attempted, counted, skipped and errored counts. `run.py` exits non-zero when no
 run was counted. `report.py` warns when a file does not end with a trailer (also when a later
-campaign was appended and killed) or fewer runs were attempted than planned. Other readers of
+campaign was appended and killed) or fewer runs were attempted than planned. A row holding
+`campaign_end` must be exactly that trailer (its seven keys, integer counts that add up, a
+`complete` that matches them), and its counts must match the rows since the previous trailer
+in that file, counted as `run.py` counts them (skipped, else errored, else counted); anything
+else stops the report with its file:line. Other readers of
 the JSONL (`verify/regrade.py`) skip the trailer.
 
 **Redaction.** The values of the `env_pass` vars are replaced with `<redacted>` in every record
@@ -127,11 +132,31 @@ task may not name such a dir or anything under it in `allowed_edits`. When verif
 `scope_exempt_removed_before_verify` records the dirs and the verify result, since the verify
 may have depended on them.
 
-**The report does not check fairness yet** (chela#777). It does not check that the arms agree
-on caps, models and binaries, or that no run was weakened (a crash, partial metrics, a stall,
-no sandbox). Until that ships, `report.py` over two or more arms exits non-zero unless
-`--allow-unfair` is given, and every report starts with an UNVERIFIED banner. Do not publish
-its comparisons.
+**Fairness gate** (chela#777). `report.py` stops, with a non-zero exit, unless the
+fair-comparison invariant holds for the counted runs of the reported arms, one arm included:
+- all agree on `turn_cap` and `sandbox`, and the runs of one task agree on `task_timeout_secs`,
+  `task_sha256` and `fixture_sha256`;
+- within an arm, all agree on `harness_sha256`, `model` and `model_reported` (an absent key
+  and a `null` one differ); a claude-code* or chela* run needs both model identities;
+- no run carries a weakening signal (a non-zero or unknown exit, a timeout or stall, partial or
+  missing metrics, stream parse errors, no sandbox, a reported model that is not the configured
+  one, an inconclusive verify, ...) or a record key `report.py` does not classify.
+
+Agreement alone is not enough: present values are checked by type first, and a bad one stops
+the report with its file:line (`turn_cap` a positive integer, `task_timeout_secs` a finite
+positive number, the three hashes 64 lowercase hex digits, `sandbox` and `stream_data_complete`
+booleans, `model`/`model_reported` non-empty strings, `harness_exit_code` and
+`harness_reported_exit_code` integers, never booleans; `null` means unknown and weakens the run).
+So do a duplicate key in one object, a bare `NaN`/`Infinity` and an integer past the JSON
+parser's digit limit. `fixture_sha256` hashes every fixture file in full with its executable bits,
+and every directory, empty ones included (the scope hashes read only the head of a file over
+64 MiB); a fixture it
+cannot hash (unreadable, or over 1 GiB) gets `null` and `fixture_hash_incomplete`.
+
+The `WEAKENING` table in `report.py` lists every signal. `--allow-mixed` prints the report anyway
+under a MIXED banner, with "Weakened runs", "Mixed arms" and "Shared keys that differ" sections
+at the end. Do not publish a MIXED report's comparisons. Results files written before these keys
+existed (no `turn_cap`, `task_sha256`, ...) only render with `--allow-mixed`.
 
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
 

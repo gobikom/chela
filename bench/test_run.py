@@ -3,8 +3,10 @@
 pytest, no network, no real harness: real arms are exercised through their argv/env builders
 and a shell stand-in. Run: python3 -m pytest bench/test_run.py
 """
+import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -488,47 +490,274 @@ def test_validator_accepts_omitted_close_cost_only_when_unknown(counter):
     assert errors == [], errors
 
 # --- report ------------------------------------------------------------------------------
-# The fairness gate is chela#777; until then multi-arm reports need --allow-unfair.
+# The fair-comparison gate (chela#777): a report that breaks the invariant stops unless
+# --allow-mixed.
 
 ARMS3 = ["claude-code", "chela-native", "chela-glm"]
 TOK = {"input": 1, "output": 1, "cache_read": 2, "cache_creation": 1}
 
 
 def rec(arm, rep, passed, task="t1", **extra):
-    """A counted record, shaped like run_one's output for a real arm."""
+    """A clean counted record, shaped like run_one's output for a real arm."""
     return {"task_id": task, "harness": arm, "rep": rep, "passed": passed, "wall_secs": 10.0 * rep,
-            "cost_usd": 0.1, "tokens": dict(TOK), **extra}
+            "cost_usd": 0.1, "tokens": dict(TOK), "harness_exit_code": 0, "sandbox": True,
+            "harness_sha256": "ab" * 32, "turn_cap": 80, "model": f"model-{arm}",
+            "model_reported": f"model-{arm}", "task_timeout_secs": 60,
+            "task_sha256": _hex(f"t-{task}"), "fixture_sha256": _hex(f"f-{task}"), **extra}
 
 
-def render_recs(tmp_path, recs, arms=ARMS3, allow_unfair=True):
+def _hex(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def render_recs(tmp_path, recs, arms=ARMS3, allow_mixed=False):
     f = tmp_path / "r.jsonl"
     f.write_text("\n".join(json.dumps(r) for r in recs))
-    return report.render(report.load([f]), arms, allow_unfair)
+    return report.render(report.load([f]), arms, allow_mixed)
 
 
-def test_multi_arm_report_stops_without_allow_unfair(tmp_path, monkeypatch):
-    recs = [rec(a, 1, True) for a in ARMS3]
-    with pytest.raises(SystemExit) as e:
-        render_recs(tmp_path, recs, allow_unfair=False)
-    assert "chela#777" in str(e.value.code) and "--allow-unfair" in str(e.value.code)
+def test_clean_multi_arm_report_has_no_banner_and_exits_zero(tmp_path, monkeypatch, capsys):
+    recs = [rec(a, r, True, task=t) for a in ARMS3 for r in (1, 2) for t in ("t1", "t2")]
+    md = render_recs(tmp_path, recs)
+    assert "MIXED" not in md and "UNVERIFIED" not in md and "WARNING" not in md
+    assert "## Paired deltas per task" in md and "## Weakened runs" not in md
+    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path / "r.jsonl")])
+    report.main()  # returns: exit 0
+    assert "## Per-arm totals" in capsys.readouterr().out
+
+
+def test_allow_unfair_is_gone(tmp_path, monkeypatch):
     f = tmp_path / "r.jsonl"
-    monkeypatch.setattr(sys, "argv", ["report.py", str(f)])  # default --arms is three arms
+    f.write_text(json.dumps(rec("claude-code", 1, True)) + "\n")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--allow-unfair"])
+    with pytest.raises(SystemExit) as e:
+        report.main()
+    assert e.value.code == 2  # argparse: unrecognized argument
+    assert not hasattr(report, "BANNER")
+
+
+SHARED_ALT = {"turn_cap": 10, "sandbox": None, "task_timeout_secs": 30,
+              "task_sha256": _hex("t-other"), "fixture_sha256": _hex("f-other")}
+
+
+@pytest.mark.parametrize("key", sorted(SHARED_ALT))
+def test_gate_stops_on_shared_key_disagreement_across_arms(tmp_path, monkeypatch, key):
+    # each arm is internally consistent; only the arms differ (R3: caps 80, 10 and 80 merged)
+    recs = [rec(a, r, True) for a in ARMS3 for r in (1, 2)]
+    for r in recs:
+        if r["harness"] == "chela-native":
+            r[key] = SHARED_ALT[key]
+    with pytest.raises(SystemExit) as e:
+        render_recs(tmp_path, recs)
+    msg = str(e.value.code)
+    assert "fair-comparison invariant" in msg and key in msg and "--allow-mixed" in msg
+    md = render_recs(tmp_path, recs, allow_mixed=True)
+    assert "## Shared keys that differ" in md and f"- {report._md(key)}" in md
+    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path / "r.jsonl")])
     with pytest.raises(SystemExit) as e:
         report.main()
     assert e.value.code not in (0, None)
-    for arms in (ARMS3[:2], ["claude-code", "dummy"]):
-        with pytest.raises(SystemExit):
-            render_recs(tmp_path, recs, arms, allow_unfair=False)
 
 
-def test_every_report_starts_with_the_unverified_banner(tmp_path):
-    one = render_recs(tmp_path, [rec("claude-code", 1, True)], ["claude-code"], allow_unfair=False)
-    many = render_recs(tmp_path, [rec(a, 1, True) for a in ARMS3])
-    for md in (one, many):
-        assert md.splitlines()[2] == report.BANNER
-        assert "Do not publish" in report.BANNER and "chela#777" in report.BANNER
-    assert "## Paired deltas per task (unverified, chela#777)" in many
+def test_shared_task_keys_may_differ_between_tasks_but_cap_may_not(tmp_path):
+    recs = [rec(a, 1, True, task=t) for a in ARMS3 for t in ("t1", "t2")]
+    for r in recs:
+        if r["task_id"] == "t2":
+            r["task_timeout_secs"] = 600
+    render_recs(tmp_path, recs)  # different tasks: different prompt, fixture and timeout
+    for r in recs:
+        if r["task_id"] == "t2":
+            r["turn_cap"] = 40  # same arms, but the cap is campaign-wide
+    with pytest.raises(SystemExit, match="turn_cap"):
+        render_recs(tmp_path, recs)
 
+
+@pytest.mark.parametrize("key,value", [("harness_sha256", "cd" * 32), ("model", "other"),
+                                       ("model_reported", "claude-haiku-4")])
+def test_gate_stops_on_arm_key_disagreement(tmp_path, key, value):
+    recs = [rec("claude-code", 1, True), rec("claude-code", 2, True, **{key: value})]
+    if key == "model":
+        recs[1]["model_reported"] = value  # a configured-model change, reported as configured
+    with pytest.raises(SystemExit) as e:
+        render_recs(tmp_path, recs, ["claude-code"])
+    assert "claude-code" in str(e.value.code) and key in str(e.value.code)
+    md = render_recs(tmp_path, recs, ["claude-code"], allow_mixed=True)
+    assert "## Mixed arms: 1" in md and f"- claude-code: {report._md(key)} = " in md
+
+
+@pytest.mark.parametrize("arm", ["claude-code", "chela-native"])
+def test_reported_model_must_match_configured(tmp_path, arm):
+    assert report.flags(rec(arm, 1, True)) == []
+    fallback = rec(arm, 1, True, model_reported="claude-haiku-4")  # R3: haiku-vs-sonnet fallback
+    assert report.flags(fallback) == ["model_reported=claude-haiku-4"]
+    missing = rec(arm, 1, True)
+    del missing["model_reported"]
+    assert report.flags(missing) == ["model_reported=missing"]
+    nomodel = rec("codex", 1, True)  # not an ARM_META arm: no configured model to compare
+    del nomodel["model"], nomodel["model_reported"]
+    assert report.flags(nomodel) == []
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, [rec(arm, 1, True), {**fallback, "rep": 2}], [arm])
+
+
+def test_unclassified_key_stops_the_report(tmp_path):
+    assert report.flags(rec("claude-code", 1, True, zz=1)) == ["unclassified_key=zz"]
+    with pytest.raises(SystemExit, match="weakened"):
+        render_recs(tmp_path, [rec("claude-code", 1, True, zz=1)], ["claude-code"])
+    # an excluded run is in no number, so it is not gated
+    gone = {"task_id": "t1", "harness": "claude-code", "rep": 2, "error": "boom", "passed": False,
+            "zz": 1}
+    render_recs(tmp_path, [rec("claude-code", 1, True), gone], ["claude-code"])
+    md = render_recs(tmp_path, [rec("claude-code", 1, True, zz=1)], ["claude-code"],
+                     allow_mixed=True)
+    assert "- t1 / claude-code / rep 1: unclassified\\_key=zz" in md
+
+
+# every run-scope WEAKENING signal stops the report on its own (chela#777 item 3, R2 table)
+WEAK_SAMPLES = {
+    "config_not_empty": True, "config_unverified": True, "init_malformed": True,
+    "metrics_partial": True, "metrics_missing": True, "usage_missing_calls": 2,
+    "unpriced_calls": 1, "subagent_cost_missing": 1, "timed_out": True, "stall_events": 1,
+    "harness_error": "x", "harness_exit_code": -9, "harness_reported_exit_code": 1,
+    "harness_version_error": "OSError", "harness_sha256": None, "stream_data_complete": False,
+    "stream_parse_errors": 3, "stream_drain_error": "OSError[5]", "sandbox": False,
+    "verify": "VERIFY_TIMEOUT", "model_reported": "claude-haiku-4", "turn_cap": None,
+    "task_timeout_secs": None, "task_sha256": None, "fixture_sha256": None,
+    "scope_exempt_removed_before_verify": {"dirs": ["x"]}, "unserializable_keys": ["x"],
+    "unserializable_error": "TypeError", "infra_signature": True, "model": None,
+    "fixture_hash_incomplete": "size_cap",
+}
+
+
+def test_weak_samples_cover_every_run_scoped_signal():
+    assert set(WEAK_SAMPLES) == {k for k, s, _ in report.WEAKENING if s == "run"}
+
+
+@pytest.mark.parametrize("key", sorted(WEAK_SAMPLES))
+def test_each_weakening_signal_alone_stops_the_report(tmp_path, key):
+    assert report.flags(rec("claude-code", 1, True)) == []
+    bad = rec("claude-code", 2, True, **{key: WEAK_SAMPLES[key]})
+    assert report.flags(bad), key
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, [rec("claude-code", 1, True), bad], ["claude-code"])
+
+
+@pytest.mark.parametrize("key,value", [
+    ("sandbox", None), ("sandbox", "missing"), ("harness_exit_code", "missing"),
+    ("harness_exit_code", None), ("harness_exit_code", True), ("harness_sha256", "missing"),
+    ("verify", "REJECTED_CMD"), ("verify", "UNREADABLE_AFTER_RUN: a.py"),
+    ("verify", "EXEMPT_DIR_NOT_REMOVED"), ("turn_cap", "missing"),
+    ("task_timeout_secs", "missing"), ("task_sha256", "missing"), ("fixture_sha256", "missing"),
+    ("model", "missing"), ("model_reported", "missing"), ("model_reported", None)])
+def test_unknown_values_flag_too(key, value):
+    r = rec("claude-code", 1, True)
+    if value == "missing":
+        del r[key]
+    else:
+        r[key] = value
+    assert report.flags(r), (key, value)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("stream_parse_errors", 0), ("subagent_cost_usd", 0.0), ("harness_reported_exit_code", 0),
+    ("harness_reported_exit_code", None), ("verify", "exit1"), ("stall_events", 0),
+    ("verify", "exit0"), ("stream_data_complete", True), ("infra_signature", False),
+    ("usage_missing_calls", 0), ("timed_out", False)])
+def test_boundary_values_do_not_flag(key, value):
+    assert report.flags(rec("claude-code", 1, True, **{key: value})) == []
+
+
+def test_dummy_alone_is_clean_but_not_comparable_to_a_real_arm(tmp_path):
+    d = rec("dummy", 1, True, sandbox=False)
+    del d["harness_sha256"], d["model"], d["model_reported"]
+    assert report.flags(d) == []
+    render_recs(tmp_path, [d], ["dummy"])
+    # an unsandboxed dummy beside a sandboxed arm: the shared sandbox key differs
+    with pytest.raises(SystemExit, match="sandbox"):
+        render_recs(tmp_path, [d, rec("claude-code", 1, True)], ["claude-code", "dummy"])
+
+
+def test_allow_mixed_prints_banner_and_lists(tmp_path):
+    crashed = rec("claude-code", 2, False, harness_exit_code=-9, metrics_missing=True)
+    del crashed["cost_usd"], crashed["tokens"]
+    recs = [rec("claude-code", 1, True), crashed, rec("chela-native", 1, True, turn_cap=40),
+            rec("chela-native", 2, True, turn_cap=40)]
+    md = render_recs(tmp_path, recs, ARMS3[:2], allow_mixed=True)
+    assert md.splitlines()[2].startswith("**MIXED: the fair-comparison invariant (chela#777)")
+    assert "## Weakened runs: 1" in md
+    assert "- t1 / claude-code / rep 2: metrics\\_missing, harness\\_exit\\_code=-9" in md
+    assert "## Shared keys that differ" in md and "turn\\_cap = 40 / 80" in md
+    assert "| claude-code | 1/2 | 0 | 1 |" in md
+
+
+def _runtime_record_keys(tmp_path, monkeypatch, ctx):
+    """Keys of records from real run_one write paths (R2), incl. keys run.py builds from loops
+    over field names, and the keys serialize_record adds."""
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    task = run.load_task(write_task(tmp_path, "t1"))
+    recs = [run.run_one(task, "dummy", tmp_path, ctx)]
+
+    def fake(arm, lines, tail=""):
+        script = "; ".join(f"echo '{ln}'" for ln in lines) + tail
+        monkeypatch.setitem(run.HARNESSES, arm, lambda p, c: ["sh", "-c", script])
+
+    fake("claude-code", [json.dumps(CC_INIT), json.dumps(CC_RESULT)])
+    recs.append(run.run_one(task, "claude-code", tmp_path, ctx))
+    start = {"type": "process_start", "model": "m", "skill_count": 0, "mcp_server_count": 1}
+    end = {**CHELA_END, "exit_code": 1,
+           "usage": {**CHELA_END["usage"], "usage_missing_calls": 1, "unpriced_calls": 1}}
+    fake("chela-native", [json.dumps(start),
+                          json.dumps({"type": "subagent_end", "cost_usd": 0.01}),
+                          json.dumps({"type": "subagent_end"}),
+                          json.dumps({"type": "error", "code": "c", "fatal": True}),
+                          json.dumps({"type": "heartbeat", "ts": 1}),
+                          json.dumps({"type": "heartbeat", "ts": 5}),
+                          "{not json", json.dumps(end)])
+    recs.append(run.run_one(task, "chela-native", tmp_path, ctx))
+    fake("claude-code", [], tail="sleep 5")
+    recs.append(run.run_one(dict(task, timeout_secs=0), "claude-code", tmp_path, ctx))
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    recs.append(run.run_one(task, "claude-code", tmp_path, ctx))
+    recs.append(run.harness_identity("sh"))
+    recs.append(run.harness_identity(str(tmp_path / "no-such-binary")))
+    recs.append(json.loads(run.serialize_record({**recs[1], "bad": float("nan")},
+                                                {"K": "secret-value-123"})))
+    return set().union(*recs) - {"bad"}
+
+
+def test_record_keys_from_run_one_are_classified(tmp_path, monkeypatch, ctx):
+    classes = [report.METRIC_KEYS, report.EXCLUSION_KEYS, report.INFO_KEYS, report.WEAKENING_KEYS]
+    for i, a in enumerate(classes):  # exactly one class per key
+        for b in classes[i + 1:]:
+            assert not a & b, a & b
+    keys = _runtime_record_keys(tmp_path, monkeypatch, ctx)
+    assert {"task_sha256", "fixture_sha256", "task_timeout_secs", "turn_cap", "timed_out",
+            "unserializable_keys", "mcp_server_count", "usage_missing_calls"} <= keys
+    unclassified = keys - set().union(*classes)
+    assert not unclassified, f"run.py writes keys report.py does not classify: {unclassified}"
+
+
+def test_run_one_records_fair_shared_keys(tmp_path, monkeypatch, ctx):
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    task = run.load_task(write_task(tmp_path, "t1"))
+    a = run.run_one(task, "dummy", tmp_path, ctx)
+    b = run.run_one(task, "dummy", tmp_path, {**ctx, "rep": 2})
+    assert a["task_timeout_secs"] == 60 and a["turn_cap"] == 80
+    assert len(a["task_sha256"]) == 64 and len(a["fixture_sha256"]) == 64
+    for k in ("task_sha256", "fixture_sha256", "task_timeout_secs"):
+        assert a[k] == b[k], k  # same task, same fixture: same values
+    edited = run.run_one(dict(task, prompt=task["prompt"] + " now"), "dummy", tmp_path, ctx)
+    assert edited["task_sha256"] != a["task_sha256"]
+    (tmp_path / "fx").mkdir()
+    (tmp_path / "fx" / "a.txt").write_text("one")
+    fx1 = run.run_one(dict(task, fixture="fx"), "dummy", tmp_path, ctx)["fixture_sha256"]
+    (tmp_path / "fx" / "a.txt").write_text("two")  # same task file, different fixture content
+    fx2 = run.run_one(dict(task, fixture="fx"), "dummy", tmp_path, ctx)["fixture_sha256"]
+    assert len({a["fixture_sha256"], fx1, fx2}) == 3
+    assert report.flags(a) == []
+    # the recorded timeout is the task's, not a constant
+    assert run.run_one(dict(task, timeout_secs=7), "dummy", tmp_path, ctx)["task_timeout_secs"] == 7
 
 def test_report_counts_passes_and_paired_deltas(tmp_path):
     recs = [rec(a, rep, p) for a, ps in (("claude-code", [1, 1, 1]), ("chela-native", [1, 0, 0]),
@@ -538,7 +767,8 @@ def test_report_counts_passes_and_paired_deltas(tmp_path):
     assert "| t1 | +66.7 (n=3) | +0.0 (n=3) |" in md
     assert "these deltas pair 3 rep(s) per task" in md
     assert "## Runs excluded from counts: 0" in md
-    assert "| claude-code | 3/3 | 0 | 20.0 | 30.0 | 3 | 3 | 6 | 3 | 50.0 | 0.3000 | 0 |" in md
+    assert ("| claude-code | 3/3 | 0 | 0 | 20.0 | 30.0 | 3 | 3 | 6 | 3 | 50.0 | 0.3000 | 0.1000 | 0 "
+            "| - |") in md
     lines = md.splitlines()
     i = next(n for n, ln in enumerate(lines) if ln.startswith("| arm |"))
     header, sep = lines[i], lines[i + 1]
@@ -561,16 +791,35 @@ def test_report_pairs_deltas_by_rep_and_counts_excluded_per_arm(tmp_path):
 
 
 def test_report_missing_metrics_are_not_summed_as_zero(tmp_path):
+    recs = [rec("claude-code", 1, True),
+            {**rec("claude-code", 2, True), "tokens": None, "metrics_missing": True}]
+    del recs[1]["cost_usd"]
+    md = render_recs(tmp_path, recs, ["claude-code"], allow_mixed=True)
+    # partial cost: a lower bound, and $ per pass over the one run with a full cost
+    assert "| claude-code | 2/2 | 0 | 1 | 15.0 | 20.0 | 1 | 1 | 2 | 1 | 50.0 | 0.1000* | 0.1000* | 1 |" in md
     gone = [{**rec("claude-code", 1, True), "tokens": None, "metrics_missing": True}]
     del gone[0]["cost_usd"]
-    md = render_recs(tmp_path, gone, ["claude-code"])
+    md = render_recs(tmp_path, gone, ["claude-code"], allow_mixed=True)
     # no run reported a cost or tokens: "-", never 0
-    assert "| claude-code | 1/1 | 0 | 10.0 | 10.0 | - | - | - | - | - | - | 1 |" in md
+    assert "| claude-code | 1/1 | 0 | 1 | 10.0 | 10.0 | - | - | - | - | - | - | - | 1 | - |" in md
+
+
+def test_report_cost_cells_dash_and_star(tmp_path):
+    recs = [rec("chela-native", 1, True, subagent_cost_usd=0.0),
+            rec("chela-native", 2, True, subagent_cost_usd=0.05, subagent_cost_missing=1)]
+    md = render_recs(tmp_path, recs, ["chela-native"], allow_mixed=True)
+    # 0.1 + 0.15 summed; $ per pass from rep 1 only (rep 2's subagent cost is incomplete)
+    assert "| 0.2500* | 0.1000* |" in md
+    assert "- t1 / chela-native / rep 2: subagent\\_cost\\_missing=1" in md
+    assert "rep 1:" not in md  # subagent_cost_usd=0 is a real value, not a flag
+    md = render_recs(tmp_path, recs[:1], ["chela-native"])
+    assert "| 0.1000 | 0.1000 |" in md  # complete: no star
 
 
 def test_report_refuses_duplicates_bad_lines_and_unmatched_arms(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as e:
-        render_recs(tmp_path, [rec("claude-code", 1, True), rec("claude-code", 1, False)])
+        render_recs(tmp_path, [rec("claude-code", 1, True), rec("claude-code", 1, False)],
+                    allow_mixed=True)
     assert "duplicate record" in str(e.value.code)
     errored = {"task_id": "t1", "harness": "claude-code", "rep": 1, "error": "boom", "passed": False}
     with pytest.raises(SystemExit) as e:  # an errored run and its re-run in one file
@@ -915,23 +1164,25 @@ def test_report_load_validates_record_fields(tmp_path, field, value, msg):
 def test_report_load_accepts_missing_fields_and_int_task_ids(tmp_path):
     r = {"task_id": 7, "harness": "claude-code", "rep": 1, "passed": False, "tokens": None}
     md = render_recs(tmp_path, [r, rec("claude-code", 1, True, task="b1")], ["claude-code"],
-                     allow_unfair=False)
+                     allow_mixed=True)
     assert "| 7 |" in md and "| b1 |" in md
     r2 = dict(r)
     del r2["task_id"]
     with pytest.raises(SystemExit) as e:
-        render_recs(tmp_path, [r2], ["claude-code"], allow_unfair=False)
+        render_recs(tmp_path, [r2], ["claude-code"], allow_mixed=True)
     assert "'task_id'" in str(e.value.code)
 
 
 def test_report_warns_and_exits_when_an_arm_has_no_counted_run(tmp_path, monkeypatch, capsys):
     recs = [rec("claude-code", 1, True),
             {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
-    md = render_recs(tmp_path, recs, ARMS3[:2])
+    with pytest.raises(SystemExit, match="no counted run for chela-native"):
+        render_recs(tmp_path, recs, ARMS3[:2])
+    md = render_recs(tmp_path, recs, ARMS3[:2], allow_mixed=True)
     assert "WARNING: chela-native has no counted run (1 excluded)" in md
     f = tmp_path / "r.jsonl"
     monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code,chela-native",
-                                      "--allow-unfair"])
+                                      "--allow-mixed"])
     with pytest.raises(SystemExit) as e:
         report.main()
     assert "chela-native" in str(e.value.code)
@@ -941,7 +1192,7 @@ def test_report_warns_and_exits_when_an_arm_has_no_counted_run(tmp_path, monkeyp
 def test_report_escapes_markdown_in_record_text(tmp_path):
     bad = {"task_id": "t1|x\n# H", "harness": "claude-code", "rep": 1, "passed": False,
            "error": "error:a|b\n## injected <img>"}
-    md = render_recs(tmp_path, [rec("claude-code", 2, True), bad], ["claude-code"], allow_unfair=False)
+    md = render_recs(tmp_path, [rec("claude-code", 2, True), bad], ["claude-code"])
     assert "\n## injected" not in md and "\n# H" not in md and "<img>" not in md
     assert "a\\|b" in md and "t1\\|x" in md
 
@@ -950,7 +1201,7 @@ def test_report_excluded_list_is_limited_to_arms(tmp_path):
     recs = [rec("claude-code", 1, True),
             {"task_id": "t1", "harness": "codex", "rep": 1, "error": "boom", "passed": False},
             {"task_id": "t1", "harness": "claude-code", "rep": 2, "skipped": "load", "passed": False}]
-    md = render_recs(tmp_path, recs, ["claude-code"], allow_unfair=False)
+    md = render_recs(tmp_path, recs, ["claude-code"])
     assert "## Runs excluded from counts: 1" in md and "codex / rep" not in md
     assert "## Runs of arms not in --arms: 1 (codex)" in md
 
@@ -971,7 +1222,7 @@ def test_report_deltas_cover_every_arm_with_named_labels(tmp_path):
 def test_report_marks_partial_wall_stats(tmp_path):
     r2 = rec("claude-code", 2, True)
     del r2["wall_secs"]
-    md = render_recs(tmp_path, [rec("claude-code", 1, True), r2], ["claude-code"], allow_unfair=False)
+    md = render_recs(tmp_path, [rec("claude-code", 1, True), r2], ["claude-code"])
     assert "| 10.0 (1 of 2 runs) | 10.0 (1 of 2 runs) |" in md
 
 
@@ -980,7 +1231,7 @@ def test_report_flags_missing_or_short_trailer(tmp_path):
     end = {"campaign_end": True, "planned": 3, "attempted": 1, "counted": 1, "skipped": 0,
            "errored": 0, "complete": False}
     for body, expect in ((None, "no campaign_end trailer"), (end, "1 of 3 planned runs"),
-                         ({**end, "attempted": 3, "complete": True}, None)):
+                         ({**end, "planned": 1, "complete": True}, None)):
         lines = [json.dumps(rec("claude-code", 1, True))] + ([json.dumps(body)] if body else [])
         f.write_text("\n".join(lines) + "\n")
         notes = []
@@ -1053,7 +1304,7 @@ def test_split_secret_in_watched_file_withholds_the_diff(tmp_path, monkeypatch, 
     assert "contained an env_pass value" in out["edit_diff"]
     f = tmp_path / "r.jsonl"
     f.write_text(line + "\n")
-    md = report.render(report.load([f]), ["claude-code"])
+    md = report.render(report.load([f]), ["claude-code"], allow_mixed=True)  # NO_SANDBOX run
     assert "edit\\_diff\\_withheld" in md
 
 
@@ -1104,21 +1355,70 @@ def test_console_and_record_are_redacted_on_the_exception_path(tmp_path, monkeyp
 RESULTS = sorted((Path(__file__).resolve().parent / "results").rglob("*.jsonl"))
 
 
+# The strict outcome of each committed file, pinned (review of #1031 I2): the reason, not just
+# "it stopped". None: the file is fair and renders without --allow-mixed.
+W = "the fair-comparison invariant (chela#777) does not hold: "
+RESULTS_STRICT = {
+    "2026-07-25/claude-code.jsonl": W + "45 counted run(s) weakened",
+    "2026-07-25/codex.jsonl": W + "45 counted run(s) weakened",
+    "2026-07-25/thclaws.jsonl": W + "45 counted run(s) weakened",
+    "2026-07-30/chela-m5-campaign.jsonl": W + "45 counted run(s) weakened",
+    "2026-07-30/chela-spot-pass-r2.jsonl": W + "16 counted run(s) weakened",
+    "2026-07-30/chela-spot-pass-r3.jsonl": W + "6 counted run(s) weakened",
+    "2026-07-30/chela-spot-pass-r4.jsonl": W + "16 counted run(s) weakened",
+    "2026-07-30/chela-spot-pass-r5.jsonl": W + "16 counted run(s) weakened",
+    "2026-07-30/chela-spot-pass-r6.jsonl": W + "16 counted run(s) weakened",
+    "2026-07-30/chela-spot-pass-r7.jsonl": W + "16 counted run(s) weakened",
+    "2026-08-08/rep1.jsonl": W + "16 counted run(s) weakened",
+    "2026-08-08/rep2.jsonl": W + "16 counted run(s) weakened",
+    "2026-08-08/rep3.jsonl": W + "16 counted run(s) weakened",
+    "2026-08-08/smoke.jsonl": W + "1 counted run(s) weakened",
+    "2026-08-08/spot-check.jsonl": W + "16 counted run(s) weakened",
+    "2026-11-01/ac1-smoke-attempt1.jsonl": "no counted run for claude-code",
+    "2026-11-01/ac1-smoke-rerun.jsonl": W + "2 counted run(s) weakened",
+    "2026-11-01/ac1-smoke.jsonl": W + "7 counted run(s) weakened",
+    "2026-11-01/ac2-canary.jsonl": W + "1 counted run(s) weakened",
+    "2026-11-01/phase1-infra-rerun.jsonl": "duplicate record for task batch2-f1-smoke-401-reset",
+    "2026-11-01/phase1-merged.jsonl": W + "180 counted run(s) weakened; claude-code-glm runs "
+                                          "disagree on harness_sha256",
+    "2026-11-01/phase1.jsonl": W + "180 counted run(s) weakened; claude-code runs disagree on "
+                                   "model_reported; claude-code-glm runs disagree on model_reported",
+    "2026-11-02/b4-fixture-proof.jsonl": W + "2 counted run(s) weakened",
+    "2026-11-02/phase1-chela-native-v2.jsonl": W + "45 counted run(s) weakened",
+    "2026-11-03/c3f1-chela-native.jsonl": W + "9 counted run(s) weakened",
+    "2026-11-03/c3f1-claude-code.jsonl": W + "6 counted run(s) weakened",
+}
+
+
+def test_results_strict_table_covers_every_file():
+    assert set(RESULTS_STRICT) == {f"{p.parent.name}/{p.name}" for p in RESULTS}
+
+
 @pytest.mark.parametrize("path", RESULTS, ids=lambda p: f"{p.parent.name}/{p.name}")
 def test_every_committed_results_file_loads(path):
     recs = report.load([path], [])
     assert recs
     arms = sorted({r["harness"] for r in recs})
-    if path.name == "phase1-infra-rerun.jsonl":  # holds a re-run of one rep; refused at base too
-        with pytest.raises(SystemExit, match="duplicate record"):
-            report.render(recs, arms, allow_unfair=True)
+    want = RESULTS_STRICT[f"{path.parent.name}/{path.name}"]
+    # none of them weakens for an unclassified key: a new driver key would change that
+    assert not [f for r in recs for f in report.flags(r) if f.startswith("unclassified_key")]
+    if want is None:
+        report.render(recs, arms)
         return
-    report.render(recs, arms, allow_unfair=True)
+    with pytest.raises(SystemExit) as e:
+        report.render(recs, arms)
+    assert str(e.value.code).startswith("report: " + want), str(e.value.code)
+    if want.startswith("duplicate record"):  # a re-run of one rep in one file; refused at base too
+        with pytest.raises(SystemExit, match="duplicate record"):
+            report.render(recs, arms, allow_mixed=True)
+        return
+    md = report.render(recs, arms, allow_mixed=True)  # --allow-mixed renders a loadable file
+    assert "## Pass counts" in md and ("**MIXED:" in md) == want.startswith(W)
 
 
 def test_legacy_records_without_rep_are_counted_but_never_paired(tmp_path):
     recs = [{"task_id": "t1", "harness": a, "passed": True} for a in ARMS3[:2]]
-    md = render_recs(tmp_path, recs, ARMS3[:2])
+    md = render_recs(tmp_path, recs, ARMS3[:2], allow_mixed=True)
     assert "| t1 | 1/1 | 1/1 |" in md and "n/a (n=0)" in md
     assert "2 counted run(s) have no rep" in md
 
@@ -1144,7 +1444,7 @@ def test_identity_probe_that_exits_non_zero_is_an_error(tmp_path, monkeypatch):
 def test_report_escapes_links_code_and_emphasis(tmp_path):
     bad = {"task_id": "[x](http://e.test) `c` *e* _u_", "harness": "claude-code", "rep": 1,
            "passed": True}
-    md = render_recs(tmp_path, [bad], ["claude-code"], allow_unfair=False)
+    md = render_recs(tmp_path, [bad], ["claude-code"], allow_mixed=True)
     assert "\\[x\\](http://e.test) \\`c\\` \\*e\\* \\_u\\_" in md
     assert "[x](http" not in md
 
@@ -1215,7 +1515,9 @@ def test_infra_error_keeps_the_partial_record(tmp_path, monkeypatch, ctx):
     assert r["cost_usd"] == 0.25 and r["tokens"] == partial["tokens"]
     f = tmp_path / "r.jsonl"
     f.write_text(json.dumps(r) + "\n")
-    md = report.render(report.load([f]), ["claude-code"])
+    with pytest.raises(SystemExit, match="no counted run for claude-code"):
+        report.render(report.load([f]), ["claude-code"])
+    md = report.render(report.load([f]), ["claude-code"], allow_mixed=True)
     row = next(ln for ln in md.splitlines() if ln.startswith("| claude-code |"))
     assert row.endswith("| 0.2500 |")  # excluded cost, kept in the totals table
 
@@ -1302,7 +1604,7 @@ def test_newline_split_value_in_an_error_is_withheld(tmp_path, monkeypatch, caps
     (r,) = _jsonl(out)
     assert r["error"] == run.WITHHELD and r["traceback"] == run.WITHHELD
     assert {"error", "traceback"} <= set(r["withheld_fields"]) and r["passed"] is False
-    md = report.render(report.load([out]), ["claude-code"], allow_unfair=True)
+    md = report.render(report.load([out]), ["claude-code"], allow_mixed=True)
     assert "withheld\\_fields" in md
 
 
@@ -1446,3 +1748,405 @@ def test_version_and_model_fragments_covering_a_value_fail_closed():
     out = json.loads(line)
     assert out == {"task_id": "t1", "harness": "claude-code", "rep": 1,
                    "error": "redaction_failed", "passed": False}
+
+
+# --- B10 fix round 1 (QA r1 on #1031/#1032): fail-closed typed validation --------------------
+
+def _write(tmp_path, rows, trailer=True):
+    """rows: dicts (json.dumps) or raw JSON text lines; a consistent trailer is appended."""
+    f = tmp_path / "r.jsonl"
+    lines = [r if isinstance(r, str) else json.dumps(r) for r in rows]
+    if trailer:
+        lines.append(json.dumps(_trailer_for(rows)))
+    f.write_text("\n".join(lines) + "\n")
+    return f
+
+
+def _trailer_for(rows):
+    """The trailer run.py writes after these rows: skipped, else errored, else counted."""
+    c = {"skipped": 0, "errored": 0, "counted": 0}
+    for r in rows:
+        try:
+            d = r if isinstance(r, dict) else json.loads(r)
+        except ValueError:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        c["skipped" if d.get("skipped") else "errored" if d.get("error") else "counted"] += 1
+    n = len(rows)
+    return {"campaign_end": True, "planned": n, "attempted": n, **c, "complete": True}
+
+
+# QA R2 #3: each file's trailer must describe the rows it follows, counted as the driver does
+TWO = [rec("claude-code", 1, True), rec("chela-native", 1, True)]
+
+
+@pytest.mark.parametrize("claim", [
+    {"planned": 4, "attempted": 4, "counted": 4},  # trailer-claims-missing-rows
+    {"counted": 1, "errored": 1},  # trailer-wrong-category
+    {"counted": 1, "skipped": 1},
+    {"planned": 3, "attempted": 1, "counted": 1, "complete": False},  # fewer than written
+])
+def test_trailer_must_match_its_segment(tmp_path, claim):
+    rows = [json.dumps(r) for r in TWO] + [json.dumps({**_trailer_for(TWO), **claim})]
+    _load_stops(tmp_path, rows, "trailer claims .* but the rows since the previous trailer",
+                trailer=False)
+
+
+def test_trailer_reconciles_per_segment_with_driver_categories(tmp_path):
+    late = rec("claude-code", 2, False, error="infra_error:X", harness_exit_code=1)
+    skip = {"task_id": "t1", "harness": "chela-native", "rep": 2, "skipped": "load",
+            "passed": False}
+    seg1, seg2 = TWO, [late, skip]  # a late error is "errored" to the driver, not "counted"
+    lines = [json.dumps(r) for r in seg1] + [json.dumps(_trailer_for(seg1))] + [
+        json.dumps(r) for r in seg2] + [json.dumps(_trailer_for(seg2))]
+    f = tmp_path / "r.jsonl"
+    f.write_text("\n".join(lines) + "\n")
+    assert len(report.load([f], [])) == 4
+    # the second trailer counts only its own segment: totals for the whole file stop
+    lines[-1] = json.dumps(_trailer_for(seg1 + seg2))
+    f.write_text("\n".join(lines) + "\n")
+    with pytest.raises(SystemExit, match=r"r.jsonl:6: campaign_end trailer claims"):
+        report.load([f], [])
+
+
+# QA R2 #5: run.py writes exit codes as ints only; false would pass a == 0 test as a clean exit
+@pytest.mark.parametrize("key", ["harness_exit_code", "harness_reported_exit_code"])
+@pytest.mark.parametrize("value", [False, True, "0", 0.0])
+def test_exit_codes_must_be_integers(tmp_path, key, value):
+    _load_stops(tmp_path, [rec(a, 1, True, **{key: value}) for a in ("claude-code", "chela-native")],
+                f"'{key}' must be an integer")
+
+
+def test_integer_exit_codes_load(tmp_path):
+    f = _write(tmp_path, [rec("chela-native", 1, False, harness_reported_exit_code=3,
+                              harness_exit_code=None)])
+    assert len(report.load([f], [])) == 1
+
+
+# QA R2 minor: an integer past the parser's digit limit is a file:line diagnostic, not a traceback
+@pytest.mark.skipif(not hasattr(sys, "get_int_max_str_digits"), reason="no int digit limit")
+def test_oversized_integer_is_a_file_line_diagnostic(tmp_path):
+    big = "9" * (sys.get_int_max_str_digits() + 100)
+    row = json.dumps(rec("claude-code", 1, True)).replace('"turn_cap": 80', f'"turn_cap": {big}')
+    assert big in row
+    _load_stops(tmp_path, [row], "bad JSON: .*limit")
+
+
+def _load_stops(tmp_path, rows, match, trailer=True):
+    f = _write(tmp_path, rows, trailer)
+    with pytest.raises(SystemExit) as e:
+        report.load([f], [])
+    msg = str(e.value.code)
+    assert msg.startswith(f"report: {f}:") and re.search(match, msg), msg
+    return msg
+
+
+# QA #1, #2, #8: a matching but invalid value is no agreement. Both arms carry the value, so
+# equality alone would pass; the typed check stops at file:line.
+INVALID_SHARED = [
+    ("turn_cap", "80"), ("turn_cap", True), ("turn_cap", 0), ("turn_cap", 80.0),
+    ("task_timeout_secs", "inf"), ("task_timeout_secs", "nan"), ("task_timeout_secs", "60"),
+    ("task_timeout_secs", 0), ("task_timeout_secs", -1), ("task_timeout_secs", True),
+    ("task_sha256", ""), ("task_sha256", "t-t1"),
+    ("task_sha256", "AB" * 32), ("fixture_sha256", ""), ("fixture_sha256", "ef" * 31),
+    ("harness_sha256", "x"), ("sandbox", "true"), ("sandbox", 1), ("model", 1), ("model", ""),
+    ("model", "  "), ("model_reported", True), ("model_reported", ""),
+    ("stream_data_complete", 0), ("stream_data_complete", "false"),
+    ("stream_data_complete", None)]
+
+
+@pytest.mark.parametrize("key,value", INVALID_SHARED)
+def test_invalid_comparison_value_stops_at_load(tmp_path, key, value):
+    rows = [rec("claude-code", 1, True, **{key: value}), rec("chela-native", 1, True,
+                                                            **{key: value})]
+    _load_stops(tmp_path, rows, rf":1: '{key}' must be")
+
+
+@pytest.mark.parametrize("const", ["Infinity", "-Infinity", "NaN"])
+def test_bare_non_finite_json_stops_at_load(tmp_path, const):
+    line = json.dumps(rec("claude-code", 1, True)).replace('"task_timeout_secs": 60',
+                                                           f'"task_timeout_secs": {const}')
+    assert const in line
+    _load_stops(tmp_path, [line], rf":1: non-standard JSON constant {re.escape(const)}")
+
+
+@pytest.mark.parametrize("dup", ['"turn_cap": 40, ', '"metrics_partial": true, '])
+def test_duplicate_key_stops_at_load(tmp_path, dup):
+    # QA #3: json.loads keeps the last value, so the first (40, or a weakening) would vanish
+    row = rec("chela-native", 1, True, **({"metrics_partial": False} if "metrics" in dup else {}))
+    line = "{" + dup + json.dumps(row)[1:]
+    _load_stops(tmp_path, [json.dumps(rec("claude-code", 1, True)), line],
+                r":2: duplicate key '(turn_cap|metrics_partial)'")
+    nested = json.dumps(rec("claude-code", 1, True)).replace('"tokens": {',
+                                                             '"tokens": {"input": 9, ')
+    _load_stops(tmp_path, [nested], r":1: duplicate key 'input'")
+
+
+@pytest.mark.parametrize("arm", ["claude-code", "chela-native"])
+def test_both_model_identities_missing_stops(tmp_path, arm):
+    # QA #2: with neither key the old run check had nothing to compare and stayed silent
+    bare = rec(arm, 1, True)
+    del bare["model"], bare["model_reported"]
+    assert report.flags(bare) == ["model=missing", "model_reported=missing"]
+    other = [rec(a, 1, True) for a in ARMS3[:2] if a != arm]
+    with pytest.raises(SystemExit, match="1 counted run"):
+        render_recs(tmp_path, other + [bare], ARMS3[:2])
+
+
+@pytest.mark.parametrize("arm", ["claude-code", "chela-native"])
+def test_absent_and_null_model_reported_differ_within_an_arm(tmp_path, arm):
+    # QA #2: _vals mapped absent and null to the same "null"
+    a, b = rec(arm, 2, True), rec(arm, 3, True, model_reported=None)
+    del a["model_reported"]
+    assert len(report._vals([a, b], "model_reported")) == 2
+    assert report._vals([a], "model_reported") == [report.ABSENT]
+    md = render_recs(tmp_path, [rec("claude-code", 1, True), rec("chela-native", 1, True), a, b],
+                     ARMS3[:2], allow_mixed=True)
+    assert f"- {arm}: " in md and "model\\_reported = " in md
+
+
+def test_model_compare_is_type_strict():
+    # QA #2: True == 1 in Python; load() rejects both, and the check never coerces
+    assert report._model_reported(True, {"harness": "claude-code", "model": 1})
+    assert report._model_reported("m", {"harness": "claude-code", "model": "m"}) is None
+
+
+TRAILER = {"campaign_end": True, "planned": 2, "attempted": 2, "counted": 2, "skipped": 0,
+           "errored": 0, "complete": True}
+
+
+@pytest.mark.parametrize("trailer,match", [
+    # QA #4: a run row with campaign_end added was skipped as a trailer
+    ({**rec("chela-native", 9, True, turn_cap=40, metrics_partial=True), **TRAILER},
+     "keys a trailer does not: .*harness"),
+    ({**TRAILER, "future_weaken": True}, "keys a trailer does not: future_weaken"),
+    ({**TRAILER, "campaign_end": False}, "campaign_end true"),
+    ({**TRAILER, "campaign_end": "yes"}, "campaign_end true"),
+    ({**TRAILER, "complete": "true"}, "complete true or false"),
+    ({**TRAILER, "planned": True}, "as integers"), ({**TRAILER, "counted": "2"}, "as integers"),
+    ({k: v for k, v in TRAILER.items() if k != "errored"}, "as integers"),
+    ({**TRAILER, "counted": 1}, "do not add up"), ({**TRAILER, "attempted": 3, "counted": 3,
+                                                    "planned": 2}, "do not add up"),
+    # QA #13: complete false while every planned run was attempted (and the reverse)
+    ({**TRAILER, "complete": False}, "'complete' contradicts"),
+    ({**TRAILER, "planned": 3}, "'complete' contradicts")])
+def test_campaign_end_row_must_be_exactly_the_trailer(tmp_path, trailer, match):
+    rows = [rec("claude-code", 1, True), rec("chela-native", 1, True), json.dumps(trailer)]
+    _load_stops(tmp_path, rows, ":3: .*" + match, trailer=False)
+
+
+def test_driver_trailer_shapes_load(tmp_path):
+    skip = {"task_id": "t1", "harness": "claude-code", "rep": 2, "skipped": "load",
+            "passed": False}
+    err = {"task_id": "t1", "harness": "claude-code", "rep": 3, "error": "infra_error:X",
+           "passed": False}
+    for rows in ([rec("claude-code", 1, True)], [skip, err], [rec("claude-code", 1, True), err]):
+        for planned in (len(rows), len(rows) + 2):  # complete, and interrupted
+            t = {**_trailer_for(rows), "planned": planned, "complete": planned == len(rows)}
+            f = _write(tmp_path, rows + [json.dumps(t)], trailer=False)
+            assert len(report.load([f], [])) == len(rows)
+
+
+def test_empty_arm_stops_before_any_table(tmp_path, monkeypatch, capsys):
+    # QA #11: strict printed warnings, pass counts and n/a deltas, then exited 1
+    skipped = {"task_id": "t1", "harness": "chela-native", "rep": 1, "skipped": "load",
+               "load1_at_start": 9.0, "passed": False}  # as run.py writes a load skip
+    f = _write(tmp_path, [rec("claude-code", 1, True), skipped])
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code,chela-native"])
+    with pytest.raises(SystemExit) as e:
+        report.main()
+    assert "no counted run for chela-native" in str(e.value.code)
+    assert capsys.readouterr().out == ""
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code,chela-native",
+                                      "--allow-mixed"])
+    with pytest.raises(SystemExit):  # still non-zero, but with the report to read
+        report.main()
+    assert "WARNING: chela-native has no counted run (1 excluded)" in capsys.readouterr().out
+
+
+def test_fixture_digest_hashes_whole_files(tmp_path, monkeypatch):
+    # QA #6: tree_hashes reads only the head + size of a large file; two fixtures that differ
+    # past the head shared one fixture_sha256
+    monkeypatch.setattr(run, "TREE_HASH_MAX", 8)
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d, tail in ((a, b"A"), (b, b"B")):
+        d.mkdir()
+        (d / "fixture.bin").write_bytes(b"x" * 70000 + tail)  # past the 64 KiB head
+    assert run.tree_hashes(a) == run.tree_hashes(b)  # the bounded scope hash collides
+    assert run.fixture_digest(a)[0] != run.fixture_digest(b)[0]
+    assert run.fixture_digest(a) == run.fixture_digest(a) and len(run.fixture_digest(a)[0]) == 64
+    (b / "fixture.bin").write_bytes(b"x" * 70000 + b"A")
+    assert run.fixture_digest(a) == run.fixture_digest(b)
+    (b / "fixture.bin").rename(b / "renamed.bin")
+    assert run.fixture_digest(a) != run.fixture_digest(b)
+    monkeypatch.setattr(run, "FIXTURE_HASH_MAX", 70000)
+    assert run.fixture_digest(a) == (None, "size_cap")
+
+
+def _fx_pair(tmp_path):
+    a, b = tmp_path / "fa", tmp_path / "fb"
+    for d in (a, b):
+        (d / "sub").mkdir(parents=True)
+        (d / "entry").write_text("#!/bin/sh\n")
+        (d / "entry").chmod(0o600)
+    return a, b
+
+
+# QA R2 #2: copytree keeps the mode and empty directories, and a task can observe both
+def test_fixture_digest_covers_executable_bits(tmp_path):
+    a, b = _fx_pair(tmp_path)
+    assert run.fixture_digest(a) == run.fixture_digest(b)
+    (b / "entry").chmod(0o700)
+    assert run.fixture_digest(a)[0] != run.fixture_digest(b)[0]
+    (b / "entry").chmod(0o644)  # only the executable bits are identity, not read/write
+    assert run.fixture_digest(a) == run.fixture_digest(b)
+
+
+def test_fixture_digest_covers_empty_directories(tmp_path):
+    a, b = _fx_pair(tmp_path)
+    (b / "empty").mkdir()
+    assert run.fixture_digest(a)[0] != run.fixture_digest(b)[0]
+    (a / "empty").mkdir()
+    assert run.fixture_digest(a) == run.fixture_digest(b)
+    (a / "sub" / "empty").mkdir()  # the same name at another depth is another entry
+    (b / "empty").rmdir()
+    (b / "sub" / "x").mkdir()
+    assert run.fixture_digest(a)[0] != run.fixture_digest(b)[0]
+
+
+@pytest.mark.parametrize("change", ["mode", "dir"])
+def test_run_one_fixture_identity_sees_mode_and_empty_dirs(tmp_path, monkeypatch, ctx, change):
+    # the QA repro: same task, same relative fixture path, two fixture roots
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    task = run.load_task(write_task(tmp_path, "t1"))
+    roots = [tmp_path / "ra", tmp_path / "rb"]
+    for r in roots:
+        (r / "fx").mkdir(parents=True)
+        (r / "fx" / "entry").write_text("x")
+        (r / "fx" / "entry").chmod(0o600)
+    if change == "mode":
+        (roots[1] / "fx" / "entry").chmod(0o700)
+    else:
+        (roots[1] / "fx" / "empty").mkdir()
+    a, b = (run.run_one(dict(task, fixture="fx"), "dummy", r, ctx) for r in roots)
+    assert a["task_sha256"] == b["task_sha256"]
+    assert a["fixture_sha256"] != b["fixture_sha256"]
+
+
+def test_unhashable_fixture_records_why_and_weakens(tmp_path, monkeypatch, ctx):
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    task = run.load_task(write_task(tmp_path, "t1"))
+    (tmp_path / "fx").mkdir()
+    (tmp_path / "fx" / "big.txt").write_text("y" * 64)
+    monkeypatch.setattr(run, "FIXTURE_HASH_MAX", 16)
+    r = run.run_one(dict(task, fixture="fx"), "dummy", tmp_path, ctx)
+    assert r["fixture_sha256"] is None and r["fixture_hash_incomplete"] == "size_cap"
+    assert "fixture_hash_incomplete=size_cap" in report.flags(r)
+
+
+def test_qa_clean_controls_do_not_stop(tmp_path, monkeypatch, capsys):
+    # the clean*.jsonl shapes: two arms; per-task timeouts that differ between tasks; four arms
+    two = [rec("claude-code", 1, True), rec("chela-native", 1, True)]
+    per_task = two + [rec(a, 1, True, task="t2", task_timeout_secs=120)
+                      for a in ("claude-code", "chela-native")]
+    four = ["claude-code", "chela-native", "chela-glm", "claude-code-glm"]
+    for rows, arms in ((two, four[:2]), (per_task, four[:2]),
+                       ([rec(a, 1, True) for a in four], four)):
+        f = _write(tmp_path, rows)
+        notes = []
+        md = report.render(report.load([f], notes), arms, notes=notes)
+        assert notes == [] and "MIXED" not in md and "WARNING" not in md and "(n=1)" in md
+        monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", ",".join(arms)])
+        report.main()  # exit 0
+        assert "## Paired deltas per task" in capsys.readouterr().out
+
+
+# task_sha256 covers every input that makes two runs the same task (review of #1031 I1): one
+# changed input, one changed digest. verify_script counts by its CONTENT (the grader), not its path.
+DIGEST_BASE = {"prompt": "fix it", "verify_cmd": "npm test", "verify_script": "verify/t.sh",
+               "allowed_edits": ["src/"], "fixture": "fixtures/a"}
+
+
+def _digest_root(tmp_path, script=b"exit 0\n"):
+    (tmp_path / "verify").mkdir(exist_ok=True)
+    (tmp_path / "verify" / "t.sh").write_bytes(script)
+    return tmp_path
+
+
+@pytest.mark.parametrize("key,value", [
+    ("prompt", "fix it now"),
+    ("verify_cmd", "npm test -- --run"),
+    ("verify_script", "verify/u.sh"),
+    ("allowed_edits", ["src/", "test/"]),
+    ("fixture", "fixtures/b"),
+])
+def test_task_digest_changes_with_each_input(tmp_path, key, value):
+    root = _digest_root(tmp_path)
+    (root / "verify" / "u.sh").write_bytes(b"exit 0\n")  # same content: the path alone counts
+    base = run.task_digest(dict(DIGEST_BASE), root)
+    assert run.task_digest(dict(DIGEST_BASE), root) == base
+    assert run.task_digest(dict(DIGEST_BASE, **{key: value}), root) != base
+
+
+def test_task_digest_changes_with_verify_script_content(tmp_path):
+    base = run.task_digest(dict(DIGEST_BASE), _digest_root(tmp_path))
+    changed = run.task_digest(dict(DIGEST_BASE), _digest_root(tmp_path, b"exit 1\n"))
+    assert changed != base
+
+
+def test_task_digest_unreadable_verify_script_differs(tmp_path):
+    base = run.task_digest(dict(DIGEST_BASE), _digest_root(tmp_path))
+    (tmp_path / "verify" / "t.sh").unlink()
+    assert run.task_digest(dict(DIGEST_BASE), tmp_path) != base
+
+
+def test_task_digest_ignores_keys_outside_the_task_identity(tmp_path):
+    root = _digest_root(tmp_path)
+    base = run.task_digest(dict(DIGEST_BASE), root)
+    assert run.task_digest(dict(DIGEST_BASE, timeout_secs=7, id="other"), root) == base
+
+
+# QA R2 probes, run through the strict CLI: each must exit non-zero with nothing on stdout
+def _probe_rows(name):
+    two = [rec("claude-code", 1, True), rec("chela-native", 1, True)]
+    rows = {
+        "schema-bool-exit": [dict(r, harness_reported_exit_code=False) for r in two],
+        "trailer-claims-missing-rows": two + [{**_trailer_for(two), "planned": 4,
+                                               "attempted": 4, "counted": 4}],
+        "trailer-wrong-category": two + [{**_trailer_for(two), "counted": 1, "errored": 1}],
+    }
+    if name in rows:
+        return [json.dumps(r) for r in rows[name]]
+    big = "9" * (sys.get_int_max_str_digits() + 100)  # schema-int-parser-limit
+    return [json.dumps(two[0]).replace('"turn_cap": 80', f'"turn_cap": {big}'),
+            json.dumps(two[1]), json.dumps(_trailer_for(two))]
+
+
+R2_PROBES_STOP = ["schema-bool-exit", "trailer-claims-missing-rows", "trailer-wrong-category"] + (
+    ["schema-int-parser-limit"] if hasattr(sys, "get_int_max_str_digits") else [])
+
+
+def _cli(tmp_path, monkeypatch, capsys, lines, *extra):
+    f = tmp_path / "probe.jsonl"
+    f.write_text("\n".join(lines) + "\n")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code,chela-native",
+                                      *extra])
+    try:
+        report.main()
+        code = 0
+    except SystemExit as e:
+        code = e.code
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", R2_PROBES_STOP)
+def test_r2_probe_stops_strict_with_empty_stdout(tmp_path, monkeypatch, capsys, name):
+    code, out = _cli(tmp_path, monkeypatch, capsys, _probe_rows(name))
+    assert code not in (0, None) and out == "", (code, out)
+
+
+def test_r2_clean_control_renders(tmp_path, monkeypatch, capsys):
+    two = [rec("claude-code", 1, True), rec("chela-native", 1, True)]
+    code, out = _cli(tmp_path, monkeypatch, capsys,
+                     [json.dumps(r) for r in two] + [json.dumps(_trailer_for(two))])
+    assert code in (0, None) and "## Pass counts" in out and "MIXED" not in out

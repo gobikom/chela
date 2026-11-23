@@ -13,7 +13,7 @@ Safety contract (peer-review R2):
   non-zero when no run was counted, and env_pass values are redacted from every record.
 """
 import argparse, difflib, hashlib, json, math, os, shlex, shutil, signal, subprocess, sys, tempfile, time
-import re, traceback
+import re, stat, traceback
 from pathlib import Path
 
 try:
@@ -488,10 +488,69 @@ def tree_hashes(root: Path) -> dict:
         out[rel] = h.hexdigest()
     return out
 
+FIXTURE_HASH_MAX = 1024 * 1024 * 1024  # total bytes read for the fixture identity
+
+
+def fixture_digest(root: Path):
+    """(sha256, None) over every entry, streamed: each file's full content and executable bits,
+    each directory (empty ones too: copytree recreates them and a task can see them), each
+    symlink's target. The fairness identity (chela#777) cannot use tree_hashes, whose large-file
+    hash reads only the head and size. When an entry cannot be read or the fixture exceeds
+    FIXTURE_HASH_MAX, (None, reason): no identity is better than one two different fixtures could
+    share. Each entry is one JSON array, so the stream has no ambiguous joins."""
+    total, h = 0, hashlib.sha256()
+    for p in sorted(root.rglob("*"), key=lambda q: str(q.relative_to(root))):
+        rel = str(p.relative_to(root))
+        if p.is_symlink():
+            h.update(json.dumps(["symlink", rel, os.readlink(p)]).encode())
+            continue
+        try:
+            mode = p.stat().st_mode
+        except OSError as e:
+            return None, f"unreadable:{type(e).__name__}"
+        if stat.S_ISDIR(mode):
+            h.update(json.dumps(["dir", rel]).encode())
+            continue
+        if not stat.S_ISREG(mode):  # a fifo or socket: copytree would fail on it anyway
+            h.update(json.dumps(["other", rel, stat.S_IFMT(mode)]).encode())
+            continue
+        f = hashlib.sha256()
+        try:
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    total += len(chunk)
+                    if total > FIXTURE_HASH_MAX:
+                        return None, "size_cap"
+                    f.update(chunk)
+        except OSError as e:
+            return None, f"unreadable:{type(e).__name__}"
+        h.update(json.dumps(["file", rel, mode & 0o111, f.hexdigest()]).encode())
+    return h.hexdigest(), None
+
+
+TASK_DIGEST_KEYS = ("prompt", "verify_cmd", "verify_script", "allowed_edits", "fixture")
+
+
+def task_digest(task: dict, bench_root: Path = None) -> str:
+    """What makes two runs the same task (chela#777): prompt, verify command, verify script
+    (path and content: the grader), allowed edits and fixture path. The fixture's content is
+    fixture_sha256."""
+    ident = {k: task.get(k) for k in TASK_DIGEST_KEYS}
+    vs = task.get("verify_script")
+    if vs:
+        root = bench_root or Path(__file__).resolve().parent
+        try:
+            ident["verify_script_sha256"] = hashlib.sha256((root / vs).read_bytes()).hexdigest()
+        except OSError as e:  # run_one fails the run on it later; the digest still differs
+            ident["verify_script_sha256"] = f"unreadable:{type(e).__name__}"
+    blob = json.dumps(ident, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
 def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
     rec = {"run_id": f"{task['id']}-{harness}-r{ctx['rep']}-{int(time.time())}", "task_id": task["id"],
            "harness": harness, "rep": ctx["rep"], "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-           "turn_cap": ctx["cap"]}
+           "turn_cap": ctx["cap"], "task_sha256": task_digest(task)}
     secrets = ctx.get("secrets") or {}  # env_pass values: redacted at every clip site (#776)
     meta = ARM_META.get(harness)
     if meta:
@@ -535,12 +594,16 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 subprocess.run(["git", "-C", str(workdir), "config", "core.hooksPath",
                                 "/dev/null"], capture_output=True)
         pre_hashes = tree_hashes(workdir)
+        rec["fixture_sha256"], why = fixture_digest(workdir)
+        if why:
+            rec["fixture_hash_incomplete"] = why
         rec["fixture_claude_files"] = fixture_claude_files(workdir)
         watched = list(task.get("allowed_edits") or [])
         pre_snap = {}
         for f in watched:
             pre_snap[f] = snap_text(workdir / f, secrets)
         timeout = int(task.get("timeout_secs", 1800))
+        rec["task_timeout_secs"] = timeout
         cmd, env = build_run_cmd(harness, task["prompt"], workdir, ctx)
         t0 = time.time()
         stalls, timed_out = 0, False
