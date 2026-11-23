@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Self-test for scripts/ci-target-dir.sh (chela#708): each arm, and every refusal, observed.
 # agent-devops#1347 item 2: the CI-arm cap — under/at/over, the trim order, every refusal
-# (bad cap values, symlinks, a missing du) — T1-T8 below. Sizes use whole 1M files so
+# (bad cap values, symlinks, a missing du) — T1-T8 below. chela#925: every ::error:: value is
+# one CR-free line and mkdir -p failure is annotated — T12-T16; every control byte is shown
+# visibly, xpg_echo cannot split a line, and a control byte in GITHUB_ENV is refused — T17-T19. Sizes use whole 1M files so
 # `du -sm`, which rounds the total up, is deterministic on any block size.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -51,7 +53,9 @@ for bad in '' . .. 'a b' 'x;rm' '../x' 'a/b' "$(printf 'a\nCARGO_TARGET_DIR=/tmp
   if run "ci-refuse-$label" 1 GITHUB_ACTIONS=true RUNNER_NAME="$bad" GITHUB_ENV="$envf"; then
     if [ -s "$envf" ]; then fail "ci-refuse-$label: GITHUB_ENV was written"
     elif [ -e "$SCRATCH/home/.cache" ]; then fail "ci-refuse-$label: a dir was created"
-    else pass "ci-refuse-$label: refused, nothing exported"; fi
+    elif [ "$(grep -c '' <<<"$OUT")" -ne 1 ] || [[ "$OUT" != '::error::'* ]] || [[ "$OUT" == *$'\r'* ]]; then
+      fail "ci-refuse-$label: the refusal is not one CR-free ::error:: line (chela#925): $OUT"
+    else pass "ci-refuse-$label: refused, nothing exported, one ::error:: line"; fi
   fi
 done
 if run "ci-refuse-unset-runner" 1 GITHUB_ACTIONS=true GITHUB_ENV="$SCRATCH/env-bad"; then
@@ -167,10 +171,15 @@ for bad in 0 abc -5 ''; do
   fi
 done
 fresh_cap_case
+mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
 if run cap-T5-unset-default 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
-  if grep -qF 'cap 16384M' <<<"$OUT"; then
-    pass "cap-T5-unset: unset CHELA_CI_TARGET_CAP_MB means the 16384 default"
-  else fail "cap-T5-unset: default cap not logged: $OUT"; fi
+  if ! grep -qF 'cap 16384M' <<<"$OUT"; then
+    fail "cap-T5-unset: default cap not logged: $OUT"
+  elif [ ! -f "$dir/debug/deps/a" ]; then
+    fail "cap-T5-unset: a file was removed under the default cap"
+  elif [ "$(cat "$envf")" != "CARGO_TARGET_DIR=$dir" ]; then
+    fail "cap-T5-unset: GITHUB_ENV is not exactly one export of $dir: '$(cat "$envf")'"
+  else pass "cap-T5-unset: unset CHELA_CI_TARGET_CAP_MB means the 16384 default, nothing removed, one export"; fi
 fi
 
 # T6: a symlink at the target dir or its parent is refused — never rm through a link.
@@ -261,8 +270,11 @@ fresh_cap_case
 mkdir -p "$dir/debug/deps" "$dir/lockdir"
 for i in 1 2 3; do mfile "$dir/debug/deps/a$i"; done
 chmod 000 "$dir/lockdir"
-if run cap-T9-du-partial 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=1; then
-  chmod 755 "$dir/lockdir"
+t9_ran=0
+run cap-T9-du-partial 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=1 && t9_ran=1
+# Restored on every branch (chela#925): a mismatched exit used to leave lockdir at 000.
+chmod 755 "$dir/lockdir"
+if [ "$t9_ran" -eq 1 ]; then
   if ! grep -qF '::warning::cargo target dir for runner goko-runner-chela: size unknown (du exit 1' <<<"$OUT"; then
     fail "cap-T9: the du-exit-1 warning with exit code is missing: $OUT"
   elif [ ! -f "$dir/debug/deps/a1" ]; then
@@ -299,6 +311,124 @@ if run cap-T11-warning-single-line 0 PATH="$DUSHIM:$PATH" GITHUB_ACTIONS=true RU
   elif [[ "$WLINE" == *$'\r'* ]]; then
     fail "cap-T11: CR not stripped from the warning: $WLINE"
   else pass "cap-T11: multiline du failure -> single CR-free warning line"; fi
+fi
+
+# --- chela#925: values in ::error:: lines are one line, CR-free; mkdir has its annotation ---
+# one_error_line <case> — OUT holds exactly one line, it is an ::error:: line, no CR, and no
+# other workflow command was forged.
+one_error_line() {
+  if [ "$(grep -c '' <<<"$OUT")" -ne 1 ]; then fail "$1: not exactly one output line: $OUT"; return 1; fi
+  if [[ "$OUT" != '::error::'* ]]; then fail "$1: not an ::error:: line: $OUT"; return 1; fi
+  if [[ "$OUT" == *$'\r'* ]]; then fail "$1: CR in the annotation: $OUT"; return 1; fi
+}
+
+# T12: a cap carrying LF + a forged ::add-mask:: stays inside the one ::error:: line.
+fresh_cap_case
+mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
+if run cap-T12-cap-lf 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=$'5\n::add-mask::x'; then
+  if one_error_line cap-T12; then
+    if ! grep -qF "CHELA_CI_TARGET_CAP_MB '5\\n::add-mask::x'" <<<"$OUT"; then
+      fail "cap-T12: the LF is not shown as a visible \\n: $OUT"
+    elif [ -s "$envf" ] || [ ! -f "$dir/debug/deps/a" ]; then
+      fail "cap-T12: exported or removed despite refusing the cap"
+    else pass "cap-T12: LF in the cap -> one ::error:: line, no forged command"; fi
+  fi
+fi
+
+# T13: a cap carrying CR (would overwrite the line in a terminal) is shown as \r.
+fresh_cap_case
+if run cap-T13-cap-cr 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB=$'5\r6'; then
+  if one_error_line cap-T13; then
+    if grep -qF "CHELA_CI_TARGET_CAP_MB '5\\r6'" <<<"$OUT"; then
+      pass "cap-T13: CR in the cap -> visible \\r on one ::error:: line"
+    else fail "cap-T13: the CR is not shown as a visible \\r: $OUT"; fi
+  fi
+fi
+
+# T14: a HOME carrying LF (every path the script echoes or exports is built from it) is
+# refused before anything is created or exported, on one ::error:: line.
+H14="$SCRATCH/home14"$'\n''::warning::forged'
+mkdir -p "$H14"
+envf14="$SCRATCH/env-t14"; : > "$envf14"
+CASES=$((CASES + 1)); got=0
+OUT=$(cd "$SCRATCH/checkout" && env -i PATH="$PATH" HOME="$H14" GITHUB_ACTIONS=true RUNNER_NAME=goko-runner-chela GITHUB_ENV="$envf14" bash "$SCRIPT" 2>&1) || got=$?
+if [ "$got" -ne 1 ]; then fail "cap-T14-home-lf: exit $got, expected 1: $OUT"
+elif one_error_line cap-T14; then
+  if [ -s "$envf14" ]; then fail "cap-T14: GITHUB_ENV was written"
+  elif [ -e "$H14/.cache" ]; then fail "cap-T14: a dir was created under the LF HOME"
+  elif ! grep -qF 'home14\n::warning::forged' <<<"$OUT"; then fail "cap-T14: the LF is not shown as \\n: $OUT"
+  else pass "cap-T14: LF in HOME refused, nothing created or exported, one ::error:: line"; fi
+fi
+
+# T15: the local arm's inherited CARGO_TARGET_DIR carrying LF + a forged ::warning:: stays on
+# the one ::error:: line.
+if run local-T15-cargo-target-dir-lf 1 CARGO_TARGET_DIR=$'/x\n::warning::forged'; then
+  if one_error_line local-T15; then
+    if grep -qF '(/x\n::warning::forged)' <<<"$OUT"; then
+      pass "local-T15: LF in CARGO_TARGET_DIR -> one ::error:: line, no forged command"
+    else fail "local-T15: the LF is not shown as \\n: $OUT"; fi
+  fi
+fi
+
+# T16: mkdir -p of the target dir fails (chela-ci is a regular file, not a link) — an
+# ::error:: annotation, exit 1, nothing exported.
+fresh_cap_case
+mkdir -p "$SCRATCH/home/.cache"; : > "$SCRATCH/home/.cache/chela-ci"
+if run cap-T16-mkdir-fails 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if ! grep -qF "::error::could not create $dir;" <<<"$OUT"; then
+    fail "cap-T16: no ::error:: annotation for the mkdir failure: $OUT"
+  elif [ -s "$envf" ]; then fail "cap-T16: GITHUB_ENV was written despite the mkdir failure"
+  else pass "cap-T16: mkdir -p failure -> ::error::, exit 1, nothing exported"; fi
+fi
+
+# --- chela#925 AC r1: every control byte is neutralised, echo options cannot undo it ------
+# HOSTILE carries ESC (a CSI colour), BEL, U+009B (the one-byte C1 CSI), DEL and Thai; the
+# annotation must carry SAFE — each control visible, the Thai byte for byte.
+HOSTILE=$'\e[31m\a\xc2\x9b\x7f''โควต้า'
+SAFE='\x1b[31m\x07\u009b\x7fโควต้า'
+# exact_line <case> <want> — OUT is exactly the one line <want>, compared byte for byte.
+exact_line() {
+  if [ "$OUT" = "$2" ]; then pass "$1: exact bytes, every control visible, Thai kept"
+  else fail "$1: got $(printf '%q' "$OUT"), want $(printf '%q' "$2")"; fi
+}
+
+# T17: the hostile value in each named variable, one case per variable.
+fresh_cap_case
+if run cap-T17-cap 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB="$HOSTILE"; then
+  exact_line cap-T17-cap "::error::CHELA_CI_TARGET_CAP_MB '$SAFE' is not 1..9999999 MB; refusing to run with the cargo target dir unbounded"
+fi
+fresh_cap_case
+if run ci-T17-runner-name 1 GITHUB_ACTIONS=true RUNNER_NAME="$HOSTILE" GITHUB_ENV="$envf"; then
+  exact_line ci-T17-runner-name "::error::RUNNER_NAME '$SAFE' is empty or unsafe; refusing a shared cargo target dir"
+fi
+fresh_cap_case
+if run cap-T17-home 1 HOME="$SCRATCH/h$HOSTILE" GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  exact_line cap-T17-home "::error::HOME '$SCRATCH/h$SAFE' contains a control character; refusing to build the cargo target dir path from it"
+fi
+if run local-T17-cargo-target-dir 1 CARGO_TARGET_DIR="/x$HOSTILE"; then
+  exact_line local-T17-cargo-target-dir "::error::CARGO_TARGET_DIR is set (/x$SAFE) outside GitHub Actions; a local gate run builds into its own checkout's target/, never a dir another run can share"
+fi
+
+# T18: under BASHOPTS=xpg_echo an echo would expand the visible \n (and a literal \n in the
+# value) back into a line break and forge a ::notice:: line; printf '%s\n' does not.
+if run local-T18-xpg-echo 1 BASHOPTS=xpg_echo CARGO_TARGET_DIR=$'/x\n::notice::forged''\n::notice::literal'; then
+  exact_line local-T18-xpg-echo '::error::CARGO_TARGET_DIR is set (/x\n::notice::forged\n::notice::literal) outside GitHub Actions; a local gate run builds into its own checkout'"'"'s target/, never a dir another run can share'
+fi
+fresh_cap_case
+mkdir -p "$dir/debug/deps"; mfile "$dir/debug/deps/a"
+if run cap-T18-xpg-echo-ok 0 BASHOPTS=xpg_echo GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if [ "$(cat "$envf")" = "CARGO_TARGET_DIR=$dir" ] && grep -qxF "cargo target dir for runner $runner: $dir" <<<"$OUT"; then
+    pass "cap-T18-xpg-echo-ok: the success path is unchanged under xpg_echo"
+  else fail "cap-T18-xpg-echo-ok: export or log changed under xpg_echo: $OUT"; fi
+fi
+
+# T19: a GITHUB_ENV path carrying LF (bash would name it raw in its own redirection error) is
+# refused before any redirection: one exact ::error:: line, nothing on stderr, nothing written.
+fresh_cap_case
+G19="$SCRATCH/missing"$'\n''::notice::forged/env'
+if run cap-T19-github-env-lf 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$G19"; then
+  exact_line cap-T19-github-env-lf "::error::GITHUB_ENV '$SCRATCH/missing\n::notice::forged/env' contains a control character; refusing to write the cargo target dir export through it"
+  if [ -e "$SCRATCH/home/.cache" ]; then fail "cap-T19: a dir was created despite the refusal"; fi
 fi
 
 echo

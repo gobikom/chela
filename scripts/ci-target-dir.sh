@@ -25,18 +25,58 @@
 #   local  cargo builds into this checkout's own target/. A CARGO_TARGET_DIR that reached the
 #          step anyway would be shared with whoever set it, so it is refused, not used. No
 #          cap here: this arm never touches the shared cache dirs.
+# Every value a log or annotation line names goes through one_line first (chela#925): a CR or
+# LF in it would split the annotation and could forge a second workflow command, and any other
+# control byte would reach the reader's terminal. Lines are written with printf '%s\n', never
+# echo, so a shell option (xpg_echo) cannot turn a visible \n back into a line break.
 # Self-test: ci/test-ci-target-dir.sh; the local arm through local-gates is a case in
 # ci/test-local-gates.sh.
 set -euo pipefail
 
+# $1 on one line, with no control byte left in it: CR and LF become a visible \r / \n, every
+# other C0 byte and DEL a visible \xHH, and a C1 control (U+0080..U+009F, UTF-8 C2 80..C2 9F,
+# CSI U+009B among them) a visible \u00HH. Everything else, Thai included, is kept byte for
+# byte. Byte-wise under LC_ALL=C, so the result is the same whatever the caller's locale.
+one_line() {
+  local LC_ALL=C v=${1-} out='' c n i=0
+  while [ "$i" -lt "${#v}" ]; do
+    c=${v:i:1}
+    i=$((i + 1))
+    case $c in
+      $'\r') c='\r' ;;
+      $'\n') c='\n' ;;
+      [[:cntrl:]]) printf -v c '\\x%02x' "'$c" ;;
+      $'\xc2')
+        n=${v:i:1}
+        case $n in
+          [$'\x80'-$'\x9f']) printf -v c '\\u00%02x' "'$n"; i=$((i + 1)) ;;
+        esac ;;
+    esac
+    out+=$c
+  done
+  printf '%s' "$out"
+}
+
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   case "${RUNNER_NAME:-}" in
     '' | . | .. | *[!A-Za-z0-9._-]*)
-      echo "::error::RUNNER_NAME '${RUNNER_NAME:-}' is empty or unsafe; refusing a shared cargo target dir"
+      printf '%s\n' "::error::RUNNER_NAME '$(one_line "${RUNNER_NAME:-}")' is empty or unsafe; refusing a shared cargo target dir"
       exit 1 ;;
   esac
   if [ -z "${GITHUB_ENV:-}" ]; then
-    echo "::error::GITHUB_ENV is unset; the cargo target dir cannot reach later steps"
+    printf '%s\n' "::error::GITHUB_ENV is unset; the cargo target dir cannot reach later steps"
+    exit 1
+  fi
+  # GITHUB_ENV is a path bash itself names in a redirection error, unescaped: a control byte
+  # in it would put a raw line on stderr, so it is refused before any redirection (chela#925).
+  if [ "$(one_line "$GITHUB_ENV")" != "$GITHUB_ENV" ]; then
+    printf '%s\n' "::error::GITHUB_ENV '$(one_line "$GITHUB_ENV")' contains a control character; refusing to write the cargo target dir export through it"
+    exit 1
+  fi
+  # $HOME is the one path component not validated above, and $dir is logged and written to
+  # GITHUB_ENV: a control byte in it would forge a log command or an env line (chela#925).
+  if [ "$(one_line "${HOME-}")" != "${HOME-}" ]; then
+    printf '%s\n' "::error::HOME '$(one_line "$HOME")' contains a control character; refusing to build the cargo target dir path from it"
     exit 1
   fi
   cache="$HOME/.cache/chela-ci"
@@ -46,7 +86,7 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   # worse than no cap.
   cap=${CHELA_CI_TARGET_CAP_MB-16384}
   if ! [[ "$cap" =~ ^[1-9][0-9]{0,6}$ ]]; then
-    echo "::error::CHELA_CI_TARGET_CAP_MB '$cap' is not 1..9999999 MB; refusing to run with the cargo target dir unbounded"
+    printf '%s\n' "::error::CHELA_CI_TARGET_CAP_MB '$(one_line "$cap")' is not 1..9999999 MB; refusing to run with the cargo target dir unbounded"
     exit 1
   fi
   # Path safety before anything is created, measured or removed: every component the trim
@@ -54,11 +94,14 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   # both follow links, so nothing runs before the whole path is known link-free.
   for p in "$HOME/.cache" "$cache" "$cache/$RUNNER_NAME" "$dir" "$dir/debug" "$dir/release"; do
     if [ -L "$p" ]; then
-      echo "::error::$p is a symlink; refusing to trim the cargo target dir through it"
+      printf '%s\n' "::error::$(one_line "$p") is a symlink; refusing to trim the cargo target dir through it"
       exit 1
     fi
   done
-  mkdir -p "$dir"
+  if ! mkdir -p -- "$dir"; then
+    printf '%s\n' "::error::could not create $(one_line "$dir"); the cargo target dir cannot be used"
+    exit 1
+  fi
   # du's exit code is part of the measurement: GNU du prints a size AND exits 1 when a
   # subdir is unreadable, so a numeric stdout alone never proves the total. Parameter
   # expansion parses the captured output — a printf|head|cut pipeline can SIGPIPE under
@@ -66,55 +109,55 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   measure() { # $1 = dir; sets M_RC, M_MB (numeric-or-empty), M_REASON (first line, no CR)
     M_RC=0; M_OUT=$(du -sm -- "$1" 2>&1) || M_RC=$?
     M_MB=${M_OUT%%$'\n'*}; M_MB=${M_MB%%$'\t'*}
-    M_REASON=${M_OUT%%$'\n'*}; M_REASON=${M_REASON//$'\r'/}
+    M_REASON=${M_OUT%%$'\n'*}; M_REASON=$(one_line "${M_REASON//$'\r'/}")
   }
   measure "$dir"
   if [ "$M_RC" -ne 0 ] || ! [[ "$M_MB" =~ ^[0-9]+$ ]]; then
     # A cache-size probe must not fail the build, but the skip has to be visible in the log.
-    echo "::warning::cargo target dir for runner $RUNNER_NAME: size unknown (du exit $M_RC: $M_REASON); not trimmed"
+    printf '%s\n' "::warning::cargo target dir for runner $RUNNER_NAME: size unknown (du exit $M_RC: $M_REASON); not trimmed"
   elif [ "$M_MB" -le "$cap" ]; then
-    echo "cargo target dir for runner $RUNNER_NAME: ${M_MB}M (cap ${cap}M)"
+    printf '%s\n' "cargo target dir for runner $RUNNER_NAME: ${M_MB}M (cap ${cap}M)"
   else
     size_mb=$M_MB
     cur=$size_mb
     if [ -e "$dir/debug/incremental" ] || [ -e "$dir/release/incremental" ]; then
       # Cheapest to rebuild first; re-measure before deciding anything more.
       if ! rm -rf -- "$dir/debug/incremental" "$dir/release/incremental"; then
-        echo "::error::could not remove $dir incremental dirs; a partial trim is an unknown state"
+        printf '%s\n' "::error::could not remove $(one_line "$dir") incremental dirs; a partial trim is an unknown state"
         exit 1
       fi
       measure "$dir"
       if [ "$M_RC" -ne 0 ] || ! [[ "$M_MB" =~ ^[0-9]+$ ]]; then
-        echo "::warning::cargo target dir for runner $RUNNER_NAME: size unknown after trim (du exit $M_RC: $M_REASON); not trimmed further"
+        printf '%s\n' "::warning::cargo target dir for runner $RUNNER_NAME: size unknown after trim (du exit $M_RC: $M_REASON); not trimmed further"
         cur=""
       else
-        echo "cargo target dir for runner $RUNNER_NAME: ${size_mb}M > cap ${cap}M; removed incremental -> ${M_MB}M"
+        printf '%s\n' "cargo target dir for runner $RUNNER_NAME: ${size_mb}M > cap ${cap}M; removed incremental -> ${M_MB}M"
         cur=$M_MB
       fi
     fi
     if [ -n "$cur" ] && [ "$cur" -gt "$cap" ]; then
       # Cold build: empty the dir but keep the dir itself, so the export below stays valid.
       if ! find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
-        echo "::error::could not empty $dir; a partial trim is an unknown state"
+        printf '%s\n' "::error::could not empty $(one_line "$dir"); a partial trim is an unknown state"
         exit 1
       fi
       measure "$dir"
       if [ "$M_RC" -ne 0 ] || ! [[ "$M_MB" =~ ^[0-9]+$ ]]; then
-        echo "::warning::cargo target dir for runner $RUNNER_NAME: size unknown after emptying (du exit $M_RC: $M_REASON)"
+        printf '%s\n' "::warning::cargo target dir for runner $RUNNER_NAME: size unknown after emptying (du exit $M_RC: $M_REASON)"
       else
-        echo "cargo target dir for runner $RUNNER_NAME: ${cur}M > cap ${cap}M; emptied -> ${M_MB}M"
+        printf '%s\n' "cargo target dir for runner $RUNNER_NAME: ${cur}M > cap ${cap}M; emptied -> ${M_MB}M"
       fi
     fi
   fi
-  if ! echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"; then
-    echo "::error::could not write CARGO_TARGET_DIR to GITHUB_ENV; later steps cannot receive the cargo target dir"
+  if ! printf '%s\n' "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"; then
+    printf '%s\n' "::error::could not write CARGO_TARGET_DIR to GITHUB_ENV; later steps cannot receive the cargo target dir"
     exit 1
   fi
-  echo "cargo target dir for runner $RUNNER_NAME: $dir"
+  printf '%s\n' "cargo target dir for runner $RUNNER_NAME: $dir"
 else
   if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    echo "::error::CARGO_TARGET_DIR is set ($CARGO_TARGET_DIR) outside GitHub Actions; a local gate run builds into its own checkout's target/, never a dir another run can share"
+    printf '%s\n' "::error::CARGO_TARGET_DIR is set ($(one_line "$CARGO_TARGET_DIR")) outside GitHub Actions; a local gate run builds into its own checkout's target/, never a dir another run can share"
     exit 1
   fi
-  echo "cargo target dir (local run, this checkout): $PWD/target"
+  printf '%s\n' "cargo target dir (local run, this checkout): $(one_line "$PWD")/target"
 fi

@@ -970,7 +970,8 @@ chela-policy = 2780
 # 5149 -> 5172 (B1 chela#869, loc_bump): exact +23, Option cost on TaskEnd and ProcessEnd (omitted when unknown) and the UsageTotals known_cost, is_partial and priced_calls helpers. Measured 5149 at base a906ca6, 5172 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5172 -> 5212 (B1 R1 chela#868/#869/#870/#880/#884, loc_bump): exact +40, shared cost_label and CostTally so the text renderer, logs and bin label unknown and partial closes alike. Measured 5172 at R0 head 29ac567, 5212 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5212 -> 5226 (B1 R3 chela#869/#871, loc_bump): exact +14, TextRenderer add_turn_cost feeds an error turn's spend to the running cost without drawing a turn line, set_session_spend takes the ledger process total, and CostTally prices a legacy usage-less close only above 0. Measured 5212 at R2 head 2c3fede, 5226 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 5226
+# 5226 -> 5241 (B4b chela#877, loc_bump): exact +15, pub sanitize_one_line (sanitize_line folded to one line, shared with compact_notice_line) and render_error passing code and message through it. Measured 5226 at base da453de, 5241 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-transport = 5241
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1412,7 +1413,8 @@ chela-tui = 4500
 # 10556 -> 10564 (B1 R15 chela#869, loc_bump): exact +8, the chela logs --summary sums runs as CostTally does, so a zero-call run's 0.0 is no priced evidence (an agent with only unknown runs beside it reads n/a). Measured 10556 at R14 head 28214ef, 10564 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 10564 -> 10566 (B1 R16 chela#869, loc_bump): exact +2, chela logs marks a truncated run's turn tally partial before reading its cost, so a tail with nothing priced reads unknown, never $0.00 + n/a. Measured 10564 at R15 head 1a2d382, 10566 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 10566 -> 10582 (B1 R17 chela#869/#870, loc_bump): exact +16, the text session total (/status, session end) keeps a resumed session's restored calls of unknown cost, and chela logs marks a row cut before its first turn close partial. Measured 10566 at R16 head 8503fa5, 10582 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela = 10582
+# 10582 -> 10592 (B4b chela#877, loc_bump): exact +10, stderr_error_line gives the fail_aware stderr fallback the same sanitize_one_line rendering as TextRenderer::render_error. Measured 10582 at base da453de, 10592 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 10592
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1731,7 +1733,7 @@ chela = 10582
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 63421
+max = 63446
 # 62167 -> 62445 (B1 chela#868/#869/#870/#871/#880/#884/#788, loc_bump): exact +278, chela-context +154, chela +41, chela-tui +36 (under its own cap), chela-kernel +24, chela-transport +23. Measured 62167 at base a906ca6, 62445 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62445 -> 62670 (B1 R1, loc_bump): exact +225, chela-kernel +75, chela-tools +73, chela-transport +40, chela-context +20, chela-providers +14, chela +3. Measured 62445 at R0 head 29ac567, 62670 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62670 -> 62776 (B1 R2, loc_bump): exact +106, chela-tools +38, chela-providers +26, chela-tui +24 (under its own cap), chela +15, chela-kernel +3. Measured 62670 at R1 head 381c1b0, 62776 at this head, via scripts/loc-gate.sh. No cap lowered.
@@ -1751,6 +1753,7 @@ max = 63421
 # 63341 -> 63363 (B1 R16, loc_bump): exact +22, chela-providers +20, chela +2 (other crates unchanged in production LOC). Measured 63341 at R15 head 1a2d382, 63363 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 63363 -> 63418 (B1 R17, loc_bump): exact +55, chela-providers +39, chela +16 (other crates unchanged in production LOC). Measured 63363 at R16 head 8503fa5, 63418 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 63418 -> 63421 (B4a chela#984/#987 PR #1006 AC r1, loc_bump): exact +3, chela-tui +3 (escape-aware take_graphemes; under its own cap, 2727/4500). Measured 63421 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 63421 -> 63446 (B4b chela#877, loc_bump, rebased onto B4a): exact +25, chela-transport +15, chela +10. Measured 63421 at base 78b3fce (origin/main after #1006), 63446 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62010 -> 62124 (B5 chela#947/#957/#901/#927, loc_bump): exact +114 = chela-kernel +42, chela-providers +64, chela-tools +8. Measured 62124 at this head via scripts/loc-gate.sh. No cap lowered.
 # 62124 -> 62162 (B5 PR #998 R1, loc_bump): exact +38 = chela +18, chela-providers +13, chela-kernel +6, chela-tools +1. Measured 62162 at this head via scripts/loc-gate.sh. No cap lowered.
 # 62162 -> 62167 (B5 PR #998 R3, loc_bump): exact +5 = chela-providers +5. Measured 62167 at this head via scripts/loc-gate.sh. No cap lowered.

@@ -774,9 +774,16 @@ impl TextRenderer {
         self.write_line(&self.fmt_color("36", &format!("Loaded skill: {skill_name}")));
     }
 
+    /// chela#877: `message` is often an `ApiError` Display — a provider's
+    /// `error_type`, `message` and raw body — so it passes through
+    /// [`sanitize_one_line`] before it reaches the terminal.
     pub fn render_error(&mut self, code: &str, message: &str, _fatal: bool) {
         self.stop_spinner();
-        let line = format!("✗ [{code}] {message}");
+        let line = format!(
+            "✗ [{}] {}",
+            sanitize_one_line(code),
+            sanitize_one_line(message)
+        );
         self.write_line(&self.fmt_color("31", &line));
     }
 
@@ -1602,7 +1609,7 @@ fn truncate_at_word(text: &str, max: usize) -> String {
 /// hook's stderr; the hooks crate already sanitises it, and `sanitize_line`
 /// strips any control character again here so the pane is never driven by it.
 fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, String) {
-    let reason = reason.map(|r| sanitize_line(r).replace(['\n', '\r', '\t'], " "));
+    let reason = reason.map(sanitize_one_line);
     let with = |head: &str| match &reason {
         Some(r) if !r.trim().is_empty() => format!("{head}: {}", r.trim()),
         _ => head.to_string(),
@@ -1634,6 +1641,15 @@ fn sanitize_line(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\r' || *c == '\t')
         .collect()
+}
+
+/// chela#877: [`sanitize_line`] folded onto one line — `\n`, `\r` and `\t`
+/// become spaces, so off-process text (a provider error body, a hook reason)
+/// can neither drive the terminal nor overwrite or forge a line of its own.
+/// Non-ASCII text is kept.
+#[must_use]
+pub fn sanitize_one_line(text: &str) -> String {
+    sanitize_line(text).replace(['\n', '\r', '\t'], " ")
 }
 
 /// A row of only `---`/`:--:` style cells — the markdown table separator.
@@ -2590,6 +2606,27 @@ second line",
         let (_, line) = compact_notice_line("compact_blocked", Some("a\x1b]52;c;evil\x07b\nc"));
         assert!(!line.chars().any(char::is_control), "{line:?}");
         assert!(line.ends_with("a]52;c;evilb c"), "{line:?}");
+    }
+
+    // chela#877: a hostile provider error body (OSC 52, BEL, CR, LF) is inert
+    // and stays on the one error line.
+    #[test]
+    fn render_error_cannot_drive_the_terminal() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.record_lines();
+        renderer.render_error("api\x1b[2J", "a\x1b]52;c;ZXZpbA==\x07b\rc\nd", true);
+        assert_eq!(
+            renderer.recorded_lines(),
+            ["✗ [api[2J] a]52;c;ZXZpbA==b c d"]
+        );
+    }
+
+    #[test]
+    fn sanitize_one_line_keeps_non_ascii_and_drops_c1() {
+        assert_eq!(sanitize_one_line("โควต้าหมด ✓"), "โควต้าหมด ✓");
+        assert_eq!(sanitize_one_line("a\u{9b}31mb\u{7f}"), "a31mb");
+        assert_eq!(sanitize_one_line("x\r\ny\tz"), "x  y z");
+        assert_eq!(sanitize_one_line(""), "");
     }
 
     #[test]

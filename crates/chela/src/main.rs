@@ -6727,6 +6727,17 @@ pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static s
     }
 }
 
+/// chela#877: the stderr fallback line for [`fail_aware`] — the same
+/// one-line, control-free rendering `TextRenderer::render_error` uses, since
+/// `message` can carry a provider's raw error body.
+fn stderr_error_line(error_code: &str, message: &str) -> String {
+    format!(
+        "❌ [{}] {}",
+        chela_transport::text::sanitize_one_line(error_code),
+        chela_transport::text::sanitize_one_line(message)
+    )
+}
+
 /// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
 /// in stream-json mode, emits structured error events via `StreamEmitter` (chela#226).
 fn fail_aware(
@@ -6743,7 +6754,7 @@ fn fail_aware(
             lock_renderer(renderer).render_error(error_code, message, true);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
-            eprintln!("❌ [{error_code}] {message}");
+            eprintln!("{}", stderr_error_line(error_code, message));
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
@@ -6987,6 +6998,15 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    // chela#877: the early-error stderr fallback renders a hostile provider
+    // body as inert text on one line, like `TextRenderer::render_error`.
+    #[test]
+    fn stderr_error_line_cannot_drive_the_terminal() {
+        let line = super::stderr_error_line("provider_error", "x\x1b]52;c;ZXZpbA==\x07\ry\nz");
+        assert_eq!(line, "❌ [provider_error] x]52;c;ZXZpbA== y z");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+
     #[test]
     fn compact_only_hooks_do_not_wrap_policy() {
         let section: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
