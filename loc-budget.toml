@@ -623,7 +623,8 @@ chela-kernel = 11540
 # 14385 -> 14414 (B6a chela#912/#792/#1004, loc_bump): exact +29, a subagent full text past 256 KiB is cut with a warning, an unreadable stderr log tail is named instead of empty, the truncated warning names the list caps too, and a second system-prompt boundary marker is noted once per process. Measured 14385 at base 8da1d28, 14414 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14414 -> 14415 (B6a R1 chela#912, loc_bump): exact +1, the 256 KiB cut is named even when the kept part is blank and the summary stands in, and the truncated warning names a trimmed or sanitized git field. Measured 14414 at 3500a8c, 14415 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14415 -> 14563 (B6b chela#894/#965/#705, loc_bump): exact +148, the read_file N2 gate fixes: every git call named in its detail (check-ignore included), own-.git pin checks, resolve_git skip detail, unguessable scratch outside the work tree, check-ignore ./ and core.ignorecase, hash --literally, pin-unavailable session note, no-pin cause. Measured 14415 at base 369c200, 14563 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 14563
+# 14563 -> 14725 (B12 chela#992/#993/#997 with review round 1, loc_bump): exact +164 measured, cap +162 (the base had 2 lines of headroom): resolve_confined resolves an explicit path one component at a time and refuses before anything outside the roots is touched, with one fixed refusal for read, edit, grep, glob and the write parent (create_dirs_confined creates only the missing in-root tail); glob_search counts a link out of the roots whatever its target is, counts non-UTF-8 names, and stops at a visit budget; the glob tool description states the literal base. Round 1 (+43, measured 14682 at 1491dd2): the hop limit answers with the refusal outside the roots, a root spelled in another case resolves by device and inode on unix (root_alias), the budget also charges listed entries and sets truncated, a non-UTF-8 name is counted once. Measured 14561 at base 7ae9989, 14725 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 14725
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1747,7 +1748,7 @@ chela = 10765
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 64335
+max = 64497
 # 62167 -> 62445 (B1 chela#868/#869/#870/#871/#880/#884/#788, loc_bump): exact +278, chela-context +154, chela +41, chela-tui +36 (under its own cap), chela-kernel +24, chela-transport +23. Measured 62167 at base a906ca6, 62445 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62445 -> 62670 (B1 R1, loc_bump): exact +225, chela-kernel +75, chela-tools +73, chela-transport +40, chela-context +20, chela-providers +14, chela +3. Measured 62445 at R0 head 29ac567, 62670 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62670 -> 62776 (B1 R2, loc_bump): exact +106, chela-tools +38, chela-providers +26, chela-tui +24 (under its own cap), chela +15, chela-kernel +3. Measured 62670 at R1 head 381c1b0, 62776 at this head, via scripts/loc-gate.sh. No cap lowered.
@@ -1807,6 +1808,7 @@ max = 64335
 # review-fix round 2 (9180 -> 9230). Measured 55394 at this review-fix head (post cargo
 # fmt), via loc-gate.sh. No cap lowered.
 # 63870 -> 64335 (B6b chela#894/#965/#705, loc_bump): exact +465, chela-kernel +255, chela-tools +148, chela +53, chela-context +9. Measured 63870 at base 369c200, 64335 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 64335 -> 64497 (B12 chela#992/#993/#997 with review round 1, loc_bump): exact +164 measured, cap +162 (the base had 2 lines of headroom), chela-tools +164 (+121 at 1491dd2, +43 in round 1). Measured 64333 at base 7ae9989, 64497 at this head, via scripts/loc-gate.sh. No cap lowered.
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code

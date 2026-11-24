@@ -283,12 +283,15 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::WorkspaceWrite,
         },
-        // chela#290: spec from the vendored surface, plus the dirs-only note (chela#934);
+        // chela#290: spec from the vendored surface, plus the dirs-only note (chela#934), the
+        // literal base (chela#993) and the once-per-path listing (chela#997);
         // implementation canonicalizes and confines every match (file_ops::glob_search).
         ToolSpec {
             name: "glob_search".to_string(),
             description: "Find files by glob pattern. A trailing `/` or a final `**` matches \
-                directories only, so use `dir/**/*` for files."
+                directories only, so use `dir/**/*` for files. `path` is a literal base \
+                directory: glob characters in it are not expanded. A file reachable through \
+                two links is listed once per path."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -8418,8 +8421,9 @@ mod tests {
         /// outside dir is never descended. Proof that the outside tree is not read: the
         /// result (every field but the wall-clock `durationMs`) is identical for an outside
         /// dir of 1 or 5 files and for one made unreadable (chmod 000), with no error and
-        /// nothing in `skipped`. A walk that entered it would count those files as skipped,
-        /// and would report the in-root note.txt a second time through `door/back`.
+        /// one `skipped`: the link itself, counted whatever its target is (chela#992; it was
+        /// 0 while only an outside regular file counted). A walk that entered it would count
+        /// those files as skipped, and would report note.txt a second time through `door/back`.
         #[cfg(unix)]
         #[test]
         fn glob_dir_symlink_out_of_trusted_root_leaks_nothing() {
@@ -8447,7 +8451,7 @@ mod tests {
                 let out = out.expect("glob");
                 assert!(!out.contains("leak") && !out.contains("secret"), "{out}");
                 let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
-                assert_eq!(parsed["skipped"], json!(0), "{out}");
+                assert_eq!(parsed["skipped"], json!(1), "{out}");
                 assert_eq!(
                     out.matches("note.txt").count(),
                     1,
