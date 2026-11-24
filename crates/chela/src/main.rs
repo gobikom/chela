@@ -3991,47 +3991,15 @@ fn build_runtime_with_emitter(
         );
 
     let cwd_str = cwd.to_string_lossy();
-    let open_fresh_session_store = || {
-        SessionStore::open_or_create(&store_path, &model_for_pricing, &cwd_str)
-            .map(Some)
-            .unwrap_or_else(|error| {
-                eprintln!("[chela] WARNING: session persistence unavailable: {error}");
-                None
-            })
-    };
-    let mut resumed_session_store = false;
-    let mut session_store = if !options.persist {
-        None
-    } else if options.resume {
-        match SessionStore::resume_latest(&store_path, &cwd_str) {
-            Ok(Some(store)) => {
-                resumed_session_store = true;
-                Some(store)
-            }
-            Ok(None) => {
-                eprintln!("[chela] WARNING: no resumable session found — starting fresh");
-                open_fresh_session_store()
-            }
-            Err(error) => {
-                eprintln!("[chela] WARNING: resume failed: {error} — starting fresh session");
-                open_fresh_session_store()
-            }
-        }
-    } else if options.continue_session {
-        match SessionStore::resume_latest(&store_path, &cwd_str) {
-            Ok(Some(store)) => {
-                resumed_session_store = true;
-                Some(store)
-            }
-            Ok(None) => open_fresh_session_store(),
-            Err(error) => {
-                eprintln!("[chela] WARNING: continue failed: {error} — starting fresh");
-                open_fresh_session_store()
-            }
-        }
-    } else {
-        open_fresh_session_store()
-    };
+    let (mut session_store, resumed_session_store) = select_session_store(
+        options.persist,
+        options.resume,
+        options.continue_session,
+        &store_path,
+        &model_for_pricing,
+        &cwd_str,
+    )
+    .map_err(|m| fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m))?;
     let mut resumed_completed_count = 0_u32;
     let mut resumed_spend = None;
     let (initial_session, initial_turn) = if let Some(store) = &session_store {
@@ -4048,8 +4016,19 @@ fn build_runtime_with_emitter(
                     (state.session, state.turn_number)
                 }
                 Err(error) => {
+                    fresh_allowed(
+                        "session load",
+                        store
+                            .load_goal()
+                            .map(|g| g.is_some())
+                            .map_err(|e| format!("{e}; load error: {error}")),
+                    )
+                    .map_err(|m| {
+                        fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m)
+                    })?;
                     eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
-                    session_store = open_fresh_session_store();
+                    session_store =
+                        open_fresh_session_store(&store_path, &model_for_pricing, &cwd_str);
                     (Session::new(), 0)
                 }
             }
@@ -4208,6 +4187,7 @@ fn build_runtime_with_emitter(
     if let Some(store) = session_store.take() {
         runtime = runtime.with_session_store(store);
     }
+    refuse_unloaded_goal(&emitter, runtime.goal_load_error())?;
     let context_gauge = Arc::new(AtomicU8::new(0));
     let usage_ledger = UsageLedger::with_table(model_table, budget.clone());
 
@@ -4508,6 +4488,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         if let Some(store) = runtime.session_store() {
             match store.load_for_continue(prior_id) {
                 Ok(ctx) => {
+                    if let Some(e) = &ctx.goal_error {
+                        let msg = format!(
+                            "--continue {prior_id}: the parent session goal could not be read: {e} — aborting"
+                        );
+                        return fail(&emitter, ExitCode::PolicyBlock, "goal-load-failed", &msg);
+                    }
                     // HEAD check (AC-J): verify worktree matches the handoff SHA.
                     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
                         let cwd_str = std::env::current_dir()
@@ -4543,6 +4529,16 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     let migrate_config = chela_orchestrate::migrate::MigrateConfig::default();
                     let new_depth = ctx.chain_depth + 1;
                     if new_depth >= migrate_config.max_chain_depth {
+                        if let Err(m) =
+                            fresh_allowed("--continue <id>: chain depth", Ok(ctx.goal.is_some()))
+                        {
+                            return fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "session-select-failed",
+                                &m,
+                            );
+                        }
                         eprintln!(
                             "[chela] WARNING: chain depth {new_depth} exceeds max {} — running fresh",
                             migrate_config.max_chain_depth
@@ -4576,19 +4572,37 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                         if let Some(task_state) = ctx.task_state {
                             runtime.restore_task_state(task_state);
                         }
+                        // chela#888 P3a: the child session inherits the parent's durable goal.
+                        if let Some(goal) = ctx.goal {
+                            if let Err(e) = runtime.adopt_goal(&goal) {
+                                let msg = format!(
+                                    "--continue {prior_id}: goal not carried over: {e} — aborting"
+                                );
+                                return fail(
+                                    &emitter,
+                                    ExitCode::PolicyBlock,
+                                    "goal-load-failed",
+                                    &msg,
+                                );
+                            }
+                        }
                         eprintln!(
                             "[chela] continued from session {prior_id} (chain depth {chain_depth})"
                         );
                     }
                 }
                 Err(e) => {
+                    let proof = missing_session_proof(&e);
+                    if let Err(m) = fresh_allowed("--continue <id>", proof) {
+                        return fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m);
+                    }
                     eprintln!(
                         "[chela] WARNING: could not load session {prior_id}: {e} — running fresh"
                     );
                 }
             }
-        } else {
-            eprintln!("[chela] WARNING: no session store for --continue — running fresh");
+        } else if let Err(m) = fresh_allowed("--continue <id>", Err("no session store".into())) {
+            return fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m);
         }
     }
 
@@ -5583,6 +5597,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 continue;
             }
+            LineAction::Goal(arg) => {
+                // chela#888 P3a: show / set / clear the durable goal, between turns — no task
+                // boundary, no turn events.
+                eprintln!("{}", handle_goal_command(arg.as_deref(), &mut runtime));
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).render_prompt_block();
+                }
+                continue;
+            }
             LineAction::Compact(arg) => {
                 // chela#844 W3-2: manual compaction, between turns — no task
                 // boundary, no turn_start/turn_end. The token re-arm +
@@ -6281,7 +6304,36 @@ enum LineAction {
     Model(Option<String>),
     /// chela#844 W3-2: `/compact` (None → bare) or `/compact <instructions>`.
     Compact(Option<String>),
+    /// chela#888 P3a: `/goal` (None → show), `/goal clear`, or `/goal <text>`.
+    Goal(Option<String>),
     Send(String),
+}
+
+/// chela#888 P3a: run one `/goal` command against the runtime; returns the line to print.
+/// `/goal clear` clears, so a goal whose text is literally "clear" cannot be set from the REPL.
+fn handle_goal_command<C, T>(arg: Option<&str>, runtime: &mut ConversationRuntime<C, T>) -> String
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    match arg {
+        None => match (runtime.goal(), runtime.goal_load_error()) {
+            // Continuation lines are indented so a multi-line goal cannot forge a `[chela]` line.
+            (Some(goal), _) => format!("[chela] goal: {}", goal.replace('\n', "\n    ")),
+            (None, Some(e)) => format!("[chela] goal: could not be loaded ({e})"),
+            (None, None) => "[chela] goal: none set".to_string(),
+        },
+        Some("clear") => match runtime.clear_goal() {
+            Ok(true) => "[chela] goal cleared".to_string(),
+            Ok(false) => "[chela] goal: none set".to_string(),
+            Err(e) => format!("[chela] /goal: {e}"),
+        },
+        Some(text) => match runtime.set_goal(text, "operator") {
+            Ok(true) => "[chela] goal set".to_string(),
+            Ok(false) => "[chela] goal set (not persisted)".to_string(),
+            Err(e) => format!("[chela] /goal: {e}"),
+        },
+    }
 }
 
 /// Outcomes `/retry` resumes: every unfinished one — Failed, Exhausted, AuthExpired
@@ -6393,6 +6445,12 @@ fn classify_line(raw: &str) -> LineAction {
         // (`/compacting`, `/compactx`, mid-sentence) falls through to Send.
         let arg = arg.trim();
         LineAction::Compact((!arg.is_empty()).then(|| arg.to_string()))
+    } else if trimmed == "/goal" {
+        // chela#888 P3a: every near-miss (`/goals`, `/goalx`, mid-sentence) falls through to Send.
+        LineAction::Goal(None)
+    } else if let Some(arg) = trimmed.strip_prefix("/goal ") {
+        let arg = arg.trim();
+        LineAction::Goal((!arg.is_empty()).then(|| arg.to_string()))
     } else {
         LineAction::Send(trimmed.to_string())
     }
@@ -7188,10 +7246,95 @@ where
     }
 }
 
+/// SESSION-SELECT-FAILCLOSED: a fresh session may replace a session the user named only when
+/// the store proved that the named session has no goal (`Ok(false)`); a goal, or no proof, refuses.
+fn fresh_allowed(site: &str, named_goal: Result<bool, String>) -> Result<(), String> {
+    match named_goal {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "{site}: the named session has a goal and a fresh session would drop it; retry when that session is free, or start without --resume/--continue"
+        )),
+        Err(e) => Err(format!(
+            "{site}: cannot prove that the named session has no goal ({e}); repair the session database or start without --resume/--continue"
+        )),
+    }
+}
+
+/// F7: only "no such session" proves there is no goal to drop; any other load error does not.
+fn missing_session_proof(e: &chela_context::StoreError) -> Result<bool, String> {
+    match e {
+        chela_context::StoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        other => Err(other.to_string()),
+    }
+}
+
+fn open_fresh_session_store(path: &Path, model: &str, cwd: &str) -> Option<SessionStore> {
+    SessionStore::open_or_create(path, model, cwd)
+        .map(Some)
+        .unwrap_or_else(|error| {
+            eprintln!("[chela] WARNING: session persistence unavailable: {error}");
+            None
+        })
+}
+
+/// Pick the session store (F0-F4). Returns `(store, resumed)`; `--resume` wins over `--continue`.
+fn select_session_store(
+    persist: bool,
+    resume: bool,
+    continue_latest: bool,
+    path: &Path,
+    model: &str,
+    cwd: &str,
+) -> Result<(Option<SessionStore>, bool), String> {
+    if !persist || !(resume || continue_latest) {
+        return Ok((
+            persist
+                .then(|| open_fresh_session_store(path, model, cwd))
+                .flatten(),
+            false,
+        ));
+    }
+    let site = if resume { "--resume" } else { "--continue" };
+    match SessionStore::resume_latest(path, cwd) {
+        Ok(Some(store)) => return Ok((Some(store), true)),
+        Ok(None) => {
+            fresh_allowed(
+                site,
+                SessionStore::latest_has_goal(path, cwd).map_err(|e| e.to_string()),
+            )?;
+            eprintln!("[chela] WARNING: no resumable session found — starting fresh");
+        }
+        Err(error) => {
+            fresh_allowed(site, Err(error.to_string()))?;
+        }
+    }
+    Ok((open_fresh_session_store(path, model, cwd), false))
+}
+
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
 ///
 /// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
 /// that ends the stream without one is indistinguishable from a crash.
+/// GOAL-LOAD-FAILCLOSED host side: a runtime whose stored goal could not be loaded is never
+/// served (no turn, no REPL, no session loop) — the process exits `PolicyBlock` with the reason.
+fn refuse_unloaded_goal(
+    emitter: &StreamEmitter,
+    goal_load_error: Option<&str>,
+) -> Result<(), ExitCode> {
+    match goal_load_error {
+        None => Ok(()),
+        Some(e) => Err(fail(
+            emitter,
+            ExitCode::PolicyBlock,
+            "goal-load-failed",
+            &format!(
+                "the stored session goal could not be loaded ({e}); \
+                 repair the session database or start a new session"
+            ),
+        )),
+    }
+}
+
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
     fail_turn(emitter, code, error_code, message, (None, None))
 }
@@ -7844,12 +7987,15 @@ mod tests {
     use super::select_retry_task;
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
-        exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_format, resolve_policy_choice, run_turn_catching_panic, status_for,
-        stop_reason_for, today, truncate_prompt, validate_result_path, Cli, CommonOptions,
-        LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
+        exit_outcome_for_turn_error, handle_goal_command, known_credential_paths,
+        path_might_hold_credentials, resolve_format, resolve_policy_choice,
+        run_turn_catching_panic, status_for, stop_reason_for, today, truncate_prompt,
+        validate_result_path, Cli, CommonOptions, LineAction, OneShotOptions, OutputFormat,
+        PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
     use super::{call_cost_usd, UsageLedger};
+    use super::{fresh_allowed, missing_session_proof, select_session_store};
+    use chela_context::SessionStore;
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
@@ -10038,6 +10184,399 @@ truncated-stream gap"
         assert_eq!(
             classify_line("/modelfoo"),
             LineAction::Send("/modelfoo".to_string())
+        );
+    }
+
+    // chela#888 P3a (B12)
+    #[test]
+    fn classify_line_goal() {
+        assert_eq!(classify_line("/goal"), LineAction::Goal(None));
+        assert_eq!(classify_line("/goal\n"), LineAction::Goal(None));
+        assert_eq!(classify_line("/goal  "), LineAction::Goal(None));
+        assert_eq!(
+            classify_line("/goal ship it"),
+            LineAction::Goal(Some("ship it".to_string()))
+        );
+        assert_eq!(
+            classify_line("/goal clear"),
+            LineAction::Goal(Some("clear".to_string()))
+        );
+        for near_miss in ["/goals", "/goalx", "x /goal", "/goal\u{a0}x", "/goal-set"] {
+            assert_eq!(
+                classify_line(near_miss),
+                LineAction::Send(near_miss.to_string()),
+                "{near_miss:?} must reach the model"
+            );
+        }
+        assert_eq!(
+            classify_line("/goal a\nb"),
+            LineAction::Send("/goal a\nb".to_string()),
+            "a multi-line paste is a prompt, never a command"
+        );
+    }
+
+    // chela#888 P3a: show / set / clear / error lines of the `/goal` handler.
+    #[test]
+    fn handle_goal_command_show_set_clear_and_error() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!("/goal never calls the model")
+            }
+        }
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        assert_eq!(
+            handle_goal_command(None, &mut runtime),
+            "[chela] goal: none set"
+        );
+        assert_eq!(
+            handle_goal_command(Some("clear"), &mut runtime),
+            "[chela] goal: none set"
+        );
+        assert_eq!(
+            handle_goal_command(Some("ship it"), &mut runtime),
+            "[chela] goal set (not persisted)"
+        );
+        assert_eq!(
+            handle_goal_command(None, &mut runtime),
+            "[chela] goal: ship it"
+        );
+        let too_long = "x".repeat(chela_kernel::conversation::MAX_GOAL_CHARS + 1);
+        let line = handle_goal_command(Some(&too_long), &mut runtime);
+        assert!(
+            line.starts_with("[chela] /goal: goal is 2001 characters"),
+            "{line}"
+        );
+        assert_eq!(
+            runtime.goal(),
+            Some("ship it"),
+            "a rejected set changes nothing"
+        );
+        assert_eq!(
+            handle_goal_command(Some("clear"), &mut runtime),
+            "[chela] goal cleared"
+        );
+        assert_eq!(runtime.goal(), None);
+    }
+
+    // chela#888 P3a (B8, AC7): a write that cannot persist is reported and changes nothing.
+    #[test]
+    fn goal_write_failure_is_reported_and_changes_neither_memory_nor_row() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("chela-goal-wfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let store =
+            chela_context::SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-wfail")
+                .unwrap();
+        let session_id = store.session_id().to_string();
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        assert_eq!(
+            handle_goal_command(Some("old"), &mut runtime),
+            "[chela] goal set"
+        );
+        // another process takes the session over
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                [&session_id],
+            )
+            .unwrap();
+        let line = handle_goal_command(Some("new"), &mut runtime);
+        assert!(line.starts_with("[chela] /goal: goal not saved"), "{line}");
+        let line = handle_goal_command(Some("clear"), &mut runtime);
+        assert!(
+            line.starts_with("[chela] /goal: goal not cleared"),
+            "{line}"
+        );
+        assert_eq!(runtime.goal(), Some("old"), "memory unchanged");
+        let row: String = other
+            .query_row(
+                "SELECT goal FROM goals WHERE session_id=?1",
+                [&session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row, "old", "row unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // chela#888 P3a review R1: an unreadable stored goal is reported and never overwritten;
+    // control characters are refused; a multi-line goal cannot forge a `[chela]` line.
+    const SC: &str = "/tmp/chela-select-cwd";
+
+    /// A sessions.db path in a unique dir; `bad` makes its parent a regular file (opens fail).
+    fn db(tag: &str, bad: bool) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("chela-sel-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), b"x").unwrap();
+        d.join(if bad { "f/s.db" } else { "s.db" })
+    }
+    fn sel(p: &std::path::Path, resume: bool) -> Result<(bool, bool), String> {
+        select_session_store(true, resume, !resume, p, "m", SC).map(|(s, r)| (s.is_some(), r))
+    }
+    fn live(p: &std::path::Path, goal: bool) -> SessionStore {
+        let mut s = SessionStore::open_or_create(p, "m", SC).unwrap();
+        if goal {
+            s.set_goal("keep me", "operator").unwrap();
+        }
+        s
+    }
+    fn drop_table(p: &std::path::Path, t: &str) {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .execute(&format!("DROP TABLE {t}"), [])
+            .unwrap();
+    }
+
+    // SESSION-SELECT-FAILCLOSED: the verdict arms, then one test per fresh-fallback site.
+    #[test]
+    fn fresh_allowed_verdict_arms() {
+        assert!(fresh_allowed("s", Ok(false)).is_ok());
+        assert!(fresh_allowed("s", Ok(true))
+            .unwrap_err()
+            .contains("has a goal"));
+        assert!(fresh_allowed("s", Err("boom".into()))
+            .unwrap_err()
+            .contains("boom"));
+    }
+    #[test]
+    fn select_plain_start_is_fresh() {
+        let p = db("plain", false);
+        assert!(select_session_store(true, false, false, &p, "m", SC)
+            .unwrap()
+            .0
+            .is_some());
+        assert!(select_session_store(false, true, false, &p, "m", SC)
+            .unwrap()
+            .0
+            .is_none());
+    }
+    #[test]
+    fn select_resume_without_session_is_fresh() {
+        assert_eq!(sel(&db("r0", false), true), Ok((true, false)));
+    }
+    #[test]
+    fn select_resume_refuses_live_owned_goal() {
+        let p = db("r1", false);
+        let _l = live(&p, true);
+        assert!(sel(&p, true).unwrap_err().contains("has a goal"));
+    }
+    #[test]
+    fn select_resume_allows_live_owned_without_goal() {
+        let p = db("r2", false);
+        let _l = live(&p, false);
+        assert_eq!(sel(&p, true), Ok((true, false)));
+    }
+    #[test]
+    fn select_resume_refuses_store_error() {
+        assert!(sel(&db("r3", true), true)
+            .unwrap_err()
+            .contains("cannot prove"));
+    }
+    #[test]
+    fn select_continue_without_session_is_fresh() {
+        assert_eq!(sel(&db("c0", false), false), Ok((true, false)));
+    }
+    #[test]
+    fn select_continue_refuses_live_owned_goal() {
+        let p = db("c1", false);
+        let _l = live(&p, true);
+        assert!(sel(&p, false).unwrap_err().starts_with("--continue"));
+    }
+    #[test]
+    fn select_continue_refuses_store_error() {
+        assert!(sel(&db("c3", true), false)
+            .unwrap_err()
+            .contains("cannot prove"));
+    }
+    #[test]
+    fn fresh_after_state_load_failure_needs_no_goal() {
+        // F5 feeds the verdict from the resumed store's own `load_goal()`.
+        let p = db("f5", false);
+        let mut s = live(&p, false);
+        let v = |s: &SessionStore| {
+            fresh_allowed(
+                "load",
+                s.load_goal()
+                    .map(|g| g.is_some())
+                    .map_err(|e| e.to_string()),
+            )
+        };
+        assert!(v(&s).is_ok());
+        s.set_goal("keep me", "operator").unwrap();
+        assert!(v(&s).is_err());
+        drop_table(&p, "goals");
+        assert!(v(&s).unwrap_err().contains("cannot prove"));
+    }
+    #[test]
+    fn fresh_at_chain_depth_needs_no_goal() {
+        assert!(fresh_allowed("depth", Ok(false)).is_ok());
+        assert!(fresh_allowed("depth", Ok(true)).is_err());
+    }
+    #[test]
+    fn continue_id_not_found_is_fresh_other_errors_refuse() {
+        let p = db("f7", false);
+        let s = live(&p, false);
+        assert_eq!(
+            missing_session_proof(&s.load_for_continue("x").unwrap_err()),
+            Ok(false)
+        );
+        drop_table(&p, "sessions");
+        assert!(missing_session_proof(&s.load_for_continue("x").unwrap_err()).is_err());
+    }
+    #[test]
+    fn continue_id_without_store_refuses() {
+        assert!(fresh_allowed("--continue <id>", Err("no session store".into())).is_err());
+    }
+
+    #[test]
+    fn goal_load_failure_is_reported_and_blocks_overwrite() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("chela-goal-lfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let store =
+            chela_context::SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-lfail")
+                .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE goals", [])
+            .unwrap();
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        assert!(runtime.goal_load_error().is_some());
+        let shown = handle_goal_command(None, &mut runtime);
+        assert!(
+            shown.starts_with("[chela] goal: could not be loaded"),
+            "{shown}"
+        );
+        for arg in [Some("new"), Some("clear")] {
+            let line = handle_goal_command(arg, &mut runtime);
+            assert!(line.contains("not overwriting"), "{line}");
+        }
+        assert_eq!(runtime.goal(), None);
+        // GOAL-LOAD-FAILCLOSED (T3/T4/T7/T8): no turn runs (NoApi would panic), the host maps
+        // the refusal to a policy block.
+        let err = runtime.run_turn("go").unwrap_err();
+        assert_eq!(err.policy_id(), Some("goal-load-failed"));
+        assert!(err.to_string().contains("could not be loaded"), "{err}");
+        let err = runtime.run_turn_with_skill("go", "skill").unwrap_err();
+        assert_eq!(err.policy_id(), Some("goal-load-failed"));
+        assert_eq!(exit_outcome_for_turn_error(&err).0, ExitCode::PolicyBlock);
+        // T5: the read tool never says "no goal" while the load error is set.
+        let (text, is_err) = runtime.handle_goal_tool("get_goal", "{}");
+        assert!(is_err && text.contains("could not be loaded"), "{text}");
+        assert!(!text.contains("No session goal is set"), "{text}");
+        // T6: every writer refuses and the stored state is untouched.
+        let (text, is_err) = runtime.handle_goal_tool("set_goal", r#"{"goal":"x"}"#);
+        assert!(is_err && text.contains("not overwriting"), "{text}");
+        assert!(runtime
+            .set_goal("x", "operator")
+            .unwrap_err()
+            .contains("not overwriting"));
+        assert!(runtime
+            .clear_goal()
+            .unwrap_err()
+            .contains("not overwriting"));
+        assert!(runtime
+            .adopt_goal("x")
+            .unwrap_err()
+            .contains("not overwriting"));
+        assert_eq!(runtime.goal(), None);
+        // B3: `compact_manual` is the third entry point that could reach a provider
+        // (run_turn, run_turn_with_skill, compact_manual): refused, NoApi never called.
+        let report = runtime.compact_manual(None);
+        assert!(
+            matches!(
+                &report.pre_compact_outcome,
+                chela_hooks::PreCompactOutcome::Blocked { reason } if reason.contains("could not be loaded")
+            ),
+            "{:?}",
+            report.pre_compact_outcome
+        );
+        assert!(!report.rewrote_session);
+        assert_eq!(report.tokens_before, report.tokens_after);
+        // B5: the host refuses to serve the runtime at its single build site.
+        let emitter = chela_transport::StreamEmitter::log_only(None, "test");
+        assert_eq!(
+            super::refuse_unloaded_goal(&emitter, runtime.goal_load_error()),
+            Err(ExitCode::PolicyBlock)
+        );
+        assert_eq!(super::refuse_unloaded_goal(&emitter, None), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_rejects_control_chars_and_indents_multiline_display() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        for bad in ["a\u{1b}[31mb", "a\u{202e}b", "a\u{7}b", "a\u{0}b"] {
+            let line = handle_goal_command(Some(bad), &mut runtime);
+            assert!(line.contains("control or invisible"), "{bad:?}: {line}");
+        }
+        assert_eq!(runtime.goal(), None);
+        assert_eq!(
+            handle_goal_command(Some("line one\n[chela] forged"), &mut runtime),
+            "[chela] goal set (not persisted)"
+        );
+        assert_eq!(
+            handle_goal_command(None, &mut runtime),
+            "[chela] goal: line one\n    [chela] forged"
         );
     }
 

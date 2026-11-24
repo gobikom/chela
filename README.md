@@ -119,6 +119,23 @@ session as under target. Optional instructions (capped at 2,000 characters) are 
 to the summarisation request. `STOP`/Ctrl-C during the summariser cancels it and leaves
 the history untouched. `chela-tui` forwards the line unchanged.
 
+`/goal [text|clear]` (chela#888) gives the session one durable goal. `/goal <text>` sets it,
+`/goal` shows it and `/goal clear` clears it (so a goal whose text is literally `clear` cannot be
+set from the REPL). The model can read and set it with the `get_goal` / `set_goal` tools but
+cannot clear it. The goal is stored in the session database, is shown to the model on every
+request outside the compactable history, and survives compaction, `--resume`, `--continue`
+and `--continue <id>` (copied into the new session). It outlives tasks and does not replace
+`set_task_goal`. It is capped at 2,000 characters (longer input is rejected, never truncated).
+`/goal` is a REPL command only (not `-p`); the goal tools are not available on the
+agent-bridge path yet, where `/goal` still works and the goal still reaches the model.
+If the stored goal cannot be read when a session is resumed, chela refuses to run turns in that
+session (exit code: policy block) rather than continue without the goal, and `/compact` is refused.
+Likewise chela exits (policy block) instead of starting a fresh session when `--resume`,
+`--continue` or `--continue <id>` names a session whose goal exists or cannot be proved absent. A
+fresh session replaces the named one only when there is no such session or it has no goal. A goal-bearing
+session still owned by a live process counts: retry after up to 120 s, or start without
+`--resume`/`--continue`.
+
 Auto-compaction triggers on the provider's real occupancy (above 80% of the window). It then
 sizes the summary with a local `chars/4` estimate, and that estimate under-reads dense
 content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a

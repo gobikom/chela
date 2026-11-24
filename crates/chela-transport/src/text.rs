@@ -333,7 +333,10 @@ impl TextRenderer {
         // chela#551: task-state tools are exempt — each call is a distinct state
         // transition that updates the pinned status block; batching hides the
         // incremental AC progress the user expects to see.
-        let batch_exempt = matches!(name, "set_task_goal" | "update_task_ac" | "task_phase");
+        let batch_exempt = matches!(
+            name,
+            "set_task_goal" | "update_task_ac" | "task_phase" | "get_goal" | "set_goal"
+        );
         if !batch_exempt {
             if self.batch_run_name.as_deref() == Some(name) {
                 self.batch_run_count += 1;

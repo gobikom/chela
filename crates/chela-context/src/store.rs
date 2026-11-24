@@ -176,6 +176,21 @@ impl SessionStore {
         Ok(Some(store))
     }
 
+    /// SESSION-SELECT-FAILCLOSED proof: does the session `resume_latest` would pick for `cwd`
+    /// have a stored goal? No session row -> `Ok(false)`. Read-only; takes no ownership.
+    pub fn latest_has_goal(path: &Path, cwd: &str) -> Result<bool> {
+        #[cfg(unix)]
+        let _umask_guard = UmaskGuard::restrictive();
+        ensure_private_parent(path)?;
+        let db = Connection::open(path)?;
+        init_db(&db)?;
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goals WHERE session_id = (SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC LIMIT 1))",
+            [cwd],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn list(path: &Path, cwd: Option<&str>) -> Result<Vec<SessionSummary>> {
         #[cfg(unix)]
         let _umask_guard = UmaskGuard::restrictive();
@@ -288,6 +303,62 @@ impl SessionStore {
         }
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// chela#888 P3a: the durable goal of this session, if any.
+    pub fn load_goal(&self) -> Result<Option<GoalRow>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT goal, status, base_commit, set_by FROM goals WHERE session_id=?1",
+                [&self.session_id],
+                |r| {
+                    Ok(GoalRow {
+                        goal: r.get(0)?,
+                        status: r.get(1)?,
+                        base_commit: r.get(2)?,
+                        set_by: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// chela#888 P3a: upsert the durable goal. `set_by` is `operator`, `model` or `continued`.
+    /// Nothing is committed when this process no longer owns the session.
+    pub fn set_goal(&mut self, goal: &str, set_by: &str) -> Result<()> {
+        let tx = write_transaction(&mut self.db)?;
+        tx.execute(
+            "INSERT INTO goals (session_id, goal, set_by) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(session_id) DO UPDATE SET goal=excluded.goal, set_by=excluded.set_by, \
+             status='active', base_commit=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+            params![self.session_id, goal, set_by],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// chela#888 P3a: delete the durable goal. Returns whether a row existed.
+    pub fn clear_goal(&mut self) -> Result<bool> {
+        let tx = write_transaction(&mut self.db)?;
+        tx.execute("DELETE FROM goals WHERE session_id=?1", [&self.session_id])?;
+        let deleted = tx.changes() == 1;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn load_session(&self) -> Result<Session> {
@@ -474,12 +545,28 @@ impl SessionStore {
             }
         });
 
+        // GOAL-LOAD-FAILCLOSED: a read error is reported, never treated as "no goal".
+        let (goal, goal_error): (Option<String>, Option<String>) = match self
+            .db
+            .query_row(
+                "SELECT goal FROM goals WHERE session_id=?1",
+                [session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            Ok(g) => (g, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+
         Ok(ContinueContext {
             parent_id: session_id.to_string(),
             handoff_summary,
             task_state,
             handoff_commit_sha,
             chain_depth,
+            goal,
+            goal_error,
         })
     }
 
@@ -645,6 +732,34 @@ pub struct ContinueContext {
     pub task_state: Option<crate::session::TaskState>,
     pub handoff_commit_sha: Option<String>,
     pub chain_depth: u32,
+    /// chela#888 P3a: the prior session's durable goal text, copied into the child session.
+    pub goal: Option<String>,
+    /// chela#888 P3a v2: the goal row could not be read; `goal` is None and the caller must
+    /// not start the child session.
+    pub goal_error: Option<String>,
+}
+
+impl ContinueContext {
+    /// For a continuation path that cannot carry a goal: `Err` when the parent has one or its
+    /// goal could not be read (SESSION-SELECT-FAILCLOSED), else the context unchanged.
+    pub fn require_no_goal(self) -> Result<Self> {
+        let why = match (&self.goal_error, &self.goal) {
+            (Some(e), _) => format!("parent goal could not be read: {e}"),
+            (None, Some(_)) => "this continuation path cannot carry the parent goal".to_string(),
+            (None, None) => return Ok(self),
+        };
+        Err(StoreError::Io(std::io::Error::other(why)))
+    }
+}
+
+/// chela#888 P3a: one row of the `goals` table. `status` and `base_commit` are written
+/// as `active` / `NULL` and read by nobody yet (chela#999 PR-4 owns their meaning).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalRow {
+    pub goal: String,
+    pub status: String,
+    pub base_commit: Option<String>,
+    pub set_by: String,
 }
 
 impl Drop for SessionStore {
@@ -808,6 +923,20 @@ CREATE TABLE IF NOT EXISTS orchestrate_tasks (
     )?;
     // chela#489: retry tracking for orchestrate tasks.
     ensure_column(db, "orchestrate_tasks", "retries", "INTEGER DEFAULT 0")?;
+    // chela#888 P3a: durable session goal (own block; PR-2/PR-3 edit near init_db)
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS goals (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    goal TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    base_commit TEXT,
+    set_by TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+    "#,
+    )?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
@@ -1272,6 +1401,184 @@ mod tests {
             .unwrap();
         let err = store.save_task_result(1, r#"{}"#);
         assert!(matches!(err, Err(StoreError::OwnershipLost)));
+    }
+
+    // ---- chela#888 P3a: durable goal ----
+
+    #[test]
+    fn goal_roundtrip_upsert_and_clear() {
+        let path = temp_db("goal-rt");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-rt").unwrap();
+        assert_eq!(store.load_goal().unwrap(), None);
+        store.set_goal("ship it", "operator").unwrap();
+        let row = store.load_goal().unwrap().unwrap();
+        assert_eq!(row.goal, "ship it");
+        assert_eq!(row.status, "active");
+        assert_eq!(row.base_commit, None);
+        assert_eq!(row.set_by, "operator");
+        // upsert: second set replaces, still one row
+        store.set_goal("ship it better", "model").unwrap();
+        let row = store.load_goal().unwrap().unwrap();
+        assert_eq!(
+            (row.goal.as_str(), row.set_by.as_str()),
+            ("ship it better", "model")
+        );
+        let n: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM goals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        // clear
+        assert!(store.clear_goal().unwrap());
+        assert!(!store.clear_goal().unwrap());
+        assert_eq!(store.load_goal().unwrap(), None);
+    }
+
+    #[test]
+    fn goal_write_with_foreign_owner_is_refused_and_row_unchanged() {
+        let path = temp_db("goal-owner");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-owner").unwrap();
+        store.set_goal("mine", "operator").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                params![store.session_id()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.set_goal("theirs", "model"),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert!(matches!(store.clear_goal(), Err(StoreError::OwnershipLost)));
+        assert_eq!(store.load_goal().unwrap().unwrap().goal, "mine");
+    }
+
+    #[test]
+    fn goals_table_is_created_on_an_older_db_and_reopen_is_a_noop() {
+        let path = temp_db("goal-migrate");
+        let cwd = "/tmp/chela-goal-migrate";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store.db.execute_batch("DROP TABLE goals").unwrap();
+        drop(store);
+        let mut second = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        second.set_goal("g", "operator").unwrap();
+        let cols: Vec<String> = second
+            .db
+            .prepare("SELECT name FROM pragma_table_info('goals') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            cols,
+            [
+                "session_id",
+                "goal",
+                "status",
+                "base_commit",
+                "set_by",
+                "created_at",
+                "updated_at"
+            ]
+        );
+        drop(second);
+        let third = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert_eq!(
+            third.load_goal().unwrap(),
+            None,
+            "a new session has its own (empty) goal"
+        );
+    }
+
+    #[test]
+    fn goals_are_isolated_between_sessions() {
+        let path = temp_db("goal-iso");
+        let mut a = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-iso-a").unwrap();
+        let mut b = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-iso-b").unwrap();
+        a.set_goal("goal a", "operator").unwrap();
+        assert_eq!(b.load_goal().unwrap(), None);
+        b.set_goal("goal b", "operator").unwrap();
+        assert_eq!(a.load_goal().unwrap().unwrap().goal, "goal a");
+        assert!(b.clear_goal().unwrap());
+        assert_eq!(a.load_goal().unwrap().unwrap().goal, "goal a");
+    }
+
+    #[test]
+    fn load_for_continue_carries_the_goal() {
+        let path = temp_db("goal-continue");
+        let cwd = "/tmp/chela-goal-continue";
+        let mut parent = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let bare =
+            SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-continue-bare").unwrap();
+        assert_eq!(
+            parent.load_for_continue(parent.session_id()).unwrap().goal,
+            None
+        );
+        parent.set_goal("carry me", "operator").unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!(ctx.goal.as_deref(), Some("carry me"));
+        assert_eq!(
+            bare.load_for_continue(bare.session_id()).unwrap().goal,
+            None
+        );
+    }
+
+    #[test]
+    fn latest_has_goal_reads_the_latest_session() {
+        let (path, cwd) = (temp_db("latest-goal"), "/tmp/chela-latest-goal");
+        assert!(!SessionStore::latest_has_goal(&path, cwd).unwrap());
+        let mut old = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        old.set_goal("g", "operator").unwrap();
+        let new = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let at = |id: &str, t: &str| {
+            db.execute("UPDATE sessions SET updated_at=?1 WHERE id=?2", [t, id])
+                .unwrap()
+        };
+        at(old.session_id(), "2000-01-01T00:00:00Z");
+        at(new.session_id(), "2001-01-01T00:00:00Z");
+        assert!(!SessionStore::latest_has_goal(&path, cwd).unwrap());
+        at(old.session_id(), "2002-01-01T00:00:00Z");
+        assert!(SessionStore::latest_has_goal(&path, cwd).unwrap());
+        std::fs::write(path.with_file_name("f"), b"x").unwrap();
+        assert!(SessionStore::latest_has_goal(&path.with_file_name("f/s.db"), cwd).is_err());
+    }
+
+    #[test]
+    fn require_no_goal_arms() {
+        let c = |goal: Option<&str>, e: Option<&str>| ContinueContext {
+            parent_id: "p".into(),
+            handoff_summary: None,
+            task_state: None,
+            handoff_commit_sha: None,
+            chain_depth: 0,
+            goal: goal.map(Into::into),
+            goal_error: e.map(Into::into),
+        };
+        assert!(c(None, None).require_no_goal().is_ok());
+        assert!(c(Some("g"), None).require_no_goal().is_err());
+        assert!(c(None, Some("x")).require_no_goal().is_err());
+    }
+
+    // GOAL-LOAD-FAILCLOSED (B6/B7): a goal read error is reported distinctly, not as "no goal".
+    #[test]
+    fn load_for_continue_reports_a_goal_read_error() {
+        let path = temp_db("goal-continue-err");
+        let mut parent =
+            SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-continue-err").unwrap();
+        parent.set_goal("carry me", "operator").unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!(ctx.goal.as_deref(), Some("carry me"));
+        assert_eq!(ctx.goal_error, None);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE goals", [])
+            .unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!(ctx.goal, None);
+        assert!(ctx.goal_error.is_some());
     }
 
     #[test]

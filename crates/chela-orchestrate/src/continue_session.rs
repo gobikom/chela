@@ -82,7 +82,7 @@ pub fn seed_from_prior(
     cwd: &str,
     max_chain_depth: u32,
 ) -> Result<ContinueSetup, ContinueError> {
-    let ctx = store.load_for_continue(prior_id)?;
+    let ctx = store.load_for_continue(prior_id)?.require_no_goal()?;
 
     // Verify git HEAD matches the handoff commit SHA (when present).
     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
@@ -168,4 +168,25 @@ pub fn seed_from_prior(
         session_id,
         owner_token,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // SESSION-SELECT-FAILCLOSED (G2): this path cannot carry a goal, so it refuses one.
+    #[test]
+    fn seed_from_prior_refuses_a_parent_goal() {
+        let dir = std::env::temp_dir().join(format!("chela-seed-goal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let cwd = "/tmp/chela-seed-goal";
+        let mut parent = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let id = parent.session_id().to_string();
+        assert!(seed_from_prior(&parent, &id, "m", cwd, 5).is_ok());
+        parent.set_goal("keep me", "operator").unwrap();
+        let err = seed_from_prior(&parent, &id, "m", cwd, 5).expect_err("goal must refuse");
+        assert!(err.to_string().contains("goal"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

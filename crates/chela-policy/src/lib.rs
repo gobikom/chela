@@ -377,6 +377,9 @@ pub const DONE_TOOL_NAME: &str = "done";
 pub const SET_TASK_GOAL_TOOL: &str = "set_task_goal";
 pub const UPDATE_TASK_AC_TOOL: &str = "update_task_ac";
 pub const TASK_PHASE_TOOL: &str = "task_phase";
+/// chela#888 P3a: durable session goal tools (intercepted by the runtime).
+pub const GET_GOAL_TOOL: &str = "get_goal";
+pub const SET_GOAL_TOOL: &str = "set_goal";
 
 /// Tools allowed while `phase_tag == "planning"` (chela#285 AC8, Plan/Act mode).
 ///
@@ -403,6 +406,8 @@ pub const PLANNING_ALLOWED_TOOLS: &[&str] = &[
     SET_TASK_GOAL_TOOL,
     UPDATE_TASK_AC_TOOL,
     TASK_PHASE_TOOL,
+    GET_GOAL_TOOL,
+    SET_GOAL_TOOL,
 ];
 
 /// Plan/Act mode as a policy layer (chela#285 Step 6).
@@ -987,6 +992,8 @@ pub fn profile_tiers(name: &str) -> Option<HashMap<String, ToolTier>> {
             m.insert("set_task_goal".into(), ToolTier::AutoAllow);
             m.insert("update_task_ac".into(), ToolTier::AutoAllow);
             m.insert("task_phase".into(), ToolTier::AutoAllow);
+            m.insert("get_goal".into(), ToolTier::AutoAllow);
+            m.insert("set_goal".into(), ToolTier::AutoAllow);
             Some(m)
         }
         _ => None,
@@ -1911,6 +1918,8 @@ mod tests {
             "glob_search",
             "set_task_goal",
             "task_phase",
+            "get_goal",
+            "set_goal",
         ] {
             assert_eq!(
                 policy.check(tool, &serde_json::json!({}), Some(&phase_ctx("planning"))),
@@ -1989,6 +1998,8 @@ mod tests {
                 "set_task_goal",
                 "update_task_ac",
                 "task_phase",
+                "get_goal",
+                "set_goal",
             ]
         );
         let policy = phase_layer();

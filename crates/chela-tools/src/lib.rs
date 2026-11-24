@@ -38,7 +38,9 @@ use chela_kernel::{
     BridgeToolHandler, FailedCall, LoopConfig, PermissionMode, RuntimeError, SkillExecution,
     SkillPreparer, SkillRegistry, StreamOutcome, TaskState, TokenUsage, ToolError, ToolExecutor,
 };
-use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
+use chela_policy::{
+    GET_GOAL_TOOL, SET_GOAL_TOOL, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL,
+};
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock,
     InputMessage, MessageRequest, MessageResponse, OutputContentBlock,
@@ -566,6 +568,34 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["phase"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        // chela#888 P3a: durable session goal (intercepted by the runtime).
+        ToolSpec {
+            name: GET_GOAL_TOOL.to_string(),
+            description: "Read the durable session goal set by the operator or by set_goal. \
+                          Intercepted by the runtime.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: SET_GOAL_TOOL.to_string(),
+            description: "Set the durable session goal (max 2000 characters). It outlives \
+                          tasks and compaction and is shown to you on every request. Use it \
+                          for the session's overall objective; use set_task_goal for the \
+                          current task. Intercepted by the runtime.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string" }
+                },
+                "required": ["goal"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -2204,6 +2234,14 @@ impl ToolExecutor for ChelaToolExecutor {
         // return a no-op acknowledgement.
         if tool_name == "report_phase" {
             return Ok("Phase reported.".to_string());
+        }
+        // chela#888 P3a (B14): the goal tools live in the runtime's session store; the
+        // agent-bridge path has none. Fail loudly, never an Ok.
+        if [GET_GOAL_TOOL, SET_GOAL_TOOL].contains(&tool_name) {
+            return Err(ToolError::new(format!(
+                "{tool_name} is handled by the runtime on the direct-API path and is not \
+                 available on the agent-bridge path (chela#888 P3a); the operator can use /goal"
+            )));
         }
         if [SET_TASK_GOAL_TOOL, UPDATE_TASK_AC_TOOL, TASK_PHASE_TOOL].contains(&tool_name) {
             // chela#285 review (H1): an Ok here would be a success-shaped
@@ -5620,6 +5658,7 @@ mod tests {
         // chela#517 A1 adds await_reply (19 -> 20);
         // chela#594 adds read_files (20 -> 21);
         // chela#610 adds monitor_start/check/stop (21 -> 24).
+        // chela#888 P3a adds get_goal + set_goal (25 -> 27).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -5648,6 +5687,8 @@ mod tests {
                 "set_task_goal",
                 "update_task_ac",
                 "task_phase",
+                "get_goal",
+                "set_goal",
                 "agent_status",
                 "content_store",
                 "content_peek",
@@ -5985,6 +6026,22 @@ mod tests {
         assert!(error.to_string().contains("not enabled"));
     }
 
+    /// chela#888 P3a (B14): the goal tools are runtime-intercepted; on the executor / agent-bridge
+    /// path they fail loudly with an error naming the limit, never an `Ok`.
+    #[test]
+    fn goal_tools_fail_loudly_on_the_executor_path() {
+        let mut executor = ChelaToolExecutor::new();
+        for (name, input) in [("get_goal", "{}"), ("set_goal", r#"{"goal":"x"}"#)] {
+            let err = executor
+                .execute(name, input)
+                .expect_err("goal tools must not succeed on the executor path");
+            assert!(err.to_string().contains("agent-bridge"), "{name}: {err}");
+        }
+        let specs = tool_specs_for_allowed_tools(None);
+        assert!(specs.iter().any(|s| s.name == "get_goal"));
+        assert!(specs.iter().any(|s| s.name == "set_goal"));
+    }
+
     #[test]
     fn executor_rejects_invalid_json_input() {
         let mut executor = ChelaToolExecutor::new();
@@ -6003,7 +6060,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 25); // chela#610: +monitor_start/check/stop
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 27); // chela#610: +monitor_start/check/stop; chela#888: +get_goal/set_goal
     }
 
     struct RestoreBaseUrl(Option<String>);
