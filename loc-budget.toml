@@ -626,8 +626,10 @@ chela-kernel = 11540
 # 14563 -> 14725 (B12 chela#992/#993/#997 with review round 1, loc_bump): exact +164 measured, cap +162 (the base had 2 lines of headroom): resolve_confined resolves an explicit path one component at a time and refuses before anything outside the roots is touched, with one fixed refusal for read, edit, grep, glob and the write parent (create_dirs_confined creates only the missing in-root tail); glob_search counts a link out of the roots whatever its target is, counts non-UTF-8 names, and stops at a visit budget; the glob tool description states the literal base. Round 1 (+43, measured 14682 at 1491dd2): the hop limit answers with the refusal outside the roots, a root spelled in another case resolves by device and inode on unix (root_alias), the budget also charges listed entries and sets truncated, a non-UTF-8 name is counted once. Measured 14561 at base 7ae9989, 14725 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14563 -> 14564 (B11 chela#1012/#1014/#1017, loc_bump): cap +1; the code grew +3 — measured 14561 at base 7ae9989 (2 under the old cap), 14564 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). The +3 is the fallback skip warning through scrub_one_line (fallback_client.rs, 1 line -> 4). No cap lowered.
 # 14725 -> 14728 (B11 merged with main after B12 chela#1040, loc_bump): exact +3, the B11 fallback skip warning on top of the B12 tree. Measured 14725 at main 4dde1b1, 14728 at this merge, via scripts/loc-gate.sh. No cap lowered.
+# 14762 + 14738 -> 14772 (merge of B13 and B14, loc_bump): both batches grew this crate from 14728, B13 by 34 and B14 by 10, sum 44. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
+# 14728 -> 14762 (B13 chela#1010, loc_bump): exact +34, bash and subagent spawns are refused once shutdown has begun, and a child whose group registration is refused is killed and reaped within the grace before the error returns. Measured 14728 at base ad4be65, 14762 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14728 -> 14738 (B14 chela#1003, loc_bump): exact +10, AnthropicRuntimeClient keeps the model its message_start names (and the non-streaming retry body names) and records the call at it when it is not the requested one, a failed attempt included. Measured 14728 at base ad4be65, 14738 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 14738
+chela-tools = 14772
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -769,9 +771,11 @@ chela-tools = 14738
 # 9003 -> 9030 (B6a chela#912/#792/#1004, loc_bump): exact +27, the <synthetic> text cap is on the total (char boundary), a block repeating streamed deltas is not added twice, an auth phrase split across pieces is matched past the cap, the rejection names the sanitized tail or a fixed phrase, and Not logged in reads as auth. Measured 9003 at base 8da1d28, 9030 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9030 -> 9092 (B6a R1 chela#1004, loc_bump): exact +62, two open calls on one stream key make its id-less events join no call, so both are kept usage-missing (never a dropped ghost, never an exact price), and the <synthetic> text keeps its last message within the cap (separators included) and drops only a block repeating the deltas streamed since the last block. Measured 9030 at 3500a8c, 9092 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9092 -> 9171 (B11 chela#1012/#1014/#1017, loc_bump): exact +79, provider stderr, ProviderWarning text and SDK subprocess stderr through scrub_one_line (credential shapes scrubbed, an all-control text named, never empty); one shared SDK stderr drain decoding each line lossily and withholding a multi-line private key's body (StderrLines, fix round 2); synthetic dedup keeps a longer block after capped deltas; a same-id restart is counted once on a shared stream. Measured 9092 at base 7ae9989, 9171 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
+# 9237 + 9291 -> 9357 (merge of B13 and B14, loc_bump): both batches grew this crate from 9171, B13 by 66 and B14 by 120, sum 186. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
+# 9171 -> 9237 (B13 chela#1010/#1000, loc_bump): exact +66, the process-group registry carries a shutting-down flag under the same lock as the group list, so a registration that overlaps kill_all is refused and its group killed (TrackedGroup::new returns a Result, the SDK spawn sites reap the refused child), and the Codex parser no longer writes its own stderr line for a warning it also emits in-band; the client writes the in-band warnings only on the error exits where the events are dropped. Measured 9171 at base ad4be65, 9237 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9286 -> 9291 (B14 fix round 1, loc_bump): exact +5, a model usage entry needs both inputTokens and outputTokens present. Measured 9286 at base 7c4b3d3, 9291 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9171 -> 9286 (B14 chela#1003/#765, loc_bump): exact +115, serving_model and tag_serving_model (the response-named model as an inert tag, the requested id and its dated snapshot excepted), the chat-completions chunk model and tagged_events, and the agent/ result-only turn reading modelUsage (one model is the call, several with whole counts are a call apiece, a gap is usage-missing). The version site change adds no line. Measured 9171 at base ad4be65, 9286 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 9291
+chela-providers = 9357
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1439,7 +1443,9 @@ chela-tui = 4500
 # 10707 -> 10712 (B6a chela#1004, loc_bump): exact +5, a comment documents the text session total against the process-scoped process_end. Measured 10707 at base 8da1d28, 10712 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 10712 -> 10765 (B6b chela#894/#965/#705, loc_bump): exact +53, plain input discards an over-cap bracketed paste through its end marker (first line, middle or closing segment), and after 2 s idle with no marker through the next Enter. Measured 10712 at base 369c200, 10765 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 10765 -> 10828 (B11 chela#1012/#1014/#1017, loc_bump): exact +63, TextObserver and VerboseObserver show tool output redacted, control/bidi-free and redacted again (display_safe) before any cut, sizes counted on the raw output; session_observer wiring with an injectable -v writer; provider warnings and the CLI error fallback scrubbed. Measured 10765 at base 7ae9989, 10828 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
-chela = 10828
+# 10828 -> 10871 (B13 chela#1010/#1020, loc_bump): exact +43, the Darwin fd listing retries once with a larger buffer and a failed or possibly truncated listing is an error on which main exits before any CLI work, and the Enter that ends a paste idle discard names the typed line it dropped (a byte count, the bytes are not kept). Measured 10828 at base ad4be65, 10871 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 10871 -> 10877 (B13 fix round 1, chela#1020/#1000, loc_bump): exact +6, a count never outlives its discard (3 resets of idle_dropped in plain_input.rs) and the read_byte test hook (3 lines) that lets a unit test drive the real tty line reader. Measured 10871 at base 1069121, 10877 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 10877
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1758,7 +1764,8 @@ chela = 10828
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 65018
+max = 65171
+# 65032 + 65018 -> 65171 (merge of B13 and B14, loc_bump): both batches grew the total from 64879, B13 by 153 and B14 by 139, sum 292. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
 # 65013 -> 65018 (B14 fix round 1, loc_bump): exact +5, chela-providers +5. Measured 65013 at base 7c4b3d3, 65018 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 64879 -> 65013 (B14 chela#765/#1003, loc_bump): exact +134, chela-providers +115, chela-tools +10, chela-policy +6 (under its own cap, 1697 to 1703), chela-transport +3. The build script and its helper sit outside src and are not counted. Measured 64879 at base ad4be65, 65013 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62167 -> 62445 (B1 chela#868/#869/#870/#871/#880/#884/#788, loc_bump): exact +278, chela-context +154, chela +41, chela-tui +36 (under its own cap), chela-kernel +24, chela-transport +23. Measured 62167 at base a906ca6, 62445 at this head, via scripts/loc-gate.sh. No cap lowered.
@@ -1837,6 +1844,9 @@ max = 65018
 # [budgets] (chela#574), not pinned counts from this section. Update them with
 # `ci/update-loc-baselines.sh --apply` when convenient; stale values only affect the
 # informational delta the gate prints, not CI pass/fail.
+# 64879 -> 65026 (B13 chela#1000/#1010/#1020, loc_bump): exact +147, chela-providers +66, chela +43, chela-tools +34, chela-tui +4 (2727 -> 2731, under its own cap); chela-kernel and chela-transport unchanged in production LOC. Measured 64879 at base ad4be65, 65026 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 65026 -> 65032 (B13 fix round 1, chela#1020/#1000, loc_bump): exact +6, all in chela (see its row). Measured 65026 at base 1069121, 65032 at this head, via scripts/loc-gate.sh. No cap lowered.
+
 [test_loc_baseline]
 # 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
 # 1453 -> 1457 (chela#290): glob_search/http_fetch budget-table test lines.

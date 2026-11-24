@@ -8720,12 +8720,13 @@ mod tests {
     /// the group is killed. The drain must be bounded or the turn hangs
     /// forever — the collector abandons the pipe at VERIFY_DRAIN_BOUND and
     /// the partial output says so.
-    // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
-    #[cfg(target_os = "linux")]
+    // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
+    // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
     #[test]
     fn a_setsid_escapee_holding_the_pipe_cannot_hang_the_cancel() {
         use std::time::{Duration, Instant};
 
+        #[cfg(target_os = "linux")]
         fn survivor_pids(marker: &str) -> Vec<i32> {
             std::fs::read_dir("/proc")
                 .expect("/proc")
@@ -8741,6 +8742,23 @@ mod tests {
                 .map(|(pid, _)| pid)
                 .collect()
         }
+        #[cfg(not(target_os = "linux"))]
+        fn survivor_pids(marker: &str) -> Vec<i32> {
+            let out = std::process::Command::new("ps")
+                .args(["-A", "-o", "pid=,stat=,command="])
+                .output()
+                .expect("ps");
+            assert!(out.status.success(), "ps failed: {out:?}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.contains(marker))
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let pid: i32 = fields.next()?.parse().ok()?;
+                    (!fields.next()?.starts_with('Z')).then_some(pid)
+                })
+                .collect()
+        }
         fn kill_survivors(marker: &str) {
             for pid in survivor_pids(marker) {
                 // SAFETY: killing a sleep spawned by this very test.
@@ -8752,7 +8770,11 @@ mod tests {
         // `setsid -f` forks into a new session (outside the command's process
         // group, so the group SIGKILL misses it) while keeping stdout/stderr
         // pointing at the pipes. The `exec` marker sleep is the killed leader.
-        let command = "setsid -f sleep 2987651; exec sleep 2987652";
+        let command = if cfg!(target_os = "linux") {
+            "setsid -f sleep 2987651; exec sleep 2987652"
+        } else {
+            "set -m; sleep 2987651 & exec sleep 2987652"
+        };
 
         let token = crate::interrupt::CancellationToken::new();
         let canceler = token.clone();
@@ -16306,12 +16328,13 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// round-2 fix computed the notes but the cancelled/timed-out
         /// consumer arms dropped them, so a stop that abandoned a drain on
         /// an escapee-held pipe looked like a plain "interrupted" that took.
-        // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
-        #[cfg(target_os = "linux")]
+        // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
+        // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_honesty_notes() {
             use std::time::{Duration, Instant};
 
+            #[cfg(target_os = "linux")]
             fn survivor_pids(marker: &str) -> Vec<i32> {
                 std::fs::read_dir("/proc")
                     .expect("/proc")
@@ -16325,6 +16348,23 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     })
                     .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
                     .map(|(pid, _)| pid)
+                    .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                let out = std::process::Command::new("ps")
+                    .args(["-A", "-o", "pid=,stat=,command="])
+                    .output()
+                    .expect("ps");
+                assert!(out.status.success(), "ps failed: {out:?}");
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|line| line.contains(marker))
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let pid: i32 = fields.next()?.parse().ok()?;
+                        (!fields.next()?.starts_with('Z')).then_some(pid)
+                    })
                     .collect()
             }
             fn kill_survivors(marker: &str) {
@@ -16345,7 +16385,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             )
             .with_verify_config(VerifyConfig {
                 verify_before_done: true,
-                verify_commands: vec!["setsid -f sleep 3187651; exec sleep 3187652".to_string()],
+                verify_commands: vec![if cfg!(target_os = "linux") {
+                    "setsid -f sleep 3187651; exec sleep 3187652"
+                } else {
+                    "set -m; sleep 3187651 & exec sleep 3187652"
+                }
+                .to_string()],
                 verify_require_all_acs: false,
                 max_verify_attempts: 5,
                 test_after_edit: None,
@@ -16551,12 +16596,13 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// pipe) still discloses the caveat — the gate passes, and the done
         /// tool_result carries "[verify passed with caveats]" instead of a
         /// bare success that would hide the partial output.
-        // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
-        #[cfg(target_os = "linux")]
+        // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
+        // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
         #[test]
         fn a_passing_verify_gate_with_drain_notes_carries_the_caveat() {
             use std::time::{Duration, Instant};
 
+            #[cfg(target_os = "linux")]
             fn survivor_pids(marker: &str) -> Vec<i32> {
                 std::fs::read_dir("/proc")
                     .expect("/proc")
@@ -16570,6 +16616,23 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     })
                     .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
                     .map(|(pid, _)| pid)
+                    .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                let out = std::process::Command::new("ps")
+                    .args(["-A", "-o", "pid=,stat=,command="])
+                    .output()
+                    .expect("ps");
+                assert!(out.status.success(), "ps failed: {out:?}");
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|line| line.contains(marker))
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let pid: i32 = fields.next()?.parse().ok()?;
+                        (!fields.next()?.starts_with('Z')).then_some(pid)
+                    })
                     .collect()
             }
             fn kill_survivors(marker: &str) {
@@ -16590,7 +16653,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             )
             .with_verify_config(VerifyConfig {
                 verify_before_done: true,
-                verify_commands: vec!["setsid -f sleep 3187653; echo hi".to_string()],
+                verify_commands: vec![if cfg!(target_os = "linux") {
+                    "setsid -f sleep 3187653; echo hi"
+                } else {
+                    "set -m; sleep 3187653 & echo hi"
+                }
+                .to_string()],
                 verify_require_all_acs: false,
                 max_verify_attempts: 5,
                 test_after_edit: None,

@@ -4415,6 +4415,32 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// chela#1000: sets an environment variable for one test and puts the previous value
+/// back on drop (or removes the variable if there was none) — a panicking `expect`
+/// included. Same shape as `EnvGuard` in `tests/common/mod.rs`. Hold
+/// [`test_env_lock`] for as long as the guard lives.
+#[cfg(test)]
+pub(crate) struct TestEnvVar(&'static str, Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl TestEnvVar {
+    pub(crate) fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self(name, old)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEnvVar {
+    fn drop(&mut self) {
+        match self.1.take() {
+            Some(old) => std::env::set_var(self.0, old),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
 #[cfg(test)]
 /// chela#638: a private tmux server for one test, so tmux tests never touch an
 /// ambient or default socket (absent on cloud VMs; a matching ambient session
@@ -4565,7 +4591,9 @@ mod tests {
         let _guard = super::test_env_lock();
         let tmp = std::env::temp_dir().join(format!("chela-codex-fp-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
-        std::env::set_var("CHELA_HOME", &tmp);
+        // chela#1000: restored on drop, so a failing `expect` below cannot leave
+        // `CHELA_HOME` pointing at the temp dir for the rest of the test binary.
+        let home = super::TestEnvVar::set("CHELA_HOME", &tmp);
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4604,11 +4632,40 @@ mod tests {
         stage("tok-2");
         let reloaded = client.reload_credentials();
         let changed = client.credential_fingerprint();
-        std::env::remove_var("CHELA_HOME");
+        drop(home);
         std::fs::remove_dir_all(&tmp).ok();
         reloaded.expect("reload from a rewritten store");
         assert_eq!(unchanged.as_deref(), Some(before.as_str()));
         assert_ne!(changed.as_deref(), Some(before.as_str()));
+    }
+
+    /// chela#1000 (W3): the env guard puts back what was there — the previous value, or
+    /// no variable at all — and does so when the test body panics.
+    #[test]
+    fn test_env_var_guard_restores_the_previous_value_even_on_panic() {
+        const NAME: &str = "CHELA_TEST_ENV_GUARD_PROBE";
+        let _guard = super::test_env_lock();
+        let read = || std::env::var(NAME).ok();
+        std::env::remove_var(NAME);
+        {
+            let _var = super::TestEnvVar::set(NAME, "inside");
+            assert_eq!(read().as_deref(), Some("inside"));
+        }
+        assert_eq!(read(), None, "no previous value: the variable is removed");
+
+        std::env::set_var(NAME, "before");
+        let panicked = std::panic::catch_unwind(|| {
+            let _var = super::TestEnvVar::set(NAME, "inside");
+            panic!("a failing expect in the test body");
+        });
+        assert!(panicked.is_err());
+        let after = read();
+        std::env::remove_var(NAME);
+        assert_eq!(
+            after.as_deref(),
+            Some("before"),
+            "the previous value is restored"
+        );
     }
 
     /// chela#905 AC3: a primary-built client, an independently constructed

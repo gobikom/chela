@@ -453,6 +453,14 @@ impl SubagentContext {
                 child_log,
             });
         };
+        if chela_providers::process_group::shutting_down() {
+            end("error", None, None);
+            let refused = chela_providers::process_group::shutdown_refusal();
+            return Err(ToolError::new(format!(
+                "cannot start {}: {refused}",
+                self.chela_bin.display()
+            )));
+        }
         let mut child = spawn_with_retry(&mut cmd).map_err(|e| {
             end("error", None, None);
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
@@ -460,7 +468,17 @@ impl SubagentContext {
         let pid = child.id();
         // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
         // sweep must not miss a child that is already running.
-        let group = TrackedGroup::new(pid);
+        // chela#1010: refused once shutdown has begun — the registration killed the
+        // group; reap the leader and fail the call.
+        let group = TrackedGroup::new(pid).map_err(|refused| {
+            let _ = child.kill();
+            let _ = child.wait();
+            end("error", None, None);
+            ToolError::new(format!(
+                "cannot start {}: {refused}",
+                self.chela_bin.display()
+            ))
+        })?;
         let cap = effective_caller_cap(
             input.timeout_secs,
             self.caller_timeout_floor,

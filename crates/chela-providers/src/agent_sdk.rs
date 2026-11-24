@@ -33,6 +33,26 @@ fn sanitize_diag(s: &str) -> String {
     out
 }
 
+/// Registers the child's own process group (session mode only). A registration refused
+/// because shutdown has begun (chela#1010) killed the group: the leader is reaped here
+/// and the spawn is reported as refused.
+async fn register_group(
+    child: &mut tokio::process::Child,
+    own_group: bool,
+) -> std::io::Result<Option<TrackedGroup>> {
+    let Some(pid) = child.id().filter(|_| own_group) else {
+        return Ok(None);
+    };
+    match TrackedGroup::new(pid) {
+        Ok(group) => Ok(Some(group)),
+        Err(refused) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(crate::process_group::REAP_GRACE, child.wait()).await;
+            Err(refused)
+        }
+    }
+}
+
 /// chela#1014 addendum E: drain the subprocess's stderr line by line — each line decoded
 /// lossily, so one invalid UTF-8 line neither ends the drain nor drops the next line —
 /// noting an auth signal and echoing the line through [`StderrLines`] (a multi-line private
@@ -461,7 +481,9 @@ pub async fn stream(
     let mut child = cmd
         .spawn()
         .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
-    let group = session.and_then(|_| child.id()).map(TrackedGroup::new);
+    let group = register_group(&mut child, session.is_some())
+        .await
+        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
     let drive = async {
         let mut stdin = child
             .stdin
@@ -1149,10 +1171,9 @@ impl AgentSession {
         let mut child = cmd
             .spawn()
             .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
-        let group = in_session
-            .then(|| child.id())
-            .flatten()
-            .map(TrackedGroup::new);
+        let group = register_group(&mut child, in_session)
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
 
         let stdin = child
             .stdin

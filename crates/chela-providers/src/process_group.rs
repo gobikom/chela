@@ -14,10 +14,41 @@ use chela_kernel::interrupt::TERM_GRACE;
 /// 100 ms interrupt poll the teardown stays ≤ 6 s.
 pub const REAP_GRACE: Duration = Duration::from_millis(500);
 
-static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// The live groups and the shutdown flag, under ONE lock (chela#1010): a registration
+/// and the exit sweep cannot interleave, so a group either registers before the sweep
+/// (and is killed by it) or sees the flag (and is killed by its own registration).
+struct Registry {
+    groups: Vec<i32>,
+    shutting_down: bool,
+}
 
-fn live() -> MutexGuard<'static, Vec<i32>> {
+static LIVE: Mutex<Registry> = Mutex::new(Registry {
+    groups: Vec::new(),
+    shutting_down: false,
+});
+
+fn live() -> MutexGuard<'static, Registry> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// True once [`kill_all`] has run: the process is exiting and spawns must be refused.
+/// A pre-spawn check of this is an optimisation; [`TrackedGroup::new`] closes the race.
+#[must_use]
+pub fn shutting_down() -> bool {
+    live().shutting_down
+}
+
+/// The error a spawn site returns once shutdown has begun.
+#[must_use]
+pub fn shutdown_refusal() -> io::Error {
+    io::Error::other("refused: chela is shutting down, no new process group may start")
+}
+
+/// Test support: a test that called [`kill_all`] clears the flag again, so later spawns
+/// in the same test binary are not refused. Never called by production code.
+#[doc(hidden)]
+pub fn reset_shutdown_for_tests() {
+    live().shutting_down = false;
 }
 
 /// A live process group (`process_group(0)`, so pgid == leader pid),
@@ -27,17 +58,27 @@ pub struct TrackedGroup {
 }
 
 impl TrackedGroup {
-    #[must_use]
-    pub fn new(leader_pid: u32) -> Self {
+    /// Registers the group `leader_pid` leads.
+    ///
+    /// # Errors
+    /// Shutdown has begun ([`kill_all`] ran): the group is NOT registered, it is
+    /// SIGKILLed here — the signal the sweep it raced would have sent — and the caller
+    /// must reap the leader and report a refused spawn.
+    pub fn new(leader_pid: u32) -> io::Result<Self> {
         let pgid = leader_pid as i32;
-        live().push(pgid);
-        Self { pgid }
+        let mut registry = live();
+        if registry.shutting_down {
+            signal(pgid, libc::SIGKILL);
+            return Err(shutdown_refusal());
+        }
+        registry.groups.push(pgid);
+        Ok(Self { pgid })
     }
 }
 
 impl Drop for TrackedGroup {
     fn drop(&mut self) {
-        live().retain(|pgid| *pgid != self.pgid);
+        live().groups.retain(|pgid| *pgid != self.pgid);
     }
 }
 
@@ -46,10 +87,13 @@ fn signal(pgid: i32, signal: libc::c_int) -> bool {
     unsafe { libc::kill(-pgid, signal) == 0 }
 }
 
-/// SIGKILL every live tracked group — the second terminal signal's last act
-/// before `_exit`, so no tree outlives a forced exit.
+/// SIGKILL every live tracked group — the last act before the process exits, so no
+/// tree outlives it. Marks the shutdown in the same critical section: every later
+/// registration is refused (chela#1010).
 pub fn kill_all() {
-    for pgid in live().iter() {
+    let mut registry = live();
+    registry.shutting_down = true;
+    for pgid in &registry.groups {
         signal(*pgid, libc::SIGKILL);
     }
 }
@@ -127,8 +171,150 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn");
-        let group = TrackedGroup::new(child.id().expect("pid"));
+        let group = TrackedGroup::new(child.id().expect("pid")).expect("registered");
         (child, group)
+    }
+
+    /// Clears the shutdown flag when the test ends, panic included, so a `kill_all` here
+    /// cannot refuse the spawns of a later test in this binary.
+    struct ShutdownReset;
+
+    impl Drop for ShutdownReset {
+        fn drop(&mut self) {
+            reset_shutdown_for_tests();
+        }
+    }
+
+    /// `kill(-pgid, 0)` under a bound: true once no member (a zombie counts until it is
+    /// reaped) is left.
+    fn group_gone_within(pgid: i32, bound: Duration) -> bool {
+        let start = Instant::now();
+        while signal(pgid, 0) {
+            if start.elapsed() >= bound {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// chela#1010 (T-S1a): once the exit sweep has begun, registering a live group is
+    /// refused and that group is killed — it cannot outlive the sweep unregistered.
+    #[test]
+    fn registration_after_kill_all_is_refused_and_the_group_is_gone() {
+        use std::os::unix::process::CommandExt as _;
+        let _serial = serial();
+        let _reset = ShutdownReset;
+        kill_all();
+        assert!(shutting_down(), "kill_all marks the shutdown");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pgid = child.id() as i32;
+        assert!(signal(pgid, 0), "positive control: the group runs");
+        let refused = TrackedGroup::new(child.id());
+        assert!(refused.is_err(), "registration during shutdown must fail");
+        assert!(
+            !live().groups.contains(&pgid),
+            "a refused group is not registered"
+        );
+        let status = child.wait().expect("reap");
+        assert!(
+            !status.success(),
+            "the refused group was killed: {status:?}"
+        );
+        assert!(
+            group_gone_within(pgid, Duration::from_secs(5)),
+            "group {pgid} survived"
+        );
+    }
+
+    /// chela#1010 (T-S1b): spawns that overlap the sweep. Every group is either swept by
+    /// `kill_all` (it registered first) or killed by its own registration (it lost the
+    /// race); none is left running. Perturbation: drop the flag check in
+    /// `TrackedGroup::new` and the late registrations survive.
+    #[test]
+    fn spawns_overlapping_kill_all_leave_no_live_group() {
+        use std::os::unix::process::CommandExt as _;
+        const THREADS: usize = 8;
+        let _serial = serial();
+        let _reset = ShutdownReset;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (start, stop) = (std::sync::Arc::clone(&start), std::sync::Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut spawned = Vec::new();
+                    // Spawn until the sweep refuses one, so every worker overlaps it; `stop`
+                    // only bounds the loop when nothing is ever refused (the perturbation).
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let child = std::process::Command::new("sleep")
+                            .arg("30")
+                            .process_group(0)
+                            .spawn()
+                            .expect("spawn");
+                        // The guard is kept to the end: a drop would only unregister.
+                        let group = TrackedGroup::new(child.id());
+                        let refused = group.is_err();
+                        spawned.push((child, group));
+                        if refused {
+                            break;
+                        }
+                    }
+                    spawned
+                })
+            })
+            .collect();
+        start.wait();
+        // Some groups must register first: wait for one, bounded, not a fixed pause.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while live().groups.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "no worker registered a group within 5s"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        kill_all();
+        std::thread::sleep(Duration::from_millis(30));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut spawned = Vec::new();
+        for worker in workers {
+            spawned.extend(worker.join().expect("worker"));
+        }
+        let refused = spawned.iter().filter(|(_, group)| group.is_err()).count();
+        let registered = spawned.len() - refused;
+        let mut survivors = Vec::new();
+        for (child, _group) in &mut spawned {
+            let pgid = child.id() as i32;
+            // Reap first: a zombie leader still answers kill(-pgid, 0).
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut reaped = false;
+            while Instant::now() < deadline {
+                if child.try_wait().expect("try_wait").is_some() {
+                    reaped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !reaped || !group_gone_within(pgid, Duration::from_secs(1)) {
+                survivors.push(pgid);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        assert!(
+            survivors.is_empty(),
+            "groups outlived the sweep: {survivors:?}"
+        );
+        assert!(
+            refused > 0 && registered > 0,
+            "the sweep did not land between spawns ({registered} registered, {refused} refused)"
+        );
     }
 
     /// Members of the group that are still RUNNING (zombies excluded: a
@@ -192,9 +378,12 @@ mod tests {
             "{took:?}"
         );
         assert!(!group_alive(&group), "a member survived the teardown");
-        assert!(live().contains(&pgid));
+        assert!(live().groups.contains(&pgid));
         drop(group);
-        assert!(!live().contains(&pgid), "dropped group still registered");
+        assert!(
+            !live().groups.contains(&pgid),
+            "dropped group still registered"
+        );
     }
 
     /// The grace covers the WHOLE group: the leader dies on SIGTERM at once,
@@ -229,6 +418,7 @@ mod tests {
     #[test]
     fn kill_all_kills_every_tracked_group() {
         let _serial = serial();
+        let _reset = ShutdownReset;
         let rt = runtime();
         let _context = rt.enter(); // tokio's Command spawns inside a runtime
         let (mut child, group) = spawn_group("(trap '' TERM; sleep 30) & sleep 30");

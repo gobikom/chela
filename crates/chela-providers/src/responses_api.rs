@@ -136,6 +136,19 @@ impl ResponsesApiClient {
         }
     }
 
+    /// chela#1000: a test client that ignores any proxy in the environment, so a request
+    /// to a loopback mock cannot be routed elsewhere. Production `new` is unchanged.
+    #[cfg(test)]
+    fn without_system_proxy(mut self) -> Self {
+        self.http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        self
+    }
+
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self
@@ -238,7 +251,10 @@ impl ResponsesApiClient {
 
         use futures_util::StreamExt;
         while let Some(result) = stream.next().await {
-            let bytes = result.map_err(ApiError::Http)?;
+            let bytes = result.map_err(|error| {
+                report_dropped_warnings(&events, &mut std::io::stderr());
+                ApiError::Http(error)
+            })?;
             buffer.extend_from_slice(&bytes);
 
             while let Some((pos, sep_len)) = next_sse_boundary(&buffer) {
@@ -254,10 +270,11 @@ impl ResponsesApiClient {
             }
         }
 
-        flush_tool_calls(tool_calls, &mut events, &mut std::io::stderr());
+        flush_tool_calls(tool_calls, &mut events);
         events.push(AssistantEvent::MessageStop);
 
         if let Some(reason) = stream_error {
+            report_dropped_warnings(&events, &mut std::io::stderr());
             return Err(ApiError::Api {
                 status: reqwest::StatusCode::BAD_GATEWAY,
                 error_type: Some("responses_stream_error".to_string()),
@@ -443,16 +460,11 @@ pub(crate) fn next_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
 
 type PendingCall = (String, String, String, String, bool); // call ID, item ID, name, input, filled by done
 
-fn flush_tool_calls(
-    calls: Vec<PendingCall>,
-    events: &mut Vec<AssistantEvent>,
-    warnings: &mut impl Write,
-) {
+fn flush_tool_calls(calls: Vec<PendingCall>, events: &mut Vec<AssistantEvent>) {
     for (id, _, name, input, _) in calls {
         if input.is_empty() {
             warn(
                 events,
-                warnings,
                 format!("tool call {id:?} ({name:?}) has no recovered arguments"),
             );
         }
@@ -460,16 +472,27 @@ fn flush_tool_calls(
     }
 }
 
-/// chela#957 + chela#947 item 2: every parser diagnostic goes BOTH to the
-/// sink (best-effort: a failing write is ignored, never a panic) and in-band
-/// as [`AssistantEvent::ProviderWarning`], so a caller learns about it even
-/// when nobody reads stderr.
-fn warn(events: &mut Vec<AssistantEvent>, sink: &mut impl Write, message: String) {
+/// chela#957: every parser diagnostic is emitted in-band as
+/// [`AssistantEvent::ProviderWarning`]. chela#1000: the parser writes nothing itself —
+/// the consumer of the events (the turn observer, or compaction) is the ONE stderr
+/// writer, so text mode shows each warning once. [`report_dropped_warnings`] covers the
+/// exits where no consumer will ever see the events.
+fn warn(events: &mut Vec<AssistantEvent>, message: String) {
     // chela#1014: the server-supplied text is folded onto one control/bidi-free line ONCE,
-    // so the sink and every consumer of the in-band warning get the same clean text.
-    let message = chela_transport::scrub::scrub_one_line(&message);
-    let _ = writeln!(sink, "[chatgpt-codex] warning: {message}");
-    events.push(AssistantEvent::ProviderWarning(message));
+    // so every consumer of the in-band warning gets the same clean text.
+    events.push(AssistantEvent::ProviderWarning(
+        chela_transport::scrub::scrub_one_line(&message),
+    ));
+}
+
+/// The warnings in `events`, written to `sink` (best-effort) — for a stream that ends
+/// in an error: its events are dropped, so no observer would report them (chela#1000).
+fn report_dropped_warnings(events: &[AssistantEvent], sink: &mut impl Write) {
+    for event in events {
+        if let AssistantEvent::ProviderWarning(message) = event {
+            let _ = writeln!(sink, "[chatgpt-codex] warning: {message}");
+        }
+    }
 }
 
 /// chela#947: a `.done` event whose `call_id` and `item_id` each resolve to a
@@ -532,7 +555,6 @@ fn parse_sse_frame_with_warnings(
         let n = data.len();
         warn(
             events,
-            warnings,
             format!("discarding non-JSON SSE frame (event {event_type:?}, {n} bytes)"),
         );
         return;
@@ -564,7 +586,6 @@ fn parse_sse_frame_with_warnings(
                     ) else {
                         warn(
                             events,
-                            warnings,
                             "function_call output item missing call_id or name — skipping \
                              malformed item"
                                 .to_string(),
@@ -592,7 +613,7 @@ fn parse_sse_frame_with_warnings(
             let item = &value["item"];
             let Some(kind) = item.as_object().and_then(|o| o.get("type")?.as_str()) else {
                 let message = "output_item.done has no item object with a string type — dropped";
-                warn(events, warnings, message.to_string());
+                warn(events, message.to_string());
                 return;
             };
             if kind != "function_call" {
@@ -606,7 +627,6 @@ fn parse_sse_frame_with_warnings(
                 if contradictory_done(call, id, tool_calls) {
                     warn(
                         events,
-                        warnings,
                         format!("output_item.done call_id {call:?} and id {id:?} name different calls — dropped"),
                     );
                     return;
@@ -615,7 +635,7 @@ fn parse_sse_frame_with_warnings(
             let (Some(call), Some(id), Some(name)) = (call, id, name) else {
                 let message =
                     "output_item.done function_call is missing call_id, id or name — dropped";
-                warn(events, warnings, message.to_string());
+                warn(events, message.to_string());
                 return;
             };
             // Match every identity field before considering argument recovery.
@@ -628,7 +648,7 @@ fn parse_sse_frame_with_warnings(
                 let message = format!(
                     "output_item.done for {call:?} matches {count} pending calls — dropped"
                 );
-                warn(events, warnings, message);
+                warn(events, message);
                 return;
             };
             if !input.is_empty() {
@@ -643,7 +663,6 @@ fn parse_sse_frame_with_warnings(
             } else {
                 warn(
                     events,
-                    warnings,
                     format!("output_item.done for {call:?} has no valid arguments object"),
                 );
             }
@@ -679,12 +698,11 @@ fn parse_sse_frame_with_warnings(
                         let message = format!(
                             "ignoring argument delta after completion filled tool call {id:?}"
                         );
-                        warn(events, warnings, message);
+                        warn(events, message);
                     }
                     Some((_, _, _, input, false)) => input.push_str(delta),
                     None => warn(
                         events,
-                        warnings,
                         format!(
                             "function_call argument delta could not be attributed to an \
                              open call ({open} open) — dropped"
@@ -710,7 +728,7 @@ fn parse_sse_frame_with_warnings(
             let message = format!(
                 "function_call_arguments.done (call_id {call:?}, item_id {item:?}) {problem} — dropped"
             );
-            warn(events, warnings, message);
+            warn(events, message);
         }
         "response.failed" | "error" | "response.incomplete" => {
             // Server-side failures (quota, content policy, 5xx surfaced as
@@ -1114,6 +1132,45 @@ mod tests {
     #[test]
     fn token_expired_401_from_the_wire_is_detected() {
         use std::io::{Read, Write};
+        /// Restores the variable on drop (the `EnvGuard` shape of chela-tools' tests).
+        struct EnvVar(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvVar {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(old) => std::env::set_var(self.0, old),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        // chela#1000 (W4): the request goes to a loopback mock, so a proxy in the
+        // environment must not be able to take it. A closed port stands in for the
+        // proxy: a client that honoured it would fail to connect, not see the 401.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("addr"))
+        };
+        let client = || {
+            // reqwest reads the proxy environment when the client is built, so the
+            // variables are set only for that long, under the shared env lock.
+            let _lock = crate::test_env_lock();
+            let _vars: Vec<EnvVar> = [
+                ("HTTP_PROXY", closed.as_str()),
+                ("http_proxy", closed.as_str()),
+                ("ALL_PROXY", closed.as_str()),
+                ("all_proxy", closed.as_str()),
+                ("NO_PROXY", ""),
+                ("no_proxy", ""),
+            ]
+            .into_iter()
+            .map(|(name, value)| {
+                let old = std::env::var_os(name);
+                std::env::set_var(name, value);
+                EnvVar(name, old)
+            })
+            .collect();
+            ResponsesApiClient::new(Credential::new("token"), "account".to_string())
+                .without_system_proxy()
+        };
         let serve = |body: &'static str| -> ApiError {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
@@ -1130,8 +1187,7 @@ mod tests {
                 let _ = conn.write_all(body.as_bytes());
                 let _ = conn.flush();
             });
-            let client = ResponsesApiClient::new(Credential::new("token"), "account".to_string())
-                .with_base_url(format!("http://{addr}/responses"));
+            let client = client().with_base_url(format!("http://{addr}/responses"));
             let request = ResponsesApiRequest {
                 model: "gpt-5.5".to_string(),
                 input: vec![],
@@ -1140,6 +1196,11 @@ mod tests {
             };
             let runtime = tokio::runtime::Runtime::new().expect("rt");
             let outcome = runtime.block_on(client.stream(&request));
+            // Before the join: a request that never reached the mock leaves it in `accept`.
+            assert!(
+                !matches!(outcome, Err(ApiError::Http(_))),
+                "the request did not reach the loopback mock: {outcome:?}"
+            );
             server.join().expect("server");
             outcome.expect_err("a 401 must be an error")
         };
@@ -1309,18 +1370,19 @@ mod tests {
             );
         }
         assert!(completed && error.is_none());
-        // The wrong-name done (no match) and the late delta both warn.
+        // The wrong-name done (no match) and the late delta both warn — in-band only
+        // (chela#1000: the observer is the one stderr writer).
+        assert!(warnings.is_empty(), "the parser wrote its own warning line");
+        assert_eq!(in_band_warnings(&events).len(), 2);
+        assert!(in_band_warnings(&events)
+            .iter()
+            .any(|warning| warning.contains("filled tool call \"filled\"")));
+        flush_tool_calls(calls, &mut events);
         assert_eq!(
-            String::from_utf8(warnings.clone()).unwrap().lines().count(),
-            2
+            in_band_warnings(&events)[2],
+            "tool call \"empty\" (\"search\") has no recovered arguments"
         );
-        assert!(String::from_utf8(warnings)
-            .unwrap()
-            .contains("filled tool call \"filled\""));
-        let mut warnings = Vec::new();
-        flush_tool_calls(calls, &mut events, &mut warnings);
-        assert_eq!(String::from_utf8(warnings).unwrap(), "[chatgpt-codex] warning: tool call \"empty\" (\"search\") has no recovered arguments\n");
-        // chela#957: both warnings are also in-band; the tool calls are unchanged.
+        // chela#957: the warnings are in-band; the tool calls are unchanged.
         let in_band: Vec<&str> = events
             .iter()
             .filter_map(|event| match event {
@@ -1337,6 +1399,51 @@ mod tests {
         assert!(
             matches!(tool_uses.as_slice(), [AssistantEvent::ToolUse { id: a, input: x, .. }, AssistantEvent::ToolUse { id: b, input: y, .. }] if a == "filled" && x == "{}" && b == "empty" && y.is_empty())
         );
+    }
+
+    fn in_band_warnings(events: &[AssistantEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::ProviderWarning(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// chela#1000 (T-W2): one warning, one writer. The parser emits the warning in-band
+    /// and writes nothing itself — the observer prints it once. Only when the events
+    /// are dropped (the stream ends in an error) does the client write it, once.
+    #[test]
+    fn a_parser_warning_is_written_by_exactly_one_writer() {
+        let (mut events, mut sink) = (Vec::new(), Vec::new());
+        parse_sse_frame_with_warnings(
+            "event: response.output_text.delta\ndata: {not json\n\n",
+            &mut events,
+            &mut Vec::new(),
+            &mut false,
+            &mut None,
+            &mut sink,
+        );
+        let warnings = in_band_warnings(&events);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            sink.is_empty(),
+            "the parser wrote: {:?}",
+            String::from_utf8_lossy(&sink)
+        );
+
+        // The error exit: nobody will read `events`, so the client reports them.
+        let mut dropped = Vec::new();
+        report_dropped_warnings(&events, &mut dropped);
+        assert_eq!(
+            String::from_utf8(dropped).unwrap(),
+            format!("[chatgpt-codex] warning: {}\n", warnings[0])
+        );
+        // No warning, no line.
+        let mut none = Vec::new();
+        report_dropped_warnings(&[AssistantEvent::MessageStop], &mut none);
+        assert!(none.is_empty());
     }
 
     /// Runs `frames` through the parser with an in-memory sink; returns the
@@ -1390,7 +1497,7 @@ mod tests {
             let (warnings, sink) = run_frames(&frames, &mut tools);
             assert_eq!(warnings.len(), 1, "{}: {warnings:?}", done.0);
             assert!(warnings[0].contains("name different calls"), "{warnings:?}");
-            assert!(sink.contains(&warnings[0]), "sink keeps the stderr copy");
+            assert!(sink.is_empty(), "the parser wrote its own copy: {sink}");
             assert!(
                 tools
                     .iter()
@@ -1482,7 +1589,7 @@ mod tests {
             let (warnings, sink) = run_frames(&frames, &mut tools);
             assert_eq!(warnings.len(), 1, "{done:?}: {warnings:?}");
             assert!(warnings[0].contains(expected), "{done:?}: {warnings:?}");
-            assert!(sink.contains(&warnings[0]), "stderr copy: {done:?}");
+            assert!(sink.is_empty(), "the parser wrote its own copy: {done:?}");
             assert_eq!(tools.len(), 3, "{done:?}");
             assert!(tools
                 .iter()
@@ -1525,7 +1632,8 @@ mod tests {
             &mut None,
             &mut sink,
         );
-        warn(&mut events, &mut sink, hostile.clone());
+        warn(&mut events, hostile.clone());
+        report_dropped_warnings(&events, &mut sink);
         let out = String::from_utf8(sink).unwrap();
         assert_eq!(
             out,
@@ -1554,8 +1662,9 @@ mod tests {
             &mut stream_error,
             &mut sink,
         );
-        // A warning carrying the same hostile text (the `warn` sink path).
-        warn(&mut events, &mut sink, hostile.to_string());
+        // A warning carrying the same hostile text (written only when it is dropped).
+        warn(&mut events, hostile.to_string());
+        report_dropped_warnings(&events, &mut sink);
         let out = String::from_utf8(sink).unwrap();
         assert_eq!(
             out,
@@ -1577,8 +1686,8 @@ mod tests {
         assert_eq!(warnings, ["x]52;c;ZXZpbA== y zgnp"]);
     }
 
-    /// chela#957: parser warnings are emitted in-band as ProviderWarning,
-    /// with the same text the sink receives.
+    /// chela#957: parser warnings are emitted in-band as ProviderWarning;
+    /// chela#1000: the parser itself writes nothing.
     #[test]
     fn parser_warnings_are_emitted_in_band() {
         use serde_json::json;
@@ -1604,10 +1713,7 @@ mod tests {
             panic!("expected one in-band warning, got {events:?}");
         };
         assert!(message.starts_with("discarding non-JSON SSE frame"));
-        assert_eq!(
-            String::from_utf8(sink).unwrap(),
-            format!("[chatgpt-codex] warning: {message}\n")
-        );
+        assert!(sink.is_empty(), "{:?}", String::from_utf8_lossy(&sink));
         assert_eq!(more.len(), 1);
         assert!(more[0].contains("missing call_id or name"));
     }
@@ -1669,7 +1775,7 @@ mod tests {
             &mut stream_error,
             &mut Broken,
         );
-        flush_tool_calls(tools, &mut events, &mut Broken);
+        flush_tool_calls(tools, &mut events);
         let warnings = events
             .iter()
             .filter(|event| matches!(event, AssistantEvent::ProviderWarning(_)))

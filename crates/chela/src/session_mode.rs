@@ -650,25 +650,41 @@ fn close_fds_except(_keep: i32) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 pub(crate) fn open_fds() -> std::io::Result<Vec<i32>> {
     const SIZE: usize = std::mem::size_of::<libc::proc_fdinfo>();
-    let list = |buf: *mut libc::c_void, bytes: libc::c_int| {
-        // SAFETY: proc_pidinfo writes at most `bytes` into `buf` (a null `buf` asks
-        // for the size needed).
-        let n = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, buf, bytes) };
+    open_fds_with(|buf| {
+        let (ptr, bytes) = match buf {
+            Some(buf) => (buf.as_mut_ptr().cast(), buf.len() * SIZE),
+            None => (std::ptr::null_mut(), 0), // a null buffer asks for the size needed
+        };
+        let bytes = libc::c_int::try_from(bytes).map_err(std::io::Error::other)?;
+        // SAFETY: proc_pidinfo writes at most `bytes` into `ptr`.
+        let n = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, ptr, bytes) };
         usize::try_from(n)
             .ok()
             .filter(|n| *n > 0)
+            .map(|n| n / SIZE)
             .ok_or_else(std::io::Error::last_os_error)
-    };
-    let needed = list(std::ptr::null_mut(), 0)?;
-    // Headroom: a listing that fills the buffer may be cut short, so it is refused.
-    // SAFETY: proc_fdinfo is plain integers; all-zero is a valid value.
-    let mut buf = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; needed / SIZE + 16];
-    let bytes = libc::c_int::try_from(buf.len() * SIZE).map_err(std::io::Error::other)?;
-    let count = list(buf.as_mut_ptr().cast(), bytes)? / SIZE;
-    if count >= buf.len() {
-        return Err(std::io::Error::other("fd listing may be truncated"));
+    })
+}
+
+/// [`open_fds`] over an injectable listing call (`None` asks how many entries are
+/// needed; `Some(buf)` fills `buf` and returns the count written).
+#[cfg(target_os = "macos")]
+fn open_fds_with(
+    mut list: impl FnMut(Option<&mut [libc::proc_fdinfo]>) -> std::io::Result<usize>,
+) -> std::io::Result<Vec<i32>> {
+    let needed = list(None)?;
+    // Headroom, then ONE retry with a larger buffer (chela#1010): the table can grow
+    // between the sizing call and the listing. A listing that still fills its buffer
+    // may be cut short, so it is refused — the callers treat that as fatal.
+    for slots in [needed + 16, needed * 4 + 64] {
+        // SAFETY: proc_fdinfo is plain integers; all-zero is a valid value.
+        let mut buf = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; slots];
+        let count = list(Some(&mut buf))?;
+        if count < buf.len() {
+            return Ok(buf[..count].iter().map(|info| info.proc_fd).collect());
+        }
     }
-    Ok(buf[..count].iter().map(|info| info.proc_fd).collect())
+    Err(std::io::Error::other("fd listing may be truncated"))
 }
 
 fn write_pid_and_status(dir: &Path, status: SessionStatus) -> std::io::Result<()> {
@@ -1414,6 +1430,83 @@ mod tests {
         // SAFETY: the dup made above.
         unsafe { libc::close(high) };
         assert!(!open_fds().expect("list").contains(&high));
+    }
+
+    /// chela#1010 (T-S2): the fd listing is complete or it is an error. A failed
+    /// listing, and a listing that fills the buffer on the first try AND on the one
+    /// retry with a larger buffer, are both refused; a short listing is accepted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fd_listing_that_fails_or_may_be_truncated_is_an_error() {
+        fn info(fd: i32) -> libc::proc_fdinfo {
+            libc::proc_fdinfo {
+                proc_fd: fd,
+                proc_fdtype: 1,
+            }
+        }
+        // Failed sizing call.
+        let failed = open_fds_with(|_| Err(std::io::Error::other("ESRCH")));
+        assert_eq!(failed.unwrap_err().to_string(), "ESRCH");
+        // Sizing succeeds, the listing itself fails.
+        let failed = open_fds_with(|buf| match buf {
+            None => Ok(4),
+            Some(_) => Err(std::io::Error::other("EPERM")),
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "EPERM");
+        // Every buffer comes back exactly full: retried once, then refused.
+        let mut sizes = Vec::new();
+        let truncated = open_fds_with(|buf| match buf {
+            None => Ok(4),
+            Some(buf) => {
+                sizes.push(buf.len());
+                buf.iter_mut()
+                    .enumerate()
+                    .for_each(|(i, slot)| *slot = info(i as i32));
+                Ok(buf.len())
+            }
+        });
+        assert!(
+            truncated
+                .unwrap_err()
+                .to_string()
+                .contains("may be truncated"),
+            "an exactly-full listing must be refused"
+        );
+        assert_eq!(sizes.len(), 2, "one retry, no more: {sizes:?}");
+        assert!(
+            sizes[1] > sizes[0],
+            "the retry uses a larger buffer: {sizes:?}"
+        );
+        // Full once (the table grew between the two calls), complete on the retry.
+        let mut calls = 0;
+        let grown = open_fds_with(|buf| match buf {
+            None => Ok(4),
+            Some(buf) => {
+                calls += 1;
+                let n = if calls == 1 { buf.len() } else { 30 };
+                buf.iter_mut()
+                    .take(n)
+                    .enumerate()
+                    .for_each(|(i, slot)| *slot = info(i as i32));
+                Ok(n)
+            }
+        });
+        assert_eq!(
+            grown.expect("complete on the retry"),
+            (0..30).collect::<Vec<i32>>()
+        );
+        // A normal, short listing.
+        let listed = open_fds_with(|buf| match buf {
+            None => Ok(3),
+            Some(buf) => {
+                [0, 1, 7]
+                    .iter()
+                    .zip(buf.iter_mut())
+                    .for_each(|(fd, slot)| *slot = info(*fd));
+                Ok(3)
+            }
+        });
+        assert_eq!(listed.expect("complete"), vec![0, 1, 7]);
     }
 
     /// chela#651 P1b: the approval channel needs Yama ptrace_scope ≥ 1; anything else,

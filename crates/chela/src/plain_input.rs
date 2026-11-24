@@ -576,6 +576,10 @@ const PASTE_IDLE_MS: i32 = 2000;
 /// error is "nothing arrived in time".
 fn read_byte(wait_ms: i32) -> std::io::Result<Option<u8>> {
     use std::io::{Error, ErrorKind};
+    #[cfg(test)]
+    if let Some(scripted) = tests::scripted_byte() {
+        return scripted;
+    }
     let (mut fd, mut b) = (
         libc::pollfd {
             fd: 0,
@@ -627,6 +631,21 @@ struct TtyLine {
     eof_armed: bool,
     /// A byte read ahead that belongs to ground-state input (see `nested`).
     pending: Option<u8>,
+    /// chela#1020: bytes other than a newline dropped since the paste idle
+    /// warning (`None` before it). Counted, never kept.
+    idle_dropped: Option<usize>,
+}
+
+/// What the Enter that ends a discard prints: `dropped` bytes were typed on
+/// that line after the idle warning and are gone (chela#1020).
+fn recovery_notice(dropped: usize) -> String {
+    match dropped {
+        0 => "chela: input discarded (overlong or cancelled paste)".into(),
+        n => format!(
+            "chela: discarded the line typed before Enter ({n} byte{}); input resumed — type it again",
+            if n == 1 { "" } else { "s" }
+        ),
+    }
 }
 
 impl TtyLine {
@@ -702,6 +721,7 @@ impl TtyLine {
                         self.buf.clear();
                         self.in_paste = false;
                         self.interrupted = true;
+                        self.idle_dropped = Some(0);
                         elog!("chela: paste end marker not seen after 2s; press Enter to resume (input until then is discarded)");
                         continue;
                     }
@@ -720,6 +740,7 @@ impl TtyLine {
                 // Inside a bracketed paste the rest of it is dropped through
                 // its end marker: no pasted line is dispatched without Enter.
                 self.discarding = self.in_paste;
+                self.idle_dropped = None; // a count never outlives its discard
                 if self.discarding {
                     elog!("chela: discarding the rest of the cancelled paste (through its end, or the Enter after 2s idle)");
                 }
@@ -748,11 +769,22 @@ impl TtyLine {
                     b == b'\n' || b == b'\r'
                 };
                 if done {
+                    // Only an Enter ends a typed line; a paste end marker does not.
+                    let typed = if self.in_paste {
+                        None
+                    } else {
+                        self.idle_dropped
+                    };
+                    self.idle_dropped = None;
                     self.buf.clear();
                     self.in_paste = false;
                     self.discarding = false;
                     self.interrupted = true; // the assembler drops its partial paste
-                    elog!("chela: input discarded (overlong or cancelled paste)");
+                    elog!("{}", recovery_notice(typed.unwrap_or(0)));
+                } else if b != b'\n' && b != b'\r' {
+                    if let Some(dropped) = self.idle_dropped.as_mut() {
+                        *dropped += 1;
+                    }
                 }
                 continue;
             }
@@ -764,6 +796,7 @@ impl TtyLine {
             if self.buf.len() >= limit && (b >= 0x20 || b == b'\t' || self.in_paste) {
                 self.buf.clear();
                 self.discarding = true;
+                self.idle_dropped = None;
                 continue;
             }
             if self.in_paste {
@@ -921,6 +954,7 @@ pub(crate) fn spawn_plain_input_thread(
                             // paste through its end marker (or the Enter after 2 s idle), then
                             // resets the assembler via `interrupted`.
                             tty_line.discarding = tty_line.in_paste;
+                            tty_line.idle_dropped = None;
                         }
                         for warning in fed.warnings {
                             elog!("{warning}");
@@ -960,6 +994,74 @@ pub(crate) fn spawn_plain_input_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    thread_local! {
+        /// A scripted fd-0 for the tty line reader: `None` outside a script,
+        /// else the bytes (or a timeout) it yields; an empty script is EOF.
+        static SCRIPT: RefCell<Option<VecDeque<Option<u8>>>> = const { RefCell::new(None) };
+    }
+
+    /// `read_byte`'s test hook: `Some(None)` in the script is a timeout.
+    pub(super) fn scripted_byte() -> Option<std::io::Result<Option<u8>>> {
+        SCRIPT.with(|s| {
+            let mut s = s.borrow_mut();
+            let q = s.as_mut()?;
+            Some(match q.pop_front() {
+                Some(Some(b)) => Ok(Some(b)),
+                Some(None) => Err(std::io::ErrorKind::TimedOut.into()),
+                None => Ok(None),
+            })
+        })
+    }
+
+    /// Run `read_line` of `tty` over a script (`None` = idle timeout).
+    fn run_script(tty: &mut TtyLine, script: Vec<Option<u8>>) {
+        SCRIPT.with(|s| *s.borrow_mut() = Some(script.into()));
+        let mut line = String::new();
+        let n = tty.read_line(&mut line, &|| {}, &|_| {});
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+        assert_eq!(n.expect("scripted read"), 0, "no line may be delivered");
+        assert!(line.is_empty(), "nothing of a discard is delivered");
+    }
+
+    fn discarding_paste() -> TtyLine {
+        TtyLine {
+            discarding: true,
+            in_paste: true,
+            ..TtyLine::default()
+        }
+    }
+
+    /// chela#1020 positive: idle timeout, five typed bytes: the count is 5.
+    #[test]
+    fn idle_dropped_counts_bytes_typed_after_the_idle_warning() {
+        let mut tty = discarding_paste();
+        let mut script = vec![None];
+        script.extend(b"abcde".iter().map(|b| Some(*b)));
+        run_script(&mut tty, script);
+        assert_eq!(tty.idle_dropped, Some(5));
+        run_script(&mut tty, vec![Some(b'\r')]);
+        assert_eq!(tty.idle_dropped, None, "the Enter ends the discard");
+    }
+
+    /// chela#1020 R1: a count never survives the discard that armed it. A
+    /// Ctrl-C ends the discard; a later over-cap line starts another one.
+    /// Perturbation: drop the two resets and the second notice says "(5 bytes)".
+    #[test]
+    fn idle_dropped_does_not_outlive_its_discard() {
+        let mut tty = discarding_paste();
+        let mut script = vec![None];
+        script.extend(b"abcde".iter().map(|b| Some(*b)));
+        script.push(Some(ETX));
+        run_script(&mut tty, script);
+        assert!(!tty.discarding, "Ctrl-C after the idle timeout ends it");
+        assert_eq!(tty.idle_dropped, None, "the ended discard leaves no count");
+        let over_cap = vec![Some(b'a'); MAX_LINE_BYTES + 3];
+        run_script(&mut tty, over_cap);
+        assert_eq!(tty.idle_dropped, None, "a new discard starts at zero");
+    }
 
     // --- chela#876 PR-A boundary table (plan cases 1-4, 7, 8) ----------------
 
@@ -1023,6 +1125,26 @@ mod tests {
         let fed = a.flush().expect("an unterminated paste must flush");
         assert_eq!(fed.lines, vec!["kept one\nkept two".to_string()]);
         assert_eq!(fed.warnings.len(), 1, "EOF arm must warn");
+    }
+
+    /// chela#1020: the Enter that ends a discard says so when it dropped a
+    /// typed line; with nothing typed the message is the one from before.
+    /// Perturbation: print the old line for any count and the user's lost
+    /// line goes unannounced.
+    #[test]
+    fn recovery_notice_names_a_dropped_line_and_is_unchanged_without_one() {
+        assert_eq!(
+            recovery_notice(0),
+            "chela: input discarded (overlong or cancelled paste)"
+        );
+        assert_eq!(
+            recovery_notice(5),
+            "chela: discarded the line typed before Enter (5 bytes); input resumed — type it again"
+        );
+        assert_eq!(
+            recovery_notice(1),
+            "chela: discarded the line typed before Enter (1 byte); input resumed — type it again"
+        );
     }
 
     /// Case 7, cap arm (chela#965): a paste crossing the 1 MiB cap is

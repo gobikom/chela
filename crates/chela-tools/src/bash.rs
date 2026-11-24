@@ -494,6 +494,9 @@ struct CappedRun {
 /// problem in the old shape: wrapping `output()` in `tokio::time::timeout` abandoned the
 /// future but left the child running.
 async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<CappedRun> {
+    if chela_providers::process_group::shutting_down() {
+        return Err(chela_providers::process_group::shutdown_refusal());
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -534,7 +537,16 @@ async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<Ca
     // the moment `block_on` returns, there is no reaper left afterwards. A tool call could
     // return having orphaned a running child.
     // chela#651 P1a-int: registered so a forced exit can SIGKILL it too.
-    let group = child.id().map(TrackedGroup::new);
+    // chela#1010: refused once shutdown has begun — the registration killed the group;
+    // reap the leader and fail the call, so no bash tree starts behind the exit sweep.
+    let group = match child.id().map(TrackedGroup::new).transpose() {
+        Ok(group) => group,
+        Err(refused) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(REAP_GRACE_MS), child.wait()).await;
+            return Err(refused);
+        }
+    };
     let outcome = capture_streams(&mut child, deadline).await;
     let mut user_interrupted = matches!(&outcome, Ok(capture) if capture.user_interrupted);
     // The reap is interruptible as well: a child that closed both pipes ends

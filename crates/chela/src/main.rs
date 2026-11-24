@@ -262,30 +262,32 @@ fn close_inherited_fds() {
 
 /// chela#1008: the kernel's own fd list, not a `getdtablesize()` bound — that is only
 /// the soft limit, and an fd inherited above a lowered limit would stay open.
+///
+/// chela#1010: a failed or possibly truncated listing is an error and `main` exits on
+/// it, as the detach path does — no CLI work runs with inherited fds of unknown extent.
 #[cfg(target_os = "macos")]
-fn close_inherited_fds() {
-    let fds = match session_mode::open_fds() {
-        Ok(fds) => fds,
-        Err(error) => {
-            // As on Linux when /proc/self/fd is unreadable: say so rather than pass silently.
-            eprintln!("chela: close_inherited_fds: cannot list open fds ({error}); inherited fds are NOT closed");
-            return;
-        }
-    };
-    for fd in fds.into_iter().filter(|fd| *fd > 2) {
+fn close_inherited_fds() -> std::io::Result<()> {
+    for fd in session_mode::open_fds()?.into_iter().filter(|fd| *fd > 2) {
         // SAFETY: fd came from this process's own fd list; an already-closed
         // number is a harmless EBADF no-op.
         unsafe {
             libc::close(fd);
         }
     }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn close_inherited_fds() {}
 
 fn main() -> ProcessExitCode {
+    #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = close_inherited_fds() {
+        eprintln!("chela: cannot list open fds ({error}); refusing to run with inherited fds open");
+        return exit(ExitCode::Internal);
+    }
     // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
     #[cfg(target_os = "macos")]
     if let Err(message) = chela_tools::subagent::watch_parent_from_env() {

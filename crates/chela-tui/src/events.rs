@@ -746,15 +746,19 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 ),
             ]]
         }
-        "error" => vec![vec![s(
-            format!(
-                "{} {} · {}",
-                glyph("✗", "X"),
-                str_of(&v, "code"),
-                str_of(&v, "message")
-            ),
-            fg(Color::Red),
-        )]],
+        "error" => {
+            // chela#1000: only an explicit `fatal:false` is a warning; a missing or
+            // malformed `fatal` keeps the failure rendering.
+            let (mark, colour) = if v.get("fatal").and_then(Value::as_bool) == Some(false) {
+                (glyph("⚠", "!"), Color::Yellow)
+            } else {
+                (glyph("✗", "X"), Color::Red)
+            };
+            vec![vec![s(
+                format!("{mark} {} · {}", str_of(&v, "code"), str_of(&v, "message")),
+                fg(colour),
+            )]]
+        }
         "process_end" => {
             close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
             (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
@@ -1536,6 +1540,53 @@ mod tests {
         let mut live = Live::default();
         let out = line("not json at all", &mut live);
         assert!(plain(&out).contains("not json at all"));
+    }
+
+    /// chela#1000 (T-W1): an `error` event with `fatal:false` is a warning — yellow with
+    /// a warning glyph, never the red failure cross — and it changes no turn state.
+    /// `fatal:true` and a missing `fatal` keep the failure rendering.
+    #[test]
+    fn non_fatal_error_event_renders_as_a_warning_not_a_failure() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        line(r#"{"type":"turn_start","turn":3}"#, &mut live);
+        let (busy, turn, tool) = (live.busy, live.turn, live.tool.clone());
+
+        let warning = line(
+            r#"{"type":"error","code":"provider_warning","message":"slow down","fatal":false}"#,
+            &mut live,
+        );
+        let text = plain(&warning);
+        assert!(text.starts_with("⚠ provider_warning · slow down"), "{text}");
+        assert!(!text.contains('✗'), "{text}");
+        assert_eq!(warning[0][0].style.fg, Some(Color::Yellow));
+        assert_eq!(
+            (live.busy, live.turn, live.tool.clone()),
+            (busy, turn, tool),
+            "a warning must not change turn state"
+        );
+
+        for fatal in [
+            r#"{"type":"error","code":"provider_warning","message":"boom","fatal":true}"#,
+            r#"{"type":"error","code":"E1","message":"boom"}"#,
+            r#"{"type":"error","code":"E1","message":"boom","fatal":"false"}"#,
+        ] {
+            let failure = line(fatal, &mut live);
+            assert!(plain(&failure).starts_with("✗ "), "{fatal}");
+            assert_eq!(failure[0][0].style.fg, Some(Color::Red), "{fatal}");
+        }
+
+        set_ascii(true);
+        let ascii = line(
+            r#"{"type":"error","code":"provider_warning","message":"slow down","fatal":false}"#,
+            &mut live,
+        );
+        set_ascii(false);
+        assert!(
+            plain(&ascii).starts_with("! provider_warning"),
+            "{}",
+            plain(&ascii)
+        );
     }
 
     #[test]

@@ -784,7 +784,7 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("chela-fallback-codex-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
-        std::env::set_var("CHELA_HOME", &tmp);
+        let home = crate::TestEnvVar::set("CHELA_HOME", &tmp);
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -825,7 +825,7 @@ mod tests {
         // CHELA_HOME stays set until after the switch: the Codex reload
         // re-resolves the auth store, and a failed reload would leave the
         // original client in place and prove nothing.
-        std::env::remove_var("CHELA_HOME");
+        drop(home);
 
         assert_eq!(
             wrapped.extra_tools().len(),
