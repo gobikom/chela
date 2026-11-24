@@ -21,17 +21,36 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CHELA_BUILD_SHA");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    watch_git_head(&manifest_dir);
+    let watched = watch_git_head(&manifest_dir);
 
     let semver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let env_sha = env::var("CHELA_BUILD_SHA").ok();
     if let Some(warning) = build_version::rejected_env_warning(env_sha.as_deref()) {
         println!("cargo:warning={warning}");
     }
-    let git_sha = git_head_sha(&manifest_dir);
+    let env_valid = env_sha
+        .as_deref()
+        .and_then(build_version::short_sha)
+        .is_some();
+    let raw_git_sha = git_head_sha(&manifest_dir);
+    let prefix = git_show_prefix(&manifest_dir);
+    // chela#1056: a sha of the enclosing checkout counts only when that checkout is chela's
+    // own (this crate at `crates/chela-policy/`), never a parent repository's commit.
+    let git_sha = build_version::own_checkout_sha(prefix.as_deref(), raw_git_sha.as_deref());
+    if !env_valid {
+        let foreign =
+            build_version::foreign_checkout_warning(prefix.as_deref(), raw_git_sha.as_deref());
+        if let Some(warning) = foreign {
+            println!("cargo:warning={warning}");
+        }
+        let used_git_sha = git_sha.and_then(build_version::short_sha).is_some();
+        if let Some(warning) = build_version::unwatched_head_warning(used_git_sha, watched) {
+            println!("cargo:warning={warning}");
+        }
+    }
     println!(
         "cargo:rustc-env=CHELA_BUILD_VERSION={}",
-        build_version::build_version(&semver, env_sha.as_deref(), git_sha.as_deref())
+        build_version::build_version(&semver, env_sha.as_deref(), git_sha)
     );
 }
 
@@ -41,8 +60,19 @@ fn main() {
 /// `rev-parse` reads no index and runs no hook or filter, so the chela#418 hardened-git
 /// flags (which exist for `status`/`diff` on untrusted trees) have nothing to guard here.
 fn git_head_sha(dir: &Path) -> Option<String> {
+    git_rev_parse(dir, &["--short=7", "HEAD"])
+}
+
+/// `git rev-parse --show-prefix` in `dir`: where `dir` sits inside its checkout
+/// (`crates/chela-policy/` in chela's own), empty at the repository root.
+fn git_show_prefix(dir: &Path) -> Option<String> {
+    git_rev_parse(dir, &["--show-prefix"])
+}
+
+fn git_rev_parse(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
-        .args(["rev-parse", "--short=7", "HEAD"])
+        .arg("rev-parse")
+        .args(args)
         .current_dir(dir)
         // A build started from a git hook or `rebase --exec` inherits these and would read
         // another repository; this is the checkout `dir` is in.
@@ -62,13 +92,16 @@ fn git_head_sha(dir: &Path) -> Option<String> {
 /// Ask cargo to rerun this script when the checked-out commit changes. Which paths to watch
 /// (only ones that exist; see `build_version::watch_paths`) is decided there. Whatever cannot
 /// be resolved is skipped.
-fn watch_git_head(manifest_dir: &Path) {
+/// Returns how many paths it asked cargo to watch.
+fn watch_git_head(manifest_dir: &Path) -> usize {
     let Some(git_dir) = find_git_dir(manifest_dir) else {
-        return;
+        return 0;
     };
-    for path in build_version::watch_paths(&git_dir) {
+    let paths = build_version::watch_paths(&git_dir);
+    for path in &paths {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    paths.len()
 }
 
 /// The git dir of the checkout holding `start`: the nearest ancestor's `.git` directory, or

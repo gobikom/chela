@@ -45,6 +45,58 @@ pub fn rejected_env_warning(env_sha: Option<&str>) -> Option<String> {
     ))
 }
 
+/// Where this crate lives inside its own checkout: `git rev-parse --show-prefix` answers
+/// this in `crates/chela-policy/` when the repository is chela itself (chela#1056).
+pub const CRATE_PREFIX: &str = "crates/chela-policy/";
+
+/// The git sha only when it belongs to THIS checkout: `prefix` (the answer of
+/// `git rev-parse --show-prefix`, trailing newline allowed) must be [`CRATE_PREFIX`]. Sources
+/// unpacked inside another repository (or vendored under another path) would otherwise
+/// report that repository's commit. `None` for any other or an unknown prefix.
+pub fn own_checkout_sha<'a>(prefix: Option<&str>, git_sha: Option<&'a str>) -> Option<&'a str> {
+    (prefix.map(str::trim) == Some(CRATE_PREFIX))
+        .then_some(git_sha)
+        .flatten()
+}
+
+/// The one-line `cargo:warning` text for a git sha that was dropped because the enclosing
+/// checkout is not chela's own ([`own_checkout_sha`]); `None` when git named no valid sha or
+/// the prefix is right. The prefix is path text from the builder's tree, so only up to 80
+/// ASCII graphic characters of it are printed.
+pub fn foreign_checkout_warning(prefix: Option<&str>, git_sha: Option<&str>) -> Option<String> {
+    git_sha.and_then(short_sha)?;
+    if prefix.map(str::trim) == Some(CRATE_PREFIX) {
+        return None;
+    }
+    let shown = match prefix.map(str::trim) {
+        None => "(unknown)".to_string(),
+        Some("") => "(repository root)".to_string(),
+        Some(text) => {
+            let kept: String = text
+                .chars()
+                .filter(char::is_ascii_graphic)
+                .take(80)
+                .collect();
+            if kept.is_empty() {
+                "(unprintable)".to_string()
+            } else {
+                kept
+            }
+        }
+    };
+    Some(format!(
+        "git sha ignored: this crate is at {shown} of the enclosing checkout, not {CRATE_PREFIX}; set CHELA_BUILD_SHA"
+    ))
+}
+
+/// The one-line `cargo:warning` text for a build that reports the git sha while no path
+/// could be watched for a checkout change: the version may go stale after a `git checkout`.
+pub fn unwatched_head_warning(used_git_sha: bool, watched: usize) -> Option<String> {
+    (used_git_sha && watched == 0).then(|| {
+        "the git commit cannot be watched: the reported sha may be stale after a checkout; set CHELA_BUILD_SHA or rebuild this crate".to_string()
+    })
+}
+
 /// `<semver>+<sha>` — semver build metadata, so the value stays a valid semver string.
 pub fn build_version(semver: &str, env_sha: Option<&str>, git_sha: Option<&str>) -> String {
     format!("{semver}+{}", resolve(env_sha, git_sha))
@@ -261,5 +313,62 @@ mod tests {
             !hostile.contains('\n') && !hostile.contains("cargo:"),
             "{hostile}"
         );
+    }
+
+    #[test]
+    fn only_this_checkouts_prefix_keeps_the_git_sha() {
+        assert_eq!(
+            own_checkout_sha(Some("crates/chela-policy/\n"), Some("1234567")),
+            Some("1234567")
+        );
+        for prefix in [
+            Some("vendor/chela/crates/chela-policy/"),
+            Some(""),
+            Some("\n"),
+            None,
+        ] {
+            assert_eq!(
+                own_checkout_sha(prefix, Some("1234567")),
+                None,
+                "{prefix:?}"
+            );
+            let warning = foreign_checkout_warning(prefix, Some("1234567")).expect("warns");
+            assert!(warning.contains("CHELA_BUILD_SHA"), "{warning}");
+        }
+        assert_eq!(own_checkout_sha(Some("crates/chela-policy/"), None), None);
+    }
+
+    #[test]
+    fn no_git_sha_or_the_right_prefix_gives_no_foreign_warning() {
+        assert_eq!(foreign_checkout_warning(Some(""), None), None);
+        assert_eq!(foreign_checkout_warning(Some(""), Some("not a sha")), None);
+        assert_eq!(
+            foreign_checkout_warning(Some("crates/chela-policy/\n"), Some("1234567")),
+            None
+        );
+        let root = foreign_checkout_warning(Some("\n"), Some("1234567")).unwrap();
+        assert!(root.contains("(repository root)"), "{root}");
+    }
+
+    #[test]
+    fn a_hostile_prefix_cannot_shape_the_warning() {
+        for prefix in [
+            format!("\u{1b}[31m{}", "x".repeat(500)),
+            "a\ncargo:rustc-env=X=1".to_string(),
+        ] {
+            let warning = foreign_checkout_warning(Some(&prefix), Some("1234567")).unwrap();
+            assert!(
+                warning.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+                "{warning:?}"
+            );
+            assert!(warning.len() < 300, "{}", warning.len());
+        }
+    }
+
+    #[test]
+    fn an_unwatched_git_sha_warns() {
+        assert!(unwatched_head_warning(true, 0).is_some());
+        assert_eq!(unwatched_head_warning(true, 2), None);
+        assert_eq!(unwatched_head_warning(false, 0), None);
     }
 }

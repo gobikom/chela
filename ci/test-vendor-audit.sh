@@ -8,10 +8,36 @@ PRISTINE=vendor/claw-code-f77886a/rust/crates/api/src/error.rs
 BACKUP=$(mktemp)
 STRAY=crates/chela-transport/src/__vendor_audit_stray.rs
 cp "$PRISTINE" "$BACKUP"
-trap 'cp "$BACKUP" "$PRISTINE"; rm -f "$BACKUP" "$STRAY"' EXIT
+
+# chela#1056: every scratch directory is registered here and removed by whichever EXIT trap
+# is armed, so no case leaks one (each trap below calls cleanup_tmp_dirs). A name-setting
+# helper, not `$(...)`: a subshell could not append to the list.
+TMP_DIRS=()
+mk_tmp_dir() { # $1 = name of the variable that receives the path
+  local dir
+  dir=$(mktemp -d) || exit 1
+  TMP_DIRS+=("$dir")
+  printf -v "$1" '%s' "$dir"
+}
+cleanup_tmp_dirs() {
+  local dir
+  for dir in ${TMP_DIRS[@]+"${TMP_DIRS[@]}"}; do rm -rf "$dir"; done
+  return 0
+}
+trap 'cp "$BACKUP" "$PRISTINE"; rm -f "$BACKUP" "$STRAY"; cleanup_tmp_dirs' EXIT
 
 # chela#1024: in-place sed that runs on GNU and on macOS (BSD sed needs a suffix with -i).
-sed_i() { sed -i.sedbak "$1" "$2" && rm -f "$2.sedbak"; } # $1 = script, $2 = file
+# chela#1056: and it fails when the script changed nothing, so a fixture that no longer
+# matches the MANIFEST cannot turn a case into a silent no-op.
+sed_i() { # $1 = script, $2 = file
+  sed -i.sedbak "$1" "$2"
+  if cmp -s "$2" "$2.sedbak"; then
+    rm -f "$2.sedbak"
+    echo "sed_i: pattern did not match in $2" >&2
+    exit 1
+  fi
+  rm -f "$2.sedbak"
+}
 
 expect_fail() { # $1 = description
   if scripts/vendor-audit.sh > /dev/null 2>&1; then
@@ -113,7 +139,7 @@ case "$PINNED" in
     ;;
 esac
 
-trap 'cp "$BACKUP" "$PRISTINE"; cp "$BLOBS_BACKUP" "$BLOBS"; rm -f "$BACKUP" "$BLOBS_BACKUP" "$STRAY"' EXIT
+trap 'cp "$BACKUP" "$PRISTINE"; cp "$BLOBS_BACKUP" "$BLOBS"; rm -f "$BACKUP" "$BLOBS_BACKUP" "$STRAY"; cleanup_tmp_dirs' EXIT
 
 printf '\n// laundered\n' >> "$PRISTINE"
 # Regenerate BLOBS.sha so the audit's own list agrees with the tampered file.
@@ -139,7 +165,7 @@ cp "$BLOBS_BACKUP" "$BLOBS"
 #    "pristine: 0 vendored files match their recorded blobs" and exited 0 — the whole
 #    vendored-code governance passing on nothing, while the same run printed "BLOBS.sha
 #    still enforced". Enumerating what exists cannot detect that everything is absent.
-C2_TREE=$(mktemp -d)
+mk_tmp_dir C2_TREE
 mkdir -p "$C2_TREE"
 cp -r scripts ci crates vendor NOTICE PATCHES.md "$C2_TREE/" 2>/dev/null
 rm -rf "$C2_TREE/vendor/claw-code-f77886a/rust"
@@ -168,14 +194,14 @@ rm -rf "$C2_TREE"
 #     "upstream: 0 recorded blobs match" one line below the FAIL saying the list was empty,
 #     plus "16 MANIFEST-mapped sources present" in the run reporting 16 of them missing.
 #     Exit code was right; the output reassured while failing.
-C2B_TREE=$(mktemp -d)
+mk_tmp_dir C2B_TREE
 cp -r scripts ci crates vendor NOTICE PATCHES.md "$C2B_TREE/" 2>/dev/null
 rm -rf "$C2B_TREE/vendor/claw-code-f77886a/rust"
 head -5 "$BLOBS" > "$C2B_TREE/vendor/claw-code-f77886a/BLOBS.sha"
 # chela#1024: an empty HOME, so no MANIFEST pin repo (`local: ~/...`) is present and every pin
 # is skipped on any machine — the pins line below is then printed on goko too, where the pin
 # repos exist and it used to be skipped.
-NO_PINS_HOME=$(mktemp -d)
+mk_tmp_dir NO_PINS_HOME
 c2b_output=$(cd "$C2B_TREE" && HOME="$NO_PINS_HOME" scripts/vendor-audit.sh 2>&1 || true)
 while IFS= read -r line; do
   case "$line" in
@@ -230,7 +256,7 @@ fi
 
 # 5. L1 regression: "mapped: 0 ... ok" would report success having compared nothing. It was
 #    backstopped by the DEST check, which is luck rather than design.
-L1_TREE=$(mktemp -d)
+mk_tmp_dir L1_TREE
 mkdir -p "$L1_TREE/crates"
 cp -r scripts vendor NOTICE PATCHES.md "$L1_TREE/" 2>/dev/null
 l1_output=$(cd "$L1_TREE" && scripts/vendor-audit.sh 2>&1 || true)
@@ -253,7 +279,7 @@ rm -rf "$L1_TREE"
 COPY_DEST=crates/chela-providers/src/sse.rs
 COPY_DEST_BACKUP=$(mktemp)
 cp "$COPY_DEST" "$COPY_DEST_BACKUP"
-trap 'cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+trap 'cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"; cleanup_tmp_dirs' EXIT
 printf '\n// vendor-audit self-test perturbation\n' >> "$COPY_DEST"
 copy_output=$(scripts/vendor-audit.sh 2>&1 || true)
 # The remaining assertion branches deliberately do NOT disarm the trap before exiting — the
@@ -286,7 +312,7 @@ if ! grep -q "COPY row's destination missing" <<<"$missing_dest_output"; then
   echo "SELF-TEST FAIL: a missing COPY destination must be named as the reason, got:"
   printf '%s\n' "$missing_dest_output"; exit 1
 fi
-cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP"; trap - EXIT
+cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 
 # 7. A COPY row whose upstream source does not exist under the snapshot must fail too — an
 #    unverifiable claim is not a pass. Retarget the row at a path that never existed rather
@@ -296,7 +322,7 @@ cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP"; trap - EXIT
 #    OWN message specifically, not just a non-zero exit, so that overlap doesn't weaken it).
 MANIFEST_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$MANIFEST_BACKUP"
-trap 'cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+trap 'cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"; cleanup_tmp_dirs' EXIT
 sed_i 's#| rust/crates/api/src/sse\.rs |#| rust/crates/api/src/sse-does-not-exist.rs |#' vendor/MANIFEST.md
 missing_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
@@ -306,7 +332,7 @@ if ! grep -q "COPY row's upstream source missing under the snapshot" <<<"$missin
   echo "SELF-TEST FAIL: a missing upstream source must be named as the reason, got:"
   printf '%s\n' "$missing_output"; exit 1
 fi
-cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP"; trap - EXIT
+cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 
 # 7c. A blank src or dest column (a MANIFEST formatting defect) must be counted and failed,
 #     never silently dropped — dropping it would let copy_declared stay above zero from
@@ -314,7 +340,7 @@ cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP"; trap - EXIT
 #     the exact "claim outruns check" shape chela#39 is filed about.
 BLANK_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$BLANK_BACKUP"
-trap 'cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+trap 'cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"; cleanup_tmp_dirs' EXIT
 sed_i 's#| rust/crates/api/src/sse\.rs |#|  |#' vendor/MANIFEST.md
 blank_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
@@ -324,7 +350,7 @@ if ! grep -q "COPY row has a blank src or dest column" <<<"$blank_output"; then
   echo "SELF-TEST FAIL: a blank COPY source column must be named as the reason, got:"
   printf '%s\n' "$blank_output"; exit 1
 fi
-cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP"; trap - EXIT
+cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 
 # 7d. The source column is MANIFEST text, not trusted input. Re-pointing it at the row's OWN
 #     destination would make cmp tautologically "verify" a file against itself; re-pointing
@@ -333,7 +359,7 @@ cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP"; trap - EXIT
 #     (`../../...`) never reaches the dedicated `*..*` check below it (case 7e2 does).
 REPOINT_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$REPOINT_BACKUP"
-trap 'cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+trap 'cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP" "$BACKUP" "$BLOBS_BACKUP"; cleanup_tmp_dirs' EXIT
 sed_i 's#| rust/crates/api/src/sse\.rs |#| ../../crates/chela-providers/src/sse.rs |#' vendor/MANIFEST.md
 repoint_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
@@ -343,7 +369,7 @@ if ! grep -q "COPY row's source path is not a recognised vendor-mapped path" <<<
   echo "SELF-TEST FAIL: a re-pointed COPY source must be named as the reason, got:"
   printf '%s\n' "$repoint_output"; exit 1
 fi
-cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP"; trap - EXIT
+cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 
 # 7e. The prefix check (7d) and the traversal check are two DIFFERENT guards — a src that
 #     starts with the recognised `rust/` prefix but still contains a `..` segment reaches the
@@ -352,7 +378,7 @@ cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP"; trap - EXIT
 #     guard at all, so it is otherwise completely unpinned by CI.
 TRAVERSAL_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$TRAVERSAL_BACKUP"
-trap 'cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+trap 'cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP" "$BACKUP" "$BLOBS_BACKUP"; cleanup_tmp_dirs' EXIT
 sed_i 's#| rust/crates/api/src/sse\.rs |#| rust/../../../etc/passwd |#' vendor/MANIFEST.md
 traversal_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
@@ -362,7 +388,7 @@ if ! grep -q "COPY row's source path contains a path-traversal segment" <<<"$tra
   echo "SELF-TEST FAIL: a traversal segment in a prefix-passing COPY source must be named as the reason, got:"
   printf '%s\n' "$traversal_output"; exit 1
 fi
-cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP"; trap - EXIT
+cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 
 # 7f. The two round-1 self-test cases (7c) only exercised ONE column blank at a time. A COPY
 #     row with BOTH src and dest blank is a distinct case: field-by-field it is indistinguishable
@@ -371,7 +397,7 @@ cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP"; trap - EXI
 #     per row — or this exact row silently vanishes the same way the round-1 Critical did.
 BOTHBLANK_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$BOTHBLANK_BACKUP"
-trap 'cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
+trap 'cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"; cleanup_tmp_dirs' EXIT
 sed_i 's#| rust/crates/api/src/sse\.rs | `d7334cd5e4379b254828eec21bc7189c5eac740c` | crates/chela-providers/src/sse\.rs |#|  | `d7334cd5e4379b254828eec21bc7189c5eac740c` |  |#' vendor/MANIFEST.md
 if grep -q '| rust/crates/api/src/sse\.rs |' vendor/MANIFEST.md; then
   echo "SELF-TEST FAIL: fixture setup did not blank both columns of the sse.rs COPY row"; exit 1
@@ -388,7 +414,7 @@ if grep -q "ok:.*copy:.*2/2" <<<"$bothblank_output"; then
   echo "SELF-TEST FAIL: the vanished both-blank row must not let copy: silently report a reduced denominator as ok, got:"
   printf '%s\n' "$bothblank_output"; exit 1
 fi
-cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP"; trap - EXIT
+cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 
 # 7b. L1/C2-shaped vacuity guard, specific to this check: if every COPY row disappeared from
 #     the MANIFEST (typo'd treatment column, a bad edit, a future refactor), the audit must
@@ -397,7 +423,7 @@ cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP"; trap - EXI
 #     also incidentally trips the pre-existing dated-PATCHES-entry check, since the retyped
 #     rows now read as MODIFIED with no PATCHES row — the assertion below checks for the
 #     vacuity guard's own message specifically, so that overlap doesn't weaken it).
-COPY_ZERO_TREE=$(mktemp -d)
+mk_tmp_dir COPY_ZERO_TREE
 cp -r scripts ci crates vendor NOTICE PATCHES.md "$COPY_ZERO_TREE/" 2>/dev/null
 sed_i 's/| COPY |/| MODIFIED |/g' "$COPY_ZERO_TREE/vendor/MANIFEST.md"
 if grep -q '| COPY |' "$COPY_ZERO_TREE/vendor/MANIFEST.md"; then
@@ -420,8 +446,73 @@ if grep -q "ok:.*copy:.*0/0" <<<"$copy_zero_output"; then
 fi
 rm -rf "$COPY_ZERO_TREE"
 
+# 7g. chela#1056: a MANIFEST local-repo hint is repository text and is never executed. A
+#     backtick command in the hint of a throwaway tree must not run (the marker file it would
+#     create must not exist afterwards), and a hint the audit cannot interpret fails the audit:
+#     a pin that cannot be checked is not a skip. 7g-b: a relative hint fails the same way.
+#     7g-c (control): a supported hint to an absent repository is still only a skip.
+mk_tmp_dir HINT_TREE
+mk_tmp_dir HINT_HOME
+cp -r scripts ci crates vendor NOTICE PATCHES.md "$HINT_TREE/" 2>/dev/null
+HINT_MARKER="$HINT_TREE/hint-command-ran"
+printf '%s\n' "| hint-probe | probe repo (local: \`touch $HINT_MARKER\`) | \`0123456789abcdef0123456789abcdef01234567\` | MIT | none |" >> "$HINT_TREE/vendor/MANIFEST.md"
+hint_rc=0
+hint_output=$(cd "$HINT_TREE" && HOME="$HINT_HOME" scripts/vendor-audit.sh 2>&1) || hint_rc=$?
+if [ -e "$HINT_MARKER" ]; then
+  echo "SELF-TEST FAIL: a command in a MANIFEST local-repo hint was executed (marker file created)"; exit 1
+fi
+if [ "$hint_rc" -eq 0 ]; then
+  echo "SELF-TEST FAIL: audit passed with a MANIFEST pin whose local hint is a command, got:"
+  printf '%s\n' "$hint_output"; exit 1
+fi
+if ! grep -q "VENDOR-AUDIT FAIL: .*hint-probe.*unsupported local hint" <<<"$hint_output"; then
+  echo "SELF-TEST FAIL: a hint with a command must fail as unsupported, got:"
+  printf '%s\n' "$hint_output"; exit 1
+fi
+if grep -q "pin check skipped for hint-probe" <<<"$hint_output"; then
+  echo "SELF-TEST FAIL: an unsupported hint must not be reported as a skipped pin, got:"
+  printf '%s\n' "$hint_output"; exit 1
+fi
+
+# 7g-b. A relative hint is unsupported too.
+mk_tmp_dir HINT_REL_TREE
+cp -r scripts ci crates vendor NOTICE PATCHES.md "$HINT_REL_TREE/" 2>/dev/null
+printf '%s\n' "| hint-probe | probe repo (local: repos/hint-probe) | \`0123456789abcdef0123456789abcdef01234567\` | MIT | none |" >> "$HINT_REL_TREE/vendor/MANIFEST.md"
+hint_rel_rc=0
+hint_rel_output=$(cd "$HINT_REL_TREE" && HOME="$HINT_HOME" scripts/vendor-audit.sh 2>&1) || hint_rel_rc=$?
+if [ "$hint_rel_rc" -eq 0 ]; then
+  echo "SELF-TEST FAIL: audit passed with a MANIFEST pin whose local hint is relative, got:"
+  printf '%s\n' "$hint_rel_output"; exit 1
+fi
+if ! grep -q "VENDOR-AUDIT FAIL: .*hint-probe.*unsupported local hint" <<<"$hint_rel_output"; then
+  echo "SELF-TEST FAIL: a relative hint must fail as unsupported, got:"
+  printf '%s\n' "$hint_rel_output"; exit 1
+fi
+
+# 7g-c. Control: a supported hint to a repository that is absent stays a skip, adds no failure.
+mk_tmp_dir HINT_ABS_TREE
+mk_tmp_dir HINT_ABS_HOME
+cp -r scripts ci crates vendor NOTICE PATCHES.md "$HINT_ABS_TREE/" 2>/dev/null
+hint_base_rc=0
+(cd "$HINT_ABS_TREE" && HOME="$HINT_ABS_HOME" scripts/vendor-audit.sh > /dev/null 2>&1) || hint_base_rc=$?
+printf '%s\n' "| hint-probe | probe repo (local: ~/no-such-repo-hint-probe) | \`0123456789abcdef0123456789abcdef01234567\` | MIT | none |" >> "$HINT_ABS_TREE/vendor/MANIFEST.md"
+hint_abs_rc=0
+hint_abs_output=$(cd "$HINT_ABS_TREE" && HOME="$HINT_ABS_HOME" scripts/vendor-audit.sh 2>&1) || hint_abs_rc=$?
+if ! grep -q "pin check skipped for hint-probe — .* not present" <<<"$hint_abs_output"; then
+  echo "SELF-TEST FAIL: a supported hint to an absent repository must be reported as a skip, got:"
+  printf '%s\n' "$hint_abs_output"; exit 1
+fi
+if grep -q "VENDOR-AUDIT FAIL:.*hint-probe" <<<"$hint_abs_output"; then
+  echo "SELF-TEST FAIL: a supported hint to an absent repository must not fail, got:"
+  printf '%s\n' "$hint_abs_output"; exit 1
+fi
+if [ "$hint_abs_rc" -ne "$hint_base_rc" ]; then
+  echo "SELF-TEST FAIL: the absent-repository pin changed the exit code ($hint_base_rc -> $hint_abs_rc), got:"
+  printf '%s\n' "$hint_abs_output"; exit 1
+fi
+
 # 8. Clean tree must pass both the audit and the digest binding.
-rm -f "$BACKUP" "$BLOBS_BACKUP"; trap - EXIT
+rm -f "$BACKUP" "$BLOBS_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 rm -f "$STRAY"
 clean_output=$(scripts/vendor-audit.sh)
 # stdout was discarded here, which is why a failing anchor surfaced in CI as a bare

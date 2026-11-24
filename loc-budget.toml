@@ -629,7 +629,8 @@ chela-kernel = 11540
 # 14762 + 14738 -> 14772 (merge of B13 and B14, loc_bump): both batches grew this crate from 14728, B13 by 34 and B14 by 10, sum 44. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
 # 14728 -> 14762 (B13 chela#1010, loc_bump): exact +34, bash and subagent spawns are refused once shutdown has begun, and a child whose group registration is refused is killed and reaped within the grace before the error returns. Measured 14728 at base ad4be65, 14762 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14728 -> 14738 (B14 chela#1003, loc_bump): exact +10, AnthropicRuntimeClient keeps the model its message_start names (and the non-streaming retry body names) and records the call at it when it is not the requested one, a failed attempt included. Measured 14728 at base ad4be65, 14738 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 14772
+# 14772 -> 14891 (B17 chela#1046, loc_bump): exact +119 in file_ops.rs, the CreatedDirs guard that removes the directories a failed create made (handle-relative unlinkat, path-based on non-unix), the Escape marker type, the outside-link count in the glob walk and the case-insensitive git-name check. Measured 14772 at base f40b391, 14891 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 14891
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1764,7 +1765,8 @@ chela = 10877
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 65171
+max = 65290
+# 65171 -> 65290 (B17 chela#1046, loc_bump): exact +119, all chela-tools. Measured 65171 at base f40b391, 65290 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65032 + 65018 -> 65171 (merge of B13 and B14, loc_bump): both batches grew the total from 64879, B13 by 153 and B14 by 139, sum 292. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
 # 65013 -> 65018 (B14 fix round 1, loc_bump): exact +5, chela-providers +5. Measured 65013 at base 7c4b3d3, 65018 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 64879 -> 65013 (B14 chela#765/#1003, loc_bump): exact +134, chela-providers +115, chela-tools +10, chela-policy +6 (under its own cap, 1697 to 1703), chela-transport +3. The build script and its helper sit outside src and are not counted. Measured 64879 at base ad4be65, 65013 at this head, via scripts/loc-gate.sh. No cap lowered.

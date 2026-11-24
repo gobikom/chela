@@ -678,6 +678,7 @@ fn glob_search_budgeted(
                 ctx,
                 ancestors: Vec::new(),
                 unreadable: HashSet::new(),
+                outside: HashSet::new(),
                 found: Vec::new(),
                 skipped: 0,
                 unnamed: HashSet::new(),
@@ -733,7 +734,7 @@ fn glob_search_budgeted(
 /// up, never listed. A name that is not UTF-8 never matches and is counted in
 /// `skipped` (chela#997), but `**` still enters such a directory, as `glob` does. A
 /// directory, symlinked or not, is resolved by [`resolve_confined`] before it is
-/// entered: one outside the roots is skipped quietly and nothing of it is read. A
+/// entered: one outside the roots is counted once in `skipped` and nothing of it is read. A
 /// (directory, component) pair already on the current descent ends a symlink cycle. Nothing else is deduplicated: a file reached by two
 /// paths (two aliases, or two ways for `**` to match) is returned twice, as `glob`
 /// did. Unlike `glob`, a `.*` never matches the
@@ -748,6 +749,9 @@ struct GlobWalk<'a> {
     ctx: &'a ConfinementContext,
     ancestors: Vec<(PathBuf, usize)>,
     unreadable: HashSet<PathBuf>,
+    /// Links that leave the roots already counted: one met as a candidate and as `**`
+    /// contents counts once.
+    outside: HashSet<PathBuf>,
     found: Vec<PathBuf>,
     skipped: usize,
     /// Non-UTF-8 names already counted: one tested against two components counts once.
@@ -781,7 +785,10 @@ impl GlobWalk<'_> {
         let dir = match self.resolve(path) {
             Ok(dir) if dir.is_dir() => dir,
             Ok(_) => return,
-            Err(error) if escaped(&error) => return,
+            Err(error) if escaped(&error) => {
+                self.skipped += usize::from(self.outside.insert(path.to_path_buf()));
+                return;
+            }
             Err(error) => return self.unresolved(path, &error),
         };
         if !self.visit() || self.ancestors.contains(&(dir.clone(), index)) {
@@ -871,7 +878,9 @@ impl GlobWalk<'_> {
         match self.resolve(path) {
             Ok(file) if file.is_file() => self.found.push(file),
             Ok(_) => {}
-            Err(error) if escaped(&error) => self.skipped += 1,
+            Err(error) if escaped(&error) => {
+                self.skipped += usize::from(self.outside.insert(path.to_path_buf()));
+            }
             Err(error) => self.unresolved(path, &error),
         }
     }
@@ -1086,16 +1095,29 @@ fn escapes(given: &str, ctx: &ConfinementContext) -> io::Error {
     let root = ctx.root.display();
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!(
+        Escape(format!(
             "path escapes the workspace: {given} is outside {root} and not under any trusted path"
-        ),
+        )),
     )
 }
 
-/// Whether an error from [`resolve_confined`] is [`escapes`]: its only
-/// `PermissionDenied` that is not an OS error (an in-root EACCES is one).
+/// The payload of [`escapes`]: a marker type, so [`escaped`] cannot take any other
+/// `PermissionDenied` for an escape (chela#1046).
+#[derive(Debug)]
+struct Escape(String);
+
+impl std::fmt::Display for Escape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Escape {}
+
+/// Whether an error from [`resolve_confined`] is [`escapes`]: it carries the [`Escape`]
+/// marker. An in-root EACCES, raw or wrapped in a message, never does.
 fn escaped(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied && error.get_ref().is_some()
+    error.get_ref().is_some_and(|inner| inner.is::<Escape>())
 }
 
 /// chela#992: resolve `target` (relative to the root) by hand, one component at a time,
@@ -1305,7 +1327,7 @@ fn create_file_confined_with_ctx(
     refuse_vendored_copy(&candidate)?;
     // Cycle 2: component-wise confined creation — `create_dir_all` on the raw
     // path could walk `..` segments outside the root (see create_dirs_confined).
-    let parent_canonical = create_dirs_confined(parent, path, ctx)?;
+    let (parent_canonical, mut created) = create_dirs_confined(parent, path, ctx)?;
 
     // Open the parent dir and verify its handle — the handle is HELD, not
     // dropped, until `openat` below returns, so the create happens relative to
@@ -1348,12 +1370,14 @@ fn create_file_confined_with_ctx(
         let file = unsafe { File::from_raw_fd(fd) };
         // Verify the created object is what the canonical path now names.
         verify_handle_matches_path(&file, &target, ctx)?;
+        created.disarm();
         Ok((file, target, true))
     } else {
         let error = create_error.expect("fd < 0 implies create_error was captured");
         if error.kind() == io::ErrorKind::AlreadyExists {
             // Existing file: the standard write-open discipline applies.
             let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
+            created.disarm();
             Ok((file, checked, false))
         } else {
             Err(error)
@@ -1389,7 +1413,7 @@ fn create_file_confined_with_ctx(
     refuse_git_internals(&candidate)?; // chela#418, as the unix arm
     refuse_vendored_copy(&candidate)?;
 
-    let parent_canonical = create_dirs_confined(parent, path, ctx)?;
+    let (parent_canonical, mut created) = create_dirs_confined(parent, path, ctx)?;
     let parent_dir = File::open(&parent_canonical)?;
     verify_handle_matches_path(&parent_dir, &parent_canonical, ctx)?;
     let target = parent_canonical.join(leaf);
@@ -1403,10 +1427,12 @@ fn create_file_confined_with_ctx(
     {
         Ok(file) => {
             verify_handle_matches_path(&file, &target, ctx)?;
+            created.disarm();
             Ok((file, target, true))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
+            created.disarm();
             Ok((file, checked, false))
         }
         Err(error) => Err(error),
@@ -1423,11 +1449,15 @@ fn create_file_confined_with_ctx(
 /// roots count as roots) gets the same refusal as the read tools whatever exists
 /// outside, and nothing is created for it. A concurrent symlink swap is caught at the
 /// next component's canonicalize.
+///
+/// chela#1046: the directories this call really made are recorded in the returned
+/// [`CreatedDirs`], which removes them again (deepest first, empty ones only) when it is
+/// dropped armed: a create that fails afterwards leaves nothing behind.
 fn create_dirs_confined(
     parent: &Path,
     given: &str,
     ctx: &ConfinementContext,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, CreatedDirs)> {
     let resolved = resolve_confined(parent, given, ctx, Tail::MayBeMissing);
     let (mut current, missing) = resolved.map_err(|error| match escaped(&error) {
         true => error,
@@ -1440,17 +1470,113 @@ fn create_dirs_confined(
     // chela#418: no directories under `.git/` either (`.git/hooks/` is where a planted
     // hook would live): the resolved existing part, then each new name as spelled.
     refuse_git_internals(&current)?;
+    let mut created = CreatedDirs::default();
     for component in missing {
+        // The parent's handle is opened and verified BEFORE the mkdir, so a later
+        // removal is relative to it and resolves no path again.
+        #[cfg(unix)]
+        let parent_handle = {
+            let handle = File::open(&current)?;
+            verify_handle_matches_path(&handle, &current, ctx)?;
+            handle
+        };
+        #[cfg(unix)]
+        let name = component.clone();
         current.push(component);
         refuse_git_internals(&current)?;
         match fs::create_dir(&current) {
-            Ok(()) => {}
+            Ok(()) => {
+                #[cfg(unix)]
+                created.record(parent_handle, &name)?;
+                #[cfg(not(unix))]
+                created.record(current.clone());
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
         current = confine(&current.canonicalize()?, ctx)?;
     }
-    Ok(current)
+    Ok((current, created))
+}
+
+/// The directories one [`create_dirs_confined`] call made, removed again on drop unless
+/// disarmed (chela#1046). Only directories this call created are listed, so a
+/// pre-existing one is never touched; `rmdir` takes empty directories only, so one that
+/// gained an entry stays; errors are ignored (the caller already has the real one).
+#[cfg(unix)]
+#[derive(Default)]
+struct CreatedDirs {
+    /// (verified handle of the parent, name made in it), in creation order.
+    made: Vec<(File, std::ffi::CString)>,
+    disarmed: bool,
+}
+
+#[cfg(unix)]
+impl CreatedDirs {
+    fn record(&mut self, parent: File, name: &OsString) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory name contains a NUL byte",
+            )
+        })?;
+        self.made.push((parent, name));
+        Ok(())
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CreatedDirs {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        if self.disarmed {
+            return;
+        }
+        for (parent, name) in self.made.iter().rev() {
+            // SAFETY: `unlinkat(2)` with AT_REMOVEDIR relative to an open directory
+            // descriptor that stays alive for the call; the result is ignored on purpose.
+            unsafe {
+                libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+            }
+        }
+    }
+}
+
+/// Non-unix: the same record, removed by PATH (`remove_dir` resolves it again), weaker
+/// than the handle-relative unix arm and recorded as such, like the create above.
+#[cfg(not(unix))]
+#[derive(Default)]
+struct CreatedDirs {
+    made: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+#[cfg(not(unix))]
+impl CreatedDirs {
+    fn record(&mut self, path: PathBuf) {
+        self.made.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for CreatedDirs {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        for path in self.made.iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+    }
 }
 
 /// chela#290: create or overwrite a file, confined to the workspace.
@@ -1584,10 +1710,14 @@ fn read_confined_file(path: &Path, ctx: &ConfinementContext) -> Option<String> {
 /// calls are hardened (`chela_context::hardened_git`), refusing the write closes the source.
 /// Component-wise on the path as opened (`sub/.git/x`, a symlink into `.git/`, any
 /// `.gitattributes` refused; `.github/`/`.gitignore` stay writable). Bash: policy engine.
+/// The compare is ASCII case-insensitive: on a case-insensitive filesystem `.GIT` IS `.git`,
+/// and it is refused everywhere, so a `.Git` on Linux is refused too (chela#1046). A name
+/// that is not UTF-8 is not a match.
 fn refuse_git_internals(path: &Path) -> io::Result<()> {
     let hit = path.components().any(|component| {
-        let name = component.as_os_str();
-        name == ".git" || name == ".gitattributes"
+        component.as_os_str().to_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".gitattributes")
+        })
     });
     if hit {
         return Err(io::Error::new(
@@ -2139,7 +2269,8 @@ mod tests {
             seed(root, "locked/inner.txt", "x");
             let locked = root.join("locked");
             let _restore = RestoreMode::lock(&locked);
-            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let readable_anyway =
+                root_can_read_anyway(&locked, "glob_counts_an_unreadable_in_root_dir");
             let output = glob_search("**/*.txt", None);
             if !readable_anyway {
                 assert_eq!(output.expect("glob").skipped, 1);
@@ -2170,7 +2301,8 @@ mod tests {
             seed(root, "locked/inner.rs", "x");
             let locked = root.join("locked");
             let _restore = RestoreMode::lock(&locked);
-            let readable_anyway = std::fs::read_dir(&locked).is_ok();
+            let readable_anyway =
+                root_can_read_anyway(&locked, "glob_skips_only_count_dirs_the_pattern_visits");
             let narrow = glob_search("src/*.rs", None);
             let broad = glob_search("**/*.rs", None);
             if !readable_anyway {
@@ -3337,6 +3469,16 @@ mod tests {
             assert_eq!(exists, missing);
             assert_eq!(exists[0], chela_context::ContentWitness::Unavailable);
             assert_eq!(exists[1], chela_context::ContentWitness::Unavailable);
+
+            // In-root control (chela#1046): the function really fingerprints a file it may
+            // read, so an always-Unavailable answer cannot pass this test.
+            let inside = seed(root, "inside", "a");
+            let before = super::fingerprint_confined_with_ctx("inside", &ctx);
+            assert_ne!(before, chela_context::ContentWitness::Unavailable);
+            std::fs::write(&inside, "different content, longer").expect("rewrite");
+            let after = super::fingerprint_confined_with_ctx("inside", &ctx);
+            assert_ne!(after, chela_context::ContentWitness::Unavailable);
+            assert_ne!(before, after);
         });
     }
 
@@ -3543,7 +3685,9 @@ mod tests {
             std::fs::remove_file(&secret).expect("remove secret");
             let missing = ["links/*.rs", "**/*.rs", "links/*/x.rs"].map(counts);
             assert_eq!(exists, missing);
-            assert_eq!(exists, [(0, 2), (0, 2), (0, 0)]);
+            // `links/*/x.rs` enters each outside link as a directory: chela#1046 counts it
+            // once, so all three patterns see the two outside links.
+            assert_eq!(exists, [(0, 2), (0, 2), (0, 2)]);
         });
     }
 
@@ -3624,6 +3768,17 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Whether `dir` is readable although its mode forbids it (running as root), in
+    /// which case the calling test asserts nothing: it says so on stderr (chela#1046).
+    #[cfg(unix)]
+    fn root_can_read_anyway(dir: &Path, test: &str) -> bool {
+        let readable = std::fs::read_dir(dir).is_ok();
+        if readable {
+            eprintln!("[skipped as root] {test}");
+        }
+        readable
     }
 
     /// Restores a directory's mode on drop, so a failed assertion (a panic) cannot leave
@@ -3832,7 +3987,14 @@ mod tests {
                 seed(root, &format!("d6/n{file}"), "");
             }
             // 127 directory visits, but 64 listings of the 301 files in `d6`.
+            // A bound on runaway work, not a benchmark.
+            let started = std::time::Instant::now();
             let cut = super::glob_search_budgeted("d0/**/nomatch", None, &ctx, 2_000).expect("cut");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "budgeted walk took {:?}",
+                started.elapsed()
+            );
             assert!(cut.truncated, "{cut:?}");
             assert_eq!((cut.num_files, cut.skipped), (0, 1));
             let whole = glob_search("d0/**/nomatch", None).expect("default budget");
@@ -3882,6 +4044,186 @@ mod tests {
             let output = write_file("new/../x.txt", "x").expect("write");
             assert_eq!(output.file_path, root.join("x.txt").to_string_lossy());
             assert!(!root.join("new").exists());
+        });
+    }
+
+    // ---- B17 (chela#1046) ----------------------------------------------------------------
+
+    /// T-W3: only the refusal built by `escapes` is an escape; a wrapped in-root EACCES
+    /// is not.
+    #[test]
+    fn b17_w3_only_the_marker_error_is_an_escape() {
+        in_workspace("b17-w3", |root| {
+            let ctx = ConfinementContext::workspace_only().expect("ctx");
+            let wrapped = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot resolve parent x: Permission denied",
+            );
+            assert!(!super::escaped(&wrapped));
+            let refusal_error = super::escapes("x", &ctx);
+            assert!(super::escaped(&refusal_error));
+            assert_eq!(refusal_error.to_string(), refusal("x", root));
+            assert!(refusal_error
+                .to_string()
+                .starts_with("path escapes the workspace:"));
+        });
+    }
+
+    /// T-EACCES: a raw in-root EACCES is its own error, never an escape, for a read and
+    /// for a write that must resolve through the locked directory. Silent as root.
+    #[cfg(unix)]
+    #[test]
+    fn b17_eacces_in_root_is_not_an_escape() {
+        in_workspace("b17-eacces", |root| {
+            seed(root, "locked/inner.txt", "x");
+            let locked = root.join("locked");
+            let _restore = RestoreMode::lock(&locked);
+            if root_can_read_anyway(&locked, "b17_eacces_in_root_is_not_an_escape") {
+                return;
+            }
+            let read_error = read("locked/inner.txt").expect_err("read");
+            let write_error = write_file("locked/new/f.txt", "x").expect_err("write");
+            for error in [&read_error, &write_error] {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{error}"
+                );
+                assert!(!super::escaped(error), "{error}");
+                assert!(
+                    !error.to_string().contains("escapes the workspace"),
+                    "{error}"
+                );
+            }
+        });
+    }
+
+    /// T-W1a (BC1, BC3): a create that fails after making two directories leaves neither;
+    /// the pre-existing parent stays.
+    #[cfg(unix)]
+    #[test]
+    fn b17_w1a_failed_create_removes_the_directories_it_made() {
+        in_workspace("b17-w1a", |root| {
+            seed(root, "keep/x", "");
+            let long = "a".repeat(300);
+            let error = write_file(&format!("keep/n1/n2/{long}"), "x").expect_err("too long");
+            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG), "{error}");
+            assert!(!root.join("keep/n1").exists());
+            assert!(root.join("keep/x").exists());
+        });
+    }
+
+    /// T-W1c (BC5): the failure is inside `create_dirs_confined` itself (the third mkdir),
+    /// the first two directories are removed.
+    #[cfg(unix)]
+    #[test]
+    fn b17_w1c_failure_inside_create_dirs_removes_the_first_two() {
+        in_workspace("b17-w1c", |root| {
+            let ctx = ConfinementContext::workspace_only().expect("ctx");
+            let long = "a".repeat(300);
+            let parent = root.join(format!("m1/m2/{long}"));
+            let given = parent.to_string_lossy().into_owned();
+            let error = super::create_dirs_confined(&parent, &given, &ctx)
+                .err()
+                .expect("third mkdir");
+            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG), "{error}");
+            assert!(!root.join("m1").exists());
+        });
+    }
+
+    /// T-W1d: a successful write keeps its directories.
+    #[test]
+    fn b17_w1d_successful_write_keeps_its_directories() {
+        in_workspace("b17-w1d", |root| {
+            write_file("s1/s2/f.txt", "x").expect("write");
+            assert!(root.join("s1/s2/f.txt").is_file());
+        });
+    }
+
+    /// T-W1b (BC2): a directory that gained an entry stays, with its parent; no error.
+    #[cfg(unix)]
+    #[test]
+    fn b17_w1b_a_directory_that_gained_an_entry_stays() {
+        in_workspace("b17-w1b", |root| {
+            let ctx = ConfinementContext::workspace_only().expect("ctx");
+            let dir = root.join("p/q");
+            let (parent, guard) =
+                super::create_dirs_confined(&dir, &dir.join("f").to_string_lossy(), &ctx)
+                    .expect("dirs");
+            std::fs::write(parent.join("f"), "x").expect("entry");
+            drop(guard);
+            assert!(root.join("p/q/f").is_file());
+            assert!(root.join("p").is_dir());
+        });
+    }
+
+    /// T-W1e (BC4): an ancestor swapped for a link to outside between the mkdir and the
+    /// cleanup: nothing outside is removed (the removal is relative to the handle).
+    #[cfg(unix)]
+    #[test]
+    fn b17_w1e_swapped_ancestor_redirects_no_removal() {
+        with_outside("b17-w1e", |root, outside| {
+            let ctx = ConfinementContext::workspace_only().expect("ctx");
+            let dir = root.join("v1/v2");
+            let (_, guard) =
+                super::create_dirs_confined(&dir, &dir.join("f").to_string_lossy(), &ctx)
+                    .expect("dirs");
+            std::fs::create_dir(outside.join("v2")).expect("outside v2");
+            std::fs::rename(root.join("v1"), root.join("v1-moved")).expect("move");
+            link(outside, root.join("v1"));
+            drop(guard);
+            assert!(outside.join("v2").is_dir(), "outside directory was removed");
+            assert!(!root.join("v1-moved/v2").exists());
+        });
+    }
+
+    /// T-W2a (BC6): an outside directory link met by the walk is counted, the same
+    /// whether its target is a directory, a file or missing.
+    #[cfg(unix)]
+    #[test]
+    fn b17_w2a_outside_dir_link_is_counted_whatever_its_target() {
+        with_outside("b17-w2a", |root, outside| {
+            seed(root, "a.txt", "a");
+            seed(outside, "f.txt", "o");
+            link(outside, root.join("out"));
+            let as_dir = glob_search("**/*.txt", None).expect("dir target");
+            std::fs::remove_dir_all(outside).expect("remove dir");
+            std::fs::write(outside, "file").expect("file target");
+            let as_file = glob_search("**/*.txt", None).expect("file target");
+            std::fs::remove_file(outside).expect("remove file");
+            let missing = glob_search("**/*.txt", None).expect("missing target");
+            for output in [&as_dir, &as_file, &missing] {
+                assert_eq!(output.num_files, 1, "{output:?}");
+                assert_eq!(output.skipped, 1, "{output:?}");
+            }
+        });
+    }
+
+    /// T-W2b (BC7): the same link met as a candidate and as `**` contents counts once.
+    #[cfg(unix)]
+    #[test]
+    fn b17_w2b_outside_link_met_twice_counts_once() {
+        with_outside("b17-w2b", |root, outside| {
+            seed(outside, "f.txt", "o");
+            link(outside, root.join("out"));
+            let output = glob_search("**/*", None).expect("glob");
+            assert_eq!(output.skipped, 1, "{output:?}");
+        });
+    }
+
+    /// T-W4: `.GIT` spellings are refused before any directory is made; look-alikes pass.
+    #[test]
+    fn b17_w4_git_spellings_are_refused() {
+        in_workspace("b17-w4", |root| {
+            for path in [".GIT/hooks/pre-commit", "sub/.GitAttributes", ".Git/config"] {
+                let error = write_file(path, "x").expect_err(path);
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{path}");
+                assert!(error.to_string().contains("chela#418"), "{path}: {error}");
+            }
+            assert!(!root.join("sub").exists());
+            assert!(!root.join(".GIT").exists());
+            write_file("src/.gitignore", "x").expect(".gitignore stays writable");
+            write_file("git/x", "x").expect("git/ stays writable");
         });
     }
 }
