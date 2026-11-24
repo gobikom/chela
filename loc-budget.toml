@@ -340,7 +340,8 @@
 # 11280 -> 11285 (B6a chela#912/#792/#1004, loc_bump): exact +5, a turn snapshot carries the edit-without-plan and nudge latches and a rollback restores them, so a retried turn is warned again. Measured 11280 at base 8da1d28, 11285 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11285 -> 11540 (B6b chela#894/#965/#705, loc_bump): exact +255, the CommonMark fence lexer shared by parse_skill and the unrun count (only a provably top-level fence runs: column 0, or 1-3 spaces before any list or quote, never after HTML or an indented fence a container may have ended), skill_scan_note naming every unrun run opener by line (nested, in a container, unclosed, not a ``` fence), the prepare-failure error result, and READ_FILE_BLOCK_IDS. Measured 11285 at base 369c200, 11540 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11540 -> 11785 (chela#999 PR-1 wake hub, loc_bump): exact +245, wake.rs WakeHub (bounded timers, BackgroundDone dedup, pending cap with dropped count, 30 s min gap, take refused under STOP) plus render, source_tag and parse_dur. Measured 11540 at base b2dfc27, 11785 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11785
+# feat/spawn lot headroom (นุด 2026-11-24); tightened to measured values in the feat/spawn->main integration PR
+chela-kernel = 12285
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -627,7 +628,9 @@ chela-kernel = 11785
 # 14563 -> 14683 (chela#999 PR-0 background concurrency cap, loc_bump): exact +120, background sub-agents admit at most 4 running and 8 queued per session (CHELA_AGENT_MAX_BACKGROUND, CHELA_AGENT_BACKGROUND_QUEUE), a queued call waits for a slot and is cancellable, a full queue is refused with background_agent_limit. Measured 14561 at base 7ae9989, 14681 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14683 -> 14746 (chela#999 PR-1 wake hub, loc_bump): exact +63, the wake_after tool (spec, executor intercept, with_wake) and Background has_done. Measured 14681 at base b2dfc27, 14744 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14746 -> 14769 (chela#999 PR-1 v2, loc_bump): hard STOP held by level, measured with scripts/loc-gate.sh. Exact +23 (Background halt flag, admit refusal, both cancel sites read it); 14744 at a73b783, 14767 at this head.
-chela-tools = 14769
+# 14769 -> 15086 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. +274 (budget.rs, runner charge and cost report, two notes) plus +43 for the R1 fix (queued-start check, panic cost, split unknowns).
+# feat/spawn lot headroom (นุด 2026-11-24); tightened to measured values in the feat/spawn->main integration PR
+chela-tools = 17500
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -830,7 +833,8 @@ chela-providers = 9092
 # 4664 -> 4670 (B1 R10 chela#870, loc_bump): exact +6, SessionStore saves take the write lock at BEGIN IMMEDIATE (a deferred transaction lost a failed one-shot's save to the heartbeat connection: `database is locked`, no busy wait). Measured 4664 at R9 head fdedb23, 4670 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 4670 -> 4674 (B1 R11 chela#870, loc_bump): exact +4, save_task_result takes the write lock at BEGIN IMMEDIATE too, and write_transaction's comment states the root cause (FTS5 config read at the first prepare makes a deferred save a read->write upgrade, never busy-waited). Measured 4670 at R10 head 40dd2ec, 4674 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 4674 -> 4683 (B6b chela#894/#965/#705, loc_bump): exact +9, hardened git refuses every transport (protocol.allow never, an empty GIT_ALLOW_PROTOCOL) and lazy fetch. Measured 4674 at base 369c200, 4683 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-context = 4683
+# feat/spawn lot headroom (นุด 2026-11-24); tightened to measured values in the feat/spawn->main integration PR
+chela-context = 6500
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -987,7 +991,9 @@ chela-policy = 2780
 # 5226 -> 5241 (B4b chela#877, loc_bump): exact +15, pub sanitize_one_line (sanitize_line folded to one line, shared with compact_notice_line) and render_error passing code and message through it. Measured 5226 at base da453de, 5241 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5241 -> 5271 (chela#1008 macOS native build, loc_bump, merged with B4b): exact +30, proc_start_time reads the attach-steal holder start time with proc_pidinfo(PROC_PIDTBSDINFO) on macOS (None elsewhere off Linux). Measured 5241 at main aca4883, 5271 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5271 -> 5283 (chela#999 PR-1 wake hub, loc_bump): exact +12, TaskStart wake_source and the killed_by_switch event. Measured 5271 at base b2dfc27, 5283 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 5283
+# 5283 -> 5298 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. Exact +15 (budget_charge and budget_exhausted events).
+# feat/spawn lot headroom (นุด 2026-11-24); tightened to measured values in the feat/spawn->main integration PR
+chela-transport = 5900
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1437,7 +1443,9 @@ chela-tui = 4500
 # 10771 -> 11179 (chela#999 PR-1 wake hub, loc_bump): exact +408, proactive.rs (STOP files, chela-wake thread, next_after_wake, /proactive) plus the --proactive flag, the REPL Wake arm, the stdin EofOnPanic guard and idle Ctrl-C clear. Measured 10771 at base b2dfc27, 11179 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11179 -> 11205 (chela#999 PR-1 review R1, loc_bump): exact +26, the wake thread reads the STOP files on every poll (before the ready gate), nudges on each change of STOP level and cancels the token mid-turn on `hard`. Measured 11179 at a64c50e, 11205 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11205 -> 11262 (chela#999 PR-1 v2, loc_bump): hard STOP held by level, measured with scripts/loc-gate.sh. Exact +57 (bounded STOP read logged once, wake thread writes the halt level every poll, STOP reported before input is consumed); 11205 at a73b783, 11262 at this head.
-chela = 11262
+# 11262 -> 11449 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. Exact +187 (five flags, wake charge, ledger feed, status line, exhaustion handling).
+# feat/spawn lot headroom (นุด 2026-11-24); tightened to measured values in the feat/spawn->main integration PR
+chela = 14000
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1755,9 +1763,11 @@ chela = 11262
 # 58985 -> 59025 (chela#945, loc_bump): +37 chela-tools and +3 chela, measured with scripts/loc-gate.sh.
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65215 -> 65295 (chela#999 PR-1 v2, loc_bump): hard STOP held by level, measured with scripts/loc-gate.sh. Exactly the chela-tools +23 and chela +57 raises above; 65213 at a73b783, 65293 at this head.
+# 65295 -> 65814 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. Exactly the chela-tools +317, chela-transport +15 and chela +187 raises above.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 65295
+max = 73698
+# feat/spawn lot headroom (นุด 2026-11-24): the sum of the five raises above (+500 chela-kernel, +2414 chela-tools, +1817 chela-context, +602 chela-transport, +2551 chela); tightened to measured values in the feat/spawn->main integration PR
 # 62167 -> 62445 (B1 chela#868/#869/#870/#871/#880/#884/#788, loc_bump): exact +278, chela-context +154, chela +41, chela-tui +36 (under its own cap), chela-kernel +24, chela-transport +23. Measured 62167 at base a906ca6, 62445 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62445 -> 62670 (B1 R1, loc_bump): exact +225, chela-kernel +75, chela-tools +73, chela-transport +40, chela-context +20, chela-providers +14, chela +3. Measured 62445 at R0 head 29ac567, 62670 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62670 -> 62776 (B1 R2, loc_bump): exact +106, chela-tools +38, chela-providers +26, chela-tui +24 (under its own cap), chela +15, chela-kernel +3. Measured 62670 at R1 head 381c1b0, 62776 at this head, via scripts/loc-gate.sh. No cap lowered.

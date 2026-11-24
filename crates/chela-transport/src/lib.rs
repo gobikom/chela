@@ -444,6 +444,19 @@ pub enum Event {
         hard: bool,
         path: String,
     },
+    /// chela#999 PR-2: one wake or child start was charged to the session budget, before
+    /// it started. A wake has no `call_id`.
+    BudgetCharge {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        kind: String,
+        spent: u32,
+        max: u32,
+    },
+    /// chela#999 PR-2: the session budget closed; logged once per session.
+    BudgetExhausted {
+        reason: String,
+    },
     /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
     TaskEnd {
         task_number: u32,
@@ -593,6 +606,8 @@ impl Event {
             Self::ProcessEnd { .. } => "process_end",
             Self::TaskStart { .. } => "task_start",
             Self::ProactiveStop { .. } => "killed_by_switch",
+            Self::BudgetCharge { .. } => "budget_charge",
+            Self::BudgetExhausted { .. } => "budget_exhausted",
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
@@ -3056,6 +3071,41 @@ mod tests {
             r#"{"type":"killed_by_switch","hard":true,"path":"/h/proactive/STOP"}"#
         );
         assert_eq!(stop.type_name(), "killed_by_switch");
+    }
+
+    /// chela#999 PR-2: the two budget events, literal JSON.
+    #[test]
+    fn budget_events_serialize_with_their_names() {
+        let line = |e: &Event| serde_json::to_string(e).expect("json");
+        let spawn = Event::BudgetCharge {
+            call_id: Some("toolu_1".to_string()),
+            kind: "spawn".to_string(),
+            spent: 1,
+            max: 20,
+        };
+        assert_eq!(
+            line(&spawn),
+            r#"{"type":"budget_charge","call_id":"toolu_1","kind":"spawn","spent":1,"max":20}"#
+        );
+        let wake = Event::BudgetCharge {
+            call_id: None,
+            kind: "wake".to_string(),
+            spent: 2,
+            max: 50,
+        };
+        assert_eq!(
+            line(&wake),
+            r#"{"type":"budget_charge","kind":"wake","spent":2,"max":50}"#
+        );
+        let done = Event::BudgetExhausted {
+            reason: "max_wakes 2 reached".to_string(),
+        };
+        assert_eq!(
+            line(&done),
+            r#"{"type":"budget_exhausted","reason":"max_wakes 2 reached"}"#
+        );
+        assert_eq!(done.type_name(), "budget_exhausted");
+        assert_eq!(spawn.type_name(), "budget_charge");
     }
 
     #[test]

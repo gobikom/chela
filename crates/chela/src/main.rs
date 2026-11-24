@@ -599,6 +599,8 @@ struct CommonOptions {
     /// chela#999 PR-1: `--proactive` — timers and background completions may
     /// start a turn at idle (plain `--interactive` only; off by default).
     proactive: bool,
+    /// chela#999 PR-2: the session limits of a `--proactive` run (`--proactive-max-*`).
+    proactive_limits: chela_tools::budget::Limits,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -804,6 +806,8 @@ impl Cli {
         let mut detach = false;
         let mut approval_channel = false;
         let mut proactive = false;
+        let mut proactive_limits = chela_tools::budget::Limits::default();
+        let mut budget_flag = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -1046,6 +1050,44 @@ impl Cli {
                     proactive = true;
                     index += 1;
                 }
+                "--proactive-max-wakes" => {
+                    proactive_limits.max_wakes = parse_budget_count(
+                        "--proactive-max-wakes",
+                        &value("--proactive-max-wakes")?,
+                    )?;
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-spawns" => {
+                    proactive_limits.max_spawns = parse_budget_count(
+                        "--proactive-max-spawns",
+                        &value("--proactive-max-spawns")?,
+                    )?;
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-forks" => {
+                    proactive_limits.max_forks = parse_budget_count(
+                        "--proactive-max-forks",
+                        &value("--proactive-max-forks")?,
+                    )?;
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-usd" => {
+                    proactive_limits.max_usd =
+                        Some(parse_budget_usd(&value("--proactive-max-usd")?)?);
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-tokens" => {
+                    let text = value("--proactive-max-tokens")?;
+                    proactive_limits.max_tokens = Some(text.parse::<u64>().map_err(|_| {
+                        "--proactive-max-tokens must be a non-negative integer".to_string()
+                    })?);
+                    budget_flag = true;
+                    index += 2;
+                }
                 "--from-seq" => {
                     from_seq =
                         Some(value("--from-seq")?.parse::<u64>().map_err(|_| {
@@ -1093,6 +1135,9 @@ impl Cli {
             || from_seq.is_some()
             || steal
             || approval_channel;
+        if budget_flag && !proactive {
+            return Err("--proactive-max-* needs --proactive".to_string());
+        }
         // chela#999 PR-1: plain --interactive only in this version.
         if proactive
             && (!interactive || session_flag || orchestrate || supervise || result_path.is_some())
@@ -1404,6 +1449,7 @@ impl Cli {
                 detach,
                 approval_channel,
                 proactive,
+                proactive_limits,
             }));
         }
 
@@ -1735,6 +1781,8 @@ type TurnSpend = (Option<UsageTotals>, Option<f64>);
 #[derive(Default)]
 struct LedgerState {
     table: Option<Arc<ModelTable>>,
+    /// chela#999 PR-2: the `--proactive` session budget, fed one cost per provider call.
+    budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
     turn: UsageTotals,
     task: UsageTotals,
     process: UsageTotals,
@@ -1763,9 +1811,13 @@ impl LedgerState {
 }
 
 impl UsageLedger {
-    fn with_table(table: Option<Arc<ModelTable>>) -> Self {
+    fn with_table(
+        table: Option<Arc<ModelTable>>,
+        budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+    ) -> Self {
         Self(Arc::new(Mutex::new(LedgerState {
             table,
+            budget,
             ..LedgerState::default()
         })))
     }
@@ -1787,6 +1839,17 @@ impl UsageLedger {
         state.process.add(tokens);
         if let Some(usage) = usage {
             state.price(*usage, model);
+        }
+        if let Some(budget) = &state.budget {
+            // One report per provider call; a call with no usage has an unknown cost.
+            match usage {
+                None => budget.add_cost(None, None),
+                Some(u) => {
+                    let used = u64::from(u.input_tokens) + u64::from(u.output_tokens);
+                    let cost = model.and_then(|m| call_cost_usd(*u, m, state.table.as_deref()));
+                    budget.add_cost(cost, Some(used));
+                }
+            }
         }
     }
 
@@ -2904,6 +2967,22 @@ struct RuntimeBundle {
     /// chela#999 PR-1: the --proactive hub and the background-agent pool.
     wake_hub: Option<Arc<chela_kernel::wake::WakeHub>>,
     background: Option<Arc<chela_tools::subagent::Background>>,
+    /// chela#999 PR-2: the session budget of a `--proactive` run.
+    budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+}
+
+/// chela#999 PR-2: a `--proactive-max-*` count; `0` is valid and means none of that kind.
+fn parse_budget_count(flag: &str, text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .map_err(|_| format!("{flag} must be a non-negative integer"))
+}
+
+/// chela#999 PR-2: `--proactive-max-usd` is finite and not negative.
+fn parse_budget_usd(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| "--proactive-max-usd must be a finite number, 0 or more".to_string())
 }
 
 /// chela#999 PR-1: offer `wake_after` only when it is enabled (T-OFF).
@@ -2947,10 +3026,25 @@ fn subagent_system_prompt(
 
 fn subagent_event_sink(
     emitter: StreamEmitter,
+    hub: Option<Arc<chela_kernel::wake::WakeHub>>,
 ) -> std::sync::Arc<dyn Fn(chela_tools::subagent::SubagentNote) + Send + Sync> {
     use chela_tools::subagent::SubagentNote;
     std::sync::Arc::new(move |note| {
         emitter.emit_lossy(&match note {
+            SubagentNote::BudgetCharge {
+                call_id,
+                kind,
+                spent,
+                max,
+            } => Event::BudgetCharge {
+                call_id: Some(call_id),
+                kind: kind.to_string(),
+                spent,
+                max,
+            },
+            SubagentNote::BudgetExhausted { reason } => {
+                proactive::on_budget_exhausted(&reason, hub.as_deref())
+            }
             SubagentNote::Start {
                 call_id,
                 subagent_type,
@@ -3678,6 +3772,17 @@ fn build_runtime_with_emitter(
         );
         Arc::new(chela_tools::subagent::Background::with_limits(max, queue))
     });
+    // chela#999 PR-2: the hub and the session budget exist before the runner, which charges it.
+    let wake_hub = options.proactive.then(|| {
+        Arc::new(chela_kernel::wake::WakeHub::new(
+            chela_kernel::wake::MIN_WAKE_GAP,
+        ))
+    });
+    let budget = options.proactive.then(|| {
+        Arc::new(chela_tools::budget::ProactiveBudget::new(
+            options.proactive_limits.clone(),
+        ))
+    });
     let executor = match (&agent_spec, &background) {
         (Some(_), Some(background)) => {
             let passthrough = agent_child_args(
@@ -3702,8 +3807,9 @@ fn build_runtime_with_emitter(
                     ),
                     logs_dir: None,
                     cancel: None,
-                    on_note: Some(subagent_event_sink(emitter.clone())),
+                    on_note: Some(subagent_event_sink(emitter.clone(), wake_hub.clone())),
                     background: Arc::clone(background),
+                    budget: budget.clone(),
                 }),
                 Err(error) => {
                     eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
@@ -3714,11 +3820,6 @@ fn build_runtime_with_emitter(
         _ => executor,
     };
     // chela#999 PR-1: one hub per --proactive session; armed later by the REPL.
-    let wake_hub = options.proactive.then(|| {
-        Arc::new(chela_kernel::wake::WakeHub::new(
-            chela_kernel::wake::MIN_WAKE_GAP,
-        ))
-    });
     let executor = match &wake_hub {
         Some(hub) => executor.with_wake(Arc::clone(hub)),
         None => executor,
@@ -4108,7 +4209,7 @@ fn build_runtime_with_emitter(
         runtime = runtime.with_session_store(store);
     }
     let context_gauge = Arc::new(AtomicU8::new(0));
-    let usage_ledger = UsageLedger::with_table(model_table);
+    let usage_ledger = UsageLedger::with_table(model_table, budget.clone());
 
     // Observer wiring: text mode uses TextObserver (renders to stdout),
     // stream-json mode uses StreamObserver (emits NDJSON to stdout).
@@ -4174,6 +4275,7 @@ fn build_runtime_with_emitter(
         secret_redactor,
         wake_hub,
         background,
+        budget,
     })
 }
 
@@ -4337,6 +4439,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         detach: false,
         approval_channel: false,
         proactive: false,
+        proactive_limits: chela_tools::budget::Limits::default(),
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -4392,6 +4495,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         // chela#999 PR-1: --proactive is plain --interactive only.
         wake_hub: _,
         background: _,
+        budget: _,
     } = bundle;
     let skill_count = skill_summaries.len();
 
@@ -5012,6 +5116,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         secret_redactor,
         wake_hub,
         background,
+        budget,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -5112,8 +5217,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
     };
     // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
-    let proactive = wake_hub
-        .and_then(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background));
+    let proactive = wake_hub.and_then(|hub| {
+        proactive::setup(hub, config.home().clone(), &agent_id, background, budget)
+    });
     match &proactive {
         Some(p) => {
             if let Err(error) = proactive::spawn_wake_thread(
@@ -5238,6 +5344,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             lock_renderer(renderer).render_prompt_block();
         }
         line.clear();
+        // chela#999 PR-2: a cost report that passed a cap closes the budget; say so once.
+        if let Some(p) = proactive.as_ref() {
+            if let Some(note) = proactive::budget_closed_event(p.budget.as_deref(), &p.hub) {
+                emitter.emit_lossy(&note);
+            }
+        }
         // chela#999 PR-1: set only when this turn is a wake turn.
         let mut wake_source: Option<String> = None;
         // chela#839 (B3): a pending steer beats the input queue — it runs as
@@ -5292,6 +5404,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     proactive::AfterWake::Input(next) => break Ok(next),
                     proactive::AfterWake::Stopped => {}
                     proactive::AfterWake::Turn(event) => {
+                        // chela#999 PR-2: charge the wake before its turn.
+                        let (go, note) = proactive::charge_wake(p.budget.as_deref(), &p.hub);
+                        if let Some(note) = note {
+                            emitter.emit_lossy(&note);
+                        }
+                        if !go {
+                            continue;
+                        }
                         eprintln!("{}", proactive::announce(&event));
                         wake_source = Some(chela_kernel::wake::source_tag(&event));
                         break Ok(plain_input::PlainInput::Line(chela_kernel::wake::render(
@@ -5507,7 +5627,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(arg) = proactive_arg(trimmed) {
                 eprintln!(
                     "{}",
-                    proactive::command(arg, &p.hub, std::time::Instant::now())
+                    proactive::command(arg, &p.hub, std::time::Instant::now(), p.budget.as_deref())
                 );
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_prompt_block();
@@ -9469,6 +9589,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
             })
         );
     }
@@ -9506,6 +9627,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
             })
         );
     }
@@ -9556,6 +9678,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
             })
         );
     }
@@ -9771,6 +9894,57 @@ truncated-stream gap"
             assert!(
                 matches!(&parsed, Err(m) if m.contains("--proactive needs plain --interactive")),
                 "{argv:?}"
+            );
+        }
+    }
+
+    /// chela#999 PR-2 T-BAD: the five limit flags, their values and their precondition.
+    #[test]
+    fn proactive_limit_flags_parse_and_reject_bad_values() {
+        let parsed = Cli::parse(&args(&[
+            "--interactive",
+            "--proactive",
+            "--proactive-max-wakes",
+            "2",
+            "--proactive-max-spawns",
+            "0",
+            "--proactive-max-forks",
+            "3",
+            "--proactive-max-usd",
+            "0.5",
+            "--proactive-max-tokens",
+            "1000",
+        ]));
+        let Ok(Cli::Interactive(o)) = &parsed else {
+            panic!("{parsed:?}")
+        };
+        let l = &o.proactive_limits;
+        assert_eq!((l.max_wakes, l.max_spawns, l.max_forks), (2, 0, 3));
+        assert_eq!((l.max_usd, l.max_tokens), (Some(0.5), Some(1000)));
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
+        assert!(
+            matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive_limits.max_wakes == 50
+                && o.proactive_limits.max_spawns == 20 && o.proactive_limits.max_forks == 20
+                && o.proactive_limits.max_usd.is_none() && o.proactive_limits.max_tokens.is_none())
+        );
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive-max-wakes", "2"]));
+        assert!(
+            matches!(&parsed, Err(m) if m.contains("--proactive-max-* needs --proactive")),
+            "{parsed:?}"
+        );
+        for (flag, bad) in [
+            ("--proactive-max-wakes", "-1"),
+            ("--proactive-max-spawns", "x"),
+            ("--proactive-max-forks", "1.5"),
+            ("--proactive-max-usd", "-0.1"),
+            ("--proactive-max-usd", "NaN"),
+            ("--proactive-max-usd", "inf"),
+            ("--proactive-max-tokens", "-5"),
+        ] {
+            let parsed = Cli::parse(&args(&["--interactive", "--proactive", flag, bad]));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains(flag)),
+                "{flag} {bad}: {parsed:?}"
             );
         }
     }
@@ -10676,6 +10850,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
             })
         );
     }

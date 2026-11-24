@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::wake::{self, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP};
+use chela_tools::budget::{Kind, ProactiveBudget};
 use chela_tools::subagent::Background;
 use chela_transport::Event;
 
@@ -30,6 +31,8 @@ pub(crate) struct Proactive {
     pub(crate) session: Option<String>,
     /// One `Wake` nudge outstanding at a time.
     pub(crate) nudged: Arc<AtomicBool>,
+    /// chela#999 PR-2: the session budget (wakes, starts, cost).
+    pub(crate) budget: Option<Arc<ProactiveBudget>>,
 }
 
 /// The hub idle Ctrl-C clears (the signal thread starts before the hub).
@@ -136,6 +139,7 @@ pub(crate) fn setup(
     home: PathBuf,
     agent_id: &str,
     background: Option<Arc<Background>>,
+    budget: Option<Arc<ProactiveBudget>>,
 ) -> Option<Proactive> {
     let session = session_name(agent_id);
     if let (_, Some(path)) = stop_state(&home, session.as_deref()) {
@@ -152,12 +156,16 @@ pub(crate) fn setup(
         MIN_WAKE_GAP.as_secs(),
         home.join("proactive").join("STOP").display()
     );
+    if let Some(budget) = &budget {
+        elog!("[proactive] {}", budget.status());
+    }
     Some(Proactive {
         hub,
         background,
         home,
         session,
         nudged: Arc::new(AtomicBool::new(false)),
+        budget,
     })
 }
 
@@ -229,6 +237,7 @@ pub(crate) fn spawn_wake_thread(
         home: proactive.home.clone(),
         session: proactive.session.clone(),
         nudged: Arc::clone(&proactive.nudged),
+        budget: proactive.budget.clone(),
     };
     std::thread::Builder::new()
         .name("chela-wake".to_string())
@@ -286,6 +295,60 @@ pub(crate) fn next_after_wake(
         .map_or(AfterWake::Nothing, AfterWake::Turn)
 }
 
+/// chela#999 PR-2: the budget closed. Prints the one line, stops further wakes (a
+/// disarmed hub with no pending timers) and returns the event to emit. Running agents
+/// are not cancelled.
+pub(crate) fn on_budget_exhausted(reason: &str, hub: Option<&WakeHub>) -> Event {
+    elog!("[proactive] budget exhausted ({reason}): no new wakes or agents this session");
+    if let Some(hub) = hub {
+        hub.disarm();
+        hub.clear();
+    }
+    Event::BudgetExhausted {
+        reason: reason.to_string(),
+    }
+}
+
+/// chela#999 PR-2: charge one wake before its turn. `.0` is true when the turn may run;
+/// `.1` is the event to emit (a charge, or the first exhaustion). No budget: free.
+pub(crate) fn charge_wake(
+    budget: Option<&ProactiveBudget>,
+    hub: &WakeHub,
+) -> (bool, Option<Event>) {
+    let Some(budget) = budget else {
+        return (true, None);
+    };
+    match budget.charge(Kind::Wake) {
+        Ok(spent) => (
+            true,
+            Some(Event::BudgetCharge {
+                call_id: None,
+                kind: "wake".to_string(),
+                spent: spent.wakes,
+                max: budget.limits().max_wakes,
+            }),
+        ),
+        Err(refusal) => (
+            false,
+            refusal
+                .first
+                .then(|| on_budget_exhausted(&refusal.reason, Some(hub))),
+        ),
+    }
+}
+
+/// The turn-end check: the event when the budget closed since the last look (a cap
+/// passed by a cost report), once.
+pub(crate) fn budget_closed_event(
+    budget: Option<&ProactiveBudget>,
+    hub: &WakeHub,
+) -> Option<Event> {
+    let budget = budget?;
+    budget
+        .note_exhausted()
+        .then(|| on_budget_exhausted(&budget.exhausted().unwrap_or_default(), Some(hub)))
+}
+
 /// A STOP file held a wake: `hard` also cancels the session token, which
 /// running background agents watch (B8). The REPL emits the returned event.
 pub(crate) fn stop_event(stop: Stop, path: Option<&Path>, token: &CancellationToken) -> Event {
@@ -325,10 +388,18 @@ pub(crate) fn announce(event: &WakeEvent) -> String {
 }
 
 /// `/proactive off|pause <dur>|status`.
-pub(crate) fn command(arg: &str, hub: &WakeHub, now: Instant) -> String {
+pub(crate) fn command(
+    arg: &str,
+    hub: &WakeHub,
+    now: Instant,
+    budget: Option<&ProactiveBudget>,
+) -> String {
     let mut words = arg.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("status"), None, None) => hub.status(now),
+        (Some("status"), None, None) => match budget {
+            Some(b) => format!("{}\n{}", hub.status(now), b.status()),
+            None => hub.status(now),
+        },
         (Some("off"), None, None) => {
             hub.disarm();
             "[proactive] off for this session".to_string()
@@ -358,6 +429,7 @@ mod tests {
             home: home.to_path_buf(),
             session: Some("a".to_string()),
             nudged: Arc::new(AtomicBool::new(false)),
+            budget: None,
         }
     }
 
@@ -374,6 +446,55 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, text).expect("write");
         path
+    }
+
+    /// T-WAKE (B8): the wake charge runs before the turn; the limit refuses without a turn,
+    /// reports once, and disarms the hub.
+    #[test]
+    fn t_wake_charge_then_refuse_once_and_disarm() {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        hub.arm();
+        let budget = ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 2,
+            ..Default::default()
+        });
+        let (go, ev) = charge_wake(Some(&budget), &hub);
+        assert!(
+            go && matches!(
+                ev,
+                Some(Event::BudgetCharge {
+                    spent: 1,
+                    max: 2,
+                    ..
+                })
+            )
+        );
+        assert!(charge_wake(Some(&budget), &hub).0);
+        let (go, ev) = charge_wake(Some(&budget), &hub);
+        assert!(!go);
+        assert!(matches!(ev, Some(Event::BudgetExhausted { .. })));
+        assert!(hub.status(Instant::now()).starts_with("[proactive] off"));
+        let (go, ev) = charge_wake(Some(&budget), &hub);
+        assert!(!go && ev.is_none(), "the exhaustion is reported once");
+        assert!(budget_closed_event(Some(&budget), &hub).is_none());
+        assert!(charge_wake(None, &hub).0);
+    }
+
+    /// A cost-closed budget is found at the turn end once.
+    #[test]
+    fn turn_end_check_reports_a_cost_close_once() {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let budget = ProactiveBudget::new(chela_tools::budget::Limits {
+            max_usd: Some(0.1),
+            ..Default::default()
+        });
+        assert!(budget_closed_event(Some(&budget), &hub).is_none());
+        budget.add_cost(Some(0.5), Some(10));
+        assert!(matches!(
+            budget_closed_event(Some(&budget), &hub),
+            Some(Event::BudgetExhausted { .. })
+        ));
+        assert!(budget_closed_event(Some(&budget), &hub).is_none());
     }
 
     /// T28 (B28): empty is Soft, `hard\n` is Hard, removed is None.
@@ -457,7 +578,7 @@ mod tests {
         let home = tempfile::tempdir().expect("tmp");
         write_stop(home.path(), "STOP", "");
         let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
-        assert!(setup(Arc::clone(&hub), home.path().to_path_buf(), "a", None).is_none());
+        assert!(setup(Arc::clone(&hub), home.path().to_path_buf(), "a", None, None).is_none());
         assert!(!hub.armed());
         let err = hub.set_timer(Instant::now(), 60, "x").expect_err("unarmed");
         assert!(err.contains("not armed"), "{err}");
@@ -737,16 +858,18 @@ mod tests {
         let hub = WakeHub::new(MIN_WAKE_GAP);
         hub.arm();
         let now = Instant::now();
-        assert!(command("status", &hub, now).starts_with("[proactive] armed · 0 timers pending"));
+        assert!(
+            command("status", &hub, now, None).starts_with("[proactive] armed · 0 timers pending")
+        );
         assert_eq!(
-            command("pause 10m", &hub, now),
+            command("pause 10m", &hub, now, None),
             "[proactive] paused for 600s"
         );
-        assert!(command("pause soon", &hub, now).contains("pause takes"));
-        assert!(command("", &hub, now).starts_with("usage:"));
-        assert!(command("on", &hub, now).starts_with("usage:"));
+        assert!(command("pause soon", &hub, now, None).contains("pause takes"));
+        assert!(command("", &hub, now, None).starts_with("usage:"));
+        assert!(command("on", &hub, now, None).starts_with("usage:"));
         assert_eq!(
-            command("off", &hub, now),
+            command("off", &hub, now, None),
             "[proactive] off for this session"
         );
         assert!(!hub.armed());

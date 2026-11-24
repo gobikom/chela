@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
+use crate::budget::{Kind, ProactiveBudget};
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
 pub const STALL: Duration = Duration::from_secs(600);
@@ -60,6 +61,15 @@ pub enum SubagentNote {
         cost_usd: Option<f64>,
         child_log: Option<String>,
     },
+    /// chela#999 PR-2: one start was charged to the session budget (before its `Start`).
+    BudgetCharge {
+        call_id: String,
+        kind: &'static str,
+        spent: u32,
+        max: u32,
+    },
+    /// The session budget refused a start for the first time.
+    BudgetExhausted { reason: String },
 }
 
 pub struct SubagentContext {
@@ -84,6 +94,8 @@ pub struct SubagentContext {
     pub on_note: Option<Arc<dyn Fn(SubagentNote) + Send + Sync>>,
     /// Background agents: running count and finished-but-unreported notices.
     pub background: Arc<Background>,
+    /// chela#999 PR-2: the `--proactive` session budget; `None` outside that mode.
+    pub budget: Option<Arc<ProactiveBudget>>,
 }
 
 /// Background agents (chela#750 B9). `running` counts threads still waiting on a child;
@@ -274,6 +286,10 @@ struct ChildResult {
 struct ChildCost {
     usd: Option<f64>,
     #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
     unpriced_calls: u32,
     #[serde(default)]
     usage_missing_calls: u32,
@@ -459,7 +475,47 @@ impl SubagentContext {
                 "run_blocking does not take run_in_background; use dispatch",
             ));
         }
+        self.charge_spawn(call_id, &input)?;
         self.run_parsed(call_id, input)
+    }
+
+    /// A start that panicked may have spent what nobody saw: an unknown cost.
+    fn cost_lost(&self) {
+        if let Some(budget) = &self.budget {
+            budget.add_cost(None, None);
+        }
+    }
+
+    /// chela#999 PR-2: charge one start to the session budget, after the type resolved (an
+    /// unknown type is refused and not charged) and before anything starts.
+    fn charge_spawn(&self, call_id: &str, input: &AgentInput) -> Result<(), ToolError> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        self.registry
+            .resolve(&input.subagent_type)
+            .map_err(ToolError::new)?;
+        match budget.charge(Kind::Spawn) {
+            Ok(spent) => {
+                self.note(SubagentNote::BudgetCharge {
+                    call_id: call_id.to_string(),
+                    kind: "spawn",
+                    spent: spent.spawns,
+                    max: budget.limits().max_spawns,
+                });
+                Ok(())
+            }
+            Err(refusal) => {
+                if refusal.first {
+                    self.note(SubagentNote::BudgetExhausted {
+                        reason: refusal.reason.clone(),
+                    });
+                }
+                Err(ToolError::new(ProactiveBudget::limit_error(
+                    &refusal.reason,
+                )))
+            }
+        }
     }
 
     /// One call as the model made it: a background call returns `{agent_id, status}` at
@@ -471,6 +527,7 @@ impl SubagentContext {
     pub fn dispatch(self: &Arc<Self>, call_id: &str, input: &str) -> Result<String, ToolError> {
         let parsed = parse_input(input)?;
         if !parsed.run_in_background {
+            self.charge_spawn(call_id, &parsed)?;
             return self.run_parsed(call_id, parsed);
         }
         let kind = self
@@ -480,6 +537,11 @@ impl SubagentContext {
             .name
             .clone();
         let started = self.background.admit()?;
+        // A refusal by the budget must not hold the slot `admit` just gave.
+        if let Err(error) = self.charge_spawn(call_id, &parsed) {
+            self.background.unadmit(started);
+            return Err(error);
+        }
         let (ctx, id) = (Arc::clone(self), call_id.to_string());
         let spawned = std::thread::Builder::new()
             .name(format!("subagent-{call_id}"))
@@ -498,6 +560,16 @@ impl SubagentContext {
                     ctx.background.finish(notice, false);
                     return;
                 }
+                // chela#999 PR-2: a start charged while the budget was open waits for a slot;
+                // a USD or token cap passed meanwhile must not let it start.
+                if let Some(reason) = ctx.budget.as_ref().and_then(|b| b.cost_closed()) {
+                    let notice = format!(
+                        "Background agent {id} ({kind}) finished: error\n{}",
+                        ProactiveBudget::limit_error(&reason)
+                    );
+                    ctx.background.finish(notice, true);
+                    return;
+                }
                 // A panic must still be reported: `running` only goes down in `finish`, and
                 // the turn waits for it (review F1).
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -509,6 +581,7 @@ impl SubagentContext {
                         format!("Background agent {id} ({kind}) finished: error\n{error}")
                     }
                     Err(_) => {
+                        ctx.cost_lost();
                         format!("Background agent {id} ({kind}) finished: error\nthe subagent thread panicked")
                     }
                 };
@@ -537,9 +610,10 @@ impl SubagentContext {
             handles
                 .into_iter()
                 .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(ToolError::new("the subagent thread panicked")))
+                    handle.join().unwrap_or_else(|_| {
+                        self.cost_lost();
+                        Err(ToolError::new("the subagent thread panicked"))
+                    })
                 })
                 .collect()
         })
@@ -637,7 +711,25 @@ impl SubagentContext {
             .as_ref()
             .and_then(|r| r.cost.as_ref())
             .and_then(ChildCost::exact_usd);
-        let finish = |status: &'static str| end(status, cost, child_log.clone());
+        // chela#999 PR-2: every end after a start reports its cost once, here. No result, no
+        // cost object, or a partial one is an unknown cost (fail closed under a cap).
+        let finish = |status: &'static str| {
+            if let Some(budget) = &self.budget {
+                match result.as_ref().and_then(|r| r.cost.as_ref()) {
+                    Some(c) => {
+                        budget
+                            .add_cost(c.usd, Some(c.input_tokens.saturating_add(c.output_tokens)));
+                        if c.usage_missing_calls > 0 {
+                            budget.add_cost(None, None);
+                        } else if c.unpriced_calls > 0 {
+                            budget.add_cost(None, Some(0));
+                        }
+                    }
+                    None => budget.add_cost(None, None),
+                }
+            }
+            end(status, cost, child_log.clone());
+        };
         let fail = |status: &'static str, message: String| {
             finish(status);
             Err(ToolError::new(message))
@@ -1087,6 +1179,7 @@ mod tests {
                 cancel: None,
                 on_note: None,
                 background: Arc::default(),
+                budget: None,
             }
         }
 
@@ -2098,5 +2191,292 @@ mod tests {
         assert!(line.is_char_boundary(line.len()));
         let dir = path.parent().expect("parent");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // chela#999 PR-2: the session budget at the runner (T5, T6, T7, T-MONO).
+    use crate::budget::{Limits, ProactiveBudget};
+
+    fn budgeted(
+        f: &Fixture,
+        limits: Limits,
+    ) -> (
+        Arc<SubagentContext>,
+        Arc<ProactiveBudget>,
+        Arc<Mutex<Vec<SubagentNote>>>,
+    ) {
+        let budget = Arc::new(ProactiveBudget::new(limits));
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let mut ctx = f.ctx();
+        let sink = Arc::clone(&seen);
+        ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        ctx.budget = Some(Arc::clone(&budget));
+        (Arc::new(ctx), budget, seen)
+    }
+
+    fn with_spawns(max_spawns: u32) -> Limits {
+        Limits {
+            max_spawns,
+            ..Limits::default()
+        }
+    }
+
+    /// T5 (B5, AC2, AC4, AC5): the limit lands in the middle of a fan-out.
+    #[test]
+    fn t5_spawn_limit_in_a_fan_out_charges_before_start_and_flags_one_exhaustion() {
+        let f = Fixture::new("t5", &writes("done"));
+        let (ctx, budget, seen) = budgeted(&f, with_spawns(2));
+        let calls: Vec<_> = (1..=4).map(|i| call_for(&format!("s{i}"), "")).collect();
+        let results = ctx.dispatch_all(&calls);
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, 2, "{results:?}");
+        for refused in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("proactive_budget_exhausted: max_spawns 2 reached"),
+                "{refused}"
+            );
+        }
+        let notes = seen.lock().expect("lock");
+        let exhausted = notes
+            .iter()
+            .filter(|n| matches!(n, SubagentNote::BudgetExhausted { .. }))
+            .count();
+        assert_eq!(exhausted, 1, "{notes:?}");
+        let pos = |want: &str, charge: bool| {
+            notes.iter().position(|n| match n {
+                SubagentNote::BudgetCharge { call_id, .. } => charge && call_id == want,
+                SubagentNote::Start { call_id, .. } => !charge && call_id == want,
+                _ => false,
+            })
+        };
+        let started: Vec<&str> = notes
+            .iter()
+            .filter_map(|n| match n {
+                SubagentNote::Start { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 2, "{notes:?}");
+        for id in started {
+            let (charge, start) = (pos(id, true), pos(id, false));
+            assert!(charge.is_some() && charge < start, "{id}: {notes:?}");
+        }
+        assert_eq!(budget.spent().spawns, 2);
+        assert!(notes
+            .iter()
+            .filter(|n| matches!(n, SubagentNote::End { .. }))
+            .all(|n| matches!(n, SubagentNote::End { status: "ok", .. })));
+    }
+
+    /// T6 (B6): the USD cap is passed by a child's exact cost.
+    #[test]
+    fn t6_usd_cap_passed_by_a_child_cost_refuses_the_next_start() {
+        let script = writes("x").replace(r#"{"usd":0.5}"#, r#"{"usd":0.25}"#);
+        let f = Fixture::new("t6", &script);
+        let (ctx, budget, _) = budgeted(
+            &f,
+            Limits {
+                max_usd: Some(0.10),
+                ..Limits::default()
+            },
+        );
+        ctx.run_blocking("a", CALL).expect("first call is charged");
+        assert_eq!(budget.exhausted().as_deref(), Some("max_usd 0.1 reached"));
+        let error = ctx
+            .run_blocking("b", CALL)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("max_usd 0.1 reached"), "{error}");
+        assert_eq!(budget.spent().spawns, 1);
+    }
+
+    /// T7 (B7, B7b): an unknown cost closes a capped budget and only a capped one.
+    #[test]
+    fn t7_unknown_child_cost_closes_only_under_a_cap() {
+        let capped = Limits {
+            max_usd: Some(100.0),
+            ..Limits::default()
+        };
+        for (tag, script) in [
+            (
+                "t7-unpriced",
+                writes("x").replace(r#"{"usd":0.5}"#, r#"{"usd":0.5,"unpriced_calls":1}"#),
+            ),
+            ("t7-killed", "exit 3".to_string()),
+        ] {
+            let f = Fixture::new(tag, &script);
+            let (ctx, budget, _) = budgeted(&f, capped.clone());
+            let _ = ctx.run_blocking("a", CALL);
+            let reason = budget.exhausted().expect("closed");
+            assert!(reason.contains("cost unknown"), "{tag}: {reason}");
+            let error = ctx
+                .run_blocking("b", CALL)
+                .expect_err("refused")
+                .to_string();
+            assert!(error.contains("cost unknown"), "{tag}: {error}");
+        }
+        let f = Fixture::new("t7-free", "exit 3");
+        let (ctx, budget, _) = budgeted(&f, Limits::default());
+        let _ = ctx.run_blocking("a", CALL);
+        assert!(budget.exhausted().is_none());
+        let again = ctx
+            .run_blocking("b", CALL)
+            .expect_err("child fails")
+            .to_string();
+        assert!(!again.contains("proactive_budget_exhausted"), "{again}");
+    }
+
+    /// T-MONO (runner part): a failed start, a PR-0 refusal, a hard STOP and a budget
+    /// refusal after `admit` never lower the counter, never charge a refused attempt and
+    /// never leave a slot held.
+    #[test]
+    fn t_mono_runner_spent_never_decreases_and_no_slot_leaks() {
+        let f = Fixture::new("tmono", "exit 0");
+        let (ctx, budget, _) = budgeted(&f, with_spawns(10));
+        let mut broken = f.ctx();
+        broken.chela_bin = f.dir.join("does-not-exist");
+        broken.budget = Some(Arc::clone(&budget));
+        assert!(broken.run_blocking("x", CALL).is_err());
+        assert_eq!(budget.spent().spawns, 1, "charged, not refunded");
+
+        ctx.background.set_halted(true);
+        let halted = ctx.dispatch("h", &call_for("h", BG).2).expect_err("halted");
+        assert!(
+            halted.to_string().starts_with("proactive_hard_stop"),
+            "{halted}"
+        );
+        ctx.background.set_halted(false);
+        assert_eq!(budget.spent().spawns, 1, "a hard STOP charges nothing");
+
+        let f2 = Fixture::new("tmono2", &format!("sleep 1\n{}", writes("x")));
+        let budget2 = Arc::new(ProactiveBudget::new(with_spawns(10)));
+        let mut c = f2.ctx();
+        c.background = Arc::new(Background::with_limits(1, 0));
+        c.budget = Some(Arc::clone(&budget2));
+        let ctx2 = Arc::new(c);
+        assert_eq!(
+            status(&ctx2.dispatch("q1", &call_for("q1", BG).2)),
+            "running"
+        );
+        let full = ctx2
+            .dispatch("q2", &call_for("q2", BG).2)
+            .expect_err("full");
+        assert!(
+            full.to_string().starts_with("background_agent_limit:"),
+            "{full}"
+        );
+        assert_eq!(budget2.spent().spawns, 1, "a PR-0 refusal is not charged");
+        assert_eq!(notices(&ctx2, 1).len(), 1);
+
+        let f3 = Fixture::new("tmono3", &writes("x"));
+        let (ctx3, budget3, _) = budgeted(&f3, with_spawns(1));
+        assert_eq!(
+            status(&ctx3.dispatch("b1", &call_for("b1", BG).2)),
+            "running"
+        );
+        let refused = ctx3
+            .dispatch("b2", &call_for("b2", BG).2)
+            .expect_err("budget");
+        assert!(
+            refused.to_string().contains("max_spawns 1 reached"),
+            "{refused}"
+        );
+        assert_eq!(notices(&ctx3, 1).len(), 1);
+        assert!(
+            !ctx3.background.outstanding(),
+            "the refused call holds no slot"
+        );
+        assert_eq!(budget3.spent().spawns, 1);
+    }
+
+    /// R1 (closed stays closed): a background agent queued before a cost cap closed never starts.
+    #[test]
+    fn a_queued_agent_does_not_start_after_a_cost_cap_closes() {
+        let script = format!("sleep 1\n{}", writes("x"));
+        let f = Fixture::new("t-queued-closed", &script);
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(0.1),
+            ..Limits::default()
+        }));
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let mut c = f.ctx();
+        let sink = Arc::clone(&seen);
+        c.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        c.background = Arc::new(Background::with_limits(1, 4));
+        c.budget = Some(Arc::clone(&budget));
+        let ctx = Arc::new(c);
+        assert_eq!(
+            status(&ctx.dispatch("q1", &call_for("q1", BG).2)),
+            "running"
+        );
+        assert_eq!(status(&ctx.dispatch("q2", &call_for("q2", BG).2)), "queued");
+        let done = notices(&ctx, 2);
+        assert_eq!(done.len(), 2, "{done:?}");
+        let second = done.iter().find(|n| n.contains("q2")).expect("q2 notice");
+        assert!(second.contains("proactive_budget_exhausted"), "{second}");
+        let starts = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|n| matches!(n, SubagentNote::Start { call_id, .. } if call_id == "q2"))
+            .count();
+        assert_eq!(starts, 0, "the queued child must not start");
+        assert_eq!(budget.spent().spawns, 2, "charged, not refunded");
+    }
+
+    /// R1: the token cap closes through a child's reported tokens.
+    #[test]
+    fn t6b_token_cap_passed_by_a_child_closes_the_budget() {
+        let script = writes("x").replace(
+            r#"{"usd":0.5}"#,
+            r#"{"usd":0.5,"input_tokens":60,"output_tokens":50}"#,
+        );
+        let f = Fixture::new("t6b", &script);
+        let (ctx, budget, _) = budgeted(
+            &f,
+            Limits {
+                max_tokens: Some(100),
+                ..Limits::default()
+            },
+        );
+        ctx.run_blocking("a", CALL).expect("first call is charged");
+        assert_eq!(budget.spent().tokens, 110);
+        assert_eq!(
+            budget.exhausted().as_deref(),
+            Some("max_tokens 100 reached")
+        );
+        assert!(ctx.run_blocking("b", CALL).is_err());
+    }
+
+    /// R1: BudgetCharge precedes Start on the background path too.
+    #[test]
+    fn a_background_charge_precedes_its_start() {
+        let f = Fixture::new("t-bg-order", &writes("x"));
+        let (ctx, _, seen) = budgeted(&f, with_spawns(3));
+        assert_eq!(
+            status(&ctx.dispatch("o1", &call_for("o1", BG).2)),
+            "running"
+        );
+        assert_eq!(notices(&ctx, 1).len(), 1);
+        let notes = seen.lock().expect("lock");
+        let at = |charge: bool| {
+            notes.iter().position(|n| match n {
+                SubagentNote::BudgetCharge { call_id, .. } => charge && call_id == "o1",
+                SubagentNote::Start { call_id, .. } => !charge && call_id == "o1",
+                _ => false,
+            })
+        };
+        assert!(at(true).is_some() && at(true) < at(false), "{notes:?}");
+    }
+
+    /// An unknown agent type is refused before it is charged.
+    #[test]
+    fn an_unknown_type_is_not_charged() {
+        let f = Fixture::new("t-unknown", &writes("x"));
+        let (ctx, budget, _) = budgeted(&f, with_spawns(5));
+        let bad = r#"{"subagent_type":"nope","description":"d","prompt":"p"}"#;
+        assert!(ctx.run_blocking("u", bad).is_err());
+        assert_eq!(budget.spent().spawns, 0);
     }
 }
