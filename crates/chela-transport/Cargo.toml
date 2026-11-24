@@ -11,6 +11,9 @@ serde_json = { workspace = true }
 # dependency, no `hmac` crate; see session_spool::input::hmac_sha256.
 sha2 = { workspace = true }
 unicode-width = { workspace = true }
+# chela#1012/#1014: the credential-shape scrub (`scrub`) shared by display and stderr
+# sinks — the workspace regex, already in the graph (no new package).
+regex = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

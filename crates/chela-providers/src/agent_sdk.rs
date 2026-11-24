@@ -18,29 +18,131 @@ use tokio::process::Command;
 
 use crate::process_group::TrackedGroup;
 
-/// Strip C0/C1 and Unicode bidi/invisible control characters before writing
-/// subprocess-derived strings to the operator's terminal. Prevents OSC-52
-/// clipboard writes, ANSI display spoofing, and Trojan-Source bidi tricks.
-/// Always appends a newline so truncated lines don't merge with the next.
+/// Scrub credential shapes, strip C0/C1 and Unicode bidi/invisible format characters, and
+/// scrub again (one line, via `chela_transport::scrub::scrub_one_line`) before writing
+/// subprocess-derived strings to the operator's terminal. Prevents token leaks (chela#1014
+/// addendum E), OSC-52 clipboard writes, ANSI display spoofing, and Trojan-Source bidi
+/// tricks. The scrub sees the whole line before the 512-char cut. Always appends a newline
+/// so truncated lines don't merge with the next.
 fn sanitize_diag(s: &str) -> String {
-    let body = s.trim_end_matches('\n');
-    let mut out: String = body.chars().filter(|c| diag_safe(*c)).take(512).collect();
+    let mut out: String = chela_transport::scrub::scrub_one_line(s.trim_end_matches('\n'))
+        .chars()
+        .take(512)
+        .collect();
     out.push('\n');
     out
 }
 
-/// A character `sanitize_diag` keeps: no C0/C1 control but a tab, no bidi or invisible one.
-fn diag_safe(c: char) -> bool {
-    let bidi_or_invisible = matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    );
-    (c == '\t' || !c.is_control()) && !bidi_or_invisible
+/// chela#1014 addendum E: drain the subprocess's stderr line by line — each line decoded
+/// lossily, so one invalid UTF-8 line neither ends the drain nor drops the next line —
+/// noting an auth signal and echoing the line through [`StderrLines`] (a multi-line private
+/// key withheld, every other line through [`sanitize_diag`]).
+async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<AtomicBool>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    let mut lines = StderrLines::default();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                if is_auth_signal(&line) {
+                    flag.store(true, Ordering::Release);
+                }
+                for out in lines.line(&line) {
+                    eprint!("{out}");
+                }
+            }
+            Err(e) => {
+                eprintln!("[agent_sdk] stderr drain error: {e}");
+                break;
+            }
+        }
+    }
+    if let Some(out) = lines.finish() {
+        eprint!("{out}");
+    }
+}
+
+/// The lines [`drain_stderr`] prints for the subprocess's stderr, one raw line at a time.
+/// B11 r2 (N2): a private key opened on one line and continued on the next is withheld —
+/// its body lines and END line are not printed, one summary line stands for them. The run
+/// ends at the END line, at the first line that is not key body (printed as usual), or at
+/// the end of the stream.
+#[derive(Default)]
+struct StderrLines {
+    /// `Some(n)` inside a key, `n` lines withheld so far.
+    withheld: Option<usize>,
+}
+
+impl StderrLines {
+    fn line(&mut self, raw: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(n) = self.withheld {
+            let end = key_marker(raw, "END").is_some();
+            if end || is_key_body(raw) {
+                self.withheld = Some(n + 1);
+                if end {
+                    out.extend(self.finish());
+                }
+                return out;
+            }
+            out.extend(self.finish());
+        }
+        if let Some(end) = key_marker(raw, "BEGIN") {
+            if key_marker(&raw[end..], "END").is_none() {
+                self.withheld = Some(0);
+            }
+        }
+        out.push(format!("[claude] {}", sanitize_diag(raw)));
+        out
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        self.withheld
+            .take()
+            .map(|n| format!("[claude] [REDACTED:private-key] ({n} lines withheld)\n"))
+    }
+}
+
+/// The end of the first `-----<kind> … PRIVATE KEY[ BLOCK]-----` marker in `line`.
+fn key_marker(line: &str, kind: &str) -> Option<usize> {
+    let open = format!("-----{kind} ");
+    let mut from = 0;
+    while let Some(at) = line[from..].find(&open) {
+        let label_start = from + at + open.len();
+        let rest = &line[label_start..];
+        if let Some(close) = rest.find("-----") {
+            let label = &rest[..close];
+            if (label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK"))
+                && label.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+            {
+                return Some(label_start + close + 5);
+            }
+        }
+        from = label_start;
+    }
+    None
+}
+
+/// A line inside a key: empty, base64 only, or an armor header.
+fn is_key_body(line: &str) -> bool {
+    let t = line.trim();
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        || ["Proc-Type:", "DEK-Info:", "Version:", "Comment:"]
+            .iter()
+            .any(|h| t.starts_with(h))
+}
+
+/// chela#1014 addendum E: the subprocess-supplied `control_request` subtype, scrubbed onto
+/// one control-free line for the operator's stderr.
+fn unsupported_subtype_line(subtype: &str) -> String {
+    format!(
+        "[agent_sdk] unsupported control_request subtype: {} — sending error",
+        chela_transport::scrub::scrub_one_line(subtype)
+    )
 }
 
 /// Env vars that must not be inherited by the subprocess.
@@ -105,10 +207,10 @@ struct SyntheticText {
     text: String,
     recent: String,
     auth: bool,
-    /// Deltas since the last block, their first `SYNTHETIC_TEXT_CAP` bytes (`streamed_cut`
-    /// past that).
+    /// Deltas since the last block, their first `SYNTHETIC_TEXT_CAP` bytes. chela#1017: a
+    /// block counts as a repeat only when these deltas START WITH it — a capped prefix
+    /// never matches a longer block, so the block (the latest message) is always kept.
     streamed: String,
-    streamed_cut: bool,
 }
 
 /// chela#1004: the bound on a `<synthetic>` message's kept text, and on its named tail.
@@ -137,14 +239,10 @@ impl SyntheticText {
         self.recent.drain(..keep);
         if !block {
             let room = SYNTHETIC_TEXT_CAP - self.streamed.len();
-            self.streamed_cut |= piece.len() > room;
             self.streamed.push_str(head_of(piece, room));
         } else {
             let (streamed, piece) = (self.streamed.trim(), piece.trim());
-            let repeat = !piece.is_empty()
-                && (streamed.starts_with(piece)
-                    || self.streamed_cut && piece.starts_with(streamed));
-            self.streamed_cut = false;
+            let repeat = !piece.is_empty() && streamed.starts_with(piece);
             self.streamed = match repeat {
                 true => streamed.get(piece.len()..).unwrap_or("").to_string(),
                 false => String::new(),
@@ -165,7 +263,10 @@ impl SyntheticText {
     /// The rejection's text: the sanitized tail, which holds the last message, or a fixed
     /// phrase when nothing printable is left — never an empty name.
     fn describe(&self) -> String {
-        let kept: Vec<char> = self.text.chars().filter(|c| diag_safe(*c)).collect();
+        // Addendum E: scrubbed whole, before the tail cut, so no token prefix survives.
+        let kept: Vec<char> = chela_transport::scrub::scrub_one_line(&self.text)
+            .chars()
+            .collect();
         let tail: String = kept[kept.len().saturating_sub(SYNTHETIC_TAIL_CHARS)..]
             .iter()
             .collect();
@@ -377,26 +478,7 @@ pub async fn stream(
         let stderr_had_auth = Arc::new(AtomicBool::new(false));
         let mut stderr_task = if let Some(stderr) = child.stderr.take() {
             let flag = Arc::clone(&stderr_had_auth);
-            Some(tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
-                loop {
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            if is_auth_signal(&line) {
-                                flag.store(true, Ordering::Release);
-                            }
-                            eprint!("[claude] {}", sanitize_diag(&line));
-                            line.clear();
-                        }
-                        Err(e) => {
-                            eprintln!("[agent_sdk] stderr drain error: {e}");
-                            break;
-                        }
-                    }
-                }
-            }))
+            Some(tokio::spawn(drain_stderr(stderr, flag)))
         } else {
             None
         };
@@ -1054,26 +1136,7 @@ impl AgentSession {
         let stderr_had_auth = Arc::new(AtomicBool::new(false));
         let stderr_task = child.stderr.take().map(|stderr| {
             let flag = Arc::clone(&stderr_had_auth);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
-                loop {
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            if is_auth_signal(&line) {
-                                flag.store(true, Ordering::Release);
-                            }
-                            eprint!("[claude] {}", sanitize_diag(&line));
-                            line.clear();
-                        }
-                        Err(e) => {
-                            eprintln!("[agent_sdk] stderr drain error: {e}");
-                            break;
-                        }
-                    }
-                }
-            })
+            tokio::spawn(drain_stderr(stderr, flag))
         });
 
         Ok(Self {
@@ -1413,13 +1476,16 @@ impl AgentSession {
                             let previous = previous.filter(|&p| p != index);
                             let open = shared.iter().position(|(key, _)| *key == parent);
                             if previous.is_some() || open.is_some() {
+                                // chela#1017: a same-id restart of a call already on this
+                                // shared stream opens no new message — not counted again.
+                                let fresh = !self.turn_calls[index].ambiguous;
                                 for i in previous.into_iter().chain([index]) {
                                     let call = &mut self.turn_calls[i];
                                     (call.ambiguous, call.unreadable, call.usage) =
                                         (true, true, None);
                                 }
                                 match open {
-                                    Some(open) => shared[open].1 += 1,
+                                    Some(open) => shared[open].1 += usize::from(fresh),
                                     None => shared.push((parent.clone(), 2)),
                                 }
                             }
@@ -1712,10 +1778,7 @@ impl AgentSession {
                             )));
                         }
                     } else {
-                        eprintln!(
-                            "[agent_sdk] unsupported control_request subtype: \
-                             {subtype} — sending error"
-                        );
+                        eprintln!("{}", unsupported_subtype_line(subtype));
                         let error_response = json!({
                             "type": "control_response",
                             "response": {
@@ -1866,6 +1929,101 @@ impl AgentSession {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    /// chela#1014 addendum E (codex QA r1 #5): SDK stderr is credential-scrubbed and
+    /// control-free — a token, TAB, U+061C and U+2060 go; ZWNJ/ZWJ stay. The subtype
+    /// echo takes the same path. Fake token shape built at runtime.
+    #[test]
+    fn sdk_diag_scrubs_tokens_and_format_chars() {
+        let tok = format!("ghp_{}", "T".repeat(36));
+        let out = super::sanitize_diag(&format!("e {tok}\t\u{061C}x\u{2060}y \u{200C}\u{200D}\n"));
+        assert_eq!(out, "e [REDACTED:github-token] xy \u{200C}\u{200D}\n");
+        let sub = super::unsupported_subtype_line(&format!("a\u{1b}]52;{tok}\u{7}\nb"));
+        assert_eq!(
+            sub,
+            "[agent_sdk] unsupported control_request subtype: a]52;[REDACTED:github-token] b \
+             — sending error"
+        );
+    }
+
+    /// Every line `StderrLines` prints for `input`, the end-of-stream summary included.
+    fn stderr_out(input: &[&str]) -> Vec<String> {
+        let mut lines = super::StderrLines::default();
+        let mut out: Vec<String> = input.iter().flat_map(|l| lines.line(l)).collect();
+        out.extend(lines.finish());
+        out
+    }
+
+    /// B11 r2 T5 (N2, B6, B8): a private key printed over several stderr lines shows none
+    /// of its body lines nor its END line — one summary line instead; prose after it
+    /// prints; a one-line key leaves no state behind. Fake key built at runtime.
+    #[test]
+    fn drain_stderr_withholds_private_key_body() {
+        let body = format!("MIIEvQIBADANBg{}", "kq".repeat(25));
+        let out = stderr_out(&[
+            "QA-PEM -----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            &format!("{body}\n"),
+            "\n",
+            &format!("{body}==\n"),
+            "-----END RSA PRIVATE KEY-----\n",
+            "after the key\n",
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] QA-PEM [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (5 lines withheld)\n",
+                "[claude] after the key\n",
+            ]
+        );
+        let out = stderr_out(&[
+            &format!("k -----BEGIN EC PRIVATE KEY-----{body}-----END EC PRIVATE KEY----- t\n"),
+            &format!("{body}\n"),
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] k [REDACTED:private-key] t\n".to_string(),
+                format!("[claude] {body}\n"),
+            ]
+        );
+    }
+
+    /// B11 r2 T6 (N2, B7): with no END marker the withheld run ends at the first line that
+    /// is not key body — that line IS printed — or at the end of the stream.
+    #[test]
+    fn drain_stderr_key_state_ends_at_prose() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let out = stderr_out(&[
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "error: cannot load key\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "Version: x\n",
+            &format!("{body}\n"),
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (1 lines withheld)\n",
+                "[claude] error: cannot load key\n",
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (2 lines withheld)\n",
+            ]
+        );
+    }
+
+    /// chela#1014 addendum E: an invalid UTF-8 stderr line neither ends the drain nor drops
+    /// the next line — the auth signal on the line after it is still seen.
+    #[tokio::test]
+    async fn sdk_stderr_drain_survives_invalid_utf8() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input: &[u8] = b"bad \xc2\x9b \xed\xa0\x80 line\nNot logged in \xc2\xb7 run /login\n";
+        super::drain_stderr(input, flag.clone()).await;
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+    }
 
     #[test]
     fn parse_assistant_text_block() {
@@ -2068,6 +2226,32 @@ mod tests {
         t.add("second", true);
         t.add("second", true);
         assert_eq!(t.text, "first second second");
+    }
+
+    /// T19 (chela#1017): deltas cut at the cap, then a block LONGER than the kept prefix —
+    /// the block is the latest message and is kept, not dropped as a repeat.
+    #[test]
+    fn synthetic_text_capped_delta_keeps_the_latest_block() {
+        let mut t = super::SyntheticText::default();
+        t.add(&format!("{}OLD", "x".repeat(4096)), false);
+        t.add(&format!("{}LATEST_MARKER", "x".repeat(4096)), true);
+        assert!(t.describe().ends_with("LATEST_MARKER"), "{}", t.describe());
+        assert!(t.text.len() <= super::SYNTHETIC_TEXT_CAP);
+    }
+
+    /// T20 (chela#1017): whitespace-only deltas past the cap trim to "" — a following
+    /// block is still kept.
+    #[test]
+    fn synthetic_text_whitespace_capped_delta_keeps_the_block() {
+        let mut t = super::SyntheticText::default();
+        t.add(&" ".repeat(4097), false);
+        t.add("LATEST_MARKER", true);
+        assert!(
+            t.text.ends_with("LATEST_MARKER"),
+            "{:?}",
+            &t.text[t.text.len() - 20..]
+        );
+        assert_eq!(t.describe(), "LATEST_MARKER");
     }
 
     /// chela#1004: the rejection names the tail (the last message), sanitized — multi-byte

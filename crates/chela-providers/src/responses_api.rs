@@ -465,6 +465,9 @@ fn flush_tool_calls(
 /// as [`AssistantEvent::ProviderWarning`], so a caller learns about it even
 /// when nobody reads stderr.
 fn warn(events: &mut Vec<AssistantEvent>, sink: &mut impl Write, message: String) {
+    // chela#1014: the server-supplied text is folded onto one control/bidi-free line ONCE,
+    // so the sink and every consumer of the in-band warning get the same clean text.
+    let message = chela_transport::scrub::scrub_one_line(&message);
     let _ = writeln!(sink, "[chatgpt-codex] warning: {message}");
     events.push(AssistantEvent::ProviderWarning(message));
 }
@@ -728,7 +731,9 @@ fn parse_sse_frame_with_warnings(
                 .unwrap_or(event_type);
             let _ = writeln!(
                 warnings,
-                "[chatgpt-codex] stream error event ({code}): {reason}"
+                "[chatgpt-codex] stream error event ({}): {}",
+                chela_transport::scrub::scrub_one_line(code),
+                chela_transport::scrub::scrub_one_line(reason)
             );
             if stream_error.is_none() {
                 *stream_error = Some(format!("{event_type} ({code}): {reason}"));
@@ -1497,6 +1502,79 @@ mod tests {
             &mut tools,
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// T16 (chela#1014): server text in a stream-error event and in a warning
+    /// reaches the stderr sink as ONE line with no control or bidi character.
+    #[test]
+    fn stderr_sinks_redact_credentials() {
+        // chela#1014 addendum D (codex QA r1 #4): the SSE error arm and `warn` scrub a
+        // canonical token and fold U+2028/9, U+00AD. Fake token shape built at runtime.
+        let tok = format!("ghp_{}", "W".repeat(36));
+        let hostile = format!("a\u{2028}{tok}\u{2029}b\u{00AD}c");
+        let frame = format!(
+            "event: error\ndata: {}\n\n",
+            serde_json::json!({"error": {"code": tok, "message": hostile}})
+        );
+        let (mut events, mut sink) = (Vec::new(), Vec::new());
+        parse_sse_frame_with_warnings(
+            &frame,
+            &mut events,
+            &mut Vec::new(),
+            &mut false,
+            &mut None,
+            &mut sink,
+        );
+        warn(&mut events, &mut sink, hostile.clone());
+        let out = String::from_utf8(sink).unwrap();
+        assert_eq!(
+            out,
+            "[chatgpt-codex] stream error event ([REDACTED:github-token]): \
+             a [REDACTED:github-token] bc\n\
+             [chatgpt-codex] warning: a [REDACTED:github-token] bc\n"
+        );
+    }
+
+    #[test]
+    fn warn_writes_a_control_free_line() {
+        let mut tools = Vec::new();
+        let mut events = Vec::new();
+        let mut sink = Vec::new();
+        let mut stream_error = None;
+        let hostile = "x\u{1b}]52;c;ZXZpbA==\u{7}\ry\nz\u{202E}gnp";
+        let frame = format!(
+            "event: error\ndata: {}\n\n",
+            serde_json::json!({"error": {"code": "bad\u{1b}[2J", "message": hostile}})
+        );
+        parse_sse_frame_with_warnings(
+            &frame,
+            &mut events,
+            &mut tools,
+            &mut false,
+            &mut stream_error,
+            &mut sink,
+        );
+        // A warning carrying the same hostile text (the `warn` sink path).
+        warn(&mut events, &mut sink, hostile.to_string());
+        let out = String::from_utf8(sink).unwrap();
+        assert_eq!(
+            out,
+            "[chatgpt-codex] stream error event (bad[2J): x]52;c;ZXZpbA== y zgnp\n\
+             [chatgpt-codex] warning: x]52;c;ZXZpbA== y zgnp\n"
+        );
+        assert!(
+            stream_error.is_some(),
+            "the in-band error is still recorded"
+        );
+        // Review item 1: the in-band ProviderWarning carries the SAME clean text.
+        let warnings: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::ProviderWarning(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings, ["x]52;c;ZXZpbA== y zgnp"]);
     }
 
     /// chela#957: parser warnings are emitted in-band as ProviderWarning,

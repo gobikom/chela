@@ -402,6 +402,19 @@ impl TextRenderer {
     }
 
     pub fn render_tool_result(&mut self, output: &str, is_error: bool, elapsed: Duration) {
+        self.render_tool_result_shown(output, output, is_error, elapsed);
+    }
+
+    /// chela#1012 addendum F: [`Self::render_tool_result`] where the error preview shows
+    /// `shown` (the redacted, control-free text) while every size — the batch aggregate and
+    /// the success `(N chars)` — still counts the ORIGINAL `output`.
+    pub fn render_tool_result_shown(
+        &mut self,
+        output: &str,
+        shown: &str,
+        is_error: bool,
+        elapsed: Duration,
+    ) {
         self.stop_spinner();
         // chela#533 B14: a suppressed call's result accumulates into the batch stats.
         if self.batch_suppressing {
@@ -428,7 +441,7 @@ impl TextRenderer {
         // a bare char count. `(N chars)` stays for success results, where the
         // full output is already visible above.
         if is_error {
-            let first_line = output.lines().next().unwrap_or("");
+            let first_line = shown.lines().next().unwrap_or("");
             let reason: String = first_line.chars().take(60).collect();
             let meta = format!("{secs:.1}s");
             self.write_line(&format!(
@@ -781,8 +794,8 @@ impl TextRenderer {
         self.stop_spinner();
         let line = format!(
             "✗ [{}] {}",
-            sanitize_one_line(code),
-            sanitize_one_line(message)
+            crate::scrub::scrub_one_line(code),
+            crate::scrub::scrub_one_line(message)
         );
         self.write_line(&self.fmt_color("31", &line));
     }
@@ -1643,13 +1656,54 @@ fn sanitize_line(line: &str) -> String {
         .collect()
 }
 
-/// chela#877: [`sanitize_line`] folded onto one line — `\n`, `\r` and `\t`
-/// become spaces, so off-process text (a provider error body, a hook reason)
-/// can neither drive the terminal nor overwrite or forge a line of its own.
-/// Non-ASCII text is kept.
+/// chela#877: [`sanitize_line`] folded onto one line — `\n`, `\r`, `\t` and the
+/// Unicode line/paragraph separators (U+2028/9) become spaces, so off-process text (a
+/// provider error body, a hook reason) can neither drive the terminal nor overwrite or
+/// forge a line of its own. chela#1014: bidi controls and every invisible format
+/// character (Unicode Cf) are dropped too, so the text cannot reorder or hide what the
+/// line shows. ZWNJ/ZWJ (U+200C/D) stay — scripts and emoji sequences need them and they
+/// reorder nothing. Other non-ASCII text is kept.
 #[must_use]
 pub fn sanitize_one_line(text: &str) -> String {
-    sanitize_line(text).replace(['\n', '\r', '\t'], " ")
+    sanitize_line(text)
+        .chars()
+        .filter(|c| !is_bidi_or_invisible(*c))
+        .map(|c| match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// chela#1014: the Unicode Cf (format) category — bidi embeddings, overrides, isolates
+/// and marks, zero-width and invisible operators, the soft hyphen, the BOM, tag
+/// characters — plus the combining grapheme joiner (U+034F), minus ZWNJ/ZWJ.
+fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// A row of only `---`/`:--:` style cells — the markdown table separator.
@@ -2614,10 +2668,21 @@ second line",
     fn render_error_cannot_drive_the_terminal() {
         let mut renderer = TextRenderer::with_settings(false, 120);
         renderer.record_lines();
-        renderer.render_error("api\x1b[2J", "a\x1b]52;c;ZXZpbA==\x07b\rc\nd", true);
+        renderer.render_error(
+            "api\x1b[2J",
+            "a\x1b]52;c;ZXZpbA==\x07b\rc\nd\u{202E}e",
+            true,
+        );
         assert_eq!(
             renderer.recorded_lines(),
-            ["✗ [api[2J] a]52;c;ZXZpbA==b c d"]
+            ["✗ [api[2J] a]52;c;ZXZpbA==b c de"]
+        );
+        // chela#1014 addendum D: a provider error body's credential is scrubbed.
+        let tok = format!("ghp_{}", "R".repeat(36));
+        renderer.render_error("e", &format!("x {tok}"), true);
+        assert_eq!(
+            renderer.recorded_lines().last().unwrap(),
+            "✗ [e] x [REDACTED:github-token]"
         );
     }
 
@@ -2627,6 +2692,23 @@ second line",
         assert_eq!(sanitize_one_line("a\u{9b}31mb\u{7f}"), "a31mb");
         assert_eq!(sanitize_one_line("x\r\ny\tz"), "x  y z");
         assert_eq!(sanitize_one_line(""), "");
+    }
+
+    #[test]
+    fn sanitize_one_line_drops_bidi_and_invisible_format_chars() {
+        // T15 (chela#1014): no bidi control or invisible char survives; ZWJ and
+        // Thai/emoji text are kept.
+        let hostile = "a\u{202E}txt.exe\u{202C}b\u{2066}c\u{2069}\u{200B}d\u{200E}\u{200F}\u{061C}\u{2060}\u{FEFF}e";
+        assert_eq!(sanitize_one_line(hostile), "atxt.exebcde");
+        assert_eq!(sanitize_one_line("ไทย 👨\u{200D}💻"), "ไทย 👨\u{200D}💻");
+        let out = sanitize_one_line(&format!(
+            "x{}y",
+            ('\u{202A}'..='\u{202E}').collect::<String>()
+        ));
+        assert_eq!(out, "xy");
+        // Addendum D: U+2028/9 fold to a space; the rest of Cf goes, ZWNJ/ZWJ stay.
+        let cf = "a\u{2028}b\u{2029}c\u{00AD}\u{034F}\u{180E}\u{2065}\u{E0041}\u{0600}d\u{200C}e";
+        assert_eq!(sanitize_one_line(cf), "a b cd\u{200C}e");
     }
 
     #[test]

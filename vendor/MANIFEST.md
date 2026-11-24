@@ -158,6 +158,7 @@ traceability.
 | crates/chela-context/src/lib.rs | crate root / re-exports |
 | crates/chela-transport/src/lib.rs | stream-json emitter per design §7 — M2 |
 | crates/chela-transport/src/text.rs | human-readable terminal renderer — text output format with braille spinner, ANSI colors, tool call display (#226) |
+| crates/chela-transport/src/scrub.rs | credential-shape scrub shared by tool-result display and provider/subprocess stderr: patterns found on the original text, overlapping spans (known values included) merged and replaced once; `scrub_one_line` = scrub then `sanitize_one_line` (chela#1012/#1014). Written fresh. No claw-code counterpart |
 | crates/chela-tui/src/main.rs | binary entry: arg parsing, inline viewport event loop, strip/input/status draw (epic chela#651 T1; trimmed from the chela#649 spike). No vendored source |
 | crates/chela-tui/src/plain.rs | `--plain` / no-TTY exec of `chela --interactive` with the same arguments (AC-651-E). No vendored source |
 | crates/chela-tui/src/events.rs | stream-json event to transcript lines and live-strip state (from the chela#649 spike). No vendored source |

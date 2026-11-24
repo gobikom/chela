@@ -2157,17 +2157,79 @@ impl TurnObserver for CompositeObserver {
 struct VerboseObserver {
     use_color: bool,
     max_width: usize,
+    /// chela#1012: every `[result]`/`[error]` line passes `redact_for_display` before the cut.
+    redactor: chela_context::redactor::SecretRedactor,
+    /// Where `[result]`/`[error]` lines go: stderr, or a capture in tests.
+    out: SharedWriter,
+}
+
+/// A writer shared by an observer and whoever reads what it wrote (stderr in production).
+type SharedWriter = Arc<Mutex<dyn std::io::Write + Send>>;
+
+/// chela#1012 + chela#1014: tool output as the terminal may show it — redacted, each line
+/// made control/bidi-free, then redacted again (B11 r2: the result is a fixed point of the
+/// redaction). Line breaks stay, so a first-line preview still shows only the first line.
+fn display_safe(redactor: &chela_context::redactor::SecretRedactor, output: &str) -> String {
+    let redacted = redactor.redact_for_display(output);
+    let lines: Vec<String> = redacted
+        .lines()
+        .map(chela_transport::text::sanitize_one_line)
+        .collect();
+    // B11 r2 (N1): redact again what the terminal will show, so a secret re-joined by a
+    // stripped character cannot print whole.
+    redactor.redact_for_display(&lines.join("\n"))
+}
+
+/// chela#1012 review: the observer a session runs with. `-v` (non-text output) adds a
+/// `VerboseObserver` writing to `verbose_out`, holding the SESSION's redactor.
+fn session_observer(
+    text_renderer: Option<&Arc<Mutex<TextRenderer>>>,
+    stream_observer: Box<dyn TurnObserver>,
+    verbose: bool,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+    verbose_out: SharedWriter,
+) -> Box<dyn TurnObserver> {
+    if let Some(renderer) = text_renderer {
+        // In text mode, StreamObserver still runs (writes to log-only emitter),
+        // and VerboseObserver is skipped (text mode IS the verbose output).
+        let text_observer: Box<dyn TurnObserver> = Box::new(TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: HashMap::new(),
+            redactor: secret_redactor.clone(),
+        });
+        Box::new(CompositeObserver {
+            a: stream_observer,
+            b: text_observer,
+        })
+    } else if verbose {
+        Box::new(CompositeObserver {
+            a: stream_observer,
+            b: Box::new(VerboseObserver::new(secret_redactor.clone(), verbose_out)),
+        })
+    } else {
+        stream_observer
+    }
 }
 
 impl VerboseObserver {
-    fn new() -> Self {
+    fn new(redactor: chela_context::redactor::SecretRedactor, out: SharedWriter) -> Self {
         use std::io::IsTerminal;
         let use_color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         let max_width = terminal_width().unwrap_or(120);
         Self {
             use_color,
             max_width,
+            redactor,
+            out,
         }
+    }
+
+    /// chela#1012 (B8): the tag and body of a tool-result line — the WHOLE output redacted
+    /// (known values + credential shapes) and made control-free, then cut to the width.
+    fn result_line(&self, output: &str, is_error: bool) -> (&'static str, String) {
+        let tag = if is_error { "[error] " } else { "[result] " };
+        let shown = display_safe(&self.redactor, output);
+        (tag, self.truncate(&shown, tag.len()).into_owned())
     }
 
     fn truncate<'a>(&self, s: &'a str, prefix_len: usize) -> std::borrow::Cow<'a, str> {
@@ -2236,9 +2298,13 @@ impl TurnObserver for VerboseObserver {
     }
 
     fn on_tool_result(&mut self, _id: &str, output: &str, is_error: bool) {
-        let tag = if is_error { "[error] " } else { "[result] " };
-        let body = self.truncate(output, tag.len());
-        eprintln!("{}{body}", self.dim(tag));
+        let (tag, body) = self.result_line(output, is_error);
+        let line = format!("{}{body}", self.dim(tag));
+        let mut out = self
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(out, "{line}");
     }
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
@@ -2371,9 +2437,21 @@ impl Drop for RendererGuard<'_> {
 
 /// Maps kernel turn callbacks onto text renderer calls, providing human-readable
 /// ANSI output when `--output-format text` is active (chela#226).
+/// chela#1014 review: a provider warning's text is off-process — one control/bidi-free line
+/// (defence in depth: the providers already sanitize what they emit).
+fn provider_warning_line(message: &str) -> String {
+    format!(
+        "[chela] provider warning: {}",
+        chela_transport::scrub::scrub_one_line(message)
+    )
+}
+
 struct TextObserver {
     renderer: Arc<Mutex<TextRenderer>>,
     tool_starts: HashMap<String, std::time::Instant>,
+    /// chela#1012: an error result's text is redacted (known values + credential shapes)
+    /// before the renderer previews and cuts it. Not an `Option`: no observer without one.
+    redactor: chela_context::redactor::SecretRedactor,
 }
 
 impl TurnObserver for TextObserver {
@@ -2391,7 +2469,16 @@ impl TurnObserver for TextObserver {
             .remove(id)
             .map(|start| start.elapsed())
             .unwrap_or_default();
-        lock_renderer(&self.renderer).render_tool_result(output, is_error, elapsed);
+        // chela#1012: redact the whole output first, so the renderer's 60-char cut never
+        // shows a prefix of a secret (B4/B10), and strip controls/bidi (chela#1014). Every
+        // size — the success `(N chars)` and the batch aggregate (addendum F) — counts the
+        // raw output, so those lines stay byte-identical (B7).
+        let shown = if is_error {
+            display_safe(&self.redactor, output)
+        } else {
+            String::new()
+        };
+        lock_renderer(&self.renderer).render_tool_result_shown(output, &shown, is_error, elapsed);
     }
     fn on_assistant_text(&mut self, text: &str) {
         lock_renderer(&self.renderer).render_message(text);
@@ -2454,7 +2541,7 @@ impl TurnObserver for TextObserver {
     /// chela#957: text mode's emitter is log-only, so the warning also gets
     /// a best-effort stderr line here.
     fn on_provider_warning(&mut self, message: &str) {
-        let _ = writeln!(std::io::stderr(), "[chela] provider warning: {message}");
+        let _ = writeln!(std::io::stderr(), "{}", provider_warning_line(message));
     }
     fn on_verify_started(&mut self, attempt: u32) {
         eprintln!("[verify] starting verification (attempt {attempt})");
@@ -4067,37 +4154,18 @@ fn build_runtime_with_emitter(
             None
         };
 
-    let observer: Box<dyn TurnObserver> = if let Some(ref renderer) = text_renderer {
-        let text_observer: Box<dyn TurnObserver> = Box::new(TextObserver {
-            renderer: renderer.clone(),
-            tool_starts: HashMap::new(),
-        });
-        // In text mode, StreamObserver still runs (writes to log-only emitter),
-        // and VerboseObserver is skipped (text mode IS the verbose output).
-        let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
-            emitter: emitter.clone(),
-            context_gauge: context_gauge.clone(),
-            usage: usage_ledger.clone(),
-        });
-        Box::new(CompositeObserver {
-            a: stream_observer,
-            b: text_observer,
-        })
-    } else {
-        let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
-            emitter: emitter.clone(),
-            context_gauge: context_gauge.clone(),
-            usage: usage_ledger.clone(),
-        });
-        if options.verbose {
-            Box::new(CompositeObserver {
-                a: stream_observer,
-                b: Box::new(VerboseObserver::new()),
-            })
-        } else {
-            stream_observer
-        }
-    };
+    let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
+        emitter: emitter.clone(),
+        context_gauge: context_gauge.clone(),
+        usage: usage_ledger.clone(),
+    });
+    let observer = session_observer(
+        text_renderer.as_ref(),
+        stream_observer,
+        options.verbose,
+        &secret_redactor,
+        Arc::new(Mutex::new(std::io::stderr())),
+    );
     runtime = runtime.with_observer(observer);
     runtime = runtime.with_context_window(model_context_window);
 
@@ -6758,8 +6826,8 @@ pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static s
 fn stderr_error_line(error_code: &str, message: &str) -> String {
     format!(
         "❌ [{}] {}",
-        chela_transport::text::sanitize_one_line(error_code),
-        chela_transport::text::sanitize_one_line(message)
+        chela_transport::scrub::scrub_one_line(error_code),
+        chela_transport::scrub::scrub_one_line(message)
     )
 }
 
@@ -7030,6 +7098,9 @@ mod tests {
         let line = super::stderr_error_line("provider_error", "x\x1b]52;c;ZXZpbA==\x07\ry\nz");
         assert_eq!(line, "❌ [provider_error] x]52;c;ZXZpbA== y z");
         assert!(!line.chars().any(char::is_control), "{line:?}");
+        // T17 (chela#1014): a bidi override cannot reorder the line either.
+        let line = super::stderr_error_line("provider_error", "ok \u{202E}gnp.exe\u{2066}");
+        assert_eq!(line, "❌ [provider_error] ok gnp.exe");
     }
 
     #[test]
@@ -10512,8 +10583,12 @@ truncated-stream gap"
     #[test]
     fn truncate_handles_multibyte_utf8() {
         let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
             use_color: false,
             max_width: 30,
+            redactor: chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::new(),
+            ),
         };
         let thai = "สวัสดีครับนี่คือข้อความภาษาไทยที่ยาวมาก";
         let result = observer.truncate(thai, 8);
@@ -10524,10 +10599,186 @@ truncated-stream gap"
     }
 
     #[test]
+    fn verbose_observer_redacts_before_truncate() {
+        // T8 (B8, AC4): `-v` redacts the WHOLE output first, then cuts it to the
+        // width — a secret straddling the cut shows no >=4-char fragment.
+        let secret = format!("v{}", "y".repeat(39));
+        let secrets: std::collections::HashMap<String, String> =
+            [("V".to_string(), secret.clone())].into_iter().collect();
+        let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 40,
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let ghp = format!("ghp_{}", "J".repeat(36));
+        for is_error in [true, false] {
+            let (tag, body) =
+                observer.result_line(&format!("{}{secret}", "e".repeat(20)), is_error);
+            assert_eq!(tag, if is_error { "[error] " } else { "[result] " });
+            assert!(!body.contains("yyyy"), "{body}");
+            let (_, body) = observer.result_line(&format!("{}{ghp}", "e".repeat(20)), is_error);
+            assert!(!body.contains("JJJJ") && !body.contains("ghp_"), "{body}");
+        }
+    }
+
+    /// A capture the `-v` observer writes into, readable after the call.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// T22 (chela#1012 review item 7): the session wiring with `-v` drives
+    /// `VerboseObserver::on_tool_result` with the SESSION's redactor — a known value, a
+    /// credential shape, and control/bidi bytes (item 3) never reach the writer.
+    #[test]
+    fn verbose_session_observer_writes_redacted_control_free_result() {
+        struct Nop;
+        impl chela_kernel::TurnObserver for Nop {}
+        let secret = format!("plain{}", "q".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("MY_SECRET".to_string(), secret.clone())]
+                .into_iter()
+                .collect();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let output = format!("\x1b]52;c;ZXZpbA==\x07 {secret} \u{202E}{ghp}\u{9b}31m\rX");
+        for verbose in [true, false] {
+            let capture = Capture::default();
+            let out: super::SharedWriter =
+                std::sync::Arc::new(std::sync::Mutex::new(capture.clone()));
+            let mut observer =
+                super::session_observer(None, Box::new(Nop), verbose, &redactor, out);
+            observer.on_tool_result("t1", &output, true);
+            let written = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+            if !verbose {
+                assert_eq!(written, "", "no -v, no verbose line");
+                continue;
+            }
+            assert!(written.starts_with("[error] "), "{written:?}");
+            assert!(written.contains("[REDACTED:"), "{written:?}");
+            assert!(
+                !written.contains(&secret) && !written.contains("KKKK"),
+                "{written:?}"
+            );
+            let body = written.trim_end_matches('\n');
+            assert!(!body.chars().any(char::is_control), "{written:?}");
+            assert!(!body.contains('\u{202E}'), "{written:?}");
+            assert_eq!(written.matches('\n').count(), 1, "one line: {written:?}");
+        }
+    }
+
+    fn redactor_of(pairs: &[(&str, &str)]) -> chela_context::redactor::SecretRedactor {
+        let secrets: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// B11 r2 T3 (N1, B2): a known value or token split by a stripped character is not
+    /// re-joined on the plain preview path nor on `-v` `[error]`/`[result]`; nor is a token
+    /// with a NUL after every character (UTF-16LE bytes).
+    #[test]
+    fn display_safe_rejoined_known_value_is_redacted() {
+        let known = "QAKnownSyntheticValue917234567";
+        let redactor = redactor_of(&[("K", known)]);
+        let tok = format!("ghp_{}", "J".repeat(36));
+        let utf16: String = format!("TOKEN={tok}")
+            .chars()
+            .flat_map(|c| [c, '\0'])
+            .collect();
+        let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 400,
+            redactor: redactor.clone(),
+        };
+        for sep in ["\u{200B}", "\u{0}"] {
+            let input = format!(
+                "fail: {}{sep}{} / {}{sep}{}",
+                &tok[..20],
+                &tok[20..],
+                &known[..9],
+                &known[9..]
+            );
+            for shown in [
+                super::display_safe(&redactor, &input),
+                observer.result_line(&input, true).1,
+                observer.result_line(&input, false).1,
+            ] {
+                assert!(
+                    !shown.contains(&tok) && !shown.contains(known),
+                    "{sep:?} {shown:?}"
+                );
+            }
+        }
+        for shown in [
+            super::display_safe(&redactor, &utf16),
+            observer.result_line(&utf16, false).1,
+        ] {
+            assert!(!shown.contains(&tok), "{shown:?}");
+        }
+    }
+
+    /// B11 r2 T4 (B3): a known value that itself holds a TAB or CR is still redacted — the
+    /// pre-sanitize pass stays (guards against sanitize-then-scrub only).
+    #[test]
+    fn display_safe_known_value_with_control_char_still_redacted() {
+        for known in ["abc\tdefSECRETvalue", "abc\rdefSECRETvalue"] {
+            let redactor = redactor_of(&[("K", known)]);
+            let shown = super::display_safe(&redactor, &format!("x {known} y"));
+            assert_eq!(shown, "x [REDACTED:K] y", "{known:?}");
+        }
+    }
+
+    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined; benign text
+    /// is unchanged by `display_safe`.
+    #[test]
+    fn display_safe_keeps_colour_split_and_benign_text() {
+        let redactor = redactor_of(&[]);
+        let half = "J".repeat(18);
+        assert_eq!(
+            super::display_safe(&redactor, &format!("ghp_{half}\u{1b}[31m{half}")),
+            format!("ghp_{half}[31m{half}")
+        );
+        let benign = "ไทย 👨\u{200D}💻 a\u{200C}b\nline two";
+        assert_eq!(super::display_safe(&redactor, benign), benign);
+    }
+
+    /// T23 (chela#1014 review item 1): a provider warning line is control/bidi-free.
+    #[test]
+    fn provider_warning_line_is_control_free() {
+        let line = super::provider_warning_line("x\x1b]52;c;ZXZpbA==\x07\ry\u{202E}z");
+        assert_eq!(line, "[chela] provider warning: x]52;c;ZXZpbA== yz");
+        // Addendum D: credential shapes are scrubbed on both stderr helpers.
+        let tok = format!("ghp_{}", "P".repeat(36));
+        assert_eq!(
+            super::provider_warning_line(&tok),
+            "[chela] provider warning: [REDACTED:github-token]"
+        );
+        assert_eq!(
+            super::stderr_error_line("e", &format!("bad {tok}")),
+            "❌ [e] bad [REDACTED:github-token]"
+        );
+    }
+
+    #[test]
     fn truncate_handles_emoji() {
         let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
             use_color: false,
             max_width: 10,
+            redactor: chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::new(),
+            ),
         };
         let emoji = "🎉🎊🎈🎁🎂🎄🎃🎅🤶🦌🍰🧁🥂🍾";
         let result = observer.truncate(emoji, 0);
@@ -10939,16 +11190,217 @@ truncated-stream gap"
         }
 
         fn recording_observer() -> (Arc<Mutex<TextRenderer>>, TextObserver) {
+            recording_observer_with(&[])
+        }
+
+        /// A recording observer whose redactor knows `known` as `(name, value)` secrets.
+        fn recording_observer_with(
+            known: &[(&str, &str)],
+        ) -> (Arc<Mutex<TextRenderer>>, TextObserver) {
             // `new()` (the only public constructor) colours only on a tty;
             // the asserts below match the text inside any colour codes.
             let mut renderer = TextRenderer::new();
             renderer.record_lines();
             let renderer = Arc::new(Mutex::new(renderer));
+            let secrets: std::collections::HashMap<String, String> = known
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
             let observer = TextObserver {
                 renderer: renderer.clone(),
                 tool_starts: std::collections::HashMap::new(),
+                redactor: chela_context::redactor::SecretRedactor::new(&secrets),
             };
             (renderer, observer)
+        }
+
+        /// chela#1012: the recorded lines after one tool call whose result is `output`.
+        fn error_preview(observer_known: &[(&str, &str)], output: &str, is_error: bool) -> String {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer_with(observer_known);
+            observer.on_tool_call("t1", "bash", r#"{"command":"x"}"#);
+            observer.on_tool_result("t1", output, is_error);
+            let lines = renderer.lock().unwrap().recorded_lines().to_vec();
+            lines.join("\n")
+        }
+
+        /// chela#1012 (AC1): no window of `min` chars of `secret` appears in `shown`.
+        fn assert_no_fragment(shown: &str, secret: &str, min: usize) {
+            let chars: Vec<char> = secret.chars().collect();
+            for start in 0..=chars.len().saturating_sub(min) {
+                let frag: String = chars[start..start + min].iter().collect();
+                assert!(
+                    !shown.contains(&frag),
+                    "fragment {frag:?} leaked in {shown:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn text_observer_error_preview_redacts_known_value() {
+            // T1 (B1): a non-pattern known value is replaced by the known-value pass.
+            let secret = format!("plain{}", "q".repeat(20));
+            let shown = error_preview(&[("MY_SECRET", &secret)], &format!("boom {secret}"), true);
+            assert!(!shown.contains(&secret), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+        }
+
+        #[test]
+        fn text_observer_error_preview_redacts_github_token_shape() {
+            // T2 (B2, AC2): an empty redactor still scrubs the ghp_/github_pat_ shapes.
+            let ghp = format!("ghp_{}", "A".repeat(36));
+            let shown = error_preview(&[], &format!("auth failed: {ghp}"), true);
+            assert_no_fragment(&shown, &ghp, 4);
+            let pat = format!("github_pat_{}", "B".repeat(40));
+            let shown = error_preview(&[], &format!("x {pat}"), true);
+            assert!(!shown.contains(&"B".repeat(8)), "{shown}");
+        }
+
+        #[test]
+        fn text_observer_error_preview_redacts_bearer_and_auth_header() {
+            // T3 (B3): bearer and Authorization header values never show.
+            let tok = format!("tok{}", "Z".repeat(30));
+            let shown = error_preview(&[], &format!("Authorization: Bearer {tok}"), true);
+            assert!(!shown.contains(&"Z".repeat(8)), "{shown}");
+            let shown = error_preview(&[], &format!("curl -H 'authorization: {tok}'"), true);
+            assert!(!shown.contains(&"Z".repeat(8)), "{shown}");
+        }
+
+        #[test]
+        fn error_preview_secret_straddling_cut_never_shows_prefix() {
+            // T4 (B4): a 40-char known secret starting at char 50 straddles the
+            // renderer's 60-char cut — no >=4-char fragment of it may show.
+            let secret = format!("k{}", "w".repeat(39));
+            let output = format!("{}{secret} tail", "e".repeat(50));
+            let shown = error_preview(&[("K", &secret)], &output, true);
+            assert_no_fragment(&shown, &secret, 4);
+            // The same for a pattern-only shape (empty redactor).
+            let ghp = format!("ghp_{}", "C".repeat(36));
+            let output = format!("{}{ghp}", "e".repeat(50));
+            let shown = error_preview(&[], &output, true);
+            assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        #[test]
+        fn error_preview_multibyte_near_cut_is_char_safe() {
+            // T6 (B6): Thai text around a redacted token near the cut renders without panic.
+            let ghp = format!("ghp_{}", "D".repeat(36));
+            let output = format!("{}{ghp}ทดสอบ", "ก".repeat(55));
+            let shown = error_preview(&[], &output, true);
+            assert!(shown.contains("ก"), "{shown}");
+            assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        #[test]
+        fn text_observer_success_line_unchanged() {
+            // T7 (B7): a success result counts the RAW output's chars (no redaction shift).
+            let ghp = format!("ghp_{}", "E".repeat(36));
+            let output = format!("ok {ghp}");
+            let shown = error_preview(&[], &output, false);
+            let want = format!("({} chars)", output.chars().count());
+            assert!(shown.contains(&want), "{shown}");
+            assert!(!shown.contains("ghp_"), "{shown}");
+        }
+
+        #[test]
+        fn error_preview_second_secret_shifted_into_window_redacted() {
+            // T10 (B10): redacting a long first secret pulls a second one into
+            // the 60-char window — the second is redacted too.
+            let first = format!("ghp_{}", "F".repeat(36));
+            let second = format!("ghp_{}", "G".repeat(36));
+            let output = format!("{first} {second}");
+            let shown = error_preview(&[], &output, true);
+            assert_no_fragment(&shown, &first, 4);
+            assert_no_fragment(&shown, &second, 4);
+        }
+
+        #[test]
+        fn text_observer_empty_error_output_unchanged() {
+            // T12 (B12): an empty error output renders the same empty reason.
+            let shown = error_preview(&[], "", true);
+            assert!(shown.contains("\"\""), "{shown}");
+        }
+
+        #[test]
+        fn error_preview_strips_controls_after_redaction() {
+            // T24 (chela#1014 review item 3): an OSC 52 / bidi / C1 first line cannot drive
+            // the terminal; the redaction marker survives; only the first line is shown.
+            let ghp = format!("ghp_{}", "M".repeat(36));
+            let output = format!("\x1b]52;c;ZXZpbA==\x07 \u{202E}{ghp}\u{9b}\rX\nsecond line");
+            let shown = error_preview(&[], &output, true);
+            let last = shown.lines().last().unwrap();
+            assert!(
+                last.contains("]52;c;ZXZpbA== [REDACTED:github-token] X"),
+                "{last:?}"
+            );
+            assert!(
+                !shown.contains('\x1b') && !shown.contains('\x07'),
+                "{shown:?}"
+            );
+            assert!(
+                !shown.contains('\u{202E}') && !shown.contains('\u{9b}'),
+                "{shown:?}"
+            );
+            assert!(!shown.contains("second line"), "{shown:?}");
+            // Addendum C: a lone CR (not a `.lines()` break) cannot rewind the line.
+            assert!(!shown.contains('\r'), "{shown:?}");
+        }
+
+        /// T28 (chela#1012 addendum F, codex QA r1 #6): a batch-suppressed run's size counts
+        /// the RAW outputs, as base did — redacting the preview must not shrink it.
+        #[test]
+        fn batch_suppressed_size_counts_raw_output() {
+            use chela_kernel::TurnObserver;
+            let ghp = format!("ghp_{}", "N".repeat(36));
+            let output = format!("{} {ghp}\n", "e".repeat(30)).repeat(40);
+            let kb_line = |lines: Vec<String>| {
+                lines
+                    .into_iter()
+                    .find(|l| l.contains("KB total"))
+                    .expect("batch summary line")
+            };
+            let (renderer, mut observer) = recording_observer_with(&[]);
+            for i in 0..5 {
+                let id = format!("t{i}");
+                observer.on_tool_call(&id, "bash", r#"{"command":"x"}"#);
+                observer.on_tool_result(&id, &output, true);
+            }
+            observer.on_tool_call("t9", "read_file", r#"{"path":"x"}"#);
+            let got = kb_line(renderer.lock().unwrap().recorded_lines().to_vec());
+            let mut base = TextRenderer::new();
+            base.record_lines();
+            for _ in 0..5 {
+                base.render_tool_call("bash", r#"{"command":"x"}"#);
+                base.render_tool_result(&output, true, std::time::Duration::ZERO);
+            }
+            base.render_tool_call("read_file", r#"{"path":"x"}"#);
+            let want = kb_line(base.recorded_lines().to_vec());
+            let size = |l: &str| l[l.find('(').unwrap()..l.find("KB").unwrap()].to_string();
+            assert_eq!(size(&got), size(&want), "{got} vs {want}");
+            assert!(
+                want.contains(&format!(
+                    "({:.1}KB",
+                    (3 * output.chars().count()) as f64 / 1024.0
+                )),
+                "{want}"
+            );
+        }
+
+        #[test]
+        fn suppressed_error_prints_no_content() {
+            // T13 (B13): a batch-suppressed error result prints no content at all.
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer();
+            let ghp = format!("ghp_{}", "H".repeat(36));
+            for i in 0..5 {
+                let id = format!("t{i}");
+                observer.on_tool_call(&id, "bash", &format!(r#"{{"command":"cat f{i}"}}"#));
+                observer.on_tool_result(&id, &format!("fail {ghp}"), true);
+            }
+            observer.on_tool_call("z", "read_file", r#"{"path":"x"}"#);
+            let shown = renderer.lock().unwrap().recorded_lines().join("\n");
+            assert!(!shown.contains("ghp_"), "{shown}");
+            assert!(!shown.contains(&"H".repeat(4)), "{shown}");
         }
 
         #[test]

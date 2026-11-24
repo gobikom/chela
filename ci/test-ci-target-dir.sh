@@ -499,6 +499,13 @@ if run cap-T18-xpg-echo-ok 0 BASHOPTS=xpg_echo GITHUB_ACTIONS=true RUNNER_NAME="
   else fail "cap-T18-xpg-echo-ok: export or log changed under xpg_echo: $OUT"; fi
 fi
 
+# chela#1014 (plan T18): a bare C1 byte (0x9b CSI, 0x85 NEL) not led by 0xc2, and an overlong
+# form of 0x9b, are not well-formed UTF-8 — each byte shows as a visible \xHH; Thai is kept.
+STRAY=$'ไทย\x9bก\x85ข\xe0\x82\x9bค'
+if run local-1014-stray-c1 1 CARGO_TARGET_DIR="/x$STRAY"; then
+  exact_line local-1014-stray-c1 '::error::CARGO_TARGET_DIR is set (/xไทย\x9bก\x85ข\xe0\x82\x9bค) outside GitHub Actions; a local gate run builds into its own checkout'"'"'s target/, never a dir another run can share'
+fi
+
 # T19: a GITHUB_ENV path carrying LF (bash would name it raw in its own redirection error) is
 # refused before any redirection: one exact ::error:: line, nothing on stderr, nothing written.
 fresh_cap_case

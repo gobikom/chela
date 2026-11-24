@@ -2146,16 +2146,36 @@ fn agent_interleaved_calls_on_one_stream_are_never_priced_exactly() {
         delta(2000),
         delta(7000)
     );
+    // chela#1017 (T21): Opus restarts with the SAME id while shared — still two open
+    // messages, so two stops close the shared stream and a later Sonnet call on the same
+    // key is its own, exactly priced call (not swallowed as a third usage-missing one).
+    let sonnet = format!(
+        "{}; {}; {stop}",
+        start("s", "claude-sonnet-5-5", 10_000),
+        delta(2000)
+    );
+    let restart = format!(
+        "{haiku}; {opus}; {opus}; {}; {stop}; {}; {stop}; {sonnet}; {SYNTHETIC_TEXT}; {result}",
+        delta(2000),
+        delta(7000)
+    );
     let got = fake_turns(
         "interleaved",
         vec![
             ("no-early-content", format!("{haiku}; {rest}")),
             ("early-content", format!("{haiku}; {block}; {rest}")),
+            ("same-id-restart", restart),
         ],
     );
     let want = vec![
         ("no-early-content", (2, 2), None, false),
         ("early-content", (2, 2), None, false),
+        (
+            "same-id-restart",
+            (3, 2),
+            nano(builtin_price("claude-sonnet-5-5", 10_000, 2_000)),
+            false,
+        ),
     ];
     assert_eq!(got, want);
 }

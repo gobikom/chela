@@ -367,7 +367,10 @@ fn fold_fallback_groups(
                     added += 1;
                 }
                 Err(warning) => {
-                    eprintln!("[fallback] skipping {fb_model}: {warning}");
+                    eprintln!(
+                        "[fallback] skipping {fb_model}: {}",
+                        chela_transport::scrub::scrub_one_line(&warning.to_string())
+                    );
                 }
             }
         }

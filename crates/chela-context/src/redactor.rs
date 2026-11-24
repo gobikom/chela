@@ -1,3 +1,5 @@
+pub use chela_transport::scrub::pattern_scrub;
+use chela_transport::scrub::{pattern_spans, replace_spans, Span};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,6 +47,26 @@ impl SecretRedactor {
             }
         }
         result
+    }
+
+    /// chela#1012: the redaction for text shown on a terminal — known values and
+    /// well-known credential shapes ([`pattern_scrub`]), both found on the ORIGINAL text,
+    /// overlapping spans merged and replaced once. A known value's name wins when it covers
+    /// the whole merged span; a short known value inside a token can no longer hide the
+    /// token's remainder from the pattern pass. The pattern pass runs even when no secret
+    /// is loaded. Callers redact the whole text BEFORE any truncation, so no prefix of a
+    /// secret survives a cut.
+    #[must_use]
+    pub fn redact_for_display(&self, text: &str) -> String {
+        let mut spans = pattern_spans(text);
+        for (key, value) in self.entries.iter() {
+            spans.extend(text.match_indices(value.as_str()).map(|(at, _)| Span {
+                range: at..at + value.len(),
+                label: key.clone(),
+                known: true,
+            }));
+        }
+        replace_spans(text, spans)
     }
 
     /// Redact, then — if the capture is incomplete — conservatively truncate
@@ -258,5 +280,173 @@ mod tests {
     fn empty_value_filtered() {
         let r = SecretRedactor::new(&secrets(&[("EMPTY", "")]));
         assert!(r.is_empty());
+    }
+
+    /// chela#1012 T0: every credential-shape pattern compiles.
+    #[test]
+    fn credential_patterns_compile() {
+        assert_eq!(pattern_scrub("ghp_x"), "ghp_x");
+    }
+
+    /// chela#1012 addendum A (codex QA r1 #1): a known value equal to the first 6 chars of
+    /// a token must not uncover the token's other 34 — spans are found on the original
+    /// text and merged. A known value covering the whole match keeps its name.
+    #[test]
+    fn display_redaction_known_prefix_cannot_hide_token() {
+        let tok = format!("ghp_{}", "J".repeat(36));
+        let r = SecretRedactor::new(&secrets(&[("PREFIX", &tok[..6])]));
+        let out = r.redact_for_display(&format!("x {tok} y"));
+        assert_eq!(out, "x [REDACTED:github-token] y");
+        assert!(!out.contains("JJ"), "{out}");
+        assert_eq!(
+            r.redact_for_display("solo ghp_JJ"),
+            "solo [REDACTED:PREFIX]"
+        );
+    }
+
+    /// T26 (chela#1012 review item 4): quoted header names/values and the `token` scheme.
+    #[test]
+    fn display_redaction_quoted_auth_headers() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let v = "Q".repeat(40);
+        let cases = [
+            format!(r#"{{"x-api-key":"{v}"}}"#),
+            format!("{{'X-Api-Key': '{v}'}}"),
+            format!(r#"{{"private-token": "{v}"}}"#),
+            format!(r#"headers={{"Authorization": "token {v}"}}"#),
+            format!(r#"authorization="{v}""#),
+            format!(r#"Authorization : "{v}""#),
+            format!("git said: token {v}"),
+        ];
+        for input in cases {
+            let out = r.redact_for_display(&input);
+            assert!(!out.contains("QQQQ"), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+        }
+        // The quotes around the value stay, so the structure still reads.
+        assert_eq!(
+            r.redact_for_display(&format!(r#"{{"x-api-key":"{v}"}}"#)),
+            r#"{"x-api-key":"[REDACTED:auth-header]"}"#
+        );
+    }
+
+    /// T27 (chela#1012 review item 5): the private-key BODY goes too — multi-line, a
+    /// one-line `\n`-escaped key with no END marker, and a PGP block.
+    #[test]
+    fn display_redaction_private_key_body() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let body = "MHcCAQEEI".to_string() + &"b".repeat(40);
+        let cases = [
+            (
+                format!("pre\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n{body}\n-----END RSA PRIVATE KEY-----\npost"),
+                "pre\n[REDACTED:private-key]\npost".to_string(),
+            ),
+            (
+                format!(r#"PRIVATE_KEY="-----BEGIN EC PRIVATE KEY-----\n{body}\n"#),
+                r#"PRIVATE_KEY="[REDACTED:private-key]"#.to_string(),
+            ),
+            (
+                format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{body}\n-----END PGP PRIVATE KEY BLOCK----- tail"),
+                "[REDACTED:private-key] tail".to_string(),
+            ),
+        ];
+        for (input, want) in cases {
+            let out = r.redact_for_display(&input);
+            assert_eq!(out, want, "{input}");
+            assert!(!out.contains("MHcCAQ"), "{out}");
+        }
+    }
+
+    /// chela#1012 T5 (B5) + B2/B3 shapes: with no secrets.yaml loaded the pattern pass
+    /// still runs. Fixtures are fake shapes built at runtime, never real values.
+    #[test]
+    fn display_redaction_runs_patterns_with_empty_redactor() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let a36 = "A".repeat(36);
+        let cases = [
+            (format!("tok ghp_{a36} x"), "tok [REDACTED:github-token] x"),
+            // Glued to preceding word chars (B4): still matched.
+            (format!("eeeghp_{a36}"), "eee[REDACTED:github-token]"),
+            (format!("github_pat_{a36}_{a36}"), "[REDACTED:github-token]"),
+            (
+                format!("glpat-{}", "b".repeat(20)),
+                "[REDACTED:gitlab-token]",
+            ),
+            (format!("key sk-ant-{a36}."), "key [REDACTED:api-key]."),
+            (format!("xoxb-{}", "1".repeat(12)), "[REDACTED:slack-token]"),
+            ("AKIAABCDEFGHIJKLMNOP".to_string(), "[REDACTED:aws-key-id]"),
+            (
+                format!("-H \"Authorization: Bearer {a36}\" next"),
+                "-H \"Authorization: [REDACTED:auth-header]\" next",
+            ),
+            (
+                format!("got bearer {a36} back"),
+                "got bearer [REDACTED:auth] back",
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----".to_string(),
+                "[REDACTED:private-key]",
+            ),
+            (
+                format!("eyJ{0}.eyJ{0}.{0}", "x".repeat(10)),
+                "[REDACTED:jwt]",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(r.redact_for_display(&input), want, "{input}");
+        }
+    }
+
+    /// chela#1012 T9 (B9): benign lines are untouched — no false positive.
+    #[test]
+    fn display_redaction_leaves_benign_lines() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for line in [
+            "tool `x` is not enabled",
+            "invalid token",
+            "Authorization required",
+            "error: 401 Unauthorized — Authorization",
+            "import sk-learn as skl",
+            "postgres://localhost/db",
+            "https://github.com/o/r.git",
+            "ghp_short",
+            "Bearer token missing",
+            "สวัสดีครับ — em dash",
+            "",
+        ] {
+            assert_eq!(r.redact_for_display(line), line, "{line}");
+        }
+    }
+
+    /// chela#1012 T11 (B11) + T1u (B1): the known-value pass runs first, so its marker
+    /// wins over a pattern; a second pass is a no-op.
+    #[test]
+    fn display_redaction_idempotent_and_known_marker_wins() {
+        let tok = format!("ghp_{}", "Z".repeat(36));
+        let r = SecretRedactor::new(&secrets(&[("GH_TOKEN", &tok), ("DB", "hunter2pw")]));
+        let once = r.redact_for_display(&format!("push {tok} with hunter2pw"));
+        assert_eq!(once, "push [REDACTED:GH_TOKEN] with [REDACTED:DB]");
+        assert_eq!(r.redact_for_display(&once), once);
+        let shaped = pattern_scrub(&format!("a ghp_{} b", "Q".repeat(30)));
+        assert_eq!(pattern_scrub(&shaped), shaped);
+    }
+
+    /// chela#1012 T14 (B14): URL userinfo goes, scheme and host stay readable.
+    #[test]
+    fn display_redaction_url_userinfo_keeps_host() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let pw = "b".repeat(24);
+        assert_eq!(
+            r.redact_for_display(&format!("https://x-access-token:{pw}@github.com/o/r")),
+            "https://[REDACTED:userinfo]@github.com/o/r"
+        );
+        assert_eq!(
+            r.redact_for_display(&format!("fatal: https://{}@github.com/o/r", "t".repeat(40))),
+            "fatal: https://[REDACTED:userinfo]@github.com/o/r"
+        );
+        assert_eq!(
+            r.redact_for_display("postgres://user:pass@localhost/db"),
+            "postgres://[REDACTED:userinfo]@localhost/db"
+        );
     }
 }

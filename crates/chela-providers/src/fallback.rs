@@ -43,6 +43,17 @@ use chela_kernel::{
 
 use crate::provider::ProviderKind;
 
+/// chela#1014: provider/credential error text is off-process — fold it onto one
+/// control- and bidi-free line before it reaches stderr.
+fn one_line(text: &impl std::fmt::Display) -> String {
+    let line = chela_transport::scrub::scrub_one_line(&text.to_string());
+    // Review item 2: an all-control text must not print as an empty `()` diagnostic.
+    match line.trim() {
+        "" => "<unprintable error text>".to_string(),
+        _ => line,
+    }
+}
+
 /// Total attempts per model per `stream()` call: 3 attempts = 2 sleeps.
 const DEFAULT_MAX_ATTEMPTS: usize = 3;
 /// First backoff between attempts of one model; doubles per attempt.
@@ -356,7 +367,8 @@ impl FallbackApiClient {
             Err(error) => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[chela] WARNING: ignoring CHELA_AUTH_BACKOFF_SECS: {error}"
+                    "[chela] WARNING: ignoring CHELA_AUTH_BACKOFF_SECS: {}",
+                    one_line(&error)
                 );
                 self
             }
@@ -530,8 +542,9 @@ impl FallbackApiClient {
                 auth_retry += 1;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[chela] auth failed on {name} ({error}) — retrying same model in {secs}s \
+                    "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
                      ({auth_retry}/{})",
+                    one_line(&error),
                     self.auth_backoff_secs.len()
                 );
                 // chela#927: taken BEFORE the wait, so a refresh by another
@@ -547,7 +560,8 @@ impl FallbackApiClient {
                     Err(reload) => {
                         let _ = writeln!(
                             std::io::stderr(),
-                            "[chela] WARNING: credential reload failed for {name}: {reload}"
+                            "[chela] WARNING: credential reload failed for {name}: {}",
+                            one_line(&reload)
                         );
                     }
                     Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
@@ -596,6 +610,7 @@ impl FallbackApiClient {
                     "[chela] rate limited on {provider}/{name} ({error}) — retry \
                      {rate_limit_retries}/{max} in {secs}s ({source})",
                     provider = provider_name_for_model(&name),
+                    error = one_line(&error),
                     max = self.rate_limit_max_retries,
                     secs = wait.as_secs(),
                 );
@@ -680,14 +695,16 @@ impl ApiClient for FallbackApiClient {
                             active_failed = true;
                             let _ = writeln!(
                                 std::io::stderr(),
-                                "[chela] WARNING: credential reload failed for ACTIVE model {}: {error}",
-                                model.model_name
+                                "[chela] WARNING: credential reload failed for ACTIVE model {}: {}",
+                                model.model_name,
+                                one_line(&error)
                             );
                         } else {
                             let _ = writeln!(
                                 std::io::stderr(),
-                                "[chela] WARNING: credential reload failed for {}: {error}",
-                                model.model_name
+                                "[chela] WARNING: credential reload failed for {}: {}",
+                                model.model_name,
+                                one_line(&error)
                             );
                         }
                         last_error = Some(error);
@@ -774,7 +791,8 @@ impl ApiClient for FallbackApiClient {
         if let Err(error) = self.groups[group].models[model].client.reload_credentials() {
             let _ = writeln!(
                 std::io::stderr(),
-                "[chela] WARNING: credential refresh on switch to {name} failed: {error}"
+                "[chela] WARNING: credential refresh on switch to {name} failed: {}",
+                one_line(&error)
             );
         }
         Ok(name)
@@ -996,6 +1014,24 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// T25 (chela#1014 review item 2): an all-control/bidi error text prints a fixed
+    /// phrase, never an empty `()`; ordinary text is kept, folded onto one line.
+    #[test]
+    fn one_line_names_unprintable_error_text() {
+        assert_eq!(
+            one_line(&"\u{1b}\u{7}\u{202E}\r\n \u{200B}"),
+            "<unprintable error text>"
+        );
+        assert_eq!(one_line(&""), "<unprintable error text>");
+        assert_eq!(one_line(&"429 slow\ndown"), "429 slow down");
+        // Addendum D: a provider error body's credential is scrubbed too.
+        let tok = format!("ghp_{}", "F".repeat(36));
+        assert_eq!(
+            one_line(&format!("401 {tok}\u{2028}x")),
+            "401 [REDACTED:github-token] x"
+        );
+    }
     use std::sync::{Arc, Mutex};
     use std::thread;
 

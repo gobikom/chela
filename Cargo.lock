@@ -216,6 +216,7 @@ dependencies = [
 name = "chela-context"
 version = "1.48.0"
 dependencies = [
+ "chela-transport",
  "libc",
  "rusqlite",
  "serde",
@@ -280,6 +281,7 @@ dependencies = [
  "chela-context",
  "chela-kernel",
  "chela-rpc",
+ "chela-transport",
  "futures-util",
  "libc",
  "reqwest",
@@ -326,6 +328,7 @@ dependencies = [
  "chela-providers",
  "chela-rpc",
  "chela-store",
+ "chela-transport",
  "futures-util",
  "glob",
  "libc",
@@ -344,6 +347,7 @@ name = "chela-transport"
 version = "1.48.0"
 dependencies = [
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
