@@ -1528,6 +1528,34 @@ mod tests {
         assert!(plain(&b).contains("pwd"));
     }
 
+    /// B16 T6 (chela#1042, deviation recorded in the plan report): the TUI renders what the
+    /// wire carries. chela-tui has no runtime dependency on chela-transport (unix-only
+    /// dev-dependency, see Cargo.toml), so it cannot call `pattern_scrub`; redaction is the
+    /// PRODUCER's job (`StreamObserver` redacts `tool_call.input` and `tool_result.output`).
+    /// This pins both halves: a redacted event renders its marker, and an event that still
+    /// carried a token would render it, which is why the producer test T1/T3 exists.
+    #[test]
+    fn tui_renders_tool_events_verbatim_so_redaction_is_the_producers_job() {
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let mut live = Live::default();
+        let redacted_call = line(
+            r#"{"type":"tool_call","id":"1","name":"bash","input":"{\"command\":\"echo [REDACTED:github-token]\"}"}"#,
+            &mut live,
+        );
+        assert!(plain(&redacted_call).contains("[REDACTED:github-token]"));
+        let redacted_result = line(
+            r#"{"type":"tool_result","id":"1","output":"[REDACTED:github-token]","is_error":false}"#,
+            &mut live,
+        );
+        assert!(plain(&redacted_result).contains("[REDACTED:github-token]"));
+        let raw = line(
+            &serde_json::json!({"type":"tool_result","id":"2","output":ghp,"is_error":false})
+                .to_string(),
+            &mut live,
+        );
+        assert!(plain(&raw).contains(&ghp), "documents current behaviour");
+    }
+
     #[test]
     fn unknown_event_type_falls_back_to_a_bracketed_name_not_a_panic() {
         let mut live = Live::default();

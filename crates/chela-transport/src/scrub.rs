@@ -28,7 +28,7 @@ pub struct Span {
 /// heuristic is deliberately absent: it matches source code and fixtures far more than
 /// secrets. The GitHub/GitLab/Slack/AWS prefixes are distinctive enough to match mid-word,
 /// so a token glued to the surrounding text does not escape.
-const PATTERNS: [(&str, &str); 13] = [
+const PATTERNS: [(&str, &str); 17] = [
     // `_` in the run (B11 r2, N3): back-to-back tokens become one span.
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "github-token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github-token"),
@@ -42,22 +42,27 @@ const PATTERNS: [(&str, &str); 13] = [
     ),
     (r"sk-[A-Za-z0-9]{20,}", "api-key"),
     (r"xox[abposr]-[A-Za-z0-9\-]{10,}", "slack-token"),
-    (r"(?:AKIA|ASIA)[A-Z0-9]{16}", "aws-key-id"),
+    // One optional extra character: a 17th upper-case/digit means the run is a longer word
+    // (`ASIAPACIFIC…`), not a key id ([`pattern_spans`] drops that match).
+    (r"(?:AKIA|ASIA)[A-Z0-9]{16}[A-Z0-9]?", "aws-key-id"),
     // An optional quote closes the name and opens the value (JSON, a Python dict,
     // `name="v"`), and whitespace may precede the separator. A quote may be
     // backslash-escaped (JSON inside a JSON string), so the value also ends at a backslash.
     (
-        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*[:=]\s*\\?["']?(?P<s>[^\s"'\\][^"'\\\r\n]*)"#,
+        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])\s*\\?["']?(?P<s>[^\s"'\\][^"'\\\r\n]*)"#,
         "auth-header",
     ),
+    // `[ \t]+`, not `\s+`: a value on the next line is not this keyword's value. A quote
+    // (possibly backslash-escaped) may open the value. [`pattern_spans`] keeps a `token`
+    // match only when its value looks like a key.
     (
-        r"(?i)\b(?:bearer|basic|token)\s+(?P<s>[A-Za-z0-9._~+/=\-]{16,})",
+        r#"(?i)\b(?P<k>bearer|basic|token)[ \t]+\\?["']?(?P<s>[A-Za-z0-9._~+/=\-]{16,})"#,
         "auth",
     ),
     // The whole key — through its END marker, or to the end of the text when there is
     // none (a one-line `\n`-escaped or cut-off key) — PGP blocks included.
     (
-        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
+        r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
         "private-key",
     ),
     (
@@ -68,10 +73,26 @@ const PATTERNS: [(&str, &str); 13] = [
         r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]+",
         "jwt",
     ),
+    (r"xapp-[A-Za-z0-9\-]{10,}", "slack-token"),
+    (r"gl(?:ptt|dt|rt)-[A-Za-z0-9_\-]{20,}", "gitlab-token"),
+    // Only the value goes; the name stays readable.
+    (
+        r#"(?i)\baws_secret_access_key\\?["']?\s*[:=]\s*\\?["']?(?P<s>[A-Za-z0-9/+=]{40})"#,
+        "aws-secret",
+    ),
+    // A PuTTY key file: through the `Private-MAC:` line, or to the end of the text.
+    (
+        r"PuTTY-User-Key-File-\d+:(?s:.*?)(?:Private-MAC:[^\r\n]*|\z)",
+        "private-key",
+    ),
 ];
 
 /// Index of the bare glued `sk-` pattern in [`PATTERNS`].
 const GLUED_SK: usize = 5;
+/// Index of the `(?:AKIA|ASIA)` key-id pattern in [`PATTERNS`].
+const AWS_KEY_ID: usize = 7;
+/// Index of the `bearer|basic|token` pattern in [`PATTERNS`].
+const AUTH_WORD: usize = 9;
 
 fn patterns() -> &'static [(Regex, &'static str)] {
     static COMPILED: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
@@ -83,12 +104,38 @@ fn patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
-/// A bare `sk-` run glued to a word is a key only when it carries an uppercase letter or
-/// a digit — `task-abcdefghijklmnopqrstu` is prose, `xsk-AbC…` is not.
-fn glued_sk_is_key(m: &str) -> bool {
-    m[3..]
+/// A bare `sk-` run glued to a word is a key when (a) the run carries an uppercase letter,
+/// (b) the `sk-` follows a percent-escape (`key%3Dsk-…`, a URL-encoded `key=`), or (c) the
+/// run carries an ASCII digit and the character before `sk-` is not an ASCII vowel. English
+/// words ending in `-sk` (task, subtask, disk, desk, risk, mask, kiosk, dusk) have a vowel
+/// there: `subtask-0123…abcdef` and `task-abcdefghijklmnopqrstu` are prose, `xsk-0123…` and
+/// `xsk-AbC…` are not.
+fn glued_sk_is_key(text: &str, m: &regex::Match<'_>) -> bool {
+    let run = &m.as_str()[3..];
+    if run.chars().any(|c| c.is_ascii_uppercase()) {
+        return true;
+    }
+    let before = &text.as_bytes()[..m.start()];
+    if before.len() >= 3
+        && before[before.len() - 3] == b'%'
+        && before[before.len() - 2].is_ascii_hexdigit()
+        && before[before.len() - 1].is_ascii_hexdigit()
+    {
+        return true;
+    }
+    run.chars().any(|c| c.is_ascii_digit())
+        && before
+            .last()
+            .is_some_and(|b| !matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u'))
+}
+
+/// The bare keyword `token` is followed by a key only when the value has a digit or an
+/// upper-case letter (it is not all lower-case); `token authentication-flow` is prose. An
+/// all-upper run counts (an existing chela-context test pins `token QQQQ…` as redacted).
+fn token_value_is_key(value: &str) -> bool {
+    value
         .chars()
-        .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
 }
 
 /// Every credential-shape span in `text`, on the original bytes.
@@ -100,7 +147,19 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
             let m = caps
                 .name("s")
                 .unwrap_or_else(|| caps.get(0).expect("group 0"));
-            if i == GLUED_SK && !glued_sk_is_key(m.as_str()) {
+            if i == GLUED_SK && !glued_sk_is_key(text, &m) {
+                continue;
+            }
+            // A 17th key-id character: a longer word, not an AWS key id.
+            if i == AWS_KEY_ID && m.as_str().len() > 20 {
+                continue;
+            }
+            if i == AUTH_WORD
+                && caps
+                    .name("k")
+                    .is_some_and(|k| k.as_str().eq_ignore_ascii_case("token"))
+                && !token_value_is_key(m.as_str())
+            {
                 continue;
             }
             spans.push(Span {
@@ -324,5 +383,124 @@ mod tests {
         let tok = format!("ghp_{}", "K".repeat(36));
         let line = scrub_one_line(&format!("err\u{2028}{tok}\r\u{1b}[2Jx\u{00AD}y"));
         assert_eq!(line, "err [REDACTED:github-token] [2Jxy");
+    }
+
+    /// B16 T7 (AC7, chela#1050): every S1-S5 vector is a pair — one that must go, one that
+    /// must stay. Fake shapes built at runtime.
+    fn stays(input: &str) {
+        assert_eq!(pattern_scrub(input), input, "{input}");
+    }
+
+    fn goes(input: &str, needle: &str) {
+        let out = pattern_scrub(input);
+        assert!(!out.contains(needle), "{input} -> {out}");
+        assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+    }
+
+    #[test]
+    fn s1_bearer_basic_token_do_not_cross_a_newline_and_token_needs_a_key_shape() {
+        // A value on the NEXT line is not this keyword's value.
+        stays("the bearer\nabcdefghijklmnopqrstuvwxyz is prose");
+        stays("basic\nabcdefghijklmnopqrstuvwxyz");
+        goes(
+            "bearer \t abcdefghijklmnopqrstuvwxyz",
+            "abcdefghijklmnopqrstuvwxyz",
+        );
+        // `token` alone: prose stays, a key-shaped run goes.
+        stays("token authentication-flow");
+        goes("token abcDEF0123456789xyz", "abcDEF0123456789xyz");
+        goes("token 0123456789abcdefghij", "0123456789abcdefghij");
+        // `bearer` / `basic` keep the old rule.
+        goes("Bearer authentication-flow-x", "authentication-flow-x");
+    }
+
+    #[test]
+    fn s2_glued_sk_needs_uppercase_percent_escape_or_digit_after_a_non_vowel() {
+        goes(
+            "xsk-0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
+        );
+        stays("disk-0123456789abcdef0123456789abcdef");
+        stays("desk-0123456789abcdef0123456789abcdef");
+        stays("kiosk-0123456789abcdef0123456789abcdef");
+        stays("TASK-0123456789abcdef0123456789abcdef");
+        stays("subtask-0123456789abcdef0123456789abcdef");
+        stays("task-20261124T101500-1234567890");
+        stays("subtask-abcdefghijklmnopqrstuvwxyzabcdef");
+        goes("xsk-AbCdEf0123456789AbCdEf01", "AbCdEf0123456789AbCdEf01");
+        goes(
+            "key%3Dsk-abcdefghijklmnopqrstuvwx",
+            "abcdefghijklmnopqrstuvwx",
+        );
+        // A `%` that is not a percent-escape does not count.
+        stays("key%zzsk-abcdefghijklmnopqrstuvwx");
+        // The unglued and sub-prefixed forms are unchanged.
+        goes("x sk-abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwx");
+        goes(
+            "apikeysk-proj-abcdefghijklmnopqrstuvwx",
+            "abcdefghijklmnopqrstuvwx",
+        );
+    }
+
+    #[test]
+    fn s3_aws_key_id_must_end_at_a_non_alphanumeric() {
+        stays("ASIAPACIFICSOUTHEAST12345");
+        goes("AKIAIOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE");
+        goes("xAKIAIOSFODNN7EXAMPLE,", "IOSFODNN7EXAMPLE");
+        goes("id=AKIAIOSFODNN7EXAMPLE\n", "IOSFODNN7EXAMPLE");
+    }
+
+    #[test]
+    fn s4_new_prefixes() {
+        let a = "Ab1".repeat(8);
+        goes(&format!("t xapp-1-{a}"), &a);
+        stays("xapp-short");
+        for pre in ["glptt", "gldt", "glrt"] {
+            goes(&format!("x {pre}-{a}"), &a);
+        }
+        stays("glrt-short");
+        let v = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        assert_eq!(v.len(), 40);
+        for text in [
+            format!("aws_secret_access_key = {v}"),
+            format!("AWS_SECRET_ACCESS_KEY={v}"),
+            format!(r#"{{"aws_secret_access_key": "{v}"}}"#),
+        ] {
+            let out = pattern_scrub(&text);
+            assert!(!out.contains("wJalrXUtnF"), "{out}");
+            assert!(out.contains("[REDACTED:aws-secret]"), "{out}");
+        }
+        let out = pattern_scrub(&format!("aws_secret_access_key={v}"));
+        assert!(
+            out.starts_with("aws_secret_access_key="),
+            "name stays: {out}"
+        );
+        stays("aws_secret_access_key=tooshort");
+        stays(&format!("aws_secret_access_key_x={}", "A".repeat(10)));
+    }
+
+    #[test]
+    fn s5_header_arrow_quoted_bearer_lowercase_pem_and_putty() {
+        let v = "Zq8".repeat(12);
+        goes(&format!("Authorization => {v}"), &v);
+        goes(&format!("{{\"Authorization\" => \"{v}\"}}"), &v);
+        goes(&format!(r#"Bearer "{v}""#), &v);
+        goes(&format!(r#"Bearer \"{v}\""#), &v);
+        goes(&format!("Basic '{v}'"), &v);
+        stays(r#"Bearer "short""#);
+        let pem =
+            format!("-----begin rsa private key-----\nMHcC{v}\n-----end rsa private key-----");
+        let out = pattern_scrub(&format!("a {pem} b"));
+        assert_eq!(out, "a [REDACTED:private-key] b");
+        stays("-----begin public key-----");
+        let putty = format!(
+            "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPublic-Lines: 1\nAAAA\nPrivate-Lines: 1\n{v}\nPrivate-MAC: 0123abcd\nafter"
+        );
+        let out = pattern_scrub(&putty);
+        assert_eq!(out, "[REDACTED:private-key]\nafter");
+        // No MAC line: to the end of the text.
+        let out = pattern_scrub(&format!("x PuTTY-User-Key-File-2: ssh-rsa\n{v}"));
+        assert_eq!(out, "x [REDACTED:private-key]");
+        stays("PuTTY-User-Key-File is a format name");
     }
 }

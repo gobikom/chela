@@ -1703,6 +1703,87 @@ struct StreamObserver {
     emitter: StreamEmitter,
     context_gauge: Arc<AtomicU8>,
     usage: UsageLedger,
+    /// chela#1042: tool calls and results are redacted (known values + credential shapes)
+    /// before they reach any sink the emitter writes: stdout, the event log, the spool.
+    redactor: chela_context::redactor::SecretRedactor,
+}
+
+/// Object keys whose string value is a credential whole, whatever its shape.
+const AUTH_HEADER_KEYS: [&str; 4] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "private-token",
+];
+
+/// chela#1043: `value` with every string leaf redacted, and the value under an auth-header
+/// key replaced whole. Leaves are redacted unescaped, so a known value holding a quote or
+/// a backslash is found even though the JSON text spells it escaped.
+fn redact_json_leaves(
+    redactor: &chela_context::redactor::SecretRedactor,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(redactor.redact_for_display(s)),
+        // A number or bool is judged by its text; it stays itself unless that text changed.
+        Value::Number(_) | Value::Bool(_) => {
+            let text = value.to_string();
+            let red = redactor.redact_for_display(&text);
+            if red == text {
+                value.clone()
+            } else {
+                Value::String(red)
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| redact_json_leaves(redactor, v))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let is_auth = AUTH_HEADER_KEYS.iter().any(|h| k.eq_ignore_ascii_case(h));
+                    let v = if is_auth && !v.is_null() {
+                        Value::String("[REDACTED:auth-header]".into())
+                    } else {
+                        redact_json_leaves(redactor, v)
+                    };
+                    (redactor.redact_for_display(k), v)
+                })
+                .collect(),
+        ),
+        Value::Null => Value::Null,
+    }
+}
+
+/// chela#1043: a tool call's `input` as an operator-visible sink may show it — known values
+/// and credential shapes redacted. An input with nothing to redact is returned byte-identical
+/// (no re-serialisation); valid JSON in gives valid JSON out (the TUI and other clients parse
+/// `input`); anything else is redacted as text. Fail-closed: when redaction changed anything,
+/// neither the raw input nor an un-re-redacted rewrite is returned; text that is not JSON is
+/// wrapped as a JSON string.
+fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
+    let text_pass = redactor.redact_for_display(input);
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
+        return text_pass;
+    };
+    let walked = redact_json_leaves(redactor, &parsed);
+    if walked == parsed && text_pass == input {
+        return input.to_string();
+    }
+    let candidate = if walked == parsed {
+        text_pass
+    } else {
+        redactor.redact_for_display(&walked.to_string())
+    };
+    if serde_json::from_str::<serde_json::Value>(&candidate).is_ok() {
+        candidate
+    } else {
+        serde_json::Value::String(candidate).to_string()
+    }
 }
 
 /// chela#758: sums of the `provider_usage` events this process emitted. chela#868: each call
@@ -1848,7 +1929,7 @@ impl TurnObserver for StreamObserver {
 
     fn on_assistant_text(&mut self, text: &str) {
         self.emitter.emit_lossy(&Event::Message {
-            text: text.to_string(),
+            text: self.redactor.redact_for_display(text),
         });
     }
 
@@ -1856,15 +1937,16 @@ impl TurnObserver for StreamObserver {
         self.emitter.emit_lossy(&Event::ToolCall {
             id: id.to_string(),
             name: name.to_string(),
-            input: input.to_string(),
+            input: redact_tool_input(&self.redactor, input),
         });
     }
 
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
-        // `output` is already rendered by chela-context; nothing is reformatted here.
+        // `output` is already rendered by chela-context; nothing is reformatted here beyond
+        // chela#1042: the whole text is redacted for every sink the emitter writes.
         self.emitter.emit_lossy(&Event::ToolResult {
             id: id.to_string(),
-            output: output.to_string(),
+            output: self.redactor.redact_for_display(output),
             is_error,
         });
     }
@@ -1872,7 +1954,7 @@ impl TurnObserver for StreamObserver {
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         self.emitter.emit_lossy(&Event::PolicyBlock {
             policy_id: policy_id.to_string(),
-            reason: reason.to_string(),
+            reason: self.redactor.redact_for_display(reason),
         });
     }
     fn on_policy_evaluated(
@@ -1887,8 +1969,8 @@ impl TurnObserver for StreamObserver {
             tool_name: tool_name.to_string(),
             verdict: verdict.to_string(),
             policy_id: policy_id.to_string(),
-            reason: reason.map(|s| s.to_string()),
-            input_summary: input_summary.map(|s| s.to_string()),
+            reason: reason.map(|s| self.redactor.redact_for_display(s)),
+            input_summary: input_summary.map(|s| self.redactor.redact_for_display(s)),
         });
     }
     fn on_policy_override(
@@ -1902,7 +1984,7 @@ impl TurnObserver for StreamObserver {
             tool_name: tool_name.to_string(),
             original_policy_id: original_policy_id.to_string(),
             override_source: override_source.to_string(),
-            override_reason: override_reason.to_string(),
+            override_reason: self.redactor.redact_for_display(override_reason),
         });
     }
     fn on_context_usage(&mut self, pct: u8) {
@@ -1912,7 +1994,7 @@ impl TurnObserver for StreamObserver {
         self.emitter.emit_lossy(&Event::TurnRetry {
             attempt,
             max,
-            reason: reason.to_string(),
+            reason: self.redactor.redact_for_display(reason),
             backoff_secs,
         });
     }
@@ -1958,7 +2040,7 @@ impl TurnObserver for StreamObserver {
         self.emitter.emit_lossy(&Event::Error {
             code: "provider_warning".to_string(),
             fatal: false,
-            message: message.to_string(),
+            message: self.redactor.redact_for_display(message),
         });
     }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
@@ -2234,6 +2316,43 @@ impl VerboseObserver {
         (tag, self.truncate(&shown, tag.len()).into_owned())
     }
 
+    /// The `[text] ` prefix and body of an assistant-text line; `None` for blank text.
+    fn text_line(&self, text: &str) -> Option<(&'static str, String)> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let prefix = "[text] ";
+        let shown = display_safe(&self.redactor, trimmed);
+        Some((prefix, self.truncate(&shown, prefix.len()).into_owned()))
+    }
+
+    /// The `[tool:NAME] ` prefix and body of a tool-call line.
+    fn tool_line(&self, name: &str, input: &str) -> (String, String) {
+        let prefix = format!("[tool:{name}] ");
+        let summary = display_safe(
+            &self.redactor,
+            &summarize_tool_input(&redact_tool_input(&self.redactor, input)),
+        );
+        let body = self.truncate(&summary, prefix.len()).into_owned();
+        (prefix, body)
+    }
+
+    /// The `[blocked:ID] ` prefix and body of a policy-block line.
+    fn blocked_line(&self, policy_id: &str, reason: &str) -> (String, String) {
+        let prefix = format!("[blocked:{policy_id}] ");
+        let shown = display_safe(&self.redactor, reason);
+        let body = self.truncate(&shown, prefix.len()).into_owned();
+        (prefix, body)
+    }
+
+    /// The `[verify:cmd] ` prefix and body of a verify-command line.
+    fn verify_command_line(&self, command: &str) -> (&'static str, String) {
+        let prefix = "[verify:cmd] ";
+        let shown = display_safe(&self.redactor, command);
+        (prefix, self.truncate(&shown, prefix.len()).into_owned())
+    }
+
     fn truncate<'a>(&self, s: &'a str, prefix_len: usize) -> std::borrow::Cow<'a, str> {
         let first_line = s.lines().next().unwrap_or(s);
         let budget = self.max_width.saturating_sub(prefix_len);
@@ -2283,19 +2402,13 @@ impl TurnObserver for VerboseObserver {
     }
 
     fn on_assistant_text(&mut self, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
+        if let Some((prefix, body)) = self.text_line(text) {
+            eprintln!("{}{body}", self.dim(prefix));
         }
-        let prefix = "[text] ";
-        let body = self.truncate(trimmed, prefix.len());
-        eprintln!("{}{body}", self.dim(prefix));
     }
 
     fn on_tool_call(&mut self, _id: &str, name: &str, input: &str) {
-        let prefix = format!("[tool:{name}] ");
-        let summary = summarize_tool_input(input);
-        let body = self.truncate(&summary, prefix.len());
+        let (prefix, body) = self.tool_line(name, input);
         eprintln!("{}{body}", self.dim(&prefix));
     }
 
@@ -2310,8 +2423,7 @@ impl TurnObserver for VerboseObserver {
     }
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
-        let prefix = format!("[blocked:{policy_id}] ");
-        let body = self.truncate(reason, prefix.len());
+        let (prefix, body) = self.blocked_line(policy_id, reason);
         eprintln!("{}{body}", self.dim(&prefix));
     }
 
@@ -2357,8 +2469,8 @@ impl TurnObserver for VerboseObserver {
         );
     }
     fn on_verify_command(&mut self, command: &str) {
-        let display = self.truncate(command, "[verify:cmd] ".len());
-        eprintln!("{}{display}", self.dim("[verify:cmd] "));
+        let (prefix, display) = self.verify_command_line(command);
+        eprintln!("{}{display}", self.dim(prefix));
     }
 }
 
@@ -2456,6 +2568,14 @@ struct TextObserver {
     redactor: chela_context::redactor::SecretRedactor,
 }
 
+impl TextObserver {
+    /// The stderr line for a provider warning, redacted first (known values + shapes).
+    /// Pure so a test can read it (stderr is not captured).
+    fn provider_warning_text(&self, message: &str) -> String {
+        provider_warning_line(&self.redactor.redact_for_display(message))
+    }
+}
+
 impl TurnObserver for TextObserver {
     fn on_turn_start(&mut self, turn: u32) {
         lock_renderer(&self.renderer).render_turn_start(turn);
@@ -2463,7 +2583,8 @@ impl TurnObserver for TextObserver {
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
-        lock_renderer(&self.renderer).render_tool_call(name, input);
+        let shown = redact_tool_input(&self.redactor, input);
+        lock_renderer(&self.renderer).render_tool_call(name, &shown);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         let elapsed = self
@@ -2483,7 +2604,7 @@ impl TurnObserver for TextObserver {
         lock_renderer(&self.renderer).render_tool_result_shown(output, &shown, is_error, elapsed);
     }
     fn on_assistant_text(&mut self, text: &str) {
-        lock_renderer(&self.renderer).render_message(text);
+        lock_renderer(&self.renderer).render_message(&self.redactor.redact_for_display(text));
     }
     fn on_context_usage(&mut self, pct: u8) {
         lock_renderer(&self.renderer).render_context_usage(pct);
@@ -2514,7 +2635,8 @@ impl TurnObserver for TextObserver {
         });
     }
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
-        lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
+        lock_renderer(&self.renderer)
+            .render_policy_block(policy_id, &self.redactor.redact_for_display(reason));
     }
     /// chela#936: a compaction outcome (a blocked `/compact` and its reason,
     /// an overridden veto, injected resume context) reaches the pane, not
@@ -2543,7 +2665,7 @@ impl TurnObserver for TextObserver {
     /// chela#957: text mode's emitter is log-only, so the warning also gets
     /// a best-effort stderr line here.
     fn on_provider_warning(&mut self, message: &str) {
-        let _ = writeln!(std::io::stderr(), "{}", provider_warning_line(message));
+        let _ = writeln!(std::io::stderr(), "{}", self.provider_warning_text(message));
     }
     fn on_verify_started(&mut self, attempt: u32) {
         eprintln!("[verify] starting verification (attempt {attempt})");
@@ -2565,6 +2687,7 @@ impl TurnObserver for TextObserver {
         eprintln!("[verify] running: {command}");
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
+        let reason = self.redactor.redact_for_display(reason);
         lock_renderer(&self.renderer).render_error(
             "turn_retry",
             &format!("attempt {attempt}/{max} after {reason} — backoff {backoff_secs:.1}s"),
@@ -4160,6 +4283,7 @@ fn build_runtime_with_emitter(
         emitter: emitter.clone(),
         context_gauge: context_gauge.clone(),
         usage: usage_ledger.clone(),
+        redactor: secret_redactor.clone(),
     });
     let observer = session_observer(
         text_renderer.as_ref(),
@@ -7737,6 +7861,7 @@ mod tests {
             emitter,
             context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             usage: UsageLedger::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         chela_kernel::TurnObserver::on_provider_warning(&mut observer, "dropped delta");
         let events: Vec<serde_json::Value> = recorder.events().collect();
@@ -7745,6 +7870,297 @@ mod tests {
         assert_eq!(events[0]["code"], "provider_warning");
         assert_eq!(events[0]["fatal"], false);
         assert_eq!(events[0]["message"], "dropped delta");
+    }
+
+    /// chela#1042/#1043: a `StreamObserver` over a recording emitter whose redactor knows
+    /// `known` as `(name, value)` secrets; `log` swaps in the event-log file emitter (its stdout is the real one).
+    fn redacting_stream_observer(
+        known: &[(&str, &str)],
+        log: Option<&std::path::Path>,
+    ) -> (super::StreamObserver, std::sync::Arc<EventRecorder>) {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = match log {
+            Some(path) => {
+                chela_transport::StreamEmitter::with_log_file(path, "test-agent").expect("log file")
+            }
+            None => chela_transport::StreamEmitter::new(
+                Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+                "test-agent",
+            ),
+        };
+        let secrets: std::collections::HashMap<String, String> = known
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let observer = super::StreamObserver {
+            emitter,
+            context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            usage: UsageLedger::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        (observer, recorder)
+    }
+
+    /// B16 T1 (AC1, chela#1042): stream-json `tool_result.output` carries neither a known
+    /// value nor a credential shape.
+    #[test]
+    fn stream_tool_result_output_is_redacted() {
+        use chela_kernel::TurnObserver;
+        let known = format!("plain{}", "q".repeat(20));
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[("MY_SECRET", &known)], None);
+        observer.on_tool_result("t1", &format!("out {known} and {ghp}"), false);
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let out = events[0]["output"].as_str().expect("output");
+        assert!(!out.contains(&known) && !out.contains(&ghp), "{out}");
+        assert!(out.contains("[REDACTED:"), "{out}");
+    }
+
+    /// B16 T2 (AC2, chela#1042): the event-log file line is redacted too.
+    #[test]
+    fn event_log_tool_result_line_is_redacted() {
+        use chela_kernel::TurnObserver;
+        let dir = std::env::temp_dir().join(format!("chela-b16-t2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("events.jsonl");
+        let known = format!("plain{}", "r".repeat(20));
+        let ghp = format!("ghp_{}", "B".repeat(36));
+        let (mut observer, _recorder) = redacting_stream_observer(&[("K", &known)], Some(&log));
+        observer.on_tool_result("t1", &format!("out {known} {ghp}"), false);
+        observer.on_tool_call(
+            "t2",
+            "bash",
+            &format!(r#"{{"command":"echo {known} {ghp}"}}"#),
+        );
+        drop(observer);
+        let text = std::fs::read_to_string(&log).expect("log file");
+        assert!(text.lines().count() >= 2, "{text}");
+        assert!(!text.contains(&known) && !text.contains(&ghp), "{text}");
+        assert!(text.contains("[REDACTED:"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B16 T3 (AC3, chela#1043): stream-json `tool_call.input` is redacted, stays valid
+    /// JSON, and an input with no secret is byte-identical.
+    #[test]
+    fn stream_tool_call_input_is_redacted_and_stays_valid_json() {
+        use chela_kernel::TurnObserver;
+        let tok = "Z".repeat(32);
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        let bearer =
+            format!(r#"{{"command":"curl -H \"Authorization: Bearer {tok}\" https://x"}}"#);
+        observer.on_tool_call("t1", "bash", &bearer);
+        let clean = r#"{"command":"ls  -la","n":  1}"#;
+        observer.on_tool_call("t2", "bash", clean);
+        // A known value holding a quote: in the JSON text it is escaped, so only the
+        // string-leaf walk can find it.
+        let quoted = format!("pa\"ss{}", "w".repeat(20));
+        let (mut obs2, rec2) = redacting_stream_observer(&[("Q", &quoted)], None);
+        let escaped = serde_json::json!({"command": format!("echo {quoted}")}).to_string();
+        obs2.on_tool_call("t3", "bash", &escaped);
+        // A non-JSON input is redacted as text.
+        let ghp = format!("ghp_{}", "C".repeat(36));
+        observer.on_tool_call("t4", "x", &format!("raw {ghp}"));
+
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let first = events[0]["input"].as_str().unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(first).is_ok(),
+            "{first}"
+        );
+        assert!(!first.contains(&tok), "{first}");
+        assert_eq!(
+            events[1]["input"], clean,
+            "no-secret input must be byte-identical"
+        );
+        let third: Vec<serde_json::Value> = rec2.events().collect();
+        let q = third[0]["input"].as_str().unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(q).is_ok(), "{q}");
+        assert!(!q.contains("ss") || !q.contains(&"w".repeat(20)), "{q}");
+        assert!(q.contains("[REDACTED:Q]"), "{q}");
+        let raw = events[2]["input"].as_str().unwrap();
+        assert!(!raw.contains(&ghp) && raw.contains("[REDACTED:"), "{raw}");
+    }
+
+    /// B16 T3b: `redact_tool_input` unit cases (auth-header key, leaf walk).
+    #[test]
+    fn redact_tool_input_header_keys_and_leaf_walk() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let input = r#"{"headers":{"Authorization":"opaque-value-123","X-Api-Key":"abc"},"url":"https://x"}"#;
+        let out = super::redact_tool_input(&red, input);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(
+            v["headers"]["Authorization"], "[REDACTED:auth-header]",
+            "{out}"
+        );
+        assert_eq!(v["url"], "https://x");
+    }
+
+    fn redactor_knowing(value: &str) -> chela_context::redactor::SecretRedactor {
+        let secrets: std::collections::HashMap<String, String> =
+            [("PIN".to_string(), value.to_string())].into();
+        chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// B1 (fix round 1): a known secret held by a number leaf is redacted; JSON stays JSON.
+    #[test]
+    fn redact_tool_input_known_number_leaf() {
+        let red = redactor_knowing("48151623420");
+        let out = super::redact_tool_input(&red, r#"{"pin":48151623420,"n":7}"#);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(!out.contains("48151623420"), "{out}");
+        assert_eq!(v["n"], 7, "a clean number stays a number: {out}");
+    }
+
+    /// B2: a number leaf and a redacted string leaf together.
+    #[test]
+    fn redact_tool_input_number_and_string_leaf() {
+        let known = format!("vk{}", "m".repeat(20));
+        let secrets: std::collections::HashMap<String, String> = [
+            ("A".to_string(), "48151623420".to_string()),
+            ("B".to_string(), known.clone()),
+        ]
+        .into();
+        let red = chela_context::redactor::SecretRedactor::new(&secrets);
+        let input = format!(r#"{{"pin":48151623420,"c":"{known}"}}"#);
+        let out = super::redact_tool_input(&red, &input);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+            "{out}"
+        );
+        assert!(
+            !out.contains("48151623420") && !out.contains(&known),
+            "{out}"
+        );
+    }
+
+    /// B3: a non-string value under an auth-header key is replaced whole; null stays null.
+    #[test]
+    fn redact_tool_input_auth_key_non_string() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        for input in [
+            r#"{"authorization":123456789}"#,
+            r#"{"authorization":{"v":"xyzzy"}}"#,
+            r#"{"x-api-key":true}"#,
+            r#"{"x-api-key":["xyzzy"]}"#,
+        ] {
+            let out = super::redact_tool_input(&red, input);
+            let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+            let (_, val) = v.as_object().unwrap().iter().next().unwrap();
+            assert_eq!(val, "[REDACTED:auth-header]", "{out}");
+        }
+        // The leaf walk keeps null; the text pass may still flag `authorization":null` as a
+        // header shape, in which case the whole result is a redacted JSON string.
+        let null: serde_json::Value = serde_json::from_str(r#"{"authorization":null}"#).unwrap();
+        assert_eq!(super::redact_json_leaves(&red, &null), null);
+        let out = super::redact_tool_input(&red, r#"{"authorization":null}"#);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+            "{out}"
+        );
+    }
+
+    /// B4: a known secret inside an object key.
+    #[test]
+    fn redact_tool_input_secret_in_key() {
+        let known = format!("vk{}", "q".repeat(20));
+        let red = redactor_knowing(&known);
+        let out = super::redact_tool_input(&red, &format!(r#"{{"{known}":1}}"#));
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+            "{out}"
+        );
+        assert!(!out.contains(&known), "{out}");
+    }
+
+    /// B5: when the text pass finds a span no leaf shows and its output is not JSON, the
+    /// raw input is never returned: the redacted text comes back as a JSON string.
+    #[test]
+    fn redact_tool_input_never_returns_raw_when_text_pass_breaks_json() {
+        // The known value holds JSON syntax (`","`), so no single leaf shows it whole but
+        // the serialised text does; the text pass then yields text that is not JSON.
+        let known = r#"kk12345","zz678901"#;
+        let red = redactor_knowing(known);
+        let input = r#"["kk12345","zz678901"]"#;
+        assert_ne!(
+            red.redact_for_display(input),
+            input,
+            "premise: text pass fires"
+        );
+        let out = super::redact_tool_input(&red, input);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(
+            !out.contains("kk12345") && !out.contains("zz678901"),
+            "{out}"
+        );
+        let _ = v;
+    }
+
+    /// B6/B7: nothing to redact is byte-identical; non-JSON is redacted as text.
+    #[test]
+    fn redact_tool_input_clean_and_text_inputs() {
+        let known = format!("vk{}", "z".repeat(20));
+        let red = redactor_knowing(&known);
+        let clean = "{ \"a\" : 1,  \"b\":[true] }";
+        assert_eq!(super::redact_tool_input(&red, clean), clean);
+        let out = super::redact_tool_input(&red, &format!("echo {known}"));
+        assert!(!out.contains(&known), "{out}");
+    }
+
+    /// Fix round 1 (I2): every free-text field a `StreamObserver` emits is redacted.
+    #[test]
+    fn stream_observer_redacts_every_free_text_field() {
+        use chela_kernel::TurnObserver;
+        let known = format!("vk{}", "r".repeat(20));
+        let ghp = format!("ghp_{}", "L".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[("VK", &known)], None);
+        let body = format!("leak {known} {ghp}");
+        observer.on_assistant_text(&body);
+        observer.on_policy_block("P1", &body);
+        observer.on_policy_evaluated("bash", "deny", "P1", Some(&body), Some(&body));
+        observer.on_policy_override("bash", "P1", "operator", &body);
+        observer.on_turn_retry(1, 3, &body, 0.5);
+        observer.on_provider_warning(&body);
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 6, "{events:?}");
+        for e in &events {
+            let line = e.to_string();
+            assert!(!line.contains(&known) && !line.contains(&ghp), "{line}");
+            assert!(line.contains("[REDACTED:"), "{line}");
+        }
+    }
+
+    /// B16 T5 (AC5, chela#1043): `[tool:]`, `[text]`, `[blocked:]` and `[verify:cmd]` lines
+    /// carry no secret placed in their body. The bodies come from pure fns on the observer
+    /// (stderr is not captured), which the `on_*` callbacks print unchanged.
+    #[test]
+    fn verbose_lines_redact_secrets_in_every_body() {
+        let known = format!("vk{}", "m".repeat(20));
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let observer = super::VerboseObserver::new(
+            chela_context::redactor::SecretRedactor::new(&secrets),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new())),
+        );
+        let leaks = |body: &str| body.contains(&known) || body.contains(&ghp);
+        let (_, tool) =
+            observer.tool_line("bash", &format!(r#"{{"command":"echo {known} {ghp}"}}"#));
+        let (_, text) = observer
+            .text_line(&format!("the key is {known} {ghp}"))
+            .unwrap();
+        let (_, blocked) = observer.blocked_line("P1", &format!("denied {known} {ghp}"));
+        let (_, verify) = observer.verify_command_line(&format!("run {known} {ghp}"));
+        for (what, body) in [
+            ("tool", tool),
+            ("text", text),
+            ("blocked", blocked),
+            ("verify:cmd", verify),
+        ] {
+            assert!(!leaks(&body), "{what}: {body}");
+            assert!(body.contains("[REDACTED:"), "{what}: {body}");
+        }
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and
@@ -11291,6 +11707,90 @@ truncated-stream gap"
             let shown = error_preview(&[], &output, true);
             assert!(shown.contains("ก"), "{shown}");
             assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        /// B16 T4 (AC4, chela#1043): the recorded lines after one bash tool CALL with `input`.
+        fn tool_call_line(known: &[(&str, &str)], input: &str) -> String {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer_with(known);
+            observer.on_tool_call("t1", "bash", input);
+            let lines = renderer.lock().unwrap().recorded_lines().to_vec();
+            lines.join("\n")
+        }
+
+        #[test]
+        fn text_observer_tool_call_line_redacts_bearer_and_known_value() {
+            let tok = "Y".repeat(32);
+            let input =
+                format!(r#"{{"command":"curl -H \"Authorization: Bearer {tok}\" https://x"}}"#);
+            let shown = tool_call_line(&[], &input);
+            assert!(shown.contains("├─ bash:"), "{shown}");
+            assert_no_fragment(&shown, &tok, 4);
+            // A known value, close enough to the front to sit inside the 40-char cut.
+            let known = format!("kv{}", "x".repeat(18));
+            let input = format!(r#"{{"command":"echo {known}"}}"#);
+            let shown = tool_call_line(&[("KV", &known)], &input);
+            assert_no_fragment(&shown, &known, 4);
+            // With a `description` present the description shows, the command does not.
+            let input = format!(r#"{{"command":"echo {known}","description":"say hi"}}"#);
+            let shown = tool_call_line(&[("KV", &known)], &input);
+            assert!(shown.contains("say hi"), "{shown}");
+            assert_no_fragment(&shown, &known, 4);
+            // A secret typed into the description itself.
+            let ghp = format!("ghp_{}", "H".repeat(36));
+            let input = format!(r#"{{"command":"x","description":"use {ghp}"}}"#);
+            let shown = tool_call_line(&[], &input);
+            assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        /// B16 T7-style: a call carrying a secret, then a success result — the count
+        /// still comes from the raw output.
+        #[test]
+        fn tool_call_redaction_leaves_success_char_count_raw() {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer_with(&[]);
+            let ghp = format!("ghp_{}", "J".repeat(36));
+            observer.on_tool_call("t1", "bash", &format!(r#"{{"command":"echo {ghp}"}}"#));
+            let output = format!("ok {ghp}");
+            observer.on_tool_result("t1", &output, false);
+            let shown = renderer
+                .lock()
+                .unwrap()
+                .recorded_lines()
+                .to_vec()
+                .join("\n");
+            assert!(
+                shown.contains(&format!("({} chars)", output.chars().count())),
+                "{shown}"
+            );
+            assert!(!shown.contains("ghp_"), "{shown}");
+        }
+
+        /// Fix round 1 (I2): assistant text, policy block, turn retry and provider warning
+        /// lines of the text pane carry no secret.
+        #[test]
+        fn text_observer_redacts_message_policy_retry_and_warning() {
+            use chela_kernel::TurnObserver;
+            let known = format!("vk{}", "s".repeat(20));
+            let ghp = format!("ghp_{}", "M".repeat(36));
+            let (renderer, mut observer) = recording_observer_with(&[("VK", &known)]);
+            let body = format!("leak {known} {ghp}");
+            observer.on_assistant_text(&body);
+            observer.on_policy_block("P1", &body);
+            observer.on_turn_retry(1, 3, &body, 0.5);
+            let shown = renderer
+                .lock()
+                .unwrap()
+                .recorded_lines()
+                .to_vec()
+                .join("\n");
+            assert!(!shown.contains(&known) && !shown.contains(&ghp), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+            let warning = observer.provider_warning_text(&body);
+            assert!(
+                !warning.contains(&known) && !warning.contains(&ghp),
+                "{warning}"
+            );
         }
 
         #[test]

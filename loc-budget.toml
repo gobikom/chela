@@ -776,7 +776,8 @@ chela-tools = 14891
 # 9171 -> 9237 (B13 chela#1010/#1000, loc_bump): exact +66, the process-group registry carries a shutting-down flag under the same lock as the group list, so a registration that overlaps kill_all is refused and its group killed (TrackedGroup::new returns a Result, the SDK spawn sites reap the refused child), and the Codex parser no longer writes its own stderr line for a warning it also emits in-band; the client writes the in-band warnings only on the error exits where the events are dropped. Measured 9171 at base ad4be65, 9237 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9286 -> 9291 (B14 fix round 1, loc_bump): exact +5, a model usage entry needs both inputTokens and outputTokens present. Measured 9286 at base 7c4b3d3, 9291 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9171 -> 9286 (B14 chela#1003/#765, loc_bump): exact +115, serving_model and tag_serving_model (the response-named model as an inert tag, the requested id and its dated snapshot excepted), the chat-completions chunk model and tagged_events, and the agent/ result-only turn reading modelUsage (one model is the call, several with whole counts are a call apiece, a gap is usage-missing). The version site change adds no line. Measured 9171 at base ad4be65, 9286 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 9357
+# 9357 -> 9365 (B16 chela#1042/#1043/#1050, loc_bump): exact +8, the responses_api warn paths name an all-control text instead of printing it empty (one_line). Measured 9357 at base f40b391, 9365 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 9365
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -997,7 +998,8 @@ chela-policy = 2780
 # 5241 -> 5271 (chela#1008 macOS native build, loc_bump, merged with B4b): exact +30, proc_start_time reads the attach-steal holder start time with proc_pidinfo(PROC_PIDTBSDINFO) on macOS (None elsewhere off Linux). Measured 5241 at main aca4883, 5271 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5271 -> 5487 (B11 chela#1012/#1014/#1017, loc_bump): exact +216, the new scrub module (credential-shape patterns, overlapping-span merge, scrub_one_line (scrub, sanitize, scrub again) for every stderr sink; moved down from chela-context so the provider/tools stderr writers share it), sanitize_one_line folds U+2028/9 and drops the Unicode Cf category but ZWNJ/ZWJ, render_error scrubs, render_tool_result_shown counts the raw output. Measured 5271 at base 7ae9989, 5487 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
 # 5487 -> 5490 (B14 chela#765, loc_bump): exact +3, BUILD_VERSION re-exported from chela-policy with its doc comment, so the banner and chela-providers read the one value. Measured 5487 at base ad4be65, 5490 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 5490
+# 5490 -> 5548 (B16 chela#1050, loc_bump): exact +58, scrub patterns S1 to S5 and the glued sk- rule (upper-case letter, percent-escape, or a digit after a non-vowel). Measured 5490 at base f40b391, 5548 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-transport = 5548
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1446,7 +1448,8 @@ chela-tui = 4500
 # 10765 -> 10828 (B11 chela#1012/#1014/#1017, loc_bump): exact +63, TextObserver and VerboseObserver show tool output redacted, control/bidi-free and redacted again (display_safe) before any cut, sizes counted on the raw output; session_observer wiring with an injectable -v writer; provider warnings and the CLI error fallback scrubbed. Measured 10765 at base 7ae9989, 10828 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
 # 10828 -> 10871 (B13 chela#1010/#1020, loc_bump): exact +43, the Darwin fd listing retries once with a larger buffer and a failed or possibly truncated listing is an error on which main exits before any CLI work, and the Enter that ends a paste idle discard names the typed line it dropped (a byte count, the bytes are not kept). Measured 10828 at base ad4be65, 10871 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 10871 -> 10877 (B13 fix round 1, chela#1020/#1000, loc_bump): exact +6, a count never outlives its discard (3 resets of idle_dropped in plain_input.rs) and the read_byte test hook (3 lines) that lets a unit test drive the real tty line reader. Measured 10871 at base 1069121, 10877 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela = 10877
+# 10877 -> 10993 (B16 chela#1042/#1043/#1050, loc_bump): exact +116, StreamObserver, TextObserver and VerboseObserver redact tool calls, results and every free-text field (redact_tool_input fail-closed JSON leaf walk, the -v body fns). Measured 10877 at base f40b391, 10993 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 10993
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1765,7 +1768,9 @@ chela = 10877
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 65290
+max = 65472
+# 65353 + 65290 -> 65472 (merge of B16 and B17, loc_bump): both batches grew the total from 65171, B16 by 182 and B17 by 119, sum 301. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
+# 65171 -> 65353 (B16 chela#1042/#1043/#1050, loc_bump): exact +182, chela +116, chela-transport +58, chela-providers +8. Measured 65171 at base f40b391, 65353 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65171 -> 65290 (B17 chela#1046, loc_bump): exact +119, all chela-tools. Measured 65171 at base f40b391, 65290 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65032 + 65018 -> 65171 (merge of B13 and B14, loc_bump): both batches grew the total from 64879, B13 by 153 and B14 by 139, sum 292. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
 # 65013 -> 65018 (B14 fix round 1, loc_bump): exact +5, chela-providers +5. Measured 65013 at base 7c4b3d3, 65018 at this head, via scripts/loc-gate.sh. No cap lowered.

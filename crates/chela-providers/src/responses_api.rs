@@ -480,9 +480,18 @@ fn flush_tool_calls(calls: Vec<PendingCall>, events: &mut Vec<AssistantEvent>) {
 fn warn(events: &mut Vec<AssistantEvent>, message: String) {
     // chela#1014: the server-supplied text is folded onto one control/bidi-free line ONCE,
     // so every consumer of the in-band warning gets the same clean text.
-    events.push(AssistantEvent::ProviderWarning(
-        chela_transport::scrub::scrub_one_line(&message),
-    ));
+    events.push(AssistantEvent::ProviderWarning(one_line(&message)));
+}
+
+/// chela#1050 (N7): server text folded onto one scrubbed line; a text that is only control
+/// characters names itself rather than printing an empty diagnostic (as
+/// `fallback.rs::one_line` does for provider errors).
+fn one_line(text: &str) -> String {
+    let line = chela_transport::scrub::scrub_one_line(text);
+    match line.trim() {
+        "" => "<unprintable error text>".to_string(),
+        _ => line,
+    }
 }
 
 /// The warnings in `events`, written to `sink` (best-effort) — for a stream that ends
@@ -750,8 +759,8 @@ fn parse_sse_frame_with_warnings(
             let _ = writeln!(
                 warnings,
                 "[chatgpt-codex] stream error event ({}): {}",
-                chela_transport::scrub::scrub_one_line(code),
-                chela_transport::scrub::scrub_one_line(reason)
+                one_line(code),
+                one_line(reason)
             );
             if stream_error.is_none() {
                 *stream_error = Some(format!("{event_type} ({code}): {reason}"));
@@ -1338,6 +1347,44 @@ mod tests {
             }
             assert_eq!(tools[copies].3, "{\"b\":2}");
         }
+    }
+
+    /// B16 T8 (AC8, chela#1050 N7): a warning whose text is only control characters names
+    /// itself instead of printing an empty diagnostic — on both warn paths (the in-band
+    /// `warn` and the stream-error event line).
+    #[test]
+    fn warn_paths_name_unprintable_text() {
+        let mut events = Vec::new();
+        warn(&mut events, "\u{1b}\u{7}\u{202E}\r\n \u{200B}".to_string());
+        assert_eq!(
+            events,
+            [AssistantEvent::ProviderWarning(
+                "<unprintable error text>".to_string()
+            )]
+        );
+        let (mut calls, mut completed, mut error) = (Vec::new(), false, None);
+        let mut warnings = Vec::new();
+        let mut events = Vec::new();
+        parse_sse_frame_with_warnings(
+            "event: error\ndata: {\"error\":{\"code\":\"\\u0007\",\"message\":\"\\u001b\\u200b\"}}\n\n",
+            &mut events,
+            &mut calls,
+            &mut completed,
+            &mut error,
+            &mut warnings,
+        );
+        let line = String::from_utf8(warnings).unwrap();
+        assert_eq!(
+            line,
+            "[chatgpt-codex] stream error event (<unprintable error text>): <unprintable error text>\n"
+        );
+        // Ordinary text is kept, scrubbed and folded as before.
+        let mut events = Vec::new();
+        warn(&mut events, "429 slow\ndown".to_string());
+        assert_eq!(
+            events,
+            [AssistantEvent::ProviderWarning("429 slow down".to_string())]
+        );
     }
 
     #[test]
