@@ -20,11 +20,12 @@ not end with a complete campaign_end trailer and records whose diff was withheld
 warned about at the top. An arm with no counted run stops the report; with --allow-mixed it is
 warned about at the top and the exit code is still non-zero.
 
-Exit codes: 0 a report was printed and it is not MIXED (WARNING lines at the top, for an incomplete
-campaign, a missing campaign_end, legacy records or withheld / redacted fields, still exit 0 and
-must be read); 1 the report stopped (any refusal, with a message; also an arm with
-no counted run under --allow-mixed); 2 a command-line error (argparse); 3 a MIXED report was
-printed under --allow-mixed, so a script can tell it from a clean one.
+Exit codes: 0 a clean report was printed (not MIXED, no WARNING line); 1 the report stopped (any
+refusal, with a message; also an arm with no counted run under --allow-mixed); 2 a command-line
+error (argparse); 3 a MIXED report was printed under --allow-mixed; 4 a report that is not MIXED
+was printed with WARNING lines at the top (an incomplete campaign, a missing campaign_end, legacy
+records, withheld / redacted fields), which must be read. Precedence: 1 > 3 > 4 > 0, so a script
+can tell each printed report from a clean one.
 
 Fair-comparison invariant (chela#777): (a) all counted runs agree on turn_cap and sandbox, and
 counted runs of one task agree on its timeout, task hash and fixture hash; (b) within an arm,
@@ -42,6 +43,7 @@ import statistics
 import sys
 from pathlib import Path
 
+from fixture_version import FIXTURE_DIGEST_VERSION
 from scope_exempt import arm_prefixes, is_scope_exempt
 
 DEFAULT_ARMS = ["claude-code", "chela-native", "chela-glm"]
@@ -64,7 +66,7 @@ EXCLUSION_KEYS = {"skipped", "error"}  # the run leaves the counts and is listed
 # tracked archives. They stay classified so those archives do not report `unclassified_key`.
 INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harness_version",
              "harness_started", "load1_at_start", "fixture_claude_files", "edit_diff",
-             "stream_event_counts", "heartbeat_max_interval_s", "scope_exempt_count",
+             "stream_event_counts", "heartbeat_max_interval_s", "scope_exempt_count", "scope_unreadable_count",
              "scope_exempt_removed", "mcp_server_count", "metrics_source", "api_calls_kind", "permission_denials", "traceback", "edit_diff_withheld",
              "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep"}
 
@@ -99,14 +101,13 @@ def _sha(v, r):
     return "harness_sha256=unknown" if not v and r.get("harness") != "dummy" else None
 
 
-# The fixture digest algorithm run.py writes (fixture_digest_version): 2 covers executable bits and
-# empty directories (PR #1031). A digest of another or no version is never read as agreeing with
-# a current one.
-CURRENT_FIXTURE_DIGEST_VERSION = 2
+# The fixture digest algorithm run.py writes (fixture_digest_version; one constant in
+# fixture_version.py). A digest of another or no version is never read as agreeing with a current
+# one.
 
 
 def _digest_version(v, r):
-    if r.get("fixture_sha256") is None or v == CURRENT_FIXTURE_DIGEST_VERSION and _int(v):
+    if r.get("fixture_sha256") is None or v == FIXTURE_DIGEST_VERSION and _int(v):
         return None
     return f"fixture_digest_version={'missing' if v is None else v}"
 
@@ -142,6 +143,13 @@ def _exempt_changes(v, r):
     if n is None:
         return "scope_exempt_changes=unknown" if v else None
     return "scope_exempt_changes=unknown" if n > len(v) else None
+
+
+def _scope_unreadable(v, r):
+    # paths the scope check could not read before or after the run (so it could not compare
+    # them): the run's scope is not fully verified. v is a sample; the count is the total.
+    n = r.get("scope_unreadable_count")
+    return f"scope_unreadable={n if isinstance(n, int) and n >= len(v or []) else len(v)}" if v else None
 
 
 def _chela_skills(v, r):
@@ -192,6 +200,7 @@ WEAKENING = [
     ("unserializable_error", "run", _valued("unserializable_error")),
     ("infra_signature", "run", _set("infra_signature")),
     ("scope_exempt_changes", "run", _exempt_changes),
+    ("scope_unreadable", "run", _scope_unreadable),
     ("skill_count", "run", _chela_skills),
     ("harness_sha256", "arm", None),
     ("model", "arm", None),
@@ -277,6 +286,15 @@ def _invalid(rec):
         return "'scope_exempt_count' must be an integer >= 0"
     if n is not None and sample is not None and n < len(sample):
         return "'scope_exempt_count' is smaller than its sample 'scope_exempt_changes'"
+    su, sn = rec.get("scope_unreadable"), rec.get("scope_unreadable_count")
+    if su is not None and (not isinstance(su, list) or not all(isinstance(f, str) for f in su)):
+        return "'scope_unreadable' must be a list of strings"
+    if sn is not None and (not isinstance(sn, int) or isinstance(sn, bool) or sn < 0):
+        return "'scope_unreadable_count' must be an integer >= 0"
+    if sn is not None and isinstance(sn, int) and sn > 0 and not su:
+        return "'scope_unreadable_count' has no sample 'scope_unreadable'"
+    if sn is not None and su is not None and sn < len(su):
+        return "'scope_unreadable_count' is smaller than its sample 'scope_unreadable'"
     if (rec.get("error") or rec.get("skipped")) and rec["passed"] is not False:
         # run.py writes passed false with every error or skip; a pass beside one is a
         # contradiction that would count as a pass once it is a counted fail (chela#777 item 6)
@@ -525,8 +543,10 @@ def _passed(runs):
 
 
 class Report(str):
-    """The rendered Markdown; `mixed` says whether it carries the MIXED banner."""
+    """The rendered Markdown; `mixed` says whether it carries the MIXED banner, `warnings`
+    whether it carries a WARNING line."""
     mixed = False
+    warnings = False
 
 
 def render(recs, arms, allow_mixed=False, notes=()):
@@ -686,10 +706,14 @@ def render(recs, arms, allow_mixed=False, notes=()):
         out += ["", f"## Runs of arms not in --arms: {len(other)} ({', '.join(names)})"]
     text = Report("\n".join(out) + "\n")
     text.mixed = bool(weakened or mixed or shared)
+    text.warnings = bool(warnings)
     return text
 
 
-EXIT_MIXED = 3  # a MIXED report was printed (--allow-mixed); 0 clean, 1 stopped, 2 argparse
+# 3: a MIXED report was printed (--allow-mixed); 4: printed, not MIXED, with WARNING lines;
+# 0 clean, 1 stopped, 2 argparse
+EXIT_MIXED = 3
+EXIT_WARNINGS = 4
 
 
 def main():
@@ -712,6 +736,8 @@ def main():
         sys.exit(f"report: no counted run for {', '.join(empty)}; see the warnings at the top")
     if text.mixed:
         sys.exit(EXIT_MIXED)
+    if text.warnings:
+        sys.exit(EXIT_WARNINGS)
 
 
 if __name__ == "__main__":

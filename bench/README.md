@@ -71,9 +71,9 @@ over fewer runs than were counted say so ("(2 of 3 runs)"). Every record is vali
 `task_id`, `rep`, `harness` and the numeric fields, which must be at most 10^15), and a bad one
 stops the report with its file:line. A record with no `rep` (the files before November 2026) is
 counted but never paired in a delta. An arm with no counted run stops the report; with
-`--allow-mixed` it is warned about at the top and the exit is still non-zero. Exit 0 means a report was printed and it is not
-MIXED: `WARNING:` lines at the top (an incomplete campaign, a missing `campaign_end`, legacy records, withheld or redacted
-fields) still exit 0 and must be read. Runs whose diff was withheld or whose values were redacted are counted
+`--allow-mixed` it is warned about at the top and the exit is still non-zero. Exit 0 means a clean report was printed: not
+MIXED and no `WARNING:` line. A report with `WARNING:` lines at the top (an incomplete campaign, a missing `campaign_end`,
+legacy records, withheld or redacted fields) exits 4 and must be read. Runs whose diff was withheld or whose values were redacted are counted
 in warnings at the top. Record text
 is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders literally.
 `--max-runs` must cover tasks × arms × reps, or the campaign aborts before the first run.
@@ -166,7 +166,17 @@ the report with its file:line (`turn_cap` a positive integer, `task_timeout_secs
 positive number, the three hashes 64 lowercase hex digits, `sandbox` and `stream_data_complete`
 booleans, `model`/`model_reported` non-empty strings, `harness_exit_code` and
 `harness_reported_exit_code` integers, never booleans, `scope_exempt_changes` a list of distinct strings
-and `scope_exempt_count` an integer no smaller than it; `null` means unknown and weakens the run).
+and `scope_exempt_count` an integer no smaller than it, `scope_unreadable` a list of strings and
+`scope_unreadable_count` an integer >= 0 and no smaller than its sample; `null` means unknown and weakens the run).
+`scope_unreadable` (a sample of 5) and `scope_unreadable_count` are written when a path in the work
+tree was unreadable both before and after the run: the scope check could not compare it, so the
+run is recorded as weakened rather than failed (the unreadable path is not the agent's doing).
+These two keys, like the scope check itself, are recorded only for tasks that declare
+`allowed_edits`. A path unreadable only after the run still fails it (`UNREADABLE_AFTER_RUN`). `tree_hashes` also
+records an empty directory as a `dir:empty` entry, so one the run created outside `allowed_edits`
+is a `SCOPE_VIOLATION`, except an arm's own empty state directory (`.sandbox-tmp`, `.codex`, ...,
+recorded without its trailing slash), which is scope-exempt like the files under it; an empty directory that gains or loses its files is not a change of its
+own.
 So do a duplicate key in one object, a bare `NaN`/`Infinity` and an integer past the JSON
 parser's digit limit. `fixture_sha256` hashes every fixture file in full with its executable bits,
 and every directory, empty ones included (the scope hashes read only the head of a file over
@@ -181,10 +191,11 @@ under a MIXED banner, with "Weakened runs", "Mixed arms" and "Shared keys that d
 at the end. Do not publish a MIXED report's comparisons. Results files written before these keys
 existed (no `turn_cap`, `task_sha256`, ...) only render with `--allow-mixed`.
 
-`report.py` exit codes: `0` a clean report; `1` the report stopped (every refusal, with a message,
+`report.py` exit codes: `0` a clean report (no `WARNING:` line); `1` the report stopped (every refusal, with a message,
 and an arm with no counted run even under `--allow-mixed`); `2` a command-line error; `3` a MIXED
-report was printed under `--allow-mixed`. A script can tell a printed MIXED report from a clean
-one by the code, and from a refusal by the missing report.
+report was printed under `--allow-mixed`; `4` a report that is not MIXED was printed with `WARNING:`
+lines at the top. Precedence: 1 > 3 > 4 > 0. A script can tell a printed MIXED or warned report
+from a clean one by the code, and from a refusal by the missing report.
 
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
 

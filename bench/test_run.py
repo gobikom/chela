@@ -535,14 +535,15 @@ def test_clean_multi_arm_report_has_no_banner_and_exits_zero(tmp_path, monkeypat
     md = render_recs(tmp_path, recs)
     assert "MIXED" not in md and "UNVERIFIED" not in md and "WARNING" not in md
     assert "## Paired deltas per task" in md and "## Weakened runs" not in md
-    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path / "r.jsonl")])
+    f = _write(tmp_path, recs)  # complete file with its trailer: exit 4 is for a warned report
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f)])
     report.main()  # returns: exit 0
     assert "## Per-arm totals" in capsys.readouterr().out
 
 
-def _main_exit(tmp_path, monkeypatch, recs, *argv):
-    f = tmp_path / "r.jsonl"
-    f.write_text("\n".join(json.dumps(r) for r in recs))
+def _main_exit(tmp_path, monkeypatch, recs, *argv, trailer=True):
+    # a complete campaign_end trailer, as run.py writes: without one the report warns (exit 4)
+    f = _write(tmp_path, recs, trailer=trailer)
     monkeypatch.setattr(sys, "argv", ["report.py", str(f), *argv])
     try:
         report.main()
@@ -570,6 +571,16 @@ def test_report_exit_codes_tell_clean_mixed_and_stopped_apart(tmp_path, monkeypa
     assert isinstance(code, str) and "no counted run for chela-native" in code
 
 
+def test_weakened_runs_are_reported_before_an_empty_arm(tmp_path, monkeypatch):
+    """B18 T1b (#1031 mutant): with a weakened counted run AND an arm with no counted run, and no
+    --allow-mixed, the stop names the fair-comparison invariant, not the empty arm."""
+    recs = [rec("claude-code", 1, True, turn_cap=None),
+            {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
+    code = _main_exit(tmp_path, monkeypatch, recs, "--arms", "claude-code,chela-native")
+    assert isinstance(code, str) and "fair-comparison invariant" in code
+    assert "no counted run" not in code
+
+
 def test_report_render_says_whether_it_is_mixed(tmp_path):
     """B15 round 1 (F4): main reads the MIXED fact from render, not from line 3 of its text."""
     assert render_recs(tmp_path, [rec("claude-code", 1, True)], ["claude-code"]).mixed is False
@@ -577,14 +588,27 @@ def test_report_render_says_whether_it_is_mixed(tmp_path):
     assert render_recs(tmp_path, weak, ["claude-code"], allow_mixed=True).mixed is True
 
 
-def test_report_incomplete_campaign_warns_and_still_exits_zero(tmp_path, monkeypatch, capsys):
-    """B15 round 1 (F4): exit 0 means printed and not MIXED; a WARNING at the top must be read."""
-    f = tmp_path / "r.jsonl"
-    f.write_text(json.dumps(rec("claude-code", 1, True)) + "\n")  # no campaign_end trailer
-    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code"])
-    report.main()  # returns: exit 0
+def test_report_exit_code_4_for_a_report_with_warnings(tmp_path, monkeypatch, capsys):
+    """B18 P2 (#1061): a printed, not MIXED report that carries a WARNING line exits 4, never 0.
+    Precedence: 1 (stopped / empty arm) > 3 (MIXED) > 4 (warnings) > 0 (clean)."""
+    clean = [rec("claude-code", 1, True)]
+    # no campaign_end trailer: a WARNING at the top, so exit 4 and the warning is printed
+    assert _main_exit(tmp_path, monkeypatch, clean, "--arms", "claude-code", trailer=False) == 4
     out = capsys.readouterr().out
     assert "WARNING:" in out and "trailer" in out
+    # a complete file is clean: 0
+    assert _main_exit(tmp_path, monkeypatch, clean, "--arms", "claude-code") == 0
+    assert "WARNING" not in capsys.readouterr().out
+    # MIXED beats warnings: 3
+    weak = [rec("claude-code", 1, True, turn_cap=None)]
+    assert _main_exit(tmp_path, monkeypatch, weak, "--arms", "claude-code", "--allow-mixed",
+                      trailer=False) == 3
+    # an empty arm beats both: the text exit
+    empty = [rec("claude-code", 1, True),
+             {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
+    code = _main_exit(tmp_path, monkeypatch, empty, "--arms", "claude-code,chela-native",
+                      "--allow-mixed", trailer=False)
+    assert isinstance(code, str) and "no counted run for chela-native" in code
 
 
 def test_report_excluded_cost_cell_stars_a_partial_subagent_cost(tmp_path):
@@ -716,6 +740,7 @@ WEAK_SAMPLES = {
     "unserializable_error": "TypeError", "infra_signature": True, "model": None,
     "fixture_hash_incomplete": "size_cap",
     "scope_exempt_changes": [".sandbox-home/.npm/x"], "skill_count": 2,
+    "scope_unreadable": ["x"],
 }
 
 
@@ -1931,13 +1956,16 @@ def test_subagent_cost_sum_beyond_the_bound_is_malformed_not_written(tmp_path):
             for i in range(2)]
     m = run.extract_metrics("chela", [*subs, CHELA_END])
     # each value is in range, the sum (2e15) is not: dropped, counted like a malformed cost
-    assert "subagent_cost_usd" not in m and m["subagent_cost_missing"] == 1
+    # B18 P4: both dropped events are counted, not one (#1061)
+    assert "subagent_cost_usd" not in m and m["subagent_cost_missing"] == 2
+    mixed = run.extract_metrics("chela", [{"type": "subagent_end", "cost_usd": -1}, *subs, CHELA_END])
+    assert "subagent_cost_usd" not in mixed and mixed["subagent_cost_missing"] == 3
     r = rec("chela-native", 1, True, **{k: v for k, v in m.items() if k in
                                          ("subagent_cost_usd", "subagent_cost_missing")})
     f = tmp_path / "r.jsonl"
     f.write_text(json.dumps(r) + "\n")
     (loaded,) = report.load([f])  # the reporter does not refuse the file
-    assert loaded["subagent_cost_missing"] == 1
+    assert loaded["subagent_cost_missing"] == 2
     # a sum at the bound is still written
     ok = run.extract_metrics("chela", [{"type": "subagent_end", "cost_usd": 10 ** 15}, CHELA_END])
     assert ok["subagent_cost_usd"] == 10 ** 15 and "subagent_cost_missing" not in ok
@@ -2645,8 +2673,16 @@ def test_run_one_fixture_identity_sees_mode_and_empty_dirs(tmp_path, monkeypatch
     assert a["fixture_sha256"] != b["fixture_sha256"]
 
 
-def test_report_and_driver_agree_on_the_current_digest_version():
-    assert report.CURRENT_FIXTURE_DIGEST_VERSION == run.FIXTURE_DIGEST_VERSION
+def test_report_and_driver_share_one_digest_version_constant():
+    """B18 P6 (#1061): one definition, imported by both, so they cannot drift apart."""
+    import fixture_version
+    assert (run.FIXTURE_DIGEST_VERSION is report.FIXTURE_DIGEST_VERSION
+            is fixture_version.FIXTURE_DIGEST_VERSION)
+    here = Path(__file__).resolve().parent
+    for name in ("run.py", "report.py"):
+        src = (here / name).read_text()
+        assert "FIXTURE_DIGEST_VERSION =" not in src, name
+        assert "CURRENT_FIXTURE_DIGEST_VERSION" not in src, name
 
 
 def test_a_digest_of_unknown_version_never_agrees_with_a_current_one(tmp_path):
@@ -2732,6 +2768,26 @@ def test_task_digest_unreadable_verify_script_differs(tmp_path):
     base = run.task_digest(dict(DIGEST_BASE), _digest_root(tmp_path))
     (tmp_path / "verify" / "t.sh").unlink()
     assert run.task_digest(dict(DIGEST_BASE), tmp_path) != base
+
+
+def test_task_digest_unreadable_verify_script_names_the_error(tmp_path):
+    """B18 T1a (#1031 mutant): an unreadable verify script digests as `unreadable:<ErrorName>`,
+    so a missing script and a directory in its place are different identities."""
+    root = _digest_root(tmp_path)
+    readable = run.task_digest(dict(DIGEST_BASE), root)
+    (root / "verify" / "t.sh").unlink()
+    missing = run.task_digest(dict(DIGEST_BASE), root)
+    (root / "verify" / "t.sh").mkdir()
+    as_dir = run.task_digest(dict(DIGEST_BASE), root)
+    assert len({readable, missing, as_dir}) == 3
+
+    def expect(name):
+        ident = {k: DIGEST_BASE.get(k) for k in run.TASK_DIGEST_KEYS}
+        ident["verify_script_sha256"] = f"unreadable:{name}"
+        blob = json.dumps(ident, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode()).hexdigest()
+    assert missing == expect("FileNotFoundError")
+    assert as_dir == expect("IsADirectoryError")
 
 
 def test_task_digest_ignores_keys_outside_the_task_identity(tmp_path):
@@ -2869,12 +2925,21 @@ def test_exempt_count_matching_its_sample_does_not_weaken(extra):
     ({"scope_exempt_count": True}, "'scope_exempt_count' must be an integer"),
     ({"scope_exempt_count": -1}, "'scope_exempt_count' must be an integer"),
     ({"scope_exempt_count": 1, "scope_exempt_changes": ["a", "b"]}, "smaller than its sample"),
+    ({"scope_unreadable_count": 2}, "'scope_unreadable_count' has no sample"),
+    ({"scope_unreadable_count": 2, "scope_unreadable": []}, "'scope_unreadable_count' has no sample"),
+    ({"scope_unreadable_count": 1, "scope_unreadable": ["a", "b"]}, "'scope_unreadable_count' is smaller than its sample"),
     ({"harness_started": False}, "'harness_started' must be true"),
     ({"harness_started": 1}, "'harness_started' must be true")])
 def test_malformed_scope_and_start_fields_stop_at_load(tmp_path, extra, match):
     # QA #12: a number for scope_exempt_changes was a TypeError traceback, even with --allow-mixed
     _load_stops(tmp_path, [rec("claude-code", 1, True), rec("chela-native", 1, True, **extra)],
                 ":2: .*" + re.escape(match))
+
+
+@pytest.mark.parametrize("extra", [{"scope_unreadable_count": 2, "scope_unreadable": ["a", "b"]},
+                                   {"scope_unreadable_count": 5, "scope_unreadable": ["a", "b"]}])
+def test_valid_scope_unreadable_row_is_accepted(extra):
+    assert report._invalid(rec("chela-native", 1, True, **extra)) is None
 
 
 @pytest.mark.parametrize("extra", [{"error": "infra_error:OSError: synthetic"},
@@ -2993,3 +3058,155 @@ def test_scope_sample_with_a_repeat_stops(tmp_path, monkeypatch, capsys):
     code, out = _cli(tmp_path, monkeypatch, capsys, [json.dumps(r) for r in rows]
                      + [json.dumps(_trailer_for(rows))])
     assert code in (0, None) and "## Pass counts" in out and "MIXED" not in out
+
+
+# --- B18 (#1061): redact_then_clip bound, empty directories, doubly unreadable paths -----------
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("cap", [0, -1])
+def test_clip_with_a_non_positive_cap_returns_nothing(tail, cap):
+    """B18 P5: s[-0:] is the whole string; a cap of 0 or less keeps nothing, either direction."""
+    secret = "sk-ant-" + "a1b2c3d4" * 4
+    text = f"hello {secret} world"
+    assert run.redact_then_clip(text, cap, {"K": secret}, tail=tail) == ""
+    assert run.redact_then_clip(text, cap, tail=tail) == ""
+
+
+def test_tree_hashes_records_an_empty_directory(tmp_path):
+    """B18 P3b: an empty directory is a `dir:empty` entry; the root itself is never one."""
+    root = tmp_path / "w"
+    (root / "a" / "empty").mkdir(parents=True)
+    (root / "a" / "f").write_text("x")
+    (root / "top").mkdir()
+    assert run.tree_hashes(root)["a/empty"] == "dir:empty"
+    assert run.tree_hashes(root)["top"] == "dir:empty"
+    assert "a" not in run.tree_hashes(root) and "." not in run.tree_hashes(root)
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert run.tree_hashes(bare) == {}  # an empty root has no entry
+    (root / "link").symlink_to(root / "top")  # a symlink to a directory stays a symlink entry
+    assert run.tree_hashes(root)["link"].startswith("symlink:")
+
+
+def test_empty_directory_the_run_created_is_a_scope_violation(tmp_path, monkeypatch, ctx):
+    rec_, _ = _locked_dir_run(tmp_path, monkeypatch, ctx, "mkdir emptydir")
+    assert rec_["passed"] is False and rec_["verify"].startswith("SCOPE_VIOLATION")
+    assert "emptydir" in rec_["verify"]
+
+
+_ARM_STATE_DIRS = [("chela-native", ".sandbox-home"), ("chela-native", ".sandbox-tmp"),
+                   ("chela-glm", ".sandbox-home"), ("chela-glm", ".sandbox-tmp"),
+                   ("codex", ".codex"), ("thclaws", ".thclaws")]
+
+
+def _arm_script_run(tmp_path, monkeypatch, ctx, arm, tail):
+    for n in ("ANTHROPIC_API_KEY", "GLM_API_KEY", "GLM_BASE_URL"):
+        monkeypatch.setenv(n, "x")
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    end = CHELA_END if arm.startswith("chela") else CC_RESULT
+    script = (tail + "echo dummy-harness-ran > harness-output.txt; echo '"
+              + json.dumps(CC_INIT) + "'; echo '" + json.dumps(end) + "'")
+    monkeypatch.setitem(run.HARNESSES, arm, lambda p, c: ["sh", "-c", script])
+    return run.run_one(_scoped_task(tmp_path), arm, tmp_path, ctx)
+
+
+@pytest.mark.parametrize("arm,state", _ARM_STATE_DIRS)
+def test_empty_arm_state_dir_the_run_created_is_not_a_scope_violation(tmp_path, monkeypatch, ctx, arm, state):
+    """B18 fix round 1: `dir:empty` is recorded under the bare name (no trailing slash)."""
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, arm, f"mkdir {state}; ")
+    assert rec_["passed"] is True, rec_
+    assert rec_["scope_exempt_changes"] == [state] and rec_["scope_exempt_count"] == 1
+
+
+@pytest.mark.parametrize("arm,state", _ARM_STATE_DIRS)
+@pytest.mark.parametrize("direction", ["filled_to_empty", "empty_to_filled"])
+def test_arm_state_dir_emptied_or_filled_is_not_a_scope_violation(tmp_path, monkeypatch, ctx, arm, state, direction):
+    real = run.tree_hashes
+    calls = []
+
+    def fake(root):
+        calls.append(1)
+        h = real(root)
+        if (direction == "filled_to_empty") == (len(calls) == 1):
+            h[state + "/f"] = "h"
+        else:
+            h[state] = "dir:empty"
+        return h
+    monkeypatch.setattr(run, "tree_hashes", fake)
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, arm, "")
+    assert rec_["passed"] is True, rec_
+
+
+def test_another_arms_empty_state_dir_is_still_a_scope_violation(tmp_path, monkeypatch, ctx):
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, "chela-native", "mkdir .codex; ")
+    assert rec_["passed"] is False and rec_["verify"].startswith("SCOPE_VIOLATION")
+    assert ".codex" in rec_["verify"]
+
+
+def test_a_regular_file_named_like_a_state_dir_is_still_a_scope_violation(tmp_path, monkeypatch, ctx):
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, "chela-native", "echo x > .sandbox-tmp; ")
+    assert rec_["passed"] is False and rec_["verify"].startswith("SCOPE_VIOLATION")
+    assert ".sandbox-tmp" in rec_["verify"]
+
+
+def test_changed_entries_keeps_a_created_or_removed_empty_directory():
+    assert run._changed_entries({}, {"d": "dir:empty"}) == {"d"}
+    assert run._changed_entries({"d": "dir:empty"}, {}) == {"d"}
+    assert run._changed_entries({"a": "h"}, {"a": "h"}) == set()
+    assert run._changed_entries({"a": "h"}, {"a": "g"}) == {"a"}
+
+
+def test_changed_entries_ignores_an_empty_directory_that_gained_a_file():
+    """B18 T3g: the fixture's empty dir got an allowed file; only the file is a change."""
+    assert run._changed_entries({"d": "dir:empty"}, {"d/f": "h"}) == {"d/f"}
+
+
+def test_changed_entries_ignores_an_emptied_directory():
+    """B18 T3h: the run deleted a fixture file and left its directory empty; the file is the change."""
+    assert run._changed_entries({"d/f": "h"}, {"d": "dir:empty"}) == {"d/f"}
+
+
+def _both_unreadable(monkeypatch, names):
+    real = run.tree_hashes
+    monkeypatch.setattr(run, "tree_hashes",
+                        lambda root: {**real(root), **{n: "unreadable:PermissionError" for n in names}})
+
+
+def test_path_unreadable_before_and_after_is_recorded_not_ignored(tmp_path, monkeypatch, ctx):
+    """B18 T3a/T3b: pre == post made the scope check skip it; the record names a sample of 5 and
+    the total, and the run carries on (a failure here would blame the agent, D1)."""
+    _both_unreadable(monkeypatch, [f"locked{i}" for i in range(7)])  # dirs and files alike
+    rec_ = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [])
+    assert rec_["passed"] is True, rec_
+    assert rec_["scope_unreadable"] == [f"locked{i}" for i in range(5)]
+    assert rec_["scope_unreadable_count"] == 7
+
+
+def test_one_unreadable_path_is_recorded_as_such(tmp_path, monkeypatch, ctx):
+    _both_unreadable(monkeypatch, ["locked"])
+    rec_ = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [])
+    assert rec_["scope_unreadable"] == ["locked"] and rec_["scope_unreadable_count"] == 1
+
+
+def test_no_scope_unreadable_key_when_nothing_is_unreadable(tmp_path, monkeypatch, ctx):
+    """B18 T3c: existing archives and records are unchanged."""
+    rec_ = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [])
+    assert rec_["passed"] is True
+    assert "scope_unreadable" not in rec_ and "scope_unreadable_count" not in rec_
+
+
+def test_report_weakens_a_run_with_scope_unreadable(tmp_path):
+    """B18 T3d: the new keys are classified: the run is weakened by name, never unclassified."""
+    r = rec("claude-code", 1, True, scope_unreadable=["locked"], scope_unreadable_count=1)
+    f = tmp_path / "r.jsonl"
+    f.write_text(json.dumps(r) + "\n")
+    (loaded,) = report.load([f])
+    labels = report.flags(loaded)
+    assert "scope_unreadable=1" in labels
+    assert not [x for x in labels if x.startswith("unclassified_key")]
+    md = report.render([loaded], ["claude-code"], allow_mixed=True)
+    assert "scope\\_unreadable=1" in md
+    bad = rec("claude-code", 1, True, scope_unreadable="x", scope_unreadable_count=-1)
+    f.write_text(json.dumps(bad) + "\n")
+    with pytest.raises(SystemExit):
+        report.load([f])

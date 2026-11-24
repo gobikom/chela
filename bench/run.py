@@ -16,6 +16,7 @@ import argparse, difflib, hashlib, json, math, os, shlex, shutil, signal, subpro
 import re, stat, traceback
 from pathlib import Path
 
+from fixture_version import FIXTURE_DIGEST_VERSION
 from scope_exempt import ALL_EXEMPT_PREFIXES, arm_prefixes, is_scope_exempt
 
 try:
@@ -347,7 +348,7 @@ def extract_metrics(kind, events, secrets=None):
             if total <= NUM_MAX:
                 m["subagent_cost_usd"] = total
             else:  # each value was in range, their sum is not: malformed, never written (#1029)
-                sub_missing += 1
+                sub_missing += len(sub_costs)  # every dropped event, not one (#1061)
         if sub_missing:
             m["subagent_cost_missing"] = sub_missing
     # Empty config is part of the fair-arms invariant. MCP servers are the config signal;
@@ -463,6 +464,11 @@ def tree_hashes(root: Path) -> dict:
         entries[rel] = f"unreadable:{type(e).__name__}"
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
+        if not dirnames and not filenames and Path(dirpath) != root:
+            # an empty directory is an entry: a run may create one (#1061); an unreadable one
+            # is recorded by _walk_error instead (os.walk reports it with no names)
+            rel = str(Path(dirpath).relative_to(root))
+            entries.setdefault(rel, "dir:empty")
         for name in dirnames + filenames:
             p = Path(dirpath) / name
             rel = str(p.relative_to(root))
@@ -491,6 +497,22 @@ def tree_hashes(root: Path) -> dict:
                 continue
             entries[rel] = h.hexdigest()
     return entries
+
+def _changed_entries(pre: dict, post: dict) -> set:
+    """Entries whose hash differs between two tree_hashes. A `dir:empty` entry that stopped being
+    empty (a file arrived) or became empty (its files were deleted) is not a change of its own:
+    the files carry it."""
+    diff = set()
+    for f in set(pre) | set(post):
+        a, b = pre.get(f), post.get(f)
+        if a == b:
+            continue
+        if a == "dir:empty" and any(k.startswith(f + "/") for k in post):
+            continue
+        if b == "dir:empty" and any(k.startswith(f + "/") for k in pre):
+            continue
+        diff.add(f)
+    return diff
 
 def _rmtree_unlocked(path: Path):
     """Remove a disposable tree even if the run left directories it cannot list or delete from:
@@ -524,9 +546,7 @@ def _rmtree_unlocked(path: Path):
     if os.path.lexists(path):
         _say(f"WARNING: could not remove the temporary tree {path}; remove it by hand", file=sys.stderr)
 
-# The algorithm of fixture_digest below; bump it with any change to what the digest covers. 2:
-# executable bits and empty directories (PR #1031); a digest without a version predates that.
-FIXTURE_DIGEST_VERSION = 2
+# FIXTURE_DIGEST_VERSION (fixture_version.py) names the algorithm of fixture_digest below.
 FIXTURE_HASH_MAX = 1024 * 1024 * 1024  # total bytes read for the fixture identity
 
 
@@ -772,14 +792,25 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             if unread:
                 rec["verify"], rec["passed"] = f"UNREADABLE_AFTER_RUN: {unread[:5]}", False
                 return rec
-            changed = {f for f in set(pre_hashes) | set(post)
-                       if pre_hashes.get(f) != post.get(f)}
+            # a path unreadable before AND after compares equal, so it is never "changed": it
+            # is recorded (a sample and the total) and the report weakens the run (#1061)
+            both = sorted(f for f, v in post.items()
+                          if v.startswith("unreadable:") and pre_hashes.get(f) == v)
+            if both:
+                rec["scope_unreadable"] = both[:5]
+                rec["scope_unreadable_count"] = len(both)
+            changed = _changed_entries(pre_hashes, post)
             # harness-internal state dirs (e.g. .thclaws/) are not task edits —
             # but NEVER silently: exempted changes are recorded in the JSONL so
             # anomalies under these prefixes stay visible (review PR#13 issue 1)
             exempt = arm_prefixes(harness)
             def _is_exempt(f):
-                return is_scope_exempt(f, exempt)
+                if is_scope_exempt(f, exempt):
+                    return True
+                # an empty arm state dir is recorded as `dir:empty` under its bare name, with no
+                # trailing slash, so the prefix match misses it; a regular file of that name is not
+                # a directory marker and stays a violation
+                return f + "/" in exempt and "dir:empty" in (pre_hashes.get(f), post.get(f))
             exempted = sorted(f for f in changed if _is_exempt(f))
             if exempted:
                 # the list is a 20-entry sample; the count keeps the total visible
@@ -942,6 +973,8 @@ def scrub(text, secrets=None, hits=None, edges=True):
 def redact_then_clip(text, cap, secrets=None, tail=False):
     """Clip only text that is already scrubbed: a cut can never leave a fragment of a value."""
     s = scrub(text, secrets)
+    if cap <= 0:  # s[-0:] is the whole string; a cap of 0 or less keeps nothing
+        return ""
     if len(s) <= cap:
         return s
     if not tail:
