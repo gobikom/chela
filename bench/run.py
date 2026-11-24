@@ -343,7 +343,11 @@ def extract_metrics(kind, events, secrets=None):
         src, src_name = last.get("process_end"), "process_end"
         cost_key, calls_key, calls_kind = "total_cost_usd", None, "provider_responses"
         if sub_costs:
-            m["subagent_cost_usd"] = round(sum(sub_costs), 6)
+            total = round(sum(sub_costs), 6)
+            if total <= NUM_MAX:
+                m["subagent_cost_usd"] = total
+            else:  # each value was in range, their sum is not: malformed, never written (#1029)
+                sub_missing += 1
         if sub_missing:
             m["subagent_cost_missing"] = sub_missing
     # Empty config is part of the fair-arms invariant. MCP servers are the config signal;
@@ -445,31 +449,84 @@ def snap_text(fp: Path, secrets=None) -> str:
 
 def tree_hashes(root: Path) -> dict:
     """Chunked (never whole-file-in-memory), size-bounded; symlinks tracked as
-    entries (target-hash) so agent-created symlinks show up in scope diffs."""
-    out = {}
-    for p in root.rglob("*"):
-        rel = str(p.relative_to(root))
-        if p.is_symlink():
-            out[rel] = "symlink:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()[:16]
-            continue
-        if not p.is_file():
-            continue
-        h = hashlib.sha256()
-        try:  # an unreadable file is an entry, not an exception: the agent may have made it
-            size = p.stat().st_size
-            with p.open("rb") as fh:
-                if size > TREE_HASH_MAX:
-                    h.update(fh.read(65536))
-                    h.update(str(size).encode())
-                else:
-                    for chunk in iter(lambda: fh.read(65536), b""):
-                        h.update(chunk)
-        except OSError as e:
-            out[rel] = f"unreadable:{type(e).__name__}"
-            continue
-        out[rel] = h.hexdigest()
-    return out
+    entries (target-hash) so agent-created symlinks show up in scope diffs. A directory the walk
+    cannot list, or an entry that cannot be examined, is an `unreadable:<ErrorName>` entry: the
+    run may have made it, and it must not fall outside the scope check."""
+    entries = {}
 
+    def _walk_error(e):
+        # e.filename is the directory os.walk could not list; its contents are unknown
+        try:
+            rel = str(Path(e.filename).relative_to(root)) if e.filename else "."
+        except ValueError:
+            rel = str(e.filename)
+        entries[rel] = f"unreadable:{type(e).__name__}"
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            rel = str(p.relative_to(root))
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                entries[rel] = f"unreadable:{type(e).__name__}"
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                entries[rel] = "symlink:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()[:16]
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            h = hashlib.sha256()
+            try:  # an unreadable file is an entry, not an exception: the agent may have made it
+                size = st.st_size
+                with p.open("rb") as fh:
+                    if size > TREE_HASH_MAX:
+                        h.update(fh.read(65536))
+                        h.update(str(size).encode())
+                    else:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            h.update(chunk)
+            except OSError as e:
+                entries[rel] = f"unreadable:{type(e).__name__}"
+                continue
+            entries[rel] = h.hexdigest()
+    return entries
+
+def _rmtree_unlocked(path: Path):
+    """Remove a disposable tree even if the run left directories it cannot list or delete from:
+    restore the owner's rwx on every real directory first (after the tree was examined). A symlink
+    is never followed or chmod-ed, so nothing outside the tree is touched. If the path still
+    exists afterwards (a failure the owner's chmod cannot fix) one warning line goes to stderr:
+    the cleanup is best-effort, not guaranteed."""
+    def unlock(q):
+        """chmod a real directory to give its owner rwx; True when a mode was changed."""
+        try:
+            st = os.lstat(q)
+            if stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o700) != 0o700:
+                os.chmod(q, stat.S_IMODE(st.st_mode) | 0o700)
+                return True
+        except OSError:
+            pass
+        return False
+    unlock(path)
+    # a locked parent hides its children from the walk: repeat until nothing new is revealed
+    # (bounded by tree depth)
+    for _ in range(64):
+        locked = False
+        for dp, dns, _f in os.walk(path, onerror=lambda e: None):
+            for d in dns:
+                q = os.path.join(dp, d)
+                if not os.path.islink(q) and unlock(q):
+                    locked = True
+        if not locked:
+            break
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        _say(f"WARNING: could not remove the temporary tree {path}; remove it by hand", file=sys.stderr)
+
+# The algorithm of fixture_digest below; bump it with any change to what the digest covers. 2:
+# executable bits and empty directories (PR #1031); a digest without a version predates that.
+FIXTURE_DIGEST_VERSION = 2
 FIXTURE_HASH_MAX = 1024 * 1024 * 1024  # total bytes read for the fixture identity
 
 
@@ -577,6 +634,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                                 "/dev/null"], capture_output=True)
         pre_hashes = tree_hashes(workdir)
         rec["fixture_sha256"], why = fixture_digest(workdir)
+        if rec["fixture_sha256"] is not None:
+            rec["fixture_digest_version"] = FIXTURE_DIGEST_VERSION
         if why:
             rec["fixture_hash_incomplete"] = why
         rec["fixture_claude_files"] = fixture_claude_files(workdir)
@@ -800,7 +859,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         e.bench_partial_rec = dict(rec)
         raise
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)  # disposable, always cleaned
+        _rmtree_unlocked(workdir)  # disposable, always cleaned
     return rec
 
 REDACTED = "<redacted>"
@@ -883,7 +942,21 @@ def scrub(text, secrets=None, hits=None, edges=True):
 def redact_then_clip(text, cap, secrets=None, tail=False):
     """Clip only text that is already scrubbed: a cut can never leave a fragment of a value."""
     s = scrub(text, secrets)
-    return s[-cap:] if tail else s[:cap]
+    if len(s) <= cap:
+        return s
+    if not tail:
+        kept = s[:cap]
+        for mk in (REDACTED, WITHHELD):  # a marker the cut lands inside: drop its head, whole or none
+            for k in range(1, len(mk)):
+                if kept.endswith(mk[:k]) and s.startswith(mk[k:], cap):
+                    return kept[:-k]
+        return kept
+    kept, i = s[-cap:], len(s) - cap
+    for mk in (REDACTED, WITHHELD):
+        for k in range(1, len(mk)):
+            if s[:i].endswith(mk[:k]) and kept.startswith(mk[k:]):
+                return kept[len(mk) - k:]
+    return kept
 
 def _say(msg, file=None):
     print(scrub(msg), file=file or sys.stdout)

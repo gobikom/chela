@@ -47,9 +47,17 @@ EVERY recordSuccess() in the file must be in one of these positions: a call in
 a catch or finally body, under a condition, or before the op rejects the file.
 Conservative direction (EVAL-STANDARDS §2.4): requires BOTH limiter files
 healed — a single-file partial fix false-fails, which beats a false-pass.
-Residuals (conservative false-fails, by design): an op wrapped in another
-awaited expression (`await Promise.race([redisClient.eval(...), t])`) or
-called via `redisClient?.eval`, a report in a helper the limiter calls, and
+One wrapper is accepted (B15, #1033): `[x =] await Promise.race([redisClient.eval(...), T]);`
+as that same top-level statement, with the eval first, nothing chained on it or on `race(...)`
+(no `.catch`, `.then`, `.finally`, `||`), exactly two elements, `Promise` not rebound, and T a
+promise that can only reject: an inline `new Promise<never>((_, reject) => ...)`, or an
+identifier bound once by `const` before the op in the limiter function and used nowhere else,
+whose executor never mentions its `_` first parameter. Any other T (`Promise.resolve(..)`, a
+helper call, an executor that can call `resolve`) fails: a resolving T would report success
+for a Redis op that never answered.
+Residuals (conservative false-fails, by design): an op wrapped in any other
+awaited expression or called via `redisClient?.eval`, a race whose result has
+`.finally(...)` chained, a report in a helper the limiter calls, and
 success reported via a promise chain (`.then(() => recordSuccess())`),
 and a circuit healed via a different mechanism (e.g. a reset in redis.js
 itself) are out of scope for this lexer-grade check.
@@ -133,7 +141,7 @@ def top_level(text, lo, pos):
 OP = r"redisClient\s*(?:\?\.|\.)\s*eval\b"  # the rate-limit op both limiters run
 
 
-def awaited_op_end(san, tbo, tbc, op):
+def awaited_op_end(san, orig, tbo, tbc, op, fbo=None):
     """End of the rate-limit op statement at op (PR #1028 round 2: located by
     the eval call itself, not "the last matching op") if it is a top-level
     statement of the try body san[tbo+1:tbc] of the form
@@ -152,6 +160,90 @@ def awaited_op_end(san, tbo, tbc, op):
             return None
         pc = balanced_span(san, lo + m.end() - 1, "(", ")")
         return pc + 1 if pc != -1 and re.match(r"\s*;", san[pc + 1:tbc]) else None
+    return race_op_end(san, orig, lo, tbc, op, fbo) if fbo is not None else None
+
+
+NEVER_RESOLVES = (r"new\s+Promise\s*(?:<\s*never\s*>\s*)?\(\s*\(\s*(_[\w$]*)\s*,\s*"
+                  r"[A-Za-z_$][\w$]*\s*\)\s*=>")
+
+
+def never_resolves(expr, san, op, fbo, orig, at):
+    """expr is a promise that can only reject (or never settle): `new Promise<never>((_, reject)
+    => ...)`, written inline or as an identifier bound once, by `const`, before the op inside the
+    limiter function and used nowhere else but here. The executor's first parameter must be a
+    `_`-name that its body never mentions, so nothing can resolve it. Anything else (a helper
+    call, `Promise.resolve(...)`, an executor that can call `resolve`) is not provable: a
+    resolved timeout arm would report success for a Redis op that never answered."""
+    expr = expr.strip()
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", expr):
+        tok = r"(?<![\w$.])" + re.escape(expr) + r"(?![\w$])"
+        decl = list(re.finditer(r"\bconst\s+" + re.escape(expr) + r"\s*(?::[^=;{}]+)?=\s*", san))
+        if len(decl) != 1 or len(re.findall(tok, san)) != 2 or not fbo < decl[0].start() < op:
+            return False
+        if len(re.findall(tok, orig)) != 2:
+            return False  # also mentioned in a template / string / comment: not provably unused
+        start = decl[0].end()
+        expr = san[start:]
+        m = re.match(NEVER_RESOLVES, expr)
+        if not m:
+            return False
+        po = expr.find("(")
+        pc = balanced_span(expr, po, "(", ")")
+        return pc != -1 and re.match(r"\s*;", expr[pc + 1:]) is not None and \
+            _executor_ok(expr[:pc + 1], m, orig[start:start + pc + 1])
+    m = re.fullmatch(r"(?s)" + NEVER_RESOLVES + r".*", expr)
+    if not m:
+        return False
+    po = expr.find("(")
+    return balanced_span(expr, po, "(", ")") == len(expr) - 1 and \
+        _executor_ok(expr, m, orig[at:at + len(expr)])
+
+
+def _executor_ok(call, m, raw):
+    """The `_` parameter is never mentioned again in the executor, in the sanitized text AND in
+    the raw source (sanitize blanks template literals, `${_(0)}` included): the raw executor has
+    no backtick, no `eval` / `Function` / `arguments`, and mentions `_` once."""
+    first = re.match(NEVER_RESOLVES, call).group(1)
+    word = lambda w: r"(?<![\w$.])" + re.escape(w) + r"(?![\w$])"
+    return (len(re.findall(word(first), call)) == 1 and len(re.findall(word(first), raw)) == 1
+            and "`" not in raw and not re.search(r"(?<![\w$])(?:eval|Function|arguments)(?![\w$])", raw))
+
+
+def race_op_end(san, orig, lo, tbc, op, fbo):
+    """End of `[const|let|var] [x[: T] =] await Promise.race([redisClient.eval(...), T]);` when it
+    is a top-level statement of the try body, the eval call is `op`, nothing is chained on the
+    eval call (`.catch`, `||`) or on `race(...)`, and T never resolves (never_resolves): a
+    rejection of the op, or of T, reaches the catch, and success needs the op to answer. Else
+    None. `Promise` must not be rebound anywhere in the file."""
+    if re.search(r"\b(?:const|let|var|function|class)\s+Promise\b|\bimport\b[^;]*\bPromise\b"
+                 r"|[(,]\s*Promise\s*[:,)=?]", san):
+        return None
+    for m in re.finditer(r"(?:\b(?:const|let|var)\s+)?(?:[A-Za-z_$][\w$]*\s*(?::\s*[^=;{}]+?)?\s*=\s*)?"
+                         r"await\s+Promise\s*\.\s*race\s*\(\s*\[\s*(?=redisClient\b)", san[lo:tbc]):
+        p = lo + m.start()
+        if san.find("redisClient", p) != op:
+            continue
+        if not top_level(san, lo, p) or re.match(r"[\w$]", san[p - 1:p] or " "):
+            return None
+        arr_o = san.rfind("[", p, lo + m.end())
+        outer_po = san.rfind("(", p, arr_o)
+        outer_pc = balanced_span(san, outer_po, "(", ")")
+        arr_c = balanced_span(san, arr_o, "[", "]")
+        # `]` closes the call at once, and the statement ends right after it: nothing chained
+        if outer_pc == -1 or arr_c == -1 or san[arr_c + 1:outer_pc].strip() \
+                or not re.match(r"\s*;", san[outer_pc + 1:tbc]):
+            return None
+        evm = re.compile(r"redisClient\s*\.\s*eval\s*\(").match(san, op)
+        ev_c = balanced_span(san, evm.end() - 1, "(", ")") if evm else -1
+        if ev_c == -1 or ev_c > arr_c or not re.match(r"\s*,", san[ev_c + 1:arr_c]):
+            return None  # something is chained on the op, or no second arm follows it
+        rest = san[ev_c + 1:arr_c].strip()[1:].strip()
+        if rest.endswith(","):
+            rest = rest[:-1]
+        if any(c == "," and depth_between(rest, 0, i) == 0 for i, c in enumerate(rest)):
+            return None  # a third element
+        at = san.find(rest, ev_c + 1)  # where `rest` starts: sanitize keeps offsets, orig is indexed alike
+        return outer_pc + 1 if never_resolves(rest, san, op, fbo, orig, at) else None
     return None
 
 
@@ -228,7 +320,7 @@ def live_reports(san, lo, start, end):
     return out
 
 
-def valid_reports(san, fn):
+def valid_reports(san, orig, fn):
     """Positions of recordSuccess() calls that provably run only after the
     awaited Redis op returned without throwing (shapes (a) and (b)), searched
     only in the limiter function fn (a heal in an uncalled helper does not
@@ -248,7 +340,7 @@ def valid_reports(san, fn):
         tbc = balanced_span(san, tbo)
         if tbc == -1:
             continue
-        after = awaited_op_end(san, tbo, tbc, ops[0])
+        after = awaited_op_end(san, orig, tbo, tbc, ops[0], fbo)
         if after is None:
             continue
         ok.update(live_reports(san, tbo + 1, after, tbc))  # shape (a)
@@ -270,7 +362,7 @@ def valid_reports(san, fn):
     return ok
 
 
-def file_ok(san, fn):
+def file_ok(san, orig, fn):
     """At least one recordSuccess() and EVERY live call provably on the success
     path of the awaited redisClient op (module Invariant). A call anywhere
     else — before the op, under a condition, in a catch or finally body, in a
@@ -287,13 +379,13 @@ def file_ok(san, fn):
             return False
     if any(a < c < b for c in calls for a, b in guarded_spans(san)):
         return False
-    return set(calls) <= valid_reports(san, fn)
+    return set(calls) <= valid_reports(san, orig, fn)
 
 
 for f in FILES:
     orig = open(f).read()
     san = sanitize(orig)
     assert len(san) == len(orig)
-    if not file_ok(san, LIMITER_FN[f]):
+    if not file_ok(san, orig, LIMITER_FN[f]):
         sys.exit(1)
 sys.exit(0)

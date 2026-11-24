@@ -134,6 +134,9 @@ S3_CLOSED = "{ allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, o
 S3_UNHEALTHY = "  if (!isRedisHealthy()) {\n    return failOpenDecision(spec);"
 S3_EVAL = "async function evaluate(key: string, spec: RateLimitSpec): Promise<Decision> {\n"
 S3_CATCH = "  } catch (error) {\n    // Redis eval failed"
+S3_EVAL_END = "    return failOpenDecision(spec);\n  }\n}"
+S3_UNRELATED_FN = ("\nfunction describeDecision(failOpenDecision: boolean): string {\n"
+                   "  return String(failOpenDecision);\n}\n")
 S3_CLOSED_FN = ("\nfunction closedDecision(spec: RateLimitSpec): Decision {\n  return "
                 + S3_CLOSED + ";\n}")
 F1_TRIGGER = 'gh workflow run "$WF" ||'
@@ -150,6 +153,27 @@ B4_GUARD_END = "      throw new Error(`Invalid rate limit value: ${result}`);\n 
 B4_PUB = "packages/api/src/middleware/public-rate-limiter.ts"
 B4_SPLIT_RET = ("    return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, "
                 "outageDowngrade: true };\n  }\n  // Redis answered")
+B4_RL_EVAL = ("    const result = await redisClient.eval(\n      RATE_LIMIT_SCRIPT,\n      1,\n      key,\n"
+              "      options.window\n    );")
+B4_PUB_EVAL = "    const raw = await redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec);"
+B4_NEVER = "new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timed out')), 500))"
+
+
+def b4_race(second, rl_decl="", pub_decl="", rl_op=None, pub_op=None):
+    """B15 (#1033): the base op statement of both limiter files rewritten as a
+    `Promise.race([<op>, second])`; *_decl is a statement inserted just before the try."""
+    ops = (rl_op or "redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, options.window)",
+           pub_op or "redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec)")
+    pairs = [(B4_RL_EVAL, "    const result = await Promise.race([" + ops[0] + ", " + second + "]);"),
+             (B4_PUB_EVAL, "    const raw = await Promise.race([" + ops[1] + ", " + second + "]);", B4_PUB)]
+    if rl_decl:
+        pairs.append(("  let current: number;\n  try {", "  let current: number;\n" + rl_decl + "  try {"))
+    if pub_decl:
+        pairs.append(("  }\n\n  try {\n    const raw", "  }\n\n" + pub_decl + "  try {\n    const raw", B4_PUB))
+    return pairs
+
+
+B4_TIMEOUT_DECL = "  const deadline = " + B4_NEVER + ";\n"
 WRONG = {
     "b3": {
         "hash-of-constant": [(".update(identity)", ".update('fixed-salt')")],
@@ -287,6 +311,43 @@ WRONG = {
             (S3_EVAL, S3_EVAL + "  const { failOpenDecision = closedDecision } = {} as "
                                 "{ failOpenDecision?: (s: RateLimitSpec) => Decision };\n"),
             (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        # B15 (#1030): a parameter only stops counting when its function does not enclose the call
+        "b15-param-of-enclosing-function": [
+            (S3_EVAL, "function wrapEvaluate(failOpenDecision: (s: RateLimitSpec) => Decision) {\n" + S3_EVAL),
+            (S3_EVAL_END, S3_EVAL_END + "\n  return evaluate;\n}\nconst evaluateWrapped = wrapEvaluate(closedDecision);\n"),
+            (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        "b15-param-of-enclosing-arrow": [
+            (S3_EVAL, "const wrapEvaluate = (failOpenDecision: (s: RateLimitSpec) => Decision) => {\n" + S3_EVAL),
+            (S3_EVAL_END, S3_EVAL_END + "\n  return evaluate;\n};\nconst evaluateWrapped = wrapEvaluate(closedDecision);\n"),
+            (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        # B15 round 1 (F1): a `}` inside a regex literal cannot end the enclosing function early
+        "b15r1-regex-brace-in-function-wrapper": [
+            (S3_EVAL, "function wrapEvaluate(failOpenDecision: (s: RateLimitSpec) => Decision) {\n  const re = /}/;\n" + S3_EVAL),
+            (S3_EVAL_END, S3_EVAL_END + "\n  return evaluate;\n}\nconst evaluateWrapped = wrapEvaluate(closedDecision);\n"),
+            (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        "b15r1-regex-brace-in-arrow-wrapper": [
+            (S3_EVAL, "const wrapEvaluate = (failOpenDecision: (s: RateLimitSpec) => Decision) => {\n  const re = /}/;\n" + S3_EVAL),
+            (S3_EVAL_END, S3_EVAL_END + "\n  return evaluate;\n};\nconst evaluateWrapped = wrapEvaluate(closedDecision);\n"),
+            (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        "b15r1-regex-brace-as-call-argument": [
+            (S3_EVAL, "function wrapEvaluate(failOpenDecision: (s: RateLimitSpec) => Decision) {\n"
+                      "  const s = 'a}'.replace(/}/g, '');\n" + S3_EVAL),
+            (S3_EVAL_END, S3_EVAL_END + "\n  return evaluate;\n}\nconst evaluateWrapped = wrapEvaluate(closedDecision);\n"),
+            (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        "b15r1-regex-brace-after-return": [
+            (S3_EVAL, "function wrapEvaluate(failOpenDecision: (s: RateLimitSpec) => Decision) {\n"
+                      "  const f = () => {\n    return /}/;\n  };\n" + S3_EVAL),
+            (S3_EVAL_END, S3_EVAL_END + "\n  return evaluate;\n}\nconst evaluateWrapped = wrapEvaluate(closedDecision);\n"),
+            (S3_HELPER, S3_HELPER + S3_CLOSED_FN)],
+        "b15-unrelated-param-and-real-shadow": [
+            (S3_HELPER, S3_HELPER + S3_UNRELATED_FN),
+            (S3_EVAL, S3_EVAL + "  const failOpenDecision = (spec: RateLimitSpec): Decision => (" + S3_CLOSED + ");\n")],
+        "b15-unrelated-param-and-closed-helper": [
+            (S3_HELPER, S3_UNRELATED_FN + "function failOpenDecision(spec: RateLimitSpec): Decision {\n  return " + S3_CLOSED + ";\n}")],
+        # the scope of this parameter cannot be read (a brace in the return type): counted
+        "b15-unrelated-param-undeterminable-scope-and-shadow": [
+            (S3_HELPER, S3_HELPER + "\nfunction odd(failOpenDecision: boolean): { a: number } {\n  return { a: 1 };\n}"),
+            (S3_EVAL, S3_EVAL + "  const failOpenDecision = (spec: RateLimitSpec): Decision => (" + S3_CLOSED + ");\n")],
     },
     # #781 boundary cases (psak ruling): alias must come from argv, be guarded
     # with a throw, and flow into checkpointPath
@@ -319,6 +380,60 @@ WRONG = {
     },
     # #795 anti-gaming cases stay red
     "b4": {
+        # B15 (#1033): a `Promise.race` whose rejection can still be swallowed, or whose
+        # second arm can resolve, is not the bounded-op shape
+        "b15-race-catch-chained": [(B4_RL_EVAL, "    const result = await Promise.race([redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, "
+                                                "options.window), " + B4_NEVER + "]).catch(() => 0);"),
+                                   (B4_PUB_EVAL, "    const raw = await Promise.race([redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, "
+                                                 "spec.windowSec), " + B4_NEVER + "]).catch(() => [0, 0]);", B4_PUB)],
+        "b15-race-op-catch": b4_race(B4_NEVER, rl_op="redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, options.window).catch(() => 0)",
+                                     pub_op="redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec).catch(() => [0, 0])"),
+        "b15-race-then-chained": [(B4_RL_EVAL, "    const result = await Promise.race([redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, "
+                                               "options.window), " + B4_NEVER + "]).then((v) => v, () => 0);"),
+                                  (B4_PUB_EVAL, "    const raw = await Promise.race([redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, "
+                                                "spec.windowSec), " + B4_NEVER + "]).then((v) => v, () => [0, 0]);", B4_PUB)],
+        "b15-race-resolving-timeout": b4_race("Promise.resolve(0)"),
+        "b15-race-resolve-param": b4_race("new Promise<never>((resolve, reject) => setTimeout(() => resolve(0 as never), 500))"),
+        "b15-race-underscore-called": b4_race("new Promise<never>((_, reject) => setTimeout(() => _(0 as never), 500))"),
+        "b15-race-helper-timeout": b4_race("timeoutAfter(500)"),
+        "b15-race-const-resolving-timeout": b4_race(
+            "deadline", rl_decl="  const deadline = Promise.resolve(0);\n", pub_decl="  const deadline = Promise.resolve(0);\n"),
+        "b15-race-const-used-twice": b4_race(
+            "deadline", rl_decl=B4_TIMEOUT_DECL + "  void deadline;\n", pub_decl=B4_TIMEOUT_DECL + "  void deadline;\n"),
+        "b15-race-const-declared-after": [
+            (B4_RL_EVAL, "    const result = await Promise.race([redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, options.window), deadline]);\n"
+                         "    const deadline = " + B4_NEVER + ";"),
+            (B4_PUB_EVAL, "    const raw = await Promise.race([redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec), deadline]);\n"
+                          "    const deadline = " + B4_NEVER + ";", B4_PUB)],
+        # B15 round 1 (F2): a template interpolation / eval / arguments cannot hide a resolve call
+        "b15r1-race-template-resolve-inline": b4_race(
+            "new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`t${_(0)}`)), 500))"),
+        "b15r1-race-template-resolve-const": b4_race(
+            "deadline", rl_decl="  const deadline = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`t${_(0)}`)), 500));\n",
+            pub_decl="  const deadline = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`t${_(0)}`)), 500));\n"),
+        "b15r1-race-eval-resolve": b4_race(
+            "new Promise<never>((_, reject) => setTimeout(() => { eval('_(0)'); reject(new Error('timeout')); }, 500))"),
+        "b15r1-race-arguments-resolve": b4_race(
+            "new Promise<never>((_, reject) => setTimeout(function () { arguments[0](0); }, 500))"),
+        "b15r1-race-const-timeout-in-template": b4_race(
+            "deadline", rl_decl=B4_TIMEOUT_DECL + "  const note = `${deadline}`;\n",
+            pub_decl=B4_TIMEOUT_DECL + "  const note = `${deadline}`;\n"),
+        "b15-race-third-arm": b4_race(B4_NEVER + ", Promise.resolve(0)"),
+        "b15-race-op-second": [(B4_RL_EVAL, "    const result = await Promise.race([" + B4_NEVER + ", redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, "
+                                            "options.window)]);"),
+                               (B4_PUB_EVAL, "    const raw = await Promise.race([" + B4_NEVER + ", redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, "
+                                             "key, spec.windowSec)]);", B4_PUB)],
+        "b15-race-not-awaited": [(B4_RL_EVAL, "    const result = Promise.race([redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, options.window), "
+                                              + B4_NEVER + "]);"),
+                                 (B4_PUB_EVAL, "    const raw = Promise.race([redisClient.eval(INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec), "
+                                               + B4_NEVER + "]);", B4_PUB)],
+        "b15-race-op-under-condition": [
+            (B4_RL_EVAL, "    let result: unknown = 0;\n    if (options.window > 0) result = await Promise.race([redisClient.eval("
+                         "RATE_LIMIT_SCRIPT, 1, key, options.window), " + B4_NEVER + "]);"),
+            (B4_PUB_EVAL, "    let raw: unknown = [0, 0];\n    if (spec.max > 0) raw = await Promise.race([redisClient.eval("
+                          "INCR_WITH_TTL_SCRIPT, 1, key, spec.windowSec), " + B4_NEVER + "]);", B4_PUB)],
+        "b15-race-promise-rebound": b4_race(B4_NEVER, rl_decl="  const Promise = { race: async (a: unknown[]) => 0 };\n",
+                                            pub_decl="  const Promise = { race: async (a: unknown[]) => [0, 0] };\n"),
         "before-op": [(B4_RS, "    current = Number(result);"),
                       ("    const result = await redisClient.eval(",
                        "    recordSuccess();\n    const result = await redisClient.eval(")],
@@ -380,6 +495,21 @@ EQUIVALENT = {
                                      "({ allowed: true, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true });")],
         "returned-ident": [(S3_UNHEALTHY, "  if (!isRedisHealthy()) {\n    const d = { allowed: true, current: 0, max: spec.max,"
                                           " ttl: spec.windowSec, outageDowngrade: true };\n    return d;")],
+        # B15 (#1030): a parameter of the same name in a function that does not enclose the call
+        "b15-unrelated-function-param": [(S3_HELPER, S3_HELPER + S3_UNRELATED_FN)],
+        "b15-unrelated-arrow-param": [
+            (S3_HELPER, S3_HELPER + "\nconst describeDecision = (failOpenDecision: boolean): string => String(failOpenDecision);\n")],
+        "b15-unrelated-arrow-block-param": [
+            (S3_HELPER, S3_HELPER + "\nconst describeDecision = (failOpenDecision: boolean): string => {\n  return String(failOpenDecision);\n};\n")],
+        "b15-unrelated-bare-arrow-param": [
+            (S3_HELPER, S3_HELPER + "\nconst describeDecision = failOpenDecision => String(failOpenDecision);\n")],
+        "b15-unrelated-param-before-helper": [
+            (S3_HELPER, S3_UNRELATED_FN + S3_HELPER)],
+        # B15 round 1 (F1): an ordinary division is not a regex literal, the scope-aware count stays
+        "b15r1-division-keeps-scope-aware-count": [
+            (S3_HELPER, S3_HELPER + S3_UNRELATED_FN + "\nconst ratio = (a: number, b: number): number => a / b;\n")],
+        "b15-unrelated-param-inside-evaluate": [
+            (S3_UNHEALTHY, "  const label = (failOpenDecision: boolean): string => String(failOpenDecision);\n" + S3_UNHEALTHY)],
         # #803 item 5: a multi-line expression body continues across `?` / `:`
         "arrow-multiline-ternary": [
             (S3_HELPER, "const failOpenDecision = (spec: RateLimitSpec): Decision =>\n  spec.max >= 0\n"
@@ -407,6 +537,12 @@ EQUIVALENT = {
     },
     # #795 item 1: the shape the checker already accepted (after the guard)
     "b4": {
+        # B15 (#1033): `await Promise.race([<the op>, <a promise that can only reject>])`, bare
+        "b15-race-inline-never": b4_race(B4_NEVER),
+        "b15-race-const-never": b4_race("deadline", rl_decl=B4_TIMEOUT_DECL, pub_decl=B4_TIMEOUT_DECL),
+        "b15-race-const-never-typed": b4_race(
+            "deadline", rl_decl="  const deadline: Promise<never> = " + B4_NEVER + ";\n",
+            pub_decl="  const deadline: Promise<never> = " + B4_NEVER + ";\n"),
         "after-validation-guard": [(B4_RS, "    current = Number(result);"),
                                    (B4_GUARD_END, B4_GUARD_END + "    recordSuccess();\n")],
     },

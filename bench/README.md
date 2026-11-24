@@ -71,7 +71,9 @@ over fewer runs than were counted say so ("(2 of 3 runs)"). Every record is vali
 `task_id`, `rep`, `harness` and the numeric fields, which must be at most 10^15), and a bad one
 stops the report with its file:line. A record with no `rep` (the files before November 2026) is
 counted but never paired in a delta. An arm with no counted run stops the report; with
-`--allow-mixed` it is warned about at the top and the exit is still non-zero. Runs whose diff was withheld or whose values were redacted are counted
+`--allow-mixed` it is warned about at the top and the exit is still non-zero. Exit 0 means a report was printed and it is not
+MIXED: `WARNING:` lines at the top (an incomplete campaign, a missing `campaign_end`, legacy records, withheld or redacted
+fields) still exit 0 and must be read. Runs whose diff was withheld or whose values were redacted are counted
 in warnings at the top. Record text
 is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders literally.
 `--max-runs` must cover tasks × arms × reps, or the campaign aborts before the first run.
@@ -170,11 +172,19 @@ parser's digit limit. `fixture_sha256` hashes every fixture file in full with it
 and every directory, empty ones included (the scope hashes read only the head of a file over
 64 MiB); a fixture it
 cannot hash (unreadable, or over 1 GiB) gets `null` and `fixture_hash_incomplete`.
+`fixture_digest_version` (an integer, 2 today) names the algorithm that produced the digest: a row
+with a digest and no version, or another version, is weakened, and one task's runs must agree on
+it. A row with neither field is unchanged (`fixture_sha256` unknown).
 
 The `WEAKENING` table in `report.py` lists every signal. `--allow-mixed` prints the report anyway
 under a MIXED banner, with "Weakened runs", "Mixed arms" and "Shared keys that differ" sections
 at the end. Do not publish a MIXED report's comparisons. Results files written before these keys
 existed (no `turn_cap`, `task_sha256`, ...) only render with `--allow-mixed`.
+
+`report.py` exit codes: `0` a clean report; `1` the report stopped (every refusal, with a message,
+and an arm with no counted run even under `--allow-mixed`); `2` a command-line error; `3` a MIXED
+report was printed under `--allow-mixed`. A script can tell a printed MIXED report from a clean
+one by the code, and from a refusal by the missing report.
 
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
 

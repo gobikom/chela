@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -243,6 +245,17 @@ def test_chela_sandbox_dirs_are_exempt_but_recorded(tmp_path, monkeypatch, ctx, 
     assert rec["scope_exempt_changes"] == [".sandbox-home/.npm/_logs/x.log",
                                            ".sandbox-tmp/node-compile-cache/y"]
     assert rec["scope_exempt_count"] == 2
+
+
+def test_scope_violation_names_a_file_with_a_newline_by_repr(tmp_path, monkeypatch, ctx):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    script = ("echo dummy-harness-ran > harness-output.txt; printf x > \"$(printf 'a\\nb')\"; "
+              "echo '" + json.dumps(CC_INIT) + "'; echo '" + json.dumps(CC_RESULT) + "'")
+    monkeypatch.setitem(run.HARNESSES, "claude-code", lambda p, c: ["sh", "-c", script])
+    rec_ = run.run_one(_scoped_task(tmp_path), "claude-code", tmp_path, ctx)
+    assert rec_["verify"].startswith("SCOPE_VIOLATION") and rec_["passed"] is False
+    assert "\n" not in rec_["verify"] and "a\\nb" in rec_["verify"]  # one line, name by repr
 
 
 @pytest.mark.parametrize("arm", ["chela-native", "chela-glm"])
@@ -503,7 +516,8 @@ def rec(arm, rep, passed, task="t1", **extra):
             "cost_usd": 0.1, "tokens": dict(TOK), "harness_exit_code": 0, "sandbox": True,
             "harness_sha256": "ab" * 32, "turn_cap": 80, "model": f"model-{arm}",
             "model_reported": f"model-{arm}", "task_timeout_secs": 60,
-            "task_sha256": _hex(f"t-{task}"), "fixture_sha256": _hex(f"f-{task}"), **extra}
+            "task_sha256": _hex(f"t-{task}"), "fixture_sha256": _hex(f"f-{task}"),
+            "fixture_digest_version": 2, **extra}
 
 
 def _hex(s):
@@ -524,6 +538,80 @@ def test_clean_multi_arm_report_has_no_banner_and_exits_zero(tmp_path, monkeypat
     monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path / "r.jsonl")])
     report.main()  # returns: exit 0
     assert "## Per-arm totals" in capsys.readouterr().out
+
+
+def _main_exit(tmp_path, monkeypatch, recs, *argv):
+    f = tmp_path / "r.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in recs))
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), *argv])
+    try:
+        report.main()
+    except SystemExit as e:
+        return e.code
+    return 0
+
+
+def test_report_exit_codes_tell_clean_mixed_and_stopped_apart(tmp_path, monkeypatch, capsys):
+    clean = [rec("claude-code", 1, True)]
+    assert _main_exit(tmp_path, monkeypatch, clean, "--arms", "claude-code") == 0
+    assert "MIXED" not in capsys.readouterr().out
+    weak = [rec("claude-code", 1, True, turn_cap=None)]  # a weakened counted run
+    # printed MIXED report under --allow-mixed: 3 (not 0), and the report was printed
+    assert _main_exit(tmp_path, monkeypatch, weak, "--arms", "claude-code", "--allow-mixed") == 3
+    assert "**MIXED:" in capsys.readouterr().out
+    # stopped without --allow-mixed: the text exit (1)
+    code = _main_exit(tmp_path, monkeypatch, weak, "--arms", "claude-code")
+    assert isinstance(code, str) and "pass --allow-mixed" in code
+    # an arm with no counted run stays the text exit (1), also when the report is MIXED
+    empty = [rec("claude-code", 1, True, turn_cap=None),
+             {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
+    code = _main_exit(tmp_path, monkeypatch, empty, "--arms", "claude-code,chela-native",
+                      "--allow-mixed")
+    assert isinstance(code, str) and "no counted run for chela-native" in code
+
+
+def test_report_render_says_whether_it_is_mixed(tmp_path):
+    """B15 round 1 (F4): main reads the MIXED fact from render, not from line 3 of its text."""
+    assert render_recs(tmp_path, [rec("claude-code", 1, True)], ["claude-code"]).mixed is False
+    weak = [rec("claude-code", 1, True, turn_cap=None)]
+    assert render_recs(tmp_path, weak, ["claude-code"], allow_mixed=True).mixed is True
+
+
+def test_report_incomplete_campaign_warns_and_still_exits_zero(tmp_path, monkeypatch, capsys):
+    """B15 round 1 (F4): exit 0 means printed and not MIXED; a WARNING at the top must be read."""
+    f = tmp_path / "r.jsonl"
+    f.write_text(json.dumps(rec("claude-code", 1, True)) + "\n")  # no campaign_end trailer
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), "--arms", "claude-code"])
+    report.main()  # returns: exit 0
+    out = capsys.readouterr().out
+    assert "WARNING:" in out and "trailer" in out
+
+
+def test_report_excluded_cost_cell_stars_a_partial_subagent_cost(tmp_path):
+    """B15 round 1 (F5)."""
+    excluded = {"task_id": "t1", "harness": "chela-native", "rep": 2, "passed": False,
+                "error": "infra_error:OSError: x", "subagent_cost_usd": 0.07,
+                "subagent_cost_missing": 1}
+    md = render_recs(tmp_path, [rec("chela-native", 1, True), excluded], ["chela-native"],
+                     allow_mixed=True)
+    row = next(ln for ln in md.splitlines() if ln.startswith("| chela-native | 1/1 |"))
+    assert row.endswith("| 0.0700* |"), row
+
+
+def test_task_id_int_and_str_are_one_task(tmp_path):
+    # the same task spelled 1 and "1" pairs across arms and is counted once per cell
+    recs = [rec("claude-code", 1, True, task=1), rec("chela-native", 1, False, task="1")]
+    md = render_recs(tmp_path, recs, ARMS3[:2], allow_mixed=True)
+    assert "| 1 | 1/1 | 0/1 |" in md and "n=1" in md
+    assert "n/a (n=0)" not in md
+    dup = [rec("claude-code", 1, True, task=1), rec("claude-code", 1, False, task="1")]
+    with pytest.raises(SystemExit, match="duplicate record"):
+        render_recs(tmp_path, dup, ["claude-code"], allow_mixed=True)
+    # a task agreed on its fixture hash under one spelling is checked against the other too
+    split = [rec("claude-code", 1, True, task=1), rec("claude-code", 2, True, task="1",
+                                                      fixture_sha256=_hex("other"))]
+    md = render_recs(tmp_path, split, ["claude-code"], allow_mixed=True)
+    assert "fixture\\_sha256 (task 1)" in md
 
 
 def test_allow_unfair_is_gone(tmp_path, monkeypatch):
@@ -623,6 +711,7 @@ WEAK_SAMPLES = {
     "stream_parse_errors": 3, "stream_drain_error": "OSError[5]", "sandbox": False,
     "verify": "VERIFY_TIMEOUT", "model_reported": "claude-haiku-4", "turn_cap": None,
     "task_timeout_secs": None, "task_sha256": None, "fixture_sha256": None,
+    "fixture_digest_version": 1,
     "scope_exempt_removed_before_verify": {"dirs": ["x"]}, "unserializable_keys": ["x"],
     "unserializable_error": "TypeError", "infra_signature": True, "model": None,
     "fixture_hash_incomplete": "size_cap",
@@ -650,6 +739,8 @@ def test_each_weakening_signal_alone_stops_the_report(tmp_path, key):
     ("verify", "REJECTED_CMD"), ("verify", "UNREADABLE_AFTER_RUN: a.py"),
     ("verify", "EXEMPT_DIR_NOT_REMOVED"), ("turn_cap", "missing"),
     ("task_timeout_secs", "missing"), ("task_sha256", "missing"), ("fixture_sha256", "missing"),
+    ("fixture_digest_version", "missing"), ("fixture_digest_version", None),
+    ("fixture_digest_version", 3),
     ("model", "missing"), ("model_reported", "missing"), ("model_reported", None)])
 def test_unknown_values_flag_too(key, value):
     r = rec("claude-code", 1, True)
@@ -747,6 +838,7 @@ def test_run_one_records_fair_shared_keys(tmp_path, monkeypatch, ctx):
     b = run.run_one(task, "dummy", tmp_path, {**ctx, "rep": 2})
     assert a["task_timeout_secs"] == 60 and a["turn_cap"] == 80
     assert len(a["task_sha256"]) == 64 and len(a["fixture_sha256"]) == 64
+    assert a["fixture_digest_version"] == run.FIXTURE_DIGEST_VERSION == 2  # T8
     for k in ("task_sha256", "fixture_sha256", "task_timeout_secs"):
         assert a[k] == b[k], k  # same task, same fixture: same values
     edited = run.run_one(dict(task, prompt=task["prompt"] + " now"), "dummy", tmp_path, ctx)
@@ -789,8 +881,7 @@ NON_LITERAL_OK = {
     ("serialize_record", "body", "call", "_redact_body"),
     ("serialize_record", "body", "call", "json.dumps"),
     ("serialize_record", "rec", "call", "json.dumps"),
-    # not records: a path -> hash map, a path list, the --out file handle, a mount path
-    ("tree_hashes", "out", "subscript", "rel"),
+    # not records: a path list, the --out file handle, a mount path
     ("fixture_claude_files", "out", "=", "[]"),
     ("fixture_claude_files", "out", "method", "out.append(str(rel))"),
     ("fixture_claude_files", "out", "call", "sorted"),
@@ -1835,6 +1926,34 @@ def test_huge_ints_are_malformed_not_overflow(tmp_path):
     assert "'cost_usd'" in str(e.value.code)
 
 
+def test_subagent_cost_sum_beyond_the_bound_is_malformed_not_written(tmp_path):
+    subs = [{"type": "subagent_end", "call_id": str(i), "status": "ok", "cost_usd": 10 ** 15}
+            for i in range(2)]
+    m = run.extract_metrics("chela", [*subs, CHELA_END])
+    # each value is in range, the sum (2e15) is not: dropped, counted like a malformed cost
+    assert "subagent_cost_usd" not in m and m["subagent_cost_missing"] == 1
+    r = rec("chela-native", 1, True, **{k: v for k, v in m.items() if k in
+                                         ("subagent_cost_usd", "subagent_cost_missing")})
+    f = tmp_path / "r.jsonl"
+    f.write_text(json.dumps(r) + "\n")
+    (loaded,) = report.load([f])  # the reporter does not refuse the file
+    assert loaded["subagent_cost_missing"] == 1
+    # a sum at the bound is still written
+    ok = run.extract_metrics("chela", [{"type": "subagent_end", "cost_usd": 10 ** 15}, CHELA_END])
+    assert ok["subagent_cost_usd"] == 10 ** 15 and "subagent_cost_missing" not in ok
+
+
+def test_report_excluded_cost_cell_shows_a_subagent_only_cost(tmp_path):
+    excluded = {"task_id": "t1", "harness": "chela-native", "rep": 2, "passed": False,
+                "error": "infra_error:OSError: x", "subagent_cost_usd": 0.07}
+    md = render_recs(tmp_path, [rec("chela-native", 1, True), excluded], ["chela-native"],
+                     allow_mixed=True)
+    row = next(ln for ln in md.splitlines() if ln.startswith("| chela-native | 1/1 |"))
+    assert row.endswith("| 0.0700 |"), row
+    # the counted-run cost cell does not gain the subagent-only cost
+    assert "| 0.1000 | 0.1000 |" in row
+
+
 # Review I4: a post-harness infra error keeps what the run measured, cost included.
 def test_infra_error_keeps_the_partial_record(tmp_path, monkeypatch, ctx):
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
@@ -1882,6 +2001,126 @@ def test_unreadable_file_the_run_left_fails_the_run(tmp_path, monkeypatch, ctx):
     rec_ = run.run_one(_scoped_task(tmp_path), "claude-code", tmp_path, ctx)
     assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
     assert "error" not in rec_ and rec_["cost_usd"] == 0.25
+
+
+def _locked_dir_run(tmp_path, monkeypatch, ctx, script_tail):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    made = []
+    real = run.tempfile.mkdtemp
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    script = ("echo dummy-harness-ran > harness-output.txt; " + script_tail + "; echo '"
+              + json.dumps(CC_INIT) + "'; echo '" + json.dumps(CC_RESULT) + "'")
+    monkeypatch.setitem(run.HARNESSES, "claude-code", lambda p, c: ["sh", "-c", script])
+    return run.run_one(_scoped_task(tmp_path), "claude-code", tmp_path, ctx), made
+
+
+def _unlock(paths):
+    for root in paths:
+        for dp, dns, _ in os.walk(root):
+            for d in dns:
+                os.chmod(os.path.join(dp, d), 0o755)
+        if os.path.isdir(root):
+            os.chmod(root, 0o755)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_unreadable_directory_the_run_left_fails_the_run(tmp_path, monkeypatch, ctx):
+    made = []
+    try:
+        rec_, made = _locked_dir_run(tmp_path, monkeypatch, ctx,
+                                     "mkdir sub; echo s > sub/hidden; chmod 000 sub")
+        assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
+        assert "sub" in rec_["verify"]
+        assert "error" not in rec_ and rec_["cost_usd"] == 0.25
+        # T1b: the locked directory did not leak the temp tree
+        assert made and not any(os.path.exists(m) for m in made)
+    finally:
+        _unlock(made)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_unreadable_nested_directory_the_run_left_fails_the_run(tmp_path, monkeypatch, ctx):
+    made = []
+    try:
+        rec_, made = _locked_dir_run(tmp_path, monkeypatch, ctx,
+                                     "mkdir -p a/b; echo s > a/b/hidden; chmod 000 a/b")
+        assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
+        assert not any(os.path.exists(m) for m in made)
+    finally:
+        _unlock(made)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_workdir_itself_locked_by_the_run_is_not_an_infra_error(tmp_path, monkeypatch, ctx):
+    made = []
+    try:
+        rec_, made = _locked_dir_run(tmp_path, monkeypatch, ctx, "chmod 000 .")
+        assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
+        assert "error" not in rec_
+        assert not any(os.path.exists(m) for m in made)
+    finally:
+        _unlock(made)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_tree_hashes_records_an_unreadable_directory(tmp_path):
+    d = tmp_path / "w"
+    (d / "sub").mkdir(parents=True)
+    (d / "sub" / "f").write_text("x")
+    (d / "ok").write_text("y")
+    (d / "sub").chmod(0)
+    try:
+        h = run.tree_hashes(d)
+    finally:
+        (d / "sub").chmod(0o755)
+    assert h["sub"] == "unreadable:PermissionError" and "ok" in h
+
+
+# --- B15 fix round 1 (F3): _rmtree_unlocked never follows a symlink, restores every directory ----
+
+_NOT_ROOT = pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+
+
+@_NOT_ROOT
+def test_rmtree_unlocked_does_not_chmod_through_a_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_text("x")
+    outside.chmod(0)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "link").symlink_to(outside)
+    try:
+        run._rmtree_unlocked(work)
+        assert not work.exists()
+        assert stat.S_IMODE(os.lstat(outside).st_mode) == 0
+    finally:
+        outside.chmod(0o755)
+
+
+@_NOT_ROOT
+def test_rmtree_unlocked_removes_a_read_only_directory_with_children(tmp_path):
+    work = tmp_path / "work"
+    (work / "ro").mkdir(parents=True)
+    (work / "ro" / "f").write_text("x")
+    (work / "ro").chmod(0o500)
+    try:
+        run._rmtree_unlocked(work)
+        assert not work.exists()
+    finally:
+        if (work / "ro").exists():
+            (work / "ro").chmod(0o755)
+
+
+def test_rmtree_unlocked_warns_when_the_path_survives(tmp_path, monkeypatch, capsys):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(run.shutil, "rmtree", lambda *a, **k: None)
+    run._rmtree_unlocked(work)
+    err = capsys.readouterr().err
+    assert "WARNING" in err and str(work) in err
 
 
 # --- B9b fix round 2 (QA r2 Criticals 1-3) -------------------------------------------------------
@@ -2008,7 +2247,28 @@ def _frag_cases(tmp_path):
 def test_no_fragment_survives_a_clip_site(tmp_path, monkeypatch, site):
     monkeypatch.setattr(run, "SECRETS", {"ANTHROPIC_API_KEY": KEY})
     text = _frag_cases(tmp_path)[site]()
-    assert KEY[:5] not in text and "<reda" in text
+    # the cut lands inside the marker: it is dropped whole, never left as "<reda" (#1029)
+    assert KEY[:5] not in text
+    assert not any(text.endswith(m[:k]) for m in (run.REDACTED, run.WITHHELD)
+                   for k in range(1, len(m)))
+
+
+@pytest.mark.parametrize("marker", ["<redacted>", "<withheld: secret>"])
+@pytest.mark.parametrize("tail", [False, True])
+def test_a_cap_never_cuts_a_redaction_marker_in_two(monkeypatch, marker, tail):
+    monkeypatch.setattr(run, "scrub", lambda text, secrets=None: text)  # text is already scrubbed
+    for cap in range(20, 40):
+        for cut in range(1, len(marker)):  # the cap lands `cut` characters into the marker
+            text = ("a" * (cap - cut) + marker + "b" * 50) if not tail else \
+                   ("b" * 50 + marker + "a" * (cap - len(marker) + cut))
+            out = run.redact_then_clip(text, cap, tail=tail)
+            assert len(out) <= cap
+            for k in range(1, len(marker)):  # no proper fragment of the marker at the cut edge
+                assert not (not tail and out.endswith(marker[:k]) and not out.endswith(marker))
+                assert not (tail and out.startswith(marker[k:]) and not out.startswith(marker))
+    whole = run.redact_then_clip("x" * 5 + marker + "y" * 30, 5 + len(marker))
+    assert whole.endswith(marker)  # a marker that fits whole is kept whole
+    assert run.redact_then_clip("plain text", 100) == "plain text"
 
 
 def test_no_fragment_survives_the_event_kind_cap(tmp_path, monkeypatch, ctx):
@@ -2199,6 +2459,8 @@ INVALID_SHARED = [
     ("task_timeout_secs", 0), ("task_timeout_secs", -1), ("task_timeout_secs", True),
     ("task_sha256", ""), ("task_sha256", "t-t1"),
     ("task_sha256", "AB" * 32), ("fixture_sha256", ""), ("fixture_sha256", "ef" * 31),
+    ("fixture_digest_version", 0), ("fixture_digest_version", "2"),
+    ("fixture_digest_version", True), ("fixture_digest_version", 2.0),
     ("harness_sha256", "x"), ("sandbox", "true"), ("sandbox", 1), ("model", 1), ("model", ""),
     ("model", "  "), ("model_reported", True), ("model_reported", ""),
     ("stream_data_complete", 0), ("stream_data_complete", "false"),
@@ -2381,6 +2643,28 @@ def test_run_one_fixture_identity_sees_mode_and_empty_dirs(tmp_path, monkeypatch
     a, b = (run.run_one(dict(task, fixture="fx"), "dummy", r, ctx) for r in roots)
     assert a["task_sha256"] == b["task_sha256"]
     assert a["fixture_sha256"] != b["fixture_sha256"]
+
+
+def test_report_and_driver_agree_on_the_current_digest_version():
+    assert report.CURRENT_FIXTURE_DIGEST_VERSION == run.FIXTURE_DIGEST_VERSION
+
+
+def test_a_digest_of_unknown_version_never_agrees_with_a_current_one(tmp_path):
+    # T8: a digest with no version (written before the exec-bit/empty-dir algorithm) is weakened
+    old = rec("claude-code", 1, True)
+    del old["fixture_digest_version"]
+    assert "fixture_digest_version=missing" in report.flags(old)
+    assert report.flags(rec("claude-code", 1, True)) == []
+    # the same digest value under two versions is not "agreed": the task key differs
+    a, b = rec("claude-code", 1, True), rec("claude-code", 2, True, fixture_digest_version=1)
+    assert any(k.startswith("fixture_digest_version (task") for k in
+               report.shared_mixed([a, b]))
+    with pytest.raises(SystemExit, match="weakened|disagree"):
+        render_recs(tmp_path, [a, b], ["claude-code"])
+    # a row with neither field is what it was: only fixture_sha256=unknown
+    neither = rec("claude-code", 1, True)
+    del neither["fixture_digest_version"], neither["fixture_sha256"]
+    assert report.flags(neither) == ["fixture_sha256=unknown"]
 
 
 def test_unhashable_fixture_records_why_and_weakens(tmp_path, monkeypatch, ctx):

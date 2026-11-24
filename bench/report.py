@@ -20,6 +20,12 @@ not end with a complete campaign_end trailer and records whose diff was withheld
 warned about at the top. An arm with no counted run stops the report; with --allow-mixed it is
 warned about at the top and the exit code is still non-zero.
 
+Exit codes: 0 a report was printed and it is not MIXED (WARNING lines at the top, for an incomplete
+campaign, a missing campaign_end, legacy records or withheld / redacted fields, still exit 0 and
+must be read); 1 the report stopped (any refusal, with a message; also an arm with
+no counted run under --allow-mixed); 2 a command-line error (argparse); 3 a MIXED report was
+printed under --allow-mixed, so a script can tell it from a clean one.
+
 Fair-comparison invariant (chela#777): (a) all counted runs agree on turn_cap and sandbox, and
 counted runs of one task agree on its timeout, task hash and fixture hash; (b) within an arm,
 counted runs agree on harness_sha256, model and model_reported (an absent key differs from a
@@ -53,6 +59,9 @@ NOISE_BAND_PP, NOISE_BAND_REPS = 6, 3  # measured in chela#766
 METRIC_KEYS = {"passed", "wall_secs", "tokens", "cost_usd", "subagent_cost_usd", "cache_hit_pct",
                "api_calls"}
 EXCLUSION_KEYS = {"skipped", "error"}  # the run leaves the counts and is listed
+# infra_attempt, infra_rerun_of, rerun_of_rep (here) and infra_signature (WEAKENING) are not
+# written by run.py: only bench/results/2026-11-01/phase1_merge_infra_reruns.py adds them to the
+# tracked archives. They stay classified so those archives do not report `unclassified_key`.
 INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harness_version",
              "harness_started", "load1_at_start", "fixture_claude_files", "edit_diff",
              "stream_event_counts", "heartbeat_max_interval_s", "scope_exempt_count",
@@ -88,6 +97,18 @@ def _sandbox(v, r):
 
 def _sha(v, r):
     return "harness_sha256=unknown" if not v and r.get("harness") != "dummy" else None
+
+
+# The fixture digest algorithm run.py writes (fixture_digest_version): 2 covers executable bits and
+# empty directories (PR #1031). A digest of another or no version is never read as agreeing with
+# a current one.
+CURRENT_FIXTURE_DIGEST_VERSION = 2
+
+
+def _digest_version(v, r):
+    if r.get("fixture_sha256") is None or v == CURRENT_FIXTURE_DIGEST_VERSION and _int(v):
+        return None
+    return f"fixture_digest_version={'missing' if v is None else v}"
 
 
 def _model_arm(r):
@@ -164,6 +185,7 @@ WEAKENING = [
     ("task_timeout_secs", "run", _known("task_timeout_secs")),
     ("task_sha256", "run", _known("task_sha256")),
     ("fixture_sha256", "run", _known("fixture_sha256")),
+    ("fixture_digest_version", "run", _digest_version),
     ("fixture_hash_incomplete", "run", _valued("fixture_hash_incomplete")),
     ("scope_exempt_removed_before_verify", "run", _set("scope_exempt_removed_before_verify")),
     ("unserializable_keys", "run", _set("unserializable_keys")),
@@ -179,6 +201,7 @@ WEAKENING = [
     ("task_timeout_secs", "task", None),
     ("task_sha256", "task", None),
     ("fixture_sha256", "task", None),
+    ("fixture_digest_version", "task", None),
 ]
 WEAKENING_KEYS = {k for k, _, _ in WEAKENING}
 CLASSIFIED = METRIC_KEYS | EXCLUSION_KEYS | INFO_KEYS | WEAKENING_KEYS
@@ -205,6 +228,7 @@ SCHEMA = {"turn_cap": (_pos_int, "a positive integer"),
           "task_sha256": (lambda v: isinstance(v, str) and HEX64.fullmatch(v), "64 hex digits"),
           "fixture_sha256": (lambda v: isinstance(v, str) and HEX64.fullmatch(v),
                              "64 hex digits"),
+          "fixture_digest_version": (_pos_int, "a positive integer"),
           "harness_sha256": (lambda v: isinstance(v, str) and HEX64.fullmatch(v),
                              "64 hex digits"),
           "sandbox": (lambda v: isinstance(v, bool), "true or false"),
@@ -348,6 +372,7 @@ def load(paths, notes=None):
             why = _invalid(rec)
             if why:
                 sys.exit(f"report: {p}:{n}: {why}")
+            rec["task_id"] = str(rec["task_id"])  # 1 and "1" are one task everywhere below
             recs.append(rec)
             seg["attempted"] += 1
             seg[_driver_category(rec)] += 1
@@ -461,6 +486,26 @@ def _cost(r):
     return c + (s if isinstance(s, (int, float)) and not isinstance(s, bool) else 0)
 
 
+def _excluded_partial(r):
+    """The excluded cost comes only from subagent_cost_usd and a subagent cost is missing: the
+    value is a lower bound, marked with the same `*` as the counted-cost column."""
+    s = r.get("subagent_cost_usd")
+    m = r.get("subagent_cost_missing")
+    return (_cost(r) is None and isinstance(s, (int, float)) and not isinstance(s, bool)
+            and isinstance(m, (int, float)) and not isinstance(m, bool) and m > 0)
+
+
+def _excluded_cost(r):
+    """What an excluded (errored before start) run reported. A partial record can hold only a
+    subagent cost; that is shown here and nowhere else, so counted runs never present a partial
+    cost as a full one."""
+    c = _cost(r)
+    if c is not None:
+        return c
+    s = r.get("subagent_cost_usd")
+    return s if isinstance(s, (int, float)) and not isinstance(s, bool) else None
+
+
 PARTIAL_COST = ("subagent_cost_missing", "metrics_partial", "usage_missing_calls",
                 "unpriced_calls")
 
@@ -477,6 +522,11 @@ def _p95(xs):
 
 def _passed(runs):
     return sum(1 for r in runs if r.get("passed"))
+
+
+class Report(str):
+    """The rendered Markdown; `mixed` says whether it carries the MIXED banner."""
+    mixed = False
 
 
 def render(recs, arms, allow_mixed=False, notes=()):
@@ -554,9 +604,10 @@ def render(recs, arms, allow_mixed=False, notes=()):
     for a in arms:
         runs = [r for r in counted if r["harness"] == a]
         n_ex = sum(1 for r in excluded if r.get("harness") == a)
-        ex_costs = [c for c in (_cost(r) for r in excluded if r.get("harness") == a)
-                    if c is not None]
-        ex_cell = f"{sum(ex_costs):.4f}" if ex_costs else "-"
+        ex_runs = [r for r in excluded if r.get("harness") == a and _excluded_cost(r) is not None]
+        ex_costs = [_excluded_cost(r) for r in ex_runs]
+        ex_star = "*" if any(_excluded_partial(r) for r in ex_runs) else ""
+        ex_cell = f"{sum(ex_costs):.4f}{ex_star}" if ex_costs else "-"
         if not runs:
             out.append(f"| {a} | 0/0 | {n_ex} | 0 |" + " - |" * (len(cols) - 5) + f" {ex_cell} |")
             continue
@@ -633,7 +684,12 @@ def render(recs, arms, allow_mixed=False, notes=()):
     if other:
         names = sorted({_md(r["harness"]) for r in other})
         out += ["", f"## Runs of arms not in --arms: {len(other)} ({', '.join(names)})"]
-    return "\n".join(out) + "\n"
+    text = Report("\n".join(out) + "\n")
+    text.mixed = bool(weakened or mixed or shared)
+    return text
+
+
+EXIT_MIXED = 3  # a MIXED report was printed (--allow-mixed); 0 clean, 1 stopped, 2 argparse
 
 
 def main():
@@ -649,10 +705,13 @@ def main():
     recs = load(a.files, notes)
     if not any(r.get("harness") in arms for r in recs):
         sys.exit(f"report: no record matches --arms {','.join(arms)}")
-    print(render(recs, arms, a.allow_mixed, notes), end="")
+    text = render(recs, arms, a.allow_mixed, notes)
+    print(text, end="")
     empty = empty_arms(recs, arms)
     if empty:
         sys.exit(f"report: no counted run for {', '.join(empty)}; see the warnings at the top")
+    if text.mixed:
+        sys.exit(EXIT_MIXED)
 
 
 if __name__ == "__main__":
