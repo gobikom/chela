@@ -15,7 +15,7 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,9 @@ pub struct Background {
     changed: Condvar,
     max_active: usize,
     queue_max: usize,
+    /// chela#999 PR-1 v2: a `hard` STOP is present (HARD-STOP-LEVEL). Written only by
+    /// [`Self::set_halted`]; read without the state lock (`await_slot` holds it).
+    halted: AtomicBool,
 }
 
 impl Default for Background {
@@ -120,7 +123,24 @@ impl Background {
             changed: Condvar::new(),
             max_active: max_active.max(1),
             queue_max,
+            halted: AtomicBool::new(false),
         }
+    }
+
+    /// chela#999 PR-1 v2: the wake thread writes the STOP level here on every poll.
+    /// While on, running children are killed, queued calls are cancelled and
+    /// [`Self::admit`] refuses new calls.
+    pub fn set_halted(&self, on: bool) {
+        self.halted.store(on, Ordering::SeqCst);
+        if on {
+            self.changed.notify_all();
+        }
+    }
+
+    /// chela#999 PR-1 v2: a `hard` STOP is present (see [`Self::set_halted`]).
+    #[must_use]
+    pub fn halted(&self) -> bool {
+        self.halted.load(Ordering::SeqCst)
     }
 
     fn lock(&self) -> MutexGuard<'_, BackgroundState> {
@@ -140,6 +160,12 @@ impl Background {
         std::mem::take(&mut self.lock().done)
     }
 
+    /// chela#999 PR-1: a finished notice is waiting (the wake thread's
+    /// `BackgroundDone` probe; the notice itself stays for `take`).
+    pub fn has_done(&self) -> bool {
+        !self.lock().done.is_empty()
+    }
+
     /// Block up to `timeout` for a finished notice. True when one is waiting.
     pub fn wait(&self, timeout: Duration) -> bool {
         let state = self.lock();
@@ -155,6 +181,9 @@ impl Background {
 
     /// Accept one call: `Ok(true)` holds a slot, `Ok(false)` waits in the queue.
     fn admit(&self) -> Result<bool, ToolError> {
+        if self.halted() {
+            return Err(ToolError::new("proactive_hard_stop: a hard STOP file is present; background agents are stopped until it is removed"));
+        }
         let mut state = self.lock();
         let started = if state.active < self.max_active {
             state.active += 1;
@@ -460,6 +489,7 @@ impl SubagentContext {
                         .as_ref()
                         .or_else(|| chela_kernel::interrupt::session_token())
                         .is_some_and(CancellationToken::is_cancelled)
+                        || ctx.background.halted()
                 };
                 if !started && !ctx.background.await_slot(cancelled) {
                     let notice = format!(
@@ -751,7 +781,8 @@ impl SubagentContext {
                 .cancel
                 .as_ref()
                 .or_else(|| chela_kernel::interrupt::session_token())
-                .is_some_and(CancellationToken::is_cancelled);
+                .is_some_and(CancellationToken::is_cancelled)
+                || self.background.halted();
             if tick % SCAN_EVERY == 0 && progress.advance(&logs, pid) {
                 last_progress = Instant::now();
             }
@@ -1790,6 +1821,92 @@ mod tests {
         );
         assert!(ctx.background.take().is_empty(), "reported once");
         assert!(!ctx.background.outstanding());
+    }
+
+    /// Wait (up to 20 s) until the child wrote its first trace line.
+    fn started(f: &Fixture) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !f.dir.join("fake-chela.trace").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_hard_stop_kills_a_running_child_and_reports_it_once() {
+        // T-H1 (B1): no token is cancelled; the halt flag alone stops the child.
+        let f = Fixture::new("halt-run", "echo start >> \"$0.trace\"\nsleep 30");
+        let ctx = capped(&f, 1, 4);
+        assert_eq!(status(&ctx.dispatch("h", &call_for("h", BG).2)), "running");
+        started(&f);
+        let began = Instant::now();
+        ctx.background.set_halted(true);
+        let done = notices(&ctx, 1);
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "not stopped promptly"
+        );
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(
+            done[0].starts_with("Background agent h (rev) finished: error"),
+            "{done:?}"
+        );
+        assert!(ctx.background.take().is_empty(), "reported once");
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn removing_the_hard_stop_lets_a_new_call_run() {
+        // T-H5 (B5)
+        let f = Fixture::new("halt-off", &format!("sleep 1\n{}", writes("x")));
+        let ctx = capped(&f, 1, 4);
+        ctx.background.set_halted(true);
+        ctx.background.set_halted(false);
+        assert!(!ctx.background.halted());
+        assert_eq!(status(&ctx.dispatch("o", &call_for("o", BG).2)), "running");
+        let done = notices(&ctx, 1);
+        assert!(done[0].contains("finished: ok"), "{done:?}");
+    }
+
+    #[test]
+    fn a_hard_stop_cancels_a_queued_call_without_starting_it() {
+        // T-H6 (B6)
+        let f = Fixture::new("halt-queue", "echo start >> \"$0.trace\"\nsleep 30");
+        let ctx = capped(&f, 1, 4);
+        assert_eq!(status(&ctx.dispatch("r", &call_for("r", BG).2)), "running");
+        assert_eq!(status(&ctx.dispatch("w", &call_for("w", BG).2)), "queued");
+        started(&f);
+        ctx.background.set_halted(true);
+        let done = notices(&ctx, 2);
+        assert_eq!(done.len(), 2, "{done:?}");
+        let queued: Vec<_> = done.iter().filter(|n| n.contains("agent w ")).collect();
+        assert_eq!(queued.len(), 1, "{done:?}");
+        assert!(queued[0].contains("cancelled while queued"), "{done:?}");
+        let trace = std::fs::read_to_string(f.dir.join("fake-chela.trace")).expect("trace");
+        assert_eq!(trace.lines().count(), 1, "the queued call started: {trace}");
+        assert!(ctx.background.take().is_empty(), "reported once");
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn a_hard_stop_refuses_a_new_background_call() {
+        // T-H7 (B7): refused before any counter changes, nothing starts.
+        let f = Fixture::new("halt-admit", &writes("x"));
+        let ctx = capped(&f, 1, 4);
+        ctx.background.set_halted(true);
+        let error = ctx
+            .dispatch("n", &call_for("n", BG).2)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.starts_with("proactive_hard_stop:"), "{error}");
+        assert!(!ctx.background.outstanding());
+        assert!(!f.dir.join("argv").exists(), "no child may start");
+    }
+
+    #[test]
+    fn background_is_not_halted_by_default() {
+        // T-H9 (B9): nobody sets the flag without --proactive.
+        assert!(!Background::default().halted());
+        assert!(!Background::with_limits(1, 0).halted());
     }
 
     #[test]

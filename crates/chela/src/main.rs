@@ -46,6 +46,7 @@ mod interactive_signals;
 mod logs;
 mod mcp_cli;
 mod plain_input;
+mod proactive;
 mod self_test;
 mod session_mode;
 
@@ -595,6 +596,9 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// chela#999 PR-1: `--proactive` — timers and background completions may
+    /// start a turn at idle (plain `--interactive` only; off by default).
+    proactive: bool,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -799,6 +803,7 @@ impl Cli {
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
         let mut approval_channel = false;
+        let mut proactive = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -1037,6 +1042,10 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                "--proactive" => {
+                    proactive = true;
+                    index += 1;
+                }
                 "--from-seq" => {
                     from_seq =
                         Some(value("--from-seq")?.parse::<u64>().map_err(|_| {
@@ -1084,6 +1093,12 @@ impl Cli {
             || from_seq.is_some()
             || steal
             || approval_channel;
+        // chela#999 PR-1: plain --interactive only in this version.
+        if proactive
+            && (!interactive || session_flag || orchestrate || supervise || result_path.is_some())
+        {
+            return Err("--proactive needs plain --interactive in this version".to_string());
+        }
         if session_flag && (orchestrate || supervise || result_path.is_some()) {
             return Err(
                 "--input-format/--session-dir/--detach/--attach/--from-seq/--steal/--approval-channel cannot be combined with --orchestrate, --supervise or --result"
@@ -1388,6 +1403,7 @@ impl Cli {
                 session_dir,
                 detach,
                 approval_channel,
+                proactive,
             }));
         }
 
@@ -2863,9 +2879,7 @@ struct RuntimeBundle {
     runtime: ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
     emitter: StreamEmitter,
     /// Agent identity is baked into the emitter at construction (envelope
-    /// injection, chela#280) — kept here so future call sites can read it
-    /// without re-deriving the env config.
-    #[allow(dead_code)]
+    /// injection, chela#280); chela#999 PR-1 reads it for `STOP-<session>`.
     agent_id: String,
     log_prompts: bool,
     context_gauge: Arc<AtomicU8>,
@@ -2887,6 +2901,21 @@ struct RuntimeBundle {
     /// and `--fallback` candidates route through `build_bare_client`, which
     /// must wire the same one or requests after a switch go out unredacted.
     secret_redactor: chela_context::redactor::SecretRedactor,
+    /// chela#999 PR-1: the --proactive hub and the background-agent pool.
+    wake_hub: Option<Arc<chela_kernel::wake::WakeHub>>,
+    background: Option<Arc<chela_tools::subagent::Background>>,
+}
+
+/// chela#999 PR-1: offer `wake_after` only when it is enabled (T-OFF).
+fn push_wake_tool(extra_tools: &mut Vec<chela_rpc::McpToolDef>, allowed: &BTreeSet<String>) {
+    let spec = chela_tools::wake_after_spec();
+    if allowed.contains(&spec.name) {
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
 }
 
 /// chela#750: the parent's `agent` tool_use id, when this process is a subagent.
@@ -3388,6 +3417,10 @@ fn build_runtime_with_emitter(
     if agent_spec.is_some() {
         allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
     }
+    // chela#999 PR-1: `wake_after` exists only in a --proactive session.
+    if options.proactive {
+        allowed.insert(chela_tools::wake_after_spec().name);
+    }
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
@@ -3637,8 +3670,16 @@ fn build_runtime_with_emitter(
     let executor = executor.with_agents_dir(agents_dir());
     // chela#750: the runner gets the FINAL enabled set, so a restricted parent cannot
     // spawn a less restricted child.
-    let executor = match &agent_spec {
-        Some(_) => {
+    // chela#999 PR-1: hoisted so the wake thread can see finished background agents.
+    let background = agent_spec.as_ref().map(|_| {
+        let (max, queue) = chela_tools::subagent::background_limits(
+            std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(),
+            std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref(),
+        );
+        Arc::new(chela_tools::subagent::Background::with_limits(max, queue))
+    });
+    let executor = match (&agent_spec, &background) {
+        (Some(_), Some(background)) => {
             let passthrough = agent_child_args(
                 &options.trusted_paths,
                 child_policy_args(options.policy, policy_choice),
@@ -3662,13 +3703,7 @@ fn build_runtime_with_emitter(
                     logs_dir: None,
                     cancel: None,
                     on_note: Some(subagent_event_sink(emitter.clone())),
-                    background: std::sync::Arc::new({
-                        let (max, queue) = chela_tools::subagent::background_limits(
-                            std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(),
-                            std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref(),
-                        );
-                        chela_tools::subagent::Background::with_limits(max, queue)
-                    }),
+                    background: Arc::clone(background),
                 }),
                 Err(error) => {
                     eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
@@ -3676,10 +3711,21 @@ fn build_runtime_with_emitter(
                 }
             }
         }
+        _ => executor,
+    };
+    // chela#999 PR-1: one hub per --proactive session; armed later by the REPL.
+    let wake_hub = options.proactive.then(|| {
+        Arc::new(chela_kernel::wake::WakeHub::new(
+            chela_kernel::wake::MIN_WAKE_GAP,
+        ))
+    });
+    let executor = match &wake_hub {
+        Some(hub) => executor.with_wake(Arc::clone(hub)),
         None => executor,
     };
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
+    push_wake_tool(&mut extra_tools, &allowed);
     if let Some(spec) = agent_spec {
         extra_tools.push(chela_rpc::McpToolDef {
             name: spec.name,
@@ -4126,6 +4172,8 @@ fn build_runtime_with_emitter(
         allowed_tools: allowed.clone(),
         use_subscription_auth,
         secret_redactor,
+        wake_hub,
+        background,
     })
 }
 
@@ -4288,6 +4336,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         session_dir: None,
         detach: false,
         approval_channel: false,
+        proactive: false,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -4340,6 +4389,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         // chela#825: one-shot mode never switches models — no candidate is
         // built here, so the redactor's value is unused.
         secret_redactor: _,
+        // chela#999 PR-1: --proactive is plain --interactive only.
+        wake_hub: _,
+        background: _,
     } = bundle;
     let skill_count = skill_summaries.len();
 
@@ -4458,6 +4510,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         prompt: task_prompt,
         prompt_truncated: task_prompt_truncated,
         model: Some(model_for_pricing.clone()),
+        wake_source: None,
     });
 
     let outcome = {
@@ -4937,8 +4990,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         registry,
         mut runtime,
         emitter,
-        // agent identity is baked into the emitter (envelope injection, chela#280)
-        agent_id: _,
+        // agent identity is baked into the emitter (envelope injection, chela#280);
+        // chela#999 PR-1 also names the session STOP file after it.
+        agent_id,
         log_prompts,
         context_gauge,
         usage_ledger,
@@ -4956,6 +5010,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         use_subscription_auth,
         // chela#825: candidate clients must wire the primary's redactor.
         secret_redactor,
+        wake_hub,
+        background,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -5046,15 +5102,33 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // exactly one reader in the plain path) — a STOP typed mid-turn is acted
     // on at once instead of waiting for the turn to end, and every other
     // line arrives in input order on this channel.
-    let input_rx = match plain_input::spawn_plain_input_thread(
+    let (input_rx, wake_sender) = match plain_input::spawn_plain_input_thread(
         interrupt_token.clone(),
         turn_running.clone(),
         Arc::clone(&steering_inbox),
         steering_ack,
     ) {
-        Ok(receiver) => receiver,
+        Ok(pair) => pair,
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
     };
+    // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
+    let proactive = wake_hub
+        .and_then(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background));
+    match &proactive {
+        Some(p) => {
+            if let Err(error) = proactive::spawn_wake_thread(
+                p,
+                turn_running.clone(),
+                wake_sender,
+                interrupt_token.clone(),
+            ) {
+                return fail_startup("wake_thread_spawn_failed", error);
+            }
+        }
+        // Only the reader may hold a sender, so a closed channel still means EOF.
+        None => drop(wake_sender),
+    }
+    let mut stop_reported = chela_kernel::wake::Stop::None;
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
     let mut pending_prompt: Option<String> = None;
@@ -5164,6 +5238,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             lock_renderer(renderer).render_prompt_block();
         }
         line.clear();
+        // chela#999 PR-1: set only when this turn is a wake turn.
+        let mut wake_source: Option<String> = None;
         // chela#839 (B3): a pending steer beats the input queue — it runs as
         // the next prompt before any already-queued plain line.
         if let Some(text) = pending_prompt.take() {
@@ -5179,10 +5255,58 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             // cleanly instead of hanging on a dead reader. Signal-thread death,
             // by contrast, is loud (on_signal_thread_dead below) because a
             // signal collector dying leaves the process deaf to Ctrl-C.
-            match input_rx.recv() {
+            // chela#999 PR-1: a `Wake` nudge is resolved here — a waiting line
+            // first, then the STOP files, then the hub (Invariant PROACTIVE-BOUNDED).
+            let received = loop {
+                let input = input_rx.recv();
+                // chela#999 PR-1 v2: one STOP read per recv, reported before any
+                // input is consumed (enforcement is the wake thread's halt flag).
+                let stop = proactive.as_ref().map(|p| {
+                    let (stop, path) = proactive::stop_state(&p.home, p.session.as_deref());
+                    if proactive::stop_changed(stop, &mut stop_reported)
+                        && stop != chela_kernel::wake::Stop::None
+                    {
+                        let event = proactive::stop_event(stop, path.as_deref(), &interrupt_token);
+                        if let Event::ProactiveStop { hard, path } = &event {
+                            eprintln!(
+                                "[proactive] STOP file present ({path}): wakes held{}",
+                                if *hard {
+                                    "; cancelling running agents"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                        emitter.emit_lossy(&event);
+                    }
+                    stop
+                });
+                let (Ok(plain_input::PlainInput::Wake), Some(p), Some(stop)) =
+                    (&input, proactive.as_ref(), stop)
+                else {
+                    break input;
+                };
+                p.nudged.store(false, Ordering::SeqCst);
+                match proactive::next_after_wake(&input_rx, &p.hub, std::time::Instant::now(), stop)
+                {
+                    proactive::AfterWake::Input(next) => break Ok(next),
+                    proactive::AfterWake::Stopped => {}
+                    proactive::AfterWake::Turn(event) => {
+                        eprintln!("{}", proactive::announce(&event));
+                        wake_source = Some(chela_kernel::wake::source_tag(&event));
+                        break Ok(plain_input::PlainInput::Line(chela_kernel::wake::render(
+                            &event,
+                        )));
+                    }
+                    proactive::AfterWake::Nothing => {}
+                }
+            };
+            match received {
                 Ok(plain_input::PlainInput::Line(received)) => {
                     line.push_str(&received);
                 }
+                // Only a --proactive session has a wake sender.
+                Ok(plain_input::PlainInput::Wake) => continue,
                 Ok(plain_input::PlainInput::Eof) | Err(_) => {
                     render_end(&text_renderer);
                     if text_renderer
@@ -5208,7 +5332,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
             }
         }
-        let prompt = match classify_line(&line) {
+        // chela#999 PR-1: a wake turn's text is never a slash command.
+        let action = if wake_source.is_some() {
+            LineAction::Send(line.trim().to_string())
+        } else {
+            classify_line(&line)
+        };
+        let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
                 render_end(&text_renderer);
@@ -5372,6 +5502,19 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         };
 
         let trimmed = prompt.trim();
+        // chela#999 PR-1: `/proactive` exists only in a --proactive session.
+        if let Some(p) = proactive.as_ref() {
+            if let Some(arg) = proactive_arg(trimmed) {
+                eprintln!(
+                    "{}",
+                    proactive::command(arg, &p.hub, std::time::Instant::now())
+                );
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).render_prompt_block();
+                }
+                continue;
+            }
+        }
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
                 session_spend(&mut lock_renderer(renderer), usage_ledger.process());
@@ -5452,6 +5595,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             prompt: task_prompt,
             prompt_truncated: task_prompt_truncated,
             model: Some(model_for_pricing.clone()),
+            wake_source: wake_source.take(),
         });
         // chela#839: steers are accepted until the post-turn close.
         steering_inbox.open();
@@ -6095,6 +6239,12 @@ fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactRepor
     if report.exhausted {
         eprintln!("[chela] /compact: still over target after compaction");
     }
+}
+
+/// chela#999 PR-1: the argument of a one-line `/proactive[ <arg>]`.
+fn proactive_arg(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("/proactive")?;
+    (!trimmed.contains('\n') && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim())
 }
 
 fn classify_line(raw: &str) -> LineAction {
@@ -9318,6 +9468,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                proactive: false,
             })
         );
     }
@@ -9354,6 +9505,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                proactive: false,
             })
         );
     }
@@ -9403,6 +9555,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                proactive: false,
             })
         );
     }
@@ -9569,6 +9722,57 @@ truncated-stream gap"
         assert_eq!(outcome, TaskOutcome::AuthExpired);
         assert_eq!(state.expect("state").goal, "goal-auth");
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
+    }
+
+    /// chela#999 PR-1 T-OFF: without --proactive there is no `wake_after`
+    /// tool and `/proactive status` is an ordinary prompt; the flag is plain
+    /// --interactive only.
+    #[test]
+    fn proactive_is_off_by_default() {
+        let mut tools = Vec::new();
+        crate::push_wake_tool(&mut tools, &std::collections::BTreeSet::new());
+        assert!(tools.is_empty());
+        crate::push_wake_tool(
+            &mut tools,
+            &std::collections::BTreeSet::from(["wake_after".to_string()]),
+        );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "wake_after");
+        assert_eq!(
+            classify_line("/proactive status"),
+            LineAction::Send("/proactive status".to_string())
+        );
+        assert_eq!(crate::proactive_arg("/proactive status"), Some("status"));
+        assert_eq!(crate::proactive_arg("/proactive"), Some(""));
+        assert_eq!(crate::proactive_arg("/proactivex"), None);
+        assert_eq!(crate::proactive_arg("/proactive off\nmore"), None);
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
+        assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive));
+        let parsed = Cli::parse(&args(&["--interactive"]));
+        assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive));
+        for argv in [
+            &["--proactive", "-p", "x"][..],
+            &[
+                "--interactive",
+                "--proactive",
+                "--input-format",
+                "stream-json",
+            ][..],
+            &[
+                "--supervise",
+                "--proactive",
+                "-p",
+                "x",
+                "--result",
+                "/tmp/r",
+            ][..],
+        ] {
+            let parsed = Cli::parse(&args(argv));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains("--proactive needs plain --interactive")),
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]
@@ -10471,6 +10675,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                proactive: false,
             })
         );
     }

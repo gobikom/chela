@@ -1,0 +1,425 @@
+//! chela#999 PR-1: the wake hub behind `--proactive`. A wake is a typed
+//! reason to start a turn without a human line: a `Timer` the model set
+//! with the bounded `wake_after` tool, or a background agent that finished
+//! while the REPL was idle. The hub coalesces wakes, enforces a minimum gap
+//! between wake turns, and is consulted only at the moment a wake is
+//! consumed, after the STOP-file check (Invariant PROACTIVE-BOUNDED).
+//! Every time-dependent method takes `now`, so tests need no sleep.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The minimum time between two wake turns.
+pub const MIN_WAKE_GAP: Duration = Duration::from_secs(30);
+/// `wake_after` bounds: seconds and the number of pending timers.
+pub const TIMER_MIN_SECS: u64 = 10;
+pub const TIMER_MAX_SECS: u64 = 3600;
+pub const MAX_TIMERS: usize = 8;
+/// Pending sources kept before new ones are dropped (and counted).
+const MAX_PENDING: usize = 16;
+/// The longest kept timer label, in characters.
+const LABEL_MAX: usize = 80;
+
+/// Why a wake turn starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeSource {
+    Timer { label: String },
+    BackgroundDone,
+}
+
+/// The coalesced wakes one turn consumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeEvent {
+    pub sources: Vec<WakeSource>,
+    pub dropped: usize,
+}
+
+/// The kill-switch state read from the STOP files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    None,
+    Soft,
+    Hard,
+}
+
+#[derive(Default)]
+struct HubState {
+    armed: bool,
+    paused_until: Option<Instant>,
+    timers: Vec<(Instant, String)>,
+    pending: Vec<WakeSource>,
+    dropped: usize,
+    last_wake: Option<Instant>,
+}
+
+/// The shared wake hub (REPL, wake thread, `wake_after` tool).
+pub struct WakeHub {
+    state: Mutex<HubState>,
+    min_gap: Duration,
+}
+
+impl WakeHub {
+    /// A disarmed hub; `arm` turns it on.
+    #[must_use]
+    pub fn new(min_gap: Duration) -> Self {
+        Self {
+            state: Mutex::new(HubState::default()),
+            min_gap,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn arm(&self) {
+        self.lock().armed = true;
+    }
+
+    /// `/proactive off`: no further wakes this session; pending ones go.
+    pub fn disarm(&self) -> usize {
+        let mut state = self.lock();
+        state.armed = false;
+        clear_locked(&mut state)
+    }
+
+    pub fn pause(&self, now: Instant, dur: Duration) {
+        self.lock().paused_until = now.checked_add(dur);
+    }
+
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.lock().armed
+    }
+
+    /// The `wake_after` tool. `Ok(pending timer count)`.
+    pub fn set_timer(&self, now: Instant, secs: u64, label: &str) -> Result<usize, String> {
+        let mut state = self.lock();
+        if !state.armed {
+            return Err("proactive mode is not armed in this session".to_string());
+        }
+        if !(TIMER_MIN_SECS..=TIMER_MAX_SECS).contains(&secs) {
+            return Err(format!(
+                "seconds must be between {TIMER_MIN_SECS} and {TIMER_MAX_SECS}, got {secs}"
+            ));
+        }
+        if state.timers.len() >= MAX_TIMERS {
+            return Err(format!("at most {MAX_TIMERS} wake timers may be pending"));
+        }
+        let due = now + Duration::from_secs(secs);
+        state.timers.push((due, clean_label(label)));
+        Ok(state.timers.len())
+    }
+
+    /// Add a wake reason. A second `BackgroundDone` is not added twice;
+    /// past `MAX_PENDING` the new source is dropped and counted.
+    pub fn offer(&self, source: WakeSource) {
+        offer_locked(&mut self.lock(), source);
+    }
+
+    /// Due timers move to pending; true when a wake may be taken now.
+    pub fn ready(&self, now: Instant) -> bool {
+        let mut state = self.lock();
+        ready_locked(&mut state, now, self.min_gap)
+    }
+
+    /// Consume the pending wake. A STOP file keeps everything (removing the
+    /// file resumes); otherwise, when `ready`, drain and stamp `last_wake`.
+    #[must_use]
+    pub fn take(&self, now: Instant, stop: &Stop) -> Option<WakeEvent> {
+        if *stop != Stop::None {
+            return None;
+        }
+        let mut state = self.lock();
+        if !ready_locked(&mut state, now, self.min_gap) {
+            return None;
+        }
+        state.last_wake = Some(now);
+        Some(WakeEvent {
+            sources: std::mem::take(&mut state.pending),
+            dropped: std::mem::take(&mut state.dropped),
+        })
+    }
+
+    /// Remove timers and pending sources (idle Ctrl-C). Returns how many.
+    pub fn clear(&self) -> usize {
+        clear_locked(&mut self.lock())
+    }
+
+    /// `/proactive status`.
+    #[must_use]
+    pub fn status(&self, now: Instant) -> String {
+        let state = self.lock();
+        let mode = if !state.armed {
+            "off".to_string()
+        } else {
+            match state.paused_until {
+                Some(until) if until > now => {
+                    format!("paused {}s", until.duration_since(now).as_secs())
+                }
+                _ => "armed".to_string(),
+            }
+        };
+        let last = state.last_wake.map_or_else(
+            || "never".to_string(),
+            |at| format!("{}s ago", now.saturating_duration_since(at).as_secs()),
+        );
+        format!(
+            "[proactive] {mode} · {} timers pending · last wake {last} · {} dropped",
+            state.timers.len(),
+            state.dropped
+        )
+    }
+}
+
+fn offer_locked(state: &mut HubState, source: WakeSource) {
+    if source == WakeSource::BackgroundDone && state.pending.contains(&source) {
+        return;
+    }
+    if state.pending.len() >= MAX_PENDING {
+        state.dropped += 1;
+        return;
+    }
+    state.pending.push(source);
+}
+
+fn ready_locked(state: &mut HubState, now: Instant, min_gap: Duration) -> bool {
+    let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut state.timers)
+        .into_iter()
+        .partition(|(at, _)| *at <= now);
+    state.timers = later;
+    for (_, label) in due {
+        offer_locked(state, WakeSource::Timer { label });
+    }
+    let paused = state.paused_until.is_some_and(|until| now < until);
+    let gap_ok = state
+        .last_wake
+        .is_none_or(|at| now.saturating_duration_since(at) >= min_gap);
+    state.armed && !paused && !state.pending.is_empty() && gap_ok
+}
+
+fn clear_locked(state: &mut HubState) -> usize {
+    let count = state.timers.len() + state.pending.len();
+    state.timers.clear();
+    state.pending.clear();
+    state.dropped = 0;
+    count
+}
+
+/// Cut to `LABEL_MAX` characters, control characters removed.
+#[must_use]
+pub fn clean_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LABEL_MAX)
+        .collect()
+}
+
+/// ONE user message naming every source of the wake.
+#[must_use]
+pub fn render(event: &WakeEvent) -> String {
+    let parts: Vec<String> = event
+        .sources
+        .iter()
+        .map(|source| match source {
+            WakeSource::Timer { label } => format!("timer \"{label}\""),
+            WakeSource::BackgroundDone => "background agent finished".to_string(),
+        })
+        .collect();
+    let mut text = format!(
+        "[chela wake] {} event(s): {}",
+        parts.len(),
+        parts.join("; ")
+    );
+    if event.dropped > 0 {
+        text.push_str(&format!(" ({} more dropped)", event.dropped));
+    }
+    text
+}
+
+/// The `wake_source` value on `TaskStart`: `timer`, `background_done`, or
+/// both joined with `+`.
+#[must_use]
+pub fn source_tag(event: &WakeEvent) -> String {
+    let timer = event
+        .sources
+        .iter()
+        .any(|s| matches!(s, WakeSource::Timer { .. }));
+    let done = event.sources.contains(&WakeSource::BackgroundDone);
+    match (timer, done) {
+        (true, true) => "timer+background_done",
+        (false, true) => "background_done",
+        _ => "timer",
+    }
+    .to_string()
+}
+
+/// `90`, `90s`, `5m`, `1h`; at most 24h.
+#[must_use]
+pub fn parse_dur(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let (digits, unit) = match text.char_indices().last()? {
+        (i, 's') => (&text[..i], 1),
+        (i, 'm') => (&text[..i], 60),
+        (i, 'h') => (&text[..i], 3600),
+        _ => (text, 1),
+    };
+    let secs = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+    (secs > 0 && secs <= 24 * 3600).then(|| Duration::from_secs(secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn armed() -> (WakeHub, Instant) {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        hub.arm();
+        (hub, Instant::now())
+    }
+
+    /// T1 (B1): two events in one poll become ONE take and ONE message.
+    #[test]
+    fn two_events_coalesce_into_one_wake() {
+        let (hub, t0) = armed();
+        hub.set_timer(t0, 10, "check build").expect("timer");
+        hub.offer(WakeSource::BackgroundDone);
+        let at = t0 + Duration::from_secs(10);
+        let event = hub.take(at, &Stop::None).expect("one wake");
+        assert_eq!(event.sources.len(), 2);
+        assert_eq!(
+            render(&event),
+            "[chela wake] 2 event(s): background agent finished; timer \"check build\""
+        );
+        assert_eq!(source_tag(&event), "timer+background_done");
+        assert!(hub.take(at, &Stop::None).is_none(), "drained");
+    }
+
+    /// T4 (B4): a storm inside one gap gives one event; drops are reported.
+    #[test]
+    fn storm_inside_gap_is_one_event_with_dropped_count() {
+        let (hub, t0) = armed();
+        for i in 0..100 {
+            if i % 2 == 0 {
+                hub.offer(WakeSource::BackgroundDone);
+            } else {
+                hub.offer(WakeSource::Timer {
+                    label: format!("t{i}"),
+                });
+            }
+        }
+        let mut events = Vec::new();
+        for s in [0, 10, 29] {
+            if let Some(e) = hub.take(t0 + Duration::from_secs(s), &Stop::None) {
+                events.push(e);
+            }
+        }
+        assert_eq!(events.len(), 1, "one wake per gap");
+        assert_eq!(events[0].sources.len(), 16);
+        assert!(events[0].dropped > 0);
+        assert!(render(&events[0]).ends_with(&format!("({} more dropped)", events[0].dropped)));
+        assert_eq!(
+            events[0]
+                .sources
+                .iter()
+                .filter(|s| **s == WakeSource::BackgroundDone)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn min_gap_holds_back_a_second_wake() {
+        let (hub, t0) = armed();
+        hub.offer(WakeSource::BackgroundDone);
+        assert!(hub.take(t0, &Stop::None).is_some());
+        hub.offer(WakeSource::BackgroundDone);
+        assert!(!hub.ready(t0 + Duration::from_secs(29)));
+        assert!(hub
+            .take(t0 + Duration::from_secs(30), &Stop::None)
+            .is_some());
+    }
+
+    /// T8/T28 hub part (B8, B28): STOP keeps the timer; removal resumes.
+    #[test]
+    fn stop_keeps_wakes_and_removal_resumes() {
+        let (hub, t0) = armed();
+        hub.set_timer(t0, 10, "x").expect("timer");
+        let due = t0 + Duration::from_secs(10);
+        assert!(hub.take(due, &Stop::Soft).is_none());
+        assert!(hub.take(due, &Stop::Hard).is_none());
+        let event = hub.take(due, &Stop::None).expect("kept timer fires");
+        assert_eq!(source_tag(&event), "timer");
+    }
+
+    /// T9 hub part (B9): an unarmed hub refuses timers and never wakes.
+    #[test]
+    fn unarmed_hub_refuses_timers() {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let t0 = Instant::now();
+        assert!(hub
+            .set_timer(t0, 60, "x")
+            .unwrap_err()
+            .contains("not armed"));
+        hub.offer(WakeSource::BackgroundDone);
+        assert!(hub.take(t0, &Stop::None).is_none());
+    }
+
+    #[test]
+    fn timer_bounds_and_label_cleaning() {
+        let (hub, t0) = armed();
+        assert!(hub.set_timer(t0, 9, "x").is_err());
+        assert!(hub.set_timer(t0, 3601, "x").is_err());
+        assert_eq!(hub.set_timer(t0, 10, "a\u{7}b\nc"), Ok(1));
+        for n in 2..=MAX_TIMERS {
+            assert_eq!(hub.set_timer(t0, 3600, "y"), Ok(n));
+        }
+        assert!(hub
+            .set_timer(t0, 60, "z")
+            .unwrap_err()
+            .contains("at most 8"));
+        let event = hub
+            .take(t0 + Duration::from_secs(10), &Stop::None)
+            .expect("due");
+        assert_eq!(
+            event.sources,
+            vec![WakeSource::Timer {
+                label: "abc".into()
+            }]
+        );
+        assert_eq!(clean_label(&"é".repeat(200)).chars().count(), LABEL_MAX);
+    }
+
+    /// T15 hub part (B15): clear removes timers and pending; no wake after.
+    #[test]
+    fn clear_and_disarm_and_pause() {
+        let (hub, t0) = armed();
+        hub.set_timer(t0, 10, "x").expect("timer");
+        hub.offer(WakeSource::BackgroundDone);
+        assert_eq!(hub.clear(), 2);
+        assert!(hub
+            .take(t0 + Duration::from_secs(60), &Stop::None)
+            .is_none());
+        hub.offer(WakeSource::BackgroundDone);
+        hub.pause(t0, Duration::from_secs(600));
+        assert!(!hub.ready(t0 + Duration::from_secs(599)));
+        assert!(hub.status(t0).contains("paused 600s"));
+        assert!(hub.ready(t0 + Duration::from_secs(600)));
+        assert_eq!(hub.disarm(), 1);
+        assert!(!hub.armed());
+        assert!(hub.status(t0).starts_with("[proactive] off"));
+    }
+
+    #[test]
+    fn parse_dur_forms() {
+        assert_eq!(parse_dur("90"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_dur("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_dur("5m"), Some(Duration::from_secs(300)));
+        assert_eq!(parse_dur("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_dur("24h"), Some(Duration::from_secs(86400)));
+        for bad in ["", "25h", "0", "m", "-5m", "5x", "1.5h"] {
+            assert_eq!(parse_dur(bad), None, "{bad}");
+        }
+    }
+}

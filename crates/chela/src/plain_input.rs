@@ -16,7 +16,7 @@
 
 use std::io::{BufRead as _, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use chela_kernel::interrupt::CancellationToken;
@@ -31,6 +31,21 @@ pub(crate) enum PlainInput {
     Line(String),
     Eof,
     Err(std::io::Error),
+    /// chela#999 PR-1: a payload-free nudge from the `chela-wake` thread;
+    /// the REPL reads the hub itself (only with `--proactive`).
+    Wake,
+}
+
+/// chela#999 PR-1: the wake thread holds a second sender, so a reader that
+/// dies by panic no longer closes the channel; send `Eof` on unwind instead.
+struct EofOnPanic(Sender<PlainInput>);
+
+impl Drop for EofOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(PlainInput::Eof);
+        }
+    }
 }
 
 /// Only an exact trimmed `STOP` or `/stop` counts (AC-6); case-insensitive
@@ -848,17 +863,20 @@ fn open_echo_tty() -> Option<std::fs::File> {
 
 /// Spawn the detached reader thread (never joined; exit works as today).
 /// `ack` gates the stderr acks (tty-only), never the dropped-steer warning.
+/// chela#999 PR-1: also returns a sender for the `chela-wake` thread.
 pub(crate) fn spawn_plain_input_thread(
     token: CancellationToken,
     turn_running: Arc<AtomicBool>,
     steering: Arc<SteeringInbox>,
     ack: bool,
-) -> Result<Receiver<PlainInput>, String> {
+) -> Result<(Receiver<PlainInput>, Sender<PlainInput>), String> {
     let (sender, receiver) = mpsc::channel();
+    let wake_sender = sender.clone();
     let paste_assembly = stdin_is_tty();
     std::thread::Builder::new()
         .name("chela-stdin".to_string())
         .spawn(move || {
+            let _eof_on_panic = EofOnPanic(sender.clone());
             let stdin = std::io::stdin();
             let mut line = String::new();
             let mut assembler = PasteAssembler::new(paste_assembly);
@@ -954,12 +972,32 @@ pub(crate) fn spawn_plain_input_thread(
             }
         })
         .map_err(|error| format!("spawn stdin reader thread: {error}"))?;
-    Ok(receiver)
+    Ok((receiver, wake_sender))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#999 PR-1: with a second sender alive, a reader that panics
+    /// still ends the REPL (Eof), and a normal exit sends nothing extra.
+    #[test]
+    fn reader_panic_sends_eof_while_wake_sender_lives() {
+        let (sender, receiver) = mpsc::channel();
+        let _wake_sender = sender.clone();
+        let reader = sender.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = EofOnPanic(reader);
+            panic!("reader died");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Eof)));
+        {
+            let _guard = EofOnPanic(sender);
+        }
+        assert!(receiver.try_recv().is_err(), "no Eof on a normal drop");
+    }
 
     // --- chela#876 PR-A boundary table (plan cases 1-4, 7, 8) ----------------
 

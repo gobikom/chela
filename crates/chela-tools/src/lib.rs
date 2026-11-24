@@ -1516,6 +1516,9 @@ pub struct ChelaToolExecutor {
     monitor_supervisor: monitor::MonitorSupervisor,
     /// chela#750: the `agent` tool's runner; `None` leaves the tool unrouted.
     subagents: Option<Arc<subagent::SubagentContext>>,
+    /// chela#999 PR-1: the `--proactive` wake hub; `None` leaves `wake_after`
+    /// unavailable.
+    wake: Option<Arc<chela_kernel::wake::WakeHub>>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1560,6 +1563,13 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {
         self.subagents = Some(Arc::new(ctx));
+        self
+    }
+
+    /// chela#999 PR-1: route `wake_after` to the session's wake hub.
+    #[must_use]
+    pub fn with_wake(mut self, hub: Arc<chela_kernel::wake::WakeHub>) -> Self {
+        self.wake = Some(hub);
         self
     }
 
@@ -2206,6 +2216,16 @@ impl ToolExecutor for ChelaToolExecutor {
         // chela#517 A1: await_reply is never cacheable — it sleeps for up to
         // minutes and mutates (.consumed marker). Intercepted before the
         // cache like ping_reply/agent_send.
+        // chela#999 PR-1: wake_after mutates the hub; never cached.
+        if tool_name == "wake_after" {
+            let Some(hub) = &self.wake else {
+                return Err(ToolError::new(
+                    "tool `wake_after` is not available in this session",
+                ));
+            };
+            return run_wake_after(hub, input);
+        }
+
         if tool_name == "await_reply" {
             let input_value: Value = serde_json::from_str(input)
                 .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
@@ -2565,6 +2585,48 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
         }),
         required_permission: PermissionMode::DangerFullAccess,
     })
+}
+
+/// chela#999 PR-1: the `wake_after` tool, added only in a `--proactive`
+/// session (not in `chela_tool_specs`).
+#[must_use]
+pub fn wake_after_spec() -> ToolSpec {
+    use chela_kernel::wake::{TIMER_MAX_SECS, TIMER_MIN_SECS};
+    ToolSpec {
+        name: "wake_after".to_string(),
+        description: format!(
+            "Start a new turn by yourself after a delay, when the REPL is idle. Use it to \
+             check on long work later. {TIMER_MIN_SECS}-{TIMER_MAX_SECS} seconds; at most 8 \
+             pending; the operator can stop wakes at any time."
+        ),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "seconds": { "type": "integer", "minimum": TIMER_MIN_SECS, "maximum": TIMER_MAX_SECS },
+                "label": { "type": "string", "maxLength": 80, "description": "What to do on wake" }
+            },
+            "required": ["seconds"],
+            "additionalProperties": false
+        }),
+        required_permission: PermissionMode::ReadOnly,
+    }
+}
+
+fn run_wake_after(hub: &chela_kernel::wake::WakeHub, input: &str) -> Result<String, ToolError> {
+    let value: Value = serde_json::from_str(input)
+        .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+    let seconds = value
+        .get("seconds")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ToolError::new("`seconds` must be a positive integer"))?;
+    let label = value.get("label").and_then(Value::as_str).unwrap_or("");
+    let pending = hub
+        .set_timer(std::time::Instant::now(), seconds, label)
+        .map_err(ToolError::new)?;
+    let label = chela_kernel::wake::clean_label(label);
+    Ok(format!(
+        "wake set: in {seconds}s (\"{label}\"), {pending} pending"
+    ))
 }
 
 /// MCP bridge that enforces policy before executing tools on behalf of a
@@ -8620,5 +8682,45 @@ mod agent_spec_tests {
         assert!(spec.description.len() < 6000, "{}", spec.description.len());
         assert!(agent_tool_spec(&agent_defs::AgentRegistry::default()).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// chela#999 PR-1 (AC2, T-OFF): `wake_after` exists only with a hub, is
+    /// outside the v0 surface, and refuses out-of-bounds values.
+    #[test]
+    fn wake_after_needs_a_hub_and_enforces_bounds() {
+        use chela_kernel::wake::{WakeHub, MIN_WAKE_GAP};
+        use chela_kernel::ToolExecutor;
+        assert!(!chela_tool_specs().iter().any(|s| s.name == "wake_after"));
+        let spec = wake_after_spec();
+        assert_eq!(spec.required_permission, PermissionMode::ReadOnly);
+        assert_eq!(spec.input_schema["required"], json!(["seconds"]));
+        let input = r#"{"seconds":300,"label":"check\u0007 build"}"#;
+        let err = ChelaToolExecutor::new()
+            .execute("wake_after", input)
+            .expect_err("no hub");
+        assert!(
+            err.to_string().contains("not available in this session"),
+            "{err}"
+        );
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let mut executor = ChelaToolExecutor::new().with_wake(Arc::clone(&hub));
+        let err = executor
+            .execute("wake_after", input)
+            .expect_err("not armed");
+        assert!(err.to_string().contains("not armed"), "{err}");
+        hub.arm();
+        assert_eq!(
+            executor.execute("wake_after", input).expect("set"),
+            "wake set: in 300s (\"check build\"), 1 pending"
+        );
+        for bad in [
+            r#"{"seconds":9}"#,
+            r#"{"seconds":3601}"#,
+            r#"{"seconds":-1}"#,
+            r#"{}"#,
+            "x",
+        ] {
+            assert!(executor.execute("wake_after", bad).is_err(), "{bad}");
+        }
+        assert!(executor.execute("wake_after", r#"{"seconds":10}"#).is_ok());
     }
 }

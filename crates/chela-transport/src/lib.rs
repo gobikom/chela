@@ -432,6 +432,17 @@ pub enum Event {
         /// chela#758: the resolved model id the task starts on (after alias resolution).
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// chela#999 PR-1: what started a `--proactive` wake turn (`timer`,
+        /// `background_done`, or both joined with `+`). Absent on human turns.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wake_source: Option<String>,
+    },
+    /// chela#999 PR-1: a STOP file blocked a `--proactive` wake. `hard` also
+    /// cancelled running children. Once per STOP period.
+    #[serde(rename = "killed_by_switch")]
+    ProactiveStop {
+        hard: bool,
+        path: String,
     },
     /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
     TaskEnd {
@@ -581,6 +592,7 @@ impl Event {
             Self::SubagentEnd { .. } => "subagent_end",
             Self::ProcessEnd { .. } => "process_end",
             Self::TaskStart { .. } => "task_start",
+            Self::ProactiveStop { .. } => "killed_by_switch",
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
@@ -1497,6 +1509,7 @@ mod tests {
                 prompt: None,
                 prompt_truncated: false,
                 model: None,
+                wake_source: None,
             })
             .expect("emit");
         emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
@@ -2999,6 +3012,7 @@ mod tests {
                 prompt: Some("do the thing".to_string()),
                 prompt_truncated: false,
                 model: None,
+                wake_source: None,
             })
             .expect("emit");
 
@@ -3012,6 +3026,38 @@ mod tests {
             .is_some_and(|v| v.as_bool().unwrap_or(false)));
     }
 
+    /// chela#999 PR-1 T-OFF part 1: a human turn (`wake_source: None`) is
+    /// byte-identical to the pre-PR line; a wake turn adds one key; a STOP
+    /// block is `killed_by_switch`.
+    #[test]
+    fn wake_source_and_killed_by_switch_serialize() {
+        let line = |event: &Event| serde_json::to_string(event).expect("json");
+        let task = |wake_source: Option<&str>| Event::TaskStart {
+            task_number: 2,
+            prompt: None,
+            prompt_truncated: false,
+            model: Some("m".to_string()),
+            wake_source: wake_source.map(str::to_string),
+        };
+        assert_eq!(
+            line(&task(None)),
+            r#"{"type":"task_start","task_number":2,"model":"m"}"#
+        );
+        assert_eq!(
+            line(&task(Some("timer+background_done"))),
+            r#"{"type":"task_start","task_number":2,"model":"m","wake_source":"timer+background_done"}"#
+        );
+        let stop = Event::ProactiveStop {
+            hard: true,
+            path: "/h/proactive/STOP".to_string(),
+        };
+        assert_eq!(
+            line(&stop),
+            r#"{"type":"killed_by_switch","hard":true,"path":"/h/proactive/STOP"}"#
+        );
+        assert_eq!(stop.type_name(), "killed_by_switch");
+    }
+
     #[test]
     fn task_start_without_prompt_omits_field() {
         let (emitter, recorder) = emitter();
@@ -3021,6 +3067,7 @@ mod tests {
                 prompt: None,
                 prompt_truncated: false,
                 model: None,
+                wake_source: None,
             })
             .expect("emit");
 
@@ -3048,6 +3095,7 @@ mod tests {
                 prompt: Some("x".repeat(10_001)),
                 prompt_truncated: true,
                 model: None,
+                wake_source: None,
             })
             .expect("emit");
 
@@ -3090,6 +3138,7 @@ mod tests {
             prompt: Some("do a tool thing".to_string()),
             prompt_truncated: false,
             model: None,
+            wake_source: None,
         });
         // Observer side (what on_turn_start does per API iteration): N TurnStarts
         // INSIDE the loop — a tool-using turn is at least 2 iterations.

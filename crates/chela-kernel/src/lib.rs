@@ -28,6 +28,7 @@ pub mod secrets;
 pub mod skill_engine;
 pub mod skills;
 pub mod steering;
+pub mod wake;
 
 pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
 pub use callback::{send_delegation_callback, validate_reply_path, CallbackWriteOutcome};

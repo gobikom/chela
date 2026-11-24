@@ -350,6 +350,10 @@ pub(crate) fn cancel_running_turn_or_hint(
         token.cancel();
         true
     } else {
+        // chela#999 PR-1 (B15): idle Ctrl-C also drops pending wakes.
+        if let Some(note) = crate::proactive::cancel_pending(crate::proactive::installed_hub()) {
+            elog!("{note}");
+        }
         elog!("chela: Ctrl-C again to exit");
         false
     }
