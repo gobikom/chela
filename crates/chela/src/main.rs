@@ -300,7 +300,7 @@ fn main() -> ProcessExitCode {
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Version) => {
-            println!("chela {}", env!("CARGO_PKG_VERSION"));
+            println!("chela {}", chela_policy::BUILD_VERSION);
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Login) => match run_login_command() {
@@ -4505,7 +4505,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: chela_policy::BUILD_VERSION.to_string(),
         interactive: false,
         skill_count,
         mcp_server_count,
@@ -4923,7 +4923,7 @@ fn warn_on_binary_version_mismatch() {
         return;
     };
     if let Some(warning) = version_mismatch_warning(
-        env!("CARGO_PKG_VERSION"),
+        chela_policy::BUILD_VERSION,
         &disk_version,
         &exe.display().to_string(),
     ) {
@@ -5139,7 +5139,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
         skill_count: skill_summaries.len(),
         mcp_server_count,

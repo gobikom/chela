@@ -1058,7 +1058,7 @@ fn process_start(model: String, skill_count: usize, mcp_server_count: usize) -> 
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
         skill_count,
         mcp_server_count,

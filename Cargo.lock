@@ -346,6 +346,7 @@ dependencies = [
 name = "chela-transport"
 version = "1.48.0"
 dependencies = [
+ "chela-policy",
  "libc",
  "regex",
  "serde",

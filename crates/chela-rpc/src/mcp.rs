@@ -307,7 +307,7 @@ impl McpClient {
             },
             "clientInfo": {
                 "name": "chela",
-                "version": env!("CARGO_PKG_VERSION")
+                "version": chela_policy::BUILD_VERSION
             }
         });
 

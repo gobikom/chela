@@ -29,6 +29,12 @@ openclaw gateway (keep) → soul-orchestra/pool (keep) → **chela kernel (new)*
 - MCP-only list: memory, code-intel, channels, media, browser, SSO, dashboards
 - Baselines on trusted-SUT scope only until #3-thread adversarial follow-ups land
 
+## Release process
+- The semver is `[workspace.package] version` in the root `Cargo.toml`. It is bumped only in a release PR, once per release. A feature or fix PR never bumps it.
+- Every version chela reports (`chela --version`, the `process_start` event, the welcome banner, the MCP handshakes) is `<semver>+<sha>` (chela#765): the semver above plus the 7-character id of the commit the binary was built from. Between releases the semver stays the same and the `+sha` tells two builds apart.
+- The sha comes from the `CHELA_BUILD_SHA` environment variable at build time (7 to 40 hex characters), else from `git rev-parse` in the checkout, else it is `unknown`. A build from a tree without `.git` (the offline deploy sandbox) must pass `CHELA_BUILD_SHA`, or it reports `+unknown`.
+- A release PR: bump the version, add the new entry at the front of the Status line above, merge, then tag `vX.Y.Z` on the merge commit and deploy that commit.
+
 ## Baselines (locked 2026-07-25 — bench/results/2026-07-25/REPORT.md)
 claude-code 80.0% (p95 230s) | thclaws 73.3% (p95 179s, 0 stalls — folklore falsified) |
 codex-ref 57.8%. chela targets: v0 ≥60%, v1 ≥73.3% + 0 unrec stalls + p95 ≤345s, parity 80.0%.

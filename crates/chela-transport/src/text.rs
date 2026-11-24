@@ -235,7 +235,7 @@ impl TextRenderer {
         self.write_line(&format!(
             "{}{}  {}{}",
             self.fmt_color("1;36", "chela"),
-            self.fmt_color("2", &format!(" v{}", env!("CARGO_PKG_VERSION"))),
+            self.fmt_color("2", &format!(" v{}", crate::BUILD_VERSION)),
             self.fmt_color("1", model),
             self.fmt_color("2", &format!(" via {auth_type} · {policy}")),
         ));

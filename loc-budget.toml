@@ -626,7 +626,8 @@ chela-kernel = 11540
 # 14563 -> 14725 (B12 chela#992/#993/#997 with review round 1, loc_bump): exact +164 measured, cap +162 (the base had 2 lines of headroom): resolve_confined resolves an explicit path one component at a time and refuses before anything outside the roots is touched, with one fixed refusal for read, edit, grep, glob and the write parent (create_dirs_confined creates only the missing in-root tail); glob_search counts a link out of the roots whatever its target is, counts non-UTF-8 names, and stops at a visit budget; the glob tool description states the literal base. Round 1 (+43, measured 14682 at 1491dd2): the hop limit answers with the refusal outside the roots, a root spelled in another case resolves by device and inode on unix (root_alias), the budget also charges listed entries and sets truncated, a non-UTF-8 name is counted once. Measured 14561 at base 7ae9989, 14725 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14563 -> 14564 (B11 chela#1012/#1014/#1017, loc_bump): cap +1; the code grew +3 — measured 14561 at base 7ae9989 (2 under the old cap), 14564 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). The +3 is the fallback skip warning through scrub_one_line (fallback_client.rs, 1 line -> 4). No cap lowered.
 # 14725 -> 14728 (B11 merged with main after B12 chela#1040, loc_bump): exact +3, the B11 fallback skip warning on top of the B12 tree. Measured 14725 at main 4dde1b1, 14728 at this merge, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 14728
+# 14728 -> 14738 (B14 chela#1003, loc_bump): exact +10, AnthropicRuntimeClient keeps the model its message_start names (and the non-streaming retry body names) and records the call at it when it is not the requested one, a failed attempt included. Measured 14728 at base ad4be65, 14738 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 14738
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -768,7 +769,9 @@ chela-tools = 14728
 # 9003 -> 9030 (B6a chela#912/#792/#1004, loc_bump): exact +27, the <synthetic> text cap is on the total (char boundary), a block repeating streamed deltas is not added twice, an auth phrase split across pieces is matched past the cap, the rejection names the sanitized tail or a fixed phrase, and Not logged in reads as auth. Measured 9003 at base 8da1d28, 9030 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9030 -> 9092 (B6a R1 chela#1004, loc_bump): exact +62, two open calls on one stream key make its id-less events join no call, so both are kept usage-missing (never a dropped ghost, never an exact price), and the <synthetic> text keeps its last message within the cap (separators included) and drops only a block repeating the deltas streamed since the last block. Measured 9030 at 3500a8c, 9092 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9092 -> 9171 (B11 chela#1012/#1014/#1017, loc_bump): exact +79, provider stderr, ProviderWarning text and SDK subprocess stderr through scrub_one_line (credential shapes scrubbed, an all-control text named, never empty); one shared SDK stderr drain decoding each line lossily and withholding a multi-line private key's body (StderrLines, fix round 2); synthetic dedup keeps a longer block after capped deltas; a same-id restart is counted once on a shared stream. Measured 9092 at base 7ae9989, 9171 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
-chela-providers = 9171
+# 9286 -> 9291 (B14 fix round 1, loc_bump): exact +5, a model usage entry needs both inputTokens and outputTokens present. Measured 9286 at base 7c4b3d3, 9291 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 9171 -> 9286 (B14 chela#1003/#765, loc_bump): exact +115, serving_model and tag_serving_model (the response-named model as an inert tag, the requested id and its dated snapshot excepted), the chat-completions chunk model and tagged_events, and the agent/ result-only turn reading modelUsage (one model is the call, several with whole counts are a call apiece, a gap is usage-missing). The version site change adds no line. Measured 9171 at base ad4be65, 9286 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 9291
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -988,7 +991,8 @@ chela-policy = 2780
 # 5226 -> 5241 (B4b chela#877, loc_bump): exact +15, pub sanitize_one_line (sanitize_line folded to one line, shared with compact_notice_line) and render_error passing code and message through it. Measured 5226 at base da453de, 5241 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5241 -> 5271 (chela#1008 macOS native build, loc_bump, merged with B4b): exact +30, proc_start_time reads the attach-steal holder start time with proc_pidinfo(PROC_PIDTBSDINFO) on macOS (None elsewhere off Linux). Measured 5241 at main aca4883, 5271 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5271 -> 5487 (B11 chela#1012/#1014/#1017, loc_bump): exact +216, the new scrub module (credential-shape patterns, overlapping-span merge, scrub_one_line (scrub, sanitize, scrub again) for every stderr sink; moved down from chela-context so the provider/tools stderr writers share it), sanitize_one_line folds U+2028/9 and drops the Unicode Cf category but ZWNJ/ZWJ, render_error scrubs, render_tool_result_shown counts the raw output. Measured 5271 at base 7ae9989, 5487 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
-chela-transport = 5487
+# 5487 -> 5490 (B14 chela#765, loc_bump): exact +3, BUILD_VERSION re-exported from chela-policy with its doc comment, so the banner and chela-providers read the one value. Measured 5487 at base ad4be65, 5490 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-transport = 5490
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1754,7 +1758,9 @@ chela = 10828
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 64879
+max = 65018
+# 65013 -> 65018 (B14 fix round 1, loc_bump): exact +5, chela-providers +5. Measured 65013 at base 7c4b3d3, 65018 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 64879 -> 65013 (B14 chela#765/#1003, loc_bump): exact +134, chela-providers +115, chela-tools +10, chela-policy +6 (under its own cap, 1697 to 1703), chela-transport +3. The build script and its helper sit outside src and are not counted. Measured 64879 at base ad4be65, 65013 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62167 -> 62445 (B1 chela#868/#869/#870/#871/#880/#884/#788, loc_bump): exact +278, chela-context +154, chela +41, chela-tui +36 (under its own cap), chela-kernel +24, chela-transport +23. Measured 62167 at base a906ca6, 62445 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62445 -> 62670 (B1 R1, loc_bump): exact +225, chela-kernel +75, chela-tools +73, chela-transport +40, chela-context +20, chela-providers +14, chela +3. Measured 62445 at R0 head 29ac567, 62670 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 62670 -> 62776 (B1 R2, loc_bump): exact +106, chela-tools +38, chela-providers +26, chela-tui +24 (under its own cap), chela +15, chela-kernel +3. Measured 62670 at R1 head 381c1b0, 62776 at this head, via scripts/loc-gate.sh. No cap lowered.

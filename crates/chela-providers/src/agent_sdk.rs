@@ -948,6 +948,36 @@ fn input_reported(usage: &Value) -> bool {
     })
 }
 
+/// chela#1003: a `result`'s `modelUsage` — each serving model (`agent/`-prefixed, made inert
+/// as any response-named model is; `<synthetic>` is no model call) with its own usage, `None`
+/// when the entry's counts are absent, unreadable or report no input side. Sorted by model.
+fn model_usage(result: &Value) -> Vec<(String, Option<TokenUsage>)> {
+    let entries = result.get("modelUsage").and_then(Value::as_object);
+    let mut named: Vec<_> = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, entry)| {
+            let model = crate::serving_model("", model)?;
+            let usage = serde_json::json!({
+                "input_tokens": entry.get("inputTokens"),
+                "output_tokens": entry.get("outputTokens"),
+                "cache_creation_input_tokens": entry.get("cacheCreationInputTokens"),
+                "cache_read_input_tokens": entry.get("cacheReadInputTokens"),
+            });
+            // Both counts must be present; an absent one is not a measured 0.
+            let has = |name: &str| entry.get(name).is_some_and(|v| !v.is_null());
+            let whole = has("inputTokens")
+                && has("outputTokens")
+                && input_reported(&usage)
+                && !unreadable_field(&usage);
+            let usage = usage_from_json(&usage).filter(|_| whole);
+            Some((format!("{}{model}", crate::AGENT_MODEL_PREFIX), usage))
+        })
+        .collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    named
+}
+
 /// R15: a usage field present (not absent, not `null`) that `usage_from_json` cannot read.
 fn unreadable_field(usage: &Value) -> bool {
     [
@@ -1630,7 +1660,7 @@ impl AgentSession {
                                         "capabilities": { "tools": {} },
                                         "serverInfo": {
                                             "name": "chela",
-                                            "version": env!("CARGO_PKG_VERSION"),
+                                            "version": chela_transport::BUILD_VERSION,
                                         },
                                     },
                                 })
@@ -1843,11 +1873,30 @@ impl AgentSession {
                     let one_model = models.len() <= 1;
                     // A turn left with no call and no usage is one usage-missing call already.
                     if self.turn_calls.is_empty() && raw.and_then(usage_from_json).is_some() {
-                        self.turn_calls.push(TurnCall {
-                            model: models.pop().filter(|_| one_model),
-                            usage: result_cumulative.filter(|_| first_result && one_model),
-                            ..TurnCall::default()
-                        });
+                        // chela#1003: `modelUsage` names the models that served the turn. One
+                        // model is the call's; several, each with its own counts, are a call
+                        // apiece at its own rate; a split with a gap is usage-missing.
+                        let named = model_usage(&v);
+                        if first_result && named.len() > 1 && named.iter().all(|n| n.1.is_some()) {
+                            let call = |(model, usage)| TurnCall {
+                                model: Some(model),
+                                usage,
+                                ..TurnCall::default()
+                            };
+                            self.turn_calls.extend(named.into_iter().map(call));
+                        } else {
+                            let known = named.len() == 1 || (named.is_empty() && one_model);
+                            let model = match named.len() {
+                                0 => models.pop().filter(|_| one_model),
+                                1 => named.into_iter().next().map(|n| n.0),
+                                _ => None,
+                            };
+                            self.turn_calls.push(TurnCall {
+                                model,
+                                usage: result_cumulative.filter(|_| first_result && known),
+                                ..TurnCall::default()
+                            });
+                        }
                     }
                     events.push(AssistantEvent::MessageStop);
                     saw_result = true;
@@ -2065,6 +2114,74 @@ mod tests {
         assert_eq!(usage.input_tokens, 8);
         assert_eq!(usage.cache_read_input_tokens, 0);
         assert_eq!(usage.output_tokens, 0);
+    }
+
+    /// chela#1003 review: an entry with only some of the two required counts is not a whole
+    /// usage; the absent count must not become a priced 0.
+    #[test]
+    fn model_usage_partial_entry_is_usage_missing() {
+        let usage_of = |json: &str| {
+            let result: Value = serde_json::from_str(json).unwrap();
+            super::model_usage(&result)
+                .into_iter()
+                .map(|n| n.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            usage_of(r#"{"modelUsage":{"claude-opus-4-10":{"inputTokens":5}}}"#),
+            [None],
+            "no outputTokens"
+        );
+        assert_eq!(
+            usage_of(
+                r#"{"modelUsage":{"claude-opus-4-10":{"outputTokens":5,"cacheReadInputTokens":2}}}"#
+            ),
+            [None],
+            "no inputTokens"
+        );
+        let mixed = usage_of(
+            r#"{"modelUsage":{"claude-opus-4-10":{"inputTokens":7,"outputTokens":3},
+                "claude-haiku-5-5":{"inputTokens":5}}}"#,
+        );
+        assert!(mixed[0].is_none(), "partial entry: {mixed:?}");
+        assert!(mixed[1].is_some(), "whole entry: {mixed:?}");
+    }
+
+    /// chela#1003: `modelUsage` entries become `agent/` models with their own usage; an
+    /// entry without whole counts has none, `<synthetic>` is skipped, a hostile key is inert.
+    #[test]
+    fn model_usage_reads_each_entry_and_never_invents_counts() {
+        let result: Value = serde_json::from_str(
+            r#"{"modelUsage":{
+                "claude-opus-4-10":{"inputTokens":7,"outputTokens":3,"cacheReadInputTokens":5,"cacheCreationInputTokens":2,"costUSD":1.5},
+                "claude-haiku-5-5":{"outputTokens":9},
+                "claude-sonnet-5-5":{"inputTokens":-1,"outputTokens":9},
+                "<synthetic>":{"inputTokens":1,"outputTokens":1},
+                "x\u001b y":{"costUSD":2}}}"#,
+        )
+        .unwrap();
+        let named = super::model_usage(&result);
+        let models: Vec<_> = named.iter().map(|n| n.0.as_str()).collect();
+        let want = [
+            "claude-haiku-5-5",
+            "claude-opus-4-10",
+            "claude-sonnet-5-5",
+            "x??y",
+        ];
+        assert_eq!(models, want.map(|m| format!("agent/{m}")));
+        let usage: Vec<_> = named.iter().map(|n| n.1).collect();
+        let opus = usage[1].expect("whole counts");
+        assert_eq!((opus.input_tokens, opus.output_tokens), (7, 3), "{usage:?}");
+        assert_eq!(
+            (
+                opus.cache_read_input_tokens,
+                opus.cache_creation_input_tokens
+            ),
+            (5, 2)
+        );
+        assert!(usage[0].is_none() && usage[2].is_none() && usage[3].is_none());
+        assert!(super::model_usage(&serde_json::json!({ "modelUsage": 3 })).is_empty());
+        assert!(super::model_usage(&serde_json::json!({})).is_empty());
     }
 
     #[test]

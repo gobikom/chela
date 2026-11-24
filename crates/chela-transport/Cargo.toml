@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# chela#765: `BUILD_VERSION` (the one build script lives in chela-policy, a leaf crate) —
+# a workspace path edge, no new package.
+chela-policy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # chela#651 P1a: HMAC-SHA256 over the workspace sha2 (frame MACs) — no new

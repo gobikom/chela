@@ -10,6 +10,9 @@ STRAY=crates/chela-transport/src/__vendor_audit_stray.rs
 cp "$PRISTINE" "$BACKUP"
 trap 'cp "$BACKUP" "$PRISTINE"; rm -f "$BACKUP" "$STRAY"' EXIT
 
+# chela#1024: in-place sed that runs on GNU and on macOS (BSD sed needs a suffix with -i).
+sed_i() { sed -i.sedbak "$1" "$2" && rm -f "$2.sedbak"; } # $1 = script, $2 = file
+
 expect_fail() { # $1 = description
   if scripts/vendor-audit.sh > /dev/null 2>&1; then
     echo "SELF-TEST FAIL: audit passed despite $1"; exit 1
@@ -169,8 +172,11 @@ C2B_TREE=$(mktemp -d)
 cp -r scripts ci crates vendor NOTICE PATCHES.md "$C2B_TREE/" 2>/dev/null
 rm -rf "$C2B_TREE/vendor/claw-code-f77886a/rust"
 head -5 "$BLOBS" > "$C2B_TREE/vendor/claw-code-f77886a/BLOBS.sha"
-c2b_output=$(cd "$C2B_TREE" && scripts/vendor-audit.sh 2>&1 || true)
-rm -rf "$C2B_TREE"
+# chela#1024: an empty HOME, so no MANIFEST pin repo (`local: ~/...`) is present and every pin
+# is skipped on any machine — the pins line below is then printed on goko too, where the pin
+# repos exist and it used to be skipped.
+NO_PINS_HOME=$(mktemp -d)
+c2b_output=$(cd "$C2B_TREE" && HOME="$NO_PINS_HOME" scripts/vendor-audit.sh 2>&1 || true)
 while IFS= read -r line; do
   case "$line" in
     *"ok:"*": 0 "*|*"ok:"*" 0/"*)
@@ -184,15 +190,41 @@ fi
 if grep -q 'BLOBS.sha still enforced' <<<"$c2b_output"; then
   echo "SELF-TEST FAIL: note claims BLOBS.sha is enforced while it records nothing"; exit 1
 fi
+# chela#1024: the pins line must be there and say so — the whole line, so a reworded line
+# fails here instead of turning the check into a no-op.
+PINS_SKIPPED='^VENDOR-AUDIT ok:   pins:   all [1-9][0-9]* pin\(s\) skipped \(upstream repos not present; '
+if ! grep -Eq "${PINS_SKIPPED}BLOBS\.sha records nothing, see the failure above\)\$" <<<"$c2b_output"; then
+  echo "SELF-TEST FAIL: with every pin skipped and an empty BLOBS.sha, the pins line must say it records nothing, got:"
+  printf '%s\n' "$c2b_output"; exit 1
+fi
+# T-A1 (chela#1024): BLOBS.sha MISSING, and a `declared_blobs=1` inherited from the caller's
+# environment. The audit must fail, must not print "still enforced" anywhere (the inherited
+# count used to reach the pins line), and the pins line must say the file is missing, not
+# that it "records nothing".
+rm -f "$C2B_TREE/vendor/claw-code-f77886a/BLOBS.sha"
+a1_rc=0
+a1_output=$(cd "$C2B_TREE" && env -u VENDOR_BLOBS_CONTENT_B64 HOME="$NO_PINS_HOME" declared_blobs=1 scripts/vendor-audit.sh 2>&1) || a1_rc=$?
+rm -rf "$C2B_TREE"
+if [ "$a1_rc" -ne 1 ]; then
+  echo "SELF-TEST FAIL: a missing BLOBS.sha must exit 1, got $a1_rc:"; printf '%s\n' "$a1_output"; exit 1
+fi
+if grep -q 'still enforced' <<<"$a1_output"; then
+  echo "SELF-TEST FAIL: declared_blobs=1 from the environment made a run with no BLOBS.sha claim it is enforced:"
+  printf '%s\n' "$a1_output"; exit 1
+fi
+if ! grep -Eq "${PINS_SKIPPED}BLOBS\.sha is missing, see the failure above\)\$" <<<"$a1_output"; then
+  echo "SELF-TEST FAIL: with BLOBS.sha missing the pins line must say it is missing, got:"
+  printf '%s\n' "$a1_output"; exit 1
+fi
 # 4c. chela#874, the other direction: on the real tree BLOBS.sha records blobs, so when every
 #     pin is skipped (no upstream repos, e.g. off the goko runner) the pins line must still say
 #     the list is enforced. Guards against "fixing" the C2B note by dropping the clause, which
-#     would make the normal off-goko run understate what is checked. A no-op where the pin
-#     repos are present, since the all-skipped line is then never printed.
-real_output=$(scripts/vendor-audit.sh 2>&1 || true)
-if grep -q 'pin(s) skipped (upstream repos not present' <<<"$real_output" \
-   && ! grep -q 'pin(s) skipped (upstream repos not present; BLOBS.sha still enforced)' <<<"$real_output"; then
-  echo "SELF-TEST FAIL: all pins skipped on the real tree, but the pins line no longer says BLOBS.sha is enforced:"
+#     would make the normal off-goko run understate what is checked. chela#1024: run with the
+#     empty HOME so every pin is skipped on every runner; the line must appear, whole.
+real_output=$(HOME="$NO_PINS_HOME" scripts/vendor-audit.sh 2>&1 || true)
+rmdir "$NO_PINS_HOME" 2>/dev/null || true
+if ! grep -Eq "${PINS_SKIPPED}BLOBS\.sha still enforced\)\$" <<<"$real_output"; then
+  echo "SELF-TEST FAIL: all pins skipped on the real tree, but the pins line does not say BLOBS.sha is enforced:"
   printf '%s\n' "$real_output"; exit 1
 fi
 
@@ -265,7 +297,7 @@ cp "$COPY_DEST_BACKUP" "$COPY_DEST"; rm -f "$COPY_DEST_BACKUP"; trap - EXIT
 MANIFEST_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$MANIFEST_BACKUP"
 trap 'cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
-sed -i 's#| rust/crates/api/src/sse\.rs |#| rust/crates/api/src/sse-does-not-exist.rs |#' vendor/MANIFEST.md
+sed_i 's#| rust/crates/api/src/sse\.rs |#| rust/crates/api/src/sse-does-not-exist.rs |#' vendor/MANIFEST.md
 missing_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
   echo "SELF-TEST FAIL: audit passed despite a COPY row citing a missing upstream source"; exit 1
@@ -283,7 +315,7 @@ cp "$MANIFEST_BACKUP" vendor/MANIFEST.md; rm -f "$MANIFEST_BACKUP"; trap - EXIT
 BLANK_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$BLANK_BACKUP"
 trap 'cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
-sed -i 's#| rust/crates/api/src/sse\.rs |#|  |#' vendor/MANIFEST.md
+sed_i 's#| rust/crates/api/src/sse\.rs |#|  |#' vendor/MANIFEST.md
 blank_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
   echo "SELF-TEST FAIL: audit passed despite a COPY row with a blank source column"; exit 1
@@ -302,7 +334,7 @@ cp "$BLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BLANK_BACKUP"; trap - EXIT
 REPOINT_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$REPOINT_BACKUP"
 trap 'cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
-sed -i 's#| rust/crates/api/src/sse\.rs |#| ../../crates/chela-providers/src/sse.rs |#' vendor/MANIFEST.md
+sed_i 's#| rust/crates/api/src/sse\.rs |#| ../../crates/chela-providers/src/sse.rs |#' vendor/MANIFEST.md
 repoint_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
   echo "SELF-TEST FAIL: audit passed despite a COPY row re-pointed outside the vendor snapshot"; exit 1
@@ -321,7 +353,7 @@ cp "$REPOINT_BACKUP" vendor/MANIFEST.md; rm -f "$REPOINT_BACKUP"; trap - EXIT
 TRAVERSAL_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$TRAVERSAL_BACKUP"
 trap 'cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
-sed -i 's#| rust/crates/api/src/sse\.rs |#| rust/../../../etc/passwd |#' vendor/MANIFEST.md
+sed_i 's#| rust/crates/api/src/sse\.rs |#| rust/../../../etc/passwd |#' vendor/MANIFEST.md
 traversal_output=$(scripts/vendor-audit.sh 2>&1 || true)
 if scripts/vendor-audit.sh > /dev/null 2>&1; then
   echo "SELF-TEST FAIL: audit passed despite a COPY row source containing a traversal segment"; exit 1
@@ -340,7 +372,7 @@ cp "$TRAVERSAL_BACKUP" vendor/MANIFEST.md; rm -f "$TRAVERSAL_BACKUP"; trap - EXI
 BOTHBLANK_BACKUP=$(mktemp)
 cp vendor/MANIFEST.md "$BOTHBLANK_BACKUP"
 trap 'cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP" "$BACKUP" "$BLOBS_BACKUP"' EXIT
-sed -i 's#| rust/crates/api/src/sse\.rs | `d7334cd5e4379b254828eec21bc7189c5eac740c` | crates/chela-providers/src/sse\.rs |#|  | `d7334cd5e4379b254828eec21bc7189c5eac740c` |  |#' vendor/MANIFEST.md
+sed_i 's#| rust/crates/api/src/sse\.rs | `d7334cd5e4379b254828eec21bc7189c5eac740c` | crates/chela-providers/src/sse\.rs |#|  | `d7334cd5e4379b254828eec21bc7189c5eac740c` |  |#' vendor/MANIFEST.md
 if grep -q '| rust/crates/api/src/sse\.rs |' vendor/MANIFEST.md; then
   echo "SELF-TEST FAIL: fixture setup did not blank both columns of the sse.rs COPY row"; exit 1
 fi
@@ -367,7 +399,7 @@ cp "$BOTHBLANK_BACKUP" vendor/MANIFEST.md; rm -f "$BOTHBLANK_BACKUP"; trap - EXI
 #     vacuity guard's own message specifically, so that overlap doesn't weaken it).
 COPY_ZERO_TREE=$(mktemp -d)
 cp -r scripts ci crates vendor NOTICE PATCHES.md "$COPY_ZERO_TREE/" 2>/dev/null
-sed -i 's/| COPY |/| MODIFIED |/g' "$COPY_ZERO_TREE/vendor/MANIFEST.md"
+sed_i 's/| COPY |/| MODIFIED |/g' "$COPY_ZERO_TREE/vendor/MANIFEST.md"
 if grep -q '| COPY |' "$COPY_ZERO_TREE/vendor/MANIFEST.md"; then
   rm -rf "$COPY_ZERO_TREE"
   echo "SELF-TEST FAIL: fixture setup did not retype all COPY rows — test is not exercising a zero-COPY-rows tree"; exit 1

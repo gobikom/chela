@@ -8,6 +8,17 @@
 
 pub mod child_env;
 
+/// chela#765: the version every chela surface reports — `<semver>+<sha>`, where the sha is
+/// the 7-character id of the commit the binary was built from, or `unknown` when the build
+/// had neither `CHELA_BUILD_SHA` nor a git checkout. Set once by this crate's `build.rs`;
+/// `--version`, `process_start`, the welcome banner and the MCP handshakes all read it, so
+/// they cannot disagree. The semver part is `[workspace.package] version`.
+pub const BUILD_VERSION: &str = env!("CHELA_BUILD_VERSION");
+
+#[cfg(test)]
+#[path = "../build_version.rs"]
+mod build_version;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};

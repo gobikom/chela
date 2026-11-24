@@ -115,6 +115,7 @@ fn run_raw(
 ) -> (String, String, Option<i32>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let served_model = model.to_string();
     std::thread::spawn(move || {
         for (i, stream) in listener.incoming().enumerate() {
             let Ok(mut stream) = stream else { break };
@@ -144,7 +145,13 @@ fn run_raw(
                     _ => break,
                 }
             }
-            let body = &script[i.min(script.len() - 1)];
+            // chela#1003: the fixtures' `message_start` names `mock`; a real response names
+            // the model that served it, which here is the requested one. A script that names
+            // another model keeps it.
+            let body = &script[i.min(script.len() - 1)].replace(
+                "\"model\":\"mock\"",
+                &format!("\"model\":\"{served_model}\""),
+            );
             // A body that is already a full response (an error status) goes out as is.
             let _ = if body.starts_with("HTTP/") {
                 write!(stream, "{body}")
@@ -1535,4 +1542,239 @@ fn text_session_total_keeps_restored_unknown_spend() {
             "partial, not exact: {line}\n{all}"
         );
     }
+}
+
+/// chela#765 (T-V2): `chela --version` is `chela <semver>+<sha>` — 7 hex characters or
+/// `unknown`, never a bare semver — and the `process_start` event of a one-shot and of an
+/// interactive run carry that same value.
+#[test]
+fn version_names_the_commit_and_process_start_agrees() {
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .arg("--version")
+        .output()
+        .expect("run chela --version");
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8(out.stdout).expect("utf-8");
+    let version = line
+        .strip_suffix('\n')
+        .and_then(|l| l.strip_prefix("chela "))
+        .unwrap_or_else(|| panic!("want `chela <version>` on one line, got {line:?}"));
+    let (semver, sha) = version
+        .split_once('+')
+        .unwrap_or_else(|| panic!("a bare semver does not name the commit: {version:?}"));
+    let parts: Vec<&str> = semver.split('.').collect();
+    assert!(
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "semver part: {version:?}"
+    );
+    let hex7 = sha.len() == 7
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    assert!(hex7 || sha == "unknown", "sha part: {version:?}");
+
+    let (evs, err, _) = run("version-oneshot", vec![text(CACHED)], &["-p", "hi"], "");
+    let (chat, chat_err, _) = run(
+        "version-chat",
+        vec![text(CACHED)],
+        &["--interactive"],
+        "hi\n",
+    );
+    for (evs, err) in [(evs, err), (chat, chat_err)] {
+        let start = evs
+            .iter()
+            .find(|e| e["type"] == "process_start")
+            .unwrap_or_else(|| panic!("no process_start: {evs:?}\nstderr:\n{err}"));
+        assert_eq!(start["version"], version, "process_start vs --version");
+    }
+}
+
+/// The saved spend of the session a run in `root` left behind.
+fn saved_spend(root: &std::path::Path) -> chela_context::Spend {
+    let cwd = root.join("cwd");
+    let store = [cwd.clone(), cwd.canonicalize().unwrap()]
+        .iter()
+        .find_map(|cwd| {
+            let db = root.join("chela-home/sessions.db");
+            chela_context::SessionStore::resume_latest(&db, &cwd.to_string_lossy()).unwrap()
+        })
+        .expect("the session row");
+    let state = store.load_runtime_state().expect("load");
+    state.spend.expect("saved spend")
+}
+
+/// chela#1003 (T-C1): a response whose `message_start` names another priced model than the
+/// one requested is tagged and priced at the model it names — in every `provider_usage` line,
+/// the turn, task and process closes, the worker result, the saved spend, and the spend a
+/// resumed session adds to.
+#[test]
+fn a_call_is_priced_at_the_model_its_response_names() {
+    const REQUESTED: &str = "claude-haiku-5-5";
+    const SERVED: &str = "claude-opus-5";
+    let by_served =
+        |body: String| body.replace("\"model\":\"mock\"", "\"model\":\"claude-opus-5\"");
+    let root = std::env::temp_dir().join(format!("chela-1003-served-{}", std::process::id()));
+    let (dir, path) = result_dir("served-model");
+    let script = vec![by_served(tool_call()), by_served(text(CACHED))];
+    let one_shot = ["-p", "run echo usage", "--result", &path];
+    let (evs, err, code) = run_in(&root, REQUESTED, "served-model", script, &one_shot, "");
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+
+    // Every close is the SERVED model's price of the usage it logs (`check_log_as`).
+    let calls = check_log_as(SERVED, &evs);
+    assert_eq!(calls.len(), 2, "{calls:?}\nstderr:\n{err}");
+    for call in &calls {
+        assert_eq!(
+            call["model"], SERVED,
+            "the call names its serving model: {call}"
+        );
+    }
+    let end = evs
+        .iter()
+        .find(|e| e["type"] == "process_end")
+        .expect("process_end");
+    let total = end["total_cost_usd"].as_f64().expect("priced process");
+    assert!(close(total, priced(SERVED, &end["usage"])), "{end}");
+    assert!(
+        !close(total, priced(REQUESTED, &end["usage"])),
+        "the two models must differ in price"
+    );
+    let task = evs
+        .iter()
+        .find(|e| e["type"] == "task_end")
+        .expect("task_end");
+    assert!(
+        close(task["cost_usd"].as_f64().expect("priced task"), total),
+        "{task}"
+    );
+
+    let result: Value = serde_json::from_str(&written).expect("worker result");
+    let result_usd = result["cost"]["usd"].as_f64();
+    assert!(
+        result_usd.is_some_and(|usd| close(usd, total)),
+        "{}",
+        result["cost"]
+    );
+
+    let spend = saved_spend(&root);
+    assert!(
+        spend.known_usd().is_some_and(|usd| close(usd, total)),
+        "{spend:?}"
+    );
+    assert_eq!(spend.calls, 2, "{spend:?}");
+
+    // A resumed session keeps that spend and adds the next call at its own serving model.
+    let resume = ["--interactive", "--resume"];
+    let script = vec![by_served(text(CACHED))];
+    let (evs, err, code) = run_in(&root, REQUESTED, "served-model", script, &resume, "again\n");
+    assert_eq!(code, Some(0), "stderr:\n{err}");
+    let call = evs.iter().find(|e| e["type"] == "provider_usage");
+    let call = call.unwrap_or_else(|| panic!("no call on resume: {evs:?}\nstderr:\n{err}"));
+    assert_eq!(call["model"], SERVED, "{call}");
+    let resumed = saved_spend(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let want = total + priced(SERVED, call);
+    assert!(
+        resumed.known_usd().is_some_and(|usd| close(usd, want)),
+        "{resumed:?} vs {want}"
+    );
+    assert_eq!(resumed.calls, 3, "{resumed:?}");
+}
+
+/// chela#1003: a result-only `agent/` turn (its one `assistant` frame is the CLI's own
+/// `<synthetic>` text, no model call's) whose `result` carries `usage` and the SDK's
+/// `modelUsage` entries (`entries`, the object's body).
+fn result_only(usage: &str, entries: &str) -> String {
+    format!(
+        r#"echo '{{"type":"assistant","message":{{"model":"<synthetic>","content":[{{"type":"text","text":"QA"}}]}}}}'; echo '{{"type":"result","session_id":"qa","is_error":false,"subtype":"success","result":"QA","usage":{usage},"modelUsage":{{{entries}}}}}'"#
+    )
+}
+
+/// One `modelUsage` entry in the SDK's camelCase shape.
+fn model_usage(model: &str, input: u32, output: u32) -> String {
+    format!(
+        r#""{model}":{{"inputTokens":{input},"outputTokens":{output},"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":9.99}}"#
+    )
+}
+
+fn nano(model: &str, input: u32, output: u32) -> i64 {
+    let usage = serde_json::json!({ KEYS[0]: input, KEYS[1]: output, KEYS[2]: 0, KEYS[3]: 0 });
+    (priced(model, &usage) * 1e9).round() as i64
+}
+
+/// chela#1003 T-C2: a result-only turn whose `modelUsage` names one model other than the
+/// requested Haiku is one call priced and tagged at that model at every level.
+#[test]
+fn agent_result_only_turn_is_priced_at_the_one_model_usage_model() {
+    let usage = r#"{"input_tokens":10000,"output_tokens":2000}"#;
+    let frames = result_only(usage, &model_usage("claude-opus-4-10", 10000, 2000));
+    let want = Some(nano("claude-opus-4-10", 10000, 2000));
+    assert_ne!(want, Some(nano("claude-haiku-5-5", 10000, 2000)));
+    let (levels, err) = stream_levels("result-one-model", &frames);
+    assert_eq!(
+        levels,
+        (
+            vec![("agent/claude-opus-4-10".to_string(), 2000)],
+            (1, 0, want),
+            (1, 0, want),
+            (want, 0),
+            (want, 1, 0),
+            (want, 1, 0),
+        ),
+        "stderr:\n{err}"
+    );
+}
+
+/// chela#1003 T-C3: with two `modelUsage` models that each carry their own counts, each
+/// model's usage is priced at its own rate and the turn costs the sum; once an entry lacks
+/// its counts the split is unknown and the turn is one usage-missing call, never a price.
+#[test]
+fn agent_result_only_turn_with_several_models_sums_or_is_usage_missing() {
+    let usage = r#"{"input_tokens":30000,"output_tokens":3000}"#;
+    let (opus, sonnet) = ("claude-opus-4-10", "claude-sonnet-5-5");
+    let both = [
+        model_usage(opus, 10000, 2000),
+        model_usage(sonnet, 20000, 1000),
+    ]
+    .join(",");
+    let want = Some(nano(opus, 10000, 2000) + nano(sonnet, 20000, 1000));
+    let (levels, err) = stream_levels("result-two-models", &result_only(usage, &both));
+    assert_eq!(
+        levels,
+        (
+            vec![
+                (format!("agent/{opus}"), 2000),
+                (format!("agent/{sonnet}"), 1000),
+            ],
+            (2, 0, want),
+            (2, 0, want),
+            (want, 0),
+            (want, 2, 0),
+            (want, 2, 0),
+        ),
+        "stderr:\n{err}"
+    );
+
+    let bare = format!(
+        r#"{},"{sonnet}":{{"costUSD":0.1}}"#,
+        model_usage(opus, 10000, 2000)
+    );
+    let (levels, err) = stream_levels("result-bare-entry", &result_only(usage, &bare));
+    assert_eq!(
+        levels,
+        (
+            vec![(SDK_HAIKU.to_string(), 0)],
+            (1, 1, None),
+            (1, 1, None),
+            (None, 1),
+            (None, 1, 1),
+            (Some(0), 1, 1),
+        ),
+        "stderr:\n{err}"
+    );
 }

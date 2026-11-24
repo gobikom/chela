@@ -15,6 +15,10 @@ pub mod scrub;
 pub mod session_spool;
 pub mod text;
 
+/// chela#765: the reported build version (`<semver>+<sha>`), re-exported from chela-policy —
+/// where the one build script lives — for the crates that depend on this one and not on it.
+pub use chela_policy::BUILD_VERSION;
+
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;

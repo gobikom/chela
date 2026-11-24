@@ -3428,6 +3428,9 @@ impl ApiClient for AnthropicRuntimeClient {
         // failure mid-body, counts it; an HTTP error status or a connect error does not.
         let mut retry_issued = false;
         let mut retry_answered = false;
+        // chela#1003: the model `message_start` names — the call is tagged and priced at it
+        // when it is not the requested one (`chela_providers::serving_model`).
+        let mut named: Option<String> = None;
         let issued = request_issued();
         let result = block_on_interruptible(&self.runtime, async {
             let to_runtime_error = map_provider_error;
@@ -3448,6 +3451,9 @@ impl ApiClient for AnthropicRuntimeClient {
                 };
                 if let Some(wire_usage) = wire_usage {
                     open = Some(Some(merge_usage(open.flatten(), wire_usage)));
+                }
+                if let (None, ApiStreamEvent::MessageStart(start)) = (&named, &event) {
+                    named = Some(start.message.model.clone());
                 }
                 saw_delta |= matches!(event, ApiStreamEvent::MessageDelta(_));
                 stream_events.push(event);
@@ -3476,12 +3482,13 @@ impl ApiClient for AnthropicRuntimeClient {
                 // chela#869 R4 (codex AC3): without a `message_delta` the usage is the
                 // `message_start` placeholder, not final: the kernel must not price it, so
                 // the call counts as usage-missing (an `AssistantEvent::Usage` is final).
-                let events = if saw_delta {
+                let mut events: Vec<AssistantEvent> = if saw_delta {
                     events
                 } else {
                     let placeholder = |e: &AssistantEvent| matches!(e, AssistantEvent::Usage(_));
                     events.into_iter().filter(|e| !placeholder(e)).collect()
                 };
+                chela_providers::tag_serving_model(&mut events, &api_model, named.as_deref());
                 return Ok(StreamOutcome {
                     events,
                     provider_finished: true,
@@ -3500,14 +3507,17 @@ impl ApiClient for AnthropicRuntimeClient {
                     retry_answered = answered_mid_stream(&error);
                     to_runtime_error(error)
                 })?;
+            let retry_named = response.model.clone();
+            let mut events = response_to_events(response);
+            chela_providers::tag_serving_model(&mut events, &api_model, Some(&retry_named));
             Ok(StreamOutcome {
-                events: response_to_events(response),
+                events,
                 provider_finished: true,
             })
         });
         match open {
             Some(usage) => self.failed_calls.push(FailedCall {
-                model: None,
+                model: named.and_then(|n| chela_providers::serving_model(&api_model, &n)),
                 usage: usage.filter(|_| saw_delta),
             }),
             // An interrupt before the stream opened: the request was in flight.

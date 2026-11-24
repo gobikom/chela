@@ -143,10 +143,15 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     # annotation — the nearest path component that exists, what it is, and its disk. A probe
     # that fails here must not change the exit: it is reported, never fatal.
     # The parent walk is pure parameter expansion: no external command, so nothing in it
-    # can fail ($dir is absolute, so the walk ends at /).
+    # can fail. It always ends: each step either drops one path component or, when there is
+    # no slash left to cut at (chela#1026: a relative $HOME — `${p%/*}` would return $p
+    # unchanged, forever), steps to the current directory and stops.
     p=$dir
     while [ "$p" != / ] && [ ! -e "$p" ]; do
-      p=${p%/*}; [ -n "$p" ] || p=/
+      case $p in
+        */*) p=${p%/*}; [ -n "$p" ] || p=/ ;;
+        *) p=.; break ;;
+      esac
     done
     if [ ! -d "$p" ]; then what='exists, not a directory'
     elif [ ! -x "$p" ]; then what='directory, not searchable'
@@ -157,7 +162,8 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     if [ "$df_rc" -eq 0 ] && [ -n "$df_out" ]; then
       printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): $(one_line "${df_out##*$'\n'}")"
     elif [ -n "$df_out" ]; then
-      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc): $(one_line "${df_out%%$'\n'*}")"
+      # chela#1026: the whole message, not its first line — one_line keeps it on this line.
+      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc): $(one_line "$df_out")"
     else
       printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc)"
     fi
