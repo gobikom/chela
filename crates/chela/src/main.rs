@@ -3662,7 +3662,13 @@ fn build_runtime_with_emitter(
                     logs_dir: None,
                     cancel: None,
                     on_note: Some(subagent_event_sink(emitter.clone())),
-                    background: Default::default(),
+                    background: std::sync::Arc::new({
+                        let (max, queue) = chela_tools::subagent::background_limits(
+                            std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(),
+                            std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref(),
+                        );
+                        chela_tools::subagent::Background::with_limits(max, queue)
+                    }),
                 }),
                 Err(error) => {
                     eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");

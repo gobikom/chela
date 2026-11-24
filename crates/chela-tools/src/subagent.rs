@@ -31,6 +31,10 @@ use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
 pub const STALL: Duration = Duration::from_secs(600);
 /// Default minimum for an explicitly supplied caller timeout.
 pub const AGENT_MIN_TIMEOUT_SECS: u64 = 1800;
+/// chela#999: background children that may run at once in one session.
+pub const MAX_BACKGROUND_AGENTS: usize = 4;
+/// chela#999: accepted background calls that may wait for a slot.
+pub const MAX_BACKGROUND_QUEUE: usize = 8;
 /// The events log is scanned once per this many polls (the file is read incrementally).
 const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
@@ -84,19 +88,41 @@ pub struct SubagentContext {
 
 /// Background agents (chela#750 B9). `running` counts threads still waiting on a child;
 /// `done` holds a rendered notice for each one that finished and was not yet reported.
-#[derive(Default)]
+/// chela#999: at most `max_active` children run at once and at most `queue_max` wait.
 pub struct Background {
     state: Mutex<BackgroundState>,
     changed: Condvar,
+    max_active: usize,
+    queue_max: usize,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self::with_limits(MAX_BACKGROUND_AGENTS, MAX_BACKGROUND_QUEUE)
+    }
 }
 
 #[derive(Default)]
 struct BackgroundState {
     running: usize,
     done: Vec<String>,
+    /// chela#999: children holding a slot, and accepted calls waiting for one.
+    active: usize,
+    queued: usize,
 }
 
 impl Background {
+    /// A cap of 0 running children is raised to 1, never read as unlimited.
+    #[must_use]
+    pub fn with_limits(max_active: usize, queue_max: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            max_active: max_active.max(1),
+            queue_max,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, BackgroundState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -127,8 +153,62 @@ impl Background {
         !state.done.is_empty()
     }
 
-    fn finish(&self, notice: String) {
+    /// Accept one call: `Ok(true)` holds a slot, `Ok(false)` waits in the queue.
+    fn admit(&self) -> Result<bool, ToolError> {
         let mut state = self.lock();
+        let started = if state.active < self.max_active {
+            state.active += 1;
+            true
+        } else if state.queued < self.queue_max {
+            state.queued += 1;
+            false
+        } else {
+            let (max, queue) = (self.max_active, self.queue_max);
+            return Err(ToolError::new(format!("background_agent_limit: {max} background agents are running and {queue} are queued; wait for one to finish (its notice arrives on its own) or run this call in the foreground")));
+        };
+        state.running += 1;
+        Ok(started)
+    }
+
+    /// Undo [`Self::admit`] when the worker thread could not start.
+    fn unadmit(&self, started: bool) {
+        let mut state = self.lock();
+        state.running = state.running.saturating_sub(1);
+        if started {
+            state.active = state.active.saturating_sub(1);
+        } else {
+            state.queued = state.queued.saturating_sub(1);
+        }
+        self.changed.notify_all();
+    }
+
+    /// A queued call waits for a slot. False when `cancelled` fired first.
+    fn await_slot(&self, cancelled: impl Fn() -> bool) -> bool {
+        let mut state = self.lock();
+        loop {
+            // Cancel first: the cancel that kills a running child also frees its slot.
+            if cancelled() {
+                state.queued = state.queued.saturating_sub(1);
+                return false;
+            }
+            if state.active < self.max_active {
+                state.queued = state.queued.saturating_sub(1);
+                state.active += 1;
+                return true;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(200))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn finish(&self, notice: String, held_slot: bool) {
+        let mut state = self.lock();
+        if held_slot {
+            state.active = state.active.saturating_sub(1);
+        }
         state.running = state.running.saturating_sub(1);
         state.done.push(notice);
         self.changed.notify_all();
@@ -205,6 +285,38 @@ pub fn caller_timeout_floor(raw: Option<&std::ffi::OsStr>) -> Duration {
         eprintln!("[agents] CHELA_AGENT_MIN_TIMEOUT_SECS must be a positive integer; using {AGENT_MIN_TIMEOUT_SECS}");
     }
     Duration::from_secs(AGENT_MIN_TIMEOUT_SECS)
+}
+
+/// chela#999: read `CHELA_AGENT_MAX_BACKGROUND` (positive) and `CHELA_AGENT_BACKGROUND_QUEUE`
+/// (0 or more), using the default on bad input.
+#[must_use]
+pub fn background_limits(
+    max: Option<&std::ffi::OsStr>,
+    queue: Option<&std::ffi::OsStr>,
+) -> (usize, usize) {
+    let read = |raw: Option<&std::ffi::OsStr>, name: &str, default: usize, min: usize| {
+        let Some(raw) = raw else { return default };
+        let value = raw.to_str().and_then(|v| v.trim().parse::<usize>().ok());
+        if let Some(value) = value.filter(|&value| value >= min) {
+            return value;
+        }
+        let kind = if min > 0 {
+            "a positive"
+        } else {
+            "a non-negative"
+        };
+        eprintln!("[agents] {name} must be {kind} integer; using {default}");
+        default
+    };
+    (
+        read(max, "CHELA_AGENT_MAX_BACKGROUND", MAX_BACKGROUND_AGENTS, 1),
+        read(
+            queue,
+            "CHELA_AGENT_BACKGROUND_QUEUE",
+            MAX_BACKGROUND_QUEUE,
+            0,
+        ),
+    )
 }
 
 fn effective_caller_cap(
@@ -338,11 +450,24 @@ impl SubagentContext {
             .map_err(ToolError::new)?
             .name
             .clone();
-        self.background.lock().running += 1;
+        let started = self.background.admit()?;
         let (ctx, id) = (Arc::clone(self), call_id.to_string());
         let spawned = std::thread::Builder::new()
             .name(format!("subagent-{call_id}"))
             .spawn(move || {
+                let cancelled = || {
+                    ctx.cancel
+                        .as_ref()
+                        .or_else(|| chela_kernel::interrupt::session_token())
+                        .is_some_and(CancellationToken::is_cancelled)
+                };
+                if !started && !ctx.background.await_slot(cancelled) {
+                    let notice = format!(
+                        "Background agent {id} ({kind}) finished: error\ncancelled while queued"
+                    );
+                    ctx.background.finish(notice, false);
+                    return;
+                }
                 // A panic must still be reported: `running` only goes down in `finish`, and
                 // the turn waits for it (review F1).
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -357,15 +482,16 @@ impl SubagentContext {
                         format!("Background agent {id} ({kind}) finished: error\nthe subagent thread panicked")
                     }
                 };
-                ctx.background.finish(notice);
+                ctx.background.finish(notice, true);
             });
         if let Err(error) = spawned {
-            self.background.lock().running -= 1;
+            self.background.unadmit(started);
             return Err(ToolError::new(format!(
                 "cannot start a background thread: {error}"
             )));
         }
-        Ok(json!({"agent_id": call_id, "status": "running"}).to_string())
+        let status = if started { "running" } else { "queued" };
+        Ok(json!({"agent_id": call_id, "status": status}).to_string())
     }
 
     /// Several calls at once (B8). Results are in the order of `calls`.
@@ -1506,6 +1632,194 @@ mod tests {
         let started = Instant::now();
         assert!(!bg.wait(Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    const BG: &str = r#","run_in_background":true"#;
+
+    fn capped(f: &Fixture, max_active: usize, queue_max: usize) -> Arc<SubagentContext> {
+        let mut ctx = f.ctx();
+        ctx.background = Arc::new(Background::with_limits(max_active, queue_max));
+        Arc::new(ctx)
+    }
+
+    /// Wait (up to 60 s, loaded host) until `n` notices arrived.
+    fn notices(ctx: &SubagentContext, n: usize) -> Vec<String> {
+        let (deadline, mut got) = (Instant::now() + Duration::from_secs(60), Vec::new());
+        while got.len() < n && Instant::now() < deadline {
+            ctx.background.wait(Duration::from_millis(500));
+            got.extend(ctx.background.take());
+        }
+        got
+    }
+
+    fn status(out: &Result<String, ToolError>) -> String {
+        let value: serde_json::Value =
+            serde_json::from_str(out.as_ref().expect("accepted")).expect("json");
+        value["status"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn background_cap_bounds_peak_concurrency_and_queues_the_rest() {
+        // T-A1: the children record start/end; the peak is measured, not inferred.
+        let script = format!(
+            "echo start >> \"$0.trace\"\nsleep 1\necho end >> \"$0.trace\"\n{}",
+            writes("done")
+        );
+        let f = Fixture::new("cap-peak", &script);
+        let ctx = capped(&f, 2, 8);
+        let calls: Vec<_> = (1..=5).map(|i| call_for(&format!("p{i}"), BG)).collect();
+        let results = ctx.dispatch_all(&calls);
+        let statuses: Vec<String> = results.iter().map(status).collect();
+        assert_eq!(
+            statuses.iter().filter(|s| *s == "running").count(),
+            2,
+            "{statuses:?}"
+        );
+        assert_eq!(
+            statuses.iter().filter(|s| *s == "queued").count(),
+            3,
+            "{statuses:?}"
+        );
+        let done = notices(&ctx, 5);
+        assert_eq!(done.len(), 5, "{done:?}");
+        assert!(done.iter().all(|n| n.contains("finished: ok")), "{done:?}");
+        let trace = std::fs::read_to_string(f.dir.join("fake-chela.trace")).expect("trace");
+        let (mut now, mut peak) = (0i32, 0i32);
+        for line in trace.lines() {
+            now += if line == "start" { 1 } else { -1 };
+            peak = peak.max(now);
+        }
+        assert_eq!(
+            trace.lines().filter(|l| *l == "start").count(),
+            5,
+            "{trace}"
+        );
+        assert!(peak <= 2, "peak {peak} over the cap: {trace}");
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn background_calls_under_the_default_cap_all_start_at_once() {
+        // T-A2: four calls under the default cap behave exactly as before.
+        let f = Fixture::new("cap-default", &format!("sleep 1\n{}", writes("x")));
+        let ctx = ctx_arc(&f);
+        let calls: Vec<_> = (1..=4).map(|i| call_for(&format!("d{i}"), BG)).collect();
+        let results = ctx.dispatch_all(&calls);
+        assert!(
+            results.iter().all(|r| status(r) == "running"),
+            "{results:?}"
+        );
+        assert_eq!(notices(&ctx, 4).len(), 4);
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn a_full_queue_refuses_the_call_and_leaks_nothing() {
+        // T-A3
+        let f = Fixture::new("cap-full", &format!("sleep 1\n{}", writes("x")));
+        let ctx = capped(&f, 1, 1);
+        assert_eq!(
+            status(&ctx.dispatch("q1", &call_for("q1", BG).2)),
+            "running"
+        );
+        assert_eq!(status(&ctx.dispatch("q2", &call_for("q2", BG).2)), "queued");
+        let error = ctx
+            .dispatch("q3", &call_for("q3", BG).2)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.starts_with("background_agent_limit:"), "{error}");
+        assert_eq!(notices(&ctx, 2).len(), 2);
+        assert!(
+            ctx.background.take().is_empty(),
+            "the refused call left no notice"
+        );
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn a_failed_child_frees_its_slot_for_the_queued_call() {
+        // T-A4: the first child fails; the queued second one still runs.
+        let script = format!(
+            "if [ -e \"$0.first\" ]; then\n{}\nelse touch \"$0.first\"; sleep 1; exit 3; fi",
+            writes("second")
+        );
+        let f = Fixture::new("cap-fail", &script);
+        let ctx = capped(&f, 1, 4);
+        assert_eq!(status(&ctx.dispatch("a", &call_for("a", BG).2)), "running");
+        assert_eq!(status(&ctx.dispatch("b", &call_for("b", BG).2)), "queued");
+        let done = notices(&ctx, 2);
+        assert!(
+            done.iter()
+                .any(|n| n.starts_with("Background agent a (rev) finished: error")),
+            "{done:?}"
+        );
+        assert!(
+            done.iter()
+                .any(|n| n.starts_with("Background agent b (rev) finished: ok")),
+            "{done:?}"
+        );
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn a_queued_call_is_cancelled_without_starting_and_reported_once() {
+        // T-A5
+        let f = Fixture::new("cap-cancel", "echo start >> \"$0.trace\"\nsleep 30");
+        let mut ctx = f.ctx();
+        ctx.background = Arc::new(Background::with_limits(1, 4));
+        let token = CancellationToken::new();
+        ctx.cancel = Some(token.clone());
+        let ctx = Arc::new(ctx);
+        assert_eq!(status(&ctx.dispatch("r", &call_for("r", BG).2)), "running");
+        assert_eq!(status(&ctx.dispatch("w", &call_for("w", BG).2)), "queued");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !f.dir.join("fake-chela.trace").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        token.cancel();
+        let done = notices(&ctx, 2);
+        assert_eq!(done.len(), 2, "{done:?}");
+        let queued: Vec<_> = done.iter().filter(|n| n.contains("agent w ")).collect();
+        assert_eq!(queued.len(), 1, "{done:?}");
+        assert!(queued[0].contains("cancelled while queued"), "{done:?}");
+        let trace = std::fs::read_to_string(f.dir.join("fake-chela.trace")).expect("trace");
+        assert_eq!(
+            trace.lines().count(),
+            1,
+            "the queued call started a child: {trace}"
+        );
+        assert!(ctx.background.take().is_empty(), "reported once");
+        assert!(!ctx.background.outstanding());
+    }
+
+    #[test]
+    fn background_limits_use_the_defaults_on_bad_input() {
+        // T-A6
+        let os = |v: &str| std::ffi::OsString::from(v);
+        assert_eq!(background_limits(None, None), (4, 8));
+        assert_eq!(background_limits(Some(&os("0")), None), (4, 8));
+        assert_eq!(background_limits(Some(&os("abc")), Some(&os(""))), (4, 8));
+        assert_eq!(background_limits(Some(&os(" 6 ")), None), (6, 8));
+        assert_eq!(background_limits(None, Some(&os("0"))), (4, 0));
+        assert_eq!(background_limits(None, Some(&os("-1"))), (4, 8));
+    }
+
+    #[test]
+    fn a_zero_cap_means_one_never_unlimited() {
+        // T-A7
+        let f = Fixture::new("cap-zero", &format!("sleep 1\n{}", writes("x")));
+        let ctx = capped(&f, 0, 0);
+        assert_eq!(
+            status(&ctx.dispatch("z1", &call_for("z1", BG).2)),
+            "running"
+        );
+        let error = ctx
+            .dispatch("z2", &call_for("z2", BG).2)
+            .expect_err("refused at once")
+            .to_string();
+        assert!(error.starts_with("background_agent_limit:"), "{error}");
+        assert_eq!(notices(&ctx, 1).len(), 1);
+        assert!(!ctx.background.outstanding());
     }
 
     #[test]
