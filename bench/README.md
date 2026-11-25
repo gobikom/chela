@@ -16,6 +16,34 @@ Per arm, only the harness binary, the model id and the NAMES of the env vars it 
 | `chela-glm` | pinned chela build | glm-5.3 | GLM_API_KEY, GLM_BASE_URL |
 | `claude-code-glm` | Claude Code `-p` | glm-5.3 | ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN |
 | `chela-agent-sdk` | chela `agent/` route | agent/claude-sonnet-5 | (subscription creds, not a baseline arm) |
+| `chela-codex` | pinned chela build | chatgpt-codex/gpt-6.2-sol | (subscription OAuth, paired arm) |
+| `codex-sol` | codex CLI, `-m gpt-6.2-sol` | gpt-6.2-sol | (subscription OAuth, paired arm) |
+
+**Paired arms** (`PAIRED_ARMS`: `chela-codex`, `codex-sol`) run the same model through two
+harnesses, so a gap between them is a harness gap. They are not in `FAIR_ARMS`: codex has no
+turn cap, no env_pass and no stream parser. Both authenticate with subscription OAuth, no API key.
+- `chela-codex` needs `--chela-bin` like the other chela arms. Each run gets a private staged
+  auth dir (mode 0700): only `default.json` is copied from `$CHELA_HOME/codex-auth` (default
+  `~/.chela/codex-auth`), the stage is bound read-write at `~/.chela/codex-auth` inside the
+  sandbox, and the real store is never bound. After the run the file is written back only if it
+  still parses as a valid auth file (so a token refresh survives), then the stage is removed.
+  Log in once with chela on the host first. `~/.codex` is not bound.
+- `codex-sol` stages `auth.json` only (no `config.toml`, so the operator's MCP/profile config is
+  not exposed) into a private dir bound at `~/.codex`; the codex CLI honours `CODEX_HOME`, and
+  the default is `~/.codex`. Same write-back rule. Like `codex`, it is not an `ARM_META` arm:
+  `codex exec` prints plain text, so its record carries `model` set to the pair model,
+  `metrics_unavailable: true`, `turn_cap: null` and `turn_cap_unsupported: true`, and the run
+  prints a caveat that cost and token comparisons need chela-codex only.
+- Preflight (in main, before any run): the auth file exists and parses, the identity probe works,
+  and `CHELA_HOME` is absolute with no symlinked `codex-auth`. A failure stops the campaign.
+- An auth failure during a run is infra (`infra_signature: "auth"`, `error: infra_error:auth`):
+  excluded from the pass rate, and the arm stops after 2 in a row.
+- Token values loaded from the auth files, and JWT-shaped strings, are redacted from records.
+- `report.py` refuses a report mixing paired and fair arms unless `--allow-mixed` is given, and
+  pair deltas are labelled order-insensitively.
+- Turn cap: `CHELA_MAX_ITERATIONS` for chela-codex; `codex exec` has no cap flag.
+- The model id is `gpt-6.2-sol`, chosen by the owner. chela passes the id through after the `chatgpt-codex/` prefix, but its price table does not list it, so chela-codex cost is expected to be unpriced: the record sets `cost_unpriced_expected` and the report shows `unpriced` in the cost cell (it is not a missing or weakened cost, and `$ per pass` leaves it out).
+- `--no-sandbox` is refused for both.
 
 - **Empty config.** The sandbox HOME is an empty tmpfs. No arm binds `~/.claude.json`, a
   credentials file, user skills, MCP servers or plugins. Claude Code then reports no MCP servers

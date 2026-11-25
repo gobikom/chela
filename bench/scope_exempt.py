@@ -7,7 +7,9 @@ recorded change outside it weakens the run), so the two cannot drift (chela#777,
 SCOPE_EXEMPT = {
     "chela-native": (".sandbox-home/", ".sandbox-tmp/"),
     "chela-glm": (".sandbox-home/", ".sandbox-tmp/"),
+    "chela-codex": (".sandbox-home/", ".sandbox-tmp/"),
     "codex": (".codex/",),
+    "codex-sol": (".codex/",),
     "thclaws": (".thclaws/",),
 }
 # Every arm's prefix. Tasks may not name or ship paths under any of them (#779).

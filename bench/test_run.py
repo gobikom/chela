@@ -1676,7 +1676,7 @@ def test_report_deltas_cover_every_arm_with_named_labels(tmp_path):
     assert head.count("−") == 3
     assert "claude-code − claude-code-glm (model gap, pp)" in head
     assert "claude-code-glm − chela-glm (harness gap, pp)" in head
-    assert "chela-glm − chela-native (pp)" in head  # no positional label for an unknown pair
+    assert "chela-glm − chela-native (model gap, pp)" in head  # order-insensitive lookup (D7)
     md = render_recs(tmp_path, [rec(a, 1, True) for a in ("chela-glm", "claude-code")],
                      ["chela-glm", "claude-code"])
     assert "chela-glm − claude-code (pp)" in md and "harness gap" not in md
@@ -3210,3 +3210,434 @@ def test_report_weakens_a_run_with_scope_unreadable(tmp_path):
     f.write_text(json.dumps(bad) + "\n")
     with pytest.raises(SystemExit):
         report.load([f])
+
+
+# --- B23: paired arms chela-codex / codex-sol (same model, two harnesses) -------------------
+
+PAIRED = ("chela-codex", "codex-sol")
+FAKE_AT, FAKE_RT = "fake-access-token-0123456789", "fake-refresh-token-9876543210"
+FAKE_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.c2ln"
+
+
+def _chela_auth(at=FAKE_AT, rt=FAKE_RT):
+    return json.dumps({"access_token": at, "refresh_token": rt, "expires_at": 1,
+                       "account_id": "fake-account-abcdef"})
+
+
+def _codex_auth(at=FAKE_AT, rt=FAKE_RT):
+    return json.dumps({"auth_mode": "chatgpt", "tokens": {
+        "access_token": at, "refresh_token": rt, "id_token": FAKE_JWT, "account_id": "fake-acct-1"}})
+
+
+def _fake_homes(tmp_path, monkeypatch, chela_home_set=True):
+    """A fake HOME with a ~/.codex login and a CHELA_HOME elsewhere that holds a codex-auth login
+    plus other chela state and a second profile."""
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text(_codex_auth())
+    (home / ".codex" / "config.toml").write_text('model = "other"\n[mcp_servers.x]\n')
+    ch = (tmp_path / "elsewhere" / "chela-home") if chela_home_set else (home / ".chela")
+    (ch / "codex-auth").mkdir(parents=True)
+    (ch / "codex-auth" / "default.json").write_text(_chela_auth())
+    (ch / "codex-auth" / "other.json").write_text(_chela_auth("other-profile-token-000"))
+    (ch / "sessions").mkdir()
+    (ch / "oauth-creds.json").write_text("not-a-real-secret")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    if chela_home_set:
+        monkeypatch.setenv("CHELA_HOME", str(ch))
+    else:
+        monkeypatch.delenv("CHELA_HOME", raising=False)
+    return home, ch
+
+
+def _binds(cmd):
+    """(flag, src, dst) for every bind of a bwrap argv."""
+    return [(cmd[i], cmd[i + 1], cmd[i + 2]) for i in range(len(cmd))
+            if cmd[i] in ("--bind", "--ro-bind")]
+
+
+def test_paired_arm_argv_pins_one_model(ctx):
+    chela = run.HARNESSES["chela-codex"]("PROMPT", ctx)
+    assert chela == [ctx["chela_bin"], "-p", "PROMPT", "--output-format", "stream-json",
+                     "--model", "chatgpt-codex/gpt-6.2-sol", "--policy", "allow-all"]
+    sol = run.HARNESSES["codex-sol"]("PROMPT", ctx)
+    assert sol == ["codex", "exec", "-m", "gpt-6.2-sol", "--full-auto", "--skip-git-repo-check",
+                   "PROMPT"]
+    # the unpinned reference arm is unchanged
+    assert run.HARNESSES["codex"]("PROMPT", ctx) == [
+        "codex", "exec", "--full-auto", "--skip-git-repo-check", "PROMPT"]
+
+
+def _paired_argv_without_auth_binds(arm, tmp_path, ctx, stage):
+    """The full bwrap argv of an arm with its arm-specific binds (its auth stage, the pinned
+    chela binary, the codex npm dir) and its harness argv removed."""
+    cmd = run.sandbox_cmd(["HARNESS"], tmp_path, True, auth=True, harness=arm,
+                          chela_bin=ctx["chela_bin"], auth_stage=stage)
+    own = {str(stage), ctx["chela_bin"], os.path.expanduser("~/.npm-global")}
+    out, i = [], 0
+    while i < len(cmd):
+        if cmd[i] in ("--bind", "--ro-bind") and (cmd[i + 1].startswith(str(stage))
+                                                  or cmd[i + 1] in own):
+            i += 3
+            continue
+        out.append(cmd[i])
+        i += 1
+    return out
+
+
+def test_paired_arms_share_sandbox_prompt_model_and_limits(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"
+    # the full sandbox argv, auth binds removed, is identical (no sandbox_available() skip: the
+    # argv builder runs without bwrap)
+    shapes = {a: _paired_argv_without_auth_binds(a, tmp_path, ctx, stage) for a in PAIRED}
+    assert shapes["chela-codex"] == shapes["codex-sol"]
+    argv = {a: run.HARNESSES[a]("SAME PROMPT", ctx) for a in PAIRED}
+    assert all(v.count("SAME PROMPT") == 1 for v in argv.values())
+    wire = {a: v[v.index("--model") + 1] if "--model" in v else v[v.index("-m") + 1]
+            for a, v in argv.items()}
+    assert wire["chela-codex"] == run.CHELA_CODEX_PREFIX + wire["codex-sol"]
+    assert wire["codex-sol"] == run.PAIR_MODEL == "gpt-6.2-sol"
+    assert run.ARM_META["chela-codex"]["model"] == wire["chela-codex"]
+    assert not set(PAIRED) & set(run.FAIR_ARMS) and set(PAIRED) == run.PAIRED_ARMS
+    assert report.PAIRED_ARMS == run.PAIRED_ARMS and report.FAIR_ARMS == run.FAIR_ARMS
+    # turn cap: chela via the fixed env; codex has no flag, and its record says so
+    assert run.arm_env("chela-codex", ctx, {})["CHELA_MAX_ITERATIONS"] == str(ctx["cap"])
+    assert "CHELA_MAX_ITERATIONS" not in run.arm_env("codex-sol", ctx, {})
+
+
+def _stub_run_one(tmp_path, monkeypatch, arm, ctx, script="echo ok"):
+    """run_one with the harness argv replaced by a shell script; returns (record, seen) where
+    seen holds the timeout the driver recorded and the fixture tree the stub saw."""
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    monkeypatch.setitem(run.HARNESSES, arm, lambda p, c: ["sh", "-c", script + "; ls -R . > /dev/null"])
+    fx = tmp_path / "fx"
+    (fx / "f").mkdir(parents=True, exist_ok=True)
+    (fx / "f" / "a.txt").write_text("x")
+    task = {"id": "t1", "prompt": "p", "fixture": "f", "verify_cmd": "test -f a.txt",
+            "timeout_secs": 77}
+    return run.run_one(task, arm, fx, ctx)
+
+
+def test_paired_arms_get_the_same_timeout_and_fixture(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    recs = {a: _stub_run_one(tmp_path, monkeypatch, a, {**ctx, "secrets": {}}) for a in PAIRED}
+    for key in ("task_timeout_secs", "fixture_sha256", "task_sha256", "fixture_digest_version"):
+        assert recs["chela-codex"][key] == recs["codex-sol"][key] is not None, key
+    assert recs["chela-codex"]["task_timeout_secs"] == 77
+    assert recs["chela-codex"]["turn_cap"] == ctx["cap"] and recs["codex-sol"]["turn_cap"] is None
+
+
+def test_chela_codex_is_pinned_and_oauth_only(tmp_path, monkeypatch, ctx):
+    assert "chela-codex" in run.PINNED_CHELA_ARMS and "codex-sol" not in run.PINNED_CHELA_ARMS
+    assert run.ARM_META["chela-codex"]["metrics"] == "chela"
+    assert run.ARM_META["chela-codex"]["env_pass"] == []
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    env = run.arm_env("chela-codex", ctx, {"ANTHROPIC_API_KEY": "k" * 20})
+    assert env["CHELA_HOME"] == str(home / ".chela")  # the sandbox path, never the real one
+    assert "ANTHROPIC_API_KEY" not in env and "GLM_API_KEY" not in env
+    assert "CHELA_HOME" not in run.arm_env("codex-sol", ctx, {})
+    # codex honours CODEX_HOME (codex-rs/utils/home-dir find_codex_home): pointed at the stage
+    assert run.arm_env("codex-sol", ctx, {})["CODEX_HOME"] == str(home / ".codex")
+    with pytest.raises(ValueError, match="needs --chela-bin"):
+        run.sandbox_cmd(["x"], tmp_path, True, auth=True, harness="chela-codex",
+                        auth_stage=tmp_path)
+
+
+@pytest.mark.parametrize("chela_home_set", [True, False])
+def test_chela_codex_stages_only_default_json_and_never_binds_the_real_store(
+        tmp_path, monkeypatch, ctx, chela_home_set):
+    home, ch = _fake_homes(tmp_path, monkeypatch, chela_home_set)
+    stage, src, paths = run.stage_auth("chela-codex")
+    try:
+        assert src == ch / "codex-auth" / "default.json"
+        assert sorted(p.name for p in Path(stage).rglob("*") if p.is_file()) == ["default.json"]
+        assert (Path(stage) / "codex-auth" / "default.json").read_text() == _chela_auth()
+        assert stat.S_IMODE(os.stat(stage).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(Path(stage) / "codex-auth" / "default.json").st_mode) == 0o600
+        cmd = run.sandbox_cmd(["chela"], tmp_path, True, auth=True, harness="chela-codex",
+                              chela_bin=ctx["chela_bin"], auth_stage=stage)
+        binds = _binds(cmd)
+        assert ("--bind", str(stage / "codex-auth"), str(home / ".chela" / "codex-auth")) in binds
+        assert ("--ro-bind", ctx["chela_bin"], ctx["chela_bin"]) in binds
+        assert {b[1] for b in binds if b[0] == "--bind"} == {str(stage / "codex-auth"),
+                                                              str(tmp_path)}
+        sources = [b[1] for b in binds]
+        for real in (str(ch), str(home / ".codex"), str(ch / "codex-auth")):
+            assert real not in sources, real
+        assert "oauth-creds" not in " ".join(cmd) and "other.json" not in " ".join(cmd)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def test_codex_sol_stages_auth_json_without_config(tmp_path, monkeypatch, ctx):
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    stage, src, paths = run.stage_auth("codex-sol")
+    try:
+        assert sorted(p.name for p in Path(stage).rglob("*") if p.is_file()) == ["auth.json"]
+        assert not list(Path(stage).rglob("config.toml"))  # the operator's MCP/profile config
+        cmd = run.sandbox_cmd(["codex"], tmp_path, True, auth=True, harness="codex-sol",
+                              auth_stage=stage)
+        binds = _binds(cmd)
+        assert ("--bind", str(stage / "codex"), str(home / ".codex")) in binds
+        assert {b[1] for b in binds if b[0] == "--bind"} == {str(stage / "codex"), str(tmp_path)}
+        joined = " ".join(cmd)
+        assert "codex-auth" not in joined and str(ch) not in joined and ".chela" not in joined
+        assert str(home / ".codex") not in [b[1] for b in binds]
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    with pytest.raises(ValueError, match="needs a staged auth dir"):
+        run.sandbox_cmd(["codex"], tmp_path, True, auth=True, harness="codex-sol")
+
+
+def test_stage_writeback_accepts_valid_and_rejects_garbage(tmp_path, monkeypatch):
+    _fake_homes(tmp_path, monkeypatch)
+    secrets = {}
+    for arm, rel in (("chela-codex", "codex-auth/default.json"), ("codex-sol", "codex/auth.json")):
+        stage, src, paths = run.stage_auth(arm)
+        staged = Path(stage) / rel
+        refreshed = (_chela_auth("new-access-token-AAAA1111", "new-refresh-token-BBBB2222")
+                     if arm == "chela-codex" else
+                     _codex_auth("new-access-token-AAAA1111", "new-refresh-token-BBBB2222"))
+        staged.write_text(refreshed)
+        assert run.finish_auth(arm, stage, src, paths, secrets) == "written"
+        assert src.read_text() == refreshed and not Path(stage).exists()
+        assert "new-access-token-AAAA1111" in secrets.values()  # a refreshed token is redacted too
+        before = src.read_text()
+        for bad in ('{"access_token": "x', "garbage", "[]", "{}",
+                    json.dumps({"access_token": "", "refresh_token": "r" * 12, "account_id": "a"}),
+                    json.dumps({"access_token": "a" * 12})):  # a token field is gone
+            stage, src, paths = run.stage_auth(arm)
+            (Path(stage) / rel).write_text(bad)
+            assert run.finish_auth(arm, stage, src, paths, secrets) == "rejected", bad
+            assert src.read_text() == before and not Path(stage).exists()
+        stage, src, paths = run.stage_auth(arm)
+        assert run.finish_auth(arm, stage, src, paths, secrets) == "unchanged"
+
+
+def test_run_one_stages_cleans_up_and_records_writeback(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    made = []
+    real = run.stage_auth
+    monkeypatch.setattr(run, "stage_auth", lambda h: made.append(real(h)) or made[-1])
+    rec = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}})
+    assert rec["auth_writeback"] == "unchanged" and len(made) == 1
+    assert not Path(made[0][0]).exists()
+    # a failure after staging still removes the stage
+    monkeypatch.setattr(run, "build_run_cmd", lambda *a, **k: (_ for _ in ()).throw(OSError("x")))
+    with pytest.raises(OSError):
+        _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}})
+    assert not Path(made[1][0]).exists()
+
+
+def _main_paired(tmp_path, monkeypatch, arms, *extra):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    calls = []
+    monkeypatch.setattr(run, "run_one", lambda *a: calls.append(a) or {
+        "task_id": "t1", "harness": a[1], "rep": a[3]["rep"], "passed": True})
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arms, "--max-runs", "9",
+             "--out", str(tmp_path / "o.jsonl"), *extra)
+    return calls
+
+
+def _bin(tmp_path):
+    b = tmp_path / "pinned"
+    b.write_text("#!/bin/sh\n")
+    b.chmod(0o755)
+    return str(b)
+
+
+@pytest.mark.parametrize("what", ["missing", "badjson", "probe", "relative", "symlink"])
+def test_preflight_refuses_before_any_run(tmp_path, monkeypatch, what):
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    arm = "chela-codex"
+    if what == "missing":
+        (ch / "codex-auth" / "default.json").unlink()
+    elif what == "badjson":
+        (ch / "codex-auth" / "default.json").write_text("{" + FAKE_AT)
+    elif what == "relative":
+        monkeypatch.setenv("CHELA_HOME", "rel/chela")
+    elif what == "symlink":
+        real = tmp_path / "realdir"
+        (ch / "codex-auth").rename(real)
+        (ch / "codex-auth").symlink_to(real)
+    probe = {"harness_version_error": "exit1"} if what == "probe" else {"harness_version": "v"}
+    monkeypatch.setattr(run, "harness_identity", lambda b: probe)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "run_one", lambda *a: pytest.fail("a run was spent"))
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--max-runs", "1",
+                 "--chela-bin", _bin(tmp_path), "--out", str(tmp_path / "o.jsonl"))
+    msg = str(e.value.code)
+    assert msg.startswith("refused:") and arm in msg
+    assert FAKE_AT not in msg and FAKE_RT not in msg
+    assert not (tmp_path / "o.jsonl").exists()
+
+
+def test_preflight_codex_sol_needs_a_login_and_passes_when_present(tmp_path, monkeypatch):
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    assert run.paired_preflight("codex-sol", {"harness_version": "v"}) == []
+    assert run.paired_preflight("chela-codex", {"harness_version": "v"}) == []
+    (home / ".codex" / "auth.json").unlink()
+    bad = run.paired_preflight("codex-sol", {"harness_version": "v"})
+    assert len(bad) == 1 and "codex login" in bad[0]
+    monkeypatch.setenv("CODEX_HOME", "relative")
+    assert any("absolute" in m for m in run.paired_preflight("codex-sol", {}))
+
+
+def test_main_loads_auth_tokens_into_secrets_and_scrubs_them(tmp_path, monkeypatch):
+    _fake_homes(tmp_path, monkeypatch)
+    calls = _main_paired(tmp_path, monkeypatch, "codex-sol")
+    assert FAKE_AT in run.SECRETS.values() and FAKE_RT in run.SECRETS.values()
+    assert run.scrub(f"diff {FAKE_AT} end") == f"diff {run.REDACTED} end"
+    assert run.serialize_record({"edit_diff": f"+ {FAKE_RT}"}, run.SECRETS).count(FAKE_RT) == 0
+    assert len(calls) == 1
+
+
+def test_jwt_shaped_text_is_withheld():
+    assert run.scrub(f"error: bad token {FAKE_JWT}") == run.WITHHELD
+    line = json.loads(run.serialize_record({"error": f"x {FAKE_JWT}", "passed": False}, {}))
+    assert line["error"] == run.WITHHELD and "eyJ" not in json.dumps(line)
+    assert run.scrub("an eyJ-less diff, a.b.c is fine") == "an eyJ-less diff, a.b.c is fine"
+
+
+AUTH_FAIL = "Error: HTTP 401 Unauthorized from the provider\n"
+
+
+def test_auth_failure_is_infra_and_excluded_from_the_pass_rate(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    rec = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                        script=f"printf '{AUTH_FAIL}'; exit 3")
+    assert rec["infra_signature"] == "auth" and rec["error"] == "infra_error:auth"
+    assert rec["passed"] is False and rec["harness_started"] is True
+    ok = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                       script="exit 3")  # an ordinary failure is a counted fail
+    assert "infra_signature" not in ok
+    early = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                          script=f"printf '{AUTH_FAIL}'; exit 0")  # exit 0: not infra
+    assert "infra_signature" not in early
+    # text from earlier in the run (a task about HTTP 401 or logins) is not scanned
+    old = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                        script=f"printf '{AUTH_FAIL}'; head -c 3000 /dev/zero | tr '\\0' x; exit 3")
+    assert "infra_signature" not in old
+    good = rec_for_report("chela-codex", 1, True)
+    infra = rec_for_report("chela-codex", 2, False, infra_signature="auth", error="infra_error:auth")
+    assert report._excluded(infra) and not report._excluded(good)
+    md = render_recs(tmp_path, [good, infra], ["chela-codex"])
+    assert "1/1" in md and "infra\\_error:auth" in md
+
+
+def rec_for_report(arm, rep, passed, **kw):
+    r = {"task_id": "t1", "harness": arm, "rep": rep, "passed": passed, "wall_secs": 5.0,
+         "harness_started": True, "harness_exit_code": 0, "sandbox": True,
+         "harness_sha256": "ab" * 32, "model": "chatgpt-codex/gpt-6.2-sol",
+         "model_reported": "chatgpt-codex/gpt-6.2-sol", "turn_cap": 80,
+         "task_timeout_secs": 60, "task_sha256": "cd" * 32, "fixture_sha256": "ef" * 32,
+         "fixture_digest_version": report.FIXTURE_DIGEST_VERSION, "mcp_server_count": 0,
+         "skill_count": 0, "tokens": {"input": 1, "output": 2, "cache_read": 3, "cache_creation": 4},
+         "api_calls": 2, "cost_usd": 0.1}
+    r.update(kw)
+    return r
+
+
+def test_two_auth_failures_in_a_row_stop_the_arm(tmp_path, monkeypatch):
+    _fake_homes(tmp_path, monkeypatch)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    seen = []
+
+    def fake(task, harness, root, ctx):
+        seen.append((harness, ctx["rep"]))
+        bad = harness == "codex-sol"
+        return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
+                **({"infra_signature": "auth", "error": "infra_error:auth"} if bad else {})}
+    monkeypatch.setattr(run, "run_one", fake)
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
+             "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert [r for h, r in seen if h == "codex-sol"] == [1, 2]
+    assert [r for h, r in seen if h == "dummy"] == [1, 2, 3, 4, 5]
+    assert _trailer(tmp_path / "o.jsonl")["complete"] is False
+
+
+def test_unpriced_chela_codex_is_not_weakened_but_other_problems_are(tmp_path):
+    unpriced = rec_for_report("chela-codex", 1, True, unpriced_calls=2, metrics_partial=True,
+                              metrics_missing=True, cost_unpriced_expected=True)
+    del unpriced["cost_usd"]
+    assert report.flags(unpriced) == []
+    md = render_recs(tmp_path, [unpriced, {**unpriced, "rep": 2}], ["chela-codex"])
+    assert "unpriced" in md and "MIXED" not in md
+    for extra in ({"harness_exit_code": 1}, {"usage_missing_calls": 1}, {"unpriced_calls": 1},
+                  {"cost_unpriced_expected": False}, {"cost_usd": 0.2}):
+        assert report.flags({**unpriced, **extra}), extra
+    # the driver marks it only when every call was unpriced and nothing else is missing
+    m = {"tokens": {}, "api_calls": 2, "unpriced_calls": 2}
+    assert run.cost_unpriced_expected(m)
+    assert not run.cost_unpriced_expected({**m, "unpriced_calls": 1})
+    assert not run.cost_unpriced_expected({**m, "usage_missing_calls": 1})
+    assert not run.cost_unpriced_expected({**m, "subagent_cost_missing": 1})
+
+
+def test_codex_sol_record_is_honest(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    sol = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}})
+    assert sol["harness_sha256"] == ctx["identity"]["harness_sha256"]
+    assert sol["model"] == run.PAIR_MODEL and sol["metrics_unavailable"] is True
+    assert sol["turn_cap"] is None and sol["turn_cap_unsupported"] is True
+    assert "tokens" not in sol and "cost_usd" not in sol and "model_reported" not in sol
+    plain = _stub_run_one(tmp_path, monkeypatch, "codex", {**ctx, "secrets": {}}) \
+        if False else None
+    assert plain is None
+    assert run.NO_TURN_CAP_ARMS == {"codex", "codex-sol"}
+    chela = rec_for_report("chela-codex", 1, True)
+    solr = rec_for_report("codex-sol", 1, True, turn_cap=None, turn_cap_unsupported=True,
+                          model=run.PAIR_MODEL, metrics_unavailable=True)
+    for k in ("tokens", "api_calls", "cost_usd", "model_reported", "mcp_server_count",
+              "skill_count"):
+        solr.pop(k, None)
+    assert report.flags(solr) == []
+    md = render_recs(tmp_path, [chela, solr], ["chela-codex", "codex-sol"])
+    assert "codex-sol: no turn cap, no token/cost metrics" in md and "MIXED" not in md
+    assert "(harness gap, pp)" in md
+
+
+def test_report_refuses_paired_with_fair_arms_and_label_is_order_insensitive(tmp_path):
+    recs = [rec_for_report("chela-codex", 1, True), rec("claude-code", 1, True)]
+    with pytest.raises(SystemExit, match="paired arms and fair arms.*chela-codex.*claude-code"):
+        render_recs(tmp_path, recs, ["claude-code", "chela-codex"])
+    md = render_recs(tmp_path, recs, ["claude-code", "chela-codex"], allow_mixed=True)
+    assert "MIXED" in md
+    pair = [rec_for_report("chela-codex", 1, True), rec_for_report("codex-sol", 1, True)]
+    pair[1].update(turn_cap=None, turn_cap_unsupported=True, metrics_unavailable=True)
+    for arms in (["chela-codex", "codex-sol"], ["codex-sol", "chela-codex"]):
+        assert "harness gap" in render_recs(tmp_path, pair, arms)
+
+
+def test_paired_arms_refuse_no_sandbox(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    for arm in PAIRED:
+        with pytest.raises(SystemExit) as e:
+            run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--max-runs", "1",
+                     "--no-sandbox", "--chela-bin", "/nonexistent")
+        assert "--no-sandbox is refused for " + arm in str(e.value.code)
+
+
+def test_chela_codex_requires_pinned_chela_bin(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "chela-codex",
+                 "--max-runs", "1")
+    assert "--chela-bin is required" in str(e.value.code)
+
+
+def test_paired_scope_exempt_dirs_and_gap_label():
+    assert run.arm_prefixes("chela-codex") == run.arm_prefixes("chela-native")
+    assert run.arm_prefixes("codex-sol") == run.arm_prefixes("codex") == (".codex/",)
+    assert report.GAP_LABELS[("chela-codex", "codex-sol")] == "harness gap"

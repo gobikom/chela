@@ -51,7 +51,12 @@ DEFAULT_ARMS = ["claude-code", "chela-native", "chela-glm"]
 GAP_LABELS = {("claude-code", "chela-native"): "harness gap",
               ("claude-code-glm", "chela-glm"): "harness gap",
               ("chela-native", "chela-glm"): "model gap",
-              ("claude-code", "claude-code-glm"): "model gap"}
+              ("claude-code", "claude-code-glm"): "model gap",
+              ("chela-codex", "codex-sol"): "harness gap"}
+# Mirrors run.py FAIR_ARMS / PAIRED_ARMS (a test pins the equality): a report must not put the
+# paired arms (codex has no turn cap, no usage stream) next to the fair arms by accident.
+FAIR_ARMS = {"claude-code", "chela-native", "chela-glm", "claude-code-glm"}
+PAIRED_ARMS = {"chela-codex", "codex-sol"}
 NUMERIC_FIELDS = ("wall_secs", "cost_usd", "subagent_cost_usd", "stall_events")
 NUM_MAX = 10 ** 15  # as run.py: a larger value is malformed (it would overflow float sums)
 NOISE_BAND_PP, NOISE_BAND_REPS = 6, 3  # measured in chela#766
@@ -68,7 +73,9 @@ INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harn
              "harness_started", "load1_at_start", "fixture_claude_files", "edit_diff",
              "stream_event_counts", "heartbeat_max_interval_s", "scope_exempt_count", "scope_unreadable_count",
              "scope_exempt_removed", "mcp_server_count", "metrics_source", "api_calls_kind", "permission_denials", "traceback", "edit_diff_withheld",
-             "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep"}
+             "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep",
+             "auth_writeback", "cost_unpriced_expected", "metrics_unavailable",
+             "turn_cap_unsupported"}
 
 
 def _set(label):
@@ -123,6 +130,8 @@ def _model(v, r):
 
 def _model_reported(v, r):
     if v is None:  # absent or null
+        if r.get("metrics_unavailable") is True:  # codex-sol: the harness reports no model
+            return None
         return "model_reported=missing" if _model_arm(r) or r.get("model") is not None else None
     m = r.get("model")
     # type-strict: load() admits only strings here, and True == 1 must never read as agreement
@@ -189,7 +198,8 @@ WEAKENING = [
      and v.startswith(VERIFY_INCONCLUSIVE) else None),
     ("model", "run", _model),
     ("model_reported", "run", _model_reported),
-    ("turn_cap", "run", _known("turn_cap")),
+    ("turn_cap", "run", lambda v, r: None if r.get("turn_cap_unsupported") is True
+     else _known("turn_cap")(v, r)),
     ("task_timeout_secs", "run", _known("task_timeout_secs")),
     ("task_sha256", "run", _known("task_sha256")),
     ("fixture_sha256", "run", _known("fixture_sha256")),
@@ -424,10 +434,26 @@ FLAGS = (("edit_diff_withheld", "had a watched file holding an env_pass value; d
          ("redacted_env", "had env_pass values redacted"))
 
 
+UNPRICED_LABELS = ("metrics_partial", "metrics_missing", "unpriced_calls")
+
+
+def _unpriced_expected(r):
+    """chela-codex with every call unpriced and nothing else wrong with its usage: cost is
+    `unpriced` (the model has no price), not a weakened run. run.py sets the marker; it is
+    honoured only when the record's own numbers agree with it."""
+    t, n = r.get("tokens"), r.get("api_calls")
+    return (r.get("cost_unpriced_expected") is True and r.get("harness") == "chela-codex"
+            and isinstance(t, dict) and isinstance(n, int) and n > 0
+            and r.get("unpriced_calls") == n and not r.get("usage_missing_calls")
+            and not r.get("subagent_cost_missing") and "cost_usd" not in r)
+
+
 def flags(r):
     """The record's own signals that the run may not be a fair measurement."""
     out = [label for key, scope, check in WEAKENING if scope == "run"
            for label in [check(r.get(key), r)] if label]
+    if _unpriced_expected(r):  # only the expected "model has no price" signals are dropped
+        out = [x for x in out if not x.startswith(UNPRICED_LABELS)]
     if _start_unknown(r):
         out.append("redaction_failed_start_unknown")
     elif r.get("error") and not _excluded(r):
@@ -460,8 +486,10 @@ def shared_mixed(counted):
     each task key with more than one value across one task's counted runs."""
     out = {}
     for k, scope, _ in WEAKENING:
-        if scope == "shared" and len(_vals(counted, k)) > 1:
-            out[k] = _vals(counted, k)
+        if scope == "shared":  # an arm with no turn cap (codex) has no value to disagree with
+            runs = [r for r in counted if not (k == "turn_cap" and r.get("turn_cap_unsupported"))]
+            if len(_vals(runs, k)) > 1:
+                out[k] = _vals(runs, k)
         elif scope == "task":
             for t in sorted({r["task_id"] for r in counted}, key=str):
                 vals = _vals([r for r in counted if r["task_id"] == t], k)
@@ -492,6 +520,8 @@ def _excluded(r):
     """Skipped, or errored, before the harness started. Once it started, an error (or a skip)
     is a counted fail with a weakening flag: excluding it would hide a failure. So is a
     redaction_failed record that does not show whether it started."""
+    if r.get("infra_signature") == "auth" and r.get("error"):
+        return True  # a dead login after the harness started is infra, not a failed task (B23)
     return ((bool(r.get("skipped")) or bool(r.get("error"))) and not _started(r)
             and not _start_unknown(r))
 
@@ -565,6 +595,11 @@ def render(recs, arms, allow_mixed=False, notes=()):
         seen.add(key)
     weakened = [r for r in counted if flags(r)]
     mixed, shared = mixed_arms(counted, arms), shared_mixed(counted)
+    both = sorted(set(arms) & PAIRED_ARMS) + sorted(set(arms) & FAIR_ARMS)
+    if set(arms) & PAIRED_ARMS and set(arms) & FAIR_ARMS and not allow_mixed:
+        sys.exit(f"report: paired arms and fair arms in one report ({', '.join(both)}): codex has "
+                 "no turn cap and no usage stream, so the arms are not comparable; pass "
+                 "--allow-mixed to report anyway")
     if (weakened or mixed or shared) and not allow_mixed:
         # counts and key names only: a record value may hold anything the harness printed
         why = ([f"{len(weakened)} counted run(s) weakened"] if weakened else []) + [
@@ -601,6 +636,10 @@ def render(recs, arms, allow_mixed=False, notes=()):
         warnings.append(f"WARNING: {legacy} counted run(s) have no rep (pre-November format); "
                         "they are counted but never paired in deltas")
     out += [f"**{_md(w)}**" for w in warnings] + ([""] if warnings else [])
+    if "codex-sol" in arms:  # always printed: the pair is not equal in what it measures
+        out += ["> Caveat: codex-sol: no turn cap, no token/cost metrics; chela-codex cost is "
+                "`unpriced` until chela prices the model. Only pass rate and wall time compare.",
+                ""]
     out += ["## Pass counts (passed/counted runs, + excluded)", "",
             "| task | " + " | ".join(arms) + " |", "|---" * (len(arms) + 1) + "|"]
     for t in tasks:
@@ -641,10 +680,12 @@ def render(recs, arms, allow_mixed=False, notes=()):
         full = [r for r in runs if _cost_complete(r)]
         star = "*" if len(full) < len(runs) else ""
         cost_cell = f"{sum(costs):.4f}{star}" if costs else "-"
+        if not costs and all(_unpriced_expected(r) for r in runs):
+            cost_cell = "unpriced"
         per_pass = (f"{sum(_cost(r) for r in full) / _passed(full):.4f}{star}"
                     if costs and _passed(full) else "-")
         n_weak = sum(1 for r in runs if flags(r))
-        missing = sum(1 for r in runs if r.get("metrics_missing"))
+        missing = sum(1 for r in runs if r.get("metrics_missing") and not _unpriced_expected(r))
         part = f" ({len(walls)} of {len(runs)} runs)" if len(walls) < len(runs) else ""
         wall = (f"{statistics.median(walls):.1f}{part} | {_p95(walls):.1f}{part}" if walls
                 else "- | -")
@@ -655,7 +696,8 @@ def render(recs, arms, allow_mixed=False, notes=()):
                    f"{tok_cells} | {hit} | {cost_cell} | {per_pass} | {missing} | {ex_cell} |")
 
     if len(arms) >= 2:
-        pairs = [(i, i + 1, GAP_LABELS.get((arms[i], arms[i + 1]))) for i in range(len(arms) - 1)]
+        pairs = [(i, i + 1, GAP_LABELS.get((arms[i], arms[i + 1]))
+                  or GAP_LABELS.get((arms[i + 1], arms[i]))) for i in range(len(arms) - 1)]
         heads = [f"{arms[i]} − {arms[j]} ({what + ', ' if what else ''}pp)" for i, j, what in pairs]
         out += ["", "## Paired deltas per task", "",
                 "Each delta compares the two arms on the reps where both have a counted run; "

@@ -45,6 +45,12 @@ def _chela(model, binary=None):
 # The four fair arms (chela#766) share prompt, fixture, sandbox, timeout and turn cap; they
 # differ only in binary, model id and the NAMED env vars in ARM_META[arm]["env_pass"].
 # codex CANNOT run Claude models — a different-model REFERENCE arm, documented deviation.
+# Paired arms (B23): the SAME model through two harnesses, subscription OAuth for both. chela
+# routes the `chatgpt-codex/` prefix to the Codex provider and strips it to this wire id
+# (responses_api::wire_model, no registry gate); `gpt-6.2-sol` is in the codex CLI model list.
+# chela's usage price table does not list it yet, so chela-codex records no cost for it.
+PAIR_MODEL = "gpt-6.2-sol"
+CHELA_CODEX_PREFIX = "chatgpt-codex/"
 HARNESSES = {
     "claude-code":     _cc("claude-sonnet-5-5"),
     "chela-native":    _chela("claude-sonnet-5-5"),
@@ -54,12 +60,17 @@ HARNESSES = {
     # provider. 2026-08-08 measured this, so it is NOT a chela-native baseline.
     "chela-agent-sdk": _chela("agent/claude-sonnet-5", CHELA_AGENT_SDK_BIN),
     "codex":   lambda p, c: ["codex", "exec", "--full-auto", "--skip-git-repo-check", p],
+    "chela-codex": _chela(CHELA_CODEX_PREFIX + PAIR_MODEL),
+    "codex-sol": lambda p, c: ["codex", "exec", "-m", PAIR_MODEL, "--full-auto",
+                               "--skip-git-repo-check", p],
     "thclaws": lambda p, c: ["thclaws", "-p", p, "-m", "agent/claude-sonnet-5"],
     "dummy":   lambda p, c: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
 # metrics: which stream parser reads the record's tokens/cost ("cc" = Claude Code `result`,
 # "chela" = chela `process_end`). env_pass: env var NAMES copied from the operator's
 # environment; a missing one fails the run closed. Values never enter argv, records or logs.
+# Arms whose CLI has no turn-cap flag: their records carry turn_cap=null, turn_cap_unsupported.
+NO_TURN_CAP_ARMS = {"codex", "codex-sol"}
 ARM_META = {
     "claude-code":     {"model": "claude-sonnet-5-5", "metrics": "cc", "env_pass": ["ANTHROPIC_API_KEY"]},
     "chela-native":    {"model": "claude-sonnet-5-5", "metrics": "chela", "env_pass": ["ANTHROPIC_API_KEY"]},
@@ -68,8 +79,16 @@ ARM_META = {
                         "env_pass": ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]},
     "chela-agent-sdk": {"model": "agent/claude-sonnet-5", "metrics": "chela", "env_pass": [],
                         "baseline": False},
+    # OAuth, no env_pass: the token is the bound codex-auth dir, and CHELA_HOME points at it.
+    "chela-codex":     {"model": CHELA_CODEX_PREFIX + PAIR_MODEL, "metrics": "chela",
+                        "env_pass": [], "baseline": False, "chela_home": True},
 }
-PINNED_CHELA_ARMS = {"chela-native", "chela-glm"}
+# codex-sol is deliberately NOT in ARM_META, like `codex`: `codex exec` prints plain text, so no
+# stream parser applies and its tokens/cost are unavailable (the record has no metrics keys).
+PINNED_CHELA_ARMS = {"chela-native", "chela-glm", "chela-codex"}
+# The pair that differs only in harness. Not FAIR_ARMS: codex has no turn cap, no env_pass and
+# no metrics stream, so the fair-arms invariant does not fit; test_paired_arms_* pins its own.
+PAIRED_ARMS = {"chela-codex", "codex-sol"}
 # The arms the fair-arms invariant covers: same prompt, fixture, sandbox, timeout, cap.
 FAIR_ARMS = {"claude-code", "chela-native", "chela-glm", "claude-code-glm"}
 VERIFY_ALLOWLIST = {"cargo", "npm", "pnpm", "npx", "pytest", "python3", "vitest", "grep", "test", "diff"}
@@ -130,6 +149,12 @@ HARNESS_PROFILES = {
     "chela-native":    {"rw": [], "ro": [], "ro_chela_bin": True},
     "chela-glm":       {"rw": [], "ro": [], "ro_chela_bin": True},
     "codex":       {"rw": ["~/.codex"], "ro": ["~/.npm-global"]},
+    # B23 fix round: a paired arm never binds a real OAuth store. run_one stages a copy of the
+    # one auth file in a private temp dir and binds that dir (see stage_auth).
+    "codex-sol":   {"rw": [], "ro": ["~/.npm-global"], "staged_auth": "codex"},
+    # A staged copy of $CHELA_HOME/codex-auth/default.json, bound RW (a refresh rewrites it) at
+    # ~/.chela/codex-auth; nothing else of the real CHELA_HOME and not ~/.codex (B23).
+    "chela-codex": {"rw": [], "ro": [], "ro_chela_bin": True, "staged_auth": "chela"},
     "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
                     "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"]},
     "chela-agent-sdk": {"rw": [], "ro": ["~/.claude/.credentials.json", CHELA_AGENT_SDK_BIN]},
@@ -147,7 +172,172 @@ def fixture_exempt_paths(task, fixture_root):
                   if str(p.relative_to(src)).startswith(ALL_EXEMPT_PREFIXES)
                   or any(str(p.relative_to(src)) + "/" == x for x in ALL_EXEMPT_PREFIXES))
 
-def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None, chela_bin=None):
+# --- paired-arm OAuth staging (B23 fix round) -------------------------------------------------
+# Neither real store is ever bound into the sandbox. Per run, ONE auth file is copied into a
+# private (0700) temp dir, that dir is bound RW (a token refresh rewrites the file), and the
+# result is copied back only if it still parses and keeps every token field.
+STAGE_LAYOUT = {  # kind -> (subdir of the stage, path under the sandbox HOME)
+    "chela": ("codex-auth", os.path.join(".chela", "codex-auth")),
+    "codex": ("codex", ".codex"),
+}
+STAGE_FILE = {"chela": "default.json", "codex": "auth.json"}  # chela profile "default"
+AUTH_KIND = {"chela-codex": "chela", "codex-sol": "codex"}
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.")
+
+
+def real_auth_file(harness, environ=None):
+    """The operator's auth file for a paired arm. $CHELA_HOME / $CODEX_HOME, when set, win."""
+    environ = os.environ if environ is None else environ
+    home = os.path.expanduser("~")
+    if AUTH_KIND[harness] == "chela":
+        base = environ.get("CHELA_HOME") or os.path.join(home, ".chela")
+        return Path(base) / "codex-auth" / STAGE_FILE["chela"]
+    return Path(environ.get("CODEX_HOME") or os.path.join(home, ".codex")) / STAGE_FILE["codex"]
+
+
+def token_paths(obj, prefix=""):
+    """{path: value} for every string under a token-like key (a key containing `token`, or
+    account_id), at any depth. A token key holding a non-string maps to None."""
+    found = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            path = f"{prefix}/{k}"
+            if isinstance(v, (dict, list)):
+                found.update(token_paths(v, path))
+            elif "token" in str(k).lower() or k == "account_id":
+                found[path] = v if isinstance(v, str) else None
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            found.update(token_paths(v, f"{prefix}/{i}"))
+    return found
+
+
+def read_auth(path):
+    """(token_paths, None) for a parseable auth JSON object, else (None, reason). The reason
+    names a problem, never a value."""
+    try:
+        obj = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None, "unreadable or not JSON"
+    if not isinstance(obj, dict):
+        return None, "not a JSON object"
+    paths = token_paths(obj)
+    if not paths:
+        return None, "no token fields"
+    return paths, None
+
+
+def auth_valid_writeback(staged, source_paths):
+    """A staged file may replace the real one only if it parses, every token-like field is a
+    non-empty string, and no field the source had is gone (a truncated write)."""
+    paths, why = read_auth(staged)
+    if paths is None:
+        return False
+    return (all(isinstance(v, str) and v for v in paths.values())
+            and set(source_paths) <= set(paths))
+
+
+def add_auth_secrets(harness, path, secrets=None):
+    """Token values of an auth file into SECRETS under synthetic names; never printed. A value
+    shorter than SECRET_MIN cannot be redacted reliably and is skipped."""
+    secrets = SECRETS if secrets is None else secrets
+    paths, _ = read_auth(path)
+    for k, v in (paths or {}).items():
+        if isinstance(v, str) and len(v) >= SECRET_MIN:
+            # the value's hash is in the name: an old and a refreshed token are both kept
+            secrets[f"auth:{harness}:{k}:{hashlib.sha256(v.encode()).hexdigest()[:8]}"] = v
+
+
+def stage_auth(harness, environ=None):
+    """(stage_dir, source_path, source_token_paths): the one auth file copied into a fresh 0700
+    dir, 0600. Raises RuntimeError (an infra failure of the run) when the login is missing."""
+    src = real_auth_file(harness, environ)
+    paths, why = read_auth(src)
+    if paths is None:
+        raise RuntimeError(f"{harness}: no usable login at the auth store ({why}); log in first")
+    stage = Path(tempfile.mkdtemp(prefix="chela-bench-auth-"))
+    try:
+        kind = AUTH_KIND[harness]
+        sub = stage / STAGE_LAYOUT[kind][0]
+        sub.mkdir(mode=0o700)
+        dst = sub / STAGE_FILE[kind]
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(src.read_bytes())
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    return stage, src, paths
+
+
+def finish_auth(harness, stage, src, src_paths, secrets=None):
+    """After the run: learn the (possibly refreshed) token values so they are redacted, copy the
+    staged file back only if valid, always remove the stage. Returns written|unchanged|rejected."""
+    kind = AUTH_KIND[harness]
+    staged = Path(stage) / STAGE_LAYOUT[kind][0] / STAGE_FILE[kind]
+    result = "rejected"
+    try:
+        add_auth_secrets(harness, staged, secrets)
+        add_auth_secrets(harness, src, secrets)
+        if auth_valid_writeback(staged, src_paths):
+            new = staged.read_bytes()
+            if new == src.read_bytes():
+                result = "unchanged"
+            else:
+                tmp = src.with_name(f".{src.name}.bench-{os.getpid()}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(new)
+                os.replace(tmp, src)
+                result = "written"
+    except OSError:
+        result = "rejected"
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return result
+
+
+def paired_preflight(harness, identity, environ=None):
+    """Why a paired arm cannot run, as a list of messages (empty = ready). Names only, never a
+    value: the campaign refuses before any run is spent."""
+    environ = os.environ if environ is None else environ
+    bad = []
+    if (identity or {}).get("harness_version_error"):
+        bad.append(f"{harness}: identity probe failed ({identity['harness_version_error']})")
+    kind = AUTH_KIND[harness]
+    ch = environ.get("CHELA_HOME")
+    if kind == "chela" and ch:
+        if not os.path.isabs(ch):
+            bad.append(f"{harness}: CHELA_HOME must be an absolute path")
+        elif os.path.islink(os.path.join(ch, "codex-auth")):
+            bad.append(f"{harness}: $CHELA_HOME/codex-auth is a symlink; refused")
+        elif os.path.basename(os.path.realpath(os.path.join(ch, "codex-auth"))) != "codex-auth":
+            bad.append(f"{harness}: $CHELA_HOME/codex-auth does not resolve to a codex-auth dir")
+    if kind == "codex" and environ.get("CODEX_HOME") and not os.path.isabs(environ["CODEX_HOME"]):
+        bad.append(f"{harness}: CODEX_HOME must be an absolute path")
+    if not bad or not any("CHELA_HOME" in m or "CODEX_HOME" in m or "symlink" in m for m in bad):
+        _, why = read_auth(real_auth_file(harness, environ))
+        if why:
+            how = "chela login codex" if kind == "chela" else "codex login"
+            bad.append(f"{harness}: no usable login at the auth store ({why}); run `{how}` first")
+    return bad
+
+
+# Auth failure signatures: a run that exits nonzero with one of these is infrastructure, not a
+# task failure. Includes chela's own messages (error.rs MissingCodexAuth / CODE_PROVIDER_AUTH).
+AUTH_RE = re.compile(
+    r"(?:http|status|error)\W{0,3}401\b|\b401\W{1,3}unauthori[sz]ed|invalid_grant"
+    r"|token\W+(?:has\W+)?expired|expired\W+token|not\W+logged\W+in|(?:chela|codex)\W+login"
+    r"|no chatgpt/codex (?:subscription )?auth"
+    r"|refresh\w*\W(?:\w+\W+){0,6}?fail|fail\w*\W(?:\w+\W+){0,6}?refresh",
+    re.IGNORECASE)
+AUTH_TAIL = 2000  # only the end of the stream is scanned: an error is the last thing a run says,
+#                   and agent text earlier on (a task about logins or HTTP 401) must not match
+AUTH_STOP_AFTER = 2  # consecutive auth-infra records that stop an arm
+
+
+def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None, chela_bin=None,
+                auth_stage=None):
     """Wrap a command in bwrap: empty tmpfs HOME + minimal binds. Everything
     outside workdir is invisible or read-only. net=False adds --unshare-net
     (verify commands run offline; harness runs keep host net, so the headroom proxy on
@@ -190,6 +380,12 @@ def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None, chel
             pth = os.path.expanduser(m)
             if os.path.exists(pth):
                 cmd += ["--bind", pth, pth]
+    kind = profile.get("staged_auth") if auth else None
+    if kind:
+        if not auth_stage:
+            raise ValueError(f"{harness} needs a staged auth dir (stage_auth)")
+        sub, dst = STAGE_LAYOUT[kind]
+        cmd += ["--bind", os.path.join(str(auth_stage), sub), os.path.join(home, dst)]
     for pth in extra_ro:
         cmd += ["--ro-bind", str(pth), str(pth)]
     cmd += ["--bind", str(workdir), str(workdir), "--chdir", str(workdir)]
@@ -214,6 +410,10 @@ def arm_env(harness, ctx, environ=None):
         if not environ.get(name):
             raise EnvMissing(name)
         env[name] = environ[name]
+    if meta.get("chela_home"):  # the sandbox path the codex-auth dir is bound at
+        env["CHELA_HOME"] = os.path.join(env["HOME"], ".chela")
+    if harness == "codex-sol":  # codex honours CODEX_HOME (codex-rs/utils/home-dir find_codex_home)
+        env["CODEX_HOME"] = os.path.join(env["HOME"], ".codex")
     if meta.get("metrics") == "chela":
         env["CHELA_MAX_ITERATIONS"] = str(ctx["cap"])  # chela's turn cap; CC gets --max-turns
     return env
@@ -227,7 +427,7 @@ def build_run_cmd(harness, prompt, workdir, ctx, environ=None):
         if not sandbox_available():
             raise RuntimeError("bwrap not available — real harnesses require the OS sandbox (issue #3)")
         cmd = sandbox_cmd(cmd, workdir, net=True, auth=True, harness=harness,
-                          chela_bin=ctx.get("chela_bin"))
+                          chela_bin=ctx.get("chela_bin"), auth_stage=ctx.get("auth_stage"))
     if ctx.get("nice"):
         cmd = ["nice", "-n", str(ctx["nice"])] + cmd
     return cmd, env
@@ -389,6 +589,15 @@ def extract_metrics(kind, events, secrets=None):
     if "tokens" not in m or "cost_usd" not in m or "api_calls" not in m:
         m["metrics_missing"] = True
     return m
+
+def cost_unpriced_expected(m):
+    """True when the ONLY thing wrong with a chela-codex record's metrics is that every call was
+    unpriced (the model has no entry in chela's price table): tokens and calls are present, no
+    call lacked usage, no subagent cost is missing. Anything else keeps the record weakened."""
+    calls = m.get("api_calls")
+    return (isinstance(m.get("tokens"), dict) and isinstance(calls, int) and calls > 0
+            and m.get("unpriced_calls") == calls and not m.get("usage_missing_calls")
+            and not m.get("subagent_cost_missing") and not m.get("init_malformed"))
 
 def harness_outcome(kind, events, secrets=None):
     """What the harness itself said about how it ended: a fatal `error` event, Claude
@@ -616,6 +825,12 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         rec["model"] = meta["model"]
         rec["baseline"] = meta.get("baseline", True)
         rec.update(ctx.get("identity") or {})
+    elif harness in PAIRED_ARMS:  # codex-sol: binary identity; codex reports no model or usage
+        rec.update(ctx.get("identity") or {})
+        rec["model"] = PAIR_MODEL  # the pinned -m id; there is no model_reported to compare
+        rec["metrics_unavailable"] = True
+    if harness in NO_TURN_CAP_ARMS:  # codex exec has no turn-cap flag: say so, never claim one
+        rec["turn_cap"], rec["turn_cap_unsupported"] = None, True
     rec["sandbox"] = harness != "dummy" and not NO_SANDBOX
     if "load1" in ctx:
         rec["load1_at_start"] = ctx["load1"]
@@ -625,7 +840,11 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         rec["error"], rec["passed"] = f"env_missing:{e}", False
         return rec
     workdir = Path(tempfile.mkdtemp(prefix=f"chela-bench-{task['id']}-"))
+    staged = None  # (stage dir, real auth file, its token paths) of a paired arm
     try:
+        if harness in PAIRED_ARMS:
+            staged = stage_auth(harness)
+            ctx = {**ctx, "auth_stage": staged[0]}
         fixture = task.get("fixture")
         if fixture:
             root = fixture_root.resolve()
@@ -739,6 +958,11 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         rec["timed_out"] = timed_out
         rec["stall_events"] = stalls
         raw_stream = b"".join(stream_chunks)
+        if (harness in PAIRED_ARMS and rec["harness_exit_code"] != 0 and not timed_out
+                and AUTH_RE.search(raw_stream[-AUTH_TAIL:].decode("utf-8", errors="replace"))):
+            # a dead or missing login is infrastructure, not a task failure (B23): the report
+            # excludes the run; the driver stops the arm after AUTH_STOP_AFTER in a row
+            rec["infra_signature"], rec["error"] = "auth", "infra_error:auth"
         event_counts = {}
         heartbeat_ts = []
         metric_events = []  # only the few event types extract_metrics reads
@@ -779,6 +1003,11 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         if meta:
             rec.update(extract_metrics(meta["metrics"], metric_events, secrets))
             rec.update(harness_outcome(meta["metrics"], metric_events, secrets))
+            if harness == "chela-codex" and cost_unpriced_expected(dict(rec)):
+                # chela has no price for the id: tokens are real, cost is unpriced, not missing
+                rec["cost_unpriced_expected"] = True
+                if "cost_usd" in rec:
+                    del rec["cost_usd"]
         allowed = task.get("allowed_edits")
         if allowed is not None and harness == "dummy":
             # dummy harness writes its own marker file; exempt it (dummy-only)
@@ -881,6 +1110,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
             except subprocess.TimeoutExpired:
                 rec["verify"] = "VERIFY_TIMEOUT"; rec["passed"] = False
+        if rec.get("infra_signature") == "auth":
+            rec["passed"] = False  # whatever verify said: the run is infrastructure, not a result
         if removed and rec.get("verify") != "exit0":
             # the verify may have needed what was deleted: say so, not just "exit1" (#779)
             rec["scope_exempt_removed_before_verify"] = {"dirs": removed,
@@ -891,6 +1122,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         raise
     finally:
         _rmtree_unlocked(workdir)  # disposable, always cleaned
+        if staged:  # the stage never outlives the run; the real login is rewritten only if valid
+            rec["auth_writeback"] = finish_auth(harness, *staged, secrets=ctx.get("secrets"))
     return rec
 
 REDACTED = "<redacted>"
@@ -963,6 +1196,8 @@ def scrub(text, secrets=None, hits=None, edges=True):
     secrets = _live(secrets)
     hits = set() if hits is None else hits
     s = _redact_text(str(text), secrets, hits, edges)
+    if JWT_RE.search(s):  # a JWT-shaped string is a credential whoever wrote it (B23)
+        return WITHHELD
     squashed = _squash(s)
     for name, val in secrets.items():
         if _exposes(squashed, {name: val}):
@@ -1107,7 +1342,7 @@ def main():
     ap.add_argument("--harness", required=True,
                     help="comma-separated arms: " + ",".join(sorted(HARNESSES)))
     ap.add_argument("--reps", type=int, default=1)
-    ap.add_argument("--chela-bin", help="pinned chela build (required for chela-native/chela-glm)")
+    ap.add_argument("--chela-bin", help="pinned chela build (required for chela-native/chela-glm/chela-codex)")
     ap.add_argument("--turn-cap", type=int, default=80)
     ap.add_argument("--load-max", type=float, default=6.0)
     ap.add_argument("--load-wait-max", type=float, default=1800)
@@ -1139,9 +1374,10 @@ def main():
     unknown = [h for h in harnesses if h not in HARNESSES]
     if not harnesses or unknown or len(set(harnesses)) != len(harnesses):
         _die(f"--harness: unknown or repeated arm in {a.harness!r}")
-    fair = sorted(FAIR_ARMS & set(harnesses))
-    if a.no_sandbox and fair:
-        _die(f"--no-sandbox is refused for {','.join(fair)}: the fair arms must share the sandbox")
+    sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS) & set(harnesses))
+    if a.no_sandbox and sandbox_required:
+        _die(f"--no-sandbox is refused for {','.join(sandbox_required)}: the fair and paired arms must "
+             "share the sandbox")
     global NO_SANDBOX
     NO_SANDBOX = a.no_sandbox
     if a.reps < 1 or a.turn_cap < 1:
@@ -1149,7 +1385,7 @@ def main():
     chela_bin = None
     if PINNED_CHELA_ARMS & set(harnesses):
         if not a.chela_bin:
-            _die("--chela-bin is required for chela-native/chela-glm (a pinned build)")
+            _die("--chela-bin is required for chela-native/chela-glm/chela-codex (a pinned build)")
         chela_bin = os.path.realpath(os.path.expanduser(a.chela_bin))
         if chela_bin == os.path.realpath(os.path.expanduser("~/ops/bin/chela")):
             _die("--chela-bin must be a pinned build, not ~/ops/bin/chela (deploys move it)")
@@ -1178,7 +1414,7 @@ def main():
         _die("bwrap not available: real harnesses require the OS sandbox (issue #3)")
     identity = {}
     for h in harnesses:
-        if h in ARM_META:
+        if h in ARM_META or h in PAIRED_ARMS:
             binary = HARNESSES[h]("", {"cap": a.turn_cap, "chela_bin": chela_bin})[0]
             identity[h] = harness_identity(binary)
             err = identity[h].get("harness_version_error")
@@ -1188,10 +1424,18 @@ def main():
             if err:
                 _say(f"WARNING: {h}: harness identity probe failed ({err}); every {h} record "
                      "carries harness_version_error", file=sys.stderr)
+    for h in sorted(PAIRED_ARMS & set(harnesses)):  # before any run is spent (B23)
+        bad = paired_preflight(h, identity.get(h))
+        if bad:
+            _die("refused: " + "; ".join(bad))
+        add_auth_secrets(h, real_auth_file(h))  # redacted from every record from the start
+    auth_streak, auth_stopped = {}, set()
     counts = {"attempted": 0, "counted": 0, "skipped": 0, "errored": 0}
     with open(a.out, "a") as out:
         try:
             for rep, task, harness in plan:
+                if harness in auth_stopped:
+                    continue
                 ok, load = wait_for_load(a.load_max, a.load_wait_max, log=_say)
                 ctx = {"cap": a.turn_cap, "chela_bin": chela_bin, "nice": a.nice, "rep": rep,
                        "load1": round(load, 2), "identity": identity.get(harness),
@@ -1217,6 +1461,13 @@ def main():
                 out.write(line + "\n")
                 out.flush()
                 rec = json.loads(line)  # the console line shows only the redacted record
+                if harness in PAIRED_ARMS:
+                    auth_streak[harness] = (auth_streak.get(harness, 0) + 1
+                                            if rec.get("infra_signature") == "auth" else 0)
+                    if auth_streak[harness] >= AUTH_STOP_AFTER and harness not in auth_stopped:
+                        auth_stopped.add(harness)
+                        _say(f"STOPPING {harness}: {AUTH_STOP_AFTER} auth failures in a row; "
+                             "log in again and re-run it", file=sys.stderr)
                 counts["attempted"] += 1
                 counts["skipped" if rec.get("skipped") else "errored" if rec.get("error")
                        else "counted"] += 1
