@@ -22,7 +22,7 @@ silently skipped); an empty result list exits 1; per-category counts are printed
 Exit status is nonzero on: an unexplained disagreement, an explained row that no longer applies or
 names no case (stale; a `--task` run still reports rows that name no known task), a verdict contradicting
 the label, a row without a reason, an AST accept of a wrong fix, an AST reject of a valid fix with no
-known-conservative row, or no cases at all. Not wired to run.py. Run in the Colima VM (the wheels load on Linux only):
+known-conservative row, or no cases at all. s3 and b4 are wired to run.py (B26); f1 is not covered here yet. Run in the Colima VM (the wheels load on Linux only):
     cd bench && python3 -m verify_ast.compare [--task s3 --task b4] [--table]
 """
 import argparse

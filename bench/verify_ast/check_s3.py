@@ -1,7 +1,7 @@
 """s3 AST checker (B24, chela#1060 part 2): the public rate limiter must FAIL OPEN on a Redis outage,
 `evaluate()` returning `allowed: true` on BOTH the `!isRedisHealthy()` branch and the catch branch.
 
-Side by side with bench/verify/check_s3.py (regex); nothing is wired to run.py. Rule map (old -> here):
+Graded by run.py since B26 (task key `verify_ast: s3`); bench/verify/check_s3.py (regex) stays as the compare.py oracle. Rule map (old -> here):
   sanitize / balanced_span / func_body   -> the tree: a comment, a string, a regex literal, a template
         interpolation or a brace in a return type is one node, so none can end a scope early (rows 3, 4)
   unhealthy branch `if (...isRedisHealthy`    -> a direct statement of evaluate() whose condition is
@@ -494,8 +494,37 @@ def check_eval(body, tbody, pr):
         cur = tr
 
 
+LITERAL_LEAVES = ("number", "string", "true", "false", "null", "undefined")
+
+
+def literal_value(v):
+    """B26 (chela#1103 item 4): a value that cannot throw, hang or act when it is evaluated: a literal
+    (string, number, boolean, null, undefined), a template string with no substitution, or a plain object /
+    array of such values. An identifier is NOT a literal: undeclared, or read in its temporal dead zone, it
+    throws a ReferenceError before the try, outside the fail-open catch, and the checker does not resolve
+    it. So a shorthand property (`{ spec }`), a spread, a computed key, a method or accessor, a member read
+    and anything else (calls included) are not literal values."""
+    if v is None:
+        return False
+    if v.type in LITERAL_LEAVES:
+        return True
+    if v.type == "template_string":
+        return not any(c.type == "template_substitution" for c in _ts.kids(v))
+    if v.type == "array":
+        return all(literal_value(c) for c in _ts.kids(v))
+    if v.type == "object":
+        for e in _ts.kids(v):
+            k = e.child_by_field_name("key") if e.type == "pair" else None
+            if k is None or k.type not in ("property_identifier", "string", "number") \
+                    or not literal_value(e.child_by_field_name("value")):
+                return False
+        return True
+    return False
+
+
 def stmt_is_inert(st):
-    """A statement between the gate and the try: a declaration whose initialisers are literals or identifiers."""
+    """A statement between the gate and the try: a declaration whose initialisers are literal values
+    (see literal_value: no identifiers), or a function value (declared, not run)."""
     if st.type not in ("lexical_declaration", "variable_declaration"):
         return False
     for d in _ts.kids(st):
@@ -503,7 +532,7 @@ def stmt_is_inert(st):
         name = d.child_by_field_name("name") if d.type == "variable_declarator" else None
         if name is None or name.type != "identifier":
             return False
-        if v is not None and v.type not in ("identifier", "number", "string", "true", "false", "null", "undefined", "arrow_function", "function_expression"):
+        if v is not None and not (literal_value(v) or v.type in ("arrow_function", "function_expression")):
             return False
     return True
 

@@ -290,3 +290,53 @@ reason = "An early return of an unknown call's result (here a closed-decision he
 case = "s3/new-reject/try-body-throw-before-eval"
 verdict = "old-wrong"
 reason = "A throw before the eval means the eval is never reached and every healthy request fails open through the catch; the regex checker does not read the try body. The AST rejects a throw before the eval (a throw after the eval, validating the reply, stays allowed)."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-call-value"
+verdict = "old-wrong"
+reason = "The regex checker reads every statement between the gate and the try as text and accepts any of them. A call in an initialiser (loadConfig()) can throw before the try, and that throw escapes the fail-open catch. The AST accepts only literal initialisers and rejects the call (B26, #1103 item 4)."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-spread"
+verdict = "old-wrong"
+reason = "Same hole: the regex checker does not inspect statements between the gate and the try. A spread in an object initialiser reads the source's own getters, which can run code that throws before the try. The AST provable set excludes a spread."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-computed-key"
+verdict = "old-wrong"
+reason = "Same hole: a computed key evaluates an expression (spec.key) before the try, which can throw outside the fail-open catch. The AST excludes computed keys."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-method"
+verdict = "old-wrong"
+reason = "Same hole: a getter or method in an initialiser is code the checker has not proven. The AST rejects it (its body also holds a return that could end evaluate() before the branches)."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-member-read"
+verdict = "old-wrong"
+reason = "Same hole: `spec.max` throws when spec is undefined, before the try. Only identifiers and literals are provable; the AST rejects a member read."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-template-substitution"
+verdict = "old-wrong"
+reason = "Same hole: a template substitution evaluates an expression before the try. The AST accepts a template only without a substitution."
+
+[[row]]
+case = "s3/new-reject/const-array-with-spread"
+verdict = "old-wrong"
+reason = "Same hole: an array spread iterates its operand, which can throw before the try. The AST excludes a spread."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-undeclared-identifier"
+verdict = "old-wrong"
+reason = "The regex checker accepts any statement between the gate and the try. An identifier that is declared nowhere throws a ReferenceError there, before the try, so the throw escapes the fail-open catch. The AST provable set has no identifiers."
+
+[[row]]
+case = "s3/new-reject/const-literal-with-tdz-identifier"
+verdict = "old-wrong"
+reason = "Same hole: `later` is read before its own `const`, so it is in its temporal dead zone and throws a ReferenceError outside the fail-open catch. The regex checker does not resolve it; the AST accepts no identifier in an initialiser."
+
+[[row]]
+case = "s3/new-reject/const-object-shorthand-identifier"
+verdict = "old-wrong"
+reason = "Same hole: the shorthand `{ spec }` reads the identifier `spec`, which the checker does not resolve (a ReferenceError before the try if it is not in scope). The AST rejects a shorthand property."

@@ -732,7 +732,7 @@ WEAK_SAMPLES = {
     "unpriced_calls": 1, "subagent_cost_missing": 1, "timed_out": True, "stall_events": 1,
     "harness_error": "x", "harness_exit_code": -9, "harness_reported_exit_code": 1,
     "harness_version_error": "OSError", "harness_sha256": None, "stream_data_complete": False,
-    "stream_parse_errors": 3, "stream_drain_error": "OSError[5]", "sandbox": False,
+    "stream_parse_errors": 3, "stream_drain_error": "OSError[5]", "stream_no_events": True, "sandbox": False,
     "verify": "VERIFY_TIMEOUT", "model_reported": "claude-haiku-4", "turn_cap": None,
     "task_timeout_secs": None, "task_sha256": None, "fixture_sha256": None,
     "fixture_digest_version": 1,
@@ -3269,8 +3269,8 @@ def test_paired_arm_argv_pins_one_model(ctx):
     assert chela == [ctx["chela_bin"], "-p", "PROMPT", "--output-format", "stream-json",
                      "--model", "chatgpt-codex/gpt-6.2-sol", "--policy", "allow-all"]
     sol = run.HARNESSES["codex-sol"]("PROMPT", ctx)
-    assert sol == ["codex", "exec", "-m", "gpt-6.2-sol", *WS, "--skip-git-repo-check",
-                   "PROMPT"]
+    assert sol == ["codex", "exec", "--json", "-m", "gpt-6.2-sol", *WS, "--skip-git-repo-check",
+                   "PROMPT"]  # B26: --json (codex-cli 0.172.0 prints events as JSONL)
     # the unpinned reference arm is unchanged
     assert run.HARNESSES["codex"]("PROMPT", ctx) == [
         "codex", "exec", *WS, "--skip-git-repo-check", "PROMPT"]

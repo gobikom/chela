@@ -199,6 +199,19 @@ fair-comparison invariant holds for the counted runs of the reported arms, one a
   `task_sha256` and `fixture_sha256`;
 - within an arm, all agree on `harness_sha256`, `model` and `model_reported` (an absent key
   and a `null` one differ); a claude-code* or chela* run needs both model identities;
+- stream lines (B26, chela#1103): what a non-JSON line means depends on the arm's declared stream
+  (`STREAM_KIND` in `run.py`). A stream-json arm (claude-code*, chela*) counts every one as a
+  `stream_parse_errors` and keeps up to 3 redacted, clipped samples in `stream_parse_error_samples`
+  (the archived chela-codex records hold only the count, so the 4-7 failing lines per run are not
+  named yet and are not filtered). `codex-sol` runs `codex exec --json` (codex-cli 0.172.0): a line
+  that opens `{` and does not parse is an error, other lines (merged stderr) are `stream_noise_lines`,
+  information only. Plain `codex` declares no JSON stream and counts nothing: the plain `codex` arm no longer records `stream_parse_errors`, because its stdout is prose and every line would have counted as an error. A `codex-sol` run whose stream held no parseable event is weakened (`stream_no_events`), and a noise line holding `{"type"` counts as a parse error (an event interleaved with stderr). `verify_detail` keeps the AST verifier's redacted, clipped output. `codex_usage` (sum of
+  `turn.completed` usage) is information only, never `tokens`.
+- `scope_exempt_changes` is a 20-entry sample; `scope_exempt_summary` counts every exempt change per
+  category, and a truncated sample is not "unknown" when the summary names only categories exempt for
+  the arm and adds up to `scope_exempt_count`. `scope_exempt_removed_before_verify` weakens a run only
+  while the exempt set is not accounted for that way (verify never reads the removed dirs).
+- s3 and b4 are graded by the AST verifiers (`verify_ast:` in the task YAML), f1 by regex (#1100).
 - no run carries a weakening signal (a non-zero or unknown exit, a timeout or stall, partial or
   missing metrics, stream parse errors, no sandbox, a reported model that is not the configured
   one, an inconclusive verify, an error after the harness ran, a scope-exempt change that is

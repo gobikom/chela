@@ -17,7 +17,8 @@ import re, stat, traceback
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
-from scope_exempt import ALL_EXEMPT_PREFIXES, arm_prefixes, is_bare_state_dir, is_scope_exempt
+from scope_exempt import (ALL_EXEMPT_PREFIXES, arm_prefixes, is_bare_state_dir, is_scope_exempt,
+                          summarize_exempt)
 
 try:
     import yaml
@@ -65,7 +66,8 @@ HARNESSES = {
     "chela-agent-sdk": _chela("agent/claude-sonnet-5", CHELA_AGENT_SDK_BIN),
     "codex":   lambda p, c: ["codex", "exec", *CODEX_SANDBOX, "--skip-git-repo-check", p],
     "chela-codex": _chela(CHELA_CODEX_PREFIX + PAIR_MODEL),
-    "codex-sol": lambda p, c: ["codex", "exec", "-m", PAIR_MODEL, *CODEX_SANDBOX,
+    # --json: codex-cli 0.172.0 `codex exec --json` prints events as JSONL (B26, `codex exec --help`)
+    "codex-sol": lambda p, c: ["codex", "exec", "--json", "-m", PAIR_MODEL, *CODEX_SANDBOX,
                                "--skip-git-repo-check", p],
     "thclaws": lambda p, c: ["thclaws", "-p", p, "-m", "agent/claude-sonnet-5"],
     "dummy":   lambda p, c: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
@@ -87,8 +89,17 @@ ARM_META = {
     "chela-codex":     {"model": CHELA_CODEX_PREFIX + PAIR_MODEL, "metrics": "chela",
                         "env_pass": [], "baseline": False, "chela_home": True},
 }
-# codex-sol is deliberately NOT in ARM_META, like `codex`: `codex exec` prints plain text, so no
-# stream parser applies and its tokens/cost are unavailable (the record has no metrics keys).
+# codex-sol is deliberately NOT in ARM_META, like `codex`: codex's usage events are not a measured
+# metrics source (their schema is unverified against a live run), so tokens/cost stay unavailable
+# (the record has no metrics keys); `codex_usage` is recorded as information only (B26).
+# What each arm's stdout is declared to be, which decides what a non-JSON line means (B26):
+#   json   (default) a stream-json arm: every non-JSON line is a stream_parse_error
+#   jsonl  `codex exec --json`: stderr is merged into the stream, so a plain line is noise
+#          (stream_noise_lines); only a line that opens a JSON object and does not parse is an error
+#   plain  `codex exec`: declares no JSON stream, nothing is parsed or counted
+STREAM_KIND = {"codex": "plain", "codex-sol": "jsonl"}
+PARSE_SAMPLES_MAX, PARSE_SAMPLE_CLIP = 3, 120
+VERIFY_DETAIL_CLIP = 400
 PINNED_CHELA_ARMS = {"chela-native", "chela-glm", "chela-codex"}
 # The pair that differs only in harness. Not FAIR_ARMS: codex has no turn cap, no env_pass and
 # no metrics stream, so the fair-arms invariant does not fit; test_paired_arms_* pins its own.
@@ -122,13 +133,23 @@ def verify_env(workdir):
     env["GIT_CONFIG_SYSTEM"] = "/dev/null"
     return env
 
+# Tasks graded by the tree-sitter verifiers in bench/verify_ast (B26, chela#1100). Listed here, not
+# imported: importing verify_ast is cheap but the wheels must not load in the driver process.
+# f1 is not here: compare.py does not cover it yet, so its regex verifier still grades it.
+AST_TASKS = ("s3", "b4")
+AST_CLI = Path(__file__).resolve().parent / "verify_ast" / "cli.py"
+AST_SOURCES = ("verify_ast", "ast-wheels.sha256")  # the grader's identity, hashed into task_sha256
+
+
 def load_task(path: Path) -> dict:
     t = yaml.safe_load(path.read_text())
     for req in ("id", "prompt"):
         if req not in t:
             _die(f"task {path}: missing required field '{req}'")
-    if "verify_cmd" not in t and "verify_script" not in t:
-        _die(f"task {path}: needs verify_cmd or verify_script")
+    if "verify_cmd" not in t and "verify_script" not in t and "verify_ast" not in t:
+        _die(f"task {path}: needs verify_cmd, verify_script or verify_ast")
+    if "verify_ast" in t and t["verify_ast"] not in AST_TASKS:
+        _die(f"task {path}: verify_ast {t['verify_ast']!r} is not one of {', '.join(AST_TASKS)}")
     for f in t.get("allowed_edits") or []:
         if not isinstance(f, str):
             _die(f"task {path}: allowed_edits entry {f!r} is not a path")
@@ -602,6 +623,24 @@ def extract_metrics(kind, events, secrets=None):
         m["metrics_missing"] = True
     return m
 
+CODEX_USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
+
+
+def codex_usage(turns):
+    """Sum of the `usage` of codex `turn.completed` events, or None unless there is at least one
+    turn and every turn carries all three counts as ints (a partial sum would be an undercount).
+    Information only: it never feeds `tokens` (the field semantics are unverified, B26)."""
+    if not turns:
+        return None
+    total = dict.fromkeys(CODEX_USAGE_KEYS, 0)
+    for u in turns:
+        if not isinstance(u, dict) or any(_int(u.get(k)) is None or u[k] < 0 for k in CODEX_USAGE_KEYS):
+            return None
+        for k in CODEX_USAGE_KEYS:
+            total[k] += u[k]
+    return {**total, "turns": len(turns)}
+
+
 def cost_unpriced_expected(m):
     """True when the ONLY thing wrong with a chela-codex record's metrics is that every call was
     unpriced (the model has no entry in chela's price table): tokens and calls are present, no
@@ -808,7 +847,20 @@ def fixture_digest(root: Path):
     return h.hexdigest(), None
 
 
-TASK_DIGEST_KEYS = ("prompt", "verify_cmd", "verify_script", "allowed_edits", "fixture")
+TASK_DIGEST_KEYS = ("prompt", "verify_cmd", "verify_script", "verify_ast", "allowed_edits", "fixture")
+
+
+def ast_sources_sha256(root: Path) -> str:
+    """sha256 over the AST verifier package (every .py, path and bytes) and the wheel pin file: a
+    changed rule or a changed parser changes the task identity, as a changed verify_script does."""
+    h = hashlib.sha256()
+    try:
+        files = sorted((root / "verify_ast").glob("*.py")) + [root / "ast-wheels.sha256"]
+        for f in files:
+            h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    except OSError as e:
+        return f"unreadable:{type(e).__name__}"
+    return h.hexdigest()
 
 
 def task_digest(task: dict, bench_root: Path = None) -> str:
@@ -823,6 +875,8 @@ def task_digest(task: dict, bench_root: Path = None) -> str:
             ident["verify_script_sha256"] = hashlib.sha256((root / vs).read_bytes()).hexdigest()
         except OSError as e:  # run_one fails the run on it later; the digest still differs
             ident["verify_script_sha256"] = f"unreadable:{type(e).__name__}"
+    if task.get("verify_ast"):
+        ident["verify_ast_sha256"] = ast_sources_sha256(bench_root or Path(__file__).resolve().parent)
     blob = json.dumps(ident, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -986,19 +1040,25 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         heartbeat_ts = []
         metric_events = []  # only the few event types extract_metrics reads
         stream_parse_errors = 0
-        for line in raw_stream.decode("utf-8", errors="replace").splitlines():
+        noise_lines, parse_samples, codex_turns, parsed_events = 0, [], [], 0
+        stream_kind = STREAM_KIND.get(harness, "json")
+        for line in ([] if stream_kind == "plain"
+                     else raw_stream.decode("utf-8", errors="replace").splitlines()):
             line = line.strip()
             if not line:
                 continue
             try:
                 ev = json.loads(line)
                 kind = ev.get("type")
+                parsed_events += 1
                 if kind and isinstance(kind, str):
                     kind = redact_then_clip(kind, 64, secrets)  # cap key length; prevent SUT-controlled key explosion
                     if kind in event_counts or len(event_counts) < 100:  # allow existing keys past cap
                         event_counts[kind] = event_counts.get(kind, 0) + 1
                 if kind in METRIC_EVENTS:
                     metric_events.append(ev)
+                if stream_kind == "jsonl" and kind == "turn.completed":
+                    codex_turns.append(ev.get("usage"))
                 if kind == "heartbeat" and "ts" in ev:
                     ts_val = ev["ts"]
                     # bool is a subclass of int; range clamp rejects inf/nan floats and oversized ints
@@ -1006,11 +1066,25 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                     if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and 0 <= ts_val <= 4e9:
                         heartbeat_ts.append(ts_val)
             except (ValueError, AttributeError, TypeError, RecursionError):
+                # merged stderr is noise, unless it holds an event opener (interleaved with stderr)
+                if stream_kind == "jsonl" and not line.startswith("{") and '{"type"' not in line:
+                    noise_lines += 1  # merged stderr, not a broken event
+                    continue
                 stream_parse_errors += 1
+                if len(parse_samples) < PARSE_SAMPLES_MAX:  # which lines fail, redacted and clipped
+                    parse_samples.append(redact_then_clip(line, PARSE_SAMPLE_CLIP, secrets))
         if event_counts:
             rec["stream_event_counts"] = event_counts
         if stream_parse_errors:
             rec["stream_parse_errors"] = stream_parse_errors
+            rec["stream_parse_error_samples"] = parse_samples
+        if noise_lines:
+            rec["stream_noise_lines"] = noise_lines
+        if stream_kind == "jsonl" and not parsed_events:
+            rec["stream_no_events"] = True  # a declared JSON stream that yielded no event
+        usage = codex_usage(codex_turns)
+        if usage:
+            rec["codex_usage"] = usage
         if len(heartbeat_ts) >= 2:
             heartbeat_ts.sort()
             max_gap = max(heartbeat_ts[i+1] - heartbeat_ts[i] for i in range(len(heartbeat_ts)-1))
@@ -1078,6 +1152,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 # (chela's .sandbox-home/ npm cache alone often holds more than 20)
                 rec["scope_exempt_changes"] = exempted[:20]
                 rec["scope_exempt_count"] = len(exempted)
+                # per-category totals, so a set the sample truncates is still accounted for (B26)
+                rec["scope_exempt_summary"] = summarize_exempt(exempted, exempt)
             changed = {f for f in changed if not _is_exempt(f, post)}
             violations = changed - set(allowed)
             for f in changed & set(allowed):
@@ -1112,7 +1188,31 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         if removed:
             rec["scope_exempt_removed"] = removed
         vs = task.get("verify_script")
-        if vs:
+        if task.get("verify_ast"):
+            # the AST verifier runs in the same offline sandbox as a verify_script, with the bench
+            # tree (verifier code and wheels) bound read-only; exit 0 accept, 1 reject, 2 no verdict
+            bench_root = AST_CLI.resolve().parent.parent
+            vcmd = [sys.executable, "-I", str(AST_CLI), task["verify_ast"]]
+            if sandbox_available() and harness != "dummy":
+                vcmd = sandbox_cmd(vcmd, workdir, net=False, extra_ro=[bench_root] + ([] if sys.prefix.startswith("/usr") else [sys.prefix]))
+            try:
+                v = subprocess.run(vcmd, cwd=workdir, env=verify_env(workdir),
+                                   capture_output=True, timeout=300)
+                vout = v.stdout.decode("utf-8", errors="replace")
+                detail = (vout + v.stderr.decode("utf-8", errors="replace")).strip()
+                if detail:
+                    rec["verify_detail"] = redact_then_clip(detail, VERIFY_DETAIL_CLIP, secrets)
+                # exit 0 / 1 is a verdict only with its own marker as the first stdout line: a
+                # bwrap or interpreter failure that exits 1 is no verdict (B26 review)
+                marker = {0: "VERDICT: accept", 1: "VERDICT: reject"}.get(v.returncode)
+                if marker and vout.startswith(marker):
+                    rec["verify"] = "exit0" if v.returncode == 0 else "exit1"
+                    rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
+                else:  # no verdict: inconclusive for the report, never a quiet fail
+                    rec["verify"], rec["passed"] = "VERIFY_ERROR", False
+            except subprocess.TimeoutExpired:
+                rec["verify"] = "VERIFY_TIMEOUT"; rec["passed"] = False
+        elif vs:
             bench_root = Path(__file__).resolve().parent
             script = (bench_root / vs).resolve()
             if not script.is_relative_to(bench_root) or "fixtures" in script.parts:

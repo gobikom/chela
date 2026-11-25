@@ -44,7 +44,7 @@ import sys
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
-from scope_exempt import arm_prefixes, is_scope_exempt
+from scope_exempt import arm_prefixes, exempt_categories, is_scope_exempt
 
 DEFAULT_ARMS = ["claude-code", "chela-native", "chela-glm"]
 # A delta is labelled only for a pair that differs in exactly one known thing.
@@ -76,7 +76,8 @@ INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harn
              "scope_exempt_removed", "mcp_server_count", "metrics_source", "api_calls_kind", "permission_denials", "traceback", "edit_diff_withheld",
              "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep",
              "auth_writeback", "cost_unpriced_expected", "metrics_unavailable",
-             "turn_cap_unsupported"}
+             "turn_cap_unsupported", "scope_exempt_summary", "stream_noise_lines",
+             "stream_parse_error_samples", "codex_usage", "verify_detail"}
 
 
 def _set(label):
@@ -139,20 +140,53 @@ def _model_reported(v, r):
     return None if type(v) is type(m) and v == m else f"model_reported={v}"
 
 
+def _summary_proves(r):
+    """scope_exempt_summary accounts for every exempt change of the run: a dict of non-negative ints
+    whose keys are all categories exempt for this arm and whose total is scope_exempt_count. Then a
+    sample cut at 20 hides nothing the summary does not name (B26, chela#1103 item 3)."""
+    s, n = r.get("scope_exempt_summary"), r.get("scope_exempt_count")
+    if not isinstance(s, dict) or not _int(n) or not s:
+        return False
+    allowed = exempt_categories(arm_prefixes(r.get("harness")))
+    return all(k in allowed and _int(c) and c >= 0 for k, c in s.items()) and sum(s.values()) == n
+
+
+def _exempt_unaccounted(v, r):
+    """True when a recorded exempt change is not shown to be exempt: the sample holds one outside
+    the declared list, or it is truncated (or its count missing) and the summary cannot prove the rest."""
+    v = v or []
+    if any(not is_scope_exempt(f, arm_prefixes(r.get("harness"))) for f in v):
+        return True
+    n = r.get("scope_exempt_count")
+    if n is None:
+        return bool(v)
+    return n > len(v) and not _summary_proves(r)
+
+
 def _exempt_changes(v, r):
     # changes the scope check skipped: a by-product run.py declares for this arm
     # (scope_exempt.py: the arm's own state dirs, __pycache__, node_modules/.vitest-cache) is
     # normal; any other recorded change is surfaced. The list is a sample of scope_exempt_count
     # changes (load() checks both types, and no duplicates): a change the sample does not show,
-    # an empty or absent sample included, is unknown.
+    # an empty or absent sample included, is unknown, unless scope_exempt_summary names every
+    # category and adds up to the count.
     v = v or []
     other = [f for f in v if not is_scope_exempt(f, arm_prefixes(r.get("harness")))]
     if other:
         return f"scope_exempt_changes={len(other)}"
-    n = r.get("scope_exempt_count")
-    if n is None:
-        return "scope_exempt_changes=unknown" if v else None
-    return "scope_exempt_changes=unknown" if n > len(v) else None
+    return "scope_exempt_changes=unknown" if _exempt_unaccounted(v, r) else None
+
+
+def _removed_before_verify(v, r):
+    """run.py deletes the arm's own state dirs before verify (chela#779); verify runs with HOME at
+    the workdir and never reads them, so the deletion can only matter for a change nobody can
+    account for. It weakens the run only while the exempt set is not fully accounted for (B26)."""
+    if not v:
+        return None
+    if r.get("scope_exempt_count") is None and not r.get("scope_exempt_changes"):
+        return "scope_exempt_removed_before_verify"  # no record of what was removed
+    return "scope_exempt_removed_before_verify" if _exempt_unaccounted(
+        r.get("scope_exempt_changes"), r) else None
 
 
 def _scope_unreadable(v, r):
@@ -168,7 +202,7 @@ def _chela_skills(v, r):
 
 
 VERIFY_INCONCLUSIVE = ("VERIFY_TIMEOUT", "REJECTED_CMD", "UNREADABLE_AFTER_RUN",
-                       "EXEMPT_DIR_NOT_REMOVED")
+                       "EXEMPT_DIR_NOT_REMOVED", "VERIFY_ERROR")
 
 # Signals that a run, or a comparison, may not be fair. One table, four scopes: "run" entries
 # weaken the single record (check(value, record) -> label or None); "arm" entries take one value
@@ -194,6 +228,7 @@ WEAKENING = [
     ("stream_data_complete", "run", lambda v, r: "stream_incomplete" if v is False else None),
     ("stream_parse_errors", "run", _valued("stream_parse_errors")),
     ("stream_drain_error", "run", _set("stream_drain_error")),
+    ("stream_no_events", "run", _set("stream_no_events")),
     ("sandbox", "run", _sandbox),
     ("verify", "run", lambda v, r: f"verify={v}" if isinstance(v, str)
      and v.startswith(VERIFY_INCONCLUSIVE) else None),
@@ -206,7 +241,7 @@ WEAKENING = [
     ("fixture_sha256", "run", _known("fixture_sha256")),
     ("fixture_digest_version", "run", _digest_version),
     ("fixture_hash_incomplete", "run", _valued("fixture_hash_incomplete")),
-    ("scope_exempt_removed_before_verify", "run", _set("scope_exempt_removed_before_verify")),
+    ("scope_exempt_removed_before_verify", "run", _removed_before_verify),
     ("unserializable_keys", "run", _set("unserializable_keys")),
     ("unserializable_error", "run", _valued("unserializable_error")),
     ("infra_signature", "run", _set("infra_signature")),
@@ -297,6 +332,10 @@ def _invalid(rec):
         return "'scope_exempt_count' must be an integer >= 0"
     if n is not None and sample is not None and n < len(sample):
         return "'scope_exempt_count' is smaller than its sample 'scope_exempt_changes'"
+    summ = rec.get("scope_exempt_summary")
+    if summ is not None and (not isinstance(summ, dict) or not all(
+            isinstance(k, str) and _int(c) and c >= 0 for k, c in summ.items())):
+        return "'scope_exempt_summary' must be an object of counts >= 0"
     su, sn = rec.get("scope_unreadable"), rec.get("scope_unreadable_count")
     if su is not None and (not isinstance(su, list) or not all(isinstance(f, str) for f in su)):
         return "'scope_unreadable' must be a list of strings"

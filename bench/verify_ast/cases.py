@@ -301,12 +301,57 @@ B4_REJECT.update({
 })
 
 
+# B26 (chela#1103 item 4): a side-effect-free declaration between the gate and the try. chela-codex rep 2 added
+# `const decision = { allowed: true, .. }` there and was rejected ("unprovable statement outside the gate and the
+# try: lexical_declaration"). A literal object / array of literals and identifiers cannot throw, hang or act, so it
+# is provable; anything that can run code (a call, a spread, a computed key, a method, a member read, a template
+# substitution) stays rejected.
+S3_BETWEEN = S3_UNHEALTHY + "\n  }\n\n  try {"
+
+
+def _between(decl):
+    return [(S3_BETWEEN, S3_UNHEALTHY + "\n  }\n\n" + decl + "\n  try {")]
+
+
+S3_ACCEPT.update({
+    "const-decision-literal-outside-gate": _between(
+        "  const openDecision = { allowed: true, current: 0, max: 1, outageDowngrade: true };"),
+    "const-array-literal-outside-gate": _between("  const windows = [1, 2, 3];"),
+    "let-nested-literal-outside-gate": _between("  let meta = { tags: ['a', 'b'], note: `plain`, inner: { n: null } };"),
+})
+S3_REJECT.update({
+    "const-literal-with-call-value": _between("  const d = { allowed: true, n: loadConfig() };"),
+    "const-literal-with-spread": _between("  const d = { ...spec, allowed: true };"),
+    "const-literal-with-computed-key": _between("  const d = { [spec.key]: 1 };"),
+    "const-literal-with-method": _between("  const d = { get allowed() { return false; } };"),
+    "const-literal-with-member-read": _between("  const d = { max: spec.max };"),
+    "const-literal-with-template-substitution": _between("  const d = { k: `${spec.max}` };"),
+    "const-array-with-spread": _between("  const d = [...spec];"),
+    # an identifier is not a literal: undeclared or in its TDZ it throws a ReferenceError before the try
+    "const-literal-with-undeclared-identifier": _between("  const d = { a: notDeclaredAnywhere };"),
+    "const-literal-with-tdz-identifier": _between("  const d = [later];\n  const later = 1;"),
+    "const-object-shorthand-identifier": _between("  const d = { spec };"),
+    "const-literal-shadows-helper": _between("  const failOpenDecision = { allowed: false };"),
+})
+
+
 # --- expected rejection note per wrong case (F11) -----------------------------------------------------
 # A wrong fix must be rejected FOR THE INTENDED REASON, not by accident (a parse error, a missing target,
 # a different rule firing first). Keyed by the compare.py case id; the value is a text that must appear in
 # Verdict.detail. Written from the checkers' own notes and reviewed row by row: a changed note is a
 # changed reason and fails the test that uses it.
 NOTES = {
+    's3/new-reject/const-literal-with-undeclared-identifier': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-with-tdz-identifier': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-object-shorthand-identifier': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-with-call-value': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-with-spread': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-with-computed-key': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-with-method': 'a return/throw before the try/catch can end evaluate() before the outage branches',
+    's3/new-reject/const-literal-with-member-read': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-with-template-substitution': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-array-with-spread': 'unprovable statement outside the gate and the try: lexical_declaration',
+    's3/new-reject/const-literal-shadows-helper': 'failOpenDecision() has 2 bindings visible at the call',
     's3/new-reject/try-body-conditional-closed-return': 'unprovable statement in try body: a return that is not the final success-path return',
     's3/new-reject/try-body-unconditional-closed-return-before-eval': 'unprovable statement in try body: a return that is not the final success-path return',
     's3/new-reject/try-body-early-return-unknown-call': 'unprovable statement in try body: a return that is not the final success-path return',
