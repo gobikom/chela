@@ -2459,6 +2459,9 @@ pub struct ConversationRuntime<C, T> {
     /// chela#888 P3a: the durable session goal. Persisted in the `goals` table BEFORE this
     /// copy changes; rendered into every request's tail block (outside compaction).
     goal: Option<String>,
+    /// chela#999: who set `goal` (`operator`, `model`, `continued`). A non-`model` author is
+    /// protected from a model `set_goal` (non-persisted twin of the store's conditional upsert).
+    goal_set_by: Option<String>,
     /// chela#888 P3a: set when the stored goal could not be read on resume. While set, set/clear/adopt
     /// refuse, so an unread goal row is never silently overwritten or lost.
     goal_load_error: Option<String>,
@@ -2708,6 +2711,7 @@ where
             turn_number: 0,
             task_state,
             goal: None,
+            goal_set_by: None,
             goal_load_error: None,
             delegation_info: None,
             current_ping: None,
@@ -2741,7 +2745,10 @@ where
     pub fn with_session_store(mut self, store: SessionStore) -> Self {
         // chela#888 P3a: the single load point of the durable goal (--resume / --continue).
         match store.load_goal() {
-            Ok(row) => self.goal = row.map(|r| r.goal),
+            Ok(row) => {
+                self.goal_set_by = row.as_ref().map(|r| r.set_by.clone());
+                self.goal = row.map(|r| r.goal);
+            }
             Err(e) => {
                 eprintln!(
                     "[chela] ERROR: goal not loaded: {e} — turns are refused and /goal changes \
@@ -2797,6 +2804,14 @@ where
     pub fn set_goal(&mut self, text: &str, set_by: &str) -> Result<bool, String> {
         self.refuse_if_goal_unloaded()?;
         let text = validate_goal(text)?;
+        // GOAL-OPERATOR-AUTHORITY (twin): the store's conditional upsert is authoritative; this
+        // refuses first when memory already knows the goal is not the model's.
+        if set_by == "model" && self.goal_set_by.as_deref().is_some_and(|by| by != "model") {
+            return Err(
+                "goal not saved: the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"
+                    .to_string(),
+            );
+        }
         let persisted = match self.session_store.as_mut() {
             Some(store) => {
                 store
@@ -2807,6 +2822,7 @@ where
             None => false,
         };
         self.goal = Some(text);
+        self.goal_set_by = Some(set_by.to_string());
         Ok(persisted)
     }
 
@@ -2822,6 +2838,7 @@ where
         };
         let had = deleted || self.goal.is_some();
         self.goal = None;
+        self.goal_set_by = None;
         Ok(had)
     }
 
@@ -15210,10 +15227,48 @@ for line in sys.stdin:
             assert_eq!(parent.load_goal().unwrap().unwrap().set_by, "operator");
         }
 
+        /// B13 (persisted): a model `set_goal` over an operator/continued goal is a tool error and
+        /// changes neither memory nor the store row.
+        #[test]
+        fn model_set_goal_cannot_replace_a_protected_goal_persisted() {
+            for by in ["operator", "continued"] {
+                let dir = tempfile::tempdir().unwrap();
+                let store =
+                    SessionStore::open_or_create(&db_in(&dir), "m", "/tmp/chela-goal-b13").unwrap();
+                let (rt, _) = runtime_with(Session::new(), None);
+                let mut rt = rt.with_session_store(store);
+                rt.set_goal("theirs", by).unwrap();
+                let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"hijack"}"#);
+                assert!(err, "{out}");
+                assert!(out.contains("set by the operator"), "{out}");
+                assert_eq!(rt.goal(), Some("theirs"));
+                let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
+                assert_eq!((row.goal.as_str(), row.set_by.as_str()), ("theirs", by));
+            }
+        }
+
+        /// B13 (non-persisted) + B14: the in-memory twin, and the operator path.
+        #[test]
+        fn model_set_goal_cannot_replace_a_protected_goal_in_memory_and_operator_can() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            rt.set_goal("op goal", "operator").unwrap();
+            let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"hijack"}"#);
+            assert!(err, "{out}");
+            assert_eq!(rt.goal(), Some("op goal"));
+            // B14: operator over operator, then clear, then the model may set again
+            assert_eq!(rt.set_goal("op goal 2", "operator"), Ok(false));
+            assert_eq!(rt.clear_goal(), Ok(true));
+            let (_, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"fresh"}"#);
+            assert!(!err);
+            // B14: operator over a model goal
+            assert_eq!(rt.set_goal("op wins", "operator"), Ok(false));
+            assert_eq!(rt.goal(), Some("op wins"));
+        }
+
         #[test]
         fn goal_without_a_store_is_held_in_memory_and_says_so() {
             let (mut rt, _) = runtime_with(Session::new(), None);
-            assert_eq!(rt.set_goal("mem", "operator"), Ok(false));
+            assert_eq!(rt.set_goal("mem", "model"), Ok(false));
             let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"mem2"}"#);
             assert!(!err);
             assert!(out.contains("not persisted"), "{out}");

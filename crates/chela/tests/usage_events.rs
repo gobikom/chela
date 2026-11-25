@@ -1536,3 +1536,112 @@ fn text_session_total_keeps_restored_unknown_spend() {
         );
     }
 }
+
+// ---- chela#999 PR-4a: SESSION-SELECT-PROOF / GOAL-LOAD-FAILCLOSED wired through the binary ----
+
+/// Seeds one persisted session for the sandbox cwd with a one-shot run, then returns the db.
+fn seed_session(root: &std::path::Path, tag: &str, result: &str) -> std::path::PathBuf {
+    let args = ["-p", "hi", "--result", result];
+    let (_, err, code) = run_in(root, MODEL, tag, vec![text(CACHED)], &args, "");
+    assert_eq!(code, Some(0), "seed stderr:\n{err}");
+    root.join("chela-home/sessions.db")
+}
+
+fn sql(db: &std::path::Path, statement: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(statement)
+        .unwrap();
+}
+
+const LIVE_OWNER: &str = "UPDATE sessions SET owner_token='other-process', heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ','now');";
+
+fn assert_refused(evs: &[Value], err: &str, code: Option<i32>, want: &str, reason: &str) {
+    assert_eq!(code, Some(2), "exit code (PolicyBlock); stderr:\n{err}");
+    let e = evs
+        .iter()
+        .find(|e| e["type"] == "error" && e["fatal"] == true)
+        .unwrap_or_else(|| panic!("no fatal error event in {evs:?}\nstderr:\n{err}"));
+    assert_eq!(e["code"], want, "{e}");
+    assert!(
+        e.to_string().contains(reason),
+        "reason {reason:?} missing from {e}"
+    );
+    assert!(
+        !evs.iter().any(|e| e["type"] == "provider_usage"),
+        "no provider call before the refusal: {evs:?}"
+    );
+}
+
+#[test]
+fn resume_refuses_a_live_owned_session_that_has_a_goal() {
+    let root = std::env::temp_dir().join(format!("chela-999-sel-goal-{}", std::process::id()));
+    let (dir, result) = result_dir("sel-goal");
+    let db = seed_session(&root, "sel-goal", &result);
+    sql(
+        &db,
+        &format!("{LIVE_OWNER} INSERT INTO goals (session_id, goal, set_by) SELECT id, 'keep me', 'operator' FROM sessions;"),
+    );
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "sel-goal",
+        vec![text(CACHED)],
+        &["--interactive", "--resume"],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_refused(&evs, &err, code, "session-select-failed", "has a goal");
+}
+
+#[test]
+fn proactive_resume_refuses_a_live_owned_session_with_budget_state() {
+    let root = std::env::temp_dir().join(format!("chela-999-sel-pro-{}", std::process::id()));
+    let (dir, result) = result_dir("sel-pro");
+    let db = seed_session(&root, "sel-pro", &result);
+    sql(
+        &db,
+        &format!("{LIVE_OWNER} INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, updated_at) SELECT id,1,0,0,0,0,0,0,0,'done',1,1,1,'2030-01-01T00:00:00Z' FROM sessions;"),
+    );
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "sel-pro",
+        vec![text(CACHED)],
+        &["--interactive", "--resume", "--proactive"],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_refused(
+        &evs,
+        &err,
+        code,
+        "session-select-failed",
+        "proactive budget state",
+    );
+}
+
+#[test]
+fn resume_of_a_claimable_session_with_an_unreadable_goal_is_refused() {
+    let root = std::env::temp_dir().join(format!("chela-999-sel-load-{}", std::process::id()));
+    let (dir, result) = result_dir("sel-load");
+    let db = seed_session(&root, "sel-load", &result);
+    // a goals table the host cannot read (no `set_by` column): load_goal errors at resume
+    sql(
+        &db,
+        "DROP TABLE goals; CREATE TABLE goals (session_id TEXT PRIMARY KEY, goal TEXT);",
+    );
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "sel-load",
+        vec![text(CACHED)],
+        &["--interactive", "--resume"],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_refused(&evs, &err, code, "goal-load-failed", "goal");
+}

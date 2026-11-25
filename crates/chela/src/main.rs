@@ -22,7 +22,7 @@ use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chela_context::{ModelTable, SessionStore};
+use chela_context::{ModelTable, Selected, SessionStore};
 use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
@@ -4009,6 +4009,7 @@ fn build_runtime_with_emitter(
         &store_path,
         &model_for_pricing,
         &cwd_str,
+        options.proactive,
     )
     .map_err(|m| fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m))?;
     let mut resumed_completed_count = 0_u32;
@@ -4027,16 +4028,25 @@ fn build_runtime_with_emitter(
                     (state.session, state.turn_number)
                 }
                 Err(error) => {
-                    fresh_allowed(
-                        "session load",
-                        store
-                            .load_goal()
-                            .map(|g| g.is_some())
-                            .map_err(|e| format!("{e}; load error: {error}")),
-                    )
-                    .map_err(|m| {
-                        fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m)
-                    })?;
+                    match store.fresh_guard(options.proactive) {
+                        Ok(None) => {}
+                        Ok(Some(reason)) => {
+                            return Err(fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "session-select-failed",
+                                &format!("session load: {reason}; load error: {error}"),
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "session-select-failed",
+                                &format!("session load: cannot prove that the named session has no goal or proactive budget ({e}; load error: {error}); repair the session database or start without --resume/--continue"),
+                            ));
+                        }
+                    }
                     eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
                     session_store =
                         open_fresh_session_store(&store_path, &model_for_pricing, &cwd_str);
@@ -7360,6 +7370,8 @@ fn open_fresh_session_store(path: &Path, model: &str, cwd: &str) -> Option<Sessi
 }
 
 /// Pick the session store (F0-F4). Returns `(store, resumed)`; `--resume` wins over `--continue`.
+/// SESSION-SELECT-PROOF: the store selects, claims or proves-and-replaces in ONE transaction;
+/// `proactive` also requires that the replaced session has no proactive budget row.
 fn select_session_store(
     persist: bool,
     resume: bool,
@@ -7367,6 +7379,7 @@ fn select_session_store(
     path: &Path,
     model: &str,
     cwd: &str,
+    proactive: bool,
 ) -> Result<(Option<SessionStore>, bool), String> {
     if !persist || !(resume || continue_latest) {
         return Ok((
@@ -7377,20 +7390,17 @@ fn select_session_store(
         ));
     }
     let site = if resume { "--resume" } else { "--continue" };
-    match SessionStore::resume_latest(path, cwd) {
-        Ok(Some(store)) => return Ok((Some(store), true)),
-        Ok(None) => {
-            fresh_allowed(
-                site,
-                SessionStore::latest_has_goal(path, cwd).map_err(|e| e.to_string()),
-            )?;
-            eprintln!("[chela] WARNING: no resumable session found — starting fresh");
+    match SessionStore::select_for_resume(path, cwd, model, proactive) {
+        Ok(Selected::Resumed(store)) => Ok((Some(store), true)),
+        Ok(Selected::Fresh(store)) => {
+            eprintln!("[chela] WARNING: no resumable session available (none found, or the latest is in use by another live chela process and holds no goal) — starting fresh");
+            Ok((Some(store), false))
         }
-        Err(error) => {
-            fresh_allowed(site, Err(error.to_string()))?;
-        }
+        Ok(Selected::Refused(reason)) => Err(format!("{site}: {reason}")),
+        Err(error) => Err(format!(
+            "{site}: session selection failed: cannot prove that no goal or proactive budget would be dropped ({error}); repair the session database or start without --resume/--continue"
+        )),
     }
-    Ok((open_fresh_session_store(path, model, cwd), false))
 }
 
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
@@ -10424,7 +10434,20 @@ truncated-stream gap"
         d.join(if bad { "f/s.db" } else { "s.db" })
     }
     fn sel(p: &std::path::Path, resume: bool) -> Result<(bool, bool), String> {
-        select_session_store(true, resume, !resume, p, "m", SC).map(|(s, r)| (s.is_some(), r))
+        select_session_store(true, resume, !resume, p, "m", SC, false)
+            .map(|(s, r)| (s.is_some(), r))
+    }
+    fn sel_p(p: &std::path::Path) -> Result<(bool, bool), String> {
+        select_session_store(true, true, false, p, "m", SC, true).map(|(s, r)| (s.is_some(), r))
+    }
+    fn proactive_row(p: &std::path::Path, id: &str, closed: Option<&str>) {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .execute(
+                "INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, updated_at) VALUES (?1,0,0,0,0,0,0,0,0,?2,1,1,1,'2030-01-01T00:00:00Z')",
+                rusqlite::params![id, closed],
+            )
+            .unwrap();
     }
     fn live(p: &std::path::Path, goal: bool) -> SessionStore {
         let mut s = SessionStore::open_or_create(p, "m", SC).unwrap();
@@ -10454,11 +10477,11 @@ truncated-stream gap"
     #[test]
     fn select_plain_start_is_fresh() {
         let p = db("plain", false);
-        assert!(select_session_store(true, false, false, &p, "m", SC)
+        assert!(select_session_store(true, false, false, &p, "m", SC, false)
             .unwrap()
             .0
             .is_some());
-        assert!(select_session_store(false, true, false, &p, "m", SC)
+        assert!(select_session_store(false, true, false, &p, "m", SC, false)
             .unwrap()
             .0
             .is_none());
@@ -10501,24 +10524,32 @@ truncated-stream gap"
             .unwrap_err()
             .contains("cannot prove"));
     }
+    // B7/B8: under --proactive a live-owned row with a proactive_state row (open or closed)
+    // refuses; without --proactive the same row falls back fresh.
     #[test]
-    fn fresh_after_state_load_failure_needs_no_goal() {
-        // F5 feeds the verdict from the resumed store's own `load_goal()`.
+    fn select_proactive_resume_refuses_live_owned_proactive_row() {
+        for closed in [None, Some("done")] {
+            let p = db("p7", false);
+            let l = live(&p, false);
+            proactive_row(&p, l.session_id(), closed);
+            let e = sel_p(&p).unwrap_err();
+            assert!(e.starts_with("--resume") && e.contains("proactive"), "{e}");
+            assert_eq!(sel(&p, true), Ok((true, false)), "B8: no --proactive");
+        }
+    }
+    // B9: the load-error site asks the claimed store's own guard.
+    #[test]
+    fn load_error_site_guard_checks_goal_and_proactive() {
         let p = db("f5", false);
         let mut s = live(&p, false);
-        let v = |s: &SessionStore| {
-            fresh_allowed(
-                "load",
-                s.load_goal()
-                    .map(|g| g.is_some())
-                    .map_err(|e| e.to_string()),
-            )
-        };
-        assert!(v(&s).is_ok());
+        assert_eq!(s.fresh_guard(true).unwrap(), None);
+        proactive_row(&p, s.session_id(), None);
+        assert!(s.fresh_guard(true).unwrap().is_some());
+        assert_eq!(s.fresh_guard(false).unwrap(), None);
         s.set_goal("keep me", "operator").unwrap();
-        assert!(v(&s).is_err());
+        assert!(s.fresh_guard(false).unwrap().is_some());
         drop_table(&p, "goals");
-        assert!(v(&s).unwrap_err().contains("cannot prove"));
+        assert!(s.fresh_guard(false).is_err());
     }
     #[test]
     fn fresh_at_chain_depth_needs_no_goal() {

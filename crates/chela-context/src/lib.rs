@@ -42,8 +42,8 @@ pub use session::{
     MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
 pub use store::{
-    ArchivedTaskRecord, ContinueContext, GoalRow, ResumedState, SearchResult, SessionStore,
-    SessionSummary, StoreError,
+    ArchivedTaskRecord, ContinueContext, GoalRow, ResumedState, SearchResult, Selected,
+    SessionStore, SessionSummary, StoreError,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,

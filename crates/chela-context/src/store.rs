@@ -44,6 +44,8 @@ pub enum StoreError {
     Sql(rusqlite::Error),
     Session(SessionError),
     OwnershipLost,
+    /// A model `set_goal` tried to replace a goal the operator (or a parent session) set.
+    GoalProtected,
 }
 
 impl Display for StoreError {
@@ -52,6 +54,7 @@ impl Display for StoreError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Sql(e) => write!(f, "{e}"),
             Self::Session(e) => write!(f, "{e}"),
+            Self::GoalProtected => write!(f, "the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"),
             Self::OwnershipLost => write!(f, "session ownership was taken by another chela process (heartbeat lapsed >120s) — this session's persistence is now read-only"),
         }
     }
@@ -103,6 +106,18 @@ pub struct ResumedState {
     pub spend: Option<Spend>,
 }
 
+/// Outcome of [`SessionStore::select_for_resume`].
+pub enum Selected {
+    /// The latest session for the cwd was claimed.
+    Resumed(SessionStore),
+    /// The latest session was busy but proven goal-free (and, when asked, proactive-free); a
+    /// new session row replaced it in the same transaction.
+    Fresh(SessionStore),
+    /// A fresh replacement is not allowed; the text names the session and the reason. An
+    /// empty text means "no resumable session" for the `resume_latest` wrapper.
+    Refused(String),
+}
+
 pub struct SessionStore {
     db: Connection,
     db_path: PathBuf,
@@ -147,48 +162,92 @@ impl SessionStore {
         Ok(store)
     }
 
+    /// The session `--resume`/`--continue` would take for `cwd`, if it is free. A wrapper over
+    /// the single-transaction select that never inserts a fresh row.
     pub fn resume_latest(path: &Path, cwd: &str) -> Result<Option<Self>> {
-        #[cfg(unix)]
-        let _umask_guard = UmaskGuard::restrictive();
-        ensure_private_parent(path)?;
-        let db = Connection::open(path)?;
-        init_db(&db)?;
-        let row: Option<String> = db
-            .query_row(
-                "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC LIMIT 1",
-                [cwd],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = row else {
-            return Ok(None);
-        };
-        let owner_token = make_token();
-        db.execute(
-            "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
-            params![owner_token, id],
-        )?;
-        if db.changes() != 1 {
-            return Ok(None);
+        match Self::select_inner(path, cwd, "", false, false)? {
+            Selected::Resumed(store) => Ok(Some(store)),
+            Selected::Refused(_) => Ok(None),
+            Selected::Fresh(_) => unreachable!("resume_latest passes allow_fresh=false"),
         }
-        let mut store = Self::from_existing(db, path.to_path_buf(), id, owner_token);
-        store.start_heartbeat();
-        Ok(Some(store))
     }
 
-    /// SESSION-SELECT-FAILCLOSED proof: does the session `resume_latest` would pick for `cwd`
-    /// have a stored goal? No session row -> `Ok(false)`. Read-only; takes no ownership.
-    pub fn latest_has_goal(path: &Path, cwd: &str) -> Result<bool> {
+    /// SESSION-SELECT-PROOF: in ONE write transaction, select the latest session for `cwd`
+    /// (`updated_at DESC, id DESC`), try to claim it, and — when the claim is refused — prove
+    /// that same row has no goal (and, with `need_no_proactive`, no `proactive_state` row)
+    /// before inserting a fresh session row. Any goal, proactive row or error refuses.
+    pub fn select_for_resume(
+        path: &Path,
+        cwd: &str,
+        model: &str,
+        need_no_proactive: bool,
+    ) -> Result<Selected> {
+        Self::select_inner(path, cwd, model, need_no_proactive, true)
+    }
+
+    fn select_inner(
+        path: &Path,
+        cwd: &str,
+        model: &str,
+        need_no_proactive: bool,
+        allow_fresh: bool,
+    ) -> Result<Selected> {
         #[cfg(unix)]
         let _umask_guard = UmaskGuard::restrictive();
         ensure_private_parent(path)?;
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         init_db(&db)?;
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goals WHERE session_id = (SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC LIMIT 1))",
-            [cwd],
-            |r| r.get(0),
-        )?)
+        let owner_token = make_token();
+        let (id, resumed) = {
+            let tx = write_transaction(&mut db)?;
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    [cwd],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = &row {
+                tx.execute(
+                    "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
+                    params![owner_token, id],
+                )?;
+                if tx.changes() == 1 {
+                    tx.commit()?;
+                    (id.clone(), true)
+                } else {
+                    if !allow_fresh {
+                        return Ok(Selected::Refused(String::new()));
+                    }
+                    if let Some(reason) = fresh_refusal(&tx, id, need_no_proactive)? {
+                        return Ok(Selected::Refused(reason));
+                    }
+                    let fresh = insert_fresh_row(&tx, model, cwd, &owner_token)?;
+                    tx.commit()?;
+                    (fresh, false)
+                }
+            } else {
+                if !allow_fresh {
+                    return Ok(Selected::Refused(String::new()));
+                }
+                let fresh = insert_fresh_row(&tx, model, cwd, &owner_token)?;
+                tx.commit()?;
+                (fresh, false)
+            }
+        };
+        let mut store = Self::from_existing(db, path.to_path_buf(), id, owner_token);
+        store.start_heartbeat();
+        Ok(if resumed {
+            Selected::Resumed(store)
+        } else {
+            Selected::Fresh(store)
+        })
+    }
+
+    /// Why a fresh session may NOT replace THIS (already claimed) session, or `None` when it
+    /// may: it has a goal, or `need_no_proactive` and it has a `proactive_state` row.
+    pub fn fresh_guard(&self, need_no_proactive: bool) -> Result<Option<String>> {
+        fresh_refusal(&self.db, &self.session_id, need_no_proactive)
     }
 
     pub fn list(path: &Path, cwd: Option<&str>) -> Result<Vec<SessionSummary>> {
@@ -328,12 +387,22 @@ impl SessionStore {
     /// Nothing is committed when this process no longer owns the session.
     pub fn set_goal(&mut self, goal: &str, set_by: &str) -> Result<()> {
         let tx = write_transaction(&mut self.db)?;
-        tx.execute(
+        // GOAL-OPERATOR-AUTHORITY: a model write only replaces a goal the model itself set,
+        // decided in the same statement as the write so a second process cannot race it.
+        let guard = if set_by == "model" {
+            " WHERE goals.set_by='model'"
+        } else {
+            ""
+        };
+        let sql = format!(
             "INSERT INTO goals (session_id, goal, set_by) VALUES (?1, ?2, ?3) \
              ON CONFLICT(session_id) DO UPDATE SET goal=excluded.goal, set_by=excluded.set_by, \
-             status='active', base_commit=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
-            params![self.session_id, goal, set_by],
-        )?;
+             status='active', base_commit=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'){guard}"
+        );
+        tx.execute(&sql, params![self.session_id, goal, set_by])?;
+        if tx.changes() == 0 {
+            return Err(StoreError::GoalProtected);
+        }
         tx.execute(
             "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
             params![self.session_id, self.owner_token],
@@ -1172,6 +1241,41 @@ fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 
+fn fresh_refusal(db: &Connection, id: &str, need_no_proactive: bool) -> Result<Option<String>> {
+    let has_goal: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goals WHERE session_id = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if has_goal {
+        return Ok(Some(format!(
+            "session {id} has a goal and a fresh session would drop it; retry when that session is free, or start without --resume/--continue"
+        )));
+    }
+    if need_no_proactive {
+        let has_proactive: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proactive_state WHERE session_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if has_proactive {
+            return Ok(Some(format!(
+                "session {id} has proactive budget state and a fresh session would reset it; retry when that session is free, or start without --resume/--continue"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn insert_fresh_row(db: &Connection, model: &str, cwd: &str, owner_token: &str) -> Result<String> {
+    let id = make_token();
+    db.execute(
+        "INSERT INTO sessions (id, created_at, updated_at, model, cwd, status, owner_token, heartbeat_at) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, 'active', ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+        params![id, model, cwd, owner_token],
+    )?;
+    Ok(id)
+}
+
 fn make_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1284,6 +1388,11 @@ mod tests {
         let cwd = "/tmp/chela-store-resume-fresh-owner";
         let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
         assert!(SessionStore::resume_latest(&path, cwd).unwrap().is_none());
+        assert_eq!(
+            count_sessions(&path),
+            1,
+            "resume_latest never inserts a row"
+        );
         drop(store);
     }
 
@@ -1609,11 +1718,11 @@ mod tests {
         assert_eq!(row.base_commit, None);
         assert_eq!(row.set_by, "operator");
         // upsert: second set replaces, still one row
-        store.set_goal("ship it better", "model").unwrap();
+        store.set_goal("ship it better", "operator").unwrap();
         let row = store.load_goal().unwrap().unwrap();
         assert_eq!(
             (row.goal.as_str(), row.set_by.as_str()),
-            ("ship it better", "model")
+            ("ship it better", "operator")
         );
         let n: i64 = store
             .db
@@ -1630,7 +1739,7 @@ mod tests {
     fn goal_write_with_foreign_owner_is_refused_and_row_unchanged() {
         let path = temp_db("goal-owner");
         let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-owner").unwrap();
-        store.set_goal("mine", "operator").unwrap();
+        store.set_goal("mine", "model").unwrap();
         let other = Connection::open(&path).unwrap();
         other
             .execute(
@@ -1717,25 +1826,214 @@ mod tests {
         );
     }
 
+    // ---- chela#999 PR-4a: SESSION-SELECT-PROOF ----
+
+    /// Two live-owned-by-this-process rows for `cwd` with identical `updated_at`.
+    fn tied_pair(name: &str, cwd: &str) -> (PathBuf, SessionStore, SessionStore) {
+        let path = temp_db(name);
+        let a = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let b = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert!(b.session_id() > a.session_id(), "tiebreak needs b > a");
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE sessions SET updated_at='2030-01-01T00:00:00Z'", [])
+            .unwrap();
+        (path, a, b)
+    }
+
+    fn free_owner(path: &Path, id: &str) {
+        Connection::open(path)
+            .unwrap()
+            .execute("UPDATE sessions SET owner_token=NULL WHERE id=?1", [id])
+            .unwrap();
+    }
+
+    fn add_proactive_row(path: &Path, id: &str, closed: Option<&str>) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, updated_at) VALUES (?1,0,0,0,0,0,0,0,0,?2,1,1,1,'2030-01-01T00:00:00Z')",
+                params![id, closed],
+            )
+            .unwrap();
+    }
+
+    fn count_sessions(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap()
+    }
+
     #[test]
-    fn latest_has_goal_reads_the_latest_session() {
-        let (path, cwd) = (temp_db("latest-goal"), "/tmp/chela-latest-goal");
-        assert!(!SessionStore::latest_has_goal(&path, cwd).unwrap());
-        let mut old = SessionStore::open_or_create(&path, "m", cwd).unwrap();
-        old.set_goal("g", "operator").unwrap();
-        let new = SessionStore::open_or_create(&path, "m", cwd).unwrap();
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let at = |id: &str, t: &str| {
-            db.execute("UPDATE sessions SET updated_at=?1 WHERE id=?2", [t, id])
-                .unwrap()
+    fn select_b1_no_row_is_fresh() {
+        let path = temp_db("sel-b1");
+        match SessionStore::select_for_resume(&path, "/tmp/sel-b1", "m", false).unwrap() {
+            Selected::Fresh(s) => assert_eq!(count_sessions(&path), 1, "{}", s.session_id()),
+            _ => panic!("expected Fresh"),
+        }
+    }
+
+    #[test]
+    fn select_b2_free_row_is_claimed() {
+        let (path, cwd) = (temp_db("sel-b2"), "/tmp/sel-b2");
+        let id = {
+            let s = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            s.session_id().to_string()
         };
-        at(old.session_id(), "2000-01-01T00:00:00Z");
-        at(new.session_id(), "2001-01-01T00:00:00Z");
-        assert!(!SessionStore::latest_has_goal(&path, cwd).unwrap());
-        at(old.session_id(), "2002-01-01T00:00:00Z");
-        assert!(SessionStore::latest_has_goal(&path, cwd).unwrap());
+        match SessionStore::select_for_resume(&path, cwd, "m", true).unwrap() {
+            Selected::Resumed(s) => assert_eq!(s.session_id(), id),
+            _ => panic!("expected Resumed"),
+        }
+        assert_eq!(count_sessions(&path), 1);
+    }
+
+    #[test]
+    fn select_b3_busy_clean_row_is_fresh_in_the_same_tx_and_old_row_untouched() {
+        let (path, cwd) = (temp_db("sel-b3"), "/tmp/sel-b3");
+        let busy = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        match SessionStore::select_for_resume(&path, cwd, "m", true).unwrap() {
+            Selected::Fresh(s) => {
+                assert_ne!(s.session_id(), busy.session_id());
+                assert_eq!(count_sessions(&path), 2);
+            }
+            _ => panic!("expected Fresh"),
+        }
+        let owner: Option<String> = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT owner_token FROM sessions WHERE id=?1",
+                [busy.session_id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(owner.is_some(), "the busy row keeps its owner");
+    }
+
+    #[test]
+    fn select_b4_busy_row_with_goal_is_refused() {
+        let (path, cwd) = (temp_db("sel-b4"), "/tmp/sel-b4");
+        let mut busy = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        busy.set_goal("g", "operator").unwrap();
+        match SessionStore::select_for_resume(&path, cwd, "m", false).unwrap() {
+            Selected::Refused(m) => assert!(m.contains(busy.session_id()), "{m}"),
+            _ => panic!("expected Refused"),
+        }
+        assert_eq!(count_sessions(&path), 1, "a refusal inserts nothing");
+    }
+
+    #[test]
+    fn select_b5_tied_updated_at_proof_is_about_the_higher_id() {
+        // `_a` stays alive: it owns the lower-id row for the whole test
+        let (path, _a, mut b) = tied_pair("sel-b5", "/tmp/sel-b5");
+        b.set_goal("g", "operator").unwrap();
+        // set_goal bumps b's updated_at; re-tie both rows
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE sessions SET updated_at='2030-01-01T00:00:00Z'", [])
+            .unwrap();
+        match SessionStore::select_for_resume(&path, "/tmp/sel-b5", "m", false).unwrap() {
+            Selected::Refused(m) => assert!(m.contains(b.session_id()), "{m}"),
+            _ => panic!("expected Refused for the higher id"),
+        }
+    }
+
+    #[test]
+    fn select_b6_tied_updated_at_claims_the_higher_id() {
+        let (path, a, b) = tied_pair("sel-b6", "/tmp/sel-b6");
+        let (a_id, b_id) = (a.session_id().to_string(), b.session_id().to_string());
+        drop(b);
+        free_owner(&path, &b_id);
+        drop(a);
+        // a is now free too; make only b free by re-owning a
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET owner_token='x', heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+                [&a_id],
+            )
+            .unwrap();
+        match SessionStore::select_for_resume(&path, "/tmp/sel-b6", "m", false).unwrap() {
+            Selected::Resumed(s) => assert_eq!(s.session_id(), b_id),
+            _ => panic!("expected Resumed"),
+        }
+    }
+
+    #[test]
+    fn select_b7_b8_proactive_row_blocks_fresh_only_under_proactive() {
+        for closed in [None, Some("done")] {
+            let (path, cwd) = (temp_db("sel-b7"), "/tmp/sel-b7");
+            let busy = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            add_proactive_row(&path, busy.session_id(), closed);
+            match SessionStore::select_for_resume(&path, cwd, "m", true).unwrap() {
+                Selected::Refused(m) => assert!(m.contains(busy.session_id()), "{m}"),
+                _ => panic!("B7: expected Refused (closed={closed:?})"),
+            }
+            assert_eq!(count_sessions(&path), 1);
+            // B8: a non-proactive run spends no budget
+            assert!(matches!(
+                SessionStore::select_for_resume(&path, cwd, "m", false).unwrap(),
+                Selected::Fresh(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn select_b9_fresh_guard_checks_the_claimed_row() {
+        let (path, cwd) = (temp_db("sel-b9"), "/tmp/sel-b9");
+        let mut s = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert_eq!(s.fresh_guard(true).unwrap(), None);
+        add_proactive_row(&path, s.session_id(), None);
+        assert!(s.fresh_guard(true).unwrap().is_some());
+        assert_eq!(s.fresh_guard(false).unwrap(), None);
+        s.set_goal("g", "operator").unwrap();
+        assert!(s.fresh_guard(false).unwrap().is_some());
+    }
+
+    #[test]
+    fn select_b10_store_error_is_an_error() {
+        let path = temp_db("sel-b10");
         std::fs::write(path.with_file_name("f"), b"x").unwrap();
-        assert!(SessionStore::latest_has_goal(&path.with_file_name("f/s.db"), cwd).is_err());
+        assert!(
+            SessionStore::select_for_resume(&path.with_file_name("f/s.db"), "/c", "m", false)
+                .is_err()
+        );
+    }
+
+    // ---- chela#999 PR-4a: GOAL-OPERATOR-AUTHORITY ----
+
+    #[test]
+    fn goal_b11_b12_model_sets_and_replaces_its_own_goal() {
+        let path = temp_db("goal-b11");
+        let mut s = SessionStore::open_or_create(&path, "m", "/tmp/goal-b11").unwrap();
+        s.set_goal("first", "model").unwrap();
+        assert_eq!(s.load_goal().unwrap().unwrap().set_by, "model");
+        s.set_goal("second", "model").unwrap();
+        assert_eq!(s.load_goal().unwrap().unwrap().goal, "second");
+    }
+
+    #[test]
+    fn goal_b13_model_cannot_replace_operator_or_continued_goal() {
+        for by in ["operator", "continued"] {
+            let path = temp_db("goal-b13");
+            let mut s = SessionStore::open_or_create(&path, "m", "/tmp/goal-b13").unwrap();
+            s.set_goal("mine", by).unwrap();
+            assert!(matches!(
+                s.set_goal("theirs", "model"),
+                Err(StoreError::GoalProtected)
+            ));
+            let row = s.load_goal().unwrap().unwrap();
+            assert_eq!((row.goal.as_str(), row.set_by.as_str()), ("mine", by));
+        }
+    }
+
+    #[test]
+    fn goal_b14_operator_replaces_model_goal_and_clear_works() {
+        let path = temp_db("goal-b14");
+        let mut s = SessionStore::open_or_create(&path, "m", "/tmp/goal-b14").unwrap();
+        s.set_goal("m", "model").unwrap();
+        s.set_goal("op", "operator").unwrap();
+        assert_eq!(s.load_goal().unwrap().unwrap().set_by, "operator");
+        assert!(s.clear_goal().unwrap());
     }
 
     #[test]
