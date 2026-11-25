@@ -3098,6 +3098,10 @@ pub struct AnthropicRuntimeClient {
     session: Option<chela_providers::agent_sdk::AgentSession>,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
+    /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
+    /// re-reads the stored OAuth token, and never `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`
+    /// (which would change billing, or fail).
+    subscription_oauth: Option<chela_kernel::OAuthConfig>,
 }
 
 impl AnthropicRuntimeClient {
@@ -3148,7 +3152,16 @@ impl AnthropicRuntimeClient {
             failed_calls: Vec::new(),
             bridge: None,
             session: None,
+            subscription_oauth: None,
         })
+    }
+
+    /// chela#1088: remember that this client's credential is the stored subscription OAuth
+    /// token, so `reload_credentials` reloads that token instead of reading the environment.
+    #[must_use]
+    pub fn with_subscription_reload(mut self, oauth: chela_kernel::OAuthConfig) -> Self {
+        self.subscription_oauth = Some(oauth);
+        self
     }
 
     #[must_use]
@@ -3277,8 +3290,12 @@ impl ApiClient for AnthropicRuntimeClient {
         // rebuild below must carry the redactor forward or the first switch
         // silently unredacts the session.
         let redactor = self.client.redactor().cloned();
-        let auth = chela_providers::resolve_startup_auth(&self.model)
-            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?;
+        let auth = match &self.subscription_oauth {
+            Some(oauth) => crate::fallback_client::subscription_bearer_auth(oauth)
+                .map_err(|message| RuntimeError::auth(format!("credential reload: {message}")))?,
+            None => chela_providers::resolve_startup_auth(&self.model)
+                .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?,
+        };
         let client = AnthropicClient::from_auth(auth)
             .with_provider_label(chela_providers::provider_name_for_model(&self.model));
         let client = if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
@@ -4683,6 +4700,110 @@ mod tests {
         reloaded.expect("reload from a rewritten store");
         assert_eq!(unchanged.as_deref(), Some(before.as_str()));
         assert_ne!(changed.as_deref(), Some(before.as_str()));
+    }
+
+    /// A hermetic subscription store: a temp `CHELA_HOME` holding an unexpired fake OAuth
+    /// token, `CLAUDE_CONFIG_HOME` pointed away from any real Claude store, and an env API
+    /// key that a wrong reload would pick up. The guards restore the environment on drop.
+    fn subscription_env(tmp: &std::path::Path, stored: Option<&str>) -> [super::TestEnvVar; 4] {
+        std::fs::create_dir_all(tmp).expect("create temp CHELA_HOME");
+        let home = super::TestEnvVar::set("CHELA_HOME", tmp);
+        let claude = super::TestEnvVar::set("CLAUDE_CONFIG_HOME", tmp.join("no-claude-store"));
+        let key = super::TestEnvVar::set("ANTHROPIC_API_KEY", "env-api-key-must-not-be-used");
+        // Neutralised so a developer's shell token cannot change what the env-reading test sees.
+        let bearer = super::TestEnvVar::set("ANTHROPIC_AUTH_TOKEN", "");
+        if let Some(token) = stored {
+            chela_providers::save_oauth_credentials(&chela_providers::OAuthTokenSet {
+                access_token: chela_providers::Credential::new(token),
+                refresh_token: None,
+                expires_at: Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        + 3600,
+                ),
+                scopes: Vec::new(),
+            })
+            .expect("stage fake oauth credentials");
+        }
+        [home, claude, key, bearer]
+    }
+
+    fn anthropic_client(auth: chela_providers::AuthSource) -> super::AnthropicRuntimeClient {
+        super::AnthropicRuntimeClient::with_auth(
+            auth,
+            "claude-sonnet-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail")
+    }
+
+    /// chela#1088: under `--auth subscription` a reload re-reads the stored OAuth token and
+    /// never swaps it for `ANTHROPIC_API_KEY` (which would change billing).
+    #[test]
+    fn subscription_reload_keeps_the_stored_token_and_ignores_the_env_key() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-sub-reload-{}", std::process::id()));
+        let _env = subscription_env(&tmp, Some("fake-oat-stored"));
+        let mut client = anthropic_client(chela_providers::AuthSource::BearerToken(
+            chela_providers::Credential::new("fake-oat-old"),
+        ))
+        .with_subscription_reload(chela_providers::anthropic_oauth_config());
+        let reloaded = client.reload_credentials();
+        let auth = client.client.auth_source().clone();
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from the stored token");
+        assert_eq!(
+            auth,
+            chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+                "fake-oat-stored"
+            ))
+        );
+    }
+
+    /// chela#1088: a subscription client whose stored token is gone fails the reload; it does
+    /// not fall back to the env key.
+    #[test]
+    fn subscription_reload_without_a_stored_token_fails_and_does_not_use_the_env_key() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-sub-gone-{}", std::process::id()));
+        let _env = subscription_env(&tmp, None);
+        let before = chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+            "fake-oat-old",
+        ));
+        let mut client = anthropic_client(before.clone())
+            .with_subscription_reload(chela_providers::anthropic_oauth_config());
+        let reloaded = client.reload_credentials();
+        let auth = client.client.auth_source().clone();
+        std::fs::remove_dir_all(&tmp).ok();
+        let error = reloaded.expect_err("no stored token");
+        assert!(error.is_auth_failure(), "{error}");
+        assert_eq!(
+            auth, before,
+            "the client keeps its token when the reload fails"
+        );
+    }
+
+    /// chela#1088: a client with no subscription origin still reloads from the environment.
+    #[test]
+    fn reload_without_a_subscription_origin_reads_the_env_key() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-env-reload-{}", std::process::id()));
+        let _env = subscription_env(&tmp, Some("fake-oat-stored"));
+        let mut client = anthropic_client(chela_providers::AuthSource::None);
+        let reloaded = client.reload_credentials();
+        let auth = client.client.auth_source().clone();
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from env");
+        assert!(
+            matches!(auth, chela_providers::AuthSource::ApiKey(_)),
+            "{auth:?}"
+        );
     }
 
     /// chela#1000 (W3): the env guard puts back what was there — the previous value, or

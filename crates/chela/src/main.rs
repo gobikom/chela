@@ -3423,12 +3423,10 @@ fn build_runtime_with_emitter(
                 // Forward guard (review, chela#247): the Claude Code request shape is keyed on
                 // the token prefix. If Anthropic ever changes the format, say so here instead
                 // of letting the operator meet the opaque 429 again.
-                if !auth.is_subscription_oauth() {
-                    eprintln!(
-                        "[auth] WARNING: stored OAuth token does not look like an Anthropic \
-                         subscription token (expected sk-ant-oat…); the request will not get \
-                         the Claude Code shape and will likely be refused (chela#247)"
-                    );
+                if let Some(warning) =
+                    chela_tools::fallback_client::subscription_token_warning(&auth)
+                {
+                    eprintln!("{warning}");
                 }
                 auth
             }
@@ -4046,6 +4044,15 @@ fn build_runtime_with_emitter(
                 allowed.clone(),
             ) {
                 Ok(client) => {
+                    // chela#1088: a reload keeps the subscription token's origin.
+                    let client = match chela_tools::fallback_client::subscription_oauth_for(
+                        &model_for_pricing,
+                        options.auth == Some(AuthChoice::Subscription),
+                        &config,
+                    ) {
+                        Some(oauth) => client.with_subscription_reload(oauth),
+                        None => client,
+                    };
                     let client = client.with_redactor(secret_redactor.clone());
                     let client = apply_bridge_and_extra_tools(client, bridge, extra_tools);
                     Box::new(client)

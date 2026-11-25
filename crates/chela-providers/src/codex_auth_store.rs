@@ -190,6 +190,38 @@ pub fn clear_for_profile(profile: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Compare-and-clear (chela#1088): re-reads the store and removes it only while it still
+/// holds `sent`, the refresh token that was just rejected. A different non-empty token means
+/// another process rotated it: the file is left alone and the fresh credential is returned.
+/// An unreadable store is an error and is never deleted, since it may hold a credential
+/// another process just wrote.
+fn clear_if_unchanged(profile: &str, sent: &str) -> Result<Option<CodexAuth>, ApiError> {
+    match load_for_profile(profile) {
+        Err(error) => Err(ApiError::Auth(format!(
+            "the refresh token was rejected (401) and the stored credential could not be \
+             re-read, so it was kept: {error}"
+        ))),
+        Ok(Some(stored)) if stored.refresh_token != sent && !stored.refresh_token.is_empty() => {
+            Ok(Some(stored))
+        }
+        Ok(_) => {
+            let _ = clear_for_profile(profile);
+            Ok(None)
+        }
+    }
+}
+
+/// Persists a refreshed credential unless the store was rotated by another process since
+/// `sent` was read, so a kept or older credential never overwrites a newer one.
+fn save_refreshed(profile: &str, sent: &str, auth: &CodexAuth) -> Result<(), ApiError> {
+    if let Some(stored) = load_for_profile(profile)? {
+        if stored.refresh_token != sent {
+            return Ok(());
+        }
+    }
+    save_for_profile(profile, auth)
+}
+
 /// Import auth from the official Codex CLI's `~/.codex/auth.json` (different
 /// on-disk shape from ours), convert, and save to the named profile.
 ///
@@ -279,7 +311,7 @@ fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
 /// session cannot be continued without a fresh login.
 pub async fn refresh_access_token(profile: &str, auth: &CodexAuth) -> Result<CodexAuth, ApiError> {
     refresh_with(
-        &refresh_http_client(REFRESH_TOTAL_TIMEOUT),
+        &refresh_http_client(REFRESH_TOTAL_TIMEOUT)?,
         CODEX_ISSUER,
         profile,
         auth,
@@ -293,13 +325,25 @@ const REFRESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// hung token endpoint hangs startup (and every later refresh) forever.
 const REFRESH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A client with connect and total timeouts; never falls back to an untimed one.
-fn refresh_http_client(total: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(REFRESH_CONNECT_TIMEOUT)
-        .timeout(total)
-        .build()
-        .unwrap_or_else(|error| panic!("could not build the refresh HTTP client: {error}"))
+/// A client with connect and total timeouts; never falls back to an untimed one. A build
+/// failure is an [`ApiError::Auth`] (chela#1088): a mid-session reload can recover from it,
+/// which a panic would not allow.
+fn refresh_http_client(total: Duration) -> Result<reqwest::Client, ApiError> {
+    client_or_auth_error(
+        reqwest::Client::builder()
+            .connect_timeout(REFRESH_CONNECT_TIMEOUT)
+            .timeout(total)
+            .build(),
+    )
+}
+
+/// Maps a client build failure to [`ApiError::Auth`].
+fn client_or_auth_error(
+    built: Result<reqwest::Client, reqwest::Error>,
+) -> Result<reqwest::Client, ApiError> {
+    built.map_err(|error| {
+        ApiError::Auth(format!("could not build the refresh HTTP client: {error}"))
+    })
 }
 
 /// Issuer-injectable body of [`refresh_access_token`] (tests point it at a
@@ -323,12 +367,23 @@ async fn refresh_with(
 
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        // Revoked refresh token: remove the dead credential so the next run
-        // reports "run `chela login codex`" instead of a bare 401. The
-        // profile is threaded in — clearing a hardcoded "default" here would
-        // delete ANOTHER profile's live credential when a non-default profile
-        // is the one whose refresh token was revoked.
-        let _ = clear_for_profile(profile);
+        // chela#1088: with a rotating refresh token, a concurrent start may have used
+        // the token we sent and saved a fresh one. That 401 is ours losing the race, not
+        // a revoked token: keep the fresh credential and use it, unless it is already
+        // expired. Revoked refresh token: remove the dead credential so the next run
+        // reports "run `chela login codex`" instead of a bare 401. The profile is
+        // threaded in: clearing a hardcoded "default" would delete ANOTHER profile's
+        // live credential.
+        if let Some(stored) = clear_if_unchanged(profile, &auth.refresh_token)? {
+            if stored.is_expired(REFRESH_SKEW_SECS) {
+                return Err(ApiError::Auth(
+                    "another process rotated the credential but the stored access token is \
+                     already expired — retry, or run `chela login codex`"
+                        .to_string(),
+                ));
+            }
+            return Ok(stored);
+        }
         return Err(ApiError::MissingCodexAuth);
     }
     if !status.is_success() {
@@ -345,7 +400,12 @@ async fn refresh_with(
         });
     }
 
-    let json: serde_json::Value = response.json().await.map_err(ApiError::Http)?;
+    let json: serde_json::Value = response.json().await.map_err(|error| {
+        ApiError::Auth(format!(
+            "refresh response was not valid JSON: {}",
+            error.without_url()
+        ))
+    })?;
     let access_token = json
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -386,8 +446,9 @@ pub async fn resolve_for_profile(profile: &str) -> Result<Option<CodexAuth>, Api
         None => return import_from_codex_cli(profile),
     };
     if auth.is_expired(REFRESH_SKEW_SECS) && !auth.refresh_token.is_empty() {
+        let sent = auth.refresh_token.clone();
         auth = refresh_access_token(profile, &auth).await?;
-        save_for_profile(profile, &auth)?;
+        save_refreshed(profile, &sent, &auth)?;
     }
     Ok(Some(auth))
 }
@@ -424,7 +485,7 @@ mod tests {
             }
         });
 
-        let http = refresh_http_client(Duration::from_millis(300));
+        let http = refresh_http_client(Duration::from_millis(300)).expect("client");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let started = Instant::now();
         let result = runtime.block_on(refresh_with(
@@ -467,7 +528,7 @@ mod tests {
             }
         });
 
-        let http = refresh_http_client(Duration::from_secs(5));
+        let http = refresh_http_client(Duration::from_secs(5)).expect("client");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let refreshed = runtime
             .block_on(refresh_with(
@@ -483,6 +544,244 @@ mod tests {
         // fake-at is not a JWT: account id falls back to the stored one.
         assert_eq!(refreshed.account_id, "fake-acct");
         drop(serve);
+    }
+
+    /// Serves ONE canned response on a local port and returns the base URL.
+    fn serve_once(status_line: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn refresh_against(
+        issuer: &str,
+        profile: &str,
+        auth: &CodexAuth,
+    ) -> Result<CodexAuth, ApiError> {
+        let http = refresh_http_client(Duration::from_secs(5)).expect("client");
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(refresh_with(&http, issuer, profile, auth))
+    }
+
+    /// chela#1088: a non-2xx refresh answer is an `Api` error; only a 5xx is retryable.
+    #[test]
+    fn refresh_non_2xx_is_an_api_error_and_only_5xx_is_retryable() {
+        for (line, body, retryable) in [
+            ("500 Internal Server Error", "boom", true),
+            ("400 Bad Request", "bad grant", false),
+        ] {
+            let issuer = serve_once(line, body);
+            let result = refresh_against(&issuer, "throwaway-profile", &fake_auth());
+            match result {
+                Err(ApiError::Api {
+                    status,
+                    retryable: r,
+                    body: b,
+                    ..
+                }) => {
+                    assert_eq!(status.as_u16(), line[..3].parse::<u16>().unwrap());
+                    assert_eq!(r, retryable, "{line}");
+                    assert_eq!(b, body);
+                }
+                other => panic!("{line}: expected ApiError::Api, got {other:?}"),
+            }
+        }
+    }
+
+    /// chela#1088: a 200 with a body that is not JSON, or has no `access_token`, is an
+    /// error and never a half-built credential.
+    #[test]
+    fn refresh_malformed_or_incomplete_body_is_an_error() {
+        let issuer = serve_once("200 OK", "this is not json");
+        let result = refresh_against(&issuer, "throwaway-profile", &fake_auth());
+        assert!(
+            matches!(result, Err(ApiError::Auth(ref m)) if m.contains("not valid JSON")),
+            "a body that is not JSON is a credential error, not a connectivity one: {result:?}"
+        );
+        let issuer = serve_once("200 OK", r#"{"refresh_token":"fake-rt"}"#);
+        let result = refresh_against(&issuer, "throwaway-profile", &fake_auth());
+        assert!(
+            matches!(result, Err(ApiError::Auth(ref m)) if m.contains("access_token")),
+            "{result:?}"
+        );
+    }
+
+    /// chela#1088: a client build failure is `ApiError::Auth`, not a panic.
+    #[test]
+    fn a_client_build_failure_is_an_auth_error_not_a_panic() {
+        let Err(failed) = reqwest::Proxy::all("::not a proxy url::") else {
+            panic!("a malformed proxy url must not parse");
+        };
+        let result = client_or_auth_error(Err(failed));
+        assert!(
+            matches!(result, Err(ApiError::Auth(ref m)) if m.contains("refresh HTTP client")),
+            "{result:?}"
+        );
+    }
+
+    fn stage_profile(profile: &str, refresh_token: &str) {
+        save_for_profile(
+            profile,
+            &CodexAuth {
+                access_token: "stored-at".to_string(),
+                refresh_token: refresh_token.to_string(),
+                expires_at: now_unix() + 3600,
+                account_id: "stored-acct".to_string(),
+            },
+        )
+        .expect("stage profile");
+    }
+
+    /// Points `CHELA_HOME` at a temp dir and restores it (and removes the dir) on drop, so a
+    /// failed assertion cannot leak the override into another test.
+    struct ChelaHome(Option<std::ffi::OsString>, PathBuf);
+
+    impl ChelaHome {
+        fn new(name: &str) -> Self {
+            let tmp = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
+            let old = std::env::var_os("CHELA_HOME");
+            std::env::set_var("CHELA_HOME", &tmp);
+            Self(old, tmp)
+        }
+    }
+
+    impl Drop for ChelaHome {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(old) => std::env::set_var("CHELA_HOME", old),
+                None => std::env::remove_var("CHELA_HOME"),
+            }
+            std::fs::remove_dir_all(&self.1).ok();
+        }
+    }
+
+    /// chela#1088: a revoked token (the store still holds the token we sent) is cleared; a
+    /// 401 after another process rotated the token keeps the fresh credential and uses it.
+    #[test]
+    fn a_401_clears_a_revoked_token_but_keeps_a_token_another_process_rotated() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-401");
+
+        // Revoked: the store holds the same refresh token we sent.
+        stage_profile("revoked", "fake-old-rt");
+        let issuer = serve_once("401 Unauthorized", "{}");
+        let result = refresh_against(&issuer, "revoked", &fake_auth());
+        assert!(
+            matches!(result, Err(ApiError::MissingCodexAuth)),
+            "{result:?}"
+        );
+        assert!(
+            load_for_profile("revoked").unwrap().is_none(),
+            "revoked credential cleared"
+        );
+
+        // Rotated: the store holds a newer refresh token than the one we sent.
+        stage_profile("rotated", "fresh-rt-from-another-process");
+        let issuer = serve_once("401 Unauthorized", "{}");
+        let result = refresh_against(&issuer, "rotated", &fake_auth());
+        let kept = result.expect("the rotated credential is used, not an error");
+        assert_eq!(kept.refresh_token, "fresh-rt-from-another-process");
+        assert!(
+            load_for_profile("rotated").unwrap().is_some(),
+            "the fresh credential must not be deleted"
+        );
+    }
+
+    /// chela#1088 review: a 401 whose store cannot be re-read must not delete the file (it
+    /// may hold a credential another process just wrote) and must say why.
+    #[test]
+    fn a_401_with_an_unreadable_store_keeps_the_file_and_returns_an_error() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-401-unreadable");
+        stage_profile("broken", "fake-old-rt");
+        let path = profile_path("broken").unwrap();
+        std::fs::write(&path, "{ this is not json").unwrap();
+        let issuer = serve_once("401 Unauthorized", "{}");
+        let result = refresh_against(&issuer, "broken", &fake_auth());
+        assert!(
+            matches!(result, Err(ApiError::Auth(ref m)) if m.contains("could not be re-read")),
+            "{result:?}"
+        );
+        assert!(path.exists(), "an unreadable store is never deleted");
+    }
+
+    /// chela#1088 review: the clear is compare-and-clear. A store that changed since the
+    /// token was sent is left alone and handed back, so a rotation that lands between the
+    /// first read and the clear is not deleted.
+    #[test]
+    fn clear_if_unchanged_leaves_a_credential_another_process_rotated() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-cas");
+        stage_profile("cas", "rotated-rt");
+        let kept = clear_if_unchanged("cas", "fake-old-rt").expect("compare");
+        assert_eq!(kept.map(|a| a.refresh_token).as_deref(), Some("rotated-rt"));
+        assert!(load_for_profile("cas").unwrap().is_some(), "not removed");
+        let none = clear_if_unchanged("cas", "rotated-rt").expect("compare");
+        assert!(none.is_none() && load_for_profile("cas").unwrap().is_none());
+    }
+
+    /// chela#1088 review: a rotated credential that is already expired is not handed back as
+    /// if usable, and stays on disk.
+    #[test]
+    fn a_rotated_but_expired_credential_is_an_error_not_a_stale_token() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-rotated-expired");
+        save_for_profile(
+            "stale",
+            &CodexAuth {
+                access_token: "stale-at".to_string(),
+                refresh_token: "rotated-rt".to_string(),
+                expires_at: now_unix() - 10,
+                account_id: "stored-acct".to_string(),
+            },
+        )
+        .unwrap();
+        let issuer = serve_once("401 Unauthorized", "{}");
+        let result = refresh_against(&issuer, "stale", &fake_auth());
+        assert!(
+            matches!(result, Err(ApiError::Auth(ref m)) if m.contains("expired")),
+            "{result:?}"
+        );
+        assert!(load_for_profile("stale").unwrap().is_some());
+    }
+
+    /// chela#1088 review: persisting a refreshed credential never overwrites a store that
+    /// another process rotated meanwhile (the kept credential is not re-saved over a newer one).
+    #[test]
+    fn a_refreshed_credential_is_not_saved_over_a_newer_stored_one() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-save-guard");
+        let mut refreshed = fake_auth();
+        refreshed.refresh_token = "network-rt".to_string();
+
+        stage_profile("newer", "newer-rt-from-another-process");
+        save_refreshed("newer", "fake-old-rt", &refreshed).unwrap();
+        assert_eq!(
+            load_for_profile("newer").unwrap().unwrap().refresh_token,
+            "newer-rt-from-another-process"
+        );
+
+        stage_profile("same", "fake-old-rt");
+        save_refreshed("same", "fake-old-rt", &refreshed).unwrap();
+        assert_eq!(
+            load_for_profile("same").unwrap().unwrap().refresh_token,
+            "network-rt"
+        );
     }
 
     #[test]

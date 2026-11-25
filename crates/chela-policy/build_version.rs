@@ -45,6 +45,14 @@ pub fn rejected_env_warning(env_sha: Option<&str>) -> Option<String> {
     ))
 }
 
+/// The one-line `cargo:warning` text for a build that names no commit at all, so the version
+/// is `<semver>+unknown` (chela#1072): neither a valid `CHELA_BUILD_SHA` nor a usable git sha.
+pub fn unknown_sha_warning(env_sha: Option<&str>, git_sha: Option<&str>) -> Option<String> {
+    (resolve(env_sha, git_sha) == UNKNOWN_SHA).then(|| {
+        "no commit id found (no valid CHELA_BUILD_SHA, no git checkout): the version will say +unknown; set CHELA_BUILD_SHA".to_string()
+    })
+}
+
 /// Where this crate lives inside its own checkout: `git rev-parse --show-prefix` answers
 /// this in `crates/chela-policy/` when the repository is chela itself (chela#1056).
 pub const CRATE_PREFIX: &str = "crates/chela-policy/";
@@ -211,6 +219,20 @@ mod tests {
             UNKNOWN_SHA
         );
         assert_eq!(build_version("1.2.3", None, None), "1.2.3+unknown");
+    }
+
+    /// chela#1072: a `+unknown` version is announced; any resolvable sha stays quiet.
+    #[test]
+    fn an_unknown_sha_warns_and_a_known_one_does_not() {
+        let warning = unknown_sha_warning(None, None).expect("warns");
+        assert!(
+            warning.contains("+unknown") && !warning.contains('\n'),
+            "{warning}"
+        );
+        assert!(unknown_sha_warning(Some("not a sha"), Some("fatal: no repo")).is_some());
+        assert_eq!(unknown_sha_warning(Some(FULL), None), None);
+        assert_eq!(unknown_sha_warning(None, Some("1234567")), None);
+        assert_eq!(unknown_sha_warning(Some("zzz"), Some("1234567")), None);
     }
 
     #[test]

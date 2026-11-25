@@ -48,6 +48,9 @@ fn main() {
             println!("cargo:warning={warning}");
         }
     }
+    if let Some(warning) = build_version::unknown_sha_warning(env_sha.as_deref(), git_sha) {
+        println!("cargo:warning={warning}");
+    }
     println!(
         "cargo:rustc-env=CHELA_BUILD_VERSION={}",
         build_version::build_version(&semver, env_sha.as_deref(), git_sha)

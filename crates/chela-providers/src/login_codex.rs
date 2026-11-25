@@ -29,6 +29,17 @@ fn err(message: impl Into<String>) -> ApiError {
     ApiError::Auth(message.into())
 }
 
+/// chela#544: bound connect and read so a hung issuer cannot hang login. `read_timeout`, not
+/// a total timeout, so a slow-but-alive poll is not cut. A build failure is an
+/// [`ApiError::Auth`], not a panic (chela#1088).
+fn login_http_client() -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| err(format!("could not build the login HTTP client: {error}")))
+}
+
 /// Start the device-code flow.
 ///
 /// Returns the user-facing code/URL immediately plus a future that polls the
@@ -44,11 +55,7 @@ pub async fn start_device_flow() -> Result<
 > {
     // chela#544: bound connect and read so a hung issuer cannot hang login.
     // `read_timeout`, not a total timeout, so a slow-but-alive poll is not cut.
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .read_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|error| panic!("could not build the login HTTP client: {error}"));
+    let client = login_http_client()?;
 
     // Step 1: request a user code (JSON body, JSON response).
     let response = client
@@ -118,7 +125,18 @@ async fn poll_for_auth(
     user_code: String,
     interval: u64,
 ) -> Result<CodexAuth, ApiError> {
-    let token_url = format!("{CODEX_ISSUER}/api/accounts/deviceauth/token");
+    poll_for_auth_at(CODEX_ISSUER, client, device_auth_id, user_code, interval).await
+}
+
+/// Issuer-injectable body of [`poll_for_auth`] (tests point it at a local listener).
+async fn poll_for_auth_at(
+    issuer: &str,
+    client: reqwest::Client,
+    device_auth_id: String,
+    user_code: String,
+    interval: u64,
+) -> Result<CodexAuth, ApiError> {
+    let token_url = format!("{issuer}/api/accounts/deviceauth/token");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(POLL_TIMEOUT_SECS);
 
     loop {
@@ -161,7 +179,7 @@ async fn poll_for_auth(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| err("missing code_verifier in token poll response"))?
                 .to_string();
-            return exchange_code(client, authorization_code, code_verifier).await;
+            return exchange_code(issuer, client, authorization_code, code_verifier).await;
         }
 
         // 403/404 = the user has not completed the browser step yet.
@@ -186,14 +204,15 @@ async fn poll_for_auth(
 /// Step 4: exchange the authorization code (+ server-provided code_verifier)
 /// for tokens. `application/x-www-form-urlencoded` via reqwest `.form()`.
 async fn exchange_code(
+    issuer: &str,
     client: reqwest::Client,
     authorization_code: String,
     code_verifier: String,
 ) -> Result<CodexAuth, ApiError> {
-    let redirect_uri = format!("{CODEX_ISSUER}/deviceauth/callback");
+    let redirect_uri = format!("{issuer}/deviceauth/callback");
 
     let response = client
-        .post(format!("{CODEX_ISSUER}/oauth/token"))
+        .post(format!("{issuer}/oauth/token"))
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", authorization_code.as_str()),
@@ -343,6 +362,92 @@ mod tests {
     }
 
     use super::*;
+
+    /// Serves each scripted `(status line, body)` to one connection in turn.
+    fn serve_script(script: Vec<(&'static str, String)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for (status_line, body) in script {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// chela#1088: the whole device poll, end to end against a local issuer: two "not yet"
+    /// answers (403, 404) are waited out, then the code exchange yields the credential.
+    #[test]
+    fn poll_for_auth_waits_out_pending_answers_then_exchanges_the_code() {
+        let jwt = jwt_with_claims(serde_json::json!({
+            JWT_CLAIM_NS: { "chatgpt_account_id": "acct-from-jwt" }
+        }));
+        let exchange = serde_json::json!({
+            "access_token": jwt,
+            "refresh_token": "fake-refresh",
+            "expires_in": 600
+        })
+        .to_string();
+        let issuer = serve_script(vec![
+            ("403 Forbidden", "{}".to_string()),
+            ("404 Not Found", "{}".to_string()),
+            (
+                "200 OK",
+                r#"{"authorization_code":"fake-code","code_verifier":"fake-verifier"}"#.to_string(),
+            ),
+            ("200 OK", exchange),
+        ]);
+        let client = login_http_client().expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let auth = runtime
+            .block_on(poll_for_auth_at(
+                &issuer,
+                client,
+                "dev-id".to_string(),
+                "USER-CODE".to_string(),
+                0,
+            ))
+            .expect("poll succeeds");
+        assert_eq!(auth.refresh_token, "fake-refresh");
+        assert_eq!(auth.account_id, "acct-from-jwt");
+        assert!(auth.expires_at > 0);
+    }
+
+    /// chela#1088: a hard error from the poll endpoint (not 403/404) ends the login.
+    #[test]
+    fn poll_for_auth_stops_on_a_hard_error() {
+        let issuer = serve_script(vec![("500 Internal Server Error", "boom".to_string())]);
+        let client = login_http_client().expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let result = runtime.block_on(poll_for_auth_at(
+            &issuer,
+            client,
+            "dev-id".to_string(),
+            "USER-CODE".to_string(),
+            0,
+        ));
+        assert!(
+            matches!(
+                result,
+                Err(ApiError::Api {
+                    retryable: true,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
 
     fn jwt_with_claims(claims: serde_json::Value) -> String {
         use base64::Engine;
