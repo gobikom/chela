@@ -568,6 +568,17 @@ impl SessionStore {
         })
     }
 
+    /// chela#999 PR-5: a second connection for this session's proposals (as the ledger).
+    pub fn proposal_book(&self) -> Result<ProposalBook> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(ProposalBook {
+            db,
+            session_id: self.session_id.clone(),
+            owner_token: self.owner_token.clone(),
+        })
+    }
+
     /// Mark a session as migrated: record the handoff summary and optional WIP commit SHA.
     /// Only updates the row if it belongs to this store's owner_token.
     pub fn mark_migrated(
@@ -1005,6 +1016,116 @@ impl ProactiveLedger {
     }
 }
 
+/// chela#999 PR-5: one stored proposal (an action an unattended session did not run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalRow {
+    pub id: i64,
+    pub tool: String,
+    pub input: String,
+    pub reason: String,
+    pub risk: String,
+    pub status: String,
+    pub created_at: String,
+    pub outcome: Option<String>,
+}
+
+/// chela#999 PR-5: the proposals of one session. Writes are guarded by its owner token;
+/// a status moves only by compare-and-set, so an id is decided at most once.
+pub struct ProposalBook {
+    db: Connection,
+    session_id: String,
+    owner_token: String,
+}
+
+impl ProposalBook {
+    /// Store an `open` proposal and return its id.
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session; any SQL or I/O error.
+    pub fn insert(&self, tool: &str, input: &str, reason: &str, risk: &str) -> Result<i64> {
+        let n = self.db.execute(
+            "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+             SELECT ?1, ?3, ?4, ?5, ?6, 'open', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)",
+            params![self.session_id, self.owner_token, tool, input, reason, risk],
+        )?;
+        if n == 1 {
+            Ok(self.db.last_insert_rowid())
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+
+    /// Every proposal of this session, oldest first.
+    ///
+    /// # Errors
+    /// Any SQL or I/O error.
+    pub fn list(&self) -> Result<Vec<ProposalRow>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id, tool, input, reason, risk, status, created_at, outcome FROM proposals WHERE session_id=?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![self.session_id], proposal_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
+    }
+
+    /// One proposal of this session; `None` for an unknown id or another session's.
+    ///
+    /// # Errors
+    /// Any SQL or I/O error.
+    pub fn get(&self, id: i64) -> Result<Option<ProposalRow>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id, tool, input, reason, risk, status, created_at, outcome FROM proposals WHERE id=?1 AND session_id=?2",
+                params![id, self.session_id],
+                proposal_row,
+            )
+            .optional()?)
+    }
+
+    /// Move `id` from `from` to `to` (compare-and-set). `false` when the row is not in
+    /// `from` (or not this session's): nothing changed.
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session; any SQL or I/O error.
+    pub fn transition(&self, id: i64, from: &str, to: &str, outcome: Option<&str>) -> Result<bool> {
+        let n = self.db.execute(
+            "UPDATE proposals SET status=?4, outcome=COALESCE(?5, outcome), decided_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE id=?1 AND session_id=?2 AND status=?3
+               AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND owner_token=?6)",
+            params![id, self.session_id, from, to, outcome, self.owner_token],
+        )?;
+        if n == 1 {
+            Ok(true)
+        } else if self.owned()? {
+            Ok(false)
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+
+    fn owned(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)",
+            params![self.session_id, self.owner_token],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+fn proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
+    Ok(ProposalRow {
+        id: r.get(0)?,
+        tool: r.get(1)?,
+        input: r.get(2)?,
+        reason: r.get(3)?,
+        risk: r.get(4)?,
+        status: r.get(5)?,
+        created_at: r.get(6)?,
+        outcome: r.get(7)?,
+    })
+}
+
 /// Context loaded from a prior session for `--continue`.
 #[derive(Debug, Clone)]
 pub struct ContinueContext {
@@ -1230,6 +1351,18 @@ CREATE TABLE IF NOT EXISTS proactive_state (
     max_wakes INTEGER NOT NULL, max_spawns INTEGER NOT NULL, max_forks INTEGER NOT NULL,
     max_usd REAL, max_tokens INTEGER,
     updated_at TEXT NOT NULL
+);
+    "#,
+    )?;
+    // chela#999 PR-5: actions an unattended session proposed instead of running (own block).
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    tool TEXT NOT NULL, input TEXT NOT NULL, reason TEXT NOT NULL, risk TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('open','approved','rejected','refused','executed','failed')),
+    created_at TEXT NOT NULL, decided_at TEXT, outcome TEXT
 );
     "#,
     )?;
@@ -1897,6 +2030,72 @@ mod tests {
             .unwrap()
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap()
+    }
+
+    /// chela#999 PR-5 T-resume: a resumed session lists its open proposals with the same
+    /// ids; another session sees none of them and cannot decide them.
+    #[test]
+    fn proposals_survive_resume_and_stay_in_their_session() {
+        let (path, cwd) = (temp_db("prop-resume"), "/tmp/prop-resume");
+        let (id, pid) = {
+            let s = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            let book = s.proposal_book().unwrap();
+            let pid = book
+                .insert("bash", r#"{"command":"ls"}"#, "asks", "tier.bash")
+                .unwrap();
+            (s.session_id().to_string(), pid)
+        };
+        let Selected::Resumed(s) = SessionStore::select_for_resume(&path, cwd, "m", false).unwrap()
+        else {
+            panic!("expected Resumed");
+        };
+        assert_eq!(s.session_id(), id);
+        let rows = s.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].status.as_str()), (pid, "open"));
+        assert_eq!(rows[0].input, r#"{"command":"ls"}"#);
+        let other = SessionStore::open_or_create(&path, "m", "/tmp/prop-other").unwrap();
+        let other = other.proposal_book().unwrap();
+        assert!(other.list().unwrap().is_empty());
+        assert_eq!(other.get(pid).unwrap(), None);
+        assert!(!other.transition(pid, "open", "rejected", None).unwrap());
+        assert_eq!(
+            s.proposal_book().unwrap().get(pid).unwrap().unwrap().status,
+            "open"
+        );
+    }
+
+    /// chela#999 PR-5: a status moves once (CAS); a second approve changes nothing, and a
+    /// book whose session was taken over cannot write.
+    #[test]
+    fn proposal_transition_is_compare_and_set() {
+        let path = temp_db("prop-cas");
+        let s = SessionStore::open_or_create(&path, "m", "/tmp/prop-cas").unwrap();
+        let book = s.proposal_book().unwrap();
+        let pid = book.insert("bash", "{}", "asks", "tier.bash").unwrap();
+        assert!(book.transition(pid, "open", "approved", None).unwrap());
+        assert!(!book.transition(pid, "open", "approved", None).unwrap());
+        assert!(book
+            .transition(pid, "approved", "executed", Some("ok"))
+            .unwrap());
+        let row = book.get(pid).unwrap().unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.outcome.as_deref()),
+            ("executed", Some("ok"))
+        );
+        assert!(book.get(pid + 1).unwrap().is_none());
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE sessions SET owner_token='thief'", [])
+            .unwrap();
+        assert!(matches!(
+            book.insert("bash", "{}", "asks", "tier.bash"),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert!(matches!(
+            book.transition(pid, "executed", "failed", None),
+            Err(StoreError::OwnershipLost)
+        ));
     }
 
     #[test]

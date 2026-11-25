@@ -952,6 +952,15 @@ pub enum UserShellOutcome {
     Failed(String),
 }
 
+/// chela#999 PR-5: the result of [`ConversationRuntime::run_approved_tool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovedOutcome {
+    /// A policy layer other than the tier rule denied it; nothing ran.
+    Refused { policy_id: String, reason: String },
+    /// The executor ran it; `ok` is false when the tool returned an error.
+    Ran { ok: bool, output: String },
+}
+
 /// chela#303: a parsed skill, ready for the runtime to drive.
 ///
 /// Parsing produces data, never execution — the runtime walks `steps` itself
@@ -3122,47 +3131,63 @@ where
     /// headless) blocks. The result never enters the model's context here.
     pub fn run_user_shell(&mut self, command: &str) -> UserShellOutcome {
         let input = serde_json::json!({ "command": command }).to_string();
-        let ctx = self.task_policy_context();
-        let approval =
-            evaluate_with_approval(self.policy_engine.as_ref(), "bash", &input, ctx.as_ref());
-        let decision = match approval {
-            chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
-            chela_policy::Approval::Decided(decision) => decision,
-        };
-        let summary = truncate_with_marker(&input, 200);
-        match &decision {
-            PolicyDecision::Allow => self.observer.on_policy_evaluated(
-                "bash",
-                "allow",
-                self.policy_engine.policy_id(),
-                Some("user_shell: typed by the user"),
-                Some(&summary),
-            ),
-            PolicyDecision::Deny { policy_id, reason }
-            | PolicyDecision::DenyTerminal { policy_id, reason } => {
-                let verdict = if matches!(decision, PolicyDecision::Deny { .. }) {
-                    "deny"
-                } else {
-                    "deny_terminal"
-                };
-                self.observer.on_policy_evaluated(
-                    "bash",
-                    verdict,
-                    policy_id,
-                    Some(reason),
-                    Some(&summary),
-                );
-                self.observer.on_policy_block(policy_id, reason);
-                return UserShellOutcome::Blocked {
-                    policy_id: policy_id.clone(),
-                    reason: reason.clone(),
-                };
-            }
+        if let Some((policy_id, reason)) =
+            self.human_gate("bash", &input, "user_shell: typed by the user")
+        {
+            return UserShellOutcome::Blocked { policy_id, reason };
         }
         match self.tool_executor.run_user_shell(command) {
             Ok(run) => UserShellOutcome::Ran(run),
             Err(error) => UserShellOutcome::Failed(error.to_string()),
         }
+    }
+
+    /// chela#999 PR-5: run a stored proposal the human approved (`/proposals approve`).
+    /// The same gate as [`Self::run_user_shell`]: the complete chain decides, the tier
+    /// rule's `Ask` is the one waiver, every other deny refuses and emits `policy_block`.
+    /// `input` is executed exactly as stored; the result never enters the model's context.
+    pub fn run_approved_tool(&mut self, tool: &str, input: &str) -> ApprovedOutcome {
+        if let Some((policy_id, reason)) =
+            self.human_gate(tool, input, "proposal: approved by the user")
+        {
+            return ApprovedOutcome::Refused { policy_id, reason };
+        }
+        match self.tool_executor.execute(tool, input) {
+            Ok(output) => ApprovedOutcome::Ran { ok: true, output },
+            Err(error) => ApprovedOutcome::Ran {
+                ok: false,
+                output: error.to_string(),
+            },
+        }
+    }
+
+    /// The policy gate of a human-initiated action: `Ask` counts as the human's yes;
+    /// any other deny is reported (`policy_evaluated` + `policy_block`) and returned.
+    fn human_gate(&mut self, tool: &str, input: &str, note: &str) -> Option<(String, String)> {
+        let ctx = self.task_policy_context();
+        let approval =
+            evaluate_with_approval(self.policy_engine.as_ref(), tool, input, ctx.as_ref());
+        let decision = match approval {
+            chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
+            chela_policy::Approval::Decided(decision) => decision,
+        };
+        let summary = truncate_with_marker(input, 200);
+        let (verdict, policy_id, reason) = match decision {
+            PolicyDecision::Allow => {
+                let id = self.policy_engine.policy_id();
+                self.observer
+                    .on_policy_evaluated(tool, "allow", id, Some(note), Some(&summary));
+                return None;
+            }
+            PolicyDecision::Deny { policy_id, reason } => ("deny", policy_id, reason),
+            PolicyDecision::DenyTerminal { policy_id, reason } => {
+                ("deny_terminal", policy_id, reason)
+            }
+        };
+        self.observer
+            .on_policy_evaluated(tool, verdict, &policy_id, Some(&reason), Some(&summary));
+        self.observer.on_policy_block(&policy_id, &reason);
+        Some((policy_id, reason))
     }
 
     /// chela#651 P1c (K4): read a file for the user. The complete `read_file`
@@ -18514,6 +18539,189 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     runtime.session().messages.is_empty(),
                     "{label}: user_shell never enters the model's context"
                 );
+            }
+        }
+
+        /// Records every model-tool call and every user_shell command it runs.
+        struct CountingExec(Rc<RefCell<Vec<String>>>);
+        impl ToolExecutor for CountingExec {
+            fn execute(&mut self, tool: &str, input: &str) -> Result<String, ToolError> {
+                self.0.borrow_mut().push(format!("{tool} {input}"));
+                if tool == "broken" {
+                    return Err(ToolError::new("tool failed"));
+                }
+                Ok(format!("ran {tool}"))
+            }
+            fn run_user_shell(&mut self, command: &str) -> Result<crate::UserShellRun, ToolError> {
+                self.0.borrow_mut().push(format!("shell {command}"));
+                Ok(crate::UserShellRun {
+                    exit_code: Some(0),
+                    output: "out".to_string(),
+                    truncated: false,
+                })
+            }
+        }
+        impl SkillPreparer for CountingExec {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("no skills in this test"))
+            }
+        }
+
+        fn approved(tool: &str, input: &str) -> (crate::ApprovedOutcome, Vec<String>) {
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CountingExec(ran.clone()),
+                engine(),
+                vec!["system".to_string()],
+            );
+            let outcome = runtime.run_approved_tool(tool, input);
+            assert!(
+                runtime.session().messages.is_empty(),
+                "never in the model's context"
+            );
+            let ran = ran.borrow().clone();
+            (outcome, ran)
+        }
+
+        /// chela#999 PR-5 T-approve-deny / T-approve-ask / T-approve-allow: an approved
+        /// proposal runs once, with exactly the stored input, only when every layer but
+        /// the tier rule allows it; a forbidden or git-safety one never reaches the executor.
+        #[test]
+        fn approved_tool_waives_only_the_tier_approval() {
+            let (out, ran) = approved("rm_all", "{}");
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Refused { .. }),
+                "{out:?}"
+            );
+            assert!(ran.is_empty(), "forbidden: executor never called");
+            let (out, ran) = approved("bash", &bash("git push origin main"));
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Refused { .. }),
+                "{out:?}"
+            );
+            assert!(ran.is_empty(), "git-safety: executor never called");
+            let stored = bash("ls");
+            let (out, ran) = approved("bash", &stored);
+            assert_eq!(
+                out,
+                crate::ApprovedOutcome::Ran {
+                    ok: true,
+                    output: "ran bash".into()
+                }
+            );
+            assert_eq!(
+                ran,
+                vec![format!("bash {stored}")],
+                "ask: runs once, input as stored"
+            );
+            let (out, ran) = approved("read_file", r#"{"path":"a"}"#);
+            assert!(matches!(out, crate::ApprovedOutcome::Ran { ok: true, .. }));
+            assert_eq!(ran.len(), 1, "allow: runs once");
+            let (out, _) = approved("broken", "{}");
+            assert_eq!(
+                out,
+                crate::ApprovedOutcome::Ran {
+                    ok: false,
+                    output: "tool failed".into()
+                }
+            );
+        }
+
+        /// chela#999 PR-5 A2: through the outermost `ProposePolicy` of an always-unattended
+        /// session, an approve runs only under its one-shot pass (once, no new row);
+        /// without it the call is refused as a new proposal and nothing runs.
+        #[test]
+        fn approved_tool_through_the_propose_wrapper() {
+            struct Always;
+            impl chela_policy::Attendance for Always {
+                fn unattended(&self) -> bool {
+                    true
+                }
+            }
+            #[derive(Default)]
+            struct Rows(Mutex<usize>);
+            impl chela_policy::ProposalSink for Rows {
+                fn record(&self, _: &str, _: &str, _: &str, _: &str) -> Result<i64, String> {
+                    let mut n = self.0.lock().expect("lock");
+                    *n += 1;
+                    Ok(*n as i64)
+                }
+            }
+            let rows = Arc::new(Rows::default());
+            let pass = Arc::new(chela_policy::ApprovalPass::default());
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            let policy: Box<dyn PolicyEngine> = Box::new(chela_policy::ProposePolicy::new(
+                engine(),
+                Arc::new(Always),
+                rows.clone(),
+                pass.clone(),
+            ));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CountingExec(ran.clone()),
+                policy,
+                vec!["system".to_string()],
+            );
+            let stored = bash("ls");
+            let refused = runtime.run_approved_tool("bash", &stored);
+            assert!(
+                matches!(&refused, crate::ApprovedOutcome::Refused { policy_id, .. } if policy_id == "propose"),
+                "{refused:?}"
+            );
+            assert!(ran.borrow().is_empty());
+            assert_eq!(*rows.0.lock().expect("lock"), 1);
+            pass.grant(1, "bash", &stored);
+            let out = runtime.run_approved_tool("bash", &stored);
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Ran { ok: true, .. }),
+                "{out:?}"
+            );
+            assert_eq!(ran.borrow().len(), 1);
+            assert_eq!(
+                *rows.0.lock().expect("lock"),
+                1,
+                "the approved call stores nothing"
+            );
+        }
+
+        /// chela#999 PR-5: `run_approved_tool("bash", …)` decides exactly as
+        /// `run_user_shell` does for the same command (same refusal, same allow).
+        #[test]
+        fn approved_bash_matches_user_shell() {
+            for command in ["ls", "git push origin main", "cat secret.env"] {
+                let ran = Rc::new(RefCell::new(Vec::new()));
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: Vec::new(),
+                        calls: 0,
+                    },
+                    CountingExec(ran),
+                    engine(),
+                    vec!["system".to_string()],
+                );
+                let shell = match runtime.run_user_shell(command) {
+                    crate::UserShellOutcome::Blocked { policy_id, reason } => {
+                        Some((policy_id, reason))
+                    }
+                    _ => None,
+                };
+                let approved = match runtime.run_approved_tool("bash", &bash(command)) {
+                    crate::ApprovedOutcome::Refused { policy_id, reason } => {
+                        Some((policy_id, reason))
+                    }
+                    crate::ApprovedOutcome::Ran { .. } => None,
+                };
+                assert_eq!(shell, approved, "{command}");
             }
         }
 

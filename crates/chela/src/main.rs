@@ -47,6 +47,7 @@ mod logs;
 mod mcp_cli;
 mod plain_input;
 mod proactive;
+mod proposals;
 mod self_test;
 mod session_mode;
 
@@ -603,6 +604,9 @@ struct CommonOptions {
     proactive_limits: chela_tools::budget::Limits,
     /// chela#999 PR-3: `--proactive-raise-limits` — a resumed budget may be widened.
     proactive_raise_limits: bool,
+    /// chela#999 PR-5: `--unattended [--idle-min N]` — the idle minutes after which an
+    /// action needing approval becomes a proposal. `None`: the flag is off.
+    unattended_idle_min: Option<u32>,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -811,6 +815,8 @@ impl Cli {
         let mut proactive_limits = chela_tools::budget::Limits::default();
         let mut budget_flag = false;
         let mut proactive_raise_limits = false;
+        let mut unattended = false;
+        let mut idle_min: Option<u32> = None;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -1057,6 +1063,14 @@ impl Cli {
                     proactive_raise_limits = true;
                     index += 1;
                 }
+                "--unattended" => {
+                    unattended = true;
+                    index += 1;
+                }
+                "--idle-min" => {
+                    idle_min = Some(proposals::parse_idle_min(&value("--idle-min")?)?);
+                    index += 2;
+                }
                 "--proactive-max-wakes" => {
                     proactive_limits.max_wakes = parse_budget_count(
                         "--proactive-max-wakes",
@@ -1147,6 +1161,12 @@ impl Cli {
         }
         if proactive_raise_limits && !proactive {
             return Err("--proactive-raise-limits needs --proactive".to_string());
+        }
+        if unattended && !proactive {
+            return Err("--unattended needs --proactive".to_string());
+        }
+        if idle_min.is_some() && !unattended {
+            return Err("--idle-min needs --unattended".to_string());
         }
         // chela#999 PR-1: plain --interactive only in this version.
         if proactive
@@ -1461,6 +1481,7 @@ impl Cli {
                 proactive,
                 proactive_limits,
                 proactive_raise_limits,
+                unattended_idle_min: unattended.then(|| idle_min.unwrap_or(10)),
             }));
         }
 
@@ -2763,6 +2784,7 @@ fn build_agent_bridge(
     hook_engine: &HookEngine,
     policy_context: PolicyContext,
     approval_channel: Arc<chela_kernel::approval::ApprovalChannel>,
+    unattended: Option<&proposals::Unattended>,
 ) -> chela_tools::PolicyAwareBridge {
     let has_hooks = hook_engine.has_hooks();
     let policy: Box<dyn PolicyEngine> = if has_hooks {
@@ -2770,12 +2792,24 @@ fn build_agent_bridge(
     } else {
         policy
     };
+    let policy = propose_wrap(unattended, policy);
     let bridge = chela_tools::PolicyAwareBridge::new(executor, policy, Some(policy_context))
         .with_approval_channel(approval_channel);
     if has_hooks {
         bridge.with_hook_engine(hook_engine.clone())
     } else {
         bridge
+    }
+}
+
+/// chela#999 PR-5: the outermost layer of an `--unattended` session; otherwise `policy`.
+fn propose_wrap(
+    unattended: Option<&proposals::Unattended>,
+    policy: Box<dyn PolicyEngine>,
+) -> Box<dyn PolicyEngine> {
+    match unattended {
+        Some(u) => u.wrap(policy),
+        None => policy,
     }
 }
 
@@ -2980,6 +3014,8 @@ struct RuntimeBundle {
     background: Option<Arc<chela_tools::subagent::Background>>,
     /// chela#999 PR-2: the session budget of a `--proactive` run.
     budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+    /// chela#999 PR-5: `--unattended` — the idle clock and the proposal store.
+    unattended: Option<proposals::Unattended>,
 }
 
 /// chela#999 PR-2: a `--proactive-max-*` count; `0` is valid and means none of that kind.
@@ -3286,6 +3322,11 @@ fn build_runtime_with_emitter(
     } else {
         policy_engine
     };
+    // chela#999 PR-5: outermost, around hooks too; absent without --unattended (AC2).
+    let unattended = options
+        .unattended_idle_min
+        .map(proposals::Unattended::after_idle);
+    let policy_engine = propose_wrap(unattended.as_ref(), policy_engine);
 
     let model = {
         let raw = options.model.unwrap_or_else(|| {
@@ -3760,6 +3801,7 @@ fn build_runtime_with_emitter(
                 &hook_engine,
                 policy_context.clone(),
                 approval_channel.clone(),
+                unattended.as_ref(),
             )
         },
     );
@@ -4237,6 +4279,9 @@ fn build_runtime_with_emitter(
             }
         }
     }
+    if let Some(u) = &unattended {
+        u.attach(session_store.as_ref());
+    }
     if let Some(store) = session_store.take() {
         runtime = runtime.with_session_store(store);
     }
@@ -4309,6 +4354,7 @@ fn build_runtime_with_emitter(
         wake_hub,
         background,
         budget,
+        unattended,
     })
 }
 
@@ -4525,6 +4571,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         proactive: false,
         proactive_limits: chela_tools::budget::Limits::default(),
         proactive_raise_limits: false,
+        unattended_idle_min: None,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -4581,6 +4628,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         wake_hub: _,
         background: _,
         budget: _,
+        unattended: _,
     } = bundle;
     let skill_count = skill_summaries.len();
 
@@ -5236,6 +5284,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         wake_hub,
         background,
         budget,
+        unattended,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -5633,6 +5682,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
             }
         }
+        // chela#999 PR-5: only a human line (a prompt or any slash command) resets idle.
+        if let Some(u) = &unattended {
+            u.on_line(wake_source.is_some());
+        }
         // chela#999 PR-1: a wake turn's text is never a slash command.
         let action = if wake_source.is_some() {
             LineAction::Send(line.trim().to_string())
@@ -5829,6 +5882,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 continue;
             }
+        }
+        // chela#999 PR-5: `/proposals` exists only in an --unattended session.
+        if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
+            let run = |tool: &str, input: &str| runtime.run_approved_tool(tool, input);
+            let redact = |t: &str| secret_redactor.redact(t);
+            eprintln!("{}", proposals::command(arg, u, run, redact));
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
         }
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
@@ -7744,6 +7807,7 @@ mod tests {
                     &no_hooks,
                     PolicyContext::default(),
                     Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+                    None,
                 )
             });
             assert!(bridge.is_some(), "agent/ always gets a bridge");
@@ -7774,6 +7838,7 @@ mod tests {
             &no_hooks,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -7807,6 +7872,7 @@ mod tests {
             &no_hooks,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -7815,6 +7881,90 @@ mod tests {
             "{result:?}"
         );
         assert!(!marker.exists(), "a policy-denied call never runs");
+    }
+
+    fn bash_requires_approval() -> chela_policy::TierPolicy {
+        chela_policy::TierPolicy::new(
+            [("bash".to_string(), chela_policy::ToolTier::RequireApproval)].into(),
+            chela_policy::ToolTier::AutoAllow,
+        )
+    }
+
+    /// chela#999 PR-5 (deviation 1): the propose layer sits outside the hooks, so an
+    /// unattended call a PreToolUse hook denies stores no proposal; one it passes does.
+    #[test]
+    fn unattended_hook_deny_stores_no_proposal() {
+        use super::{HookEngine, HookPolicyEngine, HooksSection, PolicyEngine};
+        let root = agent_bridge_scratch("pr5-hook");
+        let store =
+            chela_context::SessionStore::open_or_create(&root.join("s.db"), "m", "/tmp/pr5-hook")
+                .expect("store");
+        let u = super::proposals::Unattended::always_unattended();
+        assert!(u.attach(Some(&store)));
+        let input = serde_json::json!({"command": "ls"});
+        for (hook, rows) in [("exit 2", 0), ("exit 0", 1)] {
+            let hooks = HookEngine::new(HooksSection {
+                pre_tool_use: vec![agent_bridge_hook(hook.to_string())],
+                ..HooksSection::default()
+            });
+            let policy = super::propose_wrap(
+                Some(&u),
+                Box::new(HookPolicyEngine::new(
+                    Box::new(bash_requires_approval()),
+                    hooks,
+                )),
+            );
+            let decision = policy.check("bash", &input, None);
+            assert!(
+                matches!(decision, chela_policy::PolicyDecision::Deny { .. }),
+                "{decision:?}"
+            );
+            let stored = store
+                .proposal_book()
+                .expect("book")
+                .list()
+                .expect("list")
+                .len();
+            assert_eq!(stored, rows, "{hook}: {decision:?}");
+        }
+    }
+
+    /// chela#999 PR-5: the agent/ bridge is wrapped too: an unattended approval-needing
+    /// call is stored as a proposal and never runs.
+    #[test]
+    fn unattended_agent_bridge_proposes_and_never_runs() {
+        use super::{Arc, ChelaToolExecutor, HookEngine, HooksSection, PolicyContext};
+        use chela_kernel::BridgeToolHandler as _;
+        let root = agent_bridge_scratch("pr5-bridge");
+        let store =
+            chela_context::SessionStore::open_or_create(&root.join("s.db"), "m", "/tmp/pr5-bridge")
+                .expect("store");
+        let u = super::proposals::Unattended::always_unattended();
+        assert!(u.attach(Some(&store)));
+        let mut bridge = super::build_agent_bridge(
+            ChelaToolExecutor::new(),
+            Box::new(bash_requires_approval()),
+            &HookEngine::new(HooksSection::default()),
+            PolicyContext::default(),
+            Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Some(&u),
+        );
+        let (marker, input) = agent_bridge_touch(&root);
+        let result = bridge.call_tool("bash", &input);
+        assert!(
+            format!("{result:?}").contains("proposed, not executed (proposal #1)"),
+            "{result:?}"
+        );
+        assert!(!marker.exists(), "a proposal never runs");
+        assert_eq!(
+            store
+                .proposal_book()
+                .expect("book")
+                .list()
+                .expect("list")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -7890,6 +8040,7 @@ mod tests {
             &engine,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -7917,6 +8068,7 @@ mod tests {
             &engine,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -9930,6 +10082,7 @@ truncated-stream gap"
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
+                unattended_idle_min: None,
             })
         );
     }
@@ -9969,6 +10122,7 @@ truncated-stream gap"
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
+                unattended_idle_min: None,
             })
         );
     }
@@ -10021,6 +10175,7 @@ truncated-stream gap"
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
+                unattended_idle_min: None,
             })
         );
     }
@@ -11628,6 +11783,7 @@ truncated-stream gap"
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
+                unattended_idle_min: None,
             })
         );
     }
@@ -12550,6 +12706,91 @@ truncated-stream gap"
             .query_row("SELECT wakes FROM proactive_state", [], |r| r.get(0))
             .expect("row");
         assert_eq!(raw, 1, "nothing overwritten");
+    }
+
+    /// chela#999 PR-5 T-flags: `--unattended` needs `--proactive`, `--idle-min` needs
+    /// `--unattended` and is 1..=1440; the default idle limit is 10 minutes.
+    #[test]
+    fn unattended_flags_are_validated() {
+        let err = |a: &[&str], needle: &str| {
+            let parsed = Cli::parse(&args(a));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains(needle)),
+                "{a:?}: {parsed:?}"
+            );
+        };
+        err(
+            &["--interactive", "--unattended"],
+            "--unattended needs --proactive",
+        );
+        err(
+            &["--interactive", "--proactive", "--idle-min", "5"],
+            "--idle-min needs --unattended",
+        );
+        for bad in ["0", "abc", "1441", "2.5"] {
+            err(
+                &[
+                    "--interactive",
+                    "--proactive",
+                    "--unattended",
+                    "--idle-min",
+                    bad,
+                ],
+                "--idle-min must be",
+            );
+        }
+        err(
+            &[
+                "--interactive",
+                "--proactive",
+                "--unattended",
+                "--idle-min",
+                "-1",
+            ],
+            "--idle-min requires a value",
+        );
+        let idle = |a: &[&str]| match Cli::parse(&args(a)) {
+            Ok(Cli::Interactive(o)) => o.unattended_idle_min,
+            other => panic!("{a:?}: {other:?}"),
+        };
+        assert_eq!(idle(&["--interactive", "--proactive"]), None);
+        assert_eq!(
+            idle(&["--interactive", "--proactive", "--unattended"]),
+            Some(10)
+        );
+        assert_eq!(
+            idle(&[
+                "--interactive",
+                "--proactive",
+                "--unattended",
+                "--idle-min",
+                "1440"
+            ]),
+            Some(1440)
+        );
+    }
+
+    /// chela#999 PR-5 AC2: without `--unattended` the chain is the one given, unwrapped.
+    #[test]
+    fn no_unattended_means_no_propose_layer() {
+        use super::{
+            proposals, AllowAllPolicy, HookEngine, HookPolicyEngine, HooksSection, PolicyChain,
+            PolicyEngine,
+        };
+        let chain: Box<dyn PolicyEngine> = Box::new(PolicyChain::new());
+        assert_eq!(super::propose_wrap(None, chain).policy_id(), "chain");
+        let hooks: Box<dyn PolicyEngine> = Box::new(HookPolicyEngine::new(
+            Box::new(AllowAllPolicy),
+            HookEngine::new(HooksSection::default()),
+        ));
+        let u = proposals::Unattended::always_unattended();
+        let wrapped = super::propose_wrap(Some(&u), hooks);
+        let input = serde_json::json!({});
+        assert_eq!(wrapped.policy_id(), "hook-policy", "forwards the inner id");
+        assert!(matches!(
+            wrapped.check("read_file", &input, None),
+            chela_policy::PolicyDecision::Allow
+        ));
     }
 
     /// T-FLAG: the raise flag needs `--proactive`; with it the option is set.

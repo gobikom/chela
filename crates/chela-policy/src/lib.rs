@@ -7,6 +7,9 @@
 //! (L1) plus a best-effort credential-negative argument matrix (L2).
 
 pub mod child_env;
+pub mod propose;
+
+pub use propose::{ApprovalPass, Attendance, ProposalSink, ProposePolicy, PROPOSE_POLICY_ID};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
