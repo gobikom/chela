@@ -1,0 +1,7 @@
+# AST verifier wheel pins (B22, chela#1060). Format: sha256  filename  version  url
+# Wheels only, version AND hash pinned, no sdist; mirrors ci/gate-requirements.txt.
+# Platform: Linux aarch64 manylinux, CPython 3.12 (the tree-sitter wheel is cp312).
+# Verified against the PyPI JSON digests on 2026-11-25. See vendor-wheels/README.md.
+61a7637786ca2efead67e9861746a2876b3e5ef5fa2542ed278f4dbe5976bfa7  tree_sitter-0.27.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  0.27.0  https://files.pythonhosted.org/packages/f8/e4/c9917e249d6f96b6fca16a86582a69d8d5ceebfc5e5ad60df07a061ab8e6/tree_sitter-0.27.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl
+4b1eed5b0b3a8134e86126b00b743d667ec27c63fc9de1b7bb23168803879e31  tree_sitter_typescript-0.23.2-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl  0.23.2  https://files.pythonhosted.org/packages/96/2d/975c2dad292aa9994f982eb0b69cc6fda0223e4b6c4ea714550477d8ec3a/tree_sitter_typescript-0.23.2-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl
+e76c4cfb20b076552406782b7f8c2a3946835993df0a44df006de54b7030c7dc  tree_sitter_bash-0.25.1-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  0.25.1  https://files.pythonhosted.org/packages/25/f0/1bb25519be27460255d3899db677313cfa1e6306988fbf456a3d7e211bbb/tree_sitter_bash-0.25.1-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl
