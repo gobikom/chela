@@ -344,6 +344,9 @@ pub(crate) fn budget_closed_event(
     hub: &WakeHub,
 ) -> Option<Event> {
     let budget = budget?;
+    if let Some(reason) = budget.note_unsaved() {
+        elog!("[proactive] {reason}: spend not saved, a resume may undercount");
+    }
     budget
         .note_exhausted()
         .then(|| on_budget_exhausted(&budget.exhausted().unwrap_or_default(), Some(hub)))

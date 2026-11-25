@@ -601,6 +601,8 @@ struct CommonOptions {
     proactive: bool,
     /// chela#999 PR-2: the session limits of a `--proactive` run (`--proactive-max-*`).
     proactive_limits: chela_tools::budget::Limits,
+    /// chela#999 PR-3: `--proactive-raise-limits` — a resumed budget may be widened.
+    proactive_raise_limits: bool,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -808,6 +810,7 @@ impl Cli {
         let mut proactive = false;
         let mut proactive_limits = chela_tools::budget::Limits::default();
         let mut budget_flag = false;
+        let mut proactive_raise_limits = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -1050,6 +1053,10 @@ impl Cli {
                     proactive = true;
                     index += 1;
                 }
+                "--proactive-raise-limits" => {
+                    proactive_raise_limits = true;
+                    index += 1;
+                }
                 "--proactive-max-wakes" => {
                     proactive_limits.max_wakes = parse_budget_count(
                         "--proactive-max-wakes",
@@ -1137,6 +1144,9 @@ impl Cli {
             || approval_channel;
         if budget_flag && !proactive {
             return Err("--proactive-max-* needs --proactive".to_string());
+        }
+        if proactive_raise_limits && !proactive {
+            return Err("--proactive-raise-limits needs --proactive".to_string());
         }
         // chela#999 PR-1: plain --interactive only in this version.
         if proactive
@@ -1450,6 +1460,7 @@ impl Cli {
                 approval_channel,
                 proactive,
                 proactive_limits,
+                proactive_raise_limits,
             }));
         }
 
@@ -4184,6 +4195,25 @@ fn build_runtime_with_emitter(
     if resumed_completed_count > 0 {
         runtime.set_completed_task_count(resumed_completed_count);
     }
+    // chela#999 PR-3: bind the budget to the store actually used, before any charge.
+    if let Some(budget) = budget.as_deref().filter(|_| options.proactive) {
+        let ledger = session_store
+            .as_ref()
+            .map(|s| s.proactive_ledger().map_err(|e| e.to_string()));
+        match attach_proactive_ledger(
+            budget,
+            ledger,
+            options.persist,
+            options.proactive_raise_limits,
+        ) {
+            Some(restore) => log_proactive_restore(&restore, Some(budget), &emitter),
+            None => {
+                interactive_signals::elog!(
+                    "[proactive] budget is not persisted (persistence is off)"
+                )
+            }
+        }
+    }
     if let Some(store) = session_store.take() {
         runtime = runtime.with_session_store(store);
     }
@@ -4257,6 +4287,57 @@ fn build_runtime_with_emitter(
         background,
         budget,
     })
+}
+
+/// chela#999 PR-3 (LEDGER-OR-CLOSED): bind the budget to the store actually used. With
+/// persistence on, no store is a failure and closes the budget; with it off, memory-only.
+fn attach_proactive_ledger(
+    budget: &chela_tools::budget::ProactiveBudget,
+    ledger: Option<Result<chela_context::store::ProactiveLedger, String>>,
+    persist: bool,
+    raise: bool,
+) -> Option<chela_tools::budget::Restore> {
+    let closed = |problem: String| {
+        budget.close(&problem);
+        Some(chela_tools::budget::Restore {
+            problem: Some(problem),
+            ..chela_tools::budget::Restore::default()
+        })
+    };
+    match ledger {
+        Some(Ok(ledger)) => Some(budget.attach_ledger(ledger, raise)),
+        Some(Err(error)) => closed(format!("proactive state unavailable: {error}")),
+        None if persist => {
+            closed("proactive state unavailable: session store could not be opened".to_string())
+        }
+        None => None,
+    }
+}
+
+/// chela#999 PR-3: tell the operator what the restore did.
+fn log_proactive_restore(
+    restore: &chela_tools::budget::Restore,
+    budget: Option<&chela_tools::budget::ProactiveBudget>,
+    emitter: &chela_transport::StreamEmitter,
+) {
+    if let Some(problem) = &restore.problem {
+        interactive_signals::elog!("[proactive] {problem}: no new wakes or agents this session");
+    }
+    for (name, stored) in &restore.clamped {
+        interactive_signals::elog!(
+            "[proactive] {name} kept at stored {stored} (use --proactive-raise-limits to raise)"
+        );
+    }
+    if let Some((from, to)) = &restore.raised {
+        let (from, to) = (format!("{from:?}"), format!("{to:?}"));
+        interactive_signals::elog!("[proactive] limits raised: {from} -> {to}");
+        emitter.emit_lossy(&chela_transport::Event::BudgetRaised { from, to });
+    }
+    if restore.resumed {
+        if let Some(budget) = budget {
+            interactive_signals::elog!("[proactive] budget restored: {}", budget.status());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -4420,6 +4501,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         approval_channel: false,
         proactive: false,
         proactive_limits: chela_tools::budget::Limits::default(),
+        proactive_raise_limits: false,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -9736,6 +9818,7 @@ truncated-stream gap"
                 approval_channel: false,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
             })
         );
     }
@@ -9774,6 +9857,7 @@ truncated-stream gap"
                 approval_channel: false,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
             })
         );
     }
@@ -9825,6 +9909,7 @@ truncated-stream gap"
                 approval_channel: false,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
             })
         );
     }
@@ -11390,6 +11475,7 @@ truncated-stream gap"
                 approval_channel: false,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
             })
         );
     }
@@ -12100,5 +12186,238 @@ truncated-stream gap"
         assert_eq!(selected.len(), 1);
         assert!(selected.contains_key("real"));
         assert!(!selected.contains_key("bogus"));
+    }
+
+    fn pr3_store(name: &str) -> (std::path::PathBuf, chela_context::store::SessionStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-pr3-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sessions.db");
+        let store =
+            chela_context::store::SessionStore::open_or_create(&path, "m", "/tmp/chela-pr3")
+                .expect("store");
+        (path, store)
+    }
+
+    fn pr3_budget() -> chela_tools::budget::ProactiveBudget {
+        chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 5,
+            ..chela_tools::budget::Limits::default()
+        })
+    }
+
+    fn pr3_row(
+        store: &chela_context::store::SessionStore,
+    ) -> Option<chela_context::store::StoredProactive> {
+        store
+            .proactive_ledger()
+            .expect("ledger")
+            .load()
+            .expect("load")
+    }
+
+    /// T-RES-OFF (B5): a session that never attaches a budget leaves the stored row alone.
+    #[test]
+    fn proactive_budget_off_session_leaves_the_row_alone() {
+        let (_p, store) = pr3_store("off");
+        let first = pr3_budget();
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        let before = pr3_row(&store);
+        assert!(before.is_some());
+        // A later non-proactive resume builds no budget and calls no ledger method.
+        assert_eq!(pr3_row(&store), before);
+    }
+
+    /// T-NOSTORE (B13): a budget never attached to a ledger stays memory-only and open.
+    #[test]
+    fn proactive_budget_without_a_store_is_not_persisted() {
+        let b = pr3_budget();
+        assert!(b.exhausted().is_none());
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_ok());
+    }
+
+    /// T22 (B6): `/retry` selects a task and injects a prompt; it charges nothing and writes no row.
+    #[test]
+    fn proactive_budget_retry_selection_changes_no_counter() {
+        let (_p, store) = pr3_store("retry");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        b.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        let (spent, row) = (b.spent(), pr3_row(&store));
+        let mut real = husk(1);
+        real.task_state = Some(saved_state("one"));
+        assert!(select_retry_task(&[real]).is_some());
+        assert_eq!((b.spent(), pr3_row(&store)), (spent, row));
+    }
+
+    /// T-WFAIL (B10): a failed write refuses the charge, leaves the counter and closes once.
+    #[test]
+    fn proactive_budget_failed_write_refuses_and_closes() {
+        let (path, store) = pr3_store("wfail");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        b.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute_batch("DROP TABLE proactive_state;")
+            .expect("drop");
+        let refused = b
+            .charge(chela_tools::budget::Kind::Wake)
+            .expect_err("write fails");
+        assert!(
+            refused.reason.starts_with("proactive state write failed"),
+            "{refused:?}"
+        );
+        assert!(refused.first);
+        assert_eq!(b.spent().wakes, 1, "counter unchanged");
+        let again = b
+            .charge(chela_tools::budget::Kind::Spawn)
+            .expect_err("closed");
+        assert!(!again.first);
+    }
+
+    fn pr3_deny_writes(path: &std::path::Path, update_only: bool) {
+        let mut sql = "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state \
+                       BEGIN SELECT RAISE(ABORT,'denied'); END;"
+            .to_string();
+        if !update_only {
+            sql.push_str(
+                "CREATE TRIGGER deny_i BEFORE INSERT ON proactive_state \
+                 BEGIN SELECT RAISE(ABORT,'denied'); END;",
+            );
+        }
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute_batch(&sql)
+            .expect("triggers");
+    }
+
+    /// T-R1a (B-a): persistence on and no store closes the budget.
+    #[test]
+    fn proactive_budget_persist_on_without_store_is_closed() {
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(&b, None, true, false).expect("restore");
+        assert_eq!(
+            r.problem.as_deref(),
+            Some("proactive state unavailable: session store could not be opened")
+        );
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_err());
+        assert!(b.exhausted().is_some());
+    }
+
+    /// T-R1b (B-b): persistence off and no store stays memory-only.
+    #[test]
+    fn proactive_budget_persist_off_without_store_is_memory_only() {
+        let b = pr3_budget();
+        assert!(super::attach_proactive_ledger(&b, None, false, false).is_none());
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_ok());
+    }
+
+    /// T-R1c (B-c): a ledger that cannot be opened closes the budget.
+    #[test]
+    fn proactive_budget_ledger_open_error_closes() {
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(&b, Some(Err("x".to_string())), true, false)
+            .expect("restore");
+        assert_eq!(r.problem.as_deref(), Some("proactive state unavailable: x"));
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_err());
+    }
+
+    /// T-R2 (B-d): a failed add_cost write is reported once and shows in status.
+    #[test]
+    fn proactive_budget_add_cost_write_failure_is_reported() {
+        let (path, store) = pr3_store("r2");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        b.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        pr3_deny_writes(&path, false);
+        b.add_cost(Some(0.1), Some(5));
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+        assert!(b.note_unsaved().is_some());
+        assert!(b.note_unsaved().is_none());
+        assert_eq!(b.spent().tokens, 5);
+    }
+
+    /// T-R3 (B-e): a failed reopen reports no raise and closes the budget.
+    #[test]
+    fn proactive_budget_failed_reopen_reports_no_raise() {
+        let (path, store) = pr3_store("r3");
+        let first = chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 1,
+            ..chela_tools::budget::Limits::default()
+        });
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        assert!(first.charge(chela_tools::budget::Kind::Wake).is_err());
+        pr3_deny_writes(&path, true);
+        let b = pr3_budget();
+        let r = b.attach_ledger(store.proactive_ledger().expect("l"), true);
+        assert!(r.raised.is_none(), "{r:?}");
+        assert!(r.problem.is_some());
+        assert!(b.exhausted().is_some());
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+    }
+
+    /// T-R4 (B-f): a failed close save is recorded and reported.
+    #[test]
+    fn proactive_budget_close_save_failure_is_reported() {
+        let (path, store) = pr3_store("r4");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        pr3_deny_writes(&path, false);
+        b.close("stop");
+        assert!(b.note_unsaved().is_some());
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+    }
+
+    /// B8: an unreadable row starts the budget closed and overwrites nothing.
+    #[test]
+    fn proactive_budget_corrupt_row_starts_closed() {
+        let (path, store) = pr3_store("corrupt");
+        let first = pr3_budget();
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute("UPDATE proactive_state SET usd=-1", [])
+            .expect("corrupt");
+        let again = pr3_budget();
+        let restore = again.attach_ledger(store.proactive_ledger().expect("l"), false);
+        assert!(restore.problem.is_some());
+        assert_eq!(
+            again.exhausted().as_deref(),
+            Some("stored proactive state unreadable")
+        );
+        let raw: i64 = rusqlite::Connection::open(&path)
+            .expect("open")
+            .query_row("SELECT wakes FROM proactive_state", [], |r| r.get(0))
+            .expect("row");
+        assert_eq!(raw, 1, "nothing overwritten");
+    }
+
+    /// T-FLAG: the raise flag needs `--proactive`; with it the option is set.
+    #[test]
+    fn proactive_budget_raise_flag_needs_proactive() {
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive-raise-limits"]));
+        assert!(
+            matches!(&parsed, Err(m) if m.contains("--proactive-raise-limits needs --proactive")),
+            "{parsed:?}"
+        );
+        let parsed = Cli::parse(&args(&[
+            "--interactive",
+            "--proactive",
+            "--proactive-raise-limits",
+        ]));
+        assert!(
+            matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive_raise_limits),
+            "{parsed:?}"
+        );
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
+        assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive_raise_limits));
     }
 }

@@ -457,6 +457,11 @@ pub enum Event {
     BudgetExhausted {
         reason: String,
     },
+    /// chela#999 PR-3: `--proactive-raise-limits` widened a stored budget on resume.
+    BudgetRaised {
+        from: String,
+        to: String,
+    },
     /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
     TaskEnd {
         task_number: u32,
@@ -608,6 +613,7 @@ impl Event {
             Self::ProactiveStop { .. } => "killed_by_switch",
             Self::BudgetCharge { .. } => "budget_charge",
             Self::BudgetExhausted { .. } => "budget_exhausted",
+            Self::BudgetRaised { .. } => "budget_raised",
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
@@ -3106,6 +3112,20 @@ mod tests {
         );
         assert_eq!(done.type_name(), "budget_exhausted");
         assert_eq!(spawn.type_name(), "budget_charge");
+    }
+
+    #[test]
+    fn budget_raised_serializes_from_and_to() {
+        let raised = Event::BudgetRaised {
+            from: "wakes 2".to_string(),
+            to: "wakes 9".to_string(),
+        };
+        let line = |e: &Event| serde_json::to_string(e).expect("json");
+        assert_eq!(
+            line(&raised),
+            r#"{"type":"budget_raised","from":"wakes 2","to":"wakes 9"}"#
+        );
+        assert_eq!(raised.type_name(), "budget_raised");
     }
 
     #[test]

@@ -452,6 +452,18 @@ impl SessionStore {
         &self.session_id
     }
 
+    /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
+    /// heartbeat thread has), bound to this session id and owner token.
+    pub fn proactive_ledger(&self) -> Result<ProactiveLedger> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(ProactiveLedger {
+            db,
+            session_id: self.session_id.clone(),
+            owner_token: self.owner_token.clone(),
+        })
+    }
+
     /// Mark a session as migrated: record the handoff summary and optional WIP commit SHA.
     /// Only updates the row if it belongs to this store's owner_token.
     pub fn mark_migrated(
@@ -724,6 +736,171 @@ pub fn claim_retry(db: &rusqlite::Connection, dedupe_id: &str, max_retries: u32)
     Ok(updated > 0)
 }
 
+/// chela#999 PR-3: the `--proactive` budget as stored: plain numbers, no budget types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredProactive {
+    pub wakes: u32,
+    pub spawns: u32,
+    pub forks: u32,
+    pub usd: f64,
+    pub tokens: u64,
+    pub cost_unknown: bool,
+    pub usd_unknown: bool,
+    pub tokens_unknown: bool,
+    pub closed: Option<String>,
+    pub max_wakes: u32,
+    pub max_spawns: u32,
+    pub max_forks: u32,
+    pub max_usd: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+
+/// chela#999 PR-3: write-through store of one session's budget (PROACTIVE-DURABLE). Every
+/// write is guarded by the session's `owner_token` and can only raise a counter or narrow
+/// a limit; `reopen` is the one path that widens limits (`--proactive-raise-limits`).
+pub struct ProactiveLedger {
+    db: Connection,
+    session_id: String,
+    owner_token: String,
+}
+
+fn corrupt(what: &str) -> StoreError {
+    StoreError::Io(std::io::Error::other(format!(
+        "stored proactive state unreadable: {what}"
+    )))
+}
+
+impl ProactiveLedger {
+    /// The stored row, or `None` for a session that was never proactive.
+    ///
+    /// # Errors
+    /// A wrong type, a negative counter or a non-finite money figure is an error, never a default.
+    pub fn load(&self) -> Result<Option<StoredProactive>> {
+        type Raw = (
+            [i64; 7],
+            [i64; 3],
+            f64,
+            Option<String>,
+            Option<f64>,
+            Option<i64>,
+        );
+        let raw: Option<Raw> = self
+            .db
+            .query_row(
+                "SELECT wakes, spawns, forks, tokens, max_wakes, max_spawns, max_forks, cost_unknown, usd_unknown, tokens_unknown, usd, closed, max_usd, max_tokens FROM proactive_state WHERE session_id=?1",
+                params![self.session_id],
+                |r| {
+                    Ok((
+                        [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+                        [r.get(7)?, r.get(8)?, r.get(9)?],
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((n, flags, usd, closed, max_usd, max_tokens)) = raw else {
+            return Ok(None);
+        };
+        let count = |v: i64| u32::try_from(v).map_err(|_| corrupt("counter out of range"));
+        let good = |v: f64| v.is_finite() && v >= 0.0;
+        if !good(usd)
+            || max_usd.is_some_and(|v| !good(v))
+            || flags.iter().any(|f| !(0..=1).contains(f))
+        {
+            return Err(corrupt("money or flag out of range"));
+        }
+        Ok(Some(StoredProactive {
+            wakes: count(n[0])?,
+            spawns: count(n[1])?,
+            forks: count(n[2])?,
+            usd,
+            tokens: u64::try_from(n[3]).map_err(|_| corrupt("tokens"))?,
+            cost_unknown: flags[0] == 1,
+            usd_unknown: flags[1] == 1,
+            tokens_unknown: flags[2] == 1,
+            closed,
+            max_wakes: count(n[4])?,
+            max_spawns: count(n[5])?,
+            max_forks: count(n[6])?,
+            max_usd,
+            max_tokens: max_tokens
+                .map(|v| u64::try_from(v).map_err(|_| corrupt("max_tokens")))
+                .transpose()?,
+        }))
+    }
+
+    fn bind(s: &StoredProactive) -> Result<(i64, Option<i64>)> {
+        let tokens = i64::try_from(s.tokens).map_err(|_| corrupt("tokens overflow"))?;
+        let cap = s
+            .max_tokens
+            .map(|v| i64::try_from(v).map_err(|_| corrupt("max_tokens overflow")))
+            .transpose()?;
+        Ok((tokens, cap))
+    }
+
+    /// Write the state. A counter never goes down, `closed` is never cleared and a limit
+    /// never widens, whatever `s` holds (the rule is in SQL, not in the caller).
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session; any SQL or I/O error.
+    pub fn save(&self, s: &StoredProactive) -> Result<()> {
+        let (tokens, cap) = Self::bind(s)?;
+        let n = self.db.execute(
+            "INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, max_usd, max_tokens, updated_at)
+             SELECT ?1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)
+             ON CONFLICT(session_id) DO UPDATE SET
+               wakes=MAX(proactive_state.wakes, excluded.wakes),
+               spawns=MAX(proactive_state.spawns, excluded.spawns),
+               forks=MAX(proactive_state.forks, excluded.forks),
+               usd=MAX(proactive_state.usd, excluded.usd),
+               tokens=MAX(proactive_state.tokens, excluded.tokens),
+               cost_unknown=MAX(proactive_state.cost_unknown, excluded.cost_unknown),
+               usd_unknown=MAX(proactive_state.usd_unknown, excluded.usd_unknown),
+               tokens_unknown=MAX(proactive_state.tokens_unknown, excluded.tokens_unknown),
+               closed=COALESCE(proactive_state.closed, excluded.closed),
+               max_wakes=MIN(proactive_state.max_wakes, excluded.max_wakes),
+               max_spawns=MIN(proactive_state.max_spawns, excluded.max_spawns),
+               max_forks=MIN(proactive_state.max_forks, excluded.max_forks),
+               max_usd=COALESCE(MIN(proactive_state.max_usd, excluded.max_usd), proactive_state.max_usd, excluded.max_usd),
+               max_tokens=COALESCE(MIN(proactive_state.max_tokens, excluded.max_tokens), proactive_state.max_tokens, excluded.max_tokens),
+               updated_at=excluded.updated_at",
+            params![
+                self.session_id, self.owner_token, s.wakes, s.spawns, s.forks, s.usd, tokens,
+                s.cost_unknown, s.usd_unknown, s.tokens_unknown, s.closed, s.max_wakes,
+                s.max_spawns, s.max_forks, s.max_usd, cap
+            ],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+
+    /// The raise path only (`--proactive-raise-limits`): set the limits and `closed` exactly
+    /// as given. Counters are not touched.
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session or the row is missing.
+    pub fn reopen(&self, s: &StoredProactive) -> Result<()> {
+        let (_, cap) = Self::bind(s)?;
+        let n = self.db.execute(
+            "UPDATE proactive_state SET closed=?3, max_wakes=?4, max_spawns=?5, max_forks=?6, max_usd=?7, max_tokens=?8, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE session_id=?1 AND EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)",
+            params![self.session_id, self.owner_token, s.closed, s.max_wakes, s.max_spawns, s.max_forks, s.max_usd, cap],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+}
+
 /// Context loaded from a prior session for `--continue`.
 #[derive(Debug, Clone)]
 pub struct ContinueContext {
@@ -934,6 +1111,21 @@ CREATE TABLE IF NOT EXISTS goals (
     set_by TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+    "#,
+    )?;
+    // chela#999 PR-3: the `--proactive` budget, one row per session (own block).
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS proactive_state (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    wakes INTEGER NOT NULL, spawns INTEGER NOT NULL, forks INTEGER NOT NULL,
+    usd REAL NOT NULL, tokens INTEGER NOT NULL,
+    cost_unknown INTEGER NOT NULL, usd_unknown INTEGER NOT NULL, tokens_unknown INTEGER NOT NULL,
+    closed TEXT,
+    max_wakes INTEGER NOT NULL, max_spawns INTEGER NOT NULL, max_forks INTEGER NOT NULL,
+    max_usd REAL, max_tokens INTEGER,
+    updated_at TEXT NOT NULL
 );
     "#,
     )?;
@@ -1627,5 +1819,137 @@ mod tests {
             .unwrap()
             .any(|name| name.as_deref() == Ok("retries"));
         assert!(has_col, "retries column must exist after schema init");
+    }
+
+    fn row(wakes: u32, closed: Option<&str>) -> StoredProactive {
+        StoredProactive {
+            wakes,
+            spawns: 1,
+            forks: 0,
+            usd: 0.5,
+            tokens: 10,
+            cost_unknown: false,
+            usd_unknown: false,
+            tokens_unknown: false,
+            closed: closed.map(str::to_string),
+            max_wakes: 5,
+            max_spawns: 5,
+            max_forks: 5,
+            max_usd: Some(2.0),
+            max_tokens: None,
+        }
+    }
+
+    fn proactive_store(name: &str) -> (PathBuf, SessionStore, ProactiveLedger) {
+        let path = temp_db(name);
+        let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-proactive").unwrap();
+        let ledger = store.proactive_ledger().unwrap();
+        (path, store, ledger)
+    }
+
+    /// T-MISSING (B9): a session that never had a budget loads `None`.
+    #[test]
+    fn proactive_missing_row_loads_none() {
+        let (_p, _s, ledger) = proactive_store("pro-missing");
+        assert_eq!(ledger.load().unwrap(), None);
+    }
+
+    /// T-MONO-SQL: a lower counter, a wider limit or a cleared `closed` never changes the row.
+    #[test]
+    fn proactive_save_is_monotone_in_sql() {
+        let (_p, _s, ledger) = proactive_store("pro-mono");
+        ledger.save(&row(3, Some("max_wakes 3 reached"))).unwrap();
+        let mut lower = row(1, None);
+        lower.max_wakes = 99;
+        lower.max_usd = None;
+        lower.usd = 0.0;
+        ledger.save(&lower).unwrap();
+        let held = ledger.load().unwrap().unwrap();
+        assert_eq!(held.wakes, 3);
+        assert_eq!(held.usd, 0.5);
+        assert_eq!(held.closed.as_deref(), Some("max_wakes 3 reached"));
+        assert_eq!((held.max_wakes, held.max_usd), (5, Some(2.0)));
+        let mut narrower = row(3, None);
+        narrower.max_wakes = 2;
+        narrower.max_tokens = Some(7);
+        ledger.save(&narrower).unwrap();
+        let held = ledger.load().unwrap().unwrap();
+        assert_eq!((held.max_wakes, held.max_tokens), (2, Some(7)));
+    }
+
+    /// T-REOPEN: `reopen` sets the limits and `closed` exactly; counters keep their value.
+    #[test]
+    fn proactive_reopen_sets_limits_and_closed_only() {
+        let (_p, _s, ledger) = proactive_store("pro-reopen");
+        ledger.save(&row(3, Some("max_wakes 5 reached"))).unwrap();
+        let mut raised = row(0, None);
+        raised.max_wakes = 50;
+        raised.max_usd = None;
+        ledger.reopen(&raised).unwrap();
+        let held = ledger.load().unwrap().unwrap();
+        assert_eq!((held.wakes, held.closed), (3, None));
+        assert_eq!((held.max_wakes, held.max_usd), (50, None));
+    }
+
+    /// T-OWNER (B11): another owner's session is never written, by `save` or `reopen`.
+    #[test]
+    fn proactive_write_without_ownership_is_refused() {
+        let (path, store, ledger) = proactive_store("pro-owner");
+        ledger.save(&row(1, None)).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                params![store.session_id()],
+            )
+            .unwrap();
+        assert!(matches!(
+            ledger.save(&row(2, None)),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert!(matches!(
+            ledger.reopen(&row(2, None)),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert_eq!(ledger.load().unwrap().unwrap().wakes, 1);
+    }
+
+    /// T-CORRUPT (B8): a wrong type or a negative figure is an error, never a default.
+    #[test]
+    fn proactive_corrupt_row_is_an_error() {
+        for (name, set) in [
+            ("pro-corrupt-type", "wakes='x'"),
+            ("pro-corrupt-usd", "usd=-1"),
+            ("pro-corrupt-count", "spawns=-3"),
+        ] {
+            let (path, store, ledger) = proactive_store(name);
+            ledger.save(&row(1, None)).unwrap();
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    &format!("UPDATE proactive_state SET {set} WHERE session_id=?1"),
+                    params![store.session_id()],
+                )
+                .unwrap();
+            assert!(ledger.load().is_err(), "{set}");
+        }
+    }
+
+    /// T-MIGRATE (B12): a database made before this table gains it on open.
+    #[test]
+    fn proactive_table_migrates_into_an_old_database() {
+        let path = temp_db("pro-migrate");
+        {
+            let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-proactive").unwrap();
+            drop(store);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TABLE proactive_state;")
+                .unwrap();
+        }
+        let store = SessionStore::resume_latest(&path, "/tmp/chela-proactive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.proactive_ledger().unwrap().load().unwrap(), None);
     }
 }

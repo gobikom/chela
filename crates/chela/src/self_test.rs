@@ -224,6 +224,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         approval_channel: false,
         proactive: false,
         proactive_limits: chela_tools::budget::Limits::default(),
+        proactive_raise_limits: false,
     }) {
         Ok(b) => b,
         Err(code) => {
