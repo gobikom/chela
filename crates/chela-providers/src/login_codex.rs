@@ -42,7 +42,13 @@ pub async fn start_device_flow() -> Result<
     ),
     ApiError,
 > {
-    let client = reqwest::Client::new();
+    // chela#544: bound connect and read so a hung issuer cannot hang login.
+    // `read_timeout`, not a total timeout, so a slow-but-alive poll is not cut.
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|error| panic!("could not build the login HTTP client: {error}"));
 
     // Step 1: request a user code (JSON body, JSON response).
     let response = client
@@ -99,6 +105,11 @@ pub async fn start_device_flow() -> Result<
     Ok((info, poll))
 }
 
+/// A poll failure that only means "try again": a timeout or a connect error.
+fn poll_error_is_transient(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect()
+}
+
 /// Steps 2-3: poll the token endpoint until the user completes the browser
 /// step. 403/404 = still pending; 200 = authorization_code + server PKCE.
 async fn poll_for_auth(
@@ -128,8 +139,14 @@ async fn poll_for_auth(
                 "user_code": user_code,
             }))
             .send()
-            .await
-            .map_err(ApiError::Http)?;
+            .await;
+        // chela#544: one stalled poll (read timeout) must not end the login;
+        // the deadline above still bounds the whole loop.
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if poll_error_is_transient(&error) => continue,
+            Err(error) => return Err(ApiError::Http(error)),
+        };
 
         let status = response.status();
         if status.is_success() {
@@ -274,6 +291,57 @@ pub fn extract_account_id(jwt: &str) -> Result<String, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    /// A real reqwest timeout error, from a local listener that never answers.
+    fn timeout_error() -> reqwest::Error {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hang = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let error = runtime
+            .block_on(async { client.get(format!("http://127.0.0.1:{port}/")).send().await })
+            .expect_err("hung listener must time out");
+        drop(hang);
+        error
+    }
+
+    /// chela#544 review: one stalled poll (read timeout) must not end the login.
+    #[test]
+    fn poll_error_is_transient_for_a_timeout() {
+        assert!(poll_error_is_transient(&timeout_error()));
+    }
+
+    #[test]
+    fn poll_error_is_transient_for_a_refused_connection() {
+        // Port 1 on loopback: nothing listens, the connect is refused.
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let error = runtime
+            .block_on(reqwest::Client::new().get("http://127.0.0.1:1/").send())
+            .expect_err("refused");
+        assert!(poll_error_is_transient(&error));
+    }
+
+    #[test]
+    fn poll_error_is_not_transient_for_a_builder_error() {
+        let error = reqwest::Client::new()
+            .get("not a url")
+            .build()
+            .expect_err("bad url");
+        assert!(!poll_error_is_transient(&error));
+    }
+
     use super::*;
 
     fn jwt_with_claims(claims: serde_json::Value) -> String {

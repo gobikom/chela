@@ -375,6 +375,48 @@ impl FallbackApiClient {
         }
     }
 
+    /// chela#544: reload every ChatGPT/Codex candidate once at startup, so an
+    /// expired file-based token is refreshed (or warned about) at launch, not
+    /// on the first mid-session hop. Never fatal — warnings only.
+    ///
+    /// Only Codex is warmed. Env-resolved and OAuth clients were resolved at
+    /// build time, and an Anthropic reload is env-only: under `--auth
+    /// subscription` it would swap the stored OAuth token for an env key (or
+    /// warn on every launch). Does not call the aggregate `reload_credentials`.
+    pub fn warm_up_credentials(&mut self) {
+        // Every Codex candidate resolves the same profile, so after the first
+        // failure the rest would repeat the same (possibly slow) refresh: skip
+        // them and say so once.
+        let mut skipped = 0_usize;
+        let mut failed = false;
+        for group in &mut self.groups {
+            for model in &mut group.models {
+                if ProviderKind::detect(&model.model_name) != ProviderKind::ChatGptCodex {
+                    continue;
+                }
+                if failed {
+                    skipped += 1;
+                    continue;
+                }
+                if let Err(error) = model.client.reload_credentials() {
+                    failed = true;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] WARNING: fallback credential warmup failed for {}: {}",
+                        model.model_name,
+                        one_line(&error)
+                    );
+                }
+            }
+        }
+        if skipped > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: skipping credential warmup for {skipped} more ChatGPT/Codex candidate(s) after the first failure"
+            );
+        }
+    }
+
     /// Replace the jitter source (tests inject a fixed factor).
     #[must_use]
     pub fn with_jitter(mut self, jitter: Box<dyn Jitter>) -> Self {
@@ -2609,6 +2651,79 @@ mod tests {
         assert_eq!(a.reloads(), 1);
         assert_eq!(b.reloads(), 1);
         assert_eq!(c.reloads(), 1);
+    }
+
+    #[test]
+    fn warm_up_credentials_reloads_only_codex_candidates() {
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let anthropic = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm-5.3", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![codex.clone(), anthropic.clone(), glm.clone()],
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+        );
+
+        fb.warm_up_credentials();
+
+        assert_eq!(codex.reloads(), 1);
+        // chela#544 review: an env-only Anthropic reload would swap the
+        // `--auth subscription` OAuth token for an env key.
+        assert_eq!(anthropic.reloads(), 0);
+        assert_eq!(glm.reloads(), 0);
+    }
+
+    #[test]
+    fn warm_up_credentials_is_not_fatal_when_codex_reload_fails() {
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let anthropic = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        codex.fail_reload("codex expired");
+        let mut fb = wrapper(
+            vec![codex.clone(), anthropic.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+        );
+
+        let before = fb.active_model_name();
+
+        fb.warm_up_credentials();
+
+        assert_eq!(codex.reloads(), 1);
+        assert_eq!(anthropic.reloads(), 0);
+        assert_eq!(fb.active_model_name(), before);
+    }
+
+    /// chela#544 review: every Codex candidate shares the one profile, so
+    /// after the first failure the rest are skipped (one bounded wait, not one
+    /// per candidate).
+    #[test]
+    fn warm_up_credentials_stops_after_first_codex_failure() {
+        let first = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let second = ScriptedClient::new("chatgpt-codex/gpt-5.4", vec![Ok(ok_outcome())]);
+        first.fail_reload("expired");
+        second.fail_reload("expired");
+        let mut fb = wrapper(
+            vec![first.clone(), second.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+        );
+
+        fb.warm_up_credentials();
+
+        assert_eq!(first.reloads(), 1);
+        assert_eq!(second.reloads(), 0);
+    }
+
+    #[test]
+    fn warm_up_credentials_keeps_active_position() {
+        let a = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        let b = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![a, b], vec![1, 1], RecordingSleeper::default());
+        let before = fb.active_model_name();
+
+        fb.warm_up_credentials();
+
+        assert_eq!(fb.active_model_name(), before);
     }
 
     #[test]

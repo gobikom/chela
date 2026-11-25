@@ -630,7 +630,9 @@ chela-kernel = 11540
 # 14728 -> 14762 (B13 chela#1010, loc_bump): exact +34, bash and subagent spawns are refused once shutdown has begun, and a child whose group registration is refused is killed and reaped within the grace before the error returns. Measured 14728 at base ad4be65, 14762 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14728 -> 14738 (B14 chela#1003, loc_bump): exact +10, AnthropicRuntimeClient keeps the model its message_start names (and the non-streaming retry body names) and records the call at it when it is not the requested one, a failed attempt included. Measured 14728 at base ad4be65, 14738 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14772 -> 14891 (B17 chela#1046, loc_bump): exact +119 in file_ops.rs, the CreatedDirs guard that removes the directories a failed create made (handle-relative unlinkat, path-based on non-unix), the Escape marker type, the outside-link count in the glob walk and the case-insensitive git-name check. Measured 14772 at base f40b391, 14891 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 14891
+# 14891 -> 14894 (B20 chela#544, loc_bump, 2026-11-25): exact +3, wrap_with_fallback builds the client mutable and calls warm_up_credentials once. Measured 14891 at base, 14894 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 14894 -> 14905 (B20 fix round 2 chela#544, loc_bump, 2026-11-25): exact +11, a Codex reload network or timeout error is classified as a connectivity failure and not an auth failure (codex_reload_error). Measured 14894 at the round 1 head 9f2888b, 14905 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 14905
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -777,7 +779,10 @@ chela-tools = 14891
 # 9286 -> 9291 (B14 fix round 1, loc_bump): exact +5, a model usage entry needs both inputTokens and outputTokens present. Measured 9286 at base 7c4b3d3, 9291 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9171 -> 9286 (B14 chela#1003/#765, loc_bump): exact +115, serving_model and tag_serving_model (the response-named model as an inert tag, the requested id and its dated snapshot excepted), the chat-completions chunk model and tagged_events, and the agent/ result-only turn reading modelUsage (one model is the call, several with whole counts are a call apiece, a gap is usage-missing). The version site change adds no line. Measured 9171 at base ad4be65, 9286 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9357 -> 9365 (B16 chela#1042/#1043/#1050, loc_bump): exact +8, the responses_api warn paths name an all-control text instead of printing it empty (one_line). Measured 9357 at base f40b391, 9365 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 9365
+# 9365 -> 9414 (B20 chela#544, loc_bump, 2026-11-25): exact +49, the Codex token refresh gets a client with connect and total timeouts and an issuer-injectable inner fn, the device-flow client gets connect and read timeouts, and FallbackApiClient gains warm_up_credentials. Measured 9365 at base, 9414 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 9414 -> 9425 (B20 fix round 1 chela#544, loc_bump, 2026-11-25): exact +11, warm_up_credentials reloads only the ChatGPT/Codex candidates, one at a time with a per-model warning, so an env-only Anthropic reload cannot swap a subscription token. Measured 9414 at the B20 head cb66359, 9425 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 9425 -> 9451 (B20 fix round 2 chela#544, loc_bump, 2026-11-25): exact +26, the warmup stops after the first Codex failure and reports the skipped candidates, and a device-login poll that times out or fails to connect is retried until the deadline (poll_error_is_transient). Measured 9425 at the round 1 head 9f2888b, 9451 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 9451
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1768,7 +1773,10 @@ chela = 10993
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 65472
+max = 65572
+# 65535 -> 65572 (B20 fix round 2 chela#544, loc_bump, 2026-11-25): exact +37, chela-providers +26 and chela-tools +11. Measured 65535 at the round 1 head 9f2888b, 65572 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 65524 -> 65535 (B20 fix round 1 chela#544, loc_bump, 2026-11-25): exact +11, all chela-providers. Measured 65524 at the B20 head cb66359, 65535 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 65472 -> 65524 (B20 chela#544, loc_bump, 2026-11-25): exact +52, chela-providers +49 and chela-tools +3. Measured 65472 at base, 65524 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65353 + 65290 -> 65472 (merge of B16 and B17, loc_bump): both batches grew the total from 65171, B16 by 182 and B17 by 119, sum 301. Measured via scripts/loc-gate.sh at the merge. No cap lowered.
 # 65171 -> 65353 (B16 chela#1042/#1043/#1050, loc_bump): exact +182, chela +116, chela-transport +58, chela-providers +8. Measured 65171 at base f40b391, 65353 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65171 -> 65290 (B17 chela#1046, loc_bump): exact +119, all chela-tools. Measured 65171 at base f40b391, 65290 at this head, via scripts/loc-gate.sh. No cap lowered.

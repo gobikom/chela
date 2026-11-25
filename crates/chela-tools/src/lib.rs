@@ -4329,6 +4329,18 @@ impl ChatGptCodexRuntimeClient {
     }
 }
 
+/// chela#544: a network failure while refreshing the Codex token (connect
+/// error, timeout) is not an auth failure — the credential may be fine. Every
+/// other error keeps the auth classification.
+fn codex_reload_error(error: chela_providers::ApiError) -> RuntimeError {
+    match error {
+        chela_providers::ApiError::Http(_) => RuntimeError::new(format!(
+            "credential reload: could not reach the ChatGPT/Codex token endpoint — check connectivity: {error}"
+        )),
+        other => RuntimeError::auth(format!("credential reload: {other}")),
+    }
+}
+
 impl ApiClient for ChatGptCodexRuntimeClient {
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         std::mem::take(&mut self.failed_calls)
@@ -4340,7 +4352,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             .block_on(chela_providers::codex_auth_store::resolve_for_profile(
                 "default",
             ))
-            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?
+            .map_err(codex_reload_error)?
             .ok_or_else(|| {
                 RuntimeError::auth(
                     "credential reload: no ChatGPT/Codex auth found — run `chela login codex`",
@@ -4580,6 +4592,40 @@ impl Drop for PrivateTmux {
 
 #[cfg(test)]
 mod tests {
+    /// chela#544 review: a network failure during a Codex credential reload
+    /// is not an auth failure; any other error still is.
+    #[test]
+    fn codex_reload_error_separates_network_from_auth() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hang = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let http_error = runtime
+            .block_on(async { client.get(format!("http://127.0.0.1:{port}/")).send().await })
+            .expect_err("hung listener must time out");
+        drop(hang);
+
+        let network = super::codex_reload_error(chela_providers::ApiError::Http(http_error));
+        assert!(!network.is_auth_failure());
+        assert!(network.to_string().contains("check connectivity"));
+
+        let auth = super::codex_reload_error(chela_providers::ApiError::MissingCodexAuth);
+        assert!(auth.is_auth_failure());
+    }
+
     /// chela#927: the real Codex client's fingerprint follows its auth
     /// store across `reload_credentials` — unchanged store, same
     /// fingerprint; a rewritten access token, a different one. Hermetic: a

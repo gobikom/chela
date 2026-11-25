@@ -9,6 +9,7 @@
 //! atomically via tmp + rename).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::codex_auth::{CodexAuth, CODEX_CLIENT_ID, CODEX_ISSUER};
 use crate::error::ApiError;
@@ -277,9 +278,40 @@ fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
 /// auth is cleared and [`ApiError::MissingCodexAuth`] is returned — the
 /// session cannot be continued without a fresh login.
 pub async fn refresh_access_token(profile: &str, auth: &CodexAuth) -> Result<CodexAuth, ApiError> {
-    let http = reqwest::Client::new();
+    refresh_with(
+        &refresh_http_client(REFRESH_TOTAL_TIMEOUT),
+        CODEX_ISSUER,
+        profile,
+        auth,
+    )
+    .await
+}
+
+/// chela#544 / #1072: connect bound for the token refresh call.
+const REFRESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// chela#544 / #1072: total bound for the token refresh call. Without it one
+/// hung token endpoint hangs startup (and every later refresh) forever.
+const REFRESH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A client with connect and total timeouts; never falls back to an untimed one.
+fn refresh_http_client(total: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(REFRESH_CONNECT_TIMEOUT)
+        .timeout(total)
+        .build()
+        .unwrap_or_else(|error| panic!("could not build the refresh HTTP client: {error}"))
+}
+
+/// Issuer-injectable body of [`refresh_access_token`] (tests point it at a
+/// local listener).
+async fn refresh_with(
+    http: &reqwest::Client,
+    issuer: &str,
+    profile: &str,
+    auth: &CodexAuth,
+) -> Result<CodexAuth, ApiError> {
     let response = http
-        .post(format!("{CODEX_ISSUER}/oauth/token"))
+        .post(format!("{issuer}/oauth/token"))
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", auth.refresh_token.as_str()),
@@ -363,6 +395,101 @@ pub async fn resolve_for_profile(profile: &str) -> Result<Option<CodexAuth>, Api
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- chela#544 / #1072: bounded refresh HTTP ----
+
+    fn fake_auth() -> CodexAuth {
+        CodexAuth {
+            access_token: "fake-old-at".to_string(),
+            refresh_token: "fake-old-rt".to_string(),
+            expires_at: 0,
+            account_id: "fake-acct".to_string(),
+        }
+    }
+
+    #[test]
+    fn refresh_times_out_on_hung_endpoint() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // Accept, read the request, never respond; hold the socket open.
+        let hang = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let http = refresh_http_client(Duration::from_millis(300));
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let started = Instant::now();
+        let result = runtime.block_on(refresh_with(
+            &http,
+            &format!("http://127.0.0.1:{port}"),
+            "throwaway-profile",
+            &fake_auth(),
+        ));
+        assert!(
+            matches!(result, Err(ApiError::Http(ref e)) if e.is_timeout()),
+            "a hung endpoint must time out, not hang: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "refresh must give up within the bound"
+        );
+        drop(hang);
+    }
+
+    #[test]
+    fn refresh_succeeds_against_local_token_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let serve = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let body =
+                    r#"{"access_token":"fake-at","refresh_token":"fake-rt","expires_in":3600}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let http = refresh_http_client(Duration::from_secs(5));
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let refreshed = runtime
+            .block_on(refresh_with(
+                &http,
+                &format!("http://127.0.0.1:{port}"),
+                "throwaway-profile",
+                &fake_auth(),
+            ))
+            .expect("refresh against local endpoint");
+        assert_eq!(refreshed.access_token, "fake-at");
+        assert_eq!(refreshed.refresh_token, "fake-rt");
+        assert!(refreshed.expires_at > now_unix());
+        // fake-at is not a JWT: account id falls back to the stored one.
+        assert_eq!(refreshed.account_id, "fake-acct");
+        drop(serve);
+    }
+
+    #[test]
+    fn refresh_constants_are_bounded() {
+        assert!(REFRESH_TOTAL_TIMEOUT <= std::time::Duration::from_secs(60));
+        assert!(REFRESH_CONNECT_TIMEOUT <= REFRESH_TOTAL_TIMEOUT);
+    }
 
     /// A JWT-shaped string whose payload encodes the given claims.
     fn jwt_with_payload(payload: &serde_json::Value) -> String {

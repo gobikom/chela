@@ -240,7 +240,7 @@ pub fn wrap_with_fallback(
     use_subscription_auth: bool,
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> Box<dyn ApiClient> {
-    let fb = build_fallback_client(
+    let mut fb = build_fallback_client(
         primary,
         primary_model,
         fallback_models,
@@ -249,6 +249,9 @@ pub fn wrap_with_fallback(
         use_subscription_auth,
         redactor,
     );
+    // chela#544: check (and refresh) every candidate's credential once at
+    // startup. Sync context only — per-client reloads `block_on` internally.
+    fb.warm_up_credentials();
     // chela#639 review: CHELA_AUTH_BACKOFF_SECS overrides the 30/60/120 s auth
     // backoff; a non-UTF-8 value is passed on (lossy) so it is warned, not dropped.
     let raw = std::env::var_os("CHELA_AUTH_BACKOFF_SECS").map(|v| v.to_string_lossy().into_owned());
@@ -467,6 +470,49 @@ mod tests {
             fb.stream(request()).is_err(),
             "no automatic failover (chela#627)"
         );
+    }
+
+    /// Counts `reload_credentials` calls; shared by the warmup wiring tests.
+    struct ReloadCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl ApiClient for ReloadCounter {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Err(RuntimeError::new("boom"))
+        }
+        fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn wrap_counting_primary(model: &str, use_subscription_auth: bool) -> usize {
+        let reloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let primary = Box::new(ReloadCounter(reloads.clone())) as Box<dyn ApiClient>;
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home-warmup");
+        let allowed = BTreeSet::new();
+        let _wrapped = wrap_with_fallback(
+            primary,
+            model,
+            &[],
+            &config,
+            &allowed,
+            use_subscription_auth,
+            &test_redactor(),
+        );
+        reloads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// chela#544: a Codex primary is warmed up (reloaded) exactly once.
+    #[test]
+    fn wrap_with_fallback_warms_up_candidate_credentials_once() {
+        assert_eq!(wrap_counting_primary("chatgpt-codex/gpt-5.5", false), 1);
+    }
+
+    /// chela#544 review (Critical): an Anthropic primary under `--auth
+    /// subscription` must never be reloaded by the warmup — the client reload
+    /// is env-only and would swap the OAuth token for an env key.
+    #[test]
+    fn wrap_with_fallback_warmup_never_reloads_anthropic_subscription_primary() {
+        assert_eq!(wrap_counting_primary("claude-opus-4-6", true), 0);
     }
 
     /// chela#627: no fallback models -> the primary is STILL wrapped, as the
