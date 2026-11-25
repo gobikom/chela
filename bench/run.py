@@ -17,7 +17,7 @@ import re, stat, traceback
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
-from scope_exempt import ALL_EXEMPT_PREFIXES, arm_prefixes, is_scope_exempt
+from scope_exempt import ALL_EXEMPT_PREFIXES, arm_prefixes, is_bare_state_dir, is_scope_exempt
 
 try:
     import yaml
@@ -51,6 +51,10 @@ def _chela(model, binary=None):
 # chela's usage price table does not list it yet, so chela-codex records no cost for it.
 PAIR_MODEL = "gpt-6.2-sol"
 CHELA_CODEX_PREFIX = "chatgpt-codex/"
+# codex-cli 0.172.0 removed --full-auto (checked against that version). The codex arms run codex's
+# own workspace-write sandbox, nested inside bwrap: tool commands stay offline, as under the old
+# --full-auto, and the codex process itself still reaches the API (B25, measured with 0.172.0).
+CODEX_SANDBOX = ["-s", "workspace-write"]
 HARNESSES = {
     "claude-code":     _cc("claude-sonnet-5-5"),
     "chela-native":    _chela("claude-sonnet-5-5"),
@@ -59,9 +63,9 @@ HARNESSES = {
     # The pre-#766 "chela" arm: chela driving Claude Code through the agent-sdk subprocess
     # provider. 2026-08-08 measured this, so it is NOT a chela-native baseline.
     "chela-agent-sdk": _chela("agent/claude-sonnet-5", CHELA_AGENT_SDK_BIN),
-    "codex":   lambda p, c: ["codex", "exec", "--full-auto", "--skip-git-repo-check", p],
+    "codex":   lambda p, c: ["codex", "exec", *CODEX_SANDBOX, "--skip-git-repo-check", p],
     "chela-codex": _chela(CHELA_CODEX_PREFIX + PAIR_MODEL),
-    "codex-sol": lambda p, c: ["codex", "exec", "-m", PAIR_MODEL, "--full-auto",
+    "codex-sol": lambda p, c: ["codex", "exec", "-m", PAIR_MODEL, *CODEX_SANDBOX,
                                "--skip-git-repo-check", p],
     "thclaws": lambda p, c: ["thclaws", "-p", p, "-m", "agent/claude-sonnet-5"],
     "dummy":   lambda p, c: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
@@ -334,6 +338,14 @@ AUTH_RE = re.compile(
 AUTH_TAIL = 2000  # only the end of the stream is scanned: an error is the last thing a run says,
 #                   and agent text earlier on (a task about logins or HTTP 401) must not match
 AUTH_STOP_AFTER = 2  # consecutive auth-infra records that stop an arm
+# A CLI usage error (a flag the installed codex no longer knows) is infra too, and repeats on every
+# run, so one record stops the arm (B25). clap's own line formats, anchored on line starts; a usage
+# error prints a few lines and no agent output, so the whole stream must be small (not a wall time).
+USAGE_RE = re.compile(r"^error: unexpected argument '|^error: unrecognized subcommand '"
+                      r"|^error: invalid value '[^']*' for '|^Usage: codex", re.M)
+USAGE_MAX_BYTES = 4096
+USAGE_ARMS = PAIRED_ARMS | {"codex"}
+INFRA_STOP_AFTER = {"auth": AUTH_STOP_AFTER, "harness_usage": 1}
 
 
 def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None, chela_bin=None,
@@ -963,6 +975,13 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             # a dead or missing login is infrastructure, not a task failure (B23): the report
             # excludes the run; the driver stops the arm after AUTH_STOP_AFTER in a row
             rec["infra_signature"], rec["error"] = "auth", "infra_error:auth"
+        # a usage-error signature is only a candidate here: it becomes infra after the scope check
+        # and verify, and only if the run changed nothing (F2)
+        usage_candidate = (harness in USAGE_ARMS and rec["harness_exit_code"] != 0
+                           and not timed_out and not stream_truncated
+                           and len(raw_stream) < USAGE_MAX_BYTES
+                           and bool(USAGE_RE.search(raw_stream.decode("utf-8", errors="replace")))
+                           and "infra_signature" not in rec)
         event_counts = {}
         heartbeat_ts = []
         metric_events = []  # only the few event types extract_metrics reads
@@ -1008,7 +1027,27 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 rec["cost_unpriced_expected"] = True
                 if "cost_usd" in rec:
                     del rec["cost_usd"]
+        exempt = arm_prefixes(harness)
+
+        def _is_exempt(f, post):
+            if not is_scope_exempt(f, exempt):
+                return False
+            # an empty arm state dir is recorded as `dir:empty` under its bare name, with no
+            # trailing slash; a regular file of that name is not a directory marker and stays a
+            # violation
+            if is_bare_state_dir(f, exempt):
+                return "dir:empty" in (pre_hashes.get(f), post.get(f))
+            return True
+
+        def _clear_infra():
+            # a scope violation or an unreadable path is a counted fail: it must not be hidden
+            # behind an infra signature that would exclude the run (F2)
+            if "infra_signature" in rec:
+                del rec["infra_signature"]
+            if str(rec.get("error", "")).startswith("infra_error:"):
+                del rec["error"]
         allowed = task.get("allowed_edits")
+        post = None
         if allowed is not None and harness == "dummy":
             # dummy harness writes its own marker file; exempt it (dummy-only)
             allowed = list(allowed) + ["harness-output.txt"]
@@ -1019,6 +1058,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             unread = sorted(f for f, v in post.items()
                             if v.startswith("unreadable:") and pre_hashes.get(f) != v)
             if unread:
+                _clear_infra()
                 rec["verify"], rec["passed"] = f"UNREADABLE_AFTER_RUN: {unread[:5]}", False
                 return rec
             # a path unreadable before AND after compares equal, so it is never "changed": it
@@ -1032,29 +1072,24 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             # harness-internal state dirs (e.g. .thclaws/) are not task edits —
             # but NEVER silently: exempted changes are recorded in the JSONL so
             # anomalies under these prefixes stay visible (review PR#13 issue 1)
-            exempt = arm_prefixes(harness)
-            def _is_exempt(f):
-                if is_scope_exempt(f, exempt):
-                    return True
-                # an empty arm state dir is recorded as `dir:empty` under its bare name, with no
-                # trailing slash, so the prefix match misses it; a regular file of that name is not
-                # a directory marker and stays a violation
-                return f + "/" in exempt and "dir:empty" in (pre_hashes.get(f), post.get(f))
-            exempted = sorted(f for f in changed if _is_exempt(f))
+            exempted = sorted(f for f in changed if _is_exempt(f, post))
             if exempted:
                 # the list is a 20-entry sample; the count keeps the total visible
                 # (chela's .sandbox-home/ npm cache alone often holds more than 20)
                 rec["scope_exempt_changes"] = exempted[:20]
                 rec["scope_exempt_count"] = len(exempted)
-            changed = {f for f in changed if not _is_exempt(f)}
+            changed = {f for f in changed if not _is_exempt(f, post)}
             violations = changed - set(allowed)
             for f in changed & set(allowed):
                 if (workdir / f).is_symlink():
                     violations.add(f + " (became symlink)")
             if violations:
+                _clear_infra()
                 rec["verify"] = f"SCOPE_VIOLATION: {sorted(violations)[:5]}"
                 rec["passed"] = False
                 return rec
+        if post is None and usage_candidate:
+            post = tree_hashes(workdir)  # before the exempt dirs are removed and verify runs
         # The exempt dirs are never inspected, so a planted file there could satisfy a recursive
         # verify (grep -r). The scope check above has already recorded them (for a task with
         # allowed_edits); delete them before verify, whatever the task (chela#779).
@@ -1110,7 +1145,14 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
             except subprocess.TimeoutExpired:
                 rec["verify"] = "VERIFY_TIMEOUT"; rec["passed"] = False
-        if rec.get("infra_signature") == "auth":
+        if usage_candidate and rec.get("verify") != "exit0":
+            # nothing but the arm's own by-products may have changed, and verify must not pass:
+            # otherwise the run did work and counts (F2). A task with no allowed_edits has no scope
+            # check above, so the tree was read just before.
+            did_work = {f for f in _changed_entries(pre_hashes, post) if not _is_exempt(f, post)}
+            if not did_work and not rec.get("edit_diff") and not rec.get("edit_diff_withheld"):
+                rec["infra_signature"], rec["error"] = "harness_usage", "infra_error:harness_usage"
+        if rec.get("infra_signature") in INFRA_STOP_AFTER:
             rec["passed"] = False  # whatever verify said: the run is infrastructure, not a result
         if removed and rec.get("verify") != "exit0":
             # the verify may have needed what was deleted: say so, not just "exit1" (#779)
@@ -1374,10 +1416,12 @@ def main():
     unknown = [h for h in harnesses if h not in HARNESSES]
     if not harnesses or unknown or len(set(harnesses)) != len(harnesses):
         _die(f"--harness: unknown or repeated arm in {a.harness!r}")
-    sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS) & set(harnesses))
+    # plain codex is refused --no-sandbox too, as defense in depth: its sandbox is codex's own,
+    # nested in bwrap (B25)
+    sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS | {"codex"}) & set(harnesses))
     if a.no_sandbox and sandbox_required:
         _die(f"--no-sandbox is refused for {','.join(sandbox_required)}: the fair and paired arms must "
-             "share the sandbox")
+             "share the sandbox, and an arm that turns its own sandbox off needs bwrap")
     global NO_SANDBOX
     NO_SANDBOX = a.no_sandbox
     if a.reps < 1 or a.turn_cap < 1:
@@ -1429,7 +1473,7 @@ def main():
         if bad:
             _die("refused: " + "; ".join(bad))
         add_auth_secrets(h, real_auth_file(h))  # redacted from every record from the start
-    auth_streak, auth_stopped = {}, set()
+    infra_streak, auth_stopped = {}, set()  # harness -> (signature, consecutive count)
     counts = {"attempted": 0, "counted": 0, "skipped": 0, "errored": 0}
     with open(a.out, "a") as out:
         try:
@@ -1461,13 +1505,21 @@ def main():
                 out.write(line + "\n")
                 out.flush()
                 rec = json.loads(line)  # the console line shows only the redacted record
-                if harness in PAIRED_ARMS:
-                    auth_streak[harness] = (auth_streak.get(harness, 0) + 1
-                                            if rec.get("infra_signature") == "auth" else 0)
-                    if auth_streak[harness] >= AUTH_STOP_AFTER and harness not in auth_stopped:
+                if harness in USAGE_ARMS:
+                    sig = rec.get("infra_signature")
+                    # consecutive records with the same infra signature; the limits are
+                    # INFRA_STOP_AFTER, the one place they are written
+                    last_sig, last_n = infra_streak.get(harness, (None, 0))
+                    n = last_n + 1 if sig in INFRA_STOP_AFTER and sig == last_sig else 1
+                    infra_streak[harness] = (sig, n) if sig in INFRA_STOP_AFTER else (None, 0)
+                    if sig in INFRA_STOP_AFTER and n >= INFRA_STOP_AFTER[sig] \
+                            and harness not in auth_stopped:
                         auth_stopped.add(harness)
-                        _say(f"STOPPING {harness}: {AUTH_STOP_AFTER} auth failures in a row; "
-                             "log in again and re-run it", file=sys.stderr)
+                        why = ("its CLI rejected the command line (usage error); check the "
+                               "installed CLI version against the argv in HARNESSES"
+                               if sig == "harness_usage" else
+                               f"{n} auth failures in a row; log in again and re-run it")
+                        _say(f"STOPPING {harness}: {why}", file=sys.stderr)
                 counts["attempted"] += 1
                 counts["skipped" if rec.get("skipped") else "errored" if rec.get("error")
                        else "counted"] += 1

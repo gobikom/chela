@@ -44,12 +44,29 @@ turn cap, no env_pass and no stream parser. Both authenticate with subscription 
   and `CHELA_HOME` is absolute with no symlinked `codex-auth`. A failure stops the campaign.
 - An auth failure during a run is infra (`infra_signature: "auth"`, `error: infra_error:auth`):
   excluded from the pass rate, and the arm stops after 2 in a row.
+- A CLI usage error is infra too (`infra_signature: "harness_usage"`, `error:
+  infra_error:harness_usage`): a codex or paired arm that exits nonzero with a small output (under
+  4096 bytes, however long it ran) holding one of clap's line-start formats (`error: unexpected
+  argument '`, `error: unrecognized subcommand '`, `error: invalid value '...' for '`, `Usage:
+  codex`). It is decided after the scope check and verify: a run that changed any file other than
+  the arm's own state dirs, or whose verify passed, is a counted run, never infra, and a scope
+  violation or unreadable path clears an auth signature the same way. It is excluded like an auth
+  record, and the arm stops after 1, since it repeats on every run; check the installed CLI
+  version. The stop counts are `INFRA_STOP_AFTER` in run.py.
+- `codex` and `codex-sol` run `codex exec ... -s workspace-write`: codex's own workspace-write
+  sandbox, nested inside bwrap (codex-cli 0.172.0 removed `--full-auto`; checked against that
+  version). It keeps tool commands offline, as `--full-auto` did, while the codex process itself
+  still reaches the API; verified with codex-cli 0.172.0. `--no-sandbox` is refused for plain
+  `codex` too, as defense in depth.
+- `report.py` with no `--arms` uses the paired arms present when the file holds none of the
+  default arms (it prints `arms chosen: ...` on stderr, and warns when one paired arm has no
+  records); "no record matches --arms" never exits 0.
 - Token values loaded from the auth files, and JWT-shaped strings, are redacted from records.
 - `report.py` refuses a report mixing paired and fair arms unless `--allow-mixed` is given, and
   pair deltas are labelled order-insensitively.
 - Turn cap: `CHELA_MAX_ITERATIONS` for chela-codex; `codex exec` has no cap flag.
 - The model id is `gpt-6.2-sol`, chosen by the owner. chela passes the id through after the `chatgpt-codex/` prefix, but its price table does not list it, so chela-codex cost is expected to be unpriced: the record sets `cost_unpriced_expected` and the report shows `unpriced` in the cost cell (it is not a missing or weakened cost, and `$ per pass` leaves it out).
-- `--no-sandbox` is refused for both.
+- `--no-sandbox` is refused for both, and for plain `codex` too: its argv turns codex's own sandbox off, so bwrap is the only one.
 
 - **Empty config.** The sandbox HOME is an empty tmpfs. No arm binds `~/.claude.json`, a
   credentials file, user skills, MCP servers or plugins. Claude Code then reports no MCP servers
@@ -170,7 +187,7 @@ a value. Deliberate encoding by a hostile harness (base64, reversal, shards unde
 or anything else computed from the value) is out of scope. The defence there is never giving a
 bench run real production credentials.
 
-After the scope check, the harness's scope-exempt dirs (`.sandbox-home/`, `.codex/`, ...)
+After the scope check, the harness's scope-exempt dirs (`.sandbox-home/`, `.sandbox-root/`, `.codex/`, ...)
 are deleted before verify runs, so a file planted there cannot satisfy a recursive verify. A
 task may not name such a dir or anything under it in `allowed_edits`. When verify then fails,
 `scope_exempt_removed_before_verify` records the dirs and the verify result, since the verify

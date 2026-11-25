@@ -1557,7 +1557,7 @@ def test_campaign_totals_trailer_and_exit_code(tmp_path, monkeypatch, capsys):
 # #779 M: an allowed_edits entry or fixture file under an exempt prefix is refused at load.
 @pytest.mark.parametrize("entry", [".codex/x", ".sandbox-home/a", "./.thclaws/s", "src/__pycache__/m.pyc",
                                    "node_modules/.vitest-cache/r", ".sandbox-home/", ".codex",
-                                   "./.sandbox-tmp"])
+                                   "./.sandbox-tmp", ".sandbox-root/x", ".sandbox-root"])
 def test_allowed_edits_under_exempt_prefix_is_refused(tmp_path, entry):
     p = write_task(tmp_path, "t1")
     p.write_text(p.read_text() + f"allowed_edits: [\"ok.txt\", \"{entry}\"]\n")
@@ -3011,7 +3011,8 @@ def test_scope_exempt_is_one_definition():
     assert run.is_scope_exempt is scope_exempt.is_scope_exempt is report.is_scope_exempt
     assert run.arm_prefixes is report.arm_prefixes
     assert not any("scope_exempt" in p for p in run.HARNESS_PROFILES.values())
-    assert run.ALL_EXEMPT_PREFIXES == (".codex/", ".sandbox-home/", ".sandbox-tmp/", ".thclaws/")
+    assert run.ALL_EXEMPT_PREFIXES == (".codex/", ".sandbox-home/", ".sandbox-root/", ".sandbox-tmp/",
+                                       ".thclaws/")
 
 
 @pytest.mark.parametrize("arm,paths,label", [
@@ -3096,6 +3097,8 @@ def test_empty_directory_the_run_created_is_a_scope_violation(tmp_path, monkeypa
 
 _ARM_STATE_DIRS = [("chela-native", ".sandbox-home"), ("chela-native", ".sandbox-tmp"),
                    ("chela-glm", ".sandbox-home"), ("chela-glm", ".sandbox-tmp"),
+                   ("chela-native", ".sandbox-root"), ("chela-glm", ".sandbox-root"),
+                   ("chela-codex", ".sandbox-root"),
                    ("codex", ".codex"), ("thclaws", ".thclaws")]
 
 
@@ -3257,16 +3260,38 @@ def _binds(cmd):
             if cmd[i] in ("--bind", "--ro-bind")]
 
 
+BYPASS = "--dangerously-bypass-approvals-and-sandbox"
+WS = ["-s", "workspace-write"]
+
+
 def test_paired_arm_argv_pins_one_model(ctx):
     chela = run.HARNESSES["chela-codex"]("PROMPT", ctx)
     assert chela == [ctx["chela_bin"], "-p", "PROMPT", "--output-format", "stream-json",
                      "--model", "chatgpt-codex/gpt-6.2-sol", "--policy", "allow-all"]
     sol = run.HARNESSES["codex-sol"]("PROMPT", ctx)
-    assert sol == ["codex", "exec", "-m", "gpt-6.2-sol", "--full-auto", "--skip-git-repo-check",
+    assert sol == ["codex", "exec", "-m", "gpt-6.2-sol", *WS, "--skip-git-repo-check",
                    "PROMPT"]
     # the unpinned reference arm is unchanged
     assert run.HARNESSES["codex"]("PROMPT", ctx) == [
-        "codex", "exec", "--full-auto", "--skip-git-repo-check", "PROMPT"]
+        "codex", "exec", *WS, "--skip-git-repo-check", "PROMPT"]
+    # codex-cli 0.172.0 removed --full-auto; neither arm may pass it any more (B25)
+    # F1: codex's own workspace-write sandbox, nested in bwrap; the bypass flag is gone
+    for a in ("codex", "codex-sol"):
+        argv = run.HARNESSES[a]("P", ctx)
+        assert "--full-auto" not in argv and BYPASS not in argv
+        assert argv[argv.index("-s") + 1] == "workspace-write"
+    assert not hasattr(run, "CODEX_BYPASS")
+
+
+def test_codex_arms_still_refuse_no_sandbox(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "run_one", lambda *a, **k: pytest.fail("no run may start"))
+    # the paired arms, and plain codex (defense in depth: an explicit set, no argv probe)
+    for arm in ("codex-sol", "chela-codex", "codex"):
+        with pytest.raises(SystemExit) as e:
+            run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--no-sandbox",
+                     "--max-runs", "5")
+        assert "--no-sandbox is refused" in str(e.value.code)
 
 
 def _paired_argv_without_auth_binds(arm, tmp_path, ctx, stage):
@@ -3307,7 +3332,8 @@ def test_paired_arms_share_sandbox_prompt_model_and_limits(tmp_path, monkeypatch
     assert "CHELA_MAX_ITERATIONS" not in run.arm_env("codex-sol", ctx, {})
 
 
-def _stub_run_one(tmp_path, monkeypatch, arm, ctx, script="echo ok"):
+def _stub_run_one(tmp_path, monkeypatch, arm, ctx, script="echo ok", verify_cmd="test -f a.txt",
+                  **task_extra):
     """run_one with the harness argv replaced by a shell script; returns (record, seen) where
     seen holds the timeout the driver recorded and the fixture tree the stub saw."""
     monkeypatch.setattr(run, "NO_SANDBOX", True)
@@ -3315,8 +3341,8 @@ def _stub_run_one(tmp_path, monkeypatch, arm, ctx, script="echo ok"):
     fx = tmp_path / "fx"
     (fx / "f").mkdir(parents=True, exist_ok=True)
     (fx / "f" / "a.txt").write_text("x")
-    task = {"id": "t1", "prompt": "p", "fixture": "f", "verify_cmd": "test -f a.txt",
-            "timeout_secs": 77}
+    task = {"id": "t1", "prompt": "p", "fixture": "f", "verify_cmd": verify_cmd,
+            "timeout_secs": 77, **task_extra}
     return run.run_one(task, arm, fx, ctx)
 
 
@@ -3641,3 +3667,236 @@ def test_paired_scope_exempt_dirs_and_gap_label():
     assert run.arm_prefixes("chela-codex") == run.arm_prefixes("chela-native")
     assert run.arm_prefixes("codex-sol") == run.arm_prefixes("codex") == (".codex/",)
     assert report.GAP_LABELS[("chela-codex", "codex-sol")] == "harness gap"
+
+
+# --- B25: .sandbox-root, usage-error infra, paired report default ------------------------------
+@pytest.mark.parametrize("arm", ["chela-native", "chela-glm", "chela-codex"])
+def test_sandbox_root_files_are_exempt_and_lookalikes_are_violations(tmp_path, monkeypatch, ctx, arm):
+    _fake_homes(tmp_path, monkeypatch)
+    ok = _scope_run(tmp_path, monkeypatch, ctx, arm, [".sandbox-root/x"])
+    assert ok["passed"] is True, ok
+    assert ok["scope_exempt_changes"] == [".sandbox-root/x"]
+    for bad in (".sandbox-rootx/y", "sandbox-root/y"):
+        r = _scope_run(tmp_path, monkeypatch, ctx, arm, [bad])
+        assert r["passed"] is False and r["verify"].startswith("SCOPE_VIOLATION"), (bad, r)
+
+
+def test_sandbox_root_is_not_exempt_for_other_arms():
+    assert run.is_scope_exempt(".sandbox-root/x", run.arm_prefixes("chela-codex"))
+    assert not run.is_scope_exempt(".sandbox-root/x", run.arm_prefixes("codex-sol"))
+    assert not run.is_scope_exempt(".sandbox-rootx/x", run.arm_prefixes("chela-codex"))
+
+
+USAGE_ERR = "error: unexpected argument '--full-auto' found\n"
+
+
+FAILING = "test -f nope.txt"  # verify that fails, so a usage signature is not hidden by a pass
+
+
+@pytest.mark.parametrize("arm", ["codex-sol", "codex", "chela-codex"])
+def test_cli_usage_error_is_infra(tmp_path, monkeypatch, ctx, arm):
+    _fake_homes(tmp_path, monkeypatch)
+    rec_ = _stub_run_one(tmp_path, monkeypatch, arm, {**ctx, "secrets": {}},
+                         script=f"printf \"{USAGE_ERR}\" >&2; exit 2", verify_cmd=FAILING)
+    assert rec_["infra_signature"] == "harness_usage"
+    assert rec_["error"] == "infra_error:harness_usage" and rec_["passed"] is False
+    assert report._excluded(rec_ | {"task_id": "t1"})
+
+
+def test_usage_error_regex_is_clap_format_on_line_starts():
+    for ok in ("error: unexpected argument '--x' found\n", "x\nerror: unrecognized subcommand 'y'\n",
+               "error: invalid value 'q' for '--model <M>'\n", "Usage: codex exec [OPTIONS]\n"):
+        assert run.USAGE_RE.search(ok), ok
+    for bad in ("I saw an invalid value for the field", "the agent said error: unexpected argument 'x'",
+                "see usage: codex", "unexpected argument"):
+        assert not run.USAGE_RE.search(bad), bad
+
+
+def test_usage_error_slow_run_with_small_stream_is_still_infra(tmp_path, monkeypatch, ctx):
+    # F3: no wall-time gate; the size of the stream decides, however long the run took
+    _fake_homes(tmp_path, monkeypatch)
+    rec_ = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}},
+                         script=f"sleep 2; printf \"{USAGE_ERR}\"; exit 2", verify_cmd=FAILING)
+    assert not hasattr(run, "USAGE_MAX_SECS")
+    assert rec_["infra_signature"] == "harness_usage"
+
+
+def test_usage_error_in_a_large_stream_or_prose_or_ok_exit_stays_a_task_fail(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    c = {**ctx, "secrets": {}}
+    big = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, verify_cmd=FAILING,
+                        script="head -c 5000 /dev/zero | tr '\\0' x; echo; "
+                               f"printf \"{USAGE_ERR}\"; exit 2")
+    assert "infra_signature" not in big
+    prose = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, verify_cmd=FAILING,
+                          script="echo 'the agent hit an invalid value for x mid line'; exit 2")
+    assert "infra_signature" not in prose
+    ok = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, script="exit 2", verify_cmd=FAILING)
+    assert "infra_signature" not in ok
+    zero = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, verify_cmd=FAILING,
+                         script=f"printf \"{USAGE_ERR}\"; exit 0")
+    assert "infra_signature" not in zero
+
+
+def test_usage_signature_with_verify_exit0_is_not_infra(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    r = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}},
+                      script=f"printf \"{USAGE_ERR}\"; exit 2")  # a.txt exists: verify passes
+    assert r["verify"] == "exit0" and "infra_signature" not in r and "error" not in r
+
+
+def test_usage_signature_with_a_change_and_no_allowed_edits_is_not_infra(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    r = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}}, verify_cmd=FAILING,
+                      script=f"echo y > new.txt; printf \"{USAGE_ERR}\"; exit 2")
+    assert "infra_signature" not in r and r["passed"] is False
+
+
+def test_usage_signature_with_only_exempt_changes_is_still_infra(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    r = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}}, verify_cmd=FAILING,
+                      script=f"mkdir -p .codex && echo y > .codex/s; printf \"{USAGE_ERR}\"; exit 2")
+    assert r["infra_signature"] == "harness_usage"
+
+
+def _usage_scoped(tmp_path, monkeypatch, ctx, arm, script):
+    _fake_homes(tmp_path, monkeypatch)
+    return _stub_run_one(tmp_path, monkeypatch, arm, {**ctx, "secrets": {}}, verify_cmd=FAILING,
+                         script=script, allowed_edits=["a.txt"])
+
+
+def test_usage_run_that_changed_a_file_outside_allowed_edits_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    r = _usage_scoped(tmp_path, monkeypatch, ctx, "codex-sol",
+                      f"echo y > other.txt; printf \"{USAGE_ERR}\"; exit 2")
+    assert r["verify"].startswith("SCOPE_VIOLATION") and r["passed"] is False
+    assert "infra_signature" not in r and "error" not in r
+    assert not report._excluded(r | {"task_id": "t1"})
+
+
+def test_usage_run_with_an_unreadable_path_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    if os.geteuid() == 0:
+        pytest.skip("root reads everything")
+    r = _usage_scoped(tmp_path, monkeypatch, ctx, "codex-sol",
+                      f"echo y > locked.txt; chmod 000 locked.txt; printf \"{USAGE_ERR}\"; exit 2")
+    assert r["verify"].startswith("UNREADABLE_AFTER_RUN") and "infra_signature" not in r
+
+
+def test_auth_signature_with_a_scope_violation_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    r = _usage_scoped(tmp_path, monkeypatch, ctx, "codex-sol",
+                      "echo y > other.txt; echo 'error: 401 unauthorized'; exit 1")
+    assert r["verify"].startswith("SCOPE_VIOLATION") and r["passed"] is False
+    assert "infra_signature" not in r and "error" not in r
+
+
+def test_usage_error_with_edits_stays_a_task_fail(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    monkeypatch.setitem(run.HARNESSES, "codex-sol",
+                        lambda p, c: ["sh", "-c", f"echo y > a.txt; printf \"{USAGE_ERR}\"; exit 2"])
+    fx = tmp_path / "fx"
+    (fx / "f").mkdir(parents=True)
+    (fx / "f" / "a.txt").write_text("x")
+    task = {"id": "t1", "prompt": "p", "fixture": "f", "verify_cmd": FAILING,
+            "timeout_secs": 77, "allowed_edits": ["a.txt"]}
+    r = run.run_one(task, "codex-sol", fx, {**ctx, "secrets": {}})
+    assert r.get("edit_diff") and "infra_signature" not in r
+
+
+def test_one_usage_error_stops_the_arm(tmp_path, monkeypatch):
+    _fake_homes(tmp_path, monkeypatch)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    seen = []
+
+    def fake(task, harness, root, ctx):
+        seen.append((harness, ctx["rep"]))
+        bad = harness == "codex-sol"
+        return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
+                **({"infra_signature": "harness_usage", "error": "infra_error:harness_usage"}
+                   if bad else {})}
+    monkeypatch.setattr(run, "run_one", fake)
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
+             "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert [r for h, r in seen if h == "codex-sol"] == [1]
+    assert [r for h, r in seen if h == "dummy"] == [1, 2, 3, 4, 5]
+
+
+def test_report_default_arms_fall_back_to_the_paired_arms_present(tmp_path, monkeypatch, capsys):
+    recs = [rec_for_report(a, r, True) for a in ("codex-sol", "chela-codex") for r in (1, 2)]
+    _main_exit(tmp_path, monkeypatch, recs)
+    out = capsys.readouterr().out
+    assert "chela-codex" in out and "codex-sol" in out
+    assert out.index("| task | chela-codex | codex-sol |") >= 0  # PAIRED order, not file order
+    only = [rec_for_report("codex-sol", r, True) for r in (1, 2)]
+    _main_exit(tmp_path, monkeypatch, only)
+    assert "codex-sol" in capsys.readouterr().out
+
+
+def test_report_no_matching_record_never_exits_zero(tmp_path, monkeypatch):
+    recs = [rec_for_report("codex", 1, True), rec_for_report("codex-sol", 1, True)]
+    code = _main_exit(tmp_path, monkeypatch, recs)  # default arms; codex is not a paired arm
+    assert code not in (0, None) and "no record matches" in str(code)
+    code = _main_exit(tmp_path, monkeypatch, [rec_for_report("codex-sol", 1, True)],
+                      "--arms", "claude-code")
+    assert code not in (0, None) and "--arms chela-codex,codex-sol" in str(code)
+
+
+@pytest.mark.parametrize("arm", ["chela-native", "chela-codex"])
+@pytest.mark.parametrize("bare", [".sandbox-root", ".sandbox-home", ".sandbox-tmp"])
+def test_report_does_not_weaken_a_bare_arm_state_dir(arm, bare):
+    r = rec(arm, 1, True, scope_exempt_changes=[bare], scope_exempt_count=1)
+    assert [f for f in report.flags(r) if f.startswith("scope_exempt_changes")] == []
+    r = rec(arm, 1, True, scope_exempt_changes=[bare + "x"], scope_exempt_count=1)
+    assert "scope_exempt_changes=1" in report.flags(r)
+
+
+def test_bare_state_dir_helper_is_shared_by_run_and_report():
+    from scope_exempt import is_bare_state_dir
+    assert is_bare_state_dir(".sandbox-root", run.arm_prefixes("chela-codex"))
+    assert not is_bare_state_dir(".sandbox-root", run.arm_prefixes("codex-sol"))
+    assert not is_bare_state_dir(".sandbox-rootx", run.arm_prefixes("chela-codex"))
+    assert not is_bare_state_dir(".sandbox-root", ())
+
+
+def test_report_says_which_arms_it_chose_on_the_paired_fallback(tmp_path, monkeypatch, capsys):
+    recs = [rec_for_report(a, r, True) for a in ("codex-sol", "chela-codex") for r in (1, 2)]
+    _main_exit(tmp_path, monkeypatch, recs)
+    cap = capsys.readouterr()
+    assert "arms chosen: chela-codex,codex-sol (no default arm present)" in cap.err
+    assert "WARNING" not in cap.out
+    fair = [rec("claude-code", 1, True)]
+    _main_exit(tmp_path, monkeypatch, fair)
+    assert "arms chosen" not in capsys.readouterr().err
+
+
+def test_report_warns_when_only_one_paired_arm_has_records(tmp_path, monkeypatch, capsys):
+    only = [rec_for_report("codex-sol", r, True) for r in (1, 2)]
+    code = _main_exit(tmp_path, monkeypatch, only)
+    cap = capsys.readouterr()
+    assert code == report.EXIT_WARNINGS
+    assert "arms chosen: codex-sol" in cap.err
+    assert "WARNING: only codex-sol has records; no records for chela-codex" in cap.out
+
+
+def test_stop_counts_come_from_infra_stop_after(tmp_path, monkeypatch):
+    # two auth records stop the arm (INFRA_STOP_AFTER["auth"]); a usage record stops it at once
+    assert run.INFRA_STOP_AFTER == {"auth": run.AUTH_STOP_AFTER, "harness_usage": 1}
+    monkeypatch.setitem(run.INFRA_STOP_AFTER, "auth", 3)
+    _fake_homes(tmp_path, monkeypatch)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    seen = []
+
+    def fake(task, harness, root, ctx):
+        seen.append(ctx["rep"])
+        return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
+                "infra_signature": "auth", "error": "infra_error:auth"}
+    monkeypatch.setattr(run, "run_one", fake)
+    with pytest.raises(SystemExit, match="no run was counted"):
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol", "--reps", "6",
+                 "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert seen == [1, 2, 3]

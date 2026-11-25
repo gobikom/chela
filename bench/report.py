@@ -57,6 +57,7 @@ GAP_LABELS = {("claude-code", "chela-native"): "harness gap",
 # paired arms (codex has no turn cap, no usage stream) next to the fair arms by accident.
 FAIR_ARMS = {"claude-code", "chela-native", "chela-glm", "claude-code-glm"}
 PAIRED_ARMS = {"chela-codex", "codex-sol"}
+PAIRED_ORDER = ["chela-codex", "codex-sol"]  # PAIRED_ARMS order for the default --arms
 NUMERIC_FIELDS = ("wall_secs", "cost_usd", "subagent_cost_usd", "stall_events")
 NUM_MAX = 10 ** 15  # as run.py: a larger value is malformed (it would overflow float sums)
 NOISE_BAND_PP, NOISE_BAND_REPS = 6, 3  # measured in chela#766
@@ -520,7 +521,7 @@ def _excluded(r):
     """Skipped, or errored, before the harness started. Once it started, an error (or a skip)
     is a counted fail with a weakening flag: excluding it would hide a failure. So is a
     redaction_failed record that does not show whether it started."""
-    if r.get("infra_signature") == "auth" and r.get("error"):
+    if r.get("infra_signature") in ("auth", "harness_usage") and r.get("error"):
         return True  # a dead login after the harness started is infra, not a failed task (B23)
     return ((bool(r.get("skipped")) or bool(r.get("error"))) and not _started(r)
             and not _start_unknown(r))
@@ -761,16 +762,33 @@ EXIT_WARNINGS = 4
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--arms", default=",".join(DEFAULT_ARMS))
+    ap.add_argument("--arms", default=None,
+                    help=f"default {','.join(DEFAULT_ARMS)}; when the file has none of those, the "
+                         "paired arms present in it")
     ap.add_argument("--allow-mixed", action="store_true",
                     help="report although the fair-comparison invariant (chela#777) does not "
                          "hold; the report is marked MIXED and lists why")
     a = ap.parse_args()
-    arms = [x for x in a.arms.split(",") if x]
     notes = []
     recs = load(a.files, notes)
-    if not any(r.get("harness") in arms for r in recs):
-        sys.exit(f"report: no record matches --arms {','.join(arms)}")
+    if a.arms is None:
+        arms = list(DEFAULT_ARMS)
+        if not any(r.get("harness") in arms for r in recs):
+            # a campaign of the paired arms only: report them, in PAIRED_ORDER (B25)
+            present = {r.get("harness") for r in recs}
+            if present & PAIRED_ARMS and present <= PAIRED_ARMS | {None}:
+                arms = [x for x in PAIRED_ORDER if x in present]
+                print(f"report: arms chosen: {','.join(arms)} (no default arm present)",
+                      file=sys.stderr)
+                missing = [x for x in PAIRED_ORDER if x not in present]
+                if missing:  # one arm only: there is no pair to compare, and the file may be partial
+                    notes.append(f"only {','.join(arms)} has records; no records for "
+                                 f"{','.join(missing)}, so there are no paired deltas")
+    else:
+        arms = [x for x in a.arms.split(",") if x]
+    if not any(r.get("harness") in arms for r in recs):  # never exit 0 here
+        sys.exit(f"report: no record matches --arms {','.join(arms)}; pass --arms with the arms "
+                 "in the file (for a paired campaign: --arms chela-codex,codex-sol)")
     text = render(recs, arms, a.allow_mixed, notes)
     print(text, end="")
     empty = empty_arms(recs, arms)
