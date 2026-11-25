@@ -2,7 +2,8 @@
 //! `chela-wake` thread nudges the input channel with a payload-free
 //! `PlainInput::Wake` when the hub has a wake ready; the REPL consumes the
 //! wake only after any waiting human line and after reading the STOP files
-//! (Invariant PROACTIVE-BOUNDED). Without the flag nothing here runs.
+//! (Invariant PROACTIVE-BOUNDED), and (chela#999 PR-4) only while the session goal
+//! is active (Invariant GOAL-GATED-WAKE). Without the flag nothing here runs.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,11 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use chela_context::store::GoalRow;
+use chela_context::SessionStore;
 use chela_kernel::interrupt::CancellationToken;
-use chela_kernel::wake::{self, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP};
+use chela_kernel::wake::{self, GoalState, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP};
+use chela_kernel::ConversationRuntime;
 use chela_tools::budget::{Kind, ProactiveBudget};
 use chela_tools::subagent::Background;
 use chela_transport::Event;
@@ -33,6 +37,8 @@ pub(crate) struct Proactive {
     pub(crate) nudged: Arc<AtomicBool>,
     /// chela#999 PR-2: the session budget (wakes, starts, cost).
     pub(crate) budget: Option<Arc<ProactiveBudget>>,
+    /// chela#999 PR-4: the goal gate holds wakes; the wake thread sends no nudge (G19).
+    pub(crate) goal_held: Arc<AtomicBool>,
 }
 
 /// The hub idle Ctrl-C clears (the signal thread starts before the hub).
@@ -238,6 +244,7 @@ pub(crate) fn setup(
         session,
         nudged: Arc::new(AtomicBool::new(false)),
         budget,
+        goal_held: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -356,6 +363,10 @@ fn wake_tick(
     {
         proactive.hub.offer(WakeSource::BackgroundDone);
     }
+    // chela#999 PR-4 (G19): a held goal gets no nudge; a STOP level change still does.
+    if !changed && proactive.goal_held.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     if !changed && (stop != Stop::None || !proactive.hub.ready(now)) {
         return Ok(());
     }
@@ -379,6 +390,7 @@ pub(crate) fn spawn_wake_thread(
         session: proactive.session.clone(),
         nudged: Arc::clone(&proactive.nudged),
         budget: proactive.budget.clone(),
+        goal_held: Arc::clone(&proactive.goal_held),
     };
     std::thread::Builder::new()
         .name("chela-wake".to_string())
@@ -456,16 +468,21 @@ pub(crate) enum AfterWake {
     Input(PlainInput),
     /// A STOP file blocks the wake.
     Stopped,
+    /// chela#999 PR-4: the goal gate holds the wake (the reason); the hub keeps it.
+    Held(String),
     Turn(WakeEvent),
     Nothing,
 }
 
-/// The REPL's `Wake` arm decision, after it cleared the nudge flag.
+/// The REPL's `Wake` arm decision, after it cleared the nudge flag. Order: a waiting human
+/// line → STOP → goal gate (chela#999 PR-4) → hub; the caller charges the budget only after
+/// `Turn`, so a held wake is free.
 pub(crate) fn next_after_wake(
     rx: &Receiver<PlainInput>,
     hub: &WakeHub,
     now: Instant,
     stop: Stop,
+    goal: &Result<(), String>,
 ) -> AfterWake {
     match rx.try_recv() {
         Ok(PlainInput::Wake) | Err(TryRecvError::Empty) => {}
@@ -475,8 +492,173 @@ pub(crate) fn next_after_wake(
     if stop != Stop::None {
         return AfterWake::Stopped;
     }
+    if let Err(reason) = goal {
+        return AfterWake::Held(reason.clone());
+    }
     hub.take(now, &stop)
         .map_or(AfterWake::Nothing, AfterWake::Turn)
+}
+
+/// chela#999 PR-4 (GOAL-GATED-WAKE): `Ok(())` only when a wake may run. The row is re-read
+/// from the store (not the cached copy) and checked against memory: a stored non-active
+/// status wins; a stored `active` yields memory's state, so a status write that failed still
+/// holds; an active row with no parsable memory state is corrupt. `has_goal` matters only
+/// without a store. Every `Err` (the reason) holds the wake.
+pub(crate) fn goal_gate(
+    store: Option<&SessionStore>,
+    memory: Option<&GoalState>,
+    has_goal: bool,
+) -> Result<(), String> {
+    let corrupt = || "goal status is corrupt".to_string();
+    let stored = match store {
+        Some(store) => {
+            let row = store
+                .load_goal()
+                .map_err(|e| format!("goal not readable: {e}"))?
+                .ok_or("no session goal")?;
+            wake::parse_goal_state(&row.status).ok_or_else(corrupt)?
+        }
+        None if has_goal => memory.cloned().ok_or_else(corrupt)?,
+        None => return Err("no session goal".to_string()),
+    };
+    let state = match (stored, memory) {
+        (GoalState::Active, Some(m)) => m.clone(),
+        (GoalState::Active, None) => return Err(corrupt()),
+        (other, _) => other,
+    };
+    match state {
+        GoalState::Active => Ok(()),
+        other => Err(format!("goal is {}", other.as_stored())),
+    }
+}
+
+/// The REPL reports a goal hold once per change of reason; `None` re-arms it.
+pub(crate) fn held_changed(reason: Option<&str>, reported: &mut Option<String>) -> bool {
+    let changed = reported.as_deref() != reason;
+    *reported = reason.map(str::to_string);
+    changed
+}
+
+/// Amendment R1-fix: an error off the gate path is logged once per change of text at its
+/// call site, then degrades only the optional extra (base commit, diff note).
+fn goal_note(problem: Option<String>) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if *last != problem {
+        if let Some(message) = &problem {
+            elog!("chela: [proactive] {message}");
+        }
+        *last = problem;
+    }
+}
+
+/// HEAD of the session cwd for the goal base; a git failure is logged, then `None`.
+pub(crate) fn head_for_goal(cwd: Option<&Path>) -> Option<String> {
+    match chela_context::head_commit(cwd?) {
+        Ok(head) => head,
+        Err(e) => {
+            goal_note(Some(format!("goal base commit unknown: {e}")));
+            None
+        }
+    }
+}
+
+fn load_goal_row<C, T>(runtime: &ConversationRuntime<C, T>, doing: &str) -> Option<GoalRow>
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    match runtime.session_store()?.load_goal() {
+        Ok(row) => row,
+        Err(e) => {
+            goal_note(Some(format!("{doing}: goal not readable: {e}")));
+            None
+        }
+    }
+}
+
+/// chela#999 PR-4 (Decision 6): store `head` as the base of an active goal that has none.
+pub(crate) fn sync_goal_base<C, T>(runtime: &mut ConversationRuntime<C, T>, head: Option<&str>)
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    let Some(head) = head else { return };
+    let unset = load_goal_row(runtime, "goal base commit not saved")
+        .is_some_and(|row| row.base_commit.is_none() && row.status == "active");
+    if unset {
+        if let Err(e) = runtime.sync_goal_base(head) {
+            goal_note(Some(format!("goal base commit not saved: {e}")));
+        }
+    }
+}
+
+/// chela#999 PR-4: the goal step before a turn of a `--proactive` REPL. A wake turn opens
+/// its self-check; any other turn is an operator line and reopens the goal (G11). Returns
+/// whether the goal is `done` AFTER that, for [`after_turn`]'s once-only `goal_done`.
+pub(crate) fn before_turn<C, T>(runtime: &mut ConversationRuntime<C, T>, wake: bool) -> bool
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    if wake {
+        runtime.begin_wake_check();
+    } else if let Err(e) = runtime.reopen_goal() {
+        elog!("chela: [proactive] goal not reopened: {e}");
+    }
+    runtime.goal_state() == Some(&GoalState::Done)
+}
+
+/// chela#999 PR-4: the goal bookkeeping after every turn of a `--proactive` REPL — close
+/// the wake self-check (G7; `failed`: the turn was interrupted or errored), record the base
+/// commit, and the `goal_done` event when the goal reached `done` in this turn.
+pub(crate) fn after_turn<C, T>(
+    runtime: &mut ConversationRuntime<C, T>,
+    head_before: Option<&str>,
+    was_done: bool,
+    failed: bool,
+    cwd: Option<&Path>,
+) -> Option<Event>
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    match runtime.end_wake_check(failed) {
+        Ok(true) => elog!(
+            "chela: [proactive] wake turn {}: goal blocked",
+            if failed {
+                "failed"
+            } else {
+                "gave no goal_status answer"
+            }
+        ),
+        Ok(false) => {}
+        Err(e) => elog!("chela: [proactive] goal blocked in memory only: {e}"),
+    }
+    sync_goal_base(runtime, head_before);
+    if was_done || runtime.goal_state() != Some(&GoalState::Done) {
+        return None;
+    }
+    let base = load_goal_row(runtime, "goal_done diff unknown").and_then(|row| row.base_commit);
+    let diff = match (base, cwd) {
+        (Some(base), Some(cwd)) => match chela_context::diff_lines_since(cwd, &base) {
+            Ok(Some((lines, skipped))) => {
+                if skipped > 0 {
+                    goal_note(Some(format!(
+                        "goal_done diff: {skipped} numstat line(s) skipped"
+                    )));
+                }
+                Some(lines)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                goal_note(Some(format!("goal_done diff unknown: {e}")));
+                None
+            }
+        },
+        _ => None,
+    };
+    Some(Event::GoalDone { diff_lines: diff })
 }
 
 /// chela#999 PR-2: the budget closed. Prints the one line, stops further wakes (a
@@ -617,8 +799,11 @@ mod tests {
             session: Some("a".to_string()),
             nudged: Arc::new(AtomicBool::new(false)),
             budget: None,
+            goal_held: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    const ACTIVE: Result<(), String> = Ok(());
 
     fn idle_seen() -> StopSeen {
         StopSeen {
@@ -887,7 +1072,7 @@ mod tests {
         );
         let (stop, path, _) = stop_state(home.path(), Some("a"));
         assert!(matches!(
-            next_after_wake(&rx, &p.hub, now, stop),
+            next_after_wake(&rx, &p.hub, now, stop, &ACTIVE),
             AfterWake::Stopped
         ));
         let _ = stop_event(stop, path.as_deref(), &token);
@@ -1020,30 +1205,30 @@ mod tests {
         let paste = "line one\nline two\n/steer not a command".to_string();
         tx.send(PlainInput::Line(paste.clone())).expect("send");
         let now = Instant::now();
-        match next_after_wake(&rx, &hub, now, Stop::None) {
+        match next_after_wake(&rx, &hub, now, Stop::None, &ACTIVE) {
             AfterWake::Input(PlainInput::Line(text)) => assert_eq!(text, paste, "whole"),
             _ => panic!("the line must come first"),
         }
         assert!(hub.ready(now), "the wake is still pending");
         assert!(matches!(
-            next_after_wake(&rx, &hub, now, Stop::Soft),
+            next_after_wake(&rx, &hub, now, Stop::Soft, &ACTIVE),
             AfterWake::Stopped
         ));
         assert!(matches!(
-            next_after_wake(&rx, &hub, now, Stop::Hard),
+            next_after_wake(&rx, &hub, now, Stop::Hard, &ACTIVE),
             AfterWake::Stopped
         ));
-        let AfterWake::Turn(event) = next_after_wake(&rx, &hub, now, Stop::None) else {
+        let AfterWake::Turn(event) = next_after_wake(&rx, &hub, now, Stop::None, &ACTIVE) else {
             panic!("a turn")
         };
         assert_eq!(announce(&event), "[wake] background agent finished");
         assert!(matches!(
-            next_after_wake(&rx, &hub, now, Stop::None),
+            next_after_wake(&rx, &hub, now, Stop::None, &ACTIVE),
             AfterWake::Nothing
         ));
         drop(tx);
         assert!(matches!(
-            next_after_wake(&rx, &hub, now, Stop::None),
+            next_after_wake(&rx, &hub, now, Stop::None, &ACTIVE),
             AfterWake::Input(PlainInput::Eof)
         ));
     }
@@ -1301,5 +1486,361 @@ mod tests {
     #[test]
     fn no_proactive_no_halt_thread() {
         assert!(!Background::default().halted());
+    }
+
+    fn goal_store(dir: &Path, status: Option<&str>) -> SessionStore {
+        let mut store =
+            SessionStore::open_or_create(&dir.join("sessions.db"), "m", "/tmp/chela-pr4-gate")
+                .expect("store");
+        if let Some(status) = status {
+            store.set_goal("ship", "operator").expect("goal");
+            store.set_goal_status(status).expect("status");
+        }
+        store
+    }
+
+    fn pending_hub() -> (WakeHub, Instant) {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        hub.arm();
+        hub.offer(WakeSource::BackgroundDone);
+        (hub, Instant::now())
+    }
+
+    /// T10 (G1, AC1): an active goal lets the wake run.
+    #[test]
+    fn goal_gate_active_takes_wake() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = goal_store(dir.path(), Some("active"));
+        let gate = goal_gate(Some(&store), Some(&GoalState::Active), true);
+        assert_eq!(gate, ACTIVE);
+        let (hub, now) = pending_hub();
+        let (_tx, rx) = mpsc::channel::<PlainInput>();
+        assert!(matches!(
+            next_after_wake(&rx, &hub, now, Stop::None, &gate),
+            AfterWake::Turn(_)
+        ));
+    }
+
+    /// T10 (G3/G4/G8/G9, B10/B11): done, blocked, no goal and corrupt rows hold the wake;
+    /// the hub keeps it.
+    #[test]
+    fn goal_gate_done_blocked_missing_and_corrupt_hold_and_keep_wake() {
+        let long = "x".repeat(300);
+        let cases: [(Option<&str>, &str); 8] = [
+            (Some("done"), "goal is done"),
+            (Some("blocked: ci red"), "goal is blocked: ci red"),
+            (None, "no session goal"),
+            (Some("Done"), "goal status is corrupt"),
+            (Some(""), "goal status is corrupt"),
+            (Some("blocked:"), "goal status is corrupt"),
+            (Some("blocked: "), "goal status is corrupt"),
+            (Some(long.as_str()), "goal status is corrupt"),
+        ];
+        for (status, reason) in cases {
+            let dir = tempfile::tempdir().expect("tmp");
+            let store = goal_store(dir.path(), status);
+            let memory = status.and_then(wake::parse_goal_state);
+            let gate = goal_gate(Some(&store), memory.as_ref(), status.is_some());
+            let (hub, now) = pending_hub();
+            let (_tx, rx) = mpsc::channel::<PlainInput>();
+            match next_after_wake(&rx, &hub, now, Stop::None, &gate) {
+                AfterWake::Held(why) => assert_eq!(why, reason, "{status:?}"),
+                _ => panic!("{status:?} must hold"),
+            }
+            assert!(hub.ready(now), "{status:?}: the wake is still pending");
+        }
+    }
+
+    /// T10 (G10): a store that cannot be read holds; so does memory that disagrees with an
+    /// active row (a status write that failed), and a goal-less memory-only session.
+    #[test]
+    fn goal_gate_store_error_holds() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let store = goal_store(dir.path(), Some("active"));
+        let blocked = GoalState::Blocked("no goal_status answer".to_string());
+        let held = Err("goal is blocked: no goal_status answer".to_string());
+        // a status write that failed: the row says active, memory holds
+        assert_eq!(goal_gate(Some(&store), Some(&blocked), true), held);
+        assert_eq!(
+            goal_gate(Some(&store), Some(&GoalState::Done), true),
+            Err("goal is done".to_string())
+        );
+        assert_eq!(
+            goal_gate(Some(&store), None, true),
+            Err("goal status is corrupt".to_string()),
+            "active row, unparsable memory"
+        );
+        // a stored non-active status wins over an active memory copy
+        let done_dir = tempfile::tempdir().expect("tmp");
+        let done_store = goal_store(done_dir.path(), Some("done"));
+        assert_eq!(
+            goal_gate(Some(&done_store), Some(&GoalState::Active), true),
+            Err("goal is done".to_string())
+        );
+        assert_eq!(goal_gate(None, Some(&GoalState::Active), true), ACTIVE);
+        assert_eq!(goal_gate(None, Some(&blocked), true), held);
+        assert!(goal_gate(None, None, true).is_err(), "corrupt in memory");
+        assert!(goal_gate(None, None, false).is_err(), "no goal");
+        rusqlite::Connection::open(dir.path().join("sessions.db"))
+            .expect("db")
+            .execute("DROP TABLE goals", [])
+            .expect("drop");
+        let gate = goal_gate(Some(&store), Some(&GoalState::Active), true);
+        assert!(
+            gate.as_ref()
+                .is_err_and(|e| e.starts_with("goal not readable")),
+            "{gate:?}"
+        );
+    }
+
+    /// G15: STOP wins over a done goal; the held gate never charges the budget (the
+    /// charge is after `Turn`, so a held wake reaches no `charge_wake`).
+    #[test]
+    fn goal_gate_stop_wins() {
+        let (hub, now) = pending_hub();
+        let (_tx, rx) = mpsc::channel::<PlainInput>();
+        let done = Err("goal is done".to_string());
+        assert!(matches!(
+            next_after_wake(&rx, &hub, now, Stop::Soft, &done),
+            AfterWake::Stopped
+        ));
+        assert!(matches!(
+            next_after_wake(&rx, &hub, now, Stop::None, &done),
+            AfterWake::Held(_)
+        ));
+    }
+
+    /// Gate order STOP → goal → budget: a held wake spends no budget.
+    #[test]
+    fn goal_held_wake_charges_no_budget() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let limits = chela_tools::budget::Limits {
+            max_wakes: 1,
+            ..chela_tools::budget::Limits::default()
+        };
+        let budget = ProactiveBudget::new(limits);
+        let (hub, now) = pending_hub();
+        let (_tx, rx) = mpsc::channel::<PlainInput>();
+        let store = goal_store(dir.path(), Some("done"));
+        let gate = goal_gate(Some(&store), Some(&GoalState::Done), true);
+        for _ in 0..3 {
+            if let AfterWake::Turn(_) = next_after_wake(&rx, &hub, now, Stop::None, &gate) {
+                let _ = charge_wake(Some(&budget), &hub);
+            }
+        }
+        let (go, _) = charge_wake(Some(&budget), &hub);
+        assert!(go, "the one wake of the budget is still unspent");
+    }
+
+    /// G19 (AC5): while held the wake thread sends no nudge; a STOP level change does.
+    #[test]
+    fn wake_tick_no_nudge_while_held_and_stop_change_still_nudges() {
+        let home = tempfile::tempdir().expect("tmp");
+        let p = proactive(home.path(), None);
+        p.hub.offer(WakeSource::BackgroundDone);
+        p.goal_held.store(true, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let idle = AtomicBool::new(false);
+        let token = CancellationToken::new();
+        let mut seen = idle_seen();
+        let now = Instant::now();
+        for _ in 0..4 {
+            wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        }
+        assert!(rx.try_recv().is_err(), "no 4 Hz spin while held");
+        write_stop(home.path(), "STOP", "soft");
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(matches!(rx.try_recv(), Ok(PlainInput::Wake)), "STOP change");
+        p.nudged.store(false, Ordering::SeqCst);
+        std::fs::remove_file(home.path().join("proactive").join("STOP")).expect("rm");
+        // the Soft -> None change nudges once; reset and settle at no STOP, still held
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(matches!(rx.try_recv(), Ok(PlainInput::Wake)), "STOP lifted");
+        p.nudged.store(false, Ordering::SeqCst);
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(rx.try_recv().is_err(), "held, no STOP change: no nudge");
+        // released with no STOP change: the pending wake is nudged now
+        p.goal_held.store(false, Ordering::SeqCst);
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(matches!(rx.try_recv(), Ok(PlainInput::Wake)), "released");
+    }
+
+    /// AC5: a hold is reported once per change of reason; an active gate re-arms it.
+    #[test]
+    fn held_note_once_per_change() {
+        let mut reported = None;
+        assert!(held_changed(Some("goal is done"), &mut reported));
+        assert!(!held_changed(Some("goal is done"), &mut reported));
+        assert!(held_changed(Some("no session goal"), &mut reported));
+        assert!(held_changed(None, &mut reported));
+        assert!(held_changed(Some("no session goal"), &mut reported));
+    }
+
+    struct NoApi;
+    impl chela_kernel::ApiClient for NoApi {
+        fn stream(
+            &mut self,
+            _request: chela_kernel::ApiRequest,
+        ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+            unreachable!("after_turn tests run no model turn")
+        }
+    }
+
+    type Rt = ConversationRuntime<NoApi, chela_kernel::StaticToolExecutor>;
+
+    fn goal_runtime(dir: &Path) -> Rt {
+        let store = goal_store(dir, None);
+        let mut rt = ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        rt.enable_goal_check();
+        rt.set_goal("ship", "operator").expect("goal");
+        rt
+    }
+
+    /// A temp repo with one commit, or `None` when git < 2.40 (the helpers return `Ok(None)`).
+    fn git_repo(dir: &Path) -> Option<PathBuf> {
+        if !chela_context::attr_source_supported() {
+            eprintln!("skipped: git < 2.40");
+            return None;
+        }
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).expect("repo dir");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("git runs")
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        std::fs::write(repo.join("a.txt"), "1\n2\n").expect("seed");
+        git(&["add", "a.txt"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+        Some(repo)
+    }
+
+    fn done(rt: &mut Rt) {
+        let (out, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+        assert!(!err, "{out}");
+    }
+
+    /// AC6 (amendment R1-fix): `goal_done` carries the diff since the base, exactly once.
+    #[test]
+    fn after_turn_emits_goal_done_once() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let Some(repo) = git_repo(dir.path()) else {
+            return;
+        };
+        let mut rt = goal_runtime(dir.path());
+        let head = head_for_goal(Some(&repo));
+        assert!(head.is_some());
+        sync_goal_base(&mut rt, head.as_deref()); // as `/goal <text>` does
+        let was_done = before_turn(&mut rt, false);
+        std::fs::write(repo.join("a.txt"), "1\nx\ny\n").expect("edit");
+        done(&mut rt);
+        assert_eq!(
+            after_turn(&mut rt, head.as_deref(), was_done, false, Some(&repo)),
+            Some(Event::GoalDone {
+                diff_lines: Some(3)
+            })
+        );
+        // a later wake turn while done: no second goal_done, no block over it
+        let was_done = before_turn(&mut rt, true);
+        assert!(was_done);
+        assert_eq!(
+            after_turn(&mut rt, None, was_done, false, Some(&repo)),
+            None
+        );
+        assert_eq!(rt.goal_state(), Some(&GoalState::Done));
+    }
+
+    /// AC6 (code-reviewer R1): a human line reopens a done goal and the model reaches done
+    /// again in the same turn — `goal_done` is emitted for that turn.
+    #[test]
+    fn reopen_then_done_in_one_human_turn_emits_goal_done() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        done(&mut rt);
+        let was_done = before_turn(&mut rt, false);
+        assert!(!was_done, "the human line reopened it first");
+        assert_eq!(rt.goal_state(), Some(&GoalState::Active));
+        done(&mut rt);
+        assert_eq!(
+            after_turn(&mut rt, None, was_done, false, None),
+            Some(Event::GoalDone { diff_lines: None })
+        );
+    }
+
+    /// G17: no repository — no base, `diff_lines: null`, not an error.
+    #[test]
+    fn after_turn_without_a_repo_reports_null_diff() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        assert_eq!(head_for_goal(Some(Path::new("/"))), None);
+        assert_eq!(head_for_goal(None), None, "cwd unreadable");
+        let was_done = before_turn(&mut rt, false);
+        done(&mut rt);
+        assert_eq!(
+            after_turn(&mut rt, None, was_done, false, Some(Path::new("/"))),
+            Some(Event::GoalDone { diff_lines: None })
+        );
+    }
+
+    /// G18: the base commit is gone from the repo — `diff_lines: null`, logged, no error.
+    #[test]
+    fn after_turn_with_a_gone_base_reports_null_diff() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let Some(repo) = git_repo(dir.path()) else {
+            return;
+        };
+        let mut rt = goal_runtime(dir.path());
+        sync_goal_base(&mut rt, Some(&"0".repeat(40)));
+        let row = rt
+            .session_store()
+            .expect("store")
+            .load_goal()
+            .expect("read");
+        assert_eq!(row.and_then(|r| r.base_commit), Some("0".repeat(40)));
+        let was_done = before_turn(&mut rt, false);
+        done(&mut rt);
+        assert_eq!(
+            after_turn(&mut rt, None, was_done, false, Some(&repo)),
+            Some(Event::GoalDone { diff_lines: None })
+        );
+    }
+
+    /// G7 (amendment R1-fix): a wake turn opens the check; a failed wake turn blocks as failed.
+    #[test]
+    fn before_and_after_a_failed_wake_turn_block_it() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        assert!(!before_turn(&mut rt, true));
+        assert_eq!(after_turn(&mut rt, None, false, true, None), None);
+        assert_eq!(
+            rt.goal_state(),
+            Some(&GoalState::Blocked("wake turn failed".to_string()))
+        );
+        assert_eq!(
+            goal_gate(rt.session_store(), rt.goal_state(), true),
+            Err("goal is blocked: wake turn failed".to_string())
+        );
+        // G11: the operator's next line reopens it
+        assert!(!before_turn(&mut rt, false));
+        assert_eq!(goal_gate(rt.session_store(), rt.goal_state(), true), ACTIVE);
     }
 }

@@ -389,8 +389,9 @@ impl SessionStore {
         let tx = write_transaction(&mut self.db)?;
         // GOAL-OPERATOR-AUTHORITY: a model write only replaces a goal the model itself set,
         // decided in the same statement as the write so a second process cannot race it.
+        // chela#999 PR-4 (G13): and never one that is done or blocked — the upsert reopens.
         let guard = if set_by == "model" {
-            " WHERE goals.set_by='model'"
+            " WHERE goals.set_by='model' AND goals.status='active'"
         } else {
             ""
         };
@@ -412,6 +413,40 @@ impl SessionStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// chela#999 PR-4: write `goals.status` (`active`, `done`, `blocked: <why>`). Returns
+    /// whether a goal row exists.
+    pub fn set_goal_status(&mut self, status: &str) -> Result<bool> {
+        self.update_goal(
+            "UPDATE goals SET status=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+             WHERE session_id=?1",
+            status,
+        )
+    }
+
+    /// chela#999 PR-4: record the goal's base commit once, while it is active and unset.
+    pub fn set_goal_base(&mut self, sha: &str) -> Result<bool> {
+        self.update_goal(
+            "UPDATE goals SET base_commit=?2 WHERE session_id=?1 AND base_commit IS NULL \
+             AND status='active'",
+            sha,
+        )
+    }
+
+    fn update_goal(&mut self, sql: &str, value: &str) -> Result<bool> {
+        let tx = write_transaction(&mut self.db)?;
+        tx.execute(sql, params![self.session_id, value])?;
+        let changed = tx.changes() == 1;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// chela#888 P3a: delete the durable goal. Returns whether a row existed.
@@ -998,8 +1033,8 @@ impl ContinueContext {
     }
 }
 
-/// chela#888 P3a: one row of the `goals` table. `status` and `base_commit` are written
-/// as `active` / `NULL` and read by nobody yet (chela#999 PR-4 owns their meaning).
+/// chela#888 P3a: one row of the `goals` table. chela#999 PR-4: `status` is `active`, `done`
+/// or `blocked: <why>` (the wake gate reads it); `base_commit` is HEAD before the goal's turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalRow {
     pub goal: String,
@@ -2050,6 +2085,67 @@ mod tests {
         assert!(c(None, None).require_no_goal().is_ok());
         assert!(c(Some("g"), None).require_no_goal().is_err());
         assert!(c(None, Some("x")).require_no_goal().is_err());
+    }
+
+    fn raw_status(path: &Path) -> (String, Option<String>) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT status, base_commit FROM goals", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    }
+
+    /// chela#999 PR-4 (G3, AC2): a status write commits at once and needs a goal row.
+    #[test]
+    fn goal_status_write_persists_and_needs_a_row() {
+        let path = temp_db("goal-status");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-status").unwrap();
+        assert!(!store.set_goal_status("done").unwrap(), "no row");
+        store.set_goal("g", "model").unwrap();
+        assert!(store.set_goal_status("blocked: ci red").unwrap());
+        assert_eq!(raw_status(&path).0, "blocked: ci red");
+        assert_eq!(
+            store.load_goal().unwrap().unwrap().status,
+            "blocked: ci red"
+        );
+    }
+
+    /// chela#999 PR-4 (G13, store layer): the model upsert never reopens a done or blocked
+    /// goal; the operator's does (G12).
+    #[test]
+    fn store_model_set_goal_does_not_reopen_done() {
+        let path = temp_db("goal-g13");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-g13").unwrap();
+        store.set_goal("mine", "model").unwrap();
+        for status in ["done", "blocked: stuck"] {
+            store.set_goal_status(status).unwrap();
+            assert!(matches!(
+                store.set_goal("reopen", "model"),
+                Err(StoreError::GoalProtected)
+            ));
+            let row = store.load_goal().unwrap().unwrap();
+            assert_eq!((row.goal.as_str(), row.status.as_str()), ("mine", status));
+        }
+        store.set_goal("operator reopens", "operator").unwrap();
+        assert_eq!(store.load_goal().unwrap().unwrap().status, "active");
+    }
+
+    /// chela#999 PR-4 (Decision 6): the base is written once, only while active and unset.
+    #[test]
+    fn set_goal_base_only_when_null_and_active() {
+        let path = temp_db("goal-base");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-base").unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        assert!(!store.set_goal_base(&a).unwrap(), "no row");
+        store.set_goal("g", "operator").unwrap();
+        assert!(store.set_goal_base(&a).unwrap());
+        assert!(!store.set_goal_base(&b).unwrap(), "already set");
+        assert_eq!(raw_status(&path).1.as_deref(), Some(a.as_str()));
+        store.set_goal("g2", "operator").unwrap();
+        store.set_goal_status("done").unwrap();
+        assert!(!store.set_goal_base(&b).unwrap(), "not active");
+        assert_eq!(raw_status(&path).1, None);
     }
 
     // GOAL-LOAD-FAILCLOSED (B6/B7): a goal read error is reported distinctly, not as "no goal".

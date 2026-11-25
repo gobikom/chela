@@ -444,6 +444,16 @@ pub enum Event {
         hard: bool,
         path: String,
     },
+    /// chela#999 PR-4: the session goal reached `done`; `diff_lines` = lines added + deleted
+    /// since the goal's base commit, `null` when unknown.
+    GoalDone {
+        diff_lines: Option<u64>,
+    },
+    /// chela#999 PR-4: a wake was held by the goal gate; once per change of reason.
+    #[serde(rename = "goal_wake_held")]
+    GoalHeld {
+        reason: String,
+    },
     /// chela#999 PR-2: one wake or child start was charged to the session budget, before
     /// it started. A wake has no `call_id`.
     BudgetCharge {
@@ -611,6 +621,8 @@ impl Event {
             Self::ProcessEnd { .. } => "process_end",
             Self::TaskStart { .. } => "task_start",
             Self::ProactiveStop { .. } => "killed_by_switch",
+            Self::GoalDone { .. } => "goal_done",
+            Self::GoalHeld { .. } => "goal_wake_held",
             Self::BudgetCharge { .. } => "budget_charge",
             Self::BudgetExhausted { .. } => "budget_exhausted",
             Self::BudgetRaised { .. } => "budget_raised",
@@ -3077,6 +3089,31 @@ mod tests {
             r#"{"type":"killed_by_switch","hard":true,"path":"/h/proactive/STOP"}"#
         );
         assert_eq!(stop.type_name(), "killed_by_switch");
+    }
+
+    /// chela#999 PR-4: `goal_done` keeps a `null` diff; `goal_wake_held` names the reason.
+    #[test]
+    fn goal_done_event_name_and_shape() {
+        let line = |e: &Event| serde_json::to_string(e).expect("json");
+        let done = Event::GoalDone {
+            diff_lines: Some(12),
+        };
+        assert_eq!(line(&done), r#"{"type":"goal_done","diff_lines":12}"#);
+        assert_eq!(
+            line(&Event::GoalDone { diff_lines: None }),
+            r#"{"type":"goal_done","diff_lines":null}"#
+        );
+        let held = Event::GoalHeld {
+            reason: "goal is done".to_string(),
+        };
+        assert_eq!(
+            line(&held),
+            r#"{"type":"goal_wake_held","reason":"goal is done"}"#
+        );
+        assert_eq!(
+            (done.type_name(), held.type_name()),
+            ("goal_done", "goal_wake_held")
+        );
     }
 
     /// chela#999 PR-2: the two budget events, literal JSON.

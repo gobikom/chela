@@ -42,6 +42,64 @@ pub enum Stop {
     Hard,
 }
 
+/// chela#999 PR-4: the durable goal status (`goals.status`): `active`, `done` or
+/// `blocked: <why>`. Anything else is corrupt and holds wakes (fail closed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalState {
+    Active,
+    Done,
+    Blocked(String),
+}
+
+/// The longest kept `blocked` reason, in characters.
+pub const WHY_MAX: usize = 200;
+
+/// The line a wake turn's message ends with (chela#999 PR-4).
+pub const SELF_CHECK: &str = "Goal self-check: call the goal_status tool once in this turn with \
+     status continue, done, or blocked (give why).";
+
+impl GoalState {
+    /// The `goals.status` text; [`parse_goal_state`] reads it back.
+    #[must_use]
+    pub fn as_stored(&self) -> String {
+        match self {
+            Self::Active => "active".to_string(),
+            Self::Done => "done".to_string(),
+            Self::Blocked(why) => format!("blocked: {why}"),
+        }
+    }
+}
+
+/// Exact `active`, exact `done`, or `blocked: <why>` with a clean why; else `None`.
+#[must_use]
+pub fn parse_goal_state(text: &str) -> Option<GoalState> {
+    match text {
+        "active" => Some(GoalState::Active),
+        "done" => Some(GoalState::Done),
+        _ => {
+            let why = text.strip_prefix("blocked: ")?;
+            (clean_why(why).as_deref() == Some(why)).then(|| GoalState::Blocked(why.to_string()))
+        }
+    }
+}
+
+/// One line: control, bidi, zero-width and line/paragraph separator characters become
+/// spaces, trimmed, cut to [`WHY_MAX`]; `None` if empty.
+#[must_use]
+pub fn clean_why(why: &str) -> Option<String> {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    let line: String = why
+        .chars()
+        .map(|c| if hidden(c) { ' ' } else { c })
+        .collect();
+    let cut: String = line.trim().chars().take(WHY_MAX).collect();
+    let cut = cut.trim_end();
+    (!cut.is_empty()).then(|| cut.to_string())
+}
+
 #[derive(Default)]
 struct HubState {
     armed: bool,
@@ -238,6 +296,17 @@ pub fn render(event: &WakeEvent) -> String {
     text
 }
 
+/// [`render`], plus the [`SELF_CHECK`] line when `self_check` (chela#999 PR-4).
+#[must_use]
+pub fn render_with(event: &WakeEvent, self_check: bool) -> String {
+    let text = render(event);
+    if self_check {
+        format!("{text}\n{SELF_CHECK}")
+    } else {
+        text
+    }
+}
+
 /// The `wake_source` value on `TaskStart`: `timer`, `background_done`, or
 /// both joined with `+`.
 #[must_use]
@@ -272,6 +341,69 @@ pub fn parse_dur(text: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#999 PR-4 (G9): only the three stored shapes parse; each round-trips.
+    #[test]
+    fn goal_state_parse_roundtrip() {
+        for state in [
+            GoalState::Active,
+            GoalState::Done,
+            GoalState::Blocked("ci is red".to_string()),
+            GoalState::Blocked("x".repeat(WHY_MAX)),
+        ] {
+            assert_eq!(parse_goal_state(&state.as_stored()), Some(state));
+        }
+        let long = format!("blocked: {}", "x".repeat(WHY_MAX + 1));
+        for bad in [
+            "Done",
+            "",
+            "blocked:",
+            "blocked: ",
+            "blocked:  x",
+            "blocked: a\nb",
+            "active ",
+            "x".repeat(300).as_str(),
+            long.as_str(),
+        ] {
+            assert_eq!(parse_goal_state(bad), None, "{bad:?}");
+        }
+    }
+
+    /// chela#999 PR-4 (G5): one line, trimmed, at most 200 characters, never empty.
+    #[test]
+    fn goal_state_clean_why() {
+        assert_eq!(clean_why(" a\nb\t c "), Some("a b  c".to_string()));
+        assert_eq!(clean_why(""), None);
+        assert_eq!(clean_why(" \n\t "), None);
+        // security R1: bidi overrides, isolates and zero-width characters cannot reorder or
+        // hide the operator's hold line
+        assert_eq!(
+            clean_why("ci\u{202E}der\u{2066}x\u{200B}y\u{FEFF}\u{2028}z"),
+            Some("ci der x y  z".to_string())
+        );
+        let long = clean_why(&"y".repeat(5000)).expect("cut");
+        assert_eq!(long.chars().count(), WHY_MAX);
+        let cleaned = clean_why(&format!("{}\nz", "w ".repeat(150))).expect("cut");
+        assert_eq!(
+            parse_goal_state(&format!("blocked: {cleaned}")),
+            Some(GoalState::Blocked(cleaned))
+        );
+    }
+
+    /// chela#999 PR-4 (AC7): only a wake turn's message carries the self-check line.
+    #[test]
+    fn render_with_self_check_line() {
+        let event = WakeEvent {
+            sources: vec![WakeSource::BackgroundDone],
+            dropped: 0,
+        };
+        assert_eq!(render_with(&event, false), render(&event));
+        assert_eq!(
+            render_with(&event, true),
+            format!("{}\n{SELF_CHECK}", render(&event))
+        );
+        assert!(!render(&event).contains("goal_status"));
+    }
 
     fn armed() -> (WakeHub, Instant) {
         let hub = WakeHub::new(MIN_WAKE_GAP);

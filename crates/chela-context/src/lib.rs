@@ -20,7 +20,8 @@ pub mod usage;
 pub mod worker_result;
 
 pub use git_cmd::{
-    attr_source_supported, hardened_git, hardened_git_diff, hardened_git_unprobed, repo_top_level,
+    attr_source_supported, diff_lines_since, hardened_git, hardened_git_diff,
+    hardened_git_unprobed, head_commit, repo_top_level,
 };
 #[cfg(unix)]
 pub use worker_result::ParentDirGuard;

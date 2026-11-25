@@ -39,7 +39,8 @@ use chela_kernel::{
     SkillPreparer, SkillRegistry, StreamOutcome, TaskState, TokenUsage, ToolError, ToolExecutor,
 };
 use chela_policy::{
-    GET_GOAL_TOOL, SET_GOAL_TOOL, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL,
+    GET_GOAL_TOOL, GOAL_STATUS_TOOL, SET_GOAL_TOOL, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL,
+    UPDATE_TASK_AC_TOOL,
 };
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock,
@@ -2237,7 +2238,7 @@ impl ToolExecutor for ChelaToolExecutor {
         }
         // chela#888 P3a (B14): the goal tools live in the runtime's session store; the
         // agent-bridge path has none. Fail loudly, never an Ok.
-        if [GET_GOAL_TOOL, SET_GOAL_TOOL].contains(&tool_name) {
+        if [GET_GOAL_TOOL, SET_GOAL_TOOL, GOAL_STATUS_TOOL].contains(&tool_name) {
             return Err(ToolError::new(format!(
                 "{tool_name} is handled by the runtime on the direct-API path and is not \
                  available on the agent-bridge path (chela#888 P3a); the operator can use /goal"
@@ -2645,6 +2646,29 @@ pub fn wake_after_spec() -> ToolSpec {
                 "label": { "type": "string", "maxLength": 80, "description": "What to do on wake" }
             },
             "required": ["seconds"],
+            "additionalProperties": false
+        }),
+        required_permission: PermissionMode::ReadOnly,
+    }
+}
+
+/// chela#999 PR-4: the wake self-check answer, offered only in a `--proactive` session
+/// (alongside `wake_after`). The runtime intercepts it; the executor refuses it (bridge path).
+#[must_use]
+pub fn goal_status_spec() -> ToolSpec {
+    ToolSpec {
+        name: GOAL_STATUS_TOOL.to_string(),
+        description: "Answer the goal self-check of a wake turn: continue (more work to do), \
+             done (the session goal is reached) or blocked (give why). done and blocked stop \
+             further wakes until the operator replies."
+            .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["continue", "done", "blocked"] },
+                "why": { "type": "string", "maxLength": 200 }
+            },
+            "required": ["status"],
             "additionalProperties": false
         }),
         required_permission: PermissionMode::ReadOnly,
@@ -8741,6 +8765,27 @@ mod agent_spec_tests {
         assert!(agent_tool_spec(&agent_defs::AgentRegistry::default()).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// chela#999 PR-4 (G16): `goal_status` is not a default tool, has the typed schema, and
+    /// the executor (bridge path) refuses it loudly.
+    #[test]
+    fn goal_status_spec_is_typed_and_refused_by_the_executor() {
+        assert!(!chela_tool_specs().iter().any(|s| s.name == "goal_status"));
+        let spec = goal_status_spec();
+        assert_eq!(spec.name, "goal_status");
+        assert_eq!(
+            spec.input_schema["properties"]["status"]["enum"],
+            json!(["continue", "done", "blocked"])
+        );
+        assert_eq!(spec.input_schema["additionalProperties"], json!(false));
+        let error = ChelaToolExecutor::new()
+            .execute("goal_status", r#"{"status":"done"}"#)
+            .expect_err("bridge path");
+        assert!(
+            error.to_string().contains("handled by the runtime"),
+            "{error}"
+        );
+    }
+
     /// chela#999 PR-1 (AC2, T-OFF): `wake_after` exists only with a hub, is
     /// outside the v0 surface, and refuses out-of-bounds values.
     #[test]

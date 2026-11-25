@@ -169,11 +169,77 @@ pub fn hardened_git_diff(top_level: &Path) -> Command {
     cmd
 }
 
+/// A full object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// chela#999 PR-4: `HEAD` of the repository holding `cwd`. `Ok(None)` outside a repo or on
+/// git < 2.40 (expected: no base); `Err` when git ran and failed (no commit yet, spawn error,
+/// odd output) — the caller logs it.
+pub fn head_commit(cwd: &Path) -> Result<Option<String>, String> {
+    let Some(top) = repo_top_level(cwd).filter(|_| attr_source_supported()) else {
+        return Ok(None);
+    };
+    let out = hardened_git(&top)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(&top)
+        .output()
+        .map_err(|e| format!("git rev-parse HEAD: {e}"))?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || !is_object_id(&sha) {
+        return Err(format!("git rev-parse HEAD failed ({})", out.status));
+    }
+    Ok(Some(sha))
+}
+
+/// chela#999 PR-4: lines added + deleted since `base` in tracked or staged files (working
+/// tree included; untracked files are not counted, binary files count 0). `Ok(None)` outside
+/// a repo or on git < 2.40; `Err` when `base` is not an object id (checked before git sees
+/// it), is gone, or git fails. `.1` is the number of malformed numstat lines skipped.
+pub fn diff_lines_since(cwd: &Path, base: &str) -> Result<Option<(u64, usize)>, String> {
+    if !is_object_id(base) {
+        return Err("the stored base commit is not an object id".to_string());
+    }
+    let Some(top) = repo_top_level(cwd).filter(|_| attr_source_supported()) else {
+        return Ok(None);
+    };
+    let out = hardened_git_diff(&top)
+        .args(["--numstat", base, "--"])
+        .current_dir(&top)
+        .output()
+        .map_err(|e| format!("git diff --numstat: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff --numstat {base} failed ({})", out.status));
+    }
+    Ok(Some(sum_numstat(&String::from_utf8_lossy(&out.stdout))))
+}
+
+/// Sum the added and deleted columns of `git diff --numstat`; `-` (binary) counts 0. A
+/// malformed line is skipped, not fatal: `(total, skipped lines)`.
+fn sum_numstat(text: &str) -> (u64, usize) {
+    let mut total = 0u64;
+    let mut skipped = 0usize;
+    for line in text.lines() {
+        let mut cols = line.split('\t');
+        let count = |col: Option<&str>| match col {
+            Some("-") => Some(0),
+            Some(n) => n.parse::<u64>().ok(),
+            None => None,
+        };
+        match (count(cols.next()), count(cols.next()), cols.next()) {
+            (Some(a), Some(d), Some(_)) => total += a + d,
+            _ => skipped += 1,
+        }
+    }
+    (total, skipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        attr_source_supported, hardened_git, hardened_git_diff, hardened_git_unprobed,
-        parse_git_version, repo_top_level,
+        attr_source_supported, diff_lines_since, hardened_git, hardened_git_diff,
+        hardened_git_unprobed, head_commit, parse_git_version, repo_top_level, sum_numstat,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -228,6 +294,69 @@ mod tests {
         fn path(&self) -> &Path {
             &self.0
         }
+    }
+
+    /// chela#999 PR-4 (G17): no repository, no HEAD — and that is not an error.
+    #[test]
+    fn head_commit_outside_repo_none() {
+        assert_eq!(head_commit(Path::new("/")), Ok(None));
+    }
+
+    /// Amendment R1-fix: a repository with no commit is a reported error, not a silent None.
+    #[test]
+    fn head_commit_without_a_commit_is_an_error() {
+        if !attr_source_supported() {
+            eprintln!("skipped: git < 2.40");
+            return;
+        }
+        let repo = Repo::new("pr4-empty");
+        repo.git(&["update-ref", "-d", "HEAD"]);
+        assert!(head_commit(repo.path()).is_err());
+    }
+
+    /// chela#999 PR-4 (AC6, G18): added + deleted lines since the base, tracked files only;
+    /// a base that is not an object id never reaches git; a base that is gone is an error.
+    #[test]
+    fn diff_lines_since_counts_added_and_deleted() {
+        if !attr_source_supported() {
+            eprintln!("skipped: git < 2.40");
+            return;
+        }
+        let repo = Repo::new("pr4-diff");
+        std::fs::write(repo.path().join("five.txt"), "1\n2\n3\n4\n5\n").expect("seed");
+        repo.git(&["add", "five.txt"]);
+        repo.git(&["commit", "--quiet", "-m", "five"]);
+        let base = head_commit(repo.path()).expect("git").expect("head");
+        assert_eq!(diff_lines_since(repo.path(), &base), Ok(Some((0, 0))));
+        // 3 lines added, 2 deleted; an untracked file is not counted
+        std::fs::write(repo.path().join("five.txt"), "1\n2\n3\na\nb\nc\n").expect("edit");
+        std::fs::write(repo.path().join("new.txt"), "x\ny\n").expect("untracked");
+        assert_eq!(diff_lines_since(repo.path(), &base), Ok(Some((5, 0))));
+        repo.git(&["commit", "--quiet", "-am", "edit"]);
+        assert_eq!(
+            diff_lines_since(repo.path(), &base),
+            Ok(Some((5, 0))),
+            "committed too"
+        );
+        for bad in ["--output=x", "HEAD", "abc", &base.to_uppercase()] {
+            assert!(diff_lines_since(repo.path(), bad).is_err(), "{bad}");
+        }
+        assert!(
+            diff_lines_since(repo.path(), &"0".repeat(40)).is_err(),
+            "base gone"
+        );
+        assert!(!repo.path().join("x").exists(), "no option injection");
+    }
+
+    /// Amendment R1-fix: one malformed numstat line is skipped; the others still count.
+    #[test]
+    fn numstat_skips_only_the_malformed_line() {
+        assert_eq!(sum_numstat("3\t2\ta.txt\n-\t-\tbin.png\n"), (5, 0));
+        assert_eq!(
+            sum_numstat("3\t2\ta.txt\ngarbage\n4\tx\tb.txt\n1\t1\tc.txt\n"),
+            (7, 2)
+        );
+        assert_eq!(sum_numstat(""), (0, 0));
     }
 
     /// Plant every config-driven execution path an agent could reach through the file

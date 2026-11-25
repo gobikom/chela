@@ -122,7 +122,9 @@ the history untouched. `chela-tui` forwards the line unchanged.
 `/goal [text|clear]` (chela#888) gives the session one durable goal. `/goal <text>` sets it,
 `/goal` shows it and `/goal clear` clears it (so a goal whose text is literally `clear` cannot be
 set from the REPL). The model can read and set it with the `get_goal` / `set_goal` tools but
-cannot clear it. The goal is stored in the session database, is shown to the model on every
+cannot clear it, and cannot reopen a goal that is done or blocked (only the operator can: a line
+sent to the model, or `/goal <text>`). With `--proactive`, the `goal_status` tool lets the model
+report `continue`, `done` or `blocked` (see `PROJECT.md`). The goal is stored in the session database, is shown to the model on every
 request outside the compactable history, and survives compaction, `--resume`, `--continue`
 and `--continue <id>` (copied into the new session). It outlives tasks and does not replace
 `set_task_goal`. It is capped at 2,000 characters (longer input is rejected, never truncated).

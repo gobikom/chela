@@ -380,6 +380,8 @@ pub const TASK_PHASE_TOOL: &str = "task_phase";
 /// chela#888 P3a: durable session goal tools (intercepted by the runtime).
 pub const GET_GOAL_TOOL: &str = "get_goal";
 pub const SET_GOAL_TOOL: &str = "set_goal";
+/// chela#999 PR-4: the wake self-check answer, offered only in a `--proactive` session.
+pub const GOAL_STATUS_TOOL: &str = "goal_status";
 
 /// Tools allowed while `phase_tag == "planning"` (chela#285 AC8, Plan/Act mode).
 ///
@@ -408,6 +410,8 @@ pub const PLANNING_ALLOWED_TOOLS: &[&str] = &[
     TASK_PHASE_TOOL,
     GET_GOAL_TOOL,
     SET_GOAL_TOOL,
+    // chela#999 PR-4: the wake self-check answer is a goal-state report, not workspace work.
+    GOAL_STATUS_TOOL,
 ];
 
 /// Plan/Act mode as a policy layer (chela#285 Step 6).
@@ -994,6 +998,7 @@ pub fn profile_tiers(name: &str) -> Option<HashMap<String, ToolTier>> {
             m.insert("task_phase".into(), ToolTier::AutoAllow);
             m.insert("get_goal".into(), ToolTier::AutoAllow);
             m.insert("set_goal".into(), ToolTier::AutoAllow);
+            m.insert(GOAL_STATUS_TOOL.into(), ToolTier::AutoAllow);
             Some(m)
         }
         _ => None,
@@ -1977,6 +1982,19 @@ mod tests {
         );
     }
 
+    /// chela#999 PR-4: a wake turn in the planning phase can still answer its self-check.
+    #[test]
+    fn planning_phase_allows_goal_status() {
+        assert_eq!(
+            phase_layer().check(
+                crate::GOAL_STATUS_TOOL,
+                &serde_json::json!({"status": "continue"}),
+                Some(&phase_ctx("planning"))
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
     #[test]
     fn planning_allow_list_membership_is_exact() {
         assert_eq!(
@@ -2000,6 +2018,7 @@ mod tests {
                 "task_phase",
                 "get_goal",
                 "set_goal",
+                "goal_status",
             ]
         );
         let policy = phase_layer();

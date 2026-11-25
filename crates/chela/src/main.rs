@@ -2996,15 +2996,31 @@ fn parse_budget_usd(text: &str) -> Result<f64, String> {
         .ok_or_else(|| "--proactive-max-usd must be a finite number, 0 or more".to_string())
 }
 
-/// chela#999 PR-1: offer `wake_after` only when it is enabled (T-OFF).
+/// chela#999 PR-1/PR-4: `wake_after` and `goal_status` exist only in a --proactive session.
+fn proactive_tool_names(proactive: bool) -> Vec<String> {
+    if proactive {
+        vec![
+            chela_tools::wake_after_spec().name,
+            chela_tools::goal_status_spec().name,
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// chela#999 PR-1/PR-4: offer `wake_after` and `goal_status` only when enabled (T-OFF).
 fn push_wake_tool(extra_tools: &mut Vec<chela_rpc::McpToolDef>, allowed: &BTreeSet<String>) {
-    let spec = chela_tools::wake_after_spec();
-    if allowed.contains(&spec.name) {
-        extra_tools.push(chela_rpc::McpToolDef {
-            name: spec.name,
-            description: spec.description,
-            input_schema: spec.input_schema,
-        });
+    for spec in [
+        chela_tools::wake_after_spec(),
+        chela_tools::goal_status_spec(),
+    ] {
+        if allowed.contains(&spec.name) {
+            extra_tools.push(chela_rpc::McpToolDef {
+                name: spec.name,
+                description: spec.description,
+                input_schema: spec.input_schema,
+            });
+        }
     }
 }
 
@@ -3522,10 +3538,7 @@ fn build_runtime_with_emitter(
     if agent_spec.is_some() {
         allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
     }
-    // chela#999 PR-1: `wake_after` exists only in a --proactive session.
-    if options.proactive {
-        allowed.insert(chela_tools::wake_after_spec().name);
-    }
+    allowed.extend(proactive_tool_names(options.proactive));
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
@@ -5322,6 +5335,24 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         Ok(pair) => pair,
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
     };
+    // chela#999 PR-4: `goal_status` and the goal bookkeeping exist only with --proactive.
+    let goal_check = wake_hub.is_some();
+    if goal_check {
+        runtime.enable_goal_check();
+    }
+    // Amendment R1-fix: an unreadable cwd is said once; only the goal base / diff degrade.
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            if goal_check {
+                interactive_signals::elog!(
+                    "chela: [proactive] cwd unreadable ({e}): goal base commit and diff disabled"
+                );
+            }
+            None
+        }
+    };
+    let mut held_reported: Option<String> = None;
     // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
     let (proactive, unarmed) = match wake_hub
         .map(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background, budget))
@@ -5471,6 +5502,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 emitter.emit_lossy(&note);
             }
         }
+        // chela#999 PR-4: an operator action made the goal active again — wakes may run.
+        if let Some(p) = proactive.as_ref() {
+            let gate = proactive::goal_gate(
+                runtime.session_store(),
+                runtime.goal_state(),
+                runtime.goal().is_some(),
+            );
+            if gate.is_ok() {
+                p.goal_held.store(false, Ordering::SeqCst);
+                held_reported = None;
+            }
+        }
         // chela#999 PR-1: set only when this turn is a wake turn.
         let mut wake_source: Option<String> = None;
         // chela#839 (B3): a pending steer beats the input queue — it runs as
@@ -5520,10 +5563,27 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     break input;
                 };
                 p.nudged.store(false, Ordering::SeqCst);
-                match proactive::next_after_wake(&input_rx, &p.hub, std::time::Instant::now(), stop)
-                {
+                let goal = proactive::goal_gate(
+                    runtime.session_store(),
+                    runtime.goal_state(),
+                    runtime.goal().is_some(),
+                );
+                match proactive::next_after_wake(
+                    &input_rx,
+                    &p.hub,
+                    std::time::Instant::now(),
+                    stop,
+                    &goal,
+                ) {
                     proactive::AfterWake::Input(next) => break Ok(next),
                     proactive::AfterWake::Stopped => {}
+                    proactive::AfterWake::Held(reason) => {
+                        p.goal_held.store(true, Ordering::SeqCst);
+                        if proactive::held_changed(Some(&reason), &mut held_reported) {
+                            eprintln!("[proactive] wakes held: {reason}");
+                            emitter.emit_lossy(&Event::GoalHeld { reason });
+                        }
+                    }
                     proactive::AfterWake::Turn(event) => {
                         // chela#999 PR-2: charge the wake before its turn.
                         let (go, note) = proactive::charge_wake(p.budget.as_deref(), &p.hub);
@@ -5535,9 +5595,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         }
                         eprintln!("{}", proactive::announce(&event));
                         wake_source = Some(chela_kernel::wake::source_tag(&event));
-                        break Ok(plain_input::PlainInput::Line(chela_kernel::wake::render(
-                            &event,
-                        )));
+                        break Ok(plain_input::PlainInput::Line(
+                            chela_kernel::wake::render_with(&event, true),
+                        ));
                     }
                     proactive::AfterWake::Nothing => {}
                 }
@@ -5708,6 +5768,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // chela#888 P3a: show / set / clear the durable goal, between turns — no task
                 // boundary, no turn events.
                 eprintln!("{}", handle_goal_command(arg.as_deref(), &mut runtime));
+                // chela#999 PR-4 (G12): a new goal's base is HEAD now.
+                if goal_check {
+                    let head = proactive::head_for_goal(cwd.as_deref());
+                    proactive::sync_goal_base(&mut runtime, head.as_deref());
+                }
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_prompt_block();
                 }
@@ -5793,6 +5858,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 continue;
             }
         }
+
+        // chela#999 PR-4: a wake turn must answer the self-check; a human line reopens the
+        // goal (G11). One `rev-parse` per turn for the base commit.
+        let head_before = goal_check
+            .then(|| proactive::head_for_goal(cwd.as_deref()))
+            .flatten();
+        let goal_was_done =
+            goal_check && proactive::before_turn(&mut runtime, wake_source.is_some());
 
         // Task-level lifecycle (chela#280): one TaskStart/TaskEnd pair per user
         // prompt, nested inside the single ProcessStart/ProcessEnd pair.
@@ -6035,6 +6108,19 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // again, not routed as a turn-cancel.
         drop(busy_echo);
         drop(turn_guard);
+        if goal_check {
+            let failed = !matches!(&outcome, Ok(summary) if summary.ended != TurnEnd::Interrupted);
+            let done = proactive::after_turn(
+                &mut runtime,
+                head_before.as_deref(),
+                goal_was_done,
+                failed,
+                cwd.as_deref(),
+            );
+            if let Some(event) = done {
+                emitter.emit_lossy(&event);
+            }
+        }
         // chela#839: refuse further offers atomically. On Interrupted the
         // leftover is dropped with an always-on warning (B4); anything else
         // runs as the next prompt ahead of queued lines (B3) — never lost.
@@ -10101,6 +10187,26 @@ truncated-stream gap"
         assert_eq!(outcome, TaskOutcome::AuthExpired);
         assert_eq!(state.expect("state").goal, "goal-auth");
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
+    }
+
+    /// chela#999 PR-4 (G16, AC7): `goal_status` is offered with `wake_after`, only when
+    /// --proactive allowed them.
+    #[test]
+    fn goal_status_tool_only_with_proactive() {
+        let mut tools = Vec::new();
+        crate::push_wake_tool(&mut tools, &std::collections::BTreeSet::new());
+        assert!(tools.is_empty());
+        let allowed =
+            std::collections::BTreeSet::from(["wake_after".to_string(), "goal_status".to_string()]);
+        crate::push_wake_tool(&mut tools, &allowed);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["wake_after", "goal_status"]);
+        // the allow-list build_runtime_with_emitter extends
+        assert!(crate::proactive_tool_names(false).is_empty());
+        assert_eq!(
+            crate::proactive_tool_names(true),
+            ["wake_after".to_string(), "goal_status".to_string()]
+        );
     }
 
     /// chela#999 PR-1 T-OFF: without --proactive there is no `wake_after`
