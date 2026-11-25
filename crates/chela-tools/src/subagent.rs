@@ -42,6 +42,9 @@ const STDERR_TAIL: u64 = 2048;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(25);
+
+/// chela#1048: the one refusal text for a call made while a hard STOP file holds.
+const HARD_STOP_MSG: &str = "proactive_hard_stop: a hard STOP file is present; background agents are stopped until it is removed";
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Lifecycle notes the binary turns into `subagent_start` / `subagent_end` events
@@ -194,7 +197,7 @@ impl Background {
     /// Accept one call: `Ok(true)` holds a slot, `Ok(false)` waits in the queue.
     fn admit(&self) -> Result<bool, ToolError> {
         if self.halted() {
-            return Err(ToolError::new("proactive_hard_stop: a hard STOP file is present; background agents are stopped until it is removed"));
+            return Err(ToolError::new(HARD_STOP_MSG));
         }
         let mut state = self.lock();
         let started = if state.active < self.max_active {
@@ -489,6 +492,10 @@ impl SubagentContext {
     /// chela#999 PR-2: charge one start to the session budget, after the type resolved (an
     /// unknown type is refused and not charged) and before anything starts.
     fn charge_spawn(&self, call_id: &str, input: &AgentInput) -> Result<(), ToolError> {
+        // A refusal by a hard stop must not spend spawn budget (retries would disarm the hub).
+        if self.background.halted() {
+            return Err(ToolError::new(HARD_STOP_MSG));
+        }
         let Some(budget) = &self.budget else {
             return Ok(());
         };
@@ -554,8 +561,13 @@ impl SubagentContext {
                         || ctx.background.halted()
                 };
                 if !started && !ctx.background.await_slot(cancelled) {
+                    let why = if ctx.background.halted() {
+                        "proactive_hard_stop: stopped by a hard STOP file; "
+                    } else {
+                        ""
+                    };
                     let notice = format!(
-                        "Background agent {id} ({kind}) finished: error\ncancelled while queued"
+                        "Background agent {id} ({kind}) finished: error\n{why}cancelled while queued"
                     );
                     ctx.background.finish(notice, false);
                     return;
@@ -620,6 +632,10 @@ impl SubagentContext {
     }
 
     fn run_parsed(&self, call_id: &str, input: AgentInput) -> Result<String, ToolError> {
+        // chela#1048: refuse before any process is spawned (foreground and background).
+        if self.background.halted() {
+            return Err(ToolError::new(HARD_STOP_MSG));
+        }
         let def = self
             .registry
             .resolve(&input.subagent_type)
@@ -749,6 +765,12 @@ impl SubagentContext {
                 )
             }
             Wait::Cancelled => return fail("interrupted", "interrupted".to_string()),
+            Wait::Halted => {
+                return fail(
+                    "interrupted",
+                    "proactive_hard_stop: stopped by a hard STOP file".to_string(),
+                )
+            }
             Wait::Failed(e) => {
                 return fail("error", format!("waiting for the subagent failed: {e}"))
             }
@@ -869,12 +891,13 @@ impl SubagentContext {
             }
             // Read per poll, not captured at build: the process-wide token (session
             // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
-            let cancelled = self
-                .cancel
-                .as_ref()
-                .or_else(|| chela_kernel::interrupt::session_token())
-                .is_some_and(CancellationToken::is_cancelled)
-                || self.background.halted();
+            let halted = self.background.halted();
+            let cancelled = halted
+                || self
+                    .cancel
+                    .as_ref()
+                    .or_else(|| chela_kernel::interrupt::session_token())
+                    .is_some_and(CancellationToken::is_cancelled);
             if tick % SCAN_EVERY == 0 && progress.advance(&logs, pid) {
                 last_progress = Instant::now();
             }
@@ -885,6 +908,7 @@ impl SubagentContext {
                 terminate(child, pgid);
                 drop(group);
                 return match capped {
+                    _ if halted => Wait::Halted,
                     _ if cancelled => Wait::Cancelled,
                     Some(c) => Wait::CapReached(c),
                     None => Wait::Stalled,
@@ -900,6 +924,8 @@ enum Wait {
     Stalled,
     CapReached(Duration),
     Cancelled,
+    /// chela#1048: killed because a hard STOP file is present (wins over `Cancelled`).
+    Halted,
     Failed(String),
 }
 
@@ -1590,6 +1616,50 @@ mod tests {
         assert_eq!(error, "interrupted");
     }
 
+    #[test]
+    fn halt_kill_names_hard_stop_foreground() {
+        // chela#1048 K14: a halt kill names the hard STOP; the child-log status stays interrupted.
+        let f = Fixture::new("halt-fg", "sleep 30");
+        let ctx = f.ctx();
+        let background = Arc::clone(&ctx.background);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            background.set_halted(true);
+        });
+        let error = ctx.run_blocking("c", CALL).expect_err("halt").to_string();
+        assert!(error.starts_with("proactive_hard_stop:"), "{error}");
+    }
+
+    #[test]
+    fn halt_wins_over_a_simultaneous_cancel() {
+        let f = Fixture::new("halt-and-cancel", "sleep 30");
+        let mut ctx = f.ctx();
+        let token = CancellationToken::new();
+        ctx.cancel = Some(token.clone());
+        let background = Arc::clone(&ctx.background);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            background.set_halted(true);
+            token.cancel();
+        });
+        let error = ctx.run_blocking("c", CALL).expect_err("halt").to_string();
+        assert!(error.starts_with("proactive_hard_stop:"), "{error}");
+    }
+
+    #[test]
+    fn foreground_agent_refused_while_halted() {
+        // chela#1048 K16: refused before any process is spawned.
+        let f = Fixture::new("halt-fg-refuse", &writes("x"));
+        let ctx = f.ctx();
+        ctx.background.set_halted(true);
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.starts_with("proactive_hard_stop:"), "{error}");
+        assert!(!f.dir.join("argv").exists(), "no child may start");
+    }
+
     fn ctx_arc(f: &Fixture) -> Arc<SubagentContext> {
         Arc::new(f.ctx())
     }
@@ -1974,6 +2044,7 @@ mod tests {
         let queued: Vec<_> = done.iter().filter(|n| n.contains("agent w ")).collect();
         assert_eq!(queued.len(), 1, "{done:?}");
         assert!(queued[0].contains("cancelled while queued"), "{done:?}");
+        assert!(queued[0].contains("proactive_hard_stop"), "{done:?}");
         let trace = std::fs::read_to_string(f.dir.join("fake-chela.trace")).expect("trace");
         assert_eq!(trace.lines().count(), 1, "the queued call started: {trace}");
         assert!(ctx.background.take().is_empty(), "reported once");
@@ -2218,6 +2289,20 @@ mod tests {
             max_spawns,
             ..Limits::default()
         }
+    }
+
+    /// chela#1048: refusals by a hard stop spend no spawn budget.
+    #[test]
+    fn refused_while_halted_spends_no_spawn_budget() {
+        let f = Fixture::new("halt-no-charge", &writes("x"));
+        let (ctx, _budget, _seen) = budgeted(&f, with_spawns(2));
+        ctx.background.set_halted(true);
+        for _ in 0..5 {
+            let error = ctx.dispatch("c", CALL).expect_err("halted").to_string();
+            assert!(error.starts_with("proactive_hard_stop:"), "{error}");
+        }
+        ctx.background.set_halted(false);
+        assert!(ctx.dispatch("d", CALL).is_ok(), "refusals spent no spawn");
     }
 
     /// T5 (B5, AC2, AC4, AC5): the limit lands in the middle of a fan-out.

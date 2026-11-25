@@ -56,10 +56,13 @@ fn session_name(agent_id: &str) -> Option<String> {
 /// Largest STOP file read; anything bigger is a problem, read as Soft.
 const STOP_MAX: u64 = 64;
 
-/// One STOP file: `Ok(None)` when absent. Never follows a symlink, never
-/// blocks on a FIFO, never reads more than `STOP_MAX + 1` bytes; the type
-/// and size come from the open handle (no check-then-open gap).
-fn read_stop(path: &Path) -> Result<Option<Stop>, String> {
+/// One STOP file: `Ok(None)` when absent, else the level and whether the
+/// content was unrecognised (non-empty, neither `hard` nor `soft`). Only the
+/// first line counts; `hard` is trimmed and ASCII case-insensitive. Never
+/// follows a symlink, never blocks on a FIFO, never reads more than
+/// `STOP_MAX + 1` bytes; the type and size come from the open handle (no
+/// check-then-open gap).
+fn read_stop(path: &Path) -> Result<Option<(Stop, bool)>, String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -76,18 +79,50 @@ fn read_stop(path: &Path) -> Result<Option<Stop>, String> {
     if !meta.is_file() {
         return Err("not a regular file".to_string());
     }
+    // Within the cap, a non-UTF-8 byte or a BOM never hides a `hard` first line (lossy
+    // decode); a file over the cap is not read (T-H8), whatever it says.
+    let mut bytes = Vec::new();
+    file.take(STOP_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let parsed = parse_stop(text.strip_prefix('\u{feff}').unwrap_or(&text));
     if meta.len() > STOP_MAX {
         return Err(format!("larger than {STOP_MAX} bytes"));
     }
-    let mut text = String::new();
-    file.take(STOP_MAX + 1)
-        .read_to_string(&mut text)
-        .map_err(|error| error.to_string())?;
-    Ok(Some(if text.trim() == "hard" {
-        Stop::Hard
+    Ok(Some(parsed))
+}
+
+/// chela#1048: the level of STOP-file text, and whether it was unrecognised.
+fn parse_stop(text: &str) -> (Stop, bool) {
+    let first = text.lines().next().unwrap_or("").trim();
+    if first.eq_ignore_ascii_case("hard") {
+        (Stop::Hard, false)
     } else {
-        Stop::Soft
-    }))
+        let odd = !text.trim().is_empty() && !first.eq_ignore_ascii_case("soft");
+        (Stop::Soft, odd)
+    }
+}
+
+/// A `hard` STOP is in force on the polling thread (written by [`enforce`]); lets
+/// the shared read log say what a read problem does to it.
+static HELD_HARD: AtomicBool = AtomicBool::new(false);
+
+/// The log line for a STOP read problem; never echoes file content.
+fn problem_message(problem: &str, held_hard: bool) -> String {
+    if held_hard {
+        format!("{problem}; keeping the hard STOP")
+    } else {
+        format!("{problem}; holding wakes (soft STOP)")
+    }
+}
+
+/// The log line for unrecognised STOP content; never echoes the content.
+fn odd_message(path: &Path) -> String {
+    format!(
+        "{}: content is not `hard`; read as soft (wakes held, agents keep running)",
+        path.display()
+    )
 }
 
 /// Log a STOP read problem once per change, not once per poll (AC4); a clean
@@ -97,30 +132,41 @@ fn log_once(problem: Option<String>) {
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
     if *last != problem {
         if let Some(message) = &problem {
-            elog!("chela: [proactive] {message}; treating it as STOP");
+            elog!("chela: [proactive] {message}");
         }
         *last = problem;
     }
 }
 
-/// Read `<home>/proactive/STOP`, then `STOP-<session>`. `hard` (trimmed)
-/// is Hard, any other content Soft, absent None. A symlink, a non-regular
-/// file, a file over 64 bytes or any other read error is Soft (fail closed
-/// for wakes; Soft never halts), logged once per change. A global Hard wins
-/// over a session Soft.
-pub(crate) fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<PathBuf>) {
+/// Read `<home>/proactive/STOP`, then `STOP-<session>`. A first line of
+/// `hard` (any case, trimmed) is Hard, any other content Soft, absent None. A
+/// symlink, a non-regular file, a file over 64 bytes or any other read error
+/// is Soft (fail closed for wakes; Soft never halts) and reported as
+/// `unreadable`; the halt latch keeps an earlier Hard through it. Logged once
+/// per change. A Hard wins over a Soft or an unreadable file.
+pub(crate) fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<PathBuf>, bool) {
     let dir = home.join("proactive");
     let mut paths = vec![dir.join("STOP")];
     if let Some(name) = session {
         paths.push(dir.join(format!("STOP-{name}")));
     }
-    let (mut found, mut problem) = ((Stop::None, None), None);
+    let (mut found, mut messages, mut unreadable) = ((Stop::None, None), Vec::new(), false);
     for path in paths {
         let stop = match read_stop(&path) {
-            Ok(Some(stop)) => stop,
+            Ok(Some((stop, odd))) => {
+                if odd {
+                    messages.push(odd_message(&path));
+                }
+                stop
+            }
             Ok(None) => continue,
             Err(error) => {
-                problem.get_or_insert(format!("cannot read {}: {error}", path.display()));
+                unreadable = true;
+                let held = HELD_HARD.load(Ordering::SeqCst);
+                messages.push(problem_message(
+                    &format!("cannot read {}: {error}", path.display()),
+                    held,
+                ));
                 Stop::Soft
             }
         };
@@ -128,26 +174,52 @@ pub(crate) fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<Pa
             found = (stop, Some(path));
         }
     }
-    log_once(problem);
-    found
+    log_once((!messages.is_empty()).then(|| messages.join("\nchela: [proactive] ")));
+    (found.0, found.1, unreadable)
+}
+
+/// A session started with `--proactive` and a STOP file present: not armed
+/// (B9), but the kill switch is still enforced by [`spawn_halt_thread`].
+pub(crate) struct Unarmed {
+    pub(crate) background: Option<Arc<Background>>,
+    pub(crate) home: PathBuf,
+    pub(crate) session: Option<String>,
+    start_hard: bool,
+}
+
+pub(crate) enum Setup {
+    Armed(Proactive),
+    Unarmed(Unarmed),
 }
 
 /// Start-up: no STOP file → the hub is armed (and installed for idle
-/// Ctrl-C); a STOP file → `None`, the hub stays unarmed, a normal REPL (B9).
+/// Ctrl-C); a STOP file → the hub stays unarmed, a normal REPL (B9), and the
+/// start level is applied to `Background::set_halted` before returning.
 pub(crate) fn setup(
     hub: Arc<WakeHub>,
     home: PathBuf,
     agent_id: &str,
     background: Option<Arc<Background>>,
     budget: Option<Arc<ProactiveBudget>>,
-) -> Option<Proactive> {
+) -> Setup {
     let session = session_name(agent_id);
-    if let (_, Some(path)) = stop_state(&home, session.as_deref()) {
+    let (level, path, _) = stop_state(&home, session.as_deref());
+    let start_hard = level == Stop::Hard;
+    if let Some(bg) = background.as_ref() {
+        bg.set_halted(start_hard);
+    }
+    HELD_HARD.store(start_hard, Ordering::SeqCst);
+    if let Some(path) = path {
         elog!(
             "[proactive] STOP file present ({}): not armed",
             path.display()
         );
-        return None;
+        return Setup::Unarmed(Unarmed {
+            background,
+            home,
+            session,
+            start_hard,
+        });
     }
     hub.arm();
     let _ = INSTALLED.set(Arc::clone(&hub));
@@ -159,7 +231,7 @@ pub(crate) fn setup(
     if let Some(budget) = &budget {
         elog!("[proactive] {}", budget.status());
     }
-    Some(Proactive {
+    Setup::Armed(Proactive {
         hub,
         background,
         home,
@@ -169,12 +241,81 @@ pub(crate) fn setup(
     })
 }
 
+/// chela#1048: the effective halt level. Raising to Hard is immediate; a read
+/// error never lowers it; lowering takes two consecutive clean non-Hard polls
+/// (a truncate-then-write of `echo hard > STOP` reads empty for one poll).
+struct HaltLatch {
+    hard: bool,
+    clean_low: u8,
+}
+
+impl HaltLatch {
+    fn new(hard: bool) -> Self {
+        Self { hard, clean_low: 0 }
+    }
+
+    /// One poll; returns the latched level.
+    fn step(&mut self, read: Stop, unreadable: bool) -> bool {
+        if read == Stop::Hard {
+            self.hard = true;
+            self.clean_low = 0;
+        } else if self.hard {
+            if unreadable {
+                self.clean_low = 0;
+            } else {
+                self.clean_low += 1;
+                if self.clean_low >= 2 {
+                    self.hard = false;
+                    self.clean_low = 0;
+                }
+            }
+        }
+        self.hard
+    }
+}
+
 /// What the wake thread last saw of the STOP files.
 struct StopSeen {
     level: Stop,
     /// Mid-turn, `hard` already cancelled the token in this Hard period
     /// (limits that `token.cancel()` to once per period; written nowhere else).
     cancelled: bool,
+    latch: HaltLatch,
+}
+
+/// chela#1048: the halt step shared by the wake thread and the halt-only
+/// thread of an unarmed session: latch the level, write it to
+/// `Background::set_halted` and, mid-turn, cancel the token once per Hard
+/// period. Returns the latched level.
+fn enforce(
+    read: Stop,
+    unreadable: bool,
+    background: Option<&Background>,
+    turn_running: bool,
+    token: &CancellationToken,
+    seen: &mut StopSeen,
+) -> bool {
+    let hard = seen.latch.step(read, unreadable);
+    if HELD_HARD.swap(hard, Ordering::SeqCst) != hard {
+        // one line per engage/release, armed or not (no file content)
+        elog!(
+            "proactive: hard STOP {}",
+            if hard {
+                "engaged; background agents stopped"
+            } else {
+                "released"
+            }
+        );
+    }
+    if let Some(bg) = background {
+        bg.set_halted(hard);
+    }
+    if !hard {
+        seen.cancelled = false;
+    } else if turn_running && !std::mem::replace(&mut seen.cancelled, true) {
+        token.cancel();
+    }
+    hard
 }
 
 /// One poll of the wake thread. `Err` when the REPL is gone.
@@ -193,18 +334,18 @@ fn wake_tick(
     seen: &mut StopSeen,
     now: Instant,
 ) -> Result<(), ()> {
-    let stop = stop_state(&proactive.home, proactive.session.as_deref()).0;
-    if let Some(bg) = proactive.background.as_ref() {
-        bg.set_halted(stop == Stop::Hard);
-    }
-    if stop != Stop::Hard {
-        seen.cancelled = false;
-    }
+    let (stop, _, unreadable) = stop_state(&proactive.home, proactive.session.as_deref());
+    let running = turn_running.load(Ordering::SeqCst);
+    enforce(
+        stop,
+        unreadable,
+        proactive.background.as_deref(),
+        running,
+        token,
+        seen,
+    );
     // B2: a completion mid-turn goes through the existing notices path.
-    if turn_running.load(Ordering::SeqCst) {
-        if stop == Stop::Hard && !std::mem::replace(&mut seen.cancelled, true) {
-            token.cancel();
-        }
+    if running {
         return Ok(());
     }
     let changed = stop != std::mem::replace(&mut seen.level, stop);
@@ -245,6 +386,7 @@ pub(crate) fn spawn_wake_thread(
             let mut seen = StopSeen {
                 level: Stop::None,
                 cancelled: false,
+                latch: HaltLatch::new(false),
             };
             loop {
                 if wake_tick(
@@ -264,6 +406,48 @@ pub(crate) fn spawn_wake_thread(
         })
         .map(|_| ())
         .map_err(|error| format!("spawn wake thread: {error}"))
+}
+
+/// chela#1048: the `chela-halt` thread of a session left unarmed by a STOP
+/// file. It enforces the halt only (never reads stdin, never nudges); the hub
+/// stays unarmed for the whole session.
+pub(crate) fn spawn_halt_thread(
+    unarmed: Unarmed,
+    turn_running: Arc<AtomicBool>,
+    token: CancellationToken,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("chela-halt".to_string())
+        .spawn(move || {
+            let mut seen = StopSeen {
+                level: Stop::None,
+                cancelled: false,
+                latch: HaltLatch::new(unarmed.start_hard),
+            };
+            loop {
+                halt_tick(&unarmed, &turn_running, &token, &mut seen);
+                std::thread::sleep(POLL);
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| format!("spawn halt thread: {error}"))
+}
+
+fn halt_tick(
+    unarmed: &Unarmed,
+    turn_running: &AtomicBool,
+    token: &CancellationToken,
+    seen: &mut StopSeen,
+) {
+    let (stop, _, unreadable) = stop_state(&unarmed.home, unarmed.session.as_deref());
+    enforce(
+        stop,
+        unreadable,
+        unarmed.background.as_deref(),
+        turn_running.load(Ordering::SeqCst),
+        token,
+        seen,
+    );
 }
 
 /// What the REPL does with a `Wake` nudge.
@@ -440,6 +624,7 @@ mod tests {
         StopSeen {
             level: Stop::None,
             cancelled: false,
+            latch: HaltLatch::new(false),
         }
     }
 
@@ -504,11 +689,11 @@ mod tests {
     #[test]
     fn stop_file_content_and_removal() {
         let home = tempfile::tempdir().expect("tmp");
-        assert_eq!(stop_state(home.path(), None), (Stop::None, None));
+        assert_eq!(stop_state(home.path(), None), (Stop::None, None, false));
         let path = write_stop(home.path(), "STOP", "");
         assert_eq!(
             stop_state(home.path(), None),
-            (Stop::Soft, Some(path.clone()))
+            (Stop::Soft, Some(path.clone()), false)
         );
         std::fs::write(&path, "hard\n").expect("write");
         assert_eq!(stop_state(home.path(), None).0, Stop::Hard);
@@ -581,7 +766,10 @@ mod tests {
         let home = tempfile::tempdir().expect("tmp");
         write_stop(home.path(), "STOP", "");
         let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
-        assert!(setup(Arc::clone(&hub), home.path().to_path_buf(), "a", None, None).is_none());
+        assert!(matches!(
+            setup(Arc::clone(&hub), home.path().to_path_buf(), "a", None, None),
+            Setup::Unarmed(_)
+        ));
         assert!(!hub.armed());
         let err = hub.set_timer(Instant::now(), 60, "x").expect_err("unarmed");
         assert!(err.contains("not armed"), "{err}");
@@ -697,7 +885,7 @@ mod tests {
             matches!(rx.try_recv(), Ok(PlainInput::Wake)),
             "Soft→Hard nudged"
         );
-        let (stop, path) = stop_state(home.path(), Some("a"));
+        let (stop, path, _) = stop_state(home.path(), Some("a"));
         assert!(matches!(
             next_after_wake(&rx, &p.hub, now, stop),
             AfterWake::Stopped
@@ -725,6 +913,8 @@ mod tests {
         assert!(!token.is_cancelled(), "once per Hard period");
         assert!(rx.try_recv().is_err(), "no nudge mid-turn");
         std::fs::remove_file(stop).expect("rm");
+        // chela#1048: the level is released after two clean polls.
+        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
         write_stop(home.path(), "STOP", "hard");
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
@@ -800,7 +990,9 @@ mod tests {
         assert!(bg.halted());
         std::fs::write(&path, "").expect("write");
         wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
-        assert!(!bg.halted(), "soft does not halt");
+        assert!(bg.halted(), "one clean poll keeps the hard stop (#1048)");
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(!bg.halted(), "two clean soft polls release");
         std::fs::remove_file(&path).expect("rm");
         wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
         assert!(!bg.halted(), "removed");
@@ -876,5 +1068,238 @@ mod tests {
             "[proactive] off for this session"
         );
         assert!(!hub.armed());
+    }
+
+    /// chela#1048 K10: first line, trimmed, any case.
+    #[test]
+    fn read_stop_hard_survives_binary_comment_or_bom() {
+        let home = tempfile::tempdir().expect("tmp");
+        let path = write_stop(home.path(), "STOP", "");
+        for body in [
+            [b"hard\n".as_slice(), &[b'x'; 20]].concat(),
+            [b"hard\n".as_slice(), &[0xff, 0xfe, 0x00]].concat(),
+            [b"\xef\xbb\xbfhard".as_slice()].concat(),
+        ] {
+            std::fs::write(&path, &body).expect("write");
+            assert_eq!(read_stop(&path), Ok(Some((Stop::Hard, false))));
+        }
+        std::fs::write(&path, [b'x'; 200]).expect("write");
+        assert!(
+            read_stop(&path).is_err(),
+            "oversize non-hard stays unreadable"
+        );
+    }
+
+    #[test]
+    fn read_stop_first_line_hard() {
+        for text in ["hard\n# reason", "HARD", "  Hard \r\n", "hard"] {
+            assert_eq!(parse_stop(text), (Stop::Hard, false), "{text:?}");
+        }
+    }
+
+    /// K11: other non-empty content is Soft and flagged; the log never echoes it.
+    #[test]
+    fn read_stop_odd_content_soft_logged_once() {
+        for text in ["hard # reason", "harder", "stop", "1", "\nhard"] {
+            assert_eq!(parse_stop(text), (Stop::Soft, true), "{text:?}");
+        }
+        let message = odd_message(Path::new("/h/proactive/STOP"));
+        assert!(message.contains("content is not `hard`; read as soft"));
+        assert!(!message.contains("harder"), "content is not echoed");
+        let home = tempfile::tempdir().expect("tmp");
+        write_stop(home.path(), "STOP", "hard # reason");
+        assert_eq!(stop_state(home.path(), None).0, Stop::Soft);
+    }
+
+    /// K12: empty, whitespace and `soft` are Soft with no log line.
+    #[test]
+    fn read_stop_empty_or_soft_silent() {
+        for text in ["", "  \n", "soft", "SOFT", "soft\n# why"] {
+            assert_eq!(parse_stop(text), (Stop::Soft, false), "{text:?}");
+        }
+    }
+
+    /// AC3: the log says what happens, never "treating it as STOP".
+    #[test]
+    fn problem_message_says_the_outcome() {
+        assert_eq!(
+            problem_message("cannot read x: e", false),
+            "cannot read x: e; holding wakes (soft STOP)"
+        );
+        assert_eq!(
+            problem_message("cannot read x: e", true),
+            "cannot read x: e; keeping the hard STOP"
+        );
+    }
+
+    /// K13: a readable Hard wins over an unreadable file in either order.
+    #[test]
+    fn stop_state_hard_wins_over_unreadable() {
+        let home = tempfile::tempdir().expect("tmp");
+        let global = write_stop(home.path(), "STOP", "");
+        std::fs::remove_file(&global).expect("rm");
+        std::fs::create_dir_all(&global).expect("dir");
+        write_stop(home.path(), "STOP-a", "hard");
+        let (stop, _, unreadable) = stop_state(home.path(), Some("a"));
+        assert_eq!((stop, unreadable), (Stop::Hard, true));
+        let home = tempfile::tempdir().expect("tmp");
+        write_stop(home.path(), "STOP", "hard");
+        std::fs::create_dir_all(home.path().join("proactive/STOP-a")).expect("dir");
+        assert_eq!(stop_state(home.path(), Some("a")).0, Stop::Hard);
+    }
+
+    /// K4, K5: a read error keeps Hard, however many polls it lasts.
+    #[test]
+    fn halt_latch_error_keeps_hard() {
+        let mut latch = HaltLatch::new(false);
+        assert!(latch.step(Stop::Hard, false));
+        for _ in 0..10 {
+            assert!(latch.step(Stop::Soft, true));
+        }
+    }
+
+    /// K6: one clean empty poll (truncate-then-write) keeps Hard.
+    #[test]
+    fn halt_latch_one_clean_low_keeps_hard() {
+        let mut latch = HaltLatch::new(false);
+        assert!(latch.step(Stop::Hard, false));
+        assert!(latch.step(Stop::Soft, false));
+        assert!(latch.step(Stop::Hard, false));
+        assert!(latch.step(Stop::None, false));
+        assert!(latch.step(Stop::Hard, false));
+    }
+
+    /// K7: two clean non-Hard polls release.
+    #[test]
+    fn halt_latch_two_clean_low_releases() {
+        let mut latch = HaltLatch::new(false);
+        assert!(latch.step(Stop::Hard, false));
+        assert!(latch.step(Stop::Soft, false));
+        assert!(!latch.step(Stop::None, false));
+        assert!(latch.step(Stop::Hard, false), "raising is immediate");
+    }
+
+    /// K8: an error resets the clean count.
+    #[test]
+    fn halt_latch_error_resets_count() {
+        let mut latch = HaltLatch::new(false);
+        assert!(latch.step(Stop::Hard, false));
+        assert!(latch.step(Stop::Soft, false));
+        assert!(latch.step(Stop::Soft, true));
+        assert!(latch.step(Stop::Soft, false));
+        assert!(!latch.step(Stop::Soft, false));
+    }
+
+    /// K9: an error with no earlier Hard is Soft.
+    #[test]
+    fn halt_latch_error_without_hard_is_soft() {
+        let mut latch = HaltLatch::new(false);
+        assert!(!latch.step(Stop::Soft, true));
+    }
+
+    /// A STOP path replaced by a directory while Hard never unhalts.
+    #[test]
+    fn wake_tick_never_unhalts_on_error() {
+        let home = tempfile::tempdir().expect("tmp");
+        let path = write_stop(home.path(), "STOP-a", "hard");
+        let bg = Arc::new(Background::with_limits(1, 4));
+        let p = proactive(home.path(), Some(Arc::clone(&bg)));
+        let (tx, _rx) = mpsc::channel();
+        let token = CancellationToken::new();
+        let mut seen = idle_seen();
+        let idle = AtomicBool::new(false);
+        let now = Instant::now();
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(bg.halted());
+        std::fs::remove_file(&path).expect("rm");
+        std::fs::create_dir_all(&path).expect("dir");
+        for _ in 0..5 {
+            wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+            assert!(bg.halted(), "an error never releases a hard STOP");
+        }
+    }
+
+    /// K1: the start level is applied before `setup` returns; the hub stays unarmed.
+    #[test]
+    fn setup_applies_level_before_return() {
+        let home = tempfile::tempdir().expect("tmp");
+        write_stop(home.path(), "STOP", "hard");
+        let bg = Arc::new(Background::with_limits(1, 4));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let out = setup(
+            Arc::clone(&hub),
+            home.path().to_path_buf(),
+            "a",
+            Some(Arc::clone(&bg)),
+            None,
+        );
+        assert!(matches!(out, Setup::Unarmed(_)));
+        assert!(bg.halted());
+        assert!(!hub.armed());
+    }
+
+    /// K2: an unarmed session enforces a Hard written later, cancels the
+    /// mid-turn token once per period and releases after two clean polls.
+    #[test]
+    fn unarmed_session_enforces_hard() {
+        let home = tempfile::tempdir().expect("tmp");
+        let bg = Arc::new(Background::with_limits(1, 4));
+        let unarmed = Unarmed {
+            background: Some(Arc::clone(&bg)),
+            home: home.path().to_path_buf(),
+            session: Some("a".to_string()),
+            start_hard: false,
+        };
+        let token = CancellationToken::new();
+        let running = AtomicBool::new(true);
+        let mut seen = idle_seen();
+        halt_tick(&unarmed, &running, &token, &mut seen);
+        assert!(!bg.halted() && !token.is_cancelled());
+        let path = write_stop(home.path(), "STOP-a", "hard");
+        halt_tick(&unarmed, &running, &token, &mut seen);
+        assert!(bg.halted() && token.is_cancelled());
+        assert!(seen.cancelled);
+        // K3: removing the file releases after two clean polls.
+        std::fs::remove_file(&path).expect("rm");
+        halt_tick(&unarmed, &running, &token, &mut seen);
+        assert!(bg.halted());
+        halt_tick(&unarmed, &running, &token, &mut seen);
+        assert!(!bg.halted() && !seen.cancelled);
+    }
+
+    /// K3: the hub stays unarmed when the STOP file is removed.
+    #[test]
+    fn unarmed_release_keeps_hub_unarmed() {
+        let home = tempfile::tempdir().expect("tmp");
+        let path = write_stop(home.path(), "STOP", "hard");
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let bg = Arc::new(Background::with_limits(1, 4));
+        let Setup::Unarmed(unarmed) = setup(
+            Arc::clone(&hub),
+            home.path().to_path_buf(),
+            "a",
+            Some(Arc::clone(&bg)),
+            None,
+        ) else {
+            panic!("expected unarmed");
+        };
+        std::fs::remove_file(&path).expect("rm");
+        let (token, running) = (CancellationToken::new(), AtomicBool::new(false));
+        let mut seen = StopSeen {
+            level: Stop::None,
+            cancelled: false,
+            latch: HaltLatch::new(unarmed.start_hard),
+        };
+        for _ in 0..2 {
+            halt_tick(&unarmed, &running, &token, &mut seen);
+        }
+        assert!(!bg.halted());
+        assert!(!hub.armed());
+    }
+
+    /// K17: without `--proactive` no setup runs and nothing halts.
+    #[test]
+    fn no_proactive_no_halt_thread() {
+        assert!(!Background::default().halted());
     }
 }

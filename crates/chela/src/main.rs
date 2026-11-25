@@ -5323,9 +5323,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
     };
     // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
-    let proactive = wake_hub.and_then(|hub| {
-        proactive::setup(hub, config.home().clone(), &agent_id, background, budget)
-    });
+    let (proactive, unarmed) = match wake_hub
+        .map(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background, budget))
+    {
+        Some(proactive::Setup::Armed(p)) => (Some(p), None),
+        Some(proactive::Setup::Unarmed(u)) => (None, Some(u)),
+        None => (None, None),
+    };
     match &proactive {
         Some(p) => {
             if let Err(error) = proactive::spawn_wake_thread(
@@ -5338,7 +5342,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
         // Only the reader may hold a sender, so a closed channel still means EOF.
-        None => drop(wake_sender),
+        None => {
+            drop(wake_sender);
+            // chela#1048: a STOP file at start leaves the hub unarmed, but a hard
+            // STOP is still enforced for the whole session.
+            if let Some(u) = unarmed {
+                if let Err(error) =
+                    proactive::spawn_halt_thread(u, turn_running.clone(), interrupt_token.clone())
+                {
+                    return fail_startup("halt_thread_spawn_failed", error);
+                }
+            }
+        }
     }
     let mut stop_reported = chela_kernel::wake::Stop::None;
     let mut line = String::new();
@@ -5480,7 +5495,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // chela#999 PR-1 v2: one STOP read per recv, reported before any
                 // input is consumed (enforcement is the wake thread's halt flag).
                 let stop = proactive.as_ref().map(|p| {
-                    let (stop, path) = proactive::stop_state(&p.home, p.session.as_deref());
+                    let (stop, path, _) = proactive::stop_state(&p.home, p.session.as_deref());
                     if proactive::stop_changed(stop, &mut stop_reported)
                         && stop != chela_kernel::wake::Stop::None
                     {
